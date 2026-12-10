@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use fret_base::CONTROL_TAGS;
 use fret_core::{
-    EditPhase, FrameClockSample, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton,
-    PointerId, TransactionId,
+    EditPhase, FrameClockSample, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId,
+    TransactionId,
     input::PointerPhase,
     layout::{Direction, ViewportMetrics},
 };
@@ -38,18 +38,19 @@ fn frame(mock: &mut AutoMock, epoch: u64) {
 }
 
 fn node(mock: &AutoMock, key: &str) -> NodeId {
-    mock.tree().find_by_key(mock.root(), key).expect(key)
+    mock.named_node(key).expect(key)
 }
 
 fn text<'a>(mock: &'a AutoMock, key: &str) -> &'a str {
-    let Some(NodeKind::Text(value)) = mock.tree().kind(node(mock, key)) else {
-        panic!("expected text at {key}");
-    };
-    value.as_str()
+    mock.tree().text_content(node(mock, key)).unwrap().as_str()
 }
 
-fn center(mock: &AutoMock, key: &str) -> [f32; 2] {
-    let bounds = mock.tree().visual_bounds(node(mock, key)).unwrap();
+fn enum_case(ordinal: u64, value: UiValue) -> UiValue {
+    UiValue::List([UiValue::U64(ordinal), value].into())
+}
+
+fn center(mock: &AutoMock, node: NodeId) -> [f32; 2] {
+    let bounds = mock.tree().visual_bounds(node).unwrap();
     [
         bounds.x + bounds.width / 2.0,
         bounds.y + bounds.height / 2.0,
@@ -65,14 +66,15 @@ fn pointer(mock: &mut AutoMock, phase: PointerPhase, point: [f32; 2], epoch: u64
 }
 
 fn drag(mock: &mut AutoMock, epoch: u64) -> [f32; 2] {
-    let [x, y] = center(mock, "thumb");
+    let thumb = node(mock, "thumb");
+    let [x, y] = center(mock, thumb);
     pointer(mock, PointerPhase::Down(PRIMARY), [x, y], epoch);
     assert_eq!(
         mock.tree()
             .pointer_capture(PointerId::Mouse)
             .unwrap()
             .target,
-        node(mock, "thumb")
+        thumb
     );
     let end = [x + 40.0, y];
     pointer(mock, PointerPhase::Move([40.0, 0.0]), end, epoch);
@@ -160,34 +162,25 @@ fn linked_externs_and_action_payloads_supply_typed_editors() {
             .any(|field| field.name == "mode" && &field.input == modes)
     );
 
-    assert!(
-        preview
-            .externs()
-            .iter()
-            .all(|item| item.path != "preview.password")
-    );
-    for private in ["preview.password", "local_only"] {
+    for private in ["preview.password", "preview.options", "local_only"] {
+        assert!(preview.externs().iter().all(|item| item.path != private));
         assert!(preview.value(private).is_none());
         assert!(!preview.set_value(private, "preview must not write this".into()));
     }
-    assert!(!preview.set_value("preview.mode", "Unknown".into()));
-    assert!(!preview.set_value(
-        "preview.selection",
-        UiValue::List(["Unknown".into()].into())
-    ));
-    assert!(preview.set_value("preview.mode", "Expanded".into()));
-    let selected = UiValue::List(["Compact".into(), "Expanded".into()].into());
+    assert!(!preview.set_value("preview.mode", UiValue::U64(2)));
+    assert!(!preview.set_value("preview.selection", UiValue::List([UiValue::U64(2)].into())));
+    assert!(preview.set_value("preview.mode", UiValue::U64(1)));
+    let selected = UiValue::List([UiValue::U64(0), UiValue::U64(1)].into());
     assert!(preview.set_value("preview.selection", selected.clone()));
     assert_eq!(preview.value("preview.selection"), Some(&selected));
     assert!(preview.set_value("preview.caption", "Injected by the mock".into()));
 
-    let case = |name: &str, value| UiValue::Object(BTreeMap::from([(name.into(), value)]).into());
-    assert!(!preview.set_value("preview.reading", case("Same", "wrong type".into())));
+    assert!(!preview.set_value("preview.reading", enum_case(0, "wrong type".into())));
     for (epoch, value, display) in [
-        (1, "Mixed".into(), "mixed"),
-        (2, "SameNull".into(), "null"),
-        (3, case("Same", 2.5.into()), "same"),
-        (4, case("Unavailable", "no target".into()), "no target"),
+        (1, UiValue::U64(2), "mixed"),
+        (2, UiValue::U64(1), "null"),
+        (3, enum_case(0, 2.5.into()), "same"),
+        (4, enum_case(3, "no target".into()), "no target"),
     ] {
         assert!(preview.set_value("preview.reading", value));
         frame(&mut preview, epoch);
@@ -202,14 +195,17 @@ fn nominal_enum_samples_mount_and_validate_as_action_payloads() {
         struct Reading<T> { value: T; }
         enum Result<T> { Pair(reading: Reading<T>, enabled: Bool), Single(Reading<T>), Empty }
         extern result: Result<Number>
-        extern filter: String @codec("filter-text")
+        extern readonly filter: String
         action report(Result<Number>)
-        template Main {
-            text(match (result) {
-                Pair(_) => "pair",
-                Single(_) => "single",
-                Empty => "empty",
-            }) { key: "display" }
+        export component Main() {
+            col {
+                text &display(match result {
+                    .Pair(reading: reading, enabled: _) => f"pair {reading.value:.1}",
+                    .Single(reading) => f"single {reading.value:.1}",
+                    .Empty => "empty",
+                })
+                text &filter_text(filter)
+            }
         }
     "#;
     let module = parse_blueprint(source)
@@ -218,8 +214,9 @@ fn nominal_enum_samples_mount_and_validate_as_action_payloads() {
         .unwrap();
     let mut preview = AutoMock::mount(&module, "Main", environment()).unwrap();
     frame(&mut preview, 1);
-    assert_eq!(text(&preview, "display"), "pair");
-    assert_eq!(preview.value("filter"), Some(&"none".into()));
+    assert_eq!(text(&preview, "display"), "pair 1.0");
+    assert_eq!(text(&preview, "filter_text"), "Preview text");
+    assert!(!preview.set_value("filter", true.into()));
 
     let object = |fields: &[(&str, UiValue)]| {
         UiValue::Object(
@@ -230,39 +227,34 @@ fn nominal_enum_samples_mount_and_validate_as_action_payloads() {
                 .into(),
         )
     };
-    let sample = object(&[(
-        "Pair",
-        object(&[(
-            "fields",
-            object(&[
-                ("reading", object(&[("value", 1.0.into())])),
-                ("enabled", false.into()),
-            ]),
-        )]),
-    )]);
-    assert_eq!(preview.value("result"), Some(&sample));
+    let pair = object(&[
+        ("reading", object(&[("value", 1.0.into())])),
+        ("enabled", false.into()),
+    ]);
+    assert_eq!(preview.value("result"), Some(&enum_case(0, pair.clone())));
     let action_sample = preview.actions()[0].payload.as_ref().unwrap().sample();
+    assert_eq!(
+        action_sample,
+        Some(object(&[("Pair", object(&[("fields", pair)]))]))
+    );
     let mut actions = ActionInterner::default();
     let report = actions.intern("report");
     ActionWireEnvelope::from_action_with_schema(&actions, report, action_sample, &module).unwrap();
 
-    assert!(preview.set_value(
-        "result",
-        object(&[("Single", object(&[("value", 2.0.into())]))])
-    ));
+    assert!(preview.set_value("result", enum_case(1, object(&[("value", 2.0.into())]))));
     frame(&mut preview, 2);
-    assert_eq!(text(&preview, "display"), "single");
+    assert_eq!(text(&preview, "display"), "single 2.0");
 }
 
 #[test]
 fn schema_handles_shared_nominals_and_rejects_recursive_declarations_at_linking() {
     let cyclic = r#"@fret(1)
-        struct Branch { children: List<Branch>; }
-        extern branch: Branch
-        template Main {}
+        struct Branch<T> { child: Branch<List<T>>; }
+        extern branch: Branch<Number>
+        export component Main() { frame }
     "#;
-    let error = AutoMock::new(parse_blueprint(cyclic).unwrap(), "Main", environment()).unwrap_err();
-    assert!(error.to_string().contains("cyclic value type"), "{error}");
+    let error = parse_blueprint(cyclic).unwrap_err();
+    assert!(error.message.starts_with("E216"), "{error}");
 
     let mut source = String::from("@fret(1)\nstruct Leaf { value: Number; }\n");
     let mut child = "Leaf".to_owned();
@@ -273,7 +265,7 @@ fn schema_handles_shared_nominals_and_rejects_recursive_declarations_at_linking(
     }
     writeln!(
         source,
-        "extern tree: {child}\nextern leaf: Leaf\ntemplate Main {{}}"
+        "extern tree: {child}\nextern leaf: Leaf\nexport component Main() {{ frame }}"
     )
     .unwrap();
     let module = parse_blueprint(&source)
@@ -297,16 +289,16 @@ fn mounted_slider_records_live_leases_and_only_writes_on_commit() {
     frame(&mut preview, 1);
     assert_eq!(thumb_value(&preview), 1.0);
 
-    let start_x = center(&preview, "thumb")[0];
+    let start_x = center(&preview, node(&preview, "thumb"))[0];
     let end = drag(&mut preview, 2);
     frame(&mut preview, 2);
     assert_eq!(preview.value(RATIO), Some(&1.0.into()));
-    assert!(center(&preview, "thumb")[0] > start_x);
+    assert!(center(&preview, node(&preview, "thumb"))[0] > start_x);
     assert_eq!(thumb_value(&preview), 1.0);
     pointer(&mut preview, PointerPhase::Up(PRIMARY), end, 3);
     frame(&mut preview, 3);
-    assert_eq!(preview.value(RATIO), Some(&5.0.into()));
-    assert_eq!(thumb_value(&preview), 5.0);
+    assert_eq!(preview.value(RATIO), Some(&41.0.into()));
+    assert_eq!(thumb_value(&preview), 41.0);
 
     drag(&mut preview, 4);
     frame(&mut preview, 4);
@@ -320,8 +312,8 @@ fn mounted_slider_records_live_leases_and_only_writes_on_commit() {
             .consumed
     );
     frame(&mut preview, 5);
-    assert_eq!(preview.value(RATIO), Some(&5.0.into()));
-    assert_eq!(thumb_value(&preview), 5.0);
+    assert_eq!(preview.value(RATIO), Some(&41.0.into()));
+    assert_eq!(thumb_value(&preview), 41.0);
     assert!(preview.tree().pointer_capture(PointerId::Mouse).is_none());
 
     let trace = edit_trace(&preview);
@@ -346,8 +338,8 @@ fn mounted_slider_records_live_leases_and_only_writes_on_commit() {
 #[test]
 fn authored_write_intents_publish_canonical_readback_and_record_actions() {
     let source = SOURCE.replace(
-        "value <=> ratio",
-        "value: ratio\n            on change(_) => emit write_intent(ratio, 3.0)",
+        "value <=> ratio) {",
+        "value: ratio) {\n        on change(_) => emit write_intent(ratio, 3.0)",
     );
     let mut preview = mock(&source);
     frame(&mut preview, 1);
@@ -357,7 +349,7 @@ fn authored_write_intents_publish_canonical_readback_and_record_actions() {
     assert_eq!(preview.value(RATIO), Some(&3.0.into()));
     assert_eq!(thumb_value(&preview), 3.0);
 
-    let button = center(&preview, "report");
+    let button = center(&preview, node(&preview, "report"));
     pointer(&mut preview, PointerPhase::Down(PRIMARY), button, 3);
     pointer(&mut preview, PointerPhase::Up(PRIMARY), button, 3);
     frame(&mut preview, 3);
@@ -374,8 +366,16 @@ fn chaos_outputs_reach_the_mounted_tree_and_restore_the_original_inputs() {
     frame(&mut preview, 1);
     let caption = text(&preview, "caption").to_owned();
     let style = |preview: &AutoMock, key| preview.tree().style(node(preview, key)).unwrap();
+    let glyphs = |preview: &AutoMock| {
+        preview
+            .tree()
+            .semantic_node(node(preview, "glyphs"))
+            .unwrap()
+            .label
+    };
     assert_eq!(style(&preview, "division").opacity, 1.0);
     assert_eq!(style(&preview, "hdr").background.r, 1.0);
+    assert_eq!(glyphs(&preview).as_deref(), Some("kbm"));
     for (epoch, profile, expected) in [
         (2, ChaosGlyphs::Ps5, "playstation"),
         (3, ChaosGlyphs::Xbox, "xbox"),
@@ -396,7 +396,7 @@ fn chaos_outputs_reach_the_mounted_tree_and_restore_the_original_inputs() {
         let translated = text(&preview, "caption");
         assert!(translated.starts_with("هذا") && translated.len() > 200);
         assert_eq!(style(&preview, "hdr").background.r, 4.0);
-        assert_eq!(text(&preview, "glyphs"), expected);
+        assert_eq!(glyphs(&preview).as_deref(), Some(expected));
     }
     assert_eq!(preview.events().records(EventFilter::Action).count(), 0);
     preview.set_chaos(ChaosBench::default());
@@ -405,6 +405,8 @@ fn chaos_outputs_reach_the_mounted_tree_and_restore_the_original_inputs() {
     assert_eq!(text(&preview, "caption"), caption);
     assert_eq!(preview.tree().root_direction(), Direction::Ltr);
     assert_eq!(style(&preview, "hdr").background.r, 1.0);
+    assert_eq!(style(&preview, "division").opacity, 1.0);
+    assert_eq!(glyphs(&preview).as_deref(), Some("kbm"));
 }
 
 #[test]
@@ -432,7 +434,7 @@ fn replayed_seed_settles_after_the_same_number_of_injected_frames() {
             }
             frame(&mut preview, 9);
             assert!(!preview.has_pending_writes());
-            let accepted = if reject_writes { 1.0 } else { 5.0 };
+            let accepted = if reject_writes { 1.0 } else { 41.0 };
             assert_eq!(preview.value(RATIO), Some(&accepted.into()));
             assert_eq!(
                 preview

@@ -80,6 +80,10 @@ pub(super) fn decode(
 }
 
 impl Schedule {
+    pub(super) fn read(&self, instance: usize, slot: u16) -> Option<&Read> {
+        self.reads.get(&(instance, slot))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.reads.is_empty()
     }

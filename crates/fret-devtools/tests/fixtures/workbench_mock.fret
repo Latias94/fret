@@ -1,6 +1,9 @@
 @fret(1)
 
 enum Mode { Compact, Expanded }
+enum Consensus<T> { Same(T), SameNull, Mixed, Unavailable(String) }
+struct PreviewOptions { password: Secret<String> }
+
 type Selection = List<Mode>
 extern ratio: Number = "preview.ratio"
 extern enabled: Bool = "preview.enabled"
@@ -9,54 +12,36 @@ extern selection: Selection = "preview.selection"
 extern reading: Consensus<Number> = "preview.reading"
 extern readonly caption: String = "preview.caption"
 extern secret password: String = "preview.password"
+extern options: PreviewOptions = "preview.options"
 state local_only: Bool = false
 action report(selection: Selection, mode: Mode) = "preview.report"
 
-template Main {
+skin DivisionFallback {
+    opacity: 0.25
+}
+
+export component Main() {
     col {
-        slider {
-            key: "slider"
-            value <=> ratio
-            min: 0
-            max: 10
-            step: 1
-            width: 116px
-            height: 24px
-            box @part(track) {
-                width: 116px
-                height: 24px
-                box @part(thumb) {
-                    key: "thumb"
-                    width: 16px
-                    height: 20px
-                }
+        slider &slider(w: 116px, h: 24px, step: 1.0, value <=> ratio) {
+            stack(w: 116px, h: 24px) as part track {
+                frame &thumb(w: 16px, h: 20px, anchor: .top_start, bg: #ddd) as part thumb
             }
         }
-        button {
-            key: "report"
-            width: 80px
-            height: 24px
+        button &report(w: 80px, h: 24px, a11y_label: "Report") {
             on click => {
                 emit write_intent(enabled, !enabled)
                 emit report(selection: selection, mode: mode)
             }
         }
-        text(caption) {
-            key: "caption"
-            width: 64px
-        }
-        text($(input.glyph-family)) { key: "glyphs" }
-        box { key: "division"; opacity: 1.0 / ratio recover 0.25 }
-        box {
-            key: "hdr"
-            height: 10px
-            bg: linear_rgba($(env.hdr-headroom), 0, 0, 1)
-        }
-        text(match (reading) {
-            Same(_) => "same",
-            SameNull => "null",
-            Mixed => "mixed",
-            Unavailable(reason) => reason,
-        }) { key: "reading" }
+        text &caption(caption, w: 64px, overflow_wrap: .anywhere)
+        rich_text &glyphs(input_prompt(report))
+        frame &division(skin: DivisionFallback, opacity: 1.0 / ratio)
+        frame &hdr(h: 10px, bg: linear_rgba($env.hdr_headroom, 0, 0, 1))
+        text &reading(match reading {
+            .Same(_) => "same",
+            .SameNull => "null",
+            .Mixed => "mixed",
+            .Unavailable(reason) => reason,
+        })
     }
 }

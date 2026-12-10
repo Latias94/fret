@@ -213,6 +213,47 @@ export component Hud() {
 }
 
 #[test]
+fn warmed_registered_control_projection_allocates_zero_bytes_without_diagnostics() {
+    let bundle = app(r#"@fret(1)
+extern readonly amount: Number = "amount"
+export component App() wraps headless::AuditControl {
+    frame &control(w: 80dp, h: 20dp, opacity: amount, a11y_label: "Audited control")
+}
+"#);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let amount = store.path("amount");
+    assert!(store.set(amount, 0.5.into()));
+    let tags = [fret_data::patch::CustomTagSpec::new("audit_control", &[])];
+    let mut mount = bundle
+        .mount(
+            "App",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[amount],
+                tags: &tags,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let control = mount.named_node("control").unwrap();
+    assert_eq!(mount.tag(control), Some("audit_control"));
+    mount.flush(&mut tree, &mut store).unwrap();
+    for opacity in [0.625, 0.75, 0.875, 0.5] {
+        assert!(store.set(amount, opacity.into()));
+        let measured = allocation_counter::measure(|| mount.flush(&mut tree, &mut store).unwrap());
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+        assert_eq!(measured.bytes_total, 0, "{measured:?}");
+        assert_eq!(
+            mount.active_property(&store, control, "opacity"),
+            Some(&opacity.into())
+        );
+        assert!(mount.style_trace(&tree, &store, control).is_none());
+    }
+}
+
+#[test]
 fn app_host_bus_and_hud_formatting_are_live_and_warmed() {
     let bundle = app(r#"@fret(1)
 extern readonly energy: Number = "hud.energy"

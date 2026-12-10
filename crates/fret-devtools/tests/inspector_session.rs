@@ -1,4 +1,7 @@
-use fret_core::{InputEvent, KeyCode, KeyStroke, PointerButton, PointerId, UiTree};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, PointerButton, PointerId, UiTree,
+    layout::{LayoutPass, ViewportMetrics},
+};
 use fret_data::{
     ContainerAxisProof, DataStore, parse_blueprint,
     patch::{MountOptions, ReloadDecision, patch_blueprint},
@@ -89,12 +92,14 @@ fn copies_post_phase_b_geometry_into_the_isolated_pass() {
 
 #[test]
 fn loads_the_portable_panel_and_keeps_rollback_visible_until_a_successful_reload() {
-    let package = compile_inspector_package().unwrap();
-    let mut session = InspectorSession::from_fretb(package.bytes(), package.manifest()).unwrap();
+    let bytes = compile_inspector_package().unwrap();
+    let mut session = InspectorSession::from_fretb(&bytes).unwrap();
+    assert!(InspectorSession::from_fretb(&bytes[..bytes.len() - 1]).is_err());
     let subject = UiTree::new();
     assert_ne!(session.tree_id(), subject.id());
     let viewport = Rect::new(10., 15., 400., 200.);
-    let error = parse_blueprint("not a Fret module").unwrap_err();
+    let error =
+        parse_blueprint("@fret(1)\nexport component Main() { frame(w: \"wide\") }").unwrap_err();
     session.record_rollback(&error.to_string());
     assert!(
         session.render(1.0).geometry.commands().is_empty(),
@@ -151,31 +156,98 @@ fn loads_the_portable_panel_and_keeps_rollback_visible_until_a_successful_reload
     assert!(session.route_input(escape_up).unwrap().consumed);
     assert!(session.route_input(up(outside)).unwrap().consumed);
     assert!(!session.is_open());
+
+    let resized = Rect::new(5., 10., 300., 120.);
+    assert!(session.publish(InspectorSnapshot::new(27, resized)));
+    session.set_open(true);
+    assert!(!session.render(2.0).panel.commands().is_empty());
+    assert!(session.route_input(down(panel_point)).is_none());
+    let resized_panel_point = [
+        resized.x + resized.width - 4.0,
+        resized.y + resized.height - 4.0,
+    ];
+    assert!(
+        session
+            .route_input(down(resized_panel_point))
+            .unwrap()
+            .consumed
+    );
+    assert!(
+        session
+            .route_input(up(resized_panel_point))
+            .unwrap()
+            .consumed
+    );
 }
 
 #[test]
-fn projects_real_patch_survivors_without_retaining_subject_state() {
+fn retains_the_named_node_across_a_strict_source_reload() {
     let mut subject = UiTree::new();
     let mut store = DataStore::new();
-    let source = "@fret(1)\ntemplate Main { box &old { key: \"item\"; } }";
+    let source = "@fret(1)\nexport component Main() { text &item(\"before\") }";
     let mut mount = parse_blueprint(source)
         .unwrap()
         .compile(&[])
         .unwrap()
         .mount(&mut subject, &mut store, "Main", MountOptions::default())
         .unwrap();
-    let node = subject.find_by_key(mount.root(), "item").unwrap();
+    let node = mount.named_node("item").unwrap();
+    assert_eq!(subject.text_content(node).unwrap().as_str(), "before");
     patch_blueprint(
         &mut subject,
         &mut store,
         &mut mount,
-        parse_blueprint(&source.replace("&old", "&current")).unwrap(),
+        parse_blueprint(&source.replace("\"before\"", "\"after\"")).unwrap(),
     )
     .unwrap();
+    assert_eq!(mount.named_node("item"), Some(node));
+    assert_eq!(subject.text_content(node).unwrap().as_str(), "after");
+}
+
+#[test]
+fn copies_survivor_telemetry_without_retaining_subject_state() {
+    let mut subject = UiTree::new();
+    let mut store = DataStore::new();
+    let initial =
+        "@fret(1)\nexport component Main() { frame &item(w: 20dp, h: 25dp); frame &old() }";
+    let mut mount = parse_blueprint(initial)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut subject, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let node = mount.named_node("item").unwrap();
+    let old = mount.named_node("old").unwrap();
+    let next = "@fret(1)\nexport component Main() { frame &item(w: 25dp, h: 25dp); frame &new() }";
+    patch_blueprint(
+        &mut subject,
+        &mut store,
+        &mut mount,
+        parse_blueprint(next).unwrap(),
+    )
+    .unwrap();
+    subject.layout(LayoutPass::new(ViewportMetrics::new([100.0, 100.0])));
+    let report = mount.reload_impact().unwrap();
+    let retained = report
+        .survivors
+        .iter()
+        .find(|entry| entry.previous == node)
+        .unwrap();
+    assert_eq!(retained.current, Some(node));
+    assert_eq!(retained.evidence.handle.as_deref(), Some("item"));
+    assert!(retained.current_site.is_some());
+    assert_eq!(retained.decision, ReloadDecision::Preserve);
+    assert!(
+        report
+            .survivors
+            .iter()
+            .any(|entry| entry.previous == old && entry.decision == ReloadDecision::Remove)
+    );
+    assert_eq!(report.entering, [mount.named_node("new").unwrap()]);
     let mut snapshot = InspectorSnapshot::new(3, Rect::new(0.0, 0.0, 100.0, 100.0));
-    let bounds = Rect::new(10.0, 10.0, 25.0, 25.0);
-    snapshot.record_survivors(mount.reload_impact().unwrap(), |current| {
-        (node == current).then_some(bounds)
+    let bounds = subject.bounds(node).unwrap();
+    snapshot.record_survivors(report, |current| {
+        (node == current).then(|| subject.bounds(current)).flatten()
     });
     drop((subject, store, mount));
 

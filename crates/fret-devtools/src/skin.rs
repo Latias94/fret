@@ -19,13 +19,13 @@ use crate::{DevToolsError, DevToolsView};
 const PANEL: &str = "devtools_panel";
 const ROW: &str = "devtools_element";
 const ELEMENTS: &str = "elements";
-const ELEMENT_ROWS: &str = "element-rows";
-const ACCESSIBILITY_DETAILS: &str = "accessibility-details";
-const CASCADE: &str = "cascade";
+const ELEMENT_ROWS: &str = "element_rows";
+const ACCESSIBILITY_DETAILS: &str = "accessibility_details";
+const STYLE: &str = "style";
 const STORE: &str = "store";
 const EVENTS: &str = "events";
 const PERF: &str = "perf";
-const PERF_PLOT: &str = "perf-plot";
+const PERF_PLOT: &str = "perf_plot";
 const ITEM: &str = "item";
 
 const fn one(name: &'static str) -> PartSpec {
@@ -38,22 +38,22 @@ const PANEL_PARTS: &[PartSpec] = &[
     PartSpec::optional(ACCESSIBILITY_DETAILS)
         .with_max_count(1)
         .with_placement(PartPlacement::DescendantOf(ELEMENTS)),
-    one(CASCADE),
+    one(STYLE),
     one(STORE),
     one(EVENTS),
     one(PERF),
     one(PERF_PLOT).with_placement(PartPlacement::DescendantOf(PERF)),
 ];
 
-pub(crate) const MARGIN_COLOR: &str = "margin-color";
-pub(crate) const BORDER_COLOR: &str = "box-border-color";
-pub(crate) const PADDING_COLOR: &str = "padding-color";
-pub(crate) const CONTENT_COLOR: &str = "content-color";
-pub(crate) const CLIP_COLOR: &str = "clip-color";
-pub(crate) const DIRTY_COLOR: &str = "dirty-color";
-pub(crate) const BATCH_COLOR: &str = "batch-color";
-pub(crate) const CPU_COLOR: &str = "cpu-color";
-pub(crate) const GPU_COLOR: &str = "gpu-color";
+pub(crate) const MARGIN_COLOR: &str = "margin_color";
+pub(crate) const BORDER_COLOR: &str = "box_border_color";
+pub(crate) const PADDING_COLOR: &str = "padding_color";
+pub(crate) const CONTENT_COLOR: &str = "content_color";
+pub(crate) const CLIP_COLOR: &str = "clip_color";
+pub(crate) const DIRTY_COLOR: &str = "dirty_color";
+pub(crate) const BATCH_COLOR: &str = "batch_color";
+pub(crate) const CPU_COLOR: &str = "cpu_color";
+pub(crate) const GPU_COLOR: &str = "gpu_color";
 
 const PALETTE: &[PropSpec] = &[
     PropSpec::new(MARGIN_COLOR, PropType::Color),
@@ -73,7 +73,7 @@ pub struct DevToolsParts {
     pub panel: NodeId,
     pub elements: NodeId,
     pub element_rows: NodeId,
-    pub cascade: NodeId,
+    pub style: NodeId,
     pub store: NodeId,
     pub events: NodeId,
     pub perf: NodeId,
@@ -96,7 +96,7 @@ impl DevToolsParts {
             panel,
             elements: part(ELEMENTS)?,
             element_rows: part(ELEMENT_ROWS)?,
-            cascade: part(CASCADE)?,
+            style: part(STYLE)?,
             store: part(STORE)?,
             events: part(EVENTS)?,
             perf: part(PERF)?,
@@ -122,7 +122,7 @@ impl DevToolsParts {
     pub fn pane(self, view: DevToolsView) -> NodeId {
         match view {
             DevToolsView::Elements => self.elements,
-            DevToolsView::Cascade => self.cascade,
+            DevToolsView::Style => self.style,
             DevToolsView::Store => self.store,
             DevToolsView::Events => self.events,
             DevToolsView::Perf => self.perf,
@@ -205,7 +205,7 @@ impl DevToolsSkin {
 pub(crate) struct Ports {
     pub elements: PathId,
     pub element_query: PathId,
-    pub cascade: PathId,
+    pub style: PathId,
     pub store: PathId,
     pub store_query: PathId,
     pub store_draft: PathId,
@@ -215,24 +215,32 @@ pub(crate) struct Ports {
 }
 
 impl Ports {
-    fn read(mount: &MountedBlueprint, store: &DataStore) -> Result<Self, DevToolsError> {
+    fn read(
+        mount: &MountedBlueprint,
+        store: &DataStore,
+        mounting: bool,
+    ) -> Result<Self, DevToolsError> {
         let path = |name, initial| {
             mount
-                .local_path(mount.root_instance(), name)
+                .state_path(None, name)
                 .filter(|&path| {
                     store
                         .inspect_path(path)
                         .is_some_and(|inspection| inspection.writable)
-                        && store
-                            .public_value(path)
-                            .is_some_and(|value| ValueKind::from(value) == initial)
+                        && store.public_value(path).is_some_and(|value| {
+                            let kind = ValueKind::from(value);
+                            kind == initial
+                                || !mounting
+                                    && initial == ValueKind::Null
+                                    && kind == ValueKind::Object
+                        })
                 })
                 .ok_or(DevToolsError::InvalidPort(name))
         };
         Ok(Self {
             elements: path("elements", ValueKind::Null)?,
             element_query: path("element_query", ValueKind::Str)?,
-            cascade: path("cascade", ValueKind::Null)?,
+            style: path("style", ValueKind::Null)?,
             store: path("store_model", ValueKind::Null)?,
             store_query: path("store_query", ValueKind::Str)?,
             store_draft: path("store_draft", ValueKind::Str)?,
@@ -245,7 +253,7 @@ impl Ports {
     pub fn model(&self, view: DevToolsView) -> PathId {
         match view {
             DevToolsView::Elements => self.elements,
-            DevToolsView::Cascade => self.cascade,
+            DevToolsView::Style => self.style,
             DevToolsView::Store => self.store,
             DevToolsView::Events => self.events,
             DevToolsView::Perf => self.perf,
@@ -289,7 +297,7 @@ impl Panel {
         let result = (|| {
             let parts = DevToolsParts::read(tree, &mount)?;
             let accessibility_details = part(tree, &mount, parts.panel, ACCESSIBILITY_DETAILS)?;
-            let ports = Ports::read(&mount, store)?;
+            let ports = Ports::read(&mount, store, true)?;
             let root = mount.root();
             tree.node_mut(root)?
                 .set_semantics(Some(SemanticsNode::default().with(|semantics| {
@@ -330,6 +338,9 @@ impl Panel {
             self.accessibility_details =
                 part(tree, &self.mount, self.parts.panel, ACCESSIBILITY_DETAILS)?;
         }
+        if self.mount.state_path(None, "view") != Some(self.ports.view) {
+            self.ports = Ports::read(&self.mount, store, false)?;
+        }
         Ok(())
     }
 
@@ -343,20 +354,11 @@ impl Panel {
         let _ = store.set(self.ports.view, view.name().into());
     }
 
-    pub fn tint(&self, store: &DataStore, property: &str) -> Option<Color> {
-        if self
-            .mount
-            .read_binding(self.parts.panel, property)
-            .is_some_and(|binding| {
-                binding
-                    .dependencies()
-                    .any(|path| store.is_diagnostic_redacted(path))
-            })
-        {
-            return None;
-        }
+    pub fn tint(&self, tree: &UiTree, store: &DataStore, property: &str) -> Option<Color> {
         self.mount
-            .active_prop(store, self.parts.panel, property)?
+            .style_trace(tree, store, self.parts.panel)?
+            .find(|(name, ..)| *name == property)?
+            .1?
             .as_color()
     }
 }

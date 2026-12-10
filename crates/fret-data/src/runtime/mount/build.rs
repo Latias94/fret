@@ -33,13 +33,24 @@ struct Build<'a> {
     mount: &'a mut MountedBundle,
     tree: &'a mut UiTree,
     store: &'a DataStore,
-    defaults: BTreeMap<(u32, u16), Arc<NodeDefaults>>,
+    defaults: BTreeMap<(u32, u16, Option<&'static str>), Arc<NodeDefaults>>,
     input_roles: &'a [(SmolStr, fret_core::SeatId)],
     structural_dags: Vec<(usize, u32)>,
     loop_dags: Vec<(usize, u32)>,
     loop_sites: BTreeMap<(u64, u64, u64), u32>,
     ports: BTreeMap<(usize, u16), super::ports::Read>,
     public_parts: BTreeMap<(usize, u32), SmallVec<[usize; 1]>>,
+    prior_state: Option<super::reload::PriorState<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LoopInputs {
+    #[cfg(feature = "source")]
+    pub(super) row_key: Option<(u32, u64)>,
+    pub(super) parent: usize,
+    pub(super) source: Option<u32>,
+    pub(super) item: Option<u16>,
+    pub(super) index: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +71,7 @@ struct Site {
     providers: SmallVec<[Provider; 4]>,
     projection: Option<(u64, Option<usize>)>,
     keyed_row: bool,
+    controller: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +95,12 @@ impl MountedBundle {
         entry: u16,
         parameters: &[(&str, UiValue)],
         input_roles: &[(SmolStr, fret_core::SeatId)],
+        previous: Option<&MountedBundle>,
     ) -> Result<(), BundleError> {
+        let prior_state = previous.map(super::reload::PriorState::new);
+        if let Some(prior) = &prior_state {
+            prior.seed_globals(self, store);
+        }
         self.refresh_globals(tree, store, true);
         let root = self.root;
         let mut build = Build {
@@ -97,6 +114,7 @@ impl MountedBundle {
             loop_sites: BTreeMap::new(),
             ports: BTreeMap::new(),
             public_parts: BTreeMap::new(),
+            prior_state,
         };
         let instance = build.instance(entry, None, None, parameters)?;
         build.walk(
@@ -111,75 +129,167 @@ impl MountedBundle {
                 providers: SmallVec::new(),
                 projection: None,
                 keyed_row: false,
+                controller: build.controller(entry),
             },
         )?;
+        build.validate_parts()?;
+        build.mount.port_schedule =
+            super::ports::Schedule::build(build.mount, std::mem::take(&mut build.ports))?;
         let loop_dags = std::mem::take(&mut build.loop_dags);
-        let loop_paths = build.paths_for(loop_dags);
-        build.mount.loop_revisions = loop_paths
-            .iter()
-            .map(|&path| (path, store.revision(path)))
-            .collect();
+        let loops = build.reads_for(loop_dags);
         let structural_dags = std::mem::take(&mut build.structural_dags);
-        let mut structural_paths = build.paths_for(structural_dags);
-        structural_paths.extend(loop_paths);
-        build.mount.structural_paths = structural_paths;
-        build.mount.port_schedule = super::ports::Schedule::build(build.mount, build.ports)?;
+        let structural = build.reads_for(structural_dags);
+        build
+            .mount
+            .structural_reads
+            .extend(structural.into_iter().map(|read| (read, false)));
+        build
+            .mount
+            .structural_reads
+            .extend(loops.into_iter().map(|read| (read, true)));
         build.mount.nodes.shrink_to_fit();
         Ok(())
     }
 }
 
 impl Build<'_> {
-    fn paths_for(&self, mut pending: Vec<(usize, u32)>) -> BTreeSet<crate::PathId> {
-        let mut paths = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        while let Some((instance, id)) = pending.pop() {
-            if !visited.insert((instance, id)) {
-                continue;
+    fn validate_parts(&mut self) -> Result<(), BundleError> {
+        use crate::schema::{ControlAttachError, ControlAttachErrorKind, PartPlacement};
+
+        let mut boundaries = Vec::<Option<usize>>::with_capacity(self.mount.nodes.len());
+        let mut parts = BTreeMap::<(usize, &str), SmallVec<[usize; 1]>>::new();
+        let mut controls = Vec::new();
+        for (index, node) in self.mount.nodes.iter().enumerate() {
+            let boundary = node.parent.and_then(|parent| boundaries[parent]);
+            if let Some(key) = boundary.zip(node.part_name.as_deref()) {
+                parts.entry(key).or_default().push(index);
             }
-            let Some(dag) = self.mount.bundle.dag(id) else {
-                continue;
-            };
-            let frame = &self.mount.instances[instance];
-            for source in dag.sources() {
-                match source.opcode {
-                    OP_LOAD_EXTERN => {
-                        if let Some(external) = self.mount.bus.externs.get(&source.a) {
-                            paths.insert(external.path);
+            let spec = crate::schema::registered_tag(&self.mount.tags, &node.tag)
+                .filter(|spec| spec.is_part_boundary());
+            if let Some(spec) = spec {
+                controls.push((index, spec));
+            }
+            boundaries.push(spec.map(|_| index).or(boundary));
+        }
+        for (root, spec) in controls {
+            for part in spec.parts() {
+                let nodes = parts
+                    .get(&(root, part.name))
+                    .map_or(&[][..], |nodes| nodes.as_slice());
+                let error = |kind| {
+                    BundleError::ControlPart(ControlAttachError {
+                        tag: spec.tag,
+                        part: part.name,
+                        kind,
+                        span: Default::default(),
+                    })
+                };
+                let minimum = if part
+                    .required_when
+                    .is_none_or(|name| parts.contains_key(&(root, name)))
+                {
+                    part.min_count
+                } else {
+                    0
+                };
+                if nodes.len() < minimum {
+                    return Err(error(ControlAttachErrorKind::Missing {
+                        minimum,
+                        actual: nodes.len(),
+                    }));
+                }
+                if let Some(maximum) = part.max_count
+                    && nodes.len() > maximum
+                {
+                    let actual = nodes
+                        .iter()
+                        .filter(|&&index| {
+                            let gates = &self.mount.nodes[index].gates;
+                            // The controller can be hidden by its caller. Its own anatomy still applies.
+                            let outer = self.mount.nodes[root].gates.len().min(gates.len());
+                            style::gates_pass(
+                                self.mount,
+                                &gates[outer..],
+                                self.store,
+                                self.tree,
+                                index,
+                            )
+                        })
+                        .count();
+                    if actual > maximum {
+                        return Err(error(ControlAttachErrorKind::Duplicate { maximum, actual }));
+                    }
+                }
+                for &index in nodes {
+                    let parent = self.mount.nodes[index].parent.ok_or(rom::INVALID)?;
+                    let parent_is = |index: usize, name| {
+                        self.mount.nodes[index].part_name.as_deref() == Some(name)
+                    };
+                    let placed = match part.placement {
+                        PartPlacement::Descendant => true,
+                        PartPlacement::DirectChild => parent == root,
+                        PartPlacement::DirectChildOrChildOf(name) => {
+                            parent == root
+                                || self.mount.nodes[parent].parent == Some(root)
+                                    && parent_is(parent, name)
                         }
+                        PartPlacement::DescendantOf(name) => {
+                            std::iter::successors(Some(parent), |&index| {
+                                self.mount.nodes[index].parent
+                            })
+                            .take_while(|&index| index != root)
+                            .any(|index| parent_is(index, name))
+                        }
+                    };
+                    if !placed {
+                        return Err(error(ControlAttachErrorKind::Misplaced(part.placement)));
                     }
-                    OP_LOAD_PARAM => pending.extend(
-                        frame
-                            .actuals
-                            .iter()
-                            .filter(|(_, slot, _)| *slot == source.a)
-                            .map(|(caller, _, binding)| (*caller, binding.dag)),
-                    ),
-                    OP_LOAD_STATE | OP_LOAD_CONTEXT => {
-                        pending.extend(frame.live_bindings.iter().filter_map(
-                            |binding| match binding {
-                                LiveBinding::Value(binding)
-                                    if source.opcode == OP_LOAD_STATE
-                                        && binding.slot == Some(source.a) =>
-                                {
-                                    Some((instance, binding.dag))
-                                }
-                                LiveBinding::Context {
-                                    slot,
-                                    source: origin,
-                                    binding,
-                                } if source.opcode == OP_LOAD_CONTEXT && *slot == source.a => {
-                                    Some((*origin, binding.dag))
-                                }
-                                _ => None,
-                            },
-                        ))
-                    }
-                    _ => (),
                 }
             }
         }
-        paths
+        Ok(())
+    }
+
+    fn controller(&self, owner: u16) -> Option<&'static str> {
+        let (_, wraps) = self
+            .mount
+            .rom
+            .owners
+            .get(&owner)?
+            .children(0)
+            .find(|(_, record)| record.tag == rom::WRAPS)?;
+        let name = self
+            .mount
+            .bundle
+            .string(wraps.symbol)?
+            .strip_prefix("headless::")?;
+        self.mount
+            .tags
+            .iter()
+            .find(|spec| {
+                // The primitive `button` and the registered headless Button have distinct tags.
+                let tag = match spec.tag {
+                    "base_button" => "button",
+                    tag => tag,
+                };
+                tag.bytes()
+                    .filter(|&byte| byte != b'_')
+                    .eq(name.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
+            .map(|spec| spec.tag)
+    }
+
+    fn reads_for(&self, pending: Vec<(usize, u32)>) -> BTreeSet<WriteTarget> {
+        self.mount
+            .walk_property_reads(
+                &mut pending
+                    .into_iter()
+                    .map(|(instance, dag)| (Some(instance), dag))
+                    .collect(),
+            )
+            .targets
+            .into_iter()
+            .collect()
     }
 
     fn instance(
@@ -223,6 +333,7 @@ impl Build<'_> {
         self.mount.instances.push(Instance {
             owner,
             identity,
+            state_scope: id,
             caller,
             theme_parent,
             ..Instance::default()
@@ -264,7 +375,16 @@ impl Build<'_> {
                 }
                 let inputs =
                     style::Inputs::app(self.mount, self.store, Some(id), theme_parent, None);
-                style::owned(&self.mount.bundle, default, &inputs, self.tree)
+                let previous = (mode != 0)
+                    .then(|| {
+                        self.prior_state
+                            .as_ref()?
+                            .backing_value(self.mount, self.store, id, slot)
+                    })
+                    .flatten();
+                previous
+                    .cloned()
+                    .or_else(|| style::owned(&self.mount.bundle, default, &inputs, self.tree))
             } else {
                 None
             };
@@ -301,6 +421,17 @@ impl Build<'_> {
             rom::STATE | rom::LET | rom::COMPUTED | rom::OUT | rom::PURE_ALIAS => {
                 let bindings: SmallVec<[_; 1]> = owner.refs(record).collect();
                 for binding in bindings {
+                    if tag == rom::STATE
+                        && let Some(slot) = binding.slot
+                        && let Some(value) = self.prior_state.as_ref().and_then(|prior| {
+                            prior.component_value(self.mount, self.store, site.instance, slot)
+                        })
+                    {
+                        self.mount.instances[site.instance]
+                            .values
+                            .insert(slot, value.clone());
+                        continue;
+                    }
                     let live = LiveBinding::Value(binding);
                     self.evaluate_live(site.instance, live);
                     if tag != rom::STATE {
@@ -558,9 +689,11 @@ impl Build<'_> {
                         let mut frame = Instance {
                             owner: original.owner,
                             identity,
+                            state_scope: original.state_scope,
                             caller: original.caller,
                             theme_parent: original.theme_parent,
                             parameters: original.parameters.clone(),
+                            loop_inputs: original.loop_inputs,
                             values: original.values.clone(),
                             contexts: original.contexts.clone(),
                             provided: original.provided.clone(),
@@ -661,6 +794,7 @@ impl Build<'_> {
                     instance,
                     caller: Some(caller),
                     projection: None,
+                    controller: self.controller(callee).or(site.controller),
                     ..site.clone()
                 },
             )?;
@@ -695,6 +829,7 @@ impl Build<'_> {
         }
         let bundle = self.mount.bundle.clone();
         let symbol = bundle.string(record.symbol).ok_or(rom::INVALID)?;
+        let tag = site.controller.unwrap_or(symbol);
         let mut identity = site_identity(
             &self.mount.bundle,
             self.mount.instances[site.instance].identity,
@@ -704,7 +839,7 @@ impl Build<'_> {
         if let Some((projection, _)) = site.projection {
             identity = scoped_identity(identity, projection);
         }
-        let defaults_key = (record.symbol, record.flags);
+        let defaults_key = (record.symbol, record.flags, site.controller);
         let secret = record.flags & rom::NODE_SECRET != 0;
         let authored_part = owner.children(index).find_map(|(_, part)| {
             if part.tag != rom::PART {
@@ -712,7 +847,11 @@ impl Build<'_> {
             }
             Some((self.mount.bundle.string(part.symbol)?, part.flags))
         });
-        let part_name = authored_part.map(|(name, _)| SmolStr::new(name));
+        // A wrapper's root export belongs to its own skin. Only the caller or
+        // a slot can assign that root a behavioral part in an enclosing control.
+        let part_name = authored_part
+            .filter(|_| site.controller.is_none())
+            .map(|(name, _)| SmolStr::new(name));
         let part = authored_part
             .filter(|(_, flags)| *flags == 1)
             .and_then(|(part, _)| {
@@ -726,15 +865,15 @@ impl Build<'_> {
         let actuals = self.projected_actuals(owner, index, site.instance);
         for (instance, actual) in actuals {
             if let Some(name) = bundle.string(actual.value.name) {
-                let property = crate::schema::canonical_property(symbol, name);
-                writebacks.retain(|(key, _)| key != property);
+                let property = style::property_key(tag, name);
+                writebacks.retain(|(key, _)| key != &property);
                 props.retain(|previous: &super::Property| {
-                    bundle.string(previous.binding.name).is_none_or(|name| {
-                        crate::schema::canonical_property(symbol, name) != property
-                    })
+                    bundle
+                        .string(previous.binding.name)
+                        .is_none_or(|name| style::property_key(tag, name) != property)
                 });
                 if let Some(binding) = self.write_channel(instance, actual) {
-                    writebacks.push((SmolStr::new(property), binding));
+                    writebacks.push((property, binding));
                 }
             }
             props.push(super::Property {
@@ -775,7 +914,7 @@ impl Build<'_> {
         }
         let event_body =
             body.filter(|&body| owner.children(body).any(|(_, item)| item.tag == rom::ON));
-        let tag = SmolStr::new(symbol);
+        let tag = SmolStr::new(tag);
         let spec = crate::schema::registered_tag(&self.mount.tags, &tag);
         let host_container = tag == "host_slot" || spec.is_some();
         let node_record = u32::try_from(index).map_err(|_| QUOTA)?;
@@ -826,7 +965,7 @@ impl Build<'_> {
             .any(|p| self.mount.bundle.string(p.binding.name) == Some("@theme:apply"));
         let visual_sources = style::visual_sources(&self.mount.bundle, &props);
         let defaults = self.defaults.entry(defaults_key).or_insert_with(|| {
-            let (mut kind, mut style) = style::primitive(&tag, defaults_key.1);
+            let (mut kind, mut style) = style::primitive(symbol, defaults_key.1);
             let spec = spec.or_else(|| crate::schema::builtin_tag(&tag));
             let mut semantics = spec.and_then(|spec| spec.bundle_defaults(&mut kind, &mut style));
             if secret {
@@ -841,6 +980,7 @@ impl Build<'_> {
                 kind,
                 style,
                 semantics,
+                editor: style::text_editor_config(symbol),
             })
         });
         let node = self
@@ -935,6 +1075,7 @@ impl Build<'_> {
             exiting: false,
             transform: false,
             gradient: false,
+            material: false,
             motion: None,
         });
         if theme_scope.is_some() {
@@ -953,6 +1094,7 @@ impl Build<'_> {
                     parent_node: node,
                     gates: site.gates.clone(),
                     projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
+                    controller: None,
                     ..site.clone()
                 },
             )?;
@@ -972,7 +1114,7 @@ impl Build<'_> {
         let records: SmallVec<[_; 4]> = owner
             .children(call)
             .flat_map(|(index, item)| {
-                let direct = (item.tag == rom::PART && item.flags == 1).then_some((index, item));
+                let direct = (item.tag == rom::PART).then_some((index, item));
                 direct
                     .into_iter()
                     .chain(owner.children(index).filter(move |(_, child)| {
@@ -1021,6 +1163,15 @@ impl Build<'_> {
                             record: index,
                             theme_parent: site.parent,
                         });
+                }
+            } else if record.tag == rom::PART && record.flags == 0 {
+                let name = self
+                    .mount
+                    .bundle
+                    .string(record.symbol)
+                    .ok_or(rom::INVALID)?;
+                for endpoint in endpoints {
+                    self.mount.nodes[endpoint].part_name = Some(SmolStr::new(name));
                 }
             } else {
                 self.public_parts
@@ -1117,7 +1268,10 @@ impl Build<'_> {
                 }
             }
             OP_LOAD_STATE => WriteChannel {
-                target: WriteTarget::State { instance, slot },
+                target: WriteTarget::State {
+                    instance: self.mount.instances.get(instance)?.state_scope,
+                    slot,
+                },
                 commit: CommitPolicy::Change,
                 fields: SmallVec::new(),
             },
@@ -1376,9 +1530,18 @@ impl Build<'_> {
             }
             self.mount.instances.push(Instance {
                 owner: outer.owner,
+                state_scope: outer.state_scope,
                 caller: outer.caller,
                 theme_parent: site.parent,
                 parameters,
+                loop_inputs: Some(LoopInputs {
+                    #[cfg(feature = "source")]
+                    row_key: None,
+                    parent: site.instance,
+                    source: (!virtualized).then_some(source),
+                    item: item_slot,
+                    index: index_slot,
+                }),
                 values: outer.values.clone(),
                 contexts: outer.contexts.clone(),
                 provided: outer.provided.clone(),
@@ -1394,7 +1557,13 @@ impl Build<'_> {
                 match style::owned_dag(&bundle, key, &input, self.tree) {
                     Some(UiValue::Str(value)) => blake3_64(value.as_bytes()),
                     Some(UiValue::I64(value)) => blake3_64(&value.to_le_bytes()),
-                    Some(UiValue::U64(value)) => blake3_64(&value.to_le_bytes()),
+                    Some(UiValue::U64(value)) => {
+                        #[cfg(feature = "source")]
+                        if let Some(inputs) = &mut self.mount.instances[id].loop_inputs {
+                            inputs.row_key = Some((key, value));
+                        }
+                        blake3_64(&value.to_le_bytes())
+                    }
                     _ => ordinal as u64,
                 }
             };
@@ -1466,26 +1635,18 @@ impl Build<'_> {
             })
             .ok_or(rom::INVALID)?;
         let bindings: SmallVec<[Binding; 8]> = owner.directive_bindings(directive).collect();
+        self.mount.virtual_revisions.insert(
+            SmolStr::new(adapter),
+            self.mount
+                .virtual_adapters
+                .get(adapter)
+                .map(super::adapter_revision),
+        );
         let binding = |name| {
             bindings
                 .iter()
                 .find(|value| bundle.string(value.name) == Some(name))
         };
-        if let Some(when) = binding("@virtual:when") {
-            self.loop_dags.push((site.instance, when.dag));
-            let input = style::Inputs::app(
-                self.mount,
-                self.store,
-                Some(site.instance),
-                site.parent,
-                None,
-            );
-            let visible =
-                style::owned(&bundle, *when, &input, self.tree).and_then(|value| value.as_bool());
-            if visible != Some(true) {
-                return Ok(None);
-            }
-        }
         let integer = |name, default| -> Result<usize, BundleError> {
             let Some(binding) = binding(name) else {
                 return Ok(default);
@@ -1503,11 +1664,6 @@ impl Build<'_> {
         if !(1..=MAX_MOUNT_NODES).contains(&capacity) {
             return Err(QUOTA.into());
         }
-        let snapshot = self
-            .mount
-            .virtual_adapters
-            .get(adapter)
-            .ok_or_else(|| super::mount_error("E410", "virtual adapter snapshot is missing"))?;
         let budget = WindowBudget {
             rows: integer("@virtual:rows", capacity)?,
             columns: binding("@virtual:cols")
@@ -1518,6 +1674,34 @@ impl Build<'_> {
             frozen_columns: integer("@virtual:frozen_cols", 0)?,
             overscan: integer("@virtual:overscan", 0)?,
         };
+        #[cfg(feature = "source")]
+        if let Some(parent) = site.parent {
+            self.mount
+                .virtual_budgets
+                .entry(parent)
+                .or_default()
+                .insert(adapter.into(), budget);
+        }
+        if let Some(when) = binding("@virtual:when") {
+            self.loop_dags.push((site.instance, when.dag));
+            let input = style::Inputs::app(
+                self.mount,
+                self.store,
+                Some(site.instance),
+                site.parent,
+                None,
+            );
+            let visible =
+                style::owned(&bundle, *when, &input, self.tree).and_then(|value| value.as_bool());
+            if visible != Some(true) {
+                return Ok(None);
+            }
+        }
+        let snapshot = self
+            .mount
+            .virtual_adapters
+            .get(adapter)
+            .ok_or_else(|| super::mount_error("E410", "virtual adapter snapshot is missing"))?;
         let admitted = VirtualAdmission::default()
             .admit(adapter, snapshot, budget)
             .map_err(|_| super::mount_error("E307", "virtual adapter window exceeds its budget"))?;
@@ -1543,9 +1727,6 @@ impl Build<'_> {
                 ));
             }
         }
-        self.mount
-            .virtual_revisions
-            .insert(SmolStr::new(adapter), super::adapter_revision(snapshot));
         Ok(Some((snapshot.clone(), admitted)))
     }
 
@@ -1803,7 +1984,7 @@ fn parameter_records(owner: &Owner) -> impl Iterator<Item = (usize, &rom::Record
 
 type Parameter<'a> = (u16, &'a str, Option<Binding>, u16);
 
-fn parameters<'a>(
+pub(super) fn parameters<'a>(
     bundle: &'a FretBundle,
     owner: &Owner,
 ) -> Result<Vec<Parameter<'a>>, BundleError> {

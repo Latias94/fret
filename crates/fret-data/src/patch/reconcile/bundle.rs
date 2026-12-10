@@ -1,8 +1,199 @@
 use super::*;
-use crate::runtime::{BundleError, BundleMountOptions, FretBundle, MountedBundle};
-use fret_loader::{EntryPortDesc, EntryPortKind, blake3_64};
+use crate::blueprint::{SourceSnapshot, source_compile};
+use crate::runtime::{BundleError, BundleMountOptions, FretBundle, mount::PreparedReload};
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
+use fret_loader::{EntryPortDesc, EntryPortKind, NominalTypeKind, blake3_64};
+use std::collections::BTreeMap;
+
+impl UiBlueprint {
+    /// Compiles a v1 App and its package dependencies from host-supplied files.
+    /// Retains module source spans for the mounted inspector.
+    pub fn from_package_files(
+        package_root: &str,
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Result<Self> {
+        let mut fs = MemoryPackageFs::new();
+        let mut blueprint = Self::default();
+        let mut sources = BTreeMap::new();
+        for (path, bytes) in files {
+            if path.ends_with(".fret")
+                && let Ok(source) = std::str::from_utf8(&bytes)
+            {
+                let file_id = blueprint.source_snapshots.len() as u32;
+                let snapshot = Arc::new(SourceSnapshot::anonymous(source));
+                sources.insert(path.clone(), file_id);
+                blueprint.source_snapshots.push(snapshot);
+            }
+            fs.insert_bytes(path, bytes);
+        }
+        let output = compile_package(&fs, package_root, None, &CompileOptions::default());
+        let mut compilation = source_compile::finish_compilation(output, |path| {
+            let file = *sources.get(path)?;
+            Some((file, blueprint.source_snapshots.get(file as usize)?))
+        })?;
+        for (index, snapshot) in blueprint.source_snapshots.iter().enumerate() {
+            blueprint
+                .declarations
+                .extend(source_compile::source_metadata(
+                    snapshot,
+                    index as u32,
+                    Default::default(),
+                )?);
+        }
+        compilation.declarations = blueprint.declarations.as_slice().into();
+        blueprint.compilation = Some(Arc::new(compilation));
+        Ok(blueprint)
+    }
+}
+
+impl CompiledModule {
+    /// Returns the verified v1 image associated with a source-backed module.
+    pub fn fretb_bytes(&self) -> Option<&[u8]> {
+        Some(&self.source.compilation.as_ref()?.bytes)
+    }
+
+    /// Resolves public host keys, read-only flags, and exact types from the verified App bus.
+    pub fn public_bundle_externs(&self) -> Result<Vec<(&str, bool, u16)>> {
+        let Some(bundle) = self.bundle() else {
+            return Ok(Vec::new());
+        };
+        let names: BTreeMap<_, _> = self
+            .source
+            .declarations("extern")
+            .filter_map(|node| node.name().ok())
+            .map(|name| (blake3_64(name.as_bytes()), name))
+            .collect();
+        let externs = bundle
+            .public_extern_types()
+            .map_err(|error| invalid(Span::default(), error.to_string()))?;
+        Ok(externs
+            .into_iter()
+            .filter_map(|(record, ty)| {
+                let name = *names.get(&record.key_hash)?;
+                Some((
+                    name,
+                    record.flags & fret_loader::EXTERN_FLAG_READONLY != 0,
+                    ty,
+                ))
+            })
+            .collect())
+    }
+
+    /// Returns the bundle-local type of a named action payload.
+    pub fn bundle_action_type(&self, name: &str) -> Option<u16> {
+        self.source
+            .compilation
+            .as_ref()?
+            .host_types
+            .actions
+            .get(name)
+            .copied()
+    }
+
+    /// Looks up the public, source-linked shape of a host bus type.
+    pub fn bundle_host_type(&self, ty: u16) -> Option<HostTypeView<'_>> {
+        use fret_loader::*;
+
+        if self.bundle()?.taint(ty)? != TAINT_PUBLIC {
+            return None;
+        }
+        let base = ty & !NULLABLE_TYPE_BIT;
+        let scalar = match base {
+            TY_BOOL_ID => Some(crate::ValueKind::Bool),
+            TY_INT_ID => Some(crate::ValueKind::I64),
+            TY_U64_ID => Some(crate::ValueKind::U64),
+            TY_NUMBER_ID | TY_RATIO_ID | TY_RATIO_SCALE_ID | TY_ANGLE_ID | TY_DURATION_ID => {
+                Some(crate::ValueKind::F64)
+            }
+            TY_STRING_ID => Some(crate::ValueKind::Str),
+            _ => None,
+        };
+        Some(HostTypeView {
+            nonnull: (ty != base).then_some(base),
+            scalar,
+            nominal: self
+                .source
+                .compilation
+                .as_ref()?
+                .host_types
+                .nominal
+                .get(&base),
+        })
+    }
+}
+
+type HostMembers = [(String, Option<u16>)];
+
+/// Source names and public ABI shape of a type used by a preview host.
+#[derive(Debug)]
+pub struct HostTypeView<'a> {
+    /// The underlying type ID when the input admits null.
+    pub nonnull: Option<u16>,
+    /// Storage kind for the scalar types supported by the host editor.
+    pub scalar: Option<crate::ValueKind>,
+    nominal: Option<&'a fret_compiler::HostType>,
+}
+
+impl HostTypeView<'_> {
+    /// Returns the enum name and cases in ABI tag order.
+    pub fn cases(&self) -> Option<(&str, &HostMembers)> {
+        let ty = self.nominal.filter(|ty| ty.kind == NominalTypeKind::Enum)?;
+        Some((&ty.name, &ty.members))
+    }
+
+    /// Returns the fields and whether they form an anonymous named payload.
+    pub fn fields(&self) -> Option<(&HostMembers, bool)> {
+        let ty = self
+            .nominal
+            .filter(|ty| ty.kind == NominalTypeKind::Struct)?;
+        Some((&ty.members, ty.name.is_empty()))
+    }
+
+    /// Returns the homogeneous element type of a list.
+    pub fn element(&self) -> Option<u16> {
+        let ty = self.nominal.filter(|ty| ty.kind == NominalTypeKind::List)?;
+        ty.members.first()?.1
+    }
+}
 
 impl MountedBlueprint {
+    pub(super) fn apply_bundle(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        replacement: Option<Arc<CompiledModule>>,
+        reset: bool,
+    ) -> Checked<FlushStats> {
+        self.ensure_root(tree)?;
+        let mut publication = store.begin_publication();
+        let prepared = publication.prepare_mount(self.token, |store| {
+            let derived = store.settle_on(None, Some(tree))?;
+            let bundle = self.prepare_bundle_update(tree, store, replacement.as_deref(), reset)?;
+            Ok((bundle, derived))
+        });
+        let ((prepared, derived), _) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                publication.reject_publication(tree);
+                return Err(error);
+            }
+        };
+        publication.start_atomic_publish([]);
+        let result = tree.defer_observer_invalidations(|tree| {
+            publication.sync_tree_language(tree);
+            if reset {
+                publication.cancel_mount_edits(tree, |node| self.bundle_nodes.contains(&node));
+            }
+            let stats = self.flush_changes(tree, &mut publication, derived);
+            let result = self.publish_bundle_update(tree, &mut publication, replacement, prepared);
+            publication.settle_focus_requests(tree, Some(tree.interaction_root(self.root)));
+            result.map(|()| stats)
+        });
+        publication.finish_publication(tree);
+        tree.flush_observer_invalidations();
+        result
+    }
+
     pub(super) fn mount_bundle(
         &mut self,
         bundle: &FretBundle,
@@ -10,7 +201,11 @@ impl MountedBlueprint {
         tree: &mut UiTree,
         store: &mut DataStore,
     ) -> Result<()> {
-        let InitialMount { environment, input } = initial;
+        let InitialMount {
+            environment,
+            input,
+            materials,
+        } = initial;
         let environment =
             environment.or_else(|| store.surface_environment(self.tree, self.surface));
         let roles = input
@@ -29,6 +224,7 @@ impl MountedBlueprint {
                     input_roles: roles,
                     presentation_seat: seat,
                     virtual_adapters: Some(&self.virtual_adapters),
+                    materials: &materials,
                     capture_properties,
                     ..Default::default()
                 },
@@ -66,73 +262,67 @@ impl MountedBlueprint {
         mounted.map_err(Into::into)
     }
 
-    pub(super) fn reload_bundle(
-        &mut self,
+    pub(super) fn prepare_bundle_update(
+        &self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        replacement: &CompiledModule,
-    ) -> Checked<()> {
-        let same_image = self
-            .program
-            .source
-            .compilation
-            .as_ref()
-            .zip(replacement.source.compilation.as_ref())
-            .is_some_and(|(prior, next)| prior.bytes == next.bytes);
-        if same_image {
-            if let Some(mount) = &self.mounted_bundle {
-                mount.retire_positional_drags(tree);
-            }
-            return Ok(());
-        }
-
+        replacement: Option<&CompiledModule>,
+        reset: bool,
+    ) -> Checked<Option<Box<PreparedReload>>> {
         let surface = store
             .mount_presentation_surface(self.token)
             .unwrap_or(self.surface);
         let environment = store.surface_environment(self.tree, surface);
-        let roles = store.mount_input_roles(self.token);
-        let seat = store.mount_presentation_seat(self.token);
-        let capture_properties = store
-            .mount_changes(self.token)
-            .is_some_and(|changes| changes.track_changes);
-        let mount = self.mounted_bundle.as_mut().expect("mounted bundle");
-        let bundle = replacement
-            .bundle
-            .as_ref()
-            .expect("admitted replacement bundle");
-        tree.defer_observer_invalidations(|tree| {
+        let mount = self.mounted_bundle.as_ref().expect("mounted bundle");
+        let replacement = replacement.filter(|replacement| {
+            self.program
+                .source
+                .compilation
+                .as_ref()
+                .zip(replacement.source.compilation.as_ref())
+                .is_none_or(|(prior, next)| prior.bytes != next.bytes)
+        });
+        if let Some(replacement) = replacement {
+            let roles = store.mount_input_roles(self.token);
+            let materials: Vec<_> = mount.material_bindings().cloned().collect();
+            let bundle = replacement
+                .bundle
+                .as_ref()
+                .expect("admitted replacement bundle");
             with_options(
                 replacement,
                 store,
                 BundleMountOptions {
                     environment,
                     input_roles: &roles,
-                    presentation_seat: seat,
+                    presentation_seat: store.mount_presentation_seat(self.token),
                     virtual_adapters: Some(&self.virtual_adapters),
-                    capture_properties,
+                    materials: &materials,
+                    capture_properties: store
+                        .mount_changes(self.token)
+                        .is_some_and(|changes| changes.track_changes),
                     ..Default::default()
                 },
                 |store, options| {
-                    mount.reload(bundle, &self.template, tree, store, options)?;
-                    mount.bind_event_input(tree, store, self.token);
-                    Ok::<_, BundleError>(())
+                    mount.prepare_replacement(bundle, &self.template, tree, store, options)
                 },
             )
-        })
-        .map_err(|error| self.bundle_runtime_error(&replacement.source, &error))?;
-        store.watch(
-            self.token,
-            self.mounted_bundle
-                .as_ref()
-                .into_iter()
-                .flat_map(MountedBundle::structural_paths)
-                .collect(),
-        );
-        self.bundle_projection_error = None;
-        self.prune_bundle_nodes(tree, store);
-        self.track_bundle_nodes(store);
-        self.record_bundle_updates(store);
-        Ok(())
+            .map(Some)
+            .map_err(|error| {
+                self.bundle_runtime_error(&replacement.source, &error)
+                    .into()
+            })
+        } else {
+            mount
+                .prepare_structure(
+                    tree,
+                    store,
+                    self.virtual_dirty.then_some(&self.virtual_adapters),
+                    environment,
+                    reset,
+                )
+                .map_err(|error| self.bundle_runtime_error(self.source(), &error).into())
+        }
     }
 
     fn track_bundle_nodes(&mut self, store: &mut DataStore) {
@@ -161,11 +351,16 @@ impl MountedBlueprint {
         });
     }
 
-    fn record_bundle_updates(&mut self, store: &mut DataStore) {
+    pub(super) fn record_bundle_updates(&mut self, store: &mut DataStore) {
         let mount = self.mounted_bundle.as_mut().expect("mounted bundle");
         let changes = store.mount_changes_mut(self.token);
         for id in std::mem::take(&mut mount.changed_properties) {
             changes.changed(id);
+        }
+        for id in std::mem::take(&mut mount.changed_parts) {
+            if changes.track_changes && changes.pending.get(&id) != Some(&Change::Spawned) {
+                changes.parts_changed.insert(id);
+            }
         }
         for id in std::mem::take(&mut mount.reset_sessions) {
             if changes.track_changes && changes.pending.get(&id) != Some(&Change::Spawned) {
@@ -207,36 +402,100 @@ impl MountedBlueprint {
         self.mounted_bundle.as_ref()?.action(desc.action_id)
     }
 
-    pub(super) fn refresh_bundle(&mut self, tree: &mut UiTree, store: &mut DataStore) {
-        if let Some(mount) = &mut self.mounted_bundle {
-            let generation = mount.structure_generation();
-            if self.virtual_dirty {
-                mount.update_virtual_adapters(&self.virtual_adapters);
-                self.virtual_dirty = false;
-            }
-            mount.update_input_seats(
-                tree,
-                store.mount_presentation_seat_stamp(self.token),
-                store.mount_input_role_stamps(self.token),
-            );
-            let surface = store
-                .mount_presentation_surface(self.token)
-                .unwrap_or(self.surface);
-            if let Some(environment) = store.surface_environment(self.tree, surface) {
-                mount.set_surface_environment(environment);
-            }
-            self.bundle_projection_error = mount.flush(tree, store).err();
-            let changed = generation != mount.structure_generation();
-            if changed {
-                mount.bind_event_input(tree, store, self.token);
-                store.watch(self.token, mount.structural_paths().collect());
-            }
-            self.prune_bundle_nodes(tree, store);
-            if changed {
-                self.track_bundle_nodes(store);
-            }
-            self.record_bundle_updates(store);
+    pub(super) fn publish_bundle_update(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        replacement: Option<Arc<CompiledModule>>,
+        prepared: Option<Box<PreparedReload>>,
+    ) -> Checked<()> {
+        #[cfg(feature = "hot-reload")]
+        let impact = replacement
+            .as_ref()
+            .zip(prepared.as_ref())
+            .map(|(next, prepared)| {
+                prepared.impact(
+                    self.mounted_bundle.as_ref().expect("mounted bundle"),
+                    |key| {
+                        self.program
+                            .source
+                            .compilation
+                            .as_ref()?
+                            .node_sources
+                            .get(key)
+                    },
+                    |key| next.source.compilation.as_ref()?.node_sources.get(key),
+                )
+            });
+        #[cfg(feature = "hot-reload")]
+        let unchanged = (replacement.is_some() && prepared.is_none()).then(|| {
+            self.mounted_bundle
+                .as_ref()
+                .expect("mounted bundle")
+                .reload_evidence()
+                .map(|(node, evidence)| {
+                    (node, (self.source_span(node).unwrap_or_default(), evidence))
+                })
+                .collect()
+        });
+        let mount = self.mounted_bundle.as_mut().expect("mounted bundle");
+        let generation = mount.structure_generation();
+        if self.virtual_dirty {
+            mount.update_virtual_adapters(&self.virtual_adapters);
+            self.virtual_dirty = false;
         }
+        mount.update_input_seats(
+            tree,
+            store.mount_presentation_seat_stamp(self.token),
+            store.mount_input_role_stamps(self.token),
+        );
+        let surface = store
+            .mount_presentation_surface(self.token)
+            .unwrap_or(self.surface);
+        if let Some(environment) = store.surface_environment(self.tree, surface) {
+            mount.set_surface_environment(environment);
+        }
+        if replacement.is_some() && prepared.is_none() {
+            mount.retire_positional_drags(tree);
+        }
+        self.bundle_projection_error = mount
+            .flush_admitted(tree, store, prepared.map(|plan| *plan))
+            .err();
+        if let Some(error) = &self.bundle_projection_error {
+            let source = replacement
+                .as_ref()
+                .map_or_else(|| self.source(), |program| &program.source);
+            return Err(self.bundle_runtime_error(source, error).into());
+        }
+        if let Some(program) = replacement {
+            self.program = program;
+        }
+        let changed = generation != mount.structure_generation();
+        if changed {
+            mount.bind_event_input(tree, store, self.token);
+            store.watch(self.token, mount.structural_paths().collect());
+        }
+        self.prune_bundle_nodes(tree, store);
+        if changed {
+            self.track_bundle_nodes(store);
+        }
+        self.record_bundle_updates(store);
+        #[cfg(feature = "hot-reload")]
+        if let Some(mut impact) = impact {
+            let retained: FxHashSet<_> = impact
+                .survivors
+                .iter()
+                .filter_map(|entry| entry.current)
+                .collect();
+            impact
+                .entering
+                .extend(self.live_nodes().filter(|id| !retained.contains(id)));
+            impact.entering.sort_unstable();
+            self.reload_impact = Some(impact);
+        } else if let Some(unchanged) = unchanged {
+            self.publish_reload_impact(unchanged, &FxHashMap::default(), &FxHashSet::default());
+        }
+        Ok(())
     }
 
     pub(super) fn unmount_bundle(

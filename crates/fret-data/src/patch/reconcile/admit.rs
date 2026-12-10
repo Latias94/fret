@@ -317,6 +317,8 @@ impl MountedBlueprint {
             error
         })?;
         Ok(PreparedApply {
+            #[cfg(feature = "source")]
+            bundle: None,
             replacement: replacement.map(|(program, _)| program),
             container_sites,
             themes: initial_themes.or(themes),

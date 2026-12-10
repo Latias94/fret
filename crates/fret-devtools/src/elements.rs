@@ -1,16 +1,16 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    iter::successors,
-    ops::Range,
-};
+use std::{collections::HashSet, iter::successors, sync::Arc};
 
 use fret_base::{ScrollAnchor, SizeModel, VirtualAxis};
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter, UiAction, UiTree,
+    NodeId, NodeKind, NodeStyle, OccupantId, PathId, PointerFilter, UiAction, UiTree,
     layout::{Length, OverflowAnchor, Position},
     semantics::SemanticsFlags,
 };
-use fret_data::{DataStore, GuardedRowAction, UiValue, VirtualRowPool, VirtualRowPoolError};
+use fret_data::{
+    DataStore, UiValue, VirtualRowPoolError,
+    patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
+    store::StoreId,
+};
 use smol_str::SmolStr;
 
 use crate::{
@@ -210,15 +210,29 @@ fn label(tree: &UiTree, node: NodeId, kind: &NodeKind) -> SmolStr {
     )
 }
 
+/// An element action captured while both the rendered row and subject were live.
+#[derive(Debug)]
+pub struct GuardedElementAction {
+    action: UiAction,
+    row: OccupantId,
+    subject: OccupantId,
+}
+
+struct ResidentRow {
+    mount: MountedBlueprint,
+    fields: [PathId; ROW_FIELDS.len()],
+    subject: Option<OccupantId>,
+}
+
 pub(crate) struct ElementRows {
-    pool: VirtualRowPool<OccupantId>,
+    module: Arc<CompiledModule>,
+    component: SmolStr,
+    slots: Vec<ResidentRow>,
+    store: StoreId,
     canvas: NodeId,
     viewport: NodeId,
     row_height: f32,
     capacity: usize,
-    rendered: Range<usize>,
-    window: Vec<OccupantId>,
-    resident: BTreeMap<NodeId, OccupantId>,
 }
 
 impl ElementRows {
@@ -241,47 +255,62 @@ impl ElementRows {
                 style.pointer_filter = PointerFilter::IgnoreSelf;
             }),
         )?;
-        let mut pool = VirtualRowPool::new(
-            skin.module.clone(),
-            skin.element_row.clone(),
-            skin.row_capacity,
-            ROW_FIELDS,
-        );
-        let probe = tree
-            .occupant_id(canvas)
-            .ok_or(VirtualRowPoolError::Detached)?;
-        let values = [
-            "".into(),
-            0.into(),
-            false.into(),
-            false.into(),
-            false.into(),
-        ];
-        let result = (|| {
-            pool.reconcile(tree, store, canvas, [(probe, values.as_slice())])?;
-            validate_row(
-                tree,
-                pool.row_mount(&probe)
-                    .ok_or(VirtualRowPoolError::Detached)?,
-            )?;
-            pool.reconcile(tree, store, canvas, [])?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            pool.unmount(tree, store)?;
-            let _ = tree.remove_subtree(canvas);
-            return Err(error);
-        }
-        Ok(Self {
-            pool,
+        let mut rows = Self {
+            module: skin.module.clone(),
+            component: skin.element_row.clone(),
+            slots: Vec::new(),
+            store: store.id(),
             canvas,
             viewport,
             row_height: skin.row_height,
             capacity: skin.row_capacity,
-            rendered: 0..0,
-            window: Vec::new(),
-            resident: BTreeMap::new(),
-        })
+        };
+        if let Err(error) = rows.add_slot(tree, store) {
+            let _ = tree.remove_subtree(canvas);
+            return Err(error);
+        }
+        Ok(rows)
+    }
+
+    fn add_slot(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), DevToolsError> {
+        let mut mount = self.module.mount(
+            tree,
+            store,
+            &self.component,
+            MountOptions {
+                environment: EnvironmentScope::Shared(tree.interaction_root(self.canvas)),
+                track_changes: true,
+                ..Default::default()
+            },
+        )?;
+        let root = mount.root();
+        let result = (|| {
+            validate_row(tree, &mount)?;
+            let mut paths = [PathId(0); ROW_FIELDS.len()];
+            for (path, name) in paths.iter_mut().zip(ROW_FIELDS) {
+                *path = mount
+                    .state_path(None, name)
+                    .filter(|&path| store.inspect_path(path).is_some_and(|field| field.writable))
+                    .ok_or(DevToolsError::InvalidPort(name))?;
+            }
+            tree.append_child(self.canvas, root)?;
+            tree.set_control_hidden(root, true);
+            Ok(paths)
+        })();
+        match result {
+            Ok(fields) => {
+                self.slots.push(ResidentRow {
+                    mount,
+                    fields,
+                    subject: None,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                mount.unmount(tree, store);
+                Err(error)
+            }
+        }
     }
 
     pub fn sync(
@@ -316,72 +345,70 @@ impl ElementRows {
         if plan.visible.len() > self.capacity {
             return Err(VirtualRowPoolError::Capacity(self.capacity).into());
         }
+        while self.slots.len() < plan.visible.len() {
+            self.add_slot(tree, store)?;
+        }
 
-        let height = Length::Px(axis.total_size() as f32);
-        tree.node_mut(self.canvas)?
-            .edit_style(|style| style.height = height)?;
         let projected = &rows[plan.visible.clone()];
-        let membership_changed = self.rendered != plan.visible
-            || self
-                .window
+        for slot in &mut self.slots {
+            if slot
+                .subject
+                .is_some_and(|subject| !projected.iter().any(|row| row.occupant == subject))
+            {
+                slot.mount.hard_reset_state(tree, store)?;
+                tree.retire_occupant(slot.mount.root());
+                tree.set_control_hidden(slot.mount.root(), true);
+                slot.subject = None;
+            }
+        }
+        tree.node_mut(self.canvas)?
+            .edit_style(|style| style.height = Length::Px(axis.total_size() as f32))?;
+        for (index, row) in plan.visible.clone().zip(projected) {
+            let slot_index = self
+                .slots
                 .iter()
-                .copied()
-                .ne(projected.iter().map(|row| row.occupant));
-        let values: Vec<_> = projected.iter().map(ElementRow::values).collect();
-        if membership_changed {
-            self.pool.reconcile(
-                tree,
-                store,
-                self.canvas,
-                projected
-                    .iter()
-                    .zip(&values)
-                    .map(|(row, values)| (row.occupant, values.as_slice())),
-            )?;
-            self.resident.clear();
-            self.window.clear();
-            self.window.extend(projected.iter().map(|row| row.occupant));
-        }
-
-        for ((index, row), values) in plan.visible.clone().zip(projected).zip(values) {
-            if membership_changed {
-                let mount = self
-                    .pool
-                    .row_mount(&row.occupant)
-                    .ok_or(VirtualRowPoolError::Detached)?;
-                let root = mount.root();
-                tree.node_mut(root)?.edit_style(|style| {
-                    style.position = Position::Absolute;
-                    style.inset.top = Length::Px(axis.prefix(index) as f32);
-                    style.inset.start = Length::Px(0.0);
-                    style.width = Length::Percent(100.0);
-                    style.height = Length::Px(self.row_height);
-                    style.overflow_anchor = OverflowAnchor::None;
-                    style.pointer_filter = PointerFilter::IgnoreSelf;
-                })?;
-                self.resident.insert(root, row.occupant);
+                .position(|slot| slot.subject == Some(row.occupant))
+                .or_else(|| self.slots.iter().position(|slot| slot.subject.is_none()))
+                .ok_or(VirtualRowPoolError::Detached)?;
+            let slot = &mut self.slots[slot_index];
+            let mut changed = slot.subject != Some(row.occupant);
+            for (path, value) in slot.fields.into_iter().zip(row.values()) {
+                changed |= store.set(path, value);
             }
-            if let Some(token) = self.pool.slot_token(&row.occupant) {
-                for (field, value) in ROW_FIELDS.into_iter().zip(values) {
-                    if let Some(path) = self.pool.row_path(&row.occupant, field)
-                        && store.public_value(path) != Some(&value)
-                    {
-                        let _ = self.pool.set_guarded(tree, store, token, path, value);
-                    }
-                }
+            let root = slot.mount.root();
+            if changed {
+                slot.mount.flush(tree, store)?;
+                let _ = slot.mount.take_delta(store);
             }
+            tree.node_mut(root)?.edit_style(|style| {
+                style.position = Position::Absolute;
+                style.inset.top = Length::Px(axis.prefix(index) as f32);
+                style.inset.start = Length::Px(0.0);
+                style.width = Length::Percent(100.0);
+                style.height = Length::Px(self.row_height);
+                style.overflow_anchor = OverflowAnchor::None;
+                style.pointer_filter = PointerFilter::IgnoreSelf;
+            })?;
+            tree.set_control_hidden(root, false);
+            slot.subject = Some(row.occupant);
         }
-        self.pool.flush(tree, store)?;
-        self.rendered = plan.visible;
         if (plan.scroll_offset as f32) != offset {
             let _ = tree.set_scroll_offset(self.viewport, [x, plan.scroll_offset as f32]);
         }
         Ok(())
     }
 
+    fn slot_for_source(&self, tree: &UiTree, source: NodeId) -> Option<&ResidentRow> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.mount.is_live_node(source))?;
+        (tree.parent(slot.mount.root()) == Some(self.canvas) && tree.is_available(source))
+            .then_some(slot)
+    }
+
     pub fn target(&self, tree: &UiTree, source: NodeId) -> Option<OccupantId> {
-        successors(Some(source), |&node| tree.parent(node))
-            .find_map(|node| self.resident.get(&node).copied())
+        self.slot_for_source(tree, source)?.subject
     }
 
     pub fn guard_action(
@@ -389,30 +416,60 @@ impl ElementRows {
         tree: &UiTree,
         store: &DataStore,
         action: UiAction,
-    ) -> Option<GuardedRowAction> {
-        self.pool.guard_action(tree, store, action)
+    ) -> Option<GuardedElementAction> {
+        if store.id() != self.store || action.surface().tree != tree.id() {
+            return None;
+        }
+        let UiAction::Trigger { source, .. } = action else {
+            return None;
+        };
+        let slot = self.slot_for_source(tree, source)?;
+        Some(GuardedElementAction {
+            row: tree.occupant_id(slot.mount.root())?,
+            subject: slot.subject.filter(|subject| subject.is_live_in(tree))?,
+            action,
+        })
     }
 
-    pub fn validate_action(&self, tree: &UiTree, action: GuardedRowAction) -> Option<UiAction> {
-        self.pool.validate_action(tree, action)
+    pub fn validate_action(
+        &self,
+        tree: &UiTree,
+        guarded: GuardedElementAction,
+    ) -> Option<UiAction> {
+        let UiAction::Trigger { source, .. } = guarded.action else {
+            return None;
+        };
+        let slot = self.slot_for_source(tree, source)?;
+        (guarded.row.node == slot.mount.root()
+            && guarded.row.is_live_in(tree)
+            && guarded.subject.is_live_in(tree)
+            && slot.subject == Some(guarded.subject))
+        .then_some(guarded.action)
     }
 
     pub fn row_root(&self, node: NodeId) -> Option<NodeId> {
-        let occupant = self.window.iter().find(|occupant| occupant.node == node)?;
-        Some(self.pool.row_mount(occupant)?.root())
+        Some(self.row_mount(node)?.root())
+    }
+
+    pub fn row_node(&self, node: NodeId, handle: &str) -> Option<NodeId> {
+        self.row_mount(node)?.named_node(handle)
+    }
+
+    fn row_mount(&self, node: NodeId) -> Option<&MountedBlueprint> {
+        self.slots
+            .iter()
+            .find(|slot| slot.subject.is_some_and(|subject| subject.node == node))
+            .map(|slot| &slot.mount)
     }
 
     pub fn resident_slots(&self) -> usize {
-        self.pool.resident_slots()
+        self.slots.len()
     }
 
-    pub fn unmount(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-    ) -> Result<(), DevToolsError> {
-        self.pool.unmount(tree, store)?;
+    pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        for mut slot in self.slots.drain(..) {
+            slot.mount.unmount(tree, store);
+        }
         let _ = tree.remove_subtree(self.canvas);
-        Ok(())
     }
 }

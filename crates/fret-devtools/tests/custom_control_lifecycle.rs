@@ -16,13 +16,8 @@ const SOURCE: &str = r#"
     @fret(1)
 
     extern key_time: Number = "key_time"
-    template Timeline {
-        timeline &track {
-            key: "track"
-            width: 200px
-            height: 100px
-            bg: #202630
-        }
+    export component Timeline() {
+        timeline &track(w: 200dp, h: 100dp, bg: #202630)
     }
 "#;
 const TAG: CustomTagSpec = CustomTagSpec::new("timeline", &[]);
@@ -62,7 +57,7 @@ fn mounted_scene() -> (Scene, DataStore, MountedBlueprint) {
             },
         )
         .unwrap();
-    let track = tree.find_by_key(mount.root(), "track").unwrap();
+    let track = mount.named_node("track").unwrap();
     let mut scene = Scene::new(tree, mount.root(), track, timeline);
     let delta = mount.take_delta(&mut store);
     assert!(delta.spawned.contains(&track));
@@ -115,10 +110,7 @@ fn mount_reload_preserves_navigation_capture_and_the_live_undo_transaction() {
     assert!(delta.sessions_reset.is_empty());
     receive(&mut scene, &mount, &delta);
     scene.layout();
-    assert_eq!(
-        scene.tree.find_by_key(scene.root, "track"),
-        Some(scene.track)
-    );
+    assert_eq!(mount.named_node("track"), Some(scene.track));
     assert_eq!(scene.tree.pointer_capture(PointerId::Mouse), Some(capture));
     let view = scene.view().unwrap();
     assert_eq!((view.zoom(), view.center()), (zoom, center));

@@ -515,6 +515,9 @@ pub struct MountAdmissionOptions {
     pub pinned_constants: Option<Arc<PinnedConstants>>,
     /// Optional compatibility policy for schema reads.
     pub schema_compat: Option<Arc<SchemaCompatPolicy>>,
+    /// Host material bindings for the compiled App.
+    #[cfg(feature = "source")]
+    pub materials: Vec<crate::runtime::BundleMaterialBinding>,
 }
 
 impl MountOptions {
@@ -526,7 +529,7 @@ impl MountOptions {
         MountAdmissionOptions {
             mount: self,
             pinned_constants: Some(pins.into()),
-            schema_compat: None,
+            ..Default::default()
         }
     }
 
@@ -537,8 +540,21 @@ impl MountOptions {
     ) -> MountAdmissionOptions {
         MountAdmissionOptions {
             mount: self,
-            pinned_constants: None,
             schema_compat: Some(policy.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Supplies the host's reflected `@material` bindings for this mount.
+    #[cfg(feature = "source")]
+    pub fn with_materials(
+        self,
+        materials: Vec<crate::runtime::BundleMaterialBinding>,
+    ) -> MountAdmissionOptions {
+        MountAdmissionOptions {
+            mount: self,
+            materials,
+            ..Default::default()
         }
     }
 }

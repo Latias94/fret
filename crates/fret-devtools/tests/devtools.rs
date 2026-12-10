@@ -13,7 +13,7 @@ use fret_core::{
     ChangeSource, CueId, CueTrigger, EditMode, EditPhase, EventKind, HapticKind, InputEvent,
     InputResponse, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, PathId, PseudoState, SeatId,
     TransactionId, UiAction, UiCue, UiTree,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{AxisSizing, LayoutPass, Length, ViewportMetrics},
     observe::{CoreFrameStats, UiObserver},
     semantics::SemanticsFlags,
 };
@@ -35,60 +35,26 @@ const SKIN: &str = include_str!("fixtures/observatory.fret");
 const SUBJECT: &str = r#"
     @fret(1)
 
-    @tokens {
-        measure: 58
-        alias: $(measure)
+    tokens SubjectTokens { measure: Length = 58dp }
+    skin Sample {
+        w: $SubjectTokens.measure
+        when .hover { bg: #ff0000 }
+        when .disabled { opacity: 0.8 }
     }
-    layer base {
-        style (&leaf) {
-            width: 30px
-            height: 20px
-        }
-    }
-    layer components {
-        style (.sample) {
-            width: $(alias)
-        }
-    }
-    style (.sample:hover) {
-        bg: #ff0000
-    }
-    style (.sample:focus-visible) {
-        min-width: 18px
-    }
-    style (.sample:active) {
-        opacity: 0.6
-    }
-    style (.sample:disabled) {
-        max-width: 72px
-    }
-    extern host_count: Int = "host.count"
-    extern host_credential: String = "host.credential"
-    computed double: Value = host_count * 2
-    computed mirrored: Value = host_credential
-    template Subject {
-        box &specimens {
-            key: "specimens"
-            width: 100px
-            height: 80px
-            clip-children: true
-            flex-shrink: 0
-            box &leaf {
-                key: "leaf"
-                class: "sample"
-                margin: 2px
-                padding: 2px
-                border-width: 1
-                text &readout {
-                    key: "readout"
-                    value: double
+
+    extern count: Int = "host.count"
+    extern readonly active_opacity: Number = "host.active_opacity"
+
+    export component Subject() {
+        col {
+            col &specimens(w: 100dp, h: 80dp, overflow: .clip) {
+                button &leaf(h: 20dp, margin: 2dp, pad: 2dp, hit: .opaque, skin: Sample) {
+                    when .focus_visible { bg: #0000ff }
+                    when .active { opacity: active_opacity }
+                    text &readout(f"{count * 2}")
                 }
             }
-        }
-        host_slot &tools {
-            key: "tools"
-            width: 260px
-            height: 280px
+            host_slot &tools(key: "tools", w: 260dp, h: 280dp)
         }
     }
 "#;
@@ -121,6 +87,16 @@ impl Scene {
         let credential = store.path("host.credential");
         assert!(store.set(count, 7.into()));
         assert!(store.set(credential, "private-credential".into()));
+        let alias = store.path("host.count_alias");
+        let mirror = store.path("host.mirrored");
+        let opacity = store.path("host.active_opacity");
+        assert!(store.set(opacity, 0.6.into()));
+        store
+            .replace_computed([
+                (alias, Some(CompiledExpr::Direct(count))),
+                (mirror, Some(CompiledExpr::Direct(credential))),
+            ])
+            .unwrap();
         let subject = mount_blueprint(
             &mut tree,
             &mut store,
@@ -129,7 +105,7 @@ impl Scene {
             None,
         )
         .unwrap();
-        let leaf = tree.find_by_key(subject.root(), "leaf").unwrap();
+        let leaf = subject.named_node("leaf").unwrap();
         let tools = DevTools::new(NonZeroUsize::new(5).unwrap(), NonZeroUsize::new(2).unwrap());
         Self {
             tree,
@@ -172,9 +148,7 @@ impl Scene {
     }
 
     fn control(&self, key: &str) -> NodeId {
-        self.tree
-            .find_by_key(self.tools.root().unwrap(), key)
-            .unwrap()
+        self.tools.panel_node(key).unwrap()
     }
 
     fn click(&mut self, key: &str) {
@@ -228,12 +202,7 @@ impl Scene {
     }
 
     fn path(&self, name: &str) -> PathId {
-        let suffix = format!(".{name}");
-        self.store
-            .inspect_paths(usize::MAX)
-            .find(|(_, path, _)| path.ends_with(&suffix))
-            .unwrap()
-            .0
+        self.tools.panel_state_path(name).unwrap()
     }
 
     fn model(&self, name: &str) -> &UiValue {
@@ -364,10 +333,7 @@ fn two_panels_and_the_host_drain_independent_traces_from_one_tree() {
             &skin(SKIN),
         )
         .unwrap();
-    let tab = scene
-        .tree
-        .find_by_key(other.root().unwrap(), "show_events")
-        .unwrap();
+    let tab = other.panel_node("show_events").unwrap();
     assert!(
         scene
             .tree
@@ -459,8 +425,7 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
             .any(|row| row.node == scene.leaf)
     );
     assert!(scene.tools.element_row_root(scene.leaf).is_some());
-    let row_root = scene.tools.element_row_root(scene.leaf).unwrap();
-    let select = scene.tree.find_by_key(row_root, "inspect").unwrap();
+    let select = scene.tools.element_row_node(scene.leaf, "inspect").unwrap();
     assert!(
         scene
             .tree
@@ -478,7 +443,7 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     assert_eq!(scene.tools.selected(), Some(scene.leaf));
 
     for (button, view, model) in [
-        ("show_cascade", DevToolsView::Cascade, "cascade"),
+        ("show_style", DevToolsView::Style, "style"),
         ("show_store", DevToolsView::Store, "store_model"),
         ("show_events", DevToolsView::Events, "events"),
         ("show_perf", DevToolsView::Perf, "perf"),
@@ -515,8 +480,12 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     scene.sync();
     assert!(scene.tree.kind(original).is_none());
     assert_eq!(
-        scene.tree.kind(scene.control("heading")),
-        Some(&NodeKind::Text("Survey".into()))
+        scene
+            .tree
+            .text_content(scene.control("heading"))
+            .unwrap()
+            .as_str(),
+        "Survey"
     );
     assert_eq!(scene.tools.selected(), Some(scene.leaf));
     assert!(scene.close());
@@ -535,14 +504,9 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
 
         extern document_id: Int = "document_id"
         state page: Int = 1
-        template Document {
+        export component Document() {
             state note: String = "default"
-            text_input &note {
-                key: "note"
-                value <=> note using blur
-                width: 120px
-                height: 24px
-            }
+            text_input &note(value <=> note using .blur, w: 120dp, h: 24dp)
         }
         "#,
     )
@@ -568,29 +532,22 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
     };
     let (mut target, mut sibling) = (mount(), mount());
     for (mount, page, note) in [(&target, 3_i64, "target"), (&sibling, 4_i64, "sibling")] {
-        let path = store.find_path(&mount.namespace().qualify("page")).unwrap();
-        assert!(store.set(path, page.into()));
-        assert!(mount.set_local(&mut store, mount.root_instance(), "note", note.into()));
+        assert!(store.set(mount.state_path(None, "page").unwrap(), page.into()));
+        assert!(store.set(mount.state_path(None, "note").unwrap(), note.into()));
     }
     target.flush(&mut tree, &mut store).unwrap();
     sibling.flush(&mut tree, &mut store).unwrap();
     let _ = target.take_delta(&mut store);
     let _ = sibling.take_delta(&mut store);
-    let target_page = store
-        .find_path(&target.namespace().qualify("page"))
-        .unwrap();
-    let sibling_page = store
-        .find_path(&sibling.namespace().qualify("page"))
-        .unwrap();
-    let field = tree.find_by_key(target.root(), "note").unwrap();
+    let target_page = target.state_path(None, "page").unwrap();
+    let sibling_page = sibling.state_path(None, "page").unwrap();
+    let field = target.named_node("note").unwrap();
 
     let mut tools = DevTools::default();
     tools
         .open(&mut tree, &mut store, root, root, &skin(SKIN))
         .unwrap();
-    let reset = tree
-        .find_by_key(tools.root().unwrap(), "reset_state")
-        .unwrap();
+    let reset = tools.panel_node("reset_state").unwrap();
     tools
         .sync(&mut tree, &mut store, &mut [&mut target, &mut sibling])
         .unwrap();
@@ -660,14 +617,14 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
     assert!(tree.marked_range_utf16(field).is_none());
     assert_eq!(tree.text_edit(field).unwrap().draft(), "default");
     assert_eq!(
-        target
-            .get_local(&store, target.root_instance(), "note")
+        store
+            .get(target.state_path(None, "note").unwrap())
             .and_then(UiValue::as_str),
         Some("default")
     );
     assert_eq!(
-        sibling
-            .get_local(&store, sibling.root_instance(), "note")
+        store
+            .get(sibling.state_path(None, "note").unwrap())
             .and_then(UiValue::as_str),
         Some("sibling")
     );
@@ -746,8 +703,7 @@ fn retired_subject_drops_selection_preview_collapse_and_history() {
     let mut scene = Scene::new();
     scene.open();
     let leaf = scene.leaf;
-    let row = scene.tools.element_row_root(leaf).unwrap();
-    let branch = scene.tree.find_by_key(row, "fold").unwrap();
+    let branch = scene.tools.element_row_node(leaf, "fold").unwrap();
     assert!(
         scene
             .tree
@@ -784,7 +740,7 @@ fn retired_subject_drops_selection_preview_collapse_and_history() {
     assert_ne!(scene.tree.style(leaf).unwrap().background, background);
     assert!(scene.tools.last_invalidation(leaf).is_some());
 
-    let inspector = scene.tree.find_by_key(row, "inspect").unwrap();
+    let inspector = scene.tools.element_row_node(leaf, "inspect").unwrap();
     assert!(
         scene
             .tree
@@ -848,7 +804,74 @@ fn retired_subject_drops_selection_preview_collapse_and_history() {
 }
 
 #[test]
-fn cascade_reports_provenance_and_temporary_pseudo_preview() {
+fn recycled_element_row_rejects_deferred_actions_for_live_old_subjects() {
+    let mut scene = Scene::new();
+    scene.open();
+    let leaf = scene.leaf;
+    let row = scene.tools.element_row_root(leaf).unwrap();
+    let source = scene.tools.element_row_node(leaf, "inspect").unwrap();
+    let before = scene.tree.occupant_id(row).unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(source, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let action = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .next()
+        .unwrap();
+    let guarded = scene
+        .tools
+        .guard_element_action(&scene.tree, &scene.store, action)
+        .unwrap();
+
+    let surface = scene.subject.root();
+    let replacements: Vec<_> = (0..3)
+        .map(|index| {
+            let node = scene
+                .tree
+                .spawn_child(surface, NodeKind::Box, Default::default())
+                .unwrap();
+            scene
+                .tree
+                .node_mut(node)
+                .unwrap()
+                .set_key(format!("replacement-{index}"))
+                .unwrap();
+            node
+        })
+        .collect();
+    assert!(
+        scene
+            .store
+            .set(scene.path("element_query"), "replacement".into())
+    );
+    scene.sync();
+    assert!(
+        replacements
+            .into_iter()
+            .any(|node| scene.tools.element_row_root(node) == Some(row))
+    );
+    assert_eq!(scene.tools.resident_element_slots(), 4);
+    assert!(scene.tree.kind(leaf).is_some());
+    assert!(!before.is_live_in(&scene.tree));
+    scene
+        .tools
+        .handle_guarded_element_action(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            guarded,
+        )
+        .unwrap();
+    assert_eq!(scene.tools.selected(), None);
+}
+
+#[test]
+fn style_reports_provenance_and_temporary_pseudo_preview() {
     let mut scene = Scene::new();
     scene.open();
     scene
@@ -879,52 +902,33 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
         )
         .unwrap();
     let style = scene.tree.style(scene.leaf).unwrap();
-    assert_eq!(style.min_width, Length::Px(18.0));
-    assert_eq!(style.max_width, Length::Px(72.0));
+    assert_eq!(style.background, Color::from_srgb8(0, 0, 255, 255));
     assert_eq!(style.opacity, 0.6);
     assert!(scene.tree.pseudo_state(scene.leaf).is_empty());
 
-    scene.click("show_cascade");
-    let trace = scene.model("cascade");
+    scene.click("show_style");
+    let trace = scene.model("style");
+    assert_eq!(get(trace, "available"), &true.into());
     let properties = get(trace, "properties").as_list().unwrap();
-    let declarations = |name| {
-        let property = properties
+    let property = |name| {
+        properties
             .iter()
-            .find(|property| get(property, "property").as_str() == Some(name))
-            .unwrap();
-        get(property, "declarations").as_list().unwrap()
+            .find(|row| get(row, "property").as_str() == Some(name))
+            .unwrap()
     };
-    let [loser, winner] = declarations("width") else {
-        panic!("expected two width rules");
+    assert_eq!(get(property("w"), "origin"), &"skin".into());
+    assert_eq!(get(property("h"), "origin"), &"inline".into());
+    assert_eq!(
+        get(property("bg"), "value").as_color(),
+        Some(Color::from_srgb8(0, 0, 255, 255))
+    );
+    let [dependency] = get(property("opacity"), "dependencies").as_list().unwrap() else {
+        panic!("expected the active opacity binding's dependency");
     };
-    assert_eq!(get(loser, "layer"), &"base".into());
-    assert_eq!(get(loser, "winner"), &false.into());
-    assert_eq!(get(winner, "layer"), &"components".into());
-    assert_eq!(get(winner, "selector"), &".sample".into());
-    assert_eq!(get(winner, "winner"), &true.into());
-    assert_eq!(get(winner, "tier").as_str(), Some("base"));
     assert_eq!(
-        get(&declarations("opacity")[0], "tier").as_str(),
-        Some("refined")
+        get(dependency, "name").as_str(),
+        Some("host.active_opacity")
     );
-    assert_eq!(
-        get(&declarations("border-width")[0], "tier"),
-        &UiValue::Null
-    );
-    assert!(get(get(winner, "source"), "length").as_i64().unwrap() > 0);
-    let tokens = get(winner, "tokens").as_list().unwrap();
-    let names: Vec<_> = tokens
-        .iter()
-        .map(|token| {
-            get(token, "name")
-                .as_str()
-                .unwrap()
-                .rsplit('.')
-                .next()
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(names, ["$alias", "$measure"]);
 
     assert!(matches!(
         scene
@@ -936,8 +940,7 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert!(scene.close());
     let style = scene.tree.style(scene.leaf).unwrap();
     assert_eq!(style.opacity, 1.0);
-    assert_eq!(style.max_width, Length::Auto);
-    assert_eq!(style.height, Length::Px(20.0));
+    assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(20.0))));
     assert_eq!(style.background, original_background);
     assert!(scene.tree.observer().is_none());
 }
@@ -1040,8 +1043,8 @@ fn store_draft_keeps_its_revision_during_an_unpublished_text_edit() {
     let count = scene.store.find_path("host.count").unwrap();
     scene.open();
     let enter_skin = skin(&SKIN.replace(
-        "value <=> store_draft using change",
-        "value <=> store_draft using enter",
+        "value <=> store_draft using .change",
+        "value <=> store_draft using .enter",
     ));
     scene
         .tools
@@ -1108,8 +1111,8 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     let mut scene = Scene::new();
     let count = scene.store.find_path("host.count").unwrap();
     let credential = scene.store.find_path("host.credential").unwrap();
-    let mirror = scene.path("mirrored");
-    let double = scene.path("double");
+    let mirror = scene.store.find_path("host.mirrored").unwrap();
+    let alias = scene.store.find_path("host.count_alias").unwrap();
     scene.open();
     scene.click("show_store");
     scene.action(actions::SELECT_PATH, count.0);
@@ -1119,12 +1122,12 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
             .as_list()
             .unwrap()
             .iter()
-            .any(|edge| get(edge, "id").as_i64() == Some(i64::from(double.0)))
+            .any(|edge| get(edge, "id").as_i64() == Some(i64::from(alias.0)))
     );
     scene.action(actions::APPLY_DRAFT, "wrong type");
     assert_eq!(
         get(get(scene.model("store_model"), "issue"), "code"),
-        &"type-mismatch".into()
+        &"invalid-projection".into()
     );
     assert_eq!(scene.store.get(count), Some(&7.into()));
 
@@ -1132,23 +1135,38 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     assert!(scene.store.set(draft, "13".into()));
     scene.click("apply");
     assert_eq!(scene.store.get(count), Some(&13.into()));
-    scene.action(actions::SELECT_PATH, double.0);
+    let readout = scene.subject.named_node("readout").unwrap();
+    assert_eq!(scene.tree.text_content(readout).unwrap().as_str(), "26");
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            Some(readout),
+        )
+        .unwrap();
+    let readers = scene
+        .tools
+        .node_dependencies(&scene.tree, &scene.store, &[&scene.subject])
+        .unwrap();
+    assert!(
+        readers
+            .bindings
+            .iter()
+            .any(|reader| reader.node == readout && reader.path == count)
+    );
+    assert!(scene.tools.last_invalidation(readout).is_some());
+    scene.action(actions::SELECT_PATH, alias.0);
     let selected = get(scene.model("store_model"), "selected");
     assert_eq!(
         get(selected, "value")
             .as_i64()
             .or_else(|| get(selected, "value").as_f64().map(|value| value as i64)),
-        Some(26)
+        Some(13)
     );
     let dependencies = get(selected, "dependencies").as_list().unwrap();
     assert_eq!(get(&dependencies[0], "id"), &count.0.into());
-    assert!(
-        get(selected, "subscribers")
-            .as_list()
-            .unwrap()
-            .iter()
-            .any(|reader| get(reader, "last_invalidation") != &UiValue::Null)
-    );
 
     scene.action(actions::SELECT_PATH, credential.0);
     assert_eq!(scene.model("store_draft"), &"private-credential".into());
@@ -1290,6 +1308,10 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
         let mut environment = SurfaceEnvironment::new(viewport(), 96.0, 1.0);
         environment.color_scheme = Some(scheme);
         environment.high_contrast = high_contrast;
+        let palette = scene.path("dark_palette");
+        let _ = scene
+            .store
+            .set(palette, (scheme == ColorScheme::Dark).into());
         scene
             .store
             .set_surface_environment(&scene.tree, scene.subject.root(), environment);
@@ -1313,8 +1335,12 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
     }
     scene.click("show_perf");
     assert_eq!(
-        scene.tree.kind(scene.control("timing_status")),
-        Some(&NodeKind::Text("Timing unavailable".into()))
+        scene
+            .tree
+            .text_content(scene.control("timing_status"))
+            .unwrap()
+            .as_str(),
+        "Timing unavailable"
     );
     let mut canvas = Painter2D::new();
     assert_eq!(
@@ -1359,8 +1385,12 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
     );
     scene.sync();
     assert_eq!(
-        scene.tree.kind(scene.control("timing_status")),
-        Some(&NodeKind::Text("Timing available".into()))
+        scene
+            .tree
+            .text_content(scene.control("timing_status"))
+            .unwrap()
+            .as_str(),
+        "Timing available"
     );
     assert_eq!(
         scene

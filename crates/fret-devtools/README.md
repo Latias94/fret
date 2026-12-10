@@ -1,14 +1,14 @@
 # Fret DevTools
 
-Compile a caller-authored `.fret` module with `DevToolsParts::TAGS`. Construct `DevToolsSkin`
-with the names of the panel and element row templates, the logical row height, and the maximum
+Compile a caller-authored `@fret(1)` module with `DevToolsParts::TAGS`. Construct `DevToolsSkin`
+with the names of the panel and element row components, the logical row height, and the maximum
 resident row count. Call `DevTools::open` at a frame boundary with the surface to inspect and the
 node that should contain the panel. Call `close` before discarding an open controller so it can
 restore the original observer, clear pseudo-state previews, and unmount its nodes.
 
 Route authored triggers from `DataStore::drain_actions` through `DevTools::handle_action`.
 Deliver pooled row actions immediately or stamp them with `guard_element_action` before deferring
-them. Supply the live subject mounts to `sync` for cascade tracing and pseudo-state previews.
+them. Supply the live subject mounts to `sync` for style tracing and pseudo-state previews.
 Call `sync` after flushing those mounts and again after layout or scrolling to update the element
 row window.
 
@@ -36,18 +36,18 @@ and report `truncated` when their inspection budget is exhausted.
 ## Skin contract
 
 The `devtools_panel` tag declares five sibling or separately nested view parts. Each view has a
-mount-local model initialized to `#null`. The controller sets `view` to the active view name.
+nullable mount-local record initialized to `null`. The controller sets `view` to the active view name.
 
 | Part | Model | Authored controls |
 | --- | --- | --- |
-| `elements` | `elements` | Bind a text input to `element_query`. Place a vertical scrolling `host_slot` with `part=element-rows` inside this part. |
-| `cascade` | `cascade` | Render `cascade.properties` with candidate declarations, winner indices, source spans, and token paths. |
+| `elements` | `elements` | Bind a text input to `element_query`. Place a vertical scrolling `host_slot` with `as part element_rows` inside this part. |
+| `style` | `style` | Each entry in `style.properties` has a property name, its active value, its origin (`skin`, `inline`, `caller`, or `mod`), and its reactive dependencies. |
 | `store` | `store_model` | Bind text inputs to `store_query` and `store_draft`. Render path rows, selected value, `reactive_edges`, and validation feedback. |
 | `events` | `events` | Render `events.rows` and expose pause, filter, and dropped-event status. Why-Not models include `input_trace`, `layout_blame`, `container_diagnostics`, and `node_dependencies`. |
-| `perf` | `perf` | Put `part=perf-plot` inside this part. Use `perf.available` to show timing status. |
+| `perf` | `perf` | Put `as part perf_plot` inside this part. Use `perf.available` to show timing status. |
 
 Declare the queries, draft, and `view` as string state. The `devtools_element` tag marks a pooled
-row template with an `item` part and the locals `label`, `depth`, `branch`, `expanded`, and
+row component with an `item` part and the state fields `label`, `depth`, `branch`, `expanded`, and
 `selected`. Bind its controls to `fret.devtools.select-element` and `fret.devtools.toggle-branch`.
 The other neutral action names are exported from `fret_devtools::actions`. The panel accepts color
 properties for overlays and sparklines. Bind those properties to the skin's Light, Dark, and

@@ -539,29 +539,44 @@ impl InspectorController {
                 (None, EditMode::Absolute(UiValue::Color(edit.after)), false)
             }
         };
-        let key = (target.path.clone(), channel);
-        let active = self.drafts.get(&key).and_then(DraftSession::owner);
-        let owner = EditOrigin {
-            source,
-            surface: target.surface,
-            seat: SeatId::PRIMARY,
-            tx: edit.tx,
-        };
         let rgb_only = matches!(
             edit.kind,
             ColorEditKind::Eyedropper | ColorEditKind::RgbOnly
         );
-        let mut proposal = CoreEditProposal::absolute(
+        let proposal = CoreEditProposal::new(
             edit.tx,
             edit.phase,
-            UiValue::Null,
+            mode,
             fret_core::ChangeReason::Programmatic,
-            owner.seat,
-            owner.surface,
+            SeatId::PRIMARY,
+            target.surface,
         );
-        proposal.mode = mode;
-        let address = (path, channel);
-        let result = match (session, edit.phase) {
+        self.route_color_proposal(
+            (path, channel),
+            source,
+            &proposal,
+            (session, rgb_only),
+            sink,
+        )
+    }
+
+    pub(crate) fn route_color_proposal(
+        &mut self,
+        address: (&str, Option<VectorChannel>),
+        source: OccupantId,
+        proposal: &CoreEditProposal,
+        (session, rgb_only): (bool, bool),
+        sink: &mut DocumentEditSink<'_>,
+    ) -> Result<Option<EditReceipt>, WriteRejection> {
+        let key = (address.0.into(), address.1);
+        let active = self.drafts.get(&key).and_then(DraftSession::owner);
+        let owner = EditOrigin {
+            source,
+            surface: proposal.surface,
+            seat: proposal.seat,
+            tx: proposal.tx,
+        };
+        let result = match (session, proposal.phase) {
             (false, EditPhase::Commit) if active.is_none() => {
                 if matches!(proposal.mode, EditMode::RelativeDelta(_)) {
                     self.route_field_edit(
@@ -574,10 +589,10 @@ impl InspectorController {
                         sink,
                     )?;
                 }
-                self.route_field_edit_with_channels(address, source, &proposal, rgb_only, sink)
+                self.route_field_edit_with_channels(address, source, proposal, rgb_only, sink)
             }
             (true, EditPhase::Begin) if active.is_none() => {
-                self.route_field_edit_with_channels(address, source, &proposal, rgb_only, sink)
+                self.route_field_edit_with_channels(address, source, proposal, rgb_only, sink)
             }
             (true, _)
                 if active == Some(owner)
@@ -585,7 +600,7 @@ impl InspectorController {
                     && std::mem::discriminant(&self.drafts[&key].draft.mode)
                         == std::mem::discriminant(&proposal.mode) =>
             {
-                self.route_field_edit(address, source, &proposal, sink)
+                self.route_field_edit(address, source, proposal, sink)
             }
             _ => return Ok(None),
         };

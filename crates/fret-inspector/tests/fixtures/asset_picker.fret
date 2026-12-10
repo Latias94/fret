@@ -1,102 +1,100 @@
 @fret(1)
 
-@tokens {
-    shelf: #e5eced
-    highlight: #b7d8ce
+tokens CabinetTokens as cabinet {
+    shelf: Color = #e5eced
+    highlight: Color = #b7d8ce
 }
-style (.cabinet) {
-    bg: $(shelf)
+
+skin CabinetEntry {
+    when .selected { bg: $cabinet.highlight }
 }
-style (.entry:selected) {
-    bg: $(highlight)
+
+struct AssetOption {
+    id: String
+    name: String
+    asset_type: String
+    reference: String
+    label: String
 }
-action cabinet_choose(Value) = "cabinet.choose"
+
+struct AssetPickerModel {
+    reference: String = ""
+    label: String = ""
+    status: String = "empty"
+    can_clear: Bool = false
+    options: List<AssetOption> = []
+    result_extent: Length = 0dp
+}
+
+struct AssetResult {
+    id: u64
+    label: String
+    offset: Length
+    height: Length
+}
+
+extern readonly asset_picker_rows: VirtualAdapter<AssetResult>
+
+action cabinet_choose(String) = "cabinet.choose"
 action cabinet_unlink() = "cabinet.unlink"
-template ReferenceCabinet {
-    state inventory: Value = {label: "", options: [], can_clear: false}
-    box {
-        width: 420px
-        height: 250px
-        gap: 12px
-        asset_picker &cabinet {
-            key: "cabinet"
-            model: inventory
-            flex-direction: "column"
-            width: 240px
-            box &link @part(drop-target) {
-                width: 240px
-                height: 28px
-                text &caption {
-                    text: inventory.label
-                    width: 232px
-                }
+
+component InventorySearch(
+    options: List<AssetOption>,
+    ...root: Props<Layout>,
+) wraps headless::Combobox {
+    event change(asset: String)
+
+    combobox(value: "", w: 240dp, h: 28dp, ...root) {
+        text_input(w: 240dp, h: 28dp, a11y_label: "Search inventory") as part input
+        col &matches(w: 240dp) as export part content: Skin<Paint> {
+            for entry in options key entry.id {
+                text(entry.name, item_key: entry.id, a11y_label: entry.label, w: 240dp, h: 24dp)
+                    as part option
             }
-            combobox &lookup @part(search) {
-                value: ""
-                on change(asset) => emit cabinet_choose(asset)
-                width: 240px
-                height: 28px
-                text_input &phrase @part(input) {
-                    key: "phrase"
-                    width: 240px
-                    height: 28px
-                    aria-label: "Search inventory"
-                }
-                box &matches @part(content) {
-                    flex-direction: "column"
-                    width: 240px
-                    for entry in (inventory.options) key (entry.id) {
-                        text &suggestion @part(option) {
-                            item-key: entry.id
-                            text: entry.name
-                            aria-label: entry.label
-                            width: 240px
-                            height: 24px
-                        }
-                    }
-                }
-            }
-            tree_view &index @part(results) {
-                class: "cabinet"
-                row-height: 24
-                width: 240px
-                height: 108px
-                aria-label: "Compatible inventory"
-                scroll_view &viewport {
-                    key: "viewport"
-                    width: 240px
-                    height: 108px
-                    scroll-axis: "vertical"
-                    host_slot &cards @part(content) { key: "cards" }
-                }
-            }
-            button &unlink @part(clear) {
-                value: "Unlink"
-                on click => emit cabinet_unlink()
-                width: 70px
-                height: 26px
-                disabled: !inventory.can_clear
-            }
-        }
-        box &parcel {
-            key: "parcel"
-            width: 80px
-            height: 28px
-            aria-label: "Dragged asset"
         }
     }
 }
-template InventoryCard {
-    state row_key: String = ""
-    state label: String = ""
-    box &specimen @part(item) {
-        class: "entry"
-        width: 220px
-        height: 24px
-        text {
-            text: label
-            width: 210px
-            height: 24px
+
+export component ReferenceCabinet() {
+    state inventory: AssetPickerModel = {}
+    row(w: 420dp, h: 250dp, gap: 12dp) {
+        asset_picker &cabinet(model: inventory, w: 240dp) {
+            col(w: 240dp) {
+                frame &link(w: 240dp, h: 28dp, hit: .opaque) as part drop_target {
+                    text &caption(inventory.label, w: 232dp)
+                }
+                InventorySearch &lookup(options: inventory.options) as part search {
+                    on change(asset) => emit cabinet_choose(asset)
+                }
+                scroll_view &viewport(
+                    bg: $cabinet.shelf,
+                    w: 240dp,
+                    h: 108dp,
+                    axis: .y,
+                    a11y_label: "Compatible inventory",
+                ) as part results {
+                    stack(w: 240dp, h: inventory.result_extent) as part result_rows {
+                        for asset in @virtual(asset_picker_rows, extent: 24dp, capacity: 8, overscan: 1, when: inventory.result_extent > 0dp) {
+                            frame(
+                                item_key: f"{asset.id}",
+                                skin: CabinetEntry,
+                                w: 220dp,
+                                h: asset.height,
+                                anchor: .top_start,
+                                offset_y: asset.offset,
+                                hit: .opaque,
+                            ) @visual_from(&viewport, .focused) as part item {
+                                when .focused { opacity: 0.9 }
+                                text(asset.label, w: 210dp, h: asset.height, selectable: false)
+                            }
+                        }
+                    }
+                }
+                button &unlink(value: "Unlink", w: 70dp, h: 26dp, disabled: !inventory.can_clear) as part clear {
+                    on click => emit cabinet_unlink()
+                }
+            }
         }
+        frame &parcel(w: 80dp, h: 28dp, a11y_label: "Dragged asset", hit: .opaque)
     }
 }

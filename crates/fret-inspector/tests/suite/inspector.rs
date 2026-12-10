@@ -8,10 +8,10 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    DataStore, FieldKind, FieldRejection, UiReflect, UiSchema, UiValue, ValueKey,
+    DataStore, FieldKind, FieldRejection, UiReflect, UiSchema, UiValue,
     frame::SettlementOutcome,
     fret_schema, parse_blueprint,
-    patch::MountedBlueprint,
+    patch::{MountOptions, MountedBlueprint},
     reflect::{KeyframeAddress, map_entry_path},
 };
 use fret_inspector::{
@@ -28,99 +28,77 @@ const DOCUMENT: DocumentId = DocumentId(5);
 const A: TargetId = TargetId(1);
 const B: TargetId = TargetId(2);
 
-const SKIN: &str = r#"
-@fret(1)
+const SKIN: &str = r#"@fret(1)
 
-action fret_inspector_fold(RowKey) = "fret.inspector.fold"
-action fret_inspector_optional(RowKey) = "fret.inspector.optional"
-action fret_inspector_list_add(RowKey) = "fret.inspector.list_add"
-action fret_inspector_list_remove(RowKey) = "fret.inspector.list_remove"
-action fret_inspector_list_up(RowKey) = "fret.inspector.list_up"
-action fret_inspector_map_remove(RowKey) = "fret.inspector.map_remove"
-style (.paper) {
-    gap: 3px
-}
-template Ledger {
+extern ledger_rows: List<InspectorFieldRow>
+
+action fret_inspector_fold(String) = "fret.inspector.fold"
+action fret_inspector_optional(String) = "fret.inspector.optional"
+action fret_inspector_list_add(String) = "fret.inspector.list_add"
+action fret_inspector_list_remove(String) = "fret.inspector.list_remove"
+action fret_inspector_list_up(String) = "fret.inspector.list_up"
+action fret_inspector_map_remove(String) = "fret.inspector.map_remove"
+
+export component Ledger() {
     state query: String = ""
-    state rows: List<InspectorFieldRow>? = null
-    reflection_inspector &ledger {
-        key: "ledger"
-        class: "paper"
-        flex-direction: "column"
-        box &heading {
-            key: "heading"
-            text_input &sieve @part(filter) {
-                value <=> query using change
-                aria-label: "Find in ledger"
-                height: 28px
+    reflection_inspector &ledger(rows: ledger_rows) {
+        col(gap: 3dp, w: 640dp) {
+            row &heading {
+                text_input &sieve(value <=> query using .change, a11y_label: "Find in ledger", w: 180dp, h: 28dp) as part filter
             }
-        }
-        box &sheet @part(sections) {
-            flex-direction: "column"
-            for line in (rows) key (line.id) {
-                box {
-                    flex-direction: "column"
-                    if (line.role == "section") {
-                        button {
-                            label: line.label
-                            on click => emit fret_inspector_fold(line.id)
-                            height: 24px
-                        }
-                    }
-                    if (line.role == "map-key") {
-                        text_input &key_draft {
-                            aria-label: "Entry key"
-                            value <=> line.editor using change
-                            height: 24px
-                        }
-                        if (line.label == "1") {
-                            button &delete_one {
-                                key: "delete_one"
-                                value: "Delete entry"
-                                on click => emit fret_inspector_map_remove(line.id)
+            col &sheet as part sections {
+                for line, idx in ledger_rows key line.id {
+                    col {
+                        if line.role == "section" {
+                            button(value: line.label, w: 180dp, h: 24dp) {
+                                on click => emit fret_inspector_fold(line.id)
                             }
                         }
-                    }
-                    if (line.role == "field" && line.kind == "string") {
-                        text_input &inscription {
-                            aria-label: line.label
-                            value <=> line.editor using change
-                            height: 24px
-                        }
-                    }
-                    if (line.optional == true && line.path == "maybe") {
-                        button &presence {
-                            key: "presence"
-                            value: "Toggle presence"
-                            on click => {
-                                emit fret_inspector_optional(line.id)
+                        if line.role == "map-key" {
+                            text_input(
+                                value <=> ledger_rows[idx].editor using .change,
+                                inspector_row: line.id,
+                                a11y_label: "Entry key",
+                                w: 180dp,
+                                h: 24dp,
+                            )
+                            if line.label == "1" {
+                                button(value: "Delete entry", test_id: "delete_one") {
+                                    on click => emit fret_inspector_map_remove(line.id)
+                                }
                             }
                         }
-                    }
-                    if (line.kind == "list" && line.path == "items") {
-                        button &add_sample {
-                            key: "add_sample"
-                            value: "Add item"
-                            on click => emit fret_inspector_list_add(line.id)
+                        if line.role == "field" && line.kind == "string" {
+                            text_input(
+                                value <=> ledger_rows[idx].editor using .change,
+                                inspector_row: line.id,
+                                a11y_label: line.label,
+                                w: 180dp,
+                                h: 24dp,
+                            )
                         }
-                    }
-                    if (line.list_item == true && line.path == "items[0]") {
-                        button &remove_first {
-                            key: "remove_first"
-                            value: "Remove first"
-                            on click => emit fret_inspector_list_remove(line.id)
+                        if line.optional == true && line.path == "maybe" {
+                            button(value: "Toggle presence", test_id: "presence") {
+                                on click => emit fret_inspector_optional(line.id)
+                            }
                         }
-                    }
-                    if (line.list_item == true && line.path == "items[2]") {
-                        button &move_third {
-                            key: "move_third"
-                            value: "Move third up"
-                            on click => emit fret_inspector_list_up(line.id)
+                        if line.kind == "list" && line.path == "items" {
+                            button(value: "Add item", test_id: "add_sample") {
+                                on click => emit fret_inspector_list_add(line.id)
+                            }
                         }
-                    }
-                    if (line.error != "" && line.error != null) {
-                        text {
-                            value: line.error ?? ""
+                        if line.list_item == true && line.path == "items[0]" {
+                            button(value: "Remove first", test_id: "remove_first") {
+                                on click => emit fret_inspector_list_remove(line.id)
+                            }
+                        }
+                        if line.list_item == true && line.path == "items[2]" {
+                            button(value: "Move third up", test_id: "move_third") {
+                                on click => emit fret_inspector_list_up(line.id)
+                            }
+                        }
+                        if let error = line.error {
+                            if error != "" { text(error) }
                         }
                     }
                 }
@@ -591,10 +569,21 @@ fn target(target: TargetId) -> TargetRef {
     }
 }
 
+fn tracked_mount() -> MountOptions {
+    MountOptions {
+        track_changes: true,
+        ..Default::default()
+    }
+}
+
 fn compile_skin(skin: &str) -> Arc<fret_data::patch::CompiledModule> {
-    parse_blueprint(skin)
+    let types = include_str!("../fixtures/inspector_rows.fret");
+    let skin = skin.strip_prefix("@fret(1)").unwrap();
+    let mut tags = fret_base::CONTROL_TAGS.to_vec();
+    tags.push(InspectorParts::TAG_SPEC);
+    parse_blueprint(&format!("{types}\n{skin}"))
         .unwrap()
-        .compile(&[InspectorParts::TAG_SPEC])
+        .compile(&tags)
         .unwrap()
 }
 
@@ -609,17 +598,19 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_skin(SKIN)
+    }
+
+    fn with_skin(skin: &str) -> Self {
         let (mut tree, mut store) = (UiTree::new(), DataStore::new());
-        let module = compile_skin(SKIN);
+        let module = compile_skin(skin);
+        let rows = store.path("ledger_rows");
+        assert!(store.set(rows, UiValue::List([].into())));
         let mount = module
-            .mount(&mut tree, &mut store, "Ledger", Default::default())
+            .mount(&mut tree, &mut store, "Ledger", tracked_mount())
             .unwrap();
-        let root = mount
-            .live_nodes()
-            .find(|&node| tree.key(node) == Some("ledger"))
-            .unwrap();
+        let root = mount.named_node("ledger").unwrap();
         let parts = InspectorParts::attach(&tree, &store, &mount, root).unwrap();
-        assert!(store.register_transactional_row_source(&mount, parts.rows));
         let mut harness = Self {
             inspector: InspectorController::default(),
             tree,
@@ -680,12 +671,10 @@ impl Harness {
             .live_nodes()
             .find(|&node| {
                 self.mount
-                    .write_binding(node, "value")
-                    .and_then(|binding| self.store.row_projection(binding.path))
-                    .is_some_and(|(source, _, key, _)| {
-                        source == self.parts.rows
-                            && matches!(key, ValueKey::Str(key) if key.as_ref() == id)
-                    })
+                    .active_prop(&self.store, node, "inspector_row")
+                    .as_ref()
+                    .and_then(UiValue::as_str)
+                    == Some(id)
             })
             .unwrap()
     }
@@ -723,11 +712,7 @@ impl Harness {
     }
 
     fn queue_activation(&mut self, key: &str) {
-        let node = self
-            .mount
-            .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
-            .unwrap();
+        let node = node_with_test_id(&self.mount, &self.store, key).unwrap();
         assert!(
             self.tree
                 .trigger(node, &EventKind::Click, ChangeSource::Keyboard)
@@ -772,6 +757,128 @@ impl Harness {
 }
 
 #[test]
+fn flat_mixed_row_scrub_preserves_target_offsets_and_undo() {
+    use fret_base::{BaseRuntime, PartId};
+    use fret_core::{PointerButton, PointerId, input::PointerPhase};
+
+    let skin = SKIN.replace(
+        "                        if line.optional",
+        r#"
+                        if line.path == "weight" && line.role == "field" {
+                            FlatNumber(value <=> ledger_rows[idx].number_value, row_id: line.id)
+                        }
+                        if line.optional"#,
+    );
+    let skin = format!(
+        "{skin}{}",
+        r#"
+component FlatNumber(inout! value: Number?, row_id: String) wraps headless::DragNumber {
+    drag_number(value <=> value using .change, allow_empty: true, drag_speed: 1.0, inspector_row: row_id) {
+        row {
+            frame(w: 120dp, h: 24dp, hit: .opaque) as part handle
+            text_input(w: 100dp, h: 24dp) as part input
+        }
+    }
+}"#
+    );
+    let mut ui = Harness::with_skin(&skin);
+    let before = [UiValue::F64(10.0), UiValue::F64(30.0)];
+    for (id, value) in [A, B].into_iter().zip(&before) {
+        ui.entries.0.get_mut(&target(id)).unwrap().local = Some(value.clone());
+    }
+    ui.inspector.set_selection(DOCUMENT, [A, B]);
+    ui.refresh();
+    let values = |ui: &Harness| [A, B].map(|id| ui.entries.0[&target(id)].local.clone().unwrap());
+    let control = ui.editor("field", "Weight");
+    assert_eq!(ui.row("field", "Weight")["number_value"], UiValue::Null);
+    let mut base = BaseRuntime::default();
+    base.attach(&mut ui.tree, &mut ui.store, &ui.mount).unwrap();
+    let handle = base
+        .state(base.control(control).unwrap())
+        .unwrap()
+        .part(PartId("handle"))
+        .unwrap();
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([640.0, 720.0])));
+    let bounds = ui.tree.visual_bounds(handle).unwrap();
+    let start = [bounds.x + 10.0, bounds.y + 8.0];
+    let distance = ui.tree.gesture_slop(PointerId::Mouse) + 6.0;
+    let end = [start[0] + distance, start[1]];
+    let mut history = EditHistory::<DocumentEdit>::default();
+    let mut delta = None;
+    for (phase, point) in [
+        (PointerPhase::Down(PointerButton::Primary), start),
+        (PointerPhase::Move([distance, 0.0]), end),
+        (PointerPhase::Up(PointerButton::Primary), end),
+    ] {
+        base.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            phase.at(PointerId::Mouse, point),
+            Default::default(),
+        );
+        let batch = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
+        for published in &batch.actions {
+            let UiAction::SetPath {
+                mode: EditMode::RelativeDelta(offset),
+                phase,
+                ..
+            } = published.action
+            else {
+                panic!("expected relative row proposal: {published:?}")
+            };
+            let outcome = ui.parts.handle_published_action(
+                &mut ui.inspector,
+                &ui.tree,
+                &ui.store,
+                &ui.mount,
+                published,
+                &mut history.recording(&mut ReflectedSink(&mut ui.entries)),
+            );
+            if phase == EditPhase::Commit {
+                assert!(
+                    matches!(outcome, InspectorAction::Applied(receipt) if receipt.applied.changes.len() == 2)
+                );
+                assert!(delta.replace(offset).is_none());
+            } else {
+                assert_eq!(outcome, InspectorAction::Handled);
+                assert_eq!(values(&ui), before);
+                assert_eq!(history.undo_len(), 0);
+            }
+        }
+    }
+    let delta = delta.unwrap();
+    assert!(delta > 0.0);
+    assert_eq!(
+        values(&ui),
+        [UiValue::F64(10.0 + delta), UiValue::F64(30.0 + delta)]
+    );
+    assert_eq!(history.undo_len(), 1);
+    assert!(
+        history
+            .try_undo(|edits| ReflectedSink(&mut ui.entries)
+                .apply(edits[0].reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert_eq!(values(&ui), before);
+}
+
+fn node_with_test_id(mount: &MountedBlueprint, store: &DataStore, key: &str) -> Option<NodeId> {
+    mount.live_nodes().find(|&node| {
+        mount
+            .active_prop(store, node, "test_id")
+            .as_ref()
+            .and_then(UiValue::as_str)
+            == Some(key)
+    })
+}
+
+#[test]
 fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors() {
     let mut ui = Harness::new();
     let data = GroupId("Data".into());
@@ -795,27 +902,17 @@ fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors
     assert_eq!(ui.row("section", "Data")["expanded"], false.into());
 
     let skin = SKIN
-        .replace("template Ledger", "template Cabinet")
+        .replace("component Ledger", "component Cabinet")
         .replace("&ledger", "&cabinet")
-        .replace("key: \"ledger\"", "key: \"cabinet\"")
         .replace("&heading", "&toolbar")
-        .replace("key: \"heading\"", "key: \"toolbar\"")
-        .replace("class: \"paper\"", "class: \"clay\"");
+        .replace("gap: 3dp", "gap: 6dp");
     ui.mount.unmount(&mut ui.tree, &mut ui.store);
     let module = compile_skin(&skin);
     ui.mount = module
-        .mount(&mut ui.tree, &mut ui.store, "Cabinet", Default::default())
+        .mount(&mut ui.tree, &mut ui.store, "Cabinet", tracked_mount())
         .unwrap();
-    let root = ui
-        .mount
-        .live_nodes()
-        .find(|&id| ui.tree.key(id) == Some("cabinet"))
-        .unwrap();
+    let root = ui.mount.named_node("cabinet").unwrap();
     ui.parts = InspectorParts::attach(&ui.tree, &ui.store, &ui.mount, root).unwrap();
-    assert!(
-        ui.store
-            .register_transactional_row_source(&ui.mount, ui.parts.rows)
-    );
     ui.refresh();
     assert_eq!(ui.row("section", "Data")["expanded"], false.into());
     let editor = ui.editor("field", "Fabric");
@@ -1195,10 +1292,9 @@ fn favorite_rows_share_drafts_permissions_and_history_with_canonical_rows() {
                    tx,
                    phase,
                    text: &str| {
-        let binding = ui.mount.write_binding(source, "value").unwrap();
         let action = UiAction::SetPath {
             source,
-            path: binding.path,
+            path: ui.mount.write_binding(source, "value").unwrap().path,
             mode: EditMode::Absolute(text.into()),
             phase,
             reason: fret_core::ChangeReason::Typing,
@@ -1367,27 +1463,29 @@ fn mixed_channel_steps_and_scrubs_preserve_offsets_and_absolute_entry_replaces_t
         .unwrap()
         .values
         .insert("position", UiValue::Vec3([4.0, 5.0, 9.0]));
+    model::initialize_rows(&mut store);
     let source = model::SKIN.replace(
-        "button(\"Edit\") {",
-        r#"drag_number {
-            value: match (channel.value) { Same(n) => n, _ => null }
-            allow-empty: true
-            drag-speed: 1
-            wheel-adjust: true
-            on change(value) => emit edit({ channel: channel.id, value: value })
-            box @part(handle) {
-                test-id: f"{row.label}/{idx}/scrub"
-                width: 60px
-                height: 20px
-            }
-            text_input @part(input) {
-                test-id: f"{row.label}/{idx}/entry"
-                width: 60px
-                height: 20px
+        "button(value: \"Edit\",",
+        r#"ChannelNumber(
+            initial: match channel.value { .Same(n) => n, _ => null },
+            name: f"{row.label}/{idx}",
+        ) {
+            on change(value) => emit edit({ channel: channel.id, number: value })
+        }
+        button(value: "Edit","#,
+    );
+    let number = r#"
+        component ChannelNumber(initial: Number?, name: String) wraps headless::DragNumber {
+            event change(Number?)
+            drag_number(value: initial, allow_empty: true, drag_speed: 1.0, wheel_adjust: true) {
+                row {
+                    frame(test_id: f"{name}/scrub", w: 60dp, h: 20dp, hit: .opaque) as part handle
+                    text_input(test_id: f"{name}/entry", w: 60dp, h: 20dp) as part input
+                }
             }
         }
-        button("Edit") {"#,
-    );
+    "#;
+    let source = model::model_source(&format!("{source}{number}"));
     let mut tags = CONTROL_TAGS.to_vec();
     tags.push(ModelInspectorParts::TAG_SPEC);
     let mut mount = parse_blueprint(&source)
@@ -1404,7 +1502,7 @@ fn mixed_channel_steps_and_scrubs_preserve_offsets_and_absolute_entry_replaces_t
             },
         )
         .unwrap();
-    let root = tree.find_by_key(mount.root(), "panel").unwrap();
+    let root = mount.named_node("panel").unwrap();
     let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, root).unwrap();
     let mut controller = InspectorController::default();
     parts
@@ -1418,8 +1516,11 @@ fn mixed_channel_steps_and_scrubs_preserve_offsets_and_absolute_entry_replaces_t
         let node = mount
             .live_nodes()
             .find(|&node| {
-                tree.semantic_node(node)
-                    .is_some_and(|sem| sem.test_id.as_deref() == Some(test_id))
+                mount
+                    .active_prop(&store, node, "test_id")
+                    .as_ref()
+                    .and_then(UiValue::as_str)
+                    == Some(test_id)
             })
             .unwrap();
         let mut inputs = Vec::new();
@@ -1543,7 +1644,7 @@ fn mixed_channel_steps_and_scrubs_preserve_offsets_and_absolute_entry_replaces_t
                 },
             ));
         }
-        delta.expect("expected a published Commit")
+        delta.unwrap_or_else(|| panic!("expected a published Commit for {input:?}: {batch:?}"))
     };
     let mut expected = [2.0_f32, 5.0];
     for (input, step) in [
@@ -1620,14 +1721,13 @@ fn generic_read_only_reasons_and_driven_fields_project_independently() {
 fn unmounting_an_editor_retires_its_absolute_draft() {
     let mut ui = Harness::new();
     let editor = ui.editor("field", "Fabric");
-    let binding = ui.mount.write_binding(editor, "value").unwrap();
     let mode = EditMode::Absolute("Pending fabric".into());
     let tx = TransactionId::allocate();
     let surface = ui.tree.surface_origin(ui.mount.root());
     for phase in [EditPhase::Begin, EditPhase::Live] {
         let action = UiAction::SetPath {
             source: editor,
-            path: binding.path,
+            path: ui.mount.write_binding(editor, "value").unwrap().path,
             mode: mode.clone(),
             phase,
             reason: fret_core::ChangeReason::Typing,

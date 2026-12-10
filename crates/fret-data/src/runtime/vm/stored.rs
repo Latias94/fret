@@ -8,7 +8,9 @@ use super::scalar::{
     Gradient, GradientKind, GradientValue, LengthValue, SizeAtom, Track, TrackBreadth, TrackValue,
 };
 use super::text::{Rich, Span, SpanStyle, Text};
-use super::value::{Collection, EnumPayload, Payload, Read, Scope, Type, base, is_nullable};
+use super::value::{
+    Collection, ColorValue, EnumPayload, Payload, Read, Scope, Type, base, is_nullable,
+};
 use super::{ValSlot, VmFault, VmResult};
 
 const MAX_STORED_VALUES: usize = 1 << 16;
@@ -156,7 +158,8 @@ impl<'a> Encoder<'_, 'a> {
             Payload::Int(n) => UiValue::I64(n),
             Payload::Uint(n) => UiValue::U64(n),
             Payload::Float(n) => UiValue::F64(n),
-            Payload::Color(lanes) => UiValue::Vec4(lanes),
+            Payload::Color(ColorValue::Straight(color)) => UiValue::Color(color),
+            Payload::Color(ColorValue::Premultiplied(lanes)) => UiValue::Vec4(lanes),
             Payload::Text(text) => self.text(text)?,
             Payload::Asset(id) => UiValue::U64(u64::from(id)),
             Payload::Length(value) => encode_length(value),

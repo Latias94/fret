@@ -2,40 +2,27 @@
 
 action launch() = "launch"
 
-style (.launch) {
+skin Launch {
     bg: #24344c
-    :hover { bg: #304a6f }
+    when .hover { bg: #304a6f }
 }
 
-export template Flat {
-    base_button {
-        key: "launch"
-        class: "launch"
-        aria-label: "Launch"
-        width: 100px
-        height: 32px
-        on press => emit launch()
-        text("Launch") { color: #eff5ff }
+export component Flat() {
+    base_button(w: 100dp, h: 32dp) {
+        row &launch(w: 100dp, h: 32dp, skin: Launch, a11y_label: "Launch", hit: .opaque) as part trigger {
+            on press => emit launch()
+            text("Launch", color: #eff5ff)
+        }
     }
 }
 
-export template Framed {
-    base_button {
-        key: "launch"
-        width: 140px
-        height: 48px
-        padding: 4px
-        on press => emit launch()
-        row {
-            gap: 4px
-            box { width: 12px; height: 12px; bg: #e99243 }
-            box @part(trigger) {
-                key: "trigger"
-                class: "launch"
-                aria-label: "Launch"
-                width: 100px
-                height: 32px
-                text("Launch") { color: #eff5ff }
+export component Framed() {
+    base_button(w: 140dp, h: 48dp, pad: 4dp) {
+        row(w: 1fr, h: 1fr, gap: 4dp) {
+            frame(w: 12dp, h: 12dp, bg: #e99243)
+            row &trigger(w: 100dp, h: 32dp, skin: Launch, a11y_label: "Launch", hit: .opaque) as part trigger {
+                on press => emit launch()
+                text("Launch", color: #eff5ff)
             }
         }
     }

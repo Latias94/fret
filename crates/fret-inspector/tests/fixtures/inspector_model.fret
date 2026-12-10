@@ -1,0 +1,91 @@
+@fret(1)
+
+struct InspectorModel {
+    document: u64
+    targets: List<u64>
+}
+
+enum Consensus<T> {
+    Same(T),
+    SameNull,
+    Mixed,
+    Unavailable(String),
+}
+
+struct InspectorEditIssue {
+    code: String
+    message: String
+}
+
+struct InspectorDraft {
+    mode: String
+    number: Number?
+    integer: Int?
+    unsigned: u64?
+    boolean: Bool?
+    text: String?
+    color: Color?
+    issue: InspectorEditIssue?
+}
+
+struct InspectorChannel {
+    id: String
+    label: String
+    value: Consensus<Number>
+    driven: Bool
+    editable: Bool
+    read_only_reason: String?
+    draft: InspectorDraft?
+}
+
+struct InspectorChoice {
+    id: String
+}
+
+struct InspectorScalar {
+    id: String
+    kind: String
+    number: Consensus<Number>
+    integer: Consensus<Int>
+    unsigned: Consensus<u64>
+    boolean: Consensus<Bool>
+    text: Consensus<String>
+    color: Consensus<Color>
+    choices: List<InspectorChoice>
+    asset_types: List<String>
+    editable: Bool
+    driven: Bool
+    read_only_reason: String?
+    draft: InspectorDraft?
+}
+
+struct InspectorRow {
+    id: String
+    label: String
+    path: String
+    section: String
+    section_expanded: Bool
+    depth: Int
+    favorite: Bool
+    in_favorites: Bool
+    override_state: String
+    keyframe: String
+    collapsible: Bool
+    child_count: Int
+    match_start: Int?
+    match_end: Int?
+    channels: List<InspectorChannel>
+    scalar: InspectorScalar
+}
+
+struct InspectorEditRequest {
+    channel: String? = null
+    number: Number? = null
+    integer: Int? = null
+    unsigned: u64? = null
+    boolean: Bool? = null
+    text: String? = null
+    color: Color? = null
+    op: String? = null
+    path: String? = null
+}

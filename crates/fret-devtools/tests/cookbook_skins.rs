@@ -26,7 +26,7 @@ fn distinct_skins_dispatch_the_same_pointer_and_keyboard_action() {
             .unwrap();
         let root = mount.root();
         tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
-        let primary = tree.find_by_key(root, trigger).unwrap();
+        let primary = mount.named_node(trigger).unwrap();
         assert_eq!(
             tree.semantic_node(primary).unwrap().role,
             SemanticsRole::Button

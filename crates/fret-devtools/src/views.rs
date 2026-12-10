@@ -5,7 +5,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue, ValueKind,
-    patch::{CascadePropertyTrace, CascadeTier, MountedBlueprint},
+    patch::MountedBlueprint,
     store::{InspectedValue, InspectionWriteError, PathInspection, StoreId},
 };
 use fret_render::{Color, TextureId};
@@ -118,7 +118,7 @@ fn names(names: impl Iterator<Item = &'static str>) -> UiValue {
 }
 
 impl Session {
-    pub(crate) fn project_cascade(
+    pub(crate) fn project_style(
         &self,
         tree: &UiTree,
         store: &DataStore,
@@ -126,85 +126,31 @@ impl Session {
     ) -> UiValue {
         let selected = self.selected_subject(tree);
         let properties = selected.and_then(|node| {
-            let mount = mounts
+            mounts
                 .iter()
-                .find(|mount| mount.tree_id() == tree.id() && mount.is_live_node(node))?;
-            Some(mount.cascade_trace(tree, store, node))
+                .find_map(|mount| mount.style_trace(tree, store, node))
         });
         object([
             ("selected", node_value(selected)),
             ("available", properties.is_some().into()),
             (
                 "properties",
-                list(
-                    properties
-                        .into_iter()
-                        .flatten()
-                        .map(|trace| cascade_property(store, trace)),
-                ),
+                list(properties.into_iter().flatten().map(
+                    |(name, value, origin, dependencies)| {
+                        object([
+                            ("property", name.into()),
+                            ("value", value.cloned().unwrap_or(UiValue::Null)),
+                            ("origin", origin.into()),
+                            (
+                                "dependencies",
+                                list(dependencies.into_iter().map(|path| path_edge(store, path))),
+                            ),
+                        ])
+                    },
+                )),
             ),
         ])
     }
-}
-
-fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
-    let winner = trace.winner;
-    object([
-        ("property", trace.property.into()),
-        ("winner", winner.map_or(UiValue::Null, count)),
-        (
-            "declarations",
-            list(
-                trace
-                    .declarations
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, declaration)| {
-                        object([
-                            ("id", count(index)),
-                            ("property", declaration.property.into()),
-                            (
-                                "selector",
-                                declaration.selector.map_or(UiValue::Null, UiValue::from),
-                            ),
-                            (
-                                "layer",
-                                declaration.layer.map_or(UiValue::Null, UiValue::from),
-                            ),
-                            (
-                                "tier",
-                                match declaration.tier {
-                                    Some(CascadeTier::Base) => "base".into(),
-                                    Some(CascadeTier::Refined) => "refined".into(),
-                                    None => UiValue::Null,
-                                },
-                            ),
-                            (
-                                "source",
-                                declaration.source.map_or(UiValue::Null, |span| {
-                                    object([
-                                        ("file_id", span.file_id.into()),
-                                        ("start", count(span.start)),
-                                        ("length", count(span.len)),
-                                    ])
-                                }),
-                            ),
-                            ("matches", declaration.matches.into()),
-                            ("winner", (winner == Some(index)).into()),
-                            (
-                                "tokens",
-                                list(
-                                    declaration
-                                        .token_dependencies
-                                        .into_iter()
-                                        .map(|path| path_edge(store, path)),
-                                ),
-                            ),
-                        ])
-                    }),
-            ),
-        ),
-    ])
 }
 
 pub(crate) fn events(

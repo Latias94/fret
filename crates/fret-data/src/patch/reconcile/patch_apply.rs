@@ -91,18 +91,17 @@ impl MountedBlueprint {
         mode: ApplyMode<'_, '_>,
         presence: Option<&mut PresenceSettlement<'_>>,
     ) -> Checked<FlushStats> {
+        #[cfg(feature = "source")]
+        if self.mounted_bundle.is_some() {
+            return self.apply_bundle(
+                tree,
+                store,
+                replacement.map(|(program, _)| program),
+                matches!(mode, ApplyMode::Reset),
+            );
+        }
         let mut publication = store.begin_publication();
         let prepared = (|| {
-            #[cfg(feature = "source")]
-            if self.mounted_bundle.is_some() {
-                self.ensure_root(tree)?;
-                let mut prepared = PreparedApply::layout_only();
-                if let Some((program, _)) = replacement {
-                    self.reload_bundle(tree, &mut publication, &program)?;
-                    prepared.replacement = Some(program);
-                }
-                return Ok(prepared);
-            }
             let prepared = self.prepare_apply(
                 tree,
                 &mut publication,
@@ -145,16 +144,9 @@ impl MountedBlueprint {
         store: &mut DataStore,
         prepared: PreparedApply,
     ) -> (FlushStats, SmallVec<[NodeId; 4]>) {
-        #[cfg(feature = "source")]
-        if self.mounted_bundle.is_some() {
-            if let Some(program) = prepared.replacement {
-                self.program = program;
-            }
-            store.sync_tree_language(tree);
-            self.refresh_bundle(tree, store);
-            return Default::default();
-        }
         let PreparedApply {
+            #[cfg(feature = "source")]
+                bundle: _,
             replacement,
             container_sites,
             themes,

@@ -1,14 +1,14 @@
-use fret_base::{BaseRuntime, CONTROL_TAGS, ControlId, PartId, TreeView, TreeViewSkin, WriteIssue};
+use fret_base::{BaseRuntime, CONTROL_TAGS, ControlId, PartId, WriteIssue};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree, UiValue,
+    ActiveInputDevice, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{
     DataStore, FieldKind, parse_blueprint,
-    patch::{MountOptions, MountedBlueprint},
+    patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_inspector::asset::{
     ASSET_CLEAR_ACTION, ASSET_PICK_ACTION, ASSET_PICKER_TAG, AssetAssignment, AssetCatalog,
@@ -91,17 +91,9 @@ impl Cabinet {
             )
             .unwrap();
         runtime.attach(&mut tree, &mut store, &mount).unwrap();
-        let root = tree.find_by_key(mount.root(), "cabinet").unwrap();
-        let picker = AssetPicker::attach(
-            &mut tree,
-            &mut store,
-            &mut runtime,
-            &mount,
-            root,
-            TreeViewSkin::new(module, "InventoryCard", 5).with_overscan(0),
-            config,
-        )
-        .unwrap();
+        let root = mount.named_node("cabinet").unwrap();
+        let picker =
+            AssetPicker::attach(&mut tree, &mut store, &mut runtime, &mount, root, config).unwrap();
         let mut cabinet = Self {
             tree,
             store,
@@ -137,32 +129,36 @@ impl Cabinet {
             LayoutPass::new(ViewportMetrics::new([420.0, 250.0])).with_text(&mut self.text, 1.0),
         );
         self.picker
-            .refresh_layout(&mut self.tree, &mut self.store, &mut self.runtime)
+            .refresh_layout(
+                &mut self.tree,
+                &mut self.store,
+                &mut self.runtime,
+                &mut self.mount,
+            )
             .unwrap();
         self.tree.layout(
             LayoutPass::new(ViewportMetrics::new([420.0, 250.0])).with_text(&mut self.text, 1.0),
         );
     }
 
-    fn view(&self) -> &TreeView {
-        self.runtime
-            .tree_view(self.runtime.control(self.picker.parts().results).unwrap())
-            .unwrap()
-    }
-
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        match key {
+            "phrase" => self
+                .runtime
+                .state(self.search())
+                .unwrap()
+                .part(PartId("input"))
+                .unwrap(),
+            _ => self.mount.named_node(key).unwrap(),
+        }
     }
 
     fn row(&self, id: AssetId) -> NodeId {
-        self.view().row_node(&id.0.to_string()).unwrap()
+        self.picker.result_row(&self.tree, id).unwrap()
     }
 
     fn model(&self, key: &str) -> &UiValue {
-        let path = self
-            .mount
-            .local_path(self.mount.root_instance(), "inventory")
-            .unwrap();
+        let path = self.mount.state_path(None, "inventory").unwrap();
         &self.store.get(path).unwrap().as_object().unwrap()[key]
     }
 
@@ -394,18 +390,18 @@ fn independent_skin_quick_pick_preserves_missing_reference_and_rejected_draft() 
         chair_option["label"].as_str(),
         Some("Chair - Mesh - models/chair")
     );
-    assert_eq!(ui.view().visible_keys().len(), 3);
+    assert_eq!(ui.picker.result_count(), 3);
     ui.focus(input);
     ui.send(InputEvent::ImePreedit {
         text: "Sta".into(),
         selection_utf16: None,
     });
-    assert_eq!(ui.view().visible_keys().len(), 3);
+    assert_eq!(ui.picker.result_count(), 3);
     assert!(ui.tree.marked_range_utf16(input).is_some());
     ui.send(InputEvent::TextCommit("Stage".into()));
     ui.layout();
     assert!(ui.popup_open());
-    assert_eq!(ui.view().visible_keys().len(), 1);
+    assert_eq!(ui.picker.result_count(), 1);
     ui.key(KeyCode::Arrow(NavDirection::Down));
     let option = ui
         .tree
@@ -544,7 +540,7 @@ fn asset_browser_highlight_tracks_tree_focus_without_changing_selection() {
     let browser = ui.picker.parts().results;
     let row = ui.row(CHAIR);
     let search = ui.node("phrase");
-    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), None);
+    assert_eq!(ui.tree.style(row).unwrap().opacity, 1.0);
 
     ui.click(CHAIR, Modifiers::default());
     assert_eq!(ui.selection(), [CHAIR]);
@@ -553,24 +549,131 @@ fn asset_browser_highlight_tracks_tree_focus_without_changing_selection() {
         ui.tree.semantic_node(browser).unwrap().active_descendant,
         Some(row)
     );
-    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), Some("true"));
-    assert_eq!(
-        ui.tree.state_attr(ui.row(TABLE), "data-tree-focused"),
-        Some("true")
-    );
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.tree.style(row).unwrap().opacity, 0.9);
+    assert_eq!(ui.tree.style(ui.row(TABLE)).unwrap().opacity, 0.9);
 
     let search_point = ui.center(search);
     ui.down(search_point);
     ui.up(search_point);
     assert_eq!(ui.tree.focused(), Some(search));
     assert_eq!(ui.selection(), [CHAIR]);
-    assert_eq!(ui.tree.state_attr(row, "data-tree-focused"), None);
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.tree.style(row).unwrap().opacity, 1.0);
     assert!(
         ui.tree
             .semantic_flags(row)
             .contains(SemanticsFlags::SELECTED)
     );
     assert!(ui.actions().is_empty());
+}
+
+#[test]
+fn picker_reattaches_after_replacing_results_and_routes_gamepad_input() {
+    let mut ui = Cabinet::new(inventory(), "", false);
+    let prior = ui.picker.parts().results;
+    let adapter = "asset_picker_rows";
+    let initial = ui.mount.virtual_adapter_revision(adapter).unwrap();
+    patch_blueprint(
+        &mut ui.tree,
+        &mut ui.store,
+        &mut ui.mount,
+        parse_blueprint(&SKIN.replace("&viewport", "&new_viewport")).unwrap(),
+    )
+    .unwrap();
+    ui.runtime
+        .attach(&mut ui.tree, &mut ui.store, &ui.mount)
+        .unwrap();
+    ui.mount.remove_virtual_adapter(adapter);
+    assert_eq!(ui.mount.virtual_adapter_revision(adapter), Some(initial));
+    let root = ui.node("cabinet");
+    let mut config = AssetPickerConfig::default();
+    config.pick_action = "cabinet.choose".into();
+    config.clear_action = "cabinet.unlink".into();
+    ui.picker = AssetPicker::attach(
+        &mut ui.tree,
+        &mut ui.store,
+        &mut ui.runtime,
+        &ui.mount,
+        root,
+        config,
+    )
+    .unwrap();
+    ui.refresh();
+    assert!(
+        ui.mount
+            .virtual_adapter_revision(adapter)
+            .unwrap()
+            .generation
+            > initial.generation
+    );
+    let browser = ui.picker.parts().results;
+    assert_ne!(browser, prior);
+    ui.focus(browser);
+    for asset in [CHAIR, TABLE] {
+        let response = ui.send(InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        });
+        assert!(response.consumed);
+        assert_eq!(ui.tree.focused(), Some(browser));
+        assert_eq!(
+            ui.tree.semantic_node(browser).unwrap().active_descendant,
+            Some(ui.row(asset))
+        );
+    }
+    assert!(
+        ui.send(InputEvent::GamepadButton {
+            seat: SeatId::PRIMARY,
+            button: KeyCode::GamepadSouth,
+            pressed: true,
+            repeat: false,
+        })
+        .consumed
+    );
+    let (action, request) = ui.action();
+    assert_eq!(request.assignment, AssetAssignment::Set(TABLE));
+    assert!(matches!(
+        action,
+        UiAction::Trigger {
+            source_kind: fret_core::ChangeSource::Gamepad,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fractional_scroll_realizes_partial_rows_and_both_overscan_edges() {
+    let catalog = AssetCatalog::new((0..20).map(|index| {
+        asset(
+            AssetId(index),
+            &format!("models/{index:02}"),
+            &format!("Asset {index:02}"),
+            "Mesh",
+        )
+    }))
+    .unwrap();
+    let mut ui = Cabinet::new(catalog, "", true);
+    let viewport = ui.picker.parts().results;
+    let _ = ui.tree.set_scroll_offset(viewport, [0.0, 47.5]);
+    ui.layout();
+    assert_eq!(ui.tree.scroll_offset(viewport)[1], 47.5);
+    for index in 0..20 {
+        assert_eq!(
+            ui.picker.result_row(&ui.tree, AssetId(index)).is_some(),
+            index < 8,
+            "row {index}"
+        );
+    }
+    ui.focus(viewport);
+    ui.key(KeyCode::End);
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.action().1.assignment, AssetAssignment::Set(AssetId(19)));
 }
 
 #[test]
@@ -616,9 +719,9 @@ fn large_inventory_reuses_the_virtual_tree_and_bounds_quick_picks() {
     .unwrap();
     let mut ui = Cabinet::new(catalog, "", false);
     assert_eq!(ui.model("options").as_list().unwrap().len(), 2);
-    assert_eq!(ui.view().visible_keys().len(), 90);
-    assert_eq!(ui.view().resident_slots(), 5);
-    assert!(ui.view().row_node("90").is_none());
+    assert_eq!(ui.picker.result_count(), 90);
+    assert_eq!(ui.picker.mounted_result_count(&ui.tree), 6);
+    assert!(ui.picker.result_row(&ui.tree, AssetId(90)).is_none());
     let editor = ui
         .runtime
         .state(ui.search())
@@ -628,8 +731,8 @@ fn large_inventory_reuses_the_virtual_tree_and_bounds_quick_picks() {
     assert_eq!(editor, ui.node("phrase"));
     ui.focus(ui.picker.parts().results);
     ui.key(KeyCode::End);
-    assert!(ui.view().row_node("90").is_some());
-    assert_eq!(ui.view().resident_slots(), 5);
+    assert!(ui.picker.result_row(&ui.tree, AssetId(90)).is_some());
+    assert_eq!(ui.picker.mounted_result_count(&ui.tree), 6);
     ui.layout();
     ui.key(KeyCode::Enter);
     assert_eq!(ui.action().1.assignment, AssetAssignment::Set(AssetId(90)));

@@ -3162,7 +3162,19 @@ impl DataStore {
 
     /// Returns the named backing path, including for a synthetic row projection.
     pub fn row_source_path(&self, path: PathId) -> PathId {
-        self.state.row_source_path(path)
+        self.state
+            .row_source_path(self.value_lenses.get(&path).map_or(path, |lens| lens.base))
+    }
+
+    /// Resolves a projected row field into its backing list, row index, and field name.
+    pub fn row_field_binding(&self, path: PathId) -> Option<(PathId, usize, &str)> {
+        let lens = self.value_lenses.get(&path)?;
+        let [row, field] = lens.fields.as_slice() else {
+            return None;
+        };
+        row.name
+            .is_none()
+            .then_some((lens.base, row.ordinal, field.name.as_deref()?))
     }
 
     pub(crate) fn register_mount_row_writer(&mut self, mount: MountToken, source: PathId) -> bool {
@@ -4885,23 +4897,31 @@ impl DataStore {
         }
         if host {
             let (base, mode) = if let Some(lens) = self.value_lenses.get(&path) {
-                let proposal = self
-                    .public_value(path)
-                    .and_then(|current| mode.apply_to(current))
-                    .and_then(|value| {
-                        ValueField::replace(
-                            &lens.fields,
-                            self.public_value(lens.base)?.clone(),
-                            value,
-                        )
-                    })
-                    .filter(|value| self.can_set_value(lens.base, value));
-                let mode = match proposal {
-                    Some(value) => EditMode::Absolute(value),
-                    None if phase == EditPhase::Cancel => mode,
-                    None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
-                };
-                (lens.base, mode)
+                if self.mounts.values().any(|mount| {
+                    mount.tree == tree
+                        && mount.tracked_nodes.contains_key(source)
+                        && mount.transactional_row_sources.contains(&lens.base)
+                }) {
+                    (path, mode)
+                } else {
+                    let proposal = self
+                        .public_value(path)
+                        .and_then(|current| mode.apply_to(current))
+                        .and_then(|value| {
+                            ValueField::replace(
+                                &lens.fields,
+                                self.public_value(lens.base)?.clone(),
+                                value,
+                            )
+                        })
+                        .filter(|value| self.can_set_value(lens.base, value));
+                    let mode = match proposal {
+                        Some(value) => EditMode::Absolute(value),
+                        None if phase == EditPhase::Cancel => mode,
+                        None => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
+                    };
+                    (lens.base, mode)
+                }
             } else {
                 (base, mode)
             };
@@ -5252,6 +5272,27 @@ impl DataStore {
             .owned_paths
             .insert(path);
         path
+    }
+
+    pub(crate) fn transfer_bundle_state(
+        &mut self,
+        old: MountToken,
+        new: MountToken,
+        path: PathId,
+    ) -> bool {
+        if !self
+            .mounts
+            .get_mut(&old)
+            .is_some_and(|mount| mount.owned_paths.remove(&path))
+        {
+            return false;
+        }
+        self.mounts
+            .get_mut(&new)
+            .expect("active event scope")
+            .owned_paths
+            .insert(path);
+        true
     }
 
     pub(crate) fn allocate_value_lens(

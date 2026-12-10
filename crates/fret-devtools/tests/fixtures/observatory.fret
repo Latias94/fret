@@ -1,195 +1,157 @@
 @fret(1)
 
-action fret_devtools_apply_draft() = "fret.devtools.apply-draft"
-action fret_devtools_filter_events(Value) = "fret.devtools.filter-events"
-action fret_devtools_hard_reset_state() = "fret.devtools.hard-reset-state"
-action fret_devtools_pause_events() = "fret.devtools.pause-events"
-action fret_devtools_select_element() = "fret.devtools.select-element"
-action fret_devtools_select_path(Value) = "fret.devtools.select-path"
-action fret_devtools_toggle_branch() = "fret.devtools.toggle-branch"
-action fret_devtools_toggle_pseudo(Value) = "fret.devtools.toggle-pseudo"
-action fret_devtools_view(Value) = "fret.devtools.view"
-@tokens {
-    outline: #7b3769
-    cpu: #745b25
-    gpu: #38734c
+action apply_draft() = "fret.devtools.apply-draft"
+action filter_events(String) = "fret.devtools.filter-events"
+action hard_reset_state() = "fret.devtools.hard-reset-state"
+action pause_events() = "fret.devtools.pause-events"
+action pick() = "fret.devtools.pick"
+action select_element() = "fret.devtools.select-element"
+action select_path(Int) = "fret.devtools.select-path"
+action toggle_branch() = "fret.devtools.toggle-branch"
+action toggle_pseudo(String) = "fret.devtools.toggle-pseudo"
+action select_view(String) = "fret.devtools.view"
+
+tokens Palette {
+    outline: Color = #7b3769
+    cpu: Color = #745b25
+    gpu: Color = #38734c
 }
-theme night @theme(palette: "dark") {
-    @tokens {
-        outline: #e18bc1
-        cpu: #eabe65
-        gpu: #83d697
-    }
+
+theme night for Palette {
+    outline = #e18bc1
+    cpu = #eabe65
+    gpu = #83d697
 }
-theme day @theme(palette: "light") {
-    @tokens {
-        outline: #712453
-    }
-}
-theme contrast @theme(contrast: true) {
-    @tokens {
-        outline: #ffffff
-    }
-}
-template Observatory {
+
+theme day for Palette { outline = #712453 }
+theme contrast for Palette { outline = #ffffff }
+
+struct Elements { can_reset_state: Bool }
+struct Property { property: String }
+struct StyleView { properties: List<Property> }
+struct StorePath { id: Int; name: String }
+struct StoreView { rows: List<StorePath> }
+struct EventRow { id: Int; kind: String }
+struct EventsView { rows: List<EventRow> }
+struct PerfView { available: Bool }
+
+export component Observatory() {
     state view: String = "elements"
-    state elements: Value = null
+    state elements: Elements? = null
     state element_query: String = ""
-    state cascade: Value = null
-    state store_model: Value = null
+    state style: StyleView? = null
+    state store_model: StoreView? = null
     state store_query: String = ""
     state store_draft: String = ""
-    state events: Value = null
-    state perf: Value = null
-    devtools_panel {
-        width: 250px
-        height: 260px
-        content-color: $(outline)
-        clip-color: $(outline)
-        dirty-color: $(outline)
-        batch-color: $(outline)
-        cpu-color: $(cpu)
-        gpu-color: $(gpu)
-        text &heading {
-            key: "heading"
-            value: "Observatory"
-        }
-        box {
-            height: 20px
-            flex-direction: "row"
-            button &show_elements {
-                key: "show_elements"
-                value: "Tree"
-                on click => emit fret_devtools_view("elements");
-            }
-            button &show_cascade {
-                key: "show_cascade"
-                value: "Rules"
-                on click => emit fret_devtools_view("cascade");
-            }
-            button &show_store {
-                key: "show_store"
-                value: "Store"
-                on click => emit fret_devtools_view("store");
-            }
-            button &show_events {
-                key: "show_events"
-                value: "Events"
-                on click => emit fret_devtools_view("events");
-            }
-            button &show_perf {
-                key: "show_perf"
-                value: "Perf"
-                on click => emit fret_devtools_view("perf");
-            }
-        }
-        box @part(elements) {
-            text_input &search_nodes {
-                key: "search_nodes"
-                value <=> element_query using change
-                aria-label: "Find nodes"
-                height: 20px
-            }
-            button &force_hover {
-                key: "force_hover"
-                value: "Toggle hover"
-                on click => emit fret_devtools_toggle_pseudo("hover");
-            }
-            button &reset_state {
-                key: "reset_state"
-                value: "Hard Reset State"
-                on click => emit fret_devtools_hard_reset_state();
-                disabled: elements.can_reset_state != true
-            }
-            host_slot &visible_rows @part(element-rows) {
-                key: "visible_rows"
-                scroll-axis: "vertical"
-                width: 220px
-                height: 60px
-            }
-        }
-        box @part(cascade) {
-            for property in (cascade.properties) key (property.property) {
-                text {
-                    value: property.property
+    state events: EventsView? = null
+    state perf: PerfView? = null
+    state dark_palette: Bool = false
+
+    devtools_panel(
+        w: 250dp,
+        h: 260dp,
+        content_color: $Palette.outline,
+        clip_color: $Palette.outline,
+        dirty_color: $Palette.outline,
+        batch_color: $Palette.outline,
+        cpu_color: $Palette.cpu,
+        gpu_color: $Palette.gpu,
+    ) @theme(apply: $env.prefers_high_contrast ? contrast : dark_palette ? night : day) {
+        col(w: 1fr, h: 1fr) {
+            text &heading("Observatory")
+            row(h: 20dp) {
+                button &show_elements(h: 20dp) {
+                    on click => emit select_view("elements")
+                    text("Tree")
+                }
+                button &show_style(h: 20dp) {
+                    on click => emit select_view("style")
+                    text("Style")
+                }
+                button &show_store(h: 20dp) {
+                    on click => emit select_view("store")
+                    text("Store")
+                }
+                button &show_events(h: 20dp) {
+                    on click => emit select_view("events")
+                    text("Events")
+                }
+                button &show_perf(h: 20dp) {
+                    on click => emit select_view("perf")
+                    text("Perf")
                 }
             }
-        }
-        box @part(store) {
-            text_input &search_paths {
-                key: "search_paths"
-                value <=> store_query using change
-                aria-label: "Find paths"
-                height: 20px
+            col as part elements {
+                text_input &search_nodes(value <=> element_query using .change, a11y_label: "Find nodes", h: 20dp)
+                button &pick(h: 20dp, a11y_label: "Pick a node") {
+                    on click => emit pick()
+                    text("Pick")
+                }
+                button &force_hover(h: 20dp) {
+                    on click => emit toggle_pseudo("hover")
+                    text("Toggle hover")
+                }
+                button &reset_state(h: 20dp, disabled: !(elements?.can_reset_state ?? false)) {
+                    on click => emit hard_reset_state()
+                    text("Hard Reset State")
+                }
+                host_slot &visible_rows(key: "visible_rows", axis: .y, w: 220dp, h: 80dp) as part element_rows
             }
-            for path in (store_model.rows) key (path.id) {
-                button {
-                    value: path.name
-                    on click => emit fret_devtools_select_path(path.id);
+            col as part style {
+                for property in style?.properties ?? [] key property.property {
+                    text(property.property)
                 }
             }
-            text_input &draft {
-                key: "draft"
-                value <=> store_draft using change
-                aria-label: "Proposed value"
-                height: 20px
-            }
-            button &apply {
-                key: "apply"
-                value: "Apply"
-                on click => emit fret_devtools_apply_draft();
-            }
-        }
-        box @part(events) {
-            button &pause {
-                key: "pause"
-                value: "Pause or resume"
-                on click => emit fret_devtools_pause_events();
-            }
-            button &edits {
-                key: "edits"
-                value: "Only edits"
-                on click => emit fret_devtools_filter_events("edit");
-            }
-            for event in (events.rows) key (event.id) {
-                text {
-                    value: event.kind
+            col as part store {
+                text_input &search_paths(value <=> store_query using .change, a11y_label: "Find paths", h: 20dp)
+                for path in store_model?.rows ?? [] key path.id {
+                    button(h: 20dp) {
+                        on click => emit select_path(path.id)
+                        text(path.name)
+                    }
+                }
+                text_input &draft(value <=> store_draft using .change, a11y_label: "Proposed value", h: 20dp)
+                button &apply(h: 20dp) {
+                    on click => emit apply_draft()
+                    text("Apply")
                 }
             }
-        }
-        box @part(perf) {
-            text &timing_status {
-                key: "timing_status"
-                value: perf.available == true ? "Timing available" : "Timing unavailable"
+            col as part events {
+                button &pause(h: 20dp) {
+                    on click => emit pause_events()
+                    text("Pause or resume")
+                }
+                button &edits(h: 20dp) {
+                    on click => emit filter_events("edit")
+                    text("Only edits")
+                }
+                for event in events?.rows ?? [] key event.id {
+                    text(event.kind)
+                }
             }
-            box @part(perf-plot) {
-                width: 180px
-                height: 72px
+            col as part perf {
+                text &timing_status((perf?.available ?? false) ? "Timing available" : "Timing unavailable")
+                frame(w: 180dp, h: 72dp) as part perf_plot
             }
         }
     }
 }
-template HierarchyRow {
+
+export component HierarchyRow() {
     state label: String = ""
     state depth: Int = 0
     state branch: Bool = false
     state expanded: Bool = false
     state selected: Bool = false
-    devtools_element {
-        height: 20px
-        box @part(item) {
-            height: 20px
-            flex-direction: "row"
-            button &fold {
-                key: "fold"
-                value: expanded ? "-" : "+"
-                disabled: !branch
-                on click => emit fret_devtools_toggle_branch();
+    devtools_element(w: 1fr, h: 20dp) {
+        row(w: 1fr, h: 20dp) as part item {
+            button &fold(w: 24dp, h: 20dp, disabled: !branch) {
+                on click => emit toggle_branch()
+                text(expanded ? "-" : "+")
             }
-            button &inspect {
-                key: "inspect"
-                value: label
-                on click => emit fret_devtools_select_element();
+            button &inspect(w: 1fr, h: 20dp, a11y_selected: selected) {
+                on click => emit select_element()
+                text(label)
             }
         }
     }

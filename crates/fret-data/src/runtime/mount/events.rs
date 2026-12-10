@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, PoisonError, RwLock, Weak},
 };
 
-use fret_core::{ActionId, AuthoredEvent, EventKind, NodeId, UiAction, WriteBinding};
+#[cfg(feature = "source")]
+use fret_core::NodeId;
+use fret_core::{ActionId, AuthoredEvent, EventKind, UiAction, WriteBinding};
 use fret_loader::{
     ActionDesc, DagOwnerKind, OP_FIELD_OR_TUPLE_GET, OP_INDEX_LIST, OP_IS_PROVIDED,
     OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_PARAM, OP_LOAD_STATE, OP_SELECT, TAINT_PUBLIC,
@@ -33,17 +35,43 @@ const MAX_OPERATIONS: usize = 1024;
 const MAX_DEPTH: usize = 96;
 
 pub(super) struct Scope {
-    token: MountToken,
-    dropped: Weak<DroppedMounts>,
+    registration: EventRegistration,
     _lifetime: Arc<()>,
     image: Arc<Image>,
 }
 
-impl Drop for Scope {
+struct EventRegistration {
+    token: MountToken,
+    dropped: Weak<DroppedMounts>,
+}
+
+impl Drop for EventRegistration {
     fn drop(&mut self) {
         if let Some(dropped) = self.dropped.upgrade() {
             dropped.push(self.token, std::iter::empty());
         }
+    }
+}
+
+type Signature = Vec<(Option<SmolStr>, u16)>;
+
+struct Handler {
+    kind: EventKind,
+    frame: usize,
+    body: usize,
+    signature: Option<Signature>,
+}
+
+pub(super) struct PreparedEvents {
+    registration: EventRegistration,
+    sites: BTreeMap<usize, Vec<Handler>>,
+    actions: BTreeMap<u64, (ActionId, ActionDesc)>,
+}
+
+impl PreparedEvents {
+    #[cfg(feature = "hot-reload")]
+    pub(super) fn has_route(&self, node: usize) -> bool {
+        self.sites.contains_key(&node)
     }
 }
 
@@ -80,6 +108,7 @@ impl Image {
 struct Frame {
     owner: u16,
     caller: Option<(usize, usize)>,
+    state_scope: usize,
     parameters: BTreeMap<u16, UiValue>,
     host_parameters: SmallVec<[u16; 4]>,
     provided: SmallVec<[u16; 4]>,
@@ -114,6 +143,7 @@ impl Frame {
         Self {
             owner: instance.owner,
             caller: instance.caller,
+            state_scope: instance.state_scope,
             computed,
             parameters: instance.parameters.clone(),
             host_parameters: instance.host_parameters.clone(),
@@ -144,7 +174,7 @@ pub(crate) struct BundleEventRoute {
     image: Arc<Image>,
     frame: usize,
     handler: usize,
-    signature: Option<Vec<(Option<SmolStr>, u16)>>,
+    signature: Option<Signature>,
     readbacks: Arc<BTreeMap<SmolStr, (usize, u32)>>,
 }
 
@@ -156,6 +186,100 @@ pub(super) struct Site {
 }
 
 impl MountedBundle {
+    #[cfg(feature = "source")]
+    pub(crate) fn state_path(&self, node: Option<NodeId>, name: &str) -> Option<PathId> {
+        let index = match node {
+            Some(node) => self.nodes.iter().find(|entry| entry.node == node)?.instance,
+            None => 0,
+        };
+        let owner = self.rom.owners.get(&self.instances.get(index)?.owner)?;
+        let binding = owner
+            .records
+            .iter()
+            .filter(|record| record.tag == rom::STATE)
+            .flat_map(|record| owner.refs(record))
+            .find(|binding| self.bundle.string(binding.name) == Some(name));
+        let image = &self.event_scope.as_ref()?.image;
+        if let Some(binding) = binding {
+            return image
+                .state
+                .get(&(self.instances[index].state_scope, binding.slot?))
+                .copied();
+        }
+        self.rom.globals.iter().find_map(|owner| {
+            let owner = self.rom.owners.get(owner)?;
+            let record = owner
+                .records
+                .first()
+                .filter(|record| record.tag == rom::STATE)?;
+            let slot = owner
+                .refs(record)
+                .find(|binding| self.bundle.string(binding.name) == Some(name))?
+                .slot?;
+            image.global_state.get(&slot).copied()
+        })
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn public_binding_path(&self, node: NodeId, name: &str) -> Option<PathId> {
+        let retained = self.nodes.iter().find(|entry| entry.node == node)?;
+        let property = crate::schema::canonical_property(&retained.tag, name);
+        let declaration = retained.props.iter().rev().find(|prop| {
+            self.bundle
+                .string(prop.binding.name)
+                .is_some_and(|name| super::style::property_key(&retained.tag, name) == property)
+        })?;
+        if !declaration.guards.is_empty() || declaration.binding.taint != TAINT_PUBLIC {
+            return None;
+        }
+        let dag = self.bundle.dag(declaration.binding.dag)?;
+        let source = dag.sources().next()?;
+        (dag.reg_types.len() == 1).then_some(())?;
+        self.diagnostic_input_path(Some(declaration.instance), source.opcode, source.a)
+    }
+
+    pub(super) fn diagnostic_target_path(&self, target: WriteTarget) -> Option<PathId> {
+        match target {
+            WriteTarget::Extern(path) => Some(path),
+            _ => self.event_scope.as_ref()?.image.path(target),
+        }
+    }
+
+    pub(super) fn diagnostic_input_path(
+        &self,
+        instance: Option<usize>,
+        opcode: u8,
+        slot: u16,
+    ) -> Option<PathId> {
+        if opcode == OP_LOAD_EXTERN {
+            return self.extern_path(slot);
+        }
+        let image = &self.event_scope.as_ref()?.image;
+        let scope = instance.and_then(|index| self.instances.get(index).map(|f| f.state_scope));
+        match opcode {
+            OP_LOAD_PARAM => image.backing.get(&(scope?, slot)).copied(),
+            OP_LOAD_STATE => scope
+                .and_then(|scope| image.state.get(&(scope, slot)))
+                .or_else(|| image.global_state.get(&slot))
+                .copied(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn bind_structure_reads(&mut self, store: &DataStore) {
+        self.structural_paths.clear();
+        self.loop_revisions.clear();
+        for (&target, &is_loop) in &self.structural_reads {
+            let path = self.diagnostic_target_path(target);
+            if let Some(path) = path {
+                self.structural_paths.insert(path);
+                if is_loop {
+                    self.loop_revisions.insert(path, store.revision(path));
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn bind_event_input(
         &self,
@@ -177,28 +301,41 @@ impl MountedBundle {
         }
     }
 
-    pub(super) fn activate_events(
-        &mut self,
-        tree: &mut UiTree,
+    pub(super) fn prepare_events(
+        &self,
+        tree: &UiTree,
         store: &mut DataStore,
-    ) -> Result<(), BundleError> {
+    ) -> Result<Option<PreparedEvents>, BundleError> {
         let needs_scope = self.nodes.iter().any(|node| {
             node.writebacks.iter().any(|(_, write)| {
                 !matches!(write.target, WriteTarget::Extern(_)) || !write.fields.is_empty()
             })
         });
-        if self.event_sites.is_empty() && !needs_scope && self.bus.externs.is_empty() {
-            self.install_write_bindings(tree);
-            return Ok(());
+        let has_public_state = (self.capture_properties || !self.structural_reads.is_empty())
+            && self
+                .rom
+                .globals
+                .iter()
+                .copied()
+                .chain(self.instances.iter().map(|instance| instance.owner))
+                .any(|id| {
+                    let owner = &self.rom.owners[&id];
+                    owner.records.iter().any(|record| {
+                        record.tag == rom::STATE
+                            && owner
+                                .refs(record)
+                                .any(|binding| binding.taint == TAINT_PUBLIC)
+                    })
+                });
+        if self.event_sites.is_empty()
+            && !needs_scope
+            && self.bus.externs.is_empty()
+            && !has_public_state
+        {
+            return Ok(None);
         }
         let bus = self.bundle.host_bus().ok_or(rom::INVALID)?;
-        let mut sites = BTreeMap::<
-            NodeId,
-            (
-                usize,
-                Vec<(EventKind, usize, usize, Option<Vec<(Option<SmolStr>, u16)>>)>,
-            ),
-        >::new();
+        let mut sites = BTreeMap::<usize, Vec<Handler>>::new();
         for &Site {
             node,
             frame,
@@ -207,20 +344,23 @@ impl MountedBundle {
         } in &self.event_sites
         {
             let owner = &self.rom.owners[&self.instances[frame].owner];
-            let (_, handlers) = sites
-                .entry(self.nodes[node].node)
-                .or_insert_with(|| (node, Vec::new()));
             for (handler, record) in owner
                 .children(body)
                 .filter(|(_, record)| record.tag == rom::ON)
             {
                 let name = self.bundle.string(record.symbol).ok_or(rom::INVALID)?;
                 let kind = EventKind::named(name);
-                if !handlers.iter().any(|(prior, ..)| *prior == kind) {
+                let handlers = sites.entry(node).or_default();
+                if !handlers.iter().any(|prior| prior.kind == kind) {
                     let signature = native
                         .map(|callee| self.event_signature(callee, name))
                         .transpose()?;
-                    handlers.push((kind, frame, handler, signature));
+                    handlers.push(Handler {
+                        kind,
+                        frame,
+                        body: handler,
+                        signature,
+                    });
                 }
             }
         }
@@ -238,13 +378,58 @@ impl MountedBundle {
         let dropped = store
             .register_mount(tree.id(), token, &namespace)
             .ok_or(rom::INVALID)?;
+        Ok(Some(PreparedEvents {
+            registration: EventRegistration { token, dropped },
+            sites,
+            actions,
+        }))
+    }
+
+    pub(super) fn activate_events(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        prepared: Option<PreparedEvents>,
+        previous: Option<&Self>,
+        reset: bool,
+    ) {
+        let Some(PreparedEvents {
+            registration,
+            sites,
+            actions,
+        }) = prepared
+        else {
+            self.install_write_bindings(tree);
+            return;
+        };
+        let token = registration.token;
         for external in self.bus.externs.values() {
             store.retain_bundle_extern(token, external.path, external.contract.clone());
         }
+        let previous = previous
+            .filter(|mount| mount.event_scope.is_some())
+            .map(super::reload::PriorState::new);
+        let bind_state = |store: &mut DataStore, old: Option<PathId>, value: &UiValue| {
+            if let Some((path, scope)) = old.zip(
+                previous
+                    .as_ref()
+                    .and_then(|prior| prior.mount().event_scope.as_ref()),
+            ) && store.transfer_bundle_state(scope.registration.token, token, path)
+            {
+                if reset {
+                    let _ = store.set(path, value.clone());
+                }
+                path
+            } else {
+                store.allocate_bundle_state(token, value.clone())
+            }
+        };
         let mut state = BTreeMap::new();
         let mut backing = BTreeMap::new();
         for (index, instance) in self.instances.iter().enumerate() {
-            if let Some(owner) = self.rom.owners.get(&instance.owner) {
+            if instance.state_scope == index
+                && let Some(owner) = self.rom.owners.get(&instance.owner)
+            {
                 for binding in owner
                     .records
                     .iter()
@@ -255,7 +440,18 @@ impl MountedBundle {
                         && let Some(value) = instance.values.get(&slot)
                         && binding.taint == TAINT_PUBLIC
                     {
-                        let path = store.allocate_bundle_state(token, value.clone());
+                        let old = previous.as_ref().and_then(|prior| {
+                            let key = prior.component_slot(self, index, slot)?;
+                            prior
+                                .mount()
+                                .event_scope
+                                .as_ref()?
+                                .image
+                                .state
+                                .get(&key)
+                                .copied()
+                        });
+                        let path = bind_state(store, old, value);
                         state.insert((index, slot), path);
                     }
                 }
@@ -268,10 +464,18 @@ impl MountedBundle {
                     })
                     && let Some(value) = instance.parameters.get(&slot)
                 {
-                    backing.insert(
-                        (index, slot),
-                        store.allocate_bundle_state(token, value.clone()),
-                    );
+                    let old = previous.as_ref().and_then(|prior| {
+                        let key = prior.backing_slot(self, index, slot)?;
+                        prior
+                            .mount()
+                            .event_scope
+                            .as_ref()?
+                            .image
+                            .backing
+                            .get(&key)
+                            .copied()
+                    });
+                    backing.insert((index, slot), bind_state(store, old, value));
                 }
             }
         }
@@ -287,11 +491,22 @@ impl MountedBundle {
                     && let Some(slot) = binding.slot
                     && let Some(value) = self.globals.get(&slot)
                 {
-                    global_state.insert(slot, store.allocate_bundle_state(token, value.clone()));
+                    let old = previous.as_ref().and_then(|prior| {
+                        let slot = prior.global_slot(self, id, slot)?;
+                        prior
+                            .mount()
+                            .event_scope
+                            .as_ref()?
+                            .image
+                            .global_state
+                            .get(&slot)
+                            .copied()
+                    });
+                    global_state.insert(slot, bind_state(store, old, value));
                 }
             }
         }
-        let has_handlers = sites.values().any(|(_, handlers)| !handlers.is_empty());
+        let has_handlers = !sites.is_empty();
         let mut image = Image {
             bundle: self.bundle.clone(),
             rom: self.rom.clone(),
@@ -322,29 +537,54 @@ impl MountedBundle {
                 Vec::new()
             }),
         };
+        let mut prior_lenses = BTreeMap::new();
+        let prior_scope = previous
+            .as_ref()
+            .and_then(|prior| prior.mount().event_scope.as_ref());
+        if let Some(prior) = prior_scope {
+            for (&target, fields) in &prior.image.lenses {
+                if let Some(base) = prior.image.path(target) {
+                    prior_lenses.insert(base, fields);
+                }
+            }
+        }
         for channel in self
             .nodes
             .iter()
             .flat_map(|node| node.writebacks.iter().map(|(_, channel)| channel))
         {
-            if !channel.fields.is_empty()
-                && let Some(base) = image.path(channel.target)
+            if channel.fields.is_empty() {
+                continue;
+            }
+            let Some(base) = image.path(channel.target) else {
+                continue;
+            };
+            let paths = image.lenses.entry(channel.target).or_default();
+            if paths.contains_key(&channel.fields) {
+                continue;
+            }
+            let previous = prior_lenses
+                .get(&base)
+                .and_then(|paths| paths.get(&channel.fields))
+                .copied()
+                .zip(prior_scope);
+            let path = if let Some((path, prior)) = previous
+                && store.transfer_bundle_state(prior.registration.token, token, path)
             {
-                let paths = image.lenses.entry(channel.target).or_default();
-                if !paths.contains_key(&channel.fields)
-                    && let Some(path) =
-                        store.allocate_value_lens(token, base, channel.fields.clone())
-                {
-                    paths.insert(channel.fields.clone(), path);
-                }
+                Some(path)
+            } else {
+                store.allocate_value_lens(token, base, channel.fields.clone())
+            };
+            if let Some(path) = path {
+                paths.insert(channel.fields.clone(), path);
             }
         }
         let image = Arc::new(image);
         let lifetime = Arc::new(());
-        for (node, (retained_index, handlers)) in sites {
+        for (retained_index, handlers) in sites {
+            let node = &self.nodes[retained_index];
             let readbacks = Arc::new(
-                self.nodes[retained_index]
-                    .props
+                node.props
                     .iter()
                     .filter(|prop| {
                         prop.guards.is_empty()
@@ -357,43 +597,47 @@ impl MountedBundle {
                     })
                     .collect::<BTreeMap<_, _>>(),
             );
-            let routes = handlers
-                .into_iter()
-                .map(|(kind, frame, handler, signature)| BundleEventRoute {
-                    kind,
-                    image: image.clone(),
-                    frame,
-                    handler,
-                    signature,
-                    readbacks: readbacks.clone(),
-                });
-            store.install_bundle_events(tree, node, token, &lifetime, routes);
+            let routes = handlers.into_iter().map(|handler| BundleEventRoute {
+                kind: handler.kind,
+                image: image.clone(),
+                frame: handler.frame,
+                handler: handler.body,
+                signature: handler.signature,
+                readbacks: readbacks.clone(),
+            });
+            store.install_bundle_events(tree, node.node, token, &lifetime, routes);
         }
         self.event_scope = Some(Scope {
-            token,
-            dropped,
+            registration,
             _lifetime: lifetime,
             image,
         });
         self.install_write_bindings(tree);
         store.retain_published_mount(token);
-        Ok(())
     }
 
     pub(super) fn deactivate_events(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        self.clear_event_routes(tree, store);
         if let Some(scope) = self.event_scope.take() {
-            for Site { node, .. } in &self.event_sites {
-                store.retire_node_events(tree, self.nodes[*node].node);
-            }
-            store.remove_mount(scope.token);
+            store.remove_mount(scope.registration.token);
         }
     }
 
-    fn event_signature(
-        &self,
-        callee: u16,
-        name: &str,
-    ) -> Result<Vec<(Option<SmolStr>, u16)>, BundleError> {
+    pub(super) fn clear_event_routes(&self, tree: &mut UiTree, store: &mut DataStore) {
+        if self.event_scope.is_some() {
+            for Site { node, .. } in &self.event_sites {
+                store.retire_node_events(tree, self.nodes[*node].node);
+            }
+        }
+    }
+
+    pub(super) fn retire_events(self, store: &mut DataStore) {
+        if let Some(scope) = self.event_scope {
+            store.remove_mount(scope.registration.token);
+        }
+    }
+
+    fn event_signature(&self, callee: u16, name: &str) -> Result<Signature, BundleError> {
         let owner = self.rom.owners.get(&callee).ok_or(rom::INVALID)?;
         let declaration = owner
             .children(0)
@@ -447,14 +691,7 @@ impl MountedBundle {
         index: usize,
         slot: u16,
     ) -> Option<&'a UiValue> {
-        store.get(
-            *self
-                .event_scope
-                .as_ref()?
-                .image
-                .backing
-                .get(&(index, slot))?,
-        )
+        store.get(self.diagnostic_input_path(Some(index), OP_LOAD_PARAM, slot)?)
     }
 
     fn install_write_bindings(&self, tree: &mut UiTree) {
@@ -655,8 +892,9 @@ impl<'a> Script<'a> {
         let fields = RecordFields(&self.image.fields);
         match (signature, payload) {
             ([], None) => Some(SmallVec::new()),
-            ([(None, ty)], Some(value)) => vm::accepts_ui(&self.image.bundle, &fields, *ty, value)
-                .then(|| smallvec::smallvec![value.clone()]),
+            ([(_, ty)], Some(value)) if vm::accepts_ui(&self.image.bundle, &fields, *ty, value) => {
+                Some(smallvec::smallvec![value.clone()])
+            }
             (signature, Some(UiValue::Object(values))) if values.len() == signature.len() => {
                 signature
                     .iter()
@@ -937,7 +1175,7 @@ impl<'a> Script<'a> {
                     break *self
                         .image
                         .state
-                        .get(&(index_of_frame, a))
+                        .get(&(frame.state_scope, a))
                         .or_else(|| self.image.global_state.get(&a))?;
                 }
                 OP_SELECT if a == b && usize::from(a) < index => index = usize::from(a),
@@ -1065,6 +1303,16 @@ pub(super) fn host_value(
     tree: &UiTree,
     depth: usize,
 ) -> Option<UiValue> {
+    host_value_reusing(value, fields, tree, depth, None)
+}
+
+pub(super) fn host_value_reusing(
+    value: vm::ValueRef<'_>,
+    fields: &BTreeMap<u16, Vec<SmolStr>>,
+    tree: &UiTree,
+    depth: usize,
+    previous: Option<&UiValue>,
+) -> Option<UiValue> {
     if depth >= MAX_DEPTH {
         return None;
     }
@@ -1080,6 +1328,20 @@ pub(super) fn host_value(
     if let Some(names) = fields.get(&(value.ty() & !fret_loader::NULLABLE_TYPE_BIT))
         && value.len() == Some(names.len())
     {
+        if let Some(UiValue::Object(previous)) = previous
+            && previous.len() == names.len()
+            && names.iter().enumerate().all(|(i, name)| {
+                value
+                    .field(i)
+                    .zip(previous.get(name))
+                    .is_some_and(|(value, old)| {
+                        host_value_reusing(value, fields, tree, depth + 1, Some(old)).as_ref()
+                            == Some(old)
+                    })
+            })
+        {
+            return Some(UiValue::Object(previous.clone()));
+        }
         return names
             .iter()
             .enumerate()
@@ -1091,6 +1353,12 @@ pub(super) fn host_value(
             })
             .collect::<Option<BTreeMap<_, _>>>()
             .map(UiValue::from);
+    }
+    if let Some(previous @ (UiValue::Str(_) | UiValue::List(_))) = previous
+        && value.taint() == TAINT_PUBLIC
+        && value.matches_stored(tree, previous)
+    {
+        return Some(previous.clone());
     }
     value.to_owned_value(tree, false).ok()
 }
@@ -1133,7 +1401,7 @@ impl vm::VmInputs for Inputs<'_> {
                 OP_LOAD_PARAM => vm::Input::Stored(
                     self.image
                         .backing
-                        .get(&(self.index, a))
+                        .get(&(frame.state_scope, a))
                         .and_then(|&path| self.locals.get(path).or_else(|| self.store.get(path)))
                         .or_else(|| frame.parameters.get(&a))?,
                 ),
@@ -1142,7 +1410,7 @@ impl vm::VmInputs for Inputs<'_> {
                     if let Some(&path) = self
                         .image
                         .state
-                        .get(&(self.index, a))
+                        .get(&(frame.state_scope, a))
                         .or_else(|| self.image.global_state.get(&a))
                     {
                         self.locals.get(path).or_else(|| self.store.get(path))?
@@ -1167,5 +1435,59 @@ impl vm::VmInputs for Inputs<'_> {
             return None;
         };
         fields.get(key)
+    }
+}
+
+#[cfg(all(test, feature = "source"))]
+mod tests {
+    use fret_core::{ChangeSource, EventKind, UiAction, UiTree};
+
+    use crate::{DataStore, UiValue, parse_blueprint, patch::MountOptions};
+
+    #[test]
+    fn keyed_row_handler_reads_staged_component_state() {
+        let source = r#"@fret(1)
+action report(Int) = "report"
+export component Main() {
+    state count: Int = 0
+    out clicks: Int = count
+    col {
+        for key in [1u64] key key {
+            button {
+                on click => {
+                    set count = count + 1
+                    emit report(count)
+                }
+            }
+        }
+    }
+}
+"#;
+        let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = module
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let button = mount
+            .live_nodes()
+            .find(|&node| mount.tag(node) == Some("button"))
+            .unwrap();
+        for expected in 1..=2 {
+            assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+            let actions: Vec<_> = store
+                .publish_frame(&mut tree, [&mut mount])
+                .unwrap()
+                .into_actions()
+                .collect();
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [UiAction::Trigger { payload: Some(UiValue::I64(count)), .. }] if *count == expected
+                ),
+                "{actions:?}"
+            );
+            assert_eq!(mount.output("clicks"), Some(&UiValue::I64(expected)));
+        }
     }
 }
