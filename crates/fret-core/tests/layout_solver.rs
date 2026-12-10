@@ -1100,6 +1100,58 @@ fn virtual_caret_layers_use_popup_direction_without_a_live_anchor() {
 }
 
 #[test]
+fn floating_legacy_resize_caps_local_layout_in_a_scaled_portal() {
+    use fret_core::behaviors::{
+        FloatingSpec, OpenPresentation, Placement, PlacementAdjustments, PlacementPipeline,
+        PlacementSize, PlacementTarget,
+    };
+    use fret_core::input::SeatId;
+
+    for allow_fit_remeasure in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+        let panel = child(&mut tree, surface, fixed(50., 80.));
+        tree.node_mut(panel)
+            .unwrap()
+            .set_transform(Transform2d {
+                origin: [0.; 2],
+                scale: [2., 1.],
+                ..Default::default()
+            })
+            .unwrap();
+        let popup = child(&mut tree, panel, fixed(80., 10.));
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+            .unwrap();
+        let mut spec = FloatingSpec::new(
+            PlacementTarget::Point([0., 0.]),
+            AnchorPlacement::BottomStart,
+        );
+        spec.allow_fit_remeasure = allow_fit_remeasure;
+        spec.pipeline = PlacementPipeline::from_legacy_placement(
+            Placement {
+                adjustments: PlacementAdjustments::RESIZE_X,
+                ..Placement::default()
+            },
+            PlacementSize::empty(),
+            false,
+        );
+        let mut request = OpenPresentation::portal_overlay(
+            host,
+            Layer::new(popup, LayerKind::Persistent),
+            tree.seat_stamp(SeatId::PRIMARY),
+        );
+        request.floating = Some(spec);
+        tree.open_presentation(request).unwrap();
+        tree.layout(pass(100., 80.));
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(placed.local_bounds(), Rect::new(0., 0., 50., 10.));
+        assert_eq!(placed.surface_bounds(), Rect::new(0., 0., 100., 10.));
+        assert_eq!(tree.visual_bounds(popup), Some(placed.surface_bounds()));
+    }
+}
+
+#[test]
 fn portal_mirrors_logical_alignment_and_flips_or_clamps_once() {
     use AnchorPlacement::*;
     let (mut tree, surface, panel, anchor, overlay) = portal_fixture();

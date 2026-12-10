@@ -95,6 +95,7 @@ bitflags! {
         const LIMIT_TO_ANCHOR = 1 << 9;
         const LEGACY = 1 << 10;
         const UNCLIPPED_ATTACHMENT = 1 << 11;
+        const PHYSICAL_SIDE = 1 << 12;
     }
 }
 
@@ -143,6 +144,7 @@ impl Default for PlacementPipeline {
 impl PlacementPipeline {
     pub(super) fn for_floating(mut self, placement: AnchorPlacement, size: PlacementSize) -> Self {
         self.preferred = Some(placement);
+        self.stages.remove(Stage::PHYSICAL_SIDE);
         self.size |= size;
         self
     }
@@ -232,7 +234,7 @@ impl PlacementPipeline {
         Ok(self)
     }
 
-    /// Translates the reference rectangle in logical inline and block coordinates.
+    /// Translates the reference rectangle by a finite, signed logical `[inline, block]` offset.
     pub fn try_with_reference_offset(
         mut self,
         offset: [f32; 2],
@@ -251,6 +253,7 @@ impl PlacementPipeline {
         anchored: bool,
     ) -> Self {
         let mut stages = Stage::LEGACY;
+        stages.set(Stage::PHYSICAL_SIDE, placement.side.axis() == 0);
         stages.set(Stage::ARROW, anchored);
         Self {
             stages,

@@ -14,6 +14,7 @@ use crate::{
 };
 
 type Axes = [[f32; 2]; 2];
+type FitAxes = [(usize, f64); 2];
 
 /// Visibility against the reference clip. Neither flag changes placement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -191,9 +192,11 @@ impl FloatingEngine {
         pipeline: &PlacementPipeline,
         single_pass: bool,
     ) -> PlacementConstraints {
-        let max = legacy_max_size(pipeline.legacy, clean_rect(input.viewport), pipeline.margin);
+        let axes = measurement_axes(input);
+        let view = inset(rect_axes(clean_rect(input.viewport)), pipeline.margin);
+        let max = local_legacy_caps(pipeline.legacy, view, axes);
         let width = if single_pass && pipeline.size.contains(PlacementSize::MATCH_ANCHOR_WIDTH) {
-            reference_width(input).map(|width| width.min(max[0].unwrap_or(f32::MAX)))
+            reference_width(input, axes).map(|width| width.min(max[0].unwrap_or(f32::MAX)))
         } else {
             None
         };
@@ -210,8 +213,9 @@ impl FloatingEngine {
         let view = inset(rect_axes(input.viewport), pipeline.margin);
         let mut attachment = pipeline.preferred.unwrap_or(input.placement);
         let legacy = pipeline.stages.contains(Stage::LEGACY);
-        if legacy && attachment.resolve_side_align(false).0.axis() == 0 {
-            input.rtl = false;
+        if pipeline.stages.contains(Stage::PHYSICAL_SIDE) {
+            let (side, align) = attachment.resolve_side_align(false);
+            attachment = AnchorPlacement::from_side_align(side, align, input.rtl);
         }
         let viewport_target = is_viewport_target(input.target);
         if viewport_target {
@@ -240,31 +244,35 @@ impl FloatingEngine {
         } else {
             flip_reference
         };
-        let base = legacy_max_size(pipeline.legacy, input.viewport, pipeline.margin);
+        let fit_axes = measurement_axes(&input);
+        let base = local_legacy_caps(pipeline.legacy, view, fit_axes);
         let natural = cap_size(input.natural_local, base);
         let inverse = input.local_to_collision.and_then(Homography2d::inverse);
-        let projected_size = match input.local_to_collision {
-            Some(transform) if inverse.is_some() => sample_box(
-                transform,
-                input.local_origin,
+        if !viewport_target
+            && let Some(reference) = flip_reference
+            && (pipeline.stages.contains(Stage::FLIP)
+                || pipeline
+                    .legacy
+                    .intersects(PlacementAdjustments::FLIP_X | PlacementAdjustments::FLIP_Y))
+            && let Some(sample) = PlacementSample::new(
+                &input,
+                inverse,
                 natural,
                 shift_view(view, pipeline),
-                pipeline,
+                shifts(
+                    pipeline,
+                    attachment.resolve_side_align(input.rtl).0,
+                    input.target,
+                ),
             )
-            .map(|(_, sample)| [sample.bounds.width, sample.bounds.height]),
-            Some(_) => None,
-            None => Some(natural),
-        };
-        if let (Some(reference), Some(size)) = (flip_reference, projected_size)
-            && !viewport_target
         {
-            attachment = flip(attachment, input.rtl, reference, size, view, pipeline);
+            attachment = flip(attachment, input.rtl, reference, sample, view, pipeline);
         }
         let available_size = reference.map_or([0.0; 2], |reference| {
             available_space(reference, view, attachment, &input, pipeline)
         });
         let (constraints, fit_status) =
-            measurement(&input, pipeline, attachment, available_size, base);
+            measurement(&input, pipeline, attachment, available_size, base, fit_axes);
         FitPlan {
             input,
             pipeline: *pipeline,
@@ -306,7 +314,8 @@ impl FloatingEngine {
             let local = at(input.local_origin, input.natural_local);
             let transform = input.local_to_collision?;
             transform.inverse()?;
-            let surface_bounds = project_box(transform, local)?.bounds;
+            let quad = project_box(transform, local)?;
+            let surface_bounds = quad.bounds;
             Some(PlacedLayer {
                 surface: input.surface,
                 target: clean_target(input.target),
@@ -319,11 +328,7 @@ impl FloatingEngine {
                 local_bounds: local,
                 surface_bounds,
                 visibility: PlacementVisibility::default(),
-                overflowed_viewport: !within(
-                    surface_bounds,
-                    clean_rect(input.viewport),
-                    PROJECTED_TOLERANCE,
-                ),
+                overflowed_viewport: !quad.fits(clean_rect(input.viewport), PROJECTED_TOLERANCE),
                 fit_status: FitStatus::Unconstrained,
                 transform_origin: [0.5; 2],
             })
@@ -339,72 +344,54 @@ impl FitPlan {
         let view = inset(rect_axes(input.viewport), pipeline.margin);
         let shift = shift_view(view, pipeline);
         let measured = cap_size(measured, [None; 2]);
-        let projection = if let Some(transform) = input.local_to_collision {
-            let inverse = self.inverse?;
-            let (seed, sample) =
-                sample_box(transform, input.local_origin, measured, shift, pipeline)?;
-            Some((transform, inverse, seed, sample))
-        } else {
-            None
-        };
-        let size = projection.map_or(measured, |(_, _, _, sample)| {
-            [sample.bounds.width, sample.bounds.height]
-        });
-        let placement =
-            legacy_cross_flip(self.attachment, input.rtl, reference, size, view, pipeline);
+        let base_side = self.side();
+        let axes = shifts(pipeline, base_side, input.target);
+        let sample = PlacementSample::new(input, self.inverse, measured, shift, axes)?;
+        let size = sample.size;
+        let placement = legacy_cross_flip(
+            self.attachment,
+            input.rtl,
+            reference,
+            sample,
+            view,
+            pipeline,
+        );
         let (side, physical_align) = placement.resolve_side_align(input.rtl);
         let wanted = if is_viewport_target(input.target) {
-            let bias = if matches!(input.target, PlacementTarget::ViewportCenter) {
-                0.5
-            } else {
-                0.0
-            };
-            [
-                saturated(reference.x - size[0] * 0.5),
-                saturated(reference.y - size[1] * bias),
-            ]
+            viewport_position(input, reference, size, pipeline)
         } else {
             position(placement, input.rtl, reference, size, pipeline)
         };
-        let axes = shifts(pipeline, side, input.target);
-        let shifted = shift_origin(
-            wanted,
-            size,
-            reference,
-            shift,
+        let limits = ShiftLimits {
             axes,
-            pipeline.stages.contains(Stage::LIMIT_TO_ANCHOR),
-        );
-        let (local, bounds, quad) = if let Some((transform, inverse, seed, sample)) = projection {
-            let delta = [shifted[0] - sample.bounds.x, shifted[1] - sample.bounds.y];
-            let point =
-                std::array::from_fn(|axis| saturated(sample.corners[0][axis] + delta[axis]));
-            let wanted = transform.unproject_with_inverse(inverse, point);
-            let projected = wanted.and_then(|origin| {
-                let local = at(origin, measured);
-                Some((local, project_box(transform, local)?))
-            });
-            let fitted = if axes == [true; 2]
-                && !pipeline.stages.contains(Stage::LIMIT_TO_ANCHOR)
-                && projected.is_none_or(|(_, quad)| !within(quad.bounds, shift, 0.0))
-            {
-                clamp_projective_rect(transform, wanted.unwrap_or(seed), measured, shift)
-            } else {
-                None
-            };
-            let (local, quad) = fitted.or(projected)?;
+            tether: pipeline.stages.contains(Stage::LIMIT_TO_ANCHOR).then(|| {
+                let ranges = sample
+                    .projection
+                    .and_then(|projection| projection.project(wanted, measured))
+                    .map_or_else(
+                        || rect_ranges(at(wanted, size)),
+                        |(_, quad)| point_ranges(quad.corners),
+                    );
+                tether_ranges(reference, ranges)
+            }),
+        };
+        let shifted = shift_origin(wanted, size, shift, limits);
+        let (local, bounds, quad) = if let Some(projection) = sample.projection {
+            let (local, quad) = projection.place(wanted, shifted, measured, shift, limits)?;
             (local, quad.bounds, Some(quad))
         } else {
             let local = at(shifted, measured);
             (local, local, None)
         };
-        let surface_bounds = match input.collision_to_surface {
+        let surface_quad = match input.collision_to_surface {
             Some(transform) => {
                 transform.inverse()?;
-                project_box(transform, bounds)?.bounds
+                let corners = quad.map_or_else(|| rect_corners(local), |quad| quad.corners);
+                Some(ProjectedBox::project(transform, corners)?)
             }
-            None => bounds,
+            None => quad,
         };
+        let surface_bounds = surface_quad.map_or(bounds, |quad| quad.bounds);
         let anchor_point =
             if !pipeline.stages.contains(Stage::LEGACY) || pipeline.stages.contains(Stage::ARROW) {
                 attachment_point(reference, side, physical_align.fraction())
@@ -440,17 +427,15 @@ impl FitPlan {
                 reference_hidden: input
                     .reference
                     .is_none_or(|reference| overlap(reference, clip).is_none()),
-                escaped: overlap(bounds, clip).is_none(),
+                escaped: quad.map_or_else(
+                    || overlap(bounds, clip).is_none(),
+                    |quad| !quad.intersects(clip, local),
+                ),
             }
         } else {
             PlacementVisibility::default()
         };
         let viewport = clean_rect(input.surface_viewport.unwrap_or(input.viewport));
-        let tolerance = if projection.is_some() || input.collision_to_surface.is_some() {
-            PROJECTED_TOLERANCE
-        } else {
-            0.0
-        };
         Some(PlacedLayer {
             surface: input.surface,
             target: input.target,
@@ -463,7 +448,10 @@ impl FitPlan {
             local_bounds: local,
             surface_bounds,
             visibility,
-            overflowed_viewport: !within(surface_bounds, viewport, tolerance),
+            overflowed_viewport: !surface_quad.map_or_else(
+                || within(surface_bounds, viewport, 0.0),
+                |quad| quad.fits(viewport, PROJECTED_TOLERANCE),
+            ),
             fit_status: self.fit_status,
             transform_origin,
         })
@@ -557,8 +545,12 @@ pub(super) fn cap_size(size: [f32; 2], max: [Option<f32>; 2]) -> [f32; 2] {
 
 fn inset(view: Axes, margin: f32) -> Axes {
     view.map(|[start, extent]| {
-        let margin = finite(margin).clamp(0.0, extent * 0.5);
-        [saturated(start + margin), extent - 2.0 * margin]
+        let extent = f64::from(extent);
+        let margin = f64::from(finite(margin)).clamp(0.0, extent * 0.5);
+        [
+            saturated((f64::from(start) + margin) as f32),
+            (extent - 2.0 * margin) as f32,
+        ]
     })
 }
 
@@ -572,12 +564,25 @@ pub(super) fn legacy_max_size(
     viewport: Rect,
     margin: f32,
 ) -> [Option<f32>; 2] {
-    let view = inset(rect_axes(clean_rect(viewport)), margin);
-    let resize = [
-        PlacementAdjustments::RESIZE_X,
-        PlacementAdjustments::RESIZE_Y,
-    ];
-    std::array::from_fn(|axis| adjustments.contains(resize[axis]).then_some(view[axis][1]))
+    local_legacy_caps(
+        adjustments,
+        inset(rect_axes(clean_rect(viewport)), margin),
+        Some(IDENTITY_AXES),
+    )
+}
+
+fn local_legacy_caps(
+    adjustments: PlacementAdjustments,
+    view: Axes,
+    axes: Option<FitAxes>,
+) -> [Option<f32>; 2] {
+    axes.map_or([None; 2], |axes| {
+        axes.map(|(collision_axis, scale)| {
+            adjustments
+                .contains(RESIZE_AXES[collision_axis])
+                .then(|| local_length(view[collision_axis][1], scale))
+        })
+    })
 }
 
 fn cross_offset(side: PlacementSide, rtl: bool, pipeline: &PlacementPipeline) -> f32 {
@@ -612,23 +617,52 @@ fn position(
     position.map(saturated)
 }
 
+fn viewport_position(
+    input: &GeometryInput,
+    reference: Rect,
+    size: [f32; 2],
+    pipeline: &PlacementPipeline,
+) -> [f32; 2] {
+    let bias = if matches!(input.target, PlacementTarget::ViewportCenter) {
+        0.5
+    } else {
+        0.0
+    };
+    let (main, cross) = if pipeline.stages.contains(Stage::OFFSET) {
+        (
+            pipeline.offset[0],
+            cross_offset(PlacementSide::Below, input.rtl, pipeline),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    [
+        saturated(reference.x - size[0] * 0.5 + cross),
+        saturated(reference.y - size[1] * bias + main),
+    ]
+}
+
 fn flip(
     preferred: AnchorPlacement,
     rtl: bool,
     reference: Rect,
-    size: [f32; 2],
+    sample: PlacementSample,
     view: Axes,
     pipeline: &PlacementPipeline,
 ) -> AnchorPlacement {
     let (side, align) = preferred.resolve_side_align(rtl);
     let main = side.axis();
     let opposite = AnchorPlacement::from_side_align(side.opposite(), align, rtl);
+    let score = |candidate: AnchorPlacement, axes| {
+        let wanted = position(candidate, rtl, reference, sample.size, pipeline);
+        sample.overflow(wanted, view, axes)
+    };
     if pipeline.stages.contains(Stage::LEGACY) {
+        let axes = std::array::from_fn(|axis| axis == main);
         return if pipeline
             .legacy
             .contains([PlacementAdjustments::FLIP_X, PlacementAdjustments::FLIP_Y][main])
-            && overflow(main, opposite, rtl, reference, size, view, pipeline)
-                < overflow(main, preferred, rtl, reference, size, view, pipeline)
+            && score(opposite, axes) < score(preferred, axes)
         {
             opposite
         } else {
@@ -638,27 +672,18 @@ fn flip(
     if !pipeline.stages.contains(Stage::FLIP) {
         return preferred;
     }
-    let score = |candidate: AnchorPlacement| {
+    let candidate_score = |candidate: AnchorPlacement| {
         let main = candidate.resolve_side_align(rtl).0.axis();
-        let point = position(candidate, rtl, reference, size, pipeline);
-        let cost = |axis: usize| {
-            axis_overflow(view[axis], [point[axis], size[axis]])
-                .map(f64::from)
-                .into_iter()
-                .sum::<f64>()
-        };
-        cost(main)
-            + if pipeline.stages.contains(Stage::CROSS_FLIP) {
-                cost(1 - main)
-            } else {
-                0.0
-            }
+        score(
+            candidate,
+            std::array::from_fn(|axis| axis == main || pipeline.stages.contains(Stage::CROSS_FLIP)),
+        )
     };
     let mut best = preferred;
-    let mut best_score = score(preferred);
+    let mut best_score = candidate_score(preferred);
     let mut consider = |candidate| {
         if best_score > 0.0 {
-            let score = score(candidate);
+            let score = candidate_score(candidate);
             if score < best_score {
                 best = candidate;
                 best_score = score;
@@ -678,26 +703,11 @@ fn flip(
     best
 }
 
-fn overflow(
-    axis: usize,
-    placement: AnchorPlacement,
-    rtl: bool,
-    reference: Rect,
-    size: [f32; 2],
-    view: Axes,
-    pipeline: &PlacementPipeline,
-) -> f32 {
-    let start = position(placement, rtl, reference, size, pipeline)[axis];
-    axis_overflow(view[axis], [start, size[axis]])
-        .into_iter()
-        .sum()
-}
-
 fn legacy_cross_flip(
     preferred: AnchorPlacement,
     rtl: bool,
     reference: Rect,
-    size: [f32; 2],
+    sample: PlacementSample,
     view: Axes,
     pipeline: &PlacementPipeline,
 ) -> AnchorPlacement {
@@ -711,9 +721,11 @@ fn legacy_cross_flip(
         return preferred;
     }
     let mirrored = AnchorPlacement::from_side_align(side, align.mirrored(), rtl);
-    if overflow(cross, mirrored, rtl, reference, size, view, pipeline)
-        < overflow(cross, preferred, rtl, reference, size, view, pipeline)
-    {
+    let score = |candidate| {
+        let wanted = position(candidate, rtl, reference, sample.size, pipeline);
+        sample.overflow(wanted, view, std::array::from_fn(|axis| axis == cross))
+    };
+    if score(mirrored) < score(preferred) {
         mirrored
     } else {
         preferred
@@ -721,11 +733,13 @@ fn legacy_cross_flip(
 }
 
 fn shifts(pipeline: &PlacementPipeline, side: PlacementSide, target: PlacementTarget) -> [bool; 2] {
-    if is_viewport_target(target) {
-        [true; 2]
-    } else if pipeline.stages.contains(Stage::LEGACY) {
-        [PlacementAdjustments::SLIDE_X, PlacementAdjustments::SLIDE_Y]
-            .map(|flag| pipeline.legacy.contains(flag))
+    if pipeline.stages.contains(Stage::LEGACY) {
+        if is_viewport_target(target) {
+            [true; 2]
+        } else {
+            [PlacementAdjustments::SLIDE_X, PlacementAdjustments::SLIDE_Y]
+                .map(|flag| pipeline.legacy.contains(flag))
+        }
     } else {
         std::array::from_fn(|axis| {
             pipeline.stages.contains(if axis == side.axis() {
@@ -737,27 +751,35 @@ fn shifts(pipeline: &PlacementPipeline, side: PlacementSide, target: PlacementTa
     }
 }
 
-fn shift_origin(
-    wanted: [f32; 2],
-    size: [f32; 2],
-    reference: Rect,
-    view: Rect,
+#[derive(Clone, Copy)]
+struct ShiftLimits {
     axes: [bool; 2],
-    tether: bool,
-) -> [f32; 2] {
-    let boundary = rect_axes(view);
-    let anchor = rect_axes(reference);
+    tether: Option<[Point; 2]>,
+}
+
+fn tether_ranges(reference: Rect, wanted: [Point; 2]) -> [Point; 2] {
+    let anchor = rect_ranges(reference);
     std::array::from_fn(|axis| {
-        if !axes[axis] {
+        [
+            anchor[axis][0].min(wanted[axis][1]),
+            anchor[axis][1].max(wanted[axis][0]),
+        ]
+    })
+}
+
+fn shift_origin(wanted: [f32; 2], size: [f32; 2], view: Rect, limits: ShiftLimits) -> [f32; 2] {
+    let boundary = rect_axes(view);
+    std::array::from_fn(|axis| {
+        if !limits.axes[axis] {
             return wanted[axis];
         }
         let [low, span] = boundary[axis];
         let shifted = wanted[axis].clamp(low, saturated(low + (span - size[axis]).max(0.0)));
-        if tether {
-            let [start, extent] = anchor[axis];
+        if let Some(tether) = limits.tether {
+            let [start, end] = tether[axis];
             shifted.clamp(
-                saturated(start - size[axis]).min(wanted[axis]),
-                saturated(start + extent).max(wanted[axis]),
+                saturated((start - f64::from(size[axis])) as f32).min(wanted[axis]),
+                saturated(end as f32).max(wanted[axis]),
             )
         } else {
             shifted
@@ -790,7 +812,14 @@ fn available_space(
     let [anchor_start, anchor_span] = axes[main];
     let main_extent = match input.target {
         PlacementTarget::ViewportCenter => span,
-        PlacementTarget::ViewportTop(_) => start + span - anchor_start.max(start),
+        PlacementTarget::ViewportTop(_) => {
+            let offset = if pipeline.stages.contains(Stage::OFFSET) {
+                pipeline.offset[0]
+            } else {
+                0.0
+            };
+            start + span - (anchor_start + offset).max(start)
+        }
         _ if side.before() => anchor_start - start - pipeline.offset[0],
         _ => start + span - anchor_start - anchor_span - pipeline.offset[0],
     };
@@ -837,13 +866,11 @@ fn measurement(
     placement: AnchorPlacement,
     available: [f32; 2],
     base: [Option<f32>; 2],
+    axes: Option<FitAxes>,
 ) -> (PlacementConstraints, FitStatus) {
     use PlacementSize as Size;
     let size = pipeline.size;
     let main = placement.resolve_side_align(input.rtl).0.axis();
-    let axes = input
-        .local_to_collision
-        .map_or(Some([(0, 1.0), (1, 1.0)]), fit_axes);
     let mut max = base;
     if let Some(axes) = axes {
         for (local_axis, (collision_axis, scale)) in axes.into_iter().enumerate() {
@@ -853,20 +880,22 @@ fn measurement(
                 Size::FIT_AVAILABLE_CROSS
             };
             if size.contains(flag) {
-                max[local_axis] = Some(saturated(
-                    (f64::from(available[collision_axis]) / scale) as f32,
-                ));
+                let cap = local_length(available[collision_axis], scale);
+                max[local_axis] = Some(max[local_axis].map_or(cap, |base| base.min(cap)));
             }
         }
     }
-    let width = reference_width(input)
+    let width = reference_width(input, axes)
         .filter(|&width| {
             size.contains(Size::MATCH_ANCHOR_WIDTH)
                 || size.contains(Size::MIN_ANCHOR_WIDTH) && input.natural_local[0] < width
         })
         .map(|width| width.min(max[0].unwrap_or(f32::MAX)));
-    let status = if size.intersects(Size::FIT_AVAILABLE_MAIN | Size::FIT_AVAILABLE_CROSS)
-        && axes.is_none()
+    let status = if axes.is_none()
+        && (size.intersects(Size::FIT_AVAILABLE_MAIN | Size::FIT_AVAILABLE_CROSS)
+            || pipeline
+                .legacy
+                .intersects(PlacementAdjustments::RESIZE_X | PlacementAdjustments::RESIZE_Y))
     {
         FitStatus::UnsupportedProjection
     } else if width.is_some() || max != [None; 2] {
@@ -877,17 +906,35 @@ fn measurement(
     (PlacementConstraints { max, width }, status)
 }
 
-fn reference_width(input: &GeometryInput) -> Option<f32> {
+const IDENTITY_AXES: FitAxes = [(0, 1.0), (1, 1.0)];
+const RESIZE_AXES: [PlacementAdjustments; 2] = [
+    PlacementAdjustments::RESIZE_X,
+    PlacementAdjustments::RESIZE_Y,
+];
+
+fn reference_width(input: &GeometryInput, axes: Option<FitAxes>) -> Option<f32> {
     input
         .reference_layout_width
-        .or(match (input.target, input.local_to_collision) {
-            (PlacementTarget::Rect(rect), None) => Some(rect.width),
+        .map(|width| finite(width).max(0.0))
+        .or_else(|| match (input.target, axes?) {
+            (PlacementTarget::Rect(rect), [(0, scale), _]) => {
+                Some(local_length(finite(rect.width).max(0.0), scale))
+            }
             _ => None,
         })
-        .map(|width| finite(width).max(0.0))
 }
 
-fn fit_axes(transform: Homography2d) -> Option<[(usize, f64); 2]> {
+fn local_length(length: f32, scale: f64) -> f32 {
+    saturated((f64::from(length) / scale) as f32)
+}
+
+fn measurement_axes(input: &GeometryInput) -> Option<FitAxes> {
+    input
+        .local_to_collision
+        .map_or(Some(IDENTITY_AXES), fit_axes)
+}
+
+fn fit_axes(transform: Homography2d) -> Option<FitAxes> {
     let [x, y, offset] = transform.0.map(|column| column.map(f64::from));
     if x[2] != 0.0 || y[2] != 0.0 || offset[2] <= NEAR_W {
         return None;
@@ -981,8 +1028,9 @@ fn pivot(
 }
 
 fn pad_arrow(offset: f32, extent: f32, padding: f32) -> f32 {
-    let padding = padding.min(extent * 0.5);
-    saturated(offset).clamp(padding, extent - padding)
+    let extent = f64::from(extent);
+    let padding = f64::from(padding).min(extent * 0.5);
+    f64::from(saturated(offset)).clamp(padding, extent - padding) as f32
 }
 
 const NEAR_W: f64 = 1.0e-4_f32 as f64;
@@ -993,61 +1041,291 @@ type Point = [f64; 2];
 #[derive(Debug, Clone, Copy)]
 struct ProjectedBox {
     bounds: Rect,
-    corners: [[f32; 2]; 4],
+    corners: [Point; 4],
 }
 
-fn corners<Number: Copy + std::ops::Add<Output = Number>>(
-    [left, top]: [Number; 2],
-    [width, height]: [Number; 2],
-) -> [[Number; 2]; 4] {
-    let right = left + width;
-    let bottom = top + height;
+fn quad_corners([left, top]: Point, [right, bottom]: Point) -> [Point; 4] {
     [[left, top], [right, top], [right, bottom], [left, bottom]]
 }
 
-fn project_box(transform: Homography2d, local: Rect) -> Option<ProjectedBox> {
-    let origin = [local.x, local.y];
-    let size = [local.width, local.height];
-    let w = transform.0.map(|column| f64::from(column[2]));
-    if corners(origin.map(f64::from), size.map(f64::from))
-        .into_iter()
-        .any(|corner| {
-            let depth = evaluate(w, corner);
-            !depth.is_finite() || depth <= NEAR_W
-        })
-    {
-        return None;
-    }
-    let [first, second, third, fourth] =
-        corners(origin, size).map(|corner| transform.point(corner));
-    let corners = [first?, second?, third?, fourth?];
-    Some(ProjectedBox {
-        bounds: transform.bounds(local)?,
-        corners,
+fn rect_corners(rect: Rect) -> [Point; 4] {
+    quad_corners(
+        [rect.x, rect.y].map(f64::from),
+        [rect.x + rect.width, rect.y + rect.height].map(f64::from),
+    )
+}
+
+fn rect_ranges(rect: Rect) -> [Point; 2] {
+    rect_axes(rect).map(|axis| {
+        let [start, extent] = axis.map(f64::from);
+        [start, start + extent]
     })
 }
 
-fn sample_box(
-    transform: Homography2d,
-    seed: [f32; 2],
-    size: [f32; 2],
-    viewport: Rect,
-    pipeline: &PlacementPipeline,
-) -> Option<([f32; 2], ProjectedBox)> {
-    if !seed.into_iter().all(f32::is_finite) {
+fn range(values: impl Iterator<Item = f64>) -> Point {
+    values.fold([f64::INFINITY, f64::NEG_INFINITY], |[min, max], value| {
+        [min.min(value), max.max(value)]
+    })
+}
+
+fn point_ranges(points: [Point; 4]) -> [Point; 2] {
+    std::array::from_fn(|axis| range(points.iter().map(|point| point[axis])))
+}
+
+fn float_down(value: f64, strict: bool) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value || strict && f64::from(rounded) == value {
+        rounded.next_down()
+    } else {
+        rounded
+    }
+}
+
+fn float_up(value: f64, strict: bool) -> f32 {
+    -float_down(-value, strict)
+}
+
+fn enclosing_range([min, max]: Point) -> Option<[f32; 2]> {
+    let start = float_down(min, false);
+    let end = float_up(max, false);
+    let span = end - start;
+    let span = if start + span < end {
+        span.next_up()
+    } else {
+        span
+    };
+    (start.is_finite() && span.is_finite() && (start + span).is_finite()).then_some([start, span])
+}
+
+fn homography_rows(transform: Homography2d) -> [[f64; 3]; 3] {
+    std::array::from_fn(|row| transform.0.map(|column| f64::from(column[row])))
+}
+
+impl ProjectedBox {
+    fn project(transform: Homography2d, points: [Point; 4]) -> Option<Self> {
+        let [x, y, w] = homography_rows(transform);
+        let project = |point| {
+            let depth = evaluate(w, point);
+            if !depth.is_finite() || depth <= NEAR_W {
+                return None;
+            }
+            let projected = [evaluate(x, point) / depth, evaluate(y, point) / depth];
+            projected
+                .into_iter()
+                .all(f64::is_finite)
+                .then_some(projected)
+        };
+        let [first, second, third, fourth] = points.map(project);
+        let corners = [first?, second?, third?, fourth?];
+        let [x, y] = point_ranges(corners).map(enclosing_range);
+        let [x, width] = x?;
+        let [y, height] = y?;
+        Some(Self {
+            bounds: Rect::new(x, y, width, height),
+            corners,
+        })
+    }
+
+    fn fits(&self, viewport: Rect, tolerance: f64) -> bool {
+        point_ranges(self.corners)
+            .into_iter()
+            .zip(rect_ranges(viewport))
+            .all(|([start, end], [low, high])| start >= low - tolerance && end <= high + tolerance)
+    }
+
+    fn respects_tether(&self, limits: ShiftLimits) -> bool {
+        limits.tether.is_none_or(|tether| {
+            point_ranges(self.corners)
+                .into_iter()
+                .zip(tether)
+                .zip(limits.axes)
+                .all(|(([start, end], [low, high]), free)| !free || start <= high && end >= low)
+        })
+    }
+
+    fn intersects(&self, clip: Rect, local: Rect) -> bool {
+        let closed = local.x + local.width == local.x || local.y + local.height == local.y;
+        let overlaps = |[start, end]: Point, [low, high]: Point| {
+            let start = start.max(low);
+            let end = end.min(high);
+            if closed { start <= end } else { start < end }
+        };
+        let clip = rect_ranges(clip);
+        let on_rect_axes =
+            |ranges: [Point; 2]| ranges.into_iter().zip(clip).all(|(a, b)| overlaps(a, b));
+        if !on_rect_axes(rect_ranges(self.bounds)) || !on_rect_axes(point_ranges(self.corners)) {
+            return false;
+        }
+        let [[left, right], [top, bottom]] = clip;
+        let clip = quad_corners([left, top], [right, bottom]);
+        (0..4).all(|index| {
+            let start = self.corners[index];
+            let end = self.corners[(index + 1) % 4];
+            let normal = [end[1] - start[1], start[0] - end[0]];
+            let projected_range = |points: [Point; 4]| {
+                range(points.iter().map(|point| {
+                    normal[0] * (point[0] - start[0]) + normal[1] * (point[1] - start[1])
+                }))
+            };
+            normal == [0.0; 2] || overlaps(projected_range(self.corners), projected_range(clip))
+        })
+    }
+}
+
+fn project_box(transform: Homography2d, local: Rect) -> Option<ProjectedBox> {
+    if local.width < 0.0 || local.height < 0.0 {
         return None;
     }
-    if let Some(sample) = project_box(transform, at(seed, size)) {
-        Some((seed, sample))
-    } else if pipeline
-        .stages
-        .contains(Stage::ALONG_EDGE | Stage::NORMAL_TO_EDGE)
-        && !pipeline.stages.contains(Stage::LIMIT_TO_ANCHOR)
-    {
-        let (local, sample) = clamp_projective_rect(transform, seed, size, viewport)?;
-        Some(([local.x, local.y], sample))
-    } else {
-        None
+    ProjectedBox::project(transform, rect_corners(local))
+}
+
+fn project_at(
+    transform: Homography2d,
+    [x, y]: [f32; 2],
+    [width, height]: [f32; 2],
+) -> Option<(Rect, ProjectedBox)> {
+    let local = Rect::new(x, y, width, height);
+    Some((local, project_box(transform, local)?))
+}
+
+#[derive(Clone, Copy)]
+struct PlacementSample {
+    local_size: [f32; 2],
+    size: [f32; 2],
+    projection: Option<ProjectionSample>,
+}
+
+impl PlacementSample {
+    fn new(
+        input: &GeometryInput,
+        inverse: Option<Homography2d>,
+        size: [f32; 2],
+        viewport: Rect,
+        axes: [bool; 2],
+    ) -> Option<Self> {
+        let Some(transform) = input.local_to_collision else {
+            return Some(Self {
+                local_size: size,
+                size,
+                projection: None,
+            });
+        };
+        let inverse = inverse?;
+        let seed = input.local_origin;
+        let (local, sample) = project_at(transform, seed, size).or_else(|| {
+            if axes == [false; 2] {
+                return None;
+            }
+            clamp_projective_rect(
+                transform,
+                seed,
+                size,
+                Some(viewport),
+                ShiftLimits { axes, tether: None },
+            )
+        })?;
+        Some(Self {
+            local_size: size,
+            size: [sample.bounds.width, sample.bounds.height],
+            projection: Some(ProjectionSample {
+                transform,
+                inverse,
+                seed: [local.x, local.y],
+                corner_offset: [
+                    sample.corners[0][0] - f64::from(sample.bounds.x),
+                    sample.corners[0][1] - f64::from(sample.bounds.y),
+                ],
+            }),
+        })
+    }
+
+    fn overflow(self, wanted: [f32; 2], view: Axes, axes: [bool; 2]) -> f64 {
+        if let Some(projection) = self.projection {
+            let Some((_, quad)) = projection.project(wanted, self.local_size) else {
+                return f64::INFINITY;
+            };
+            point_ranges(quad.corners)
+                .into_iter()
+                .zip(view)
+                .zip(axes)
+                .filter(|(_, scored)| *scored)
+                .map(|(([start, end], view), _)| {
+                    let [low, span] = view.map(f64::from);
+                    (low - start).max(0.0) + (end - (low + span)).max(0.0)
+                })
+                .sum()
+        } else {
+            (0..2)
+                .filter(|&axis| axes[axis])
+                .flat_map(|axis| axis_overflow(view[axis], [wanted[axis], self.size[axis]]))
+                .map(f64::from)
+                .sum()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionSample {
+    transform: Homography2d,
+    inverse: Homography2d,
+    seed: [f32; 2],
+    corner_offset: Point,
+}
+
+impl ProjectionSample {
+    fn origin(self, bounds_origin: [f32; 2]) -> Option<[f32; 2]> {
+        let point = std::array::from_fn(|axis| {
+            saturated((f64::from(bounds_origin[axis]) + self.corner_offset[axis]) as f32)
+        });
+        self.transform.unproject_with_inverse(self.inverse, point)
+    }
+
+    fn project(self, wanted: [f32; 2], size: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        project_at(self.transform, self.origin(wanted)?, size)
+    }
+
+    fn place(
+        self,
+        wanted: [f32; 2],
+        shifted: [f32; 2],
+        size: [f32; 2],
+        viewport: Rect,
+        limits: ShiftLimits,
+    ) -> Option<(Rect, ProjectedBox)> {
+        if limits.axes == [false; 2] {
+            return self.project(wanted, size);
+        }
+        let unshifted = self.origin(wanted);
+        let shifted = if shifted == wanted {
+            unshifted
+        } else {
+            self.origin(shifted)
+        };
+        let origin = shifted.or(unshifted);
+        let chosen = origin.unwrap_or(self.seed);
+        let locked = unshifted.unwrap_or(self.seed);
+        let desired = std::array::from_fn(|axis| {
+            if limits.axes[axis] {
+                chosen[axis]
+            } else {
+                locked[axis]
+            }
+        });
+        let projected = origin
+            .and_then(|_| project_at(self.transform, desired, size))
+            .filter(|(_, quad)| quad.respects_tether(limits));
+        if projected.is_some_and(|(_, quad)| quad.fits(viewport, 0.0)) {
+            return projected;
+        }
+        clamp_projective_rect(self.transform, desired, size, Some(viewport), limits)
+            .or(projected)
+            .or_else(|| {
+                if limits.tether.is_some() {
+                    clamp_projective_rect(self.transform, desired, size, None, limits)
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -1059,48 +1337,10 @@ fn projected_arrow(
     facing: PlacementSide,
     padding: f32,
 ) -> ArrowLayout {
-    let matrix = transform.0.map(|column| column.map(f64::from));
-    let [x, y, w] = std::array::from_fn(|row| matrix.map(|column| column[row]));
-    let [width, height] = [local.width, local.height].map(f64::from);
-    let origin = [local.x, local.y].map(f64::from);
-    let center = [origin[0] + width * 0.5, origin[1] + height * 0.5];
-    let center_w = evaluate(w, center);
-    let dx: Point =
-        std::array::from_fn(|axis| matrix[axis][0] * center_w - w[axis] * evaluate(x, center));
-    let dy: Point =
-        std::array::from_fn(|axis| matrix[axis][1] * center_w - w[axis] * evaluate(y, center));
-    let orientation = (dx[0] * dy[1] - dx[1] * dy[0]).signum();
-    let toward = if facing.before() {
-        -orientation
-    } else {
-        orientation
-    };
-    let screen_axis = facing.axis();
-    let normals = [[dy[1], -dx[1]], [-dy[0], dx[0]]];
-    let scores = normals.map(|normal| toward * normal[screen_axis] / normal[0].hypot(normal[1]));
-    let edge = if !scores.into_iter().all(f64::is_finite) {
-        facing
-    } else if scores[0].abs() > scores[1].abs() {
-        if scores[0] >= 0.0 {
-            PlacementSide::Right
-        } else {
-            PlacementSide::Left
-        }
-    } else if scores[1] >= 0.0 {
-        PlacementSide::Below
-    } else {
-        PlacementSide::Above
-    };
-    let [first, second] = match edge {
-        PlacementSide::Above => [0, 1],
-        PlacementSide::Below => [3, 2],
-        PlacementSide::Left => [0, 3],
-        PlacementSide::Right => [1, 2],
-    };
-    let start = quad.corners[first].map(f64::from);
-    let end = quad.corners[second].map(f64::from);
-    let screen_fraction = segment_fraction(aim.map(f64::from), start, end);
-    let local_corners = corners(origin, [width, height]);
+    let [_, _, w] = homography_rows(transform);
+    let aim = aim.map(f64::from);
+    let (edge, [first, second], screen_fraction) = facing_edge(quad.corners, aim, facing);
+    let local_corners = rect_corners(local);
     let [first_w, second_w] = [first, second].map(|index| evaluate(w, local_corners[index]));
     let numerator = screen_fraction * first_w;
     let local_fraction = numerator / (numerator + (1.0 - screen_fraction) * second_w);
@@ -1111,6 +1351,70 @@ fn projected_arrow(
     };
     let offset = pad_arrow((local_fraction * f64::from(extent)) as f32, extent, padding);
     ArrowLayout { edge, offset }
+}
+
+fn facing_edge(
+    corners: [Point; 4],
+    aim: Point,
+    facing: PlacementSide,
+) -> (PlacementSide, [usize; 2], f64) {
+    use PlacementSide::{Above, Below, Left, Right};
+    let edges = [
+        (Above, [0, 1]),
+        (Right, [1, 2]),
+        (Below, [3, 2]),
+        (Left, [0, 3]),
+    ];
+    let delta = |a: Point, b: Point| [a[0] - b[0], a[1] - b[1]];
+    let [dx, dy] = delta(corners[1], corners[0]);
+    let [vx, vy] = delta(corners[3], corners[0]);
+    let orientation = (dx * vy - dy * vx).signum();
+    let direction = if facing.before() { -1.0 } else { 1.0 };
+    let candidate = |(edge, [first, second]): (PlacementSide, [usize; 2])| {
+        let start = corners[first];
+        let end = corners[second];
+        let [dx, dy] = delta(end, start);
+        let fraction = segment_fraction(aim, start, end);
+        let winding = if matches!(edge, Below | Left) {
+            -orientation
+        } else {
+            orientation
+        };
+        let [nx, ny] = [dy * winding, -dx * winding];
+        let [ax, ay] = delta(aim, start);
+        let visible = nx * ax + ny * ay >= 0.0 && (nx != 0.0 || ny != 0.0);
+        let alignment = if dx == 0.0 && dy == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            direction * [nx, ny][facing.axis()] / dx.hypot(dy)
+        };
+        let distance = distance_squared(aim, interpolate(start, end, fraction));
+        (
+            (edge, [first, second], fraction),
+            visible,
+            distance,
+            alignment,
+        )
+    };
+    edges
+        .into_iter()
+        .map(candidate)
+        .min_by(|left, right| {
+            let (left_edge, left_visible, left_distance, left_alignment) = left;
+            let (right_edge, right_visible, right_distance, right_alignment) = right;
+            right_visible
+                .cmp(left_visible)
+                .then_with(|| {
+                    if *left_visible && *right_visible {
+                        left_distance.total_cmp(right_distance)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| right_alignment.total_cmp(left_alignment))
+                .then_with(|| (right_edge.0 == facing).cmp(&(left_edge.0 == facing)))
+        })
+        .map_or((facing, [0, 1], 0.0), |(edge, _, _, _)| edge)
 }
 
 fn evaluate([du, dv, constant]: [f64; 3], [u, v]: Point) -> f64 {
@@ -1133,114 +1437,265 @@ fn distance_squared(left: Point, right: Point) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Each projected corner supplies four viewport planes and one positive-depth plane.
-/// The unknowns in all twenty inequalities are just the local origin's two coordinates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CornerSupport {
+    Front,
+    Inside,
+    Tether,
+}
+
+#[derive(Clone, Copy)]
+struct CornerPlane {
+    row: [f64; 3],
+    support: CornerSupport,
+}
+
+impl CornerPlane {
+    const UNBOUNDED: Self = Self {
+        row: [0.0; 3],
+        support: CornerSupport::Inside,
+    };
+
+    fn endpoint(self, axis: usize) -> bool {
+        match self.support {
+            CornerSupport::Tether => self.row[axis] > 0.0,
+            CornerSupport::Front | CornerSupport::Inside => self.row[axis] < 0.0,
+        }
+    }
+
+    fn continuous(self, size: [f32; 2]) -> [f64; 3] {
+        let offset = std::array::from_fn(|axis| {
+            if self.endpoint(axis) {
+                f64::from(size[axis])
+            } else {
+                0.0
+            }
+        });
+        [self.row[0], self.row[1], evaluate(self.row, offset)]
+    }
+}
+
+/// All-corner planes pick the least favorable corner. Tethering needs at least one
+/// corner on each side of the reference interval and picks the most favorable one.
+fn shift_planes(
+    transform: Homography2d,
+    viewport: Option<Rect>,
+    limits: ShiftLimits,
+) -> [CornerPlane; 9] {
+    let [x, y, w] = homography_rows(transform);
+    let coords = [x, y];
+    let plane = |axis: usize, limit: f64, sign: f64, support| CornerPlane {
+        row: std::array::from_fn(|column| sign * (coords[axis][column] - limit * w[column])),
+        support,
+    };
+    let mut planes = [CornerPlane::UNBOUNDED; 9];
+    planes[0] = CornerPlane {
+        row: [w[0], w[1], w[2] - NEAR_W],
+        support: CornerSupport::Front,
+    };
+    if let Some(viewport) = viewport {
+        for (axis, [low, high]) in rect_ranges(viewport).into_iter().enumerate() {
+            planes[1 + 2 * axis] = plane(axis, low, 1.0, CornerSupport::Inside);
+            planes[2 + 2 * axis] = plane(axis, high, -1.0, CornerSupport::Inside);
+        }
+    }
+    if let Some(tether) = limits.tether {
+        for (axis, [low, high]) in tether.into_iter().enumerate() {
+            if limits.axes[axis] {
+                planes[5 + 2 * axis] = plane(axis, low, 1.0, CornerSupport::Tether);
+                planes[6 + 2 * axis] = plane(axis, high, -1.0, CornerSupport::Tether);
+            }
+        }
+    }
+    planes
+}
+
 fn clamp_projective_rect(
     transform: Homography2d,
     wanted: [f32; 2],
     size: [f32; 2],
-    viewport: Rect,
+    viewport: Option<Rect>,
+    limits: ShiftLimits,
 ) -> Option<(Rect, ProjectedBox)> {
-    let [[left, width], [top, height]] = rect_axes(viewport).map(|axis| axis.map(f64::from));
-    let [x, y, w]: [[f64; 3]; 3] =
-        std::array::from_fn(|row| transform.0.map(|column| f64::from(column[row])));
-    let subtract = |coord: [f64; 3], limit: f64, sign: f64| {
-        std::array::from_fn(|axis| sign * (coord[axis] - limit * w[axis]))
+    if !wanted.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let fit = ProjectiveFit {
+        transform,
+        size,
+        viewport,
+        limits,
+        planes: shift_planes(transform, viewport, limits),
     };
-    let base = [
-        [w[0], w[1], w[2] - NEAR_W.next_up()],
-        subtract(x, left, 1.0),
-        subtract(x, left + width, -1.0),
-        subtract(y, top, 1.0),
-        subtract(y, top + height, -1.0),
-    ];
-    let planes = corners([0.0; 2], size.map(f64::from))
-        .map(|corner| base.map(|plane| [plane[0], plane[1], evaluate(plane, corner)]));
-    let desired = wanted.map(f64::from);
-    if planes
-        .iter()
-        .flatten()
-        .all(|&plane| evaluate(plane, desired) >= 0.0)
-        && let Some(fit) = verify_clamp(transform, wanted, size, viewport, 0.0)
-    {
-        return Some(fit);
+    if let Some(placed) = fit.verify(wanted) {
+        return Some(placed);
     }
-
-    let radius = wanted
-        .into_iter()
-        .chain(size)
-        .map(f32::abs)
-        .map(f64::from)
-        .fold(1.0, f64::max)
-        * 4.0;
-    let clipped = closest_clipped_origin(&planes, desired, desired, radius);
-    if let Some(candidate) =
-        clipped.filter(|&candidate| distance_squared(candidate, desired) < radius * radius)
-        && let Some(fit) = quantized_fit(transform, candidate, desired, size, viewport)
-    {
-        return Some(fit);
+    match limits.axes {
+        [false, false] => None,
+        [true, false] => fit.on_line(0, wanted[1], wanted),
+        [false, true] => fit.on_line(1, wanted[0], wanted),
+        [true, true] => fit.on_plane(wanted),
     }
-
-    let supports: [[f64; 3]; 5] = std::array::from_fn(|index| {
-        let mut support = base[index];
-        support[2] = planes
-            .iter()
-            .map(|group| group[index][2])
-            .fold(f64::INFINITY, f64::min);
-        support
-    });
-    let witness = nearest_support_point(&supports, desired)?;
-    let clipped = closest_clipped_origin(&planes, desired, witness, radius);
-    clipped
-        .and_then(|candidate| quantized_fit(transform, candidate, desired, size, viewport))
-        .or_else(|| quantized_fit(transform, witness, desired, size, viewport))
 }
 
-fn closest_clipped_origin(
-    planes: &[[[f64; 3]; 5]; 4],
-    desired: Point,
-    center: Point,
-    radius: f64,
-) -> Option<Point> {
-    let [left, top] = center.map(|value| value - radius);
-    let [right, bottom] = center.map(|value| value + radius);
-    let mut polygon = OriginPolygon::default();
-    for point in [[left, top], [right, top], [right, bottom], [left, bottom]] {
-        polygon.push(point)?;
-    }
-    for &plane in planes.iter().flatten() {
-        polygon = polygon.clip(plane)?;
-    }
-    if desired[0] >= left
-        && desired[0] <= right
-        && desired[1] >= top
-        && desired[1] <= bottom
-        && planes
-            .iter()
-            .flatten()
-            .all(|&plane| evaluate(plane, desired) >= 0.0)
-    {
-        return Some(desired);
-    }
-    let points = polygon.points();
-    let last = *points.last()?;
-    nearest(
-        desired,
-        std::iter::once(last)
-            .chain(points.iter().copied())
-            .zip(points.iter().copied())
-            .map(|(start, end)| {
-                let fraction = segment_fraction(desired, start, end);
-                interpolate(start, end, fraction)
-            }),
-    )
+struct ProjectiveFit {
+    transform: Homography2d,
+    size: [f32; 2],
+    viewport: Option<Rect>,
+    limits: ShiftLimits,
+    planes: [CornerPlane; 9],
 }
 
-/// When the first search box is too small or ill-conditioned, find a nearby center
-/// without a scale-dependent bound. The closest point lies on one support line or at
-/// the intersection of two. Only the tightest of each set of four parallel planes matters.
-fn nearest_support_point(planes: &[[f64; 3]; 5], desired: Point) -> Option<Point> {
-    let feet = planes.iter().filter_map(|&plane @ [x, y, _]| {
+impl ProjectiveFit {
+    fn verify(&self, origin: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        let (local, quad) = project_at(self.transform, origin, self.size)?;
+        (self
+            .viewport
+            .is_none_or(|viewport| quad.fits(viewport, 0.0))
+            && quad.respects_tether(self.limits))
+        .then_some((local, quad))
+    }
+
+    fn on_plane(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        let desired = wanted.map(f64::from);
+        let planes = self.planes.map(|plane| plane.continuous(self.size));
+        let finite = |point: &Point| point.iter().all(|value| value.abs() <= f64::from(f32::MAX));
+        let feasible = |point: &Point| {
+            finite(point)
+                && planes.iter().all(|&plane @ [x, y, offset]| {
+                    let error =
+                        (x.abs() * point[0].abs() + y.abs() * point[1].abs() + offset.abs())
+                            * (8.0 * f64::EPSILON);
+                    evaluate(plane, *point) >= -error
+                })
+        };
+        let center = std::iter::once(desired)
+            .chain(support_points(&planes, desired))
+            .filter(feasible)
+            .min_by(|&left, &right| {
+                distance_squared(left, desired).total_cmp(&distance_squared(right, desired))
+            })
+            .map_or(wanted, |point| point.map(|value| value as f32));
+        self.verify(center)
+            .or_else(|| self.scan_lines(center, wanted, 64))
+            .or_else(|| {
+                support_points(&planes, desired)
+                    .filter(finite)
+                    .filter_map(|point| self.scan_lines(point.map(|value| value as f32), wanted, 4))
+                    .min_by(|(left, _), (right, _)| nearest_rect(left, right, desired))
+            })
+    }
+
+    /// Probe representable slices on both axes so a thin feasible set can be followed
+    /// tangentially instead of rounding both coordinates of the continuous optimum.
+    fn scan_lines(
+        &self,
+        center: [f32; 2],
+        wanted: [f32; 2],
+        ulps: usize,
+    ) -> Option<(Rect, ProjectedBox)> {
+        let mut neighbors = center.map(|coordinate| [coordinate; 2]);
+        for _ in 0..=ulps {
+            let fit = neighbors
+                .into_iter()
+                .enumerate()
+                .flat_map(|(fixed_axis, pair)| pair.map(|fixed| (1 - fixed_axis, fixed)))
+                .filter_map(|(axis, fixed)| self.on_line(axis, fixed, wanted))
+                .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted.map(f64::from)));
+            if fit.is_some() {
+                return fit;
+            }
+            neighbors = neighbors.map(|[low, high]| [low.next_down(), high.next_up()]);
+        }
+        None
+    }
+
+    /// Solve a 1D slice in two intervals: one for the origin and one for its rounded far
+    /// endpoint. Both are monotonic, even when the endpoint ULP dwarfs the origin's ULP.
+    fn on_line(&self, axis: usize, fixed: f32, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        let other = 1 - axis;
+        let fixed_end = fixed + self.size[other];
+        if !fixed_end.is_finite() {
+            return None;
+        }
+        let mut origin = [-f32::MAX, f32::MAX];
+        let mut endpoint = origin;
+        for plane in self.planes {
+            let strict = plane.support == CornerSupport::Front;
+            let fixed = if plane.endpoint(other) {
+                fixed_end
+            } else {
+                fixed
+            };
+            let constant = plane.row[other] * f64::from(fixed) + plane.row[2];
+            let normal = plane.row[axis];
+            if normal == 0.0 {
+                if constant < 0.0 || strict && constant == 0.0 {
+                    return None;
+                }
+                continue;
+            }
+            let interval = if plane.endpoint(axis) {
+                &mut endpoint
+            } else {
+                &mut origin
+            };
+            let bound = -constant / normal;
+            if normal > 0.0 {
+                interval[0] = interval[0].max(float_up(bound, strict));
+            } else {
+                interval[1] = interval[1].min(float_down(bound, strict));
+            }
+        }
+        if endpoint[0] > endpoint[1] {
+            return None;
+        }
+        let extent = f64::from(self.size[axis]);
+        let low = f64::from(origin[0]).max(rounding_cut(endpoint[0], true) - extent);
+        let high = f64::from(origin[1]).min(rounding_cut(endpoint[1], false) - extent);
+        if low > high {
+            return None;
+        }
+        let aim = f64::from(wanted[axis]);
+        let nearest = aim.clamp(low, high) as f32;
+        [nearest, nearest.next_down(), nearest.next_up()]
+            .into_iter()
+            .filter_map(|coordinate| {
+                let mut point = [fixed; 2];
+                point[axis] = coordinate;
+                self.verify(point)
+            })
+            .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted.map(f64::from)))
+    }
+}
+
+fn rounding_cut(value: f32, lower: bool) -> f64 {
+    let adjacent = if lower {
+        value.next_down()
+    } else {
+        value.next_up()
+    };
+    let wide = f64::from(value);
+    if adjacent.is_finite() {
+        wide.midpoint(f64::from(adjacent))
+    } else {
+        let inside = if lower {
+            value.next_up()
+        } else {
+            value.next_down()
+        };
+        wide + (wide - f64::from(inside)) * 0.5
+    }
+}
+
+fn nearest_rect(left: &Rect, right: &Rect, desired: Point) -> std::cmp::Ordering {
+    let distance = |rect: &Rect| distance_squared([rect.x, rect.y].map(f64::from), desired);
+    distance(left).total_cmp(&distance(right))
+}
+
+/// The closest continuous point lies on a single support line or at two lines' intersection.
+fn support_points(planes: &[[f64; 3]], desired: Point) -> impl Iterator<Item = Point> + '_ {
+    let feet = planes.iter().filter_map(move |&plane @ [x, y, _]| {
         let norm = x * x + y * y;
         (norm > 0.0).then(|| {
             let distance = evaluate(plane, desired) / norm;
@@ -1263,23 +1718,7 @@ fn nearest_support_point(planes: &[[f64; 3]; 5], desired: Point) -> Option<Point
                     })
                 })
         });
-    let feasible = |&point: &Point| {
-        point
-            .into_iter()
-            .all(|value| value.is_finite() && value.abs() <= f64::from(f32::MAX))
-            && planes.iter().all(|&plane @ [x, y, offset]| {
-                let error = (x.abs() * point[0].abs() + y.abs() * point[1].abs() + offset.abs())
-                    * (8.0 * f64::EPSILON);
-                evaluate(plane, point) >= -error
-            })
-    };
-    nearest(
-        desired,
-        std::iter::once(desired)
-            .chain(feet)
-            .chain(vertices)
-            .filter(feasible),
-    )
+    feet.chain(vertices)
 }
 
 fn interpolate(start: Point, end: Point, fraction: f64) -> Point {
@@ -1289,99 +1728,4 @@ fn interpolate(start: Point, end: Point, fraction: f64) -> Point {
         (start, end, fraction)
     };
     std::array::from_fn(|axis| start[axis] + fraction * (end[axis] - start[axis]))
-}
-
-fn nearest(desired: Point, candidates: impl Iterator<Item = Point>) -> Option<Point> {
-    candidates.min_by(|&left, &right| {
-        distance_squared(left, desired).total_cmp(&distance_squared(right, desired))
-    })
-}
-
-fn quantized_fit(
-    transform: Homography2d,
-    candidate: Point,
-    desired: Point,
-    size: [f32; 2],
-    viewport: Rect,
-) -> Option<(Rect, ProjectedBox)> {
-    let origin = candidate.map(|value| value as f32);
-    if let Some(fit) = verify_clamp(transform, origin, size, viewport, 0.0) {
-        return Some(fit);
-    }
-    let nearest = |value: f32| [value.next_down(), value, value.next_up()];
-    nearest(origin[0])
-        .into_iter()
-        .flat_map(|x| nearest(origin[1]).map(|y| [x, y]))
-        .filter_map(|point| verify_clamp(transform, point, size, viewport, 0.0))
-        .min_by(|(left, _), (right, _)| {
-            let distance = |rect: &Rect| distance_squared([rect.x, rect.y].map(f64::from), desired);
-            distance(left).total_cmp(&distance(right))
-        })
-        .or_else(|| verify_clamp(transform, origin, size, viewport, PROJECTED_TOLERANCE))
-}
-
-fn verify_clamp(
-    transform: Homography2d,
-    origin: [f32; 2],
-    size: [f32; 2],
-    viewport: Rect,
-    tolerance: f64,
-) -> Option<(Rect, ProjectedBox)> {
-    if !origin.into_iter().all(f32::is_finite) {
-        return None;
-    }
-    let local = at(origin, size);
-    let quad = project_box(transform, local)?;
-    (within(quad.bounds, viewport, tolerance)
-        && quad
-            .corners
-            .into_iter()
-            .all(|point| within(at(point, [0.0; 2]), viewport, tolerance)))
-    .then_some((local, quad))
-}
-
-/// Convex clipping adds at most one vertex per plane, so 4 + 20 fits on the stack.
-#[derive(Default)]
-struct OriginPolygon {
-    vertices: [Point; 32],
-    count: usize,
-}
-
-impl OriginPolygon {
-    fn points(&self) -> &[Point] {
-        &self.vertices[..self.count]
-    }
-
-    fn push(&mut self, point: Point) -> Option<()> {
-        if self.points().last() != Some(&point) {
-            *self.vertices.get_mut(self.count)? = point;
-            self.count += 1;
-        }
-        Some(())
-    }
-
-    fn clip(&self, plane: [f64; 3]) -> Option<Self> {
-        let mut next = Self::default();
-        let mut previous = *self.points().last()?;
-        let mut distance = evaluate(plane, previous);
-        for &point in self.points() {
-            let next_distance = evaluate(plane, point);
-            if (distance < 0.0) != (next_distance < 0.0) {
-                next.push(interpolate(
-                    previous,
-                    point,
-                    distance / (distance - next_distance),
-                ))?;
-            }
-            if next_distance >= 0.0 {
-                next.push(point)?;
-            }
-            previous = point;
-            distance = next_distance;
-        }
-        if next.count > 1 && next.points().first() == next.points().last() {
-            next.count -= 1;
-        }
-        (next.count > 0).then_some(next)
-    }
 }
