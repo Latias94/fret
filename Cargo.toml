@@ -103,20 +103,35 @@ opt-level = 2
 [profile.dev.package.miniz_oxide]
 opt-level = 2
 
-[profile.test.package.taffy]
+[profile.dev.package.slotmap]
 opt-level = 2
 
-[profile.test.package.parley]
+[profile.dev.package.smallvec]
 opt-level = 2
 
-[profile.test.package.swash]
+[profile.dev.package.smol_str]
 opt-level = 2
 
-[profile.test.package.skrifa]
+[profile.dev.package.rustc-hash]
 opt-level = 2
 
-[profile.test.package.read-fonts]
+[profile.dev.package.hashbrown]
 opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.icu_normalizer]
+opt-level = 2
+
+[profile.dev.package.icu_segmenter]
+opt-level = 2
+
+[profile.dev.package.fret-syntax]
+opt-level = 1
+
+[profile.dev.package.fret-cpu]
+opt-level = 1
 
 [profile.test.package.tiny-skia]
 opt-level = 2

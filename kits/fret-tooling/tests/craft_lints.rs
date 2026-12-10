@@ -340,7 +340,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
     for (package, _) in packages {
         roots.insert(package).unwrap();
     }
-    let mut provider = MemoryAssetProvider::new(roots);
+    let mut files: Vec<(String, Arc<[u8]>)> = Vec::new();
     let mut entries = Vec::new();
     for (package, path) in packages {
         let root = registry.join(path);
@@ -353,9 +353,7 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
                 } else if path.extension().is_some_and(|ext| ext == "fret") {
                     let relative = path.strip_prefix(&root).unwrap().to_str().unwrap();
                     let uri = format!("{package}/{}", relative.replace('\\', "/"));
-                    provider
-                        .insert(&uri, AssetBytes::Shared(Arc::from(fs::read(path).unwrap())))
-                        .unwrap();
+                    files.push((uri.clone(), Arc::from(fs::read(path).unwrap())));
                     if package != "@fret-ui/stories" {
                         entries.push(uri);
                     }
@@ -365,10 +363,41 @@ fn official_registries_have_no_unused_import_or_private_style_warnings() {
     }
     entries.sort_unstable();
     let tags = standard_tags();
-    let diagnostics: Vec<_> = entries
-        .iter()
-        .flat_map(|uri| check_assets(&mut provider, uri, &tags))
-        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(entries.len().max(1));
+    let diagnostics: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let roots = roots.clone();
+                let files = &files;
+                let entries = &entries;
+                let tags = &tags;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut provider = MemoryAssetProvider::new(roots);
+                    for (uri, bytes) in files {
+                        provider
+                            .insert(uri, AssetBytes::Shared(Arc::clone(bytes)))
+                            .unwrap();
+                    }
+                    let mut found = Vec::new();
+                    while let Some(uri) = {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        entries.get(idx)
+                    } {
+                        found.extend(check_assets(&mut provider, uri, tags));
+                    }
+                    found
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
     let conflicts: BTreeSet<_> = warnings(&diagnostics, STATE_CONFLICT)
         .into_iter()
         .map(Diagnostic::compact)

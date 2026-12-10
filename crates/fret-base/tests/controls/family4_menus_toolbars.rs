@@ -3119,6 +3119,8 @@ fn replay(ops: &[UiOp]) -> Result<(), &'static str> {
 
 #[test]
 fn generated_radial_and_radio_sequences_shrink_on_invariant_failure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     let alternate = SeatId(1);
     let alphabet = [
         UiOp::Aim(SeatId::PRIMARY, false),
@@ -3131,18 +3133,34 @@ fn generated_radial_and_radio_sequences_shrink_on_invariant_failure() {
         UiOp::RadioWrites,
         UiOp::RemoveWinner,
     ];
-    for seed in 0..24_u64 {
-        let mut random = seed;
-        let mut ops = alphabet.to_vec();
-        ops.extend((0..24).map(|_| {
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-            alphabet[(random >> 32) as usize % alphabet.len()]
-        }));
-        if let Err(issue) = replay(&ops) {
-            let minimal = shrink_ops(ops, |candidate| replay(candidate) == Err(issue));
-            panic!("{issue}: {minimal:?}");
+    let next = AtomicU64::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(24);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let alphabet = &alphabet;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= 24 {
+                        break;
+                    }
+                    let mut random = seed;
+                    let mut ops = alphabet.to_vec();
+                    ops.extend((0..24).map(|_| {
+                        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        alphabet[(random >> 32) as usize % alphabet.len()]
+                    }));
+                    if let Err(issue) = replay(&ops) {
+                        let minimal = shrink_ops(ops, |candidate| replay(candidate) == Err(issue));
+                        panic!("{issue}: {minimal:?}");
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy, Debug)]

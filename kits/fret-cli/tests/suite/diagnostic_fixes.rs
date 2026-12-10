@@ -18,14 +18,10 @@ fn check(directory: &Path, fix: bool) -> (bool, Vec<Value>) {
 
 #[test]
 fn beginner_fixes_replace_only_the_authored_site() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("main.fret");
-    fs::write(
-        directory.path().join("panel.fret"),
-        "@fret(1)\nexport template Panel { box }\n",
-    )
-    .unwrap();
-    for (code, body, before, after) in [
+    let cases = [
         (
             "descriptor.unknown-property",
             "template Main { box { widht /* keep */: 48px } }",
@@ -116,33 +112,59 @@ fn beginner_fixes_replace_only_the_authored_site() {
             "active:enabled",
             "active <=> enabled",
         ),
-    ] {
-        let original = format!("@fret(1)\n// π\n{body}\n");
-        fs::write(&path, &original).unwrap();
-        let (_, issues) = check(directory.path(), false);
-        assert!(
-            issues.iter().any(|issue| {
-                issue["code"] == code
-                    && issue["applicability"] == "machine_applicable"
-                    && issue["fix"].is_string()
-                    && !issue["edits"].as_array().unwrap().is_empty()
-            }),
-            "{code}: {body}\n{issues:?}"
-        );
-        let (success, issues) = check(directory.path(), true);
-        assert!(success, "{body}\n{issues:?}");
-        let fixed = original.replacen(before, after, 1);
-        assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{body}");
-        assert!(check(directory.path(), true).0, "{fixed}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{body}");
-    }
+    ];
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(cases.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let root = directory.path();
+            let cases = &cases;
+            let next = &next;
+            scope.spawn(move || {
+                while let Some((index, &(code, body, before, after))) = {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    cases.get(index).map(|case| (index, case))
+                } {
+                    let work = root.join(format!("case_{index}"));
+                    fs::create_dir_all(&work).unwrap();
+                    fs::write(
+                        work.join("panel.fret"),
+                        "@fret(1)\nexport template Panel { box }\n",
+                    )
+                    .unwrap();
+                    let path = work.join("main.fret");
+                    let original = format!("@fret(1)\n// π\n{body}\n");
+                    fs::write(&path, &original).unwrap();
+                    let (_, issues) = check(&work, false);
+                    assert!(
+                        issues.iter().any(|issue| {
+                            issue["code"] == code
+                                && issue["applicability"] == "machine_applicable"
+                                && issue["fix"].is_string()
+                                && !issue["edits"].as_array().unwrap().is_empty()
+                        }),
+                        "{code}: {body}\n{issues:?}"
+                    );
+                    let (success, issues) = check(&work, true);
+                    assert!(success, "{body}\n{issues:?}");
+                    let fixed = original.replacen(before, after, 1);
+                    assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{body}");
+                    assert!(check(&work, true).0, "{fixed}");
+                    assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{body}");
+                }
+            });
+        }
+    });
 }
 
 #[test]
 fn ambiguous_beginner_mistakes_have_help_without_automatic_edits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("main.fret");
-    for (code, body, help) in [
+    let cases = [
         (
             "authoring.invalid-clip-polygon",
             "template Main { box { clip-path: polygon([0%, 0%], [100%, 0%], [50%, 35%], [100%, 100%], [0%, 100%]) } }",
@@ -188,33 +210,54 @@ fn ambiguous_beginner_mistakes_have_help_without_automatic_edits() {
             "enum Tone { On, In }\ntemplate Chip { param tone: Tone; box }\ntemplate Main { Chip(tone: An) }",
             "Tone",
         ),
-    ] {
-        let original = format!("@fret(1)\n{body}\n");
-        fs::write(&path, &original).unwrap();
-        let (_, issues) = check(directory.path(), false);
-        assert!(
-            issues.iter().any(|issue| {
-                issue["code"] == code
-                    && issue["fix"].as_str().is_some_and(|fix| fix.contains(help))
-                    && issue["edits"].as_array().is_some_and(Vec::is_empty)
-            }),
-            "{code}: {body}\n{issues:?}"
-        );
-        let output = Command::new(env!("CARGO_BIN_EXE_fret"))
-            .current_dir(directory.path())
-            .args(["check", "main.fret", "--format", "compact"])
-            .output()
-            .unwrap();
-        let compact = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            compact
-                .lines()
-                .any(|line| line.contains(&format!("[{code}]")) && line.contains(" | help: ")),
-            "{body}\n{compact}"
-        );
-        check(directory.path(), true);
-        assert_eq!(fs::read_to_string(&path).unwrap(), original, "{body}");
-    }
+    ];
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(cases.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let root = directory.path();
+            let cases = &cases;
+            let next = &next;
+            scope.spawn(move || {
+                while let Some((index, &(code, body, help))) = {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    cases.get(index).map(|case| (index, case))
+                } {
+                    let work = root.join(format!("ambiguous_{index}"));
+                    fs::create_dir_all(&work).unwrap();
+                    let path = work.join("main.fret");
+                    let original = format!("@fret(1)\n{body}\n");
+                    fs::write(&path, &original).unwrap();
+                    let (_, issues) = check(&work, false);
+                    assert!(
+                        issues.iter().any(|issue| {
+                            issue["code"] == code
+                                && issue["fix"].as_str().is_some_and(|fix| fix.contains(help))
+                                && issue["edits"].as_array().is_some_and(Vec::is_empty)
+                        }),
+                        "{code}: {body}\n{issues:?}"
+                    );
+                    let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+                        .current_dir(&work)
+                        .args(["check", "main.fret", "--format", "compact"])
+                        .output()
+                        .unwrap();
+                    let compact = String::from_utf8(output.stdout).unwrap();
+                    assert!(
+                        compact
+                            .lines()
+                            .any(|line| line.contains(&format!("[{code}]"))
+                                && line.contains(" | help: ")),
+                        "{body}\n{compact}"
+                    );
+                    check(&work, true);
+                    assert_eq!(fs::read_to_string(&path).unwrap(), original, "{body}");
+                }
+            });
+        }
+    });
 }
 
 #[test]

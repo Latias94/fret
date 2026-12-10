@@ -112,79 +112,92 @@ import "@fret-ui/app/gallery.fret"
 template Main { Gallery() }
 "#,
     );
-    let mut tested = Vec::new();
-    for section in ["workspace", "craft", "data"] {
-        tested.extend(
-            run_page_oracles(|| {
+    let (gallery_pages, editor_coverage) = std::thread::scope(|scope| {
+        let editor_handle = scope.spawn(|| {
+            let editor = load(include_str!("../../../../examples/editor.fret"));
+            let open_editor = || {
                 let mut store = DataStore::new();
-                for fixture in [
-                    StoryFixture::AppWorkspace,
-                    StoryFixture::AppCraft,
-                    StoryFixture::AppCollections,
+                for empty in [
+                    "menus",
+                    "palette_rows",
+                    "workbench_tools",
+                    "asset_path",
+                    "grid_tiles",
+                    "grid_selection",
+                    "context_items",
                 ] {
-                    fixture.seed(&mut store);
+                    set(
+                        &mut store,
+                        &format!("editor.{empty}"),
+                        Vec::<UiValue>::new(),
+                    );
                 }
-                let sections = [
-                    ("workspace", "Workspace & Settings"),
-                    ("craft", "Craft & Overlays"),
-                    ("data", "Data & Collections"),
-                ]
-                .map(|(id, label)| {
-                    UiValue::Object(Arc::new(
-                        [("id".into(), id.into()), ("label".into(), label.into())].into(),
-                    ))
-                });
-                set(&mut store, "gallery.sections", Vec::from(sections));
-                let mut ui = mount(&gallery, "Main", store)?;
-                let toolbar = ui.tree.find_by_key(ui.root(), "gallery_toolbar").unwrap();
-                let id = ui
-                    .mounted()
-                    .unwrap()
-                    .module_local_path(&ui.store, toolbar, "gallery_tab")
-                    .expect("gallery section state");
-                let _ = ui.store.set(id, section.into());
-                Ok(ui)
-            })
-            .unwrap_or_else(|error| panic!("Gallery {section}: {error}")),
-        );
-    }
+                for (name, value) in [
+                    ("palette_open", false.into()),
+                    ("palette_query", "".into()),
+                    ("grid_height", 400_i64.into()),
+                    ("grid_zoom", 88_i64.into()),
+                    ("asset_kind", 1_i64.into()),
+                    ("context_open", false.into()),
+                    ("context_point", UiValue::Vec2([0.0; 2])),
+                    ("status", "Scene ready".into()),
+                    ("selection_label", "No selection".into()),
+                ] {
+                    set(&mut store, &format!("editor.{name}"), value);
+                }
+                mount(&editor, "EditorWorkspace", store)
+            };
+            run_page_oracles(open_editor).unwrap_or_else(|error| panic!("Editor: {error}"))
+        });
 
-    let editor = load(include_str!("../../../../examples/editor.fret"));
-    let open_editor = || {
-        let mut store = DataStore::new();
-        for empty in [
-            "menus",
-            "palette_rows",
-            "workbench_tools",
-            "asset_path",
-            "grid_tiles",
-            "grid_selection",
-            "context_items",
-        ] {
-            set(
-                &mut store,
-                &format!("editor.{empty}"),
-                Vec::<UiValue>::new(),
-            );
-        }
-        for (name, value) in [
-            ("palette_open", false.into()),
-            ("palette_query", "".into()),
-            ("grid_height", 400_i64.into()),
-            ("grid_zoom", 88_i64.into()),
-            ("asset_kind", 1_i64.into()),
-            ("context_open", false.into()),
-            ("context_point", UiValue::Vec2([0.0; 2])),
-            ("status", "Scene ready".into()),
-            ("selection_label", "No selection".into()),
-        ] {
-            set(&mut store, &format!("editor.{name}"), value);
-        }
-        mount(&editor, "EditorWorkspace", store)
-    };
-    let editor_coverage =
-        run_page_oracles(open_editor).unwrap_or_else(|error| panic!("Editor: {error}"));
-    for page in [tested, editor_coverage] {
+        let section_handles: Vec<_> = ["workspace", "craft", "data"]
+            .into_iter()
+            .map(|section| {
+                let gallery = &gallery;
+                scope.spawn(move || {
+                    run_page_oracles(|| {
+                        let mut store = DataStore::new();
+                        for fixture in [
+                            StoryFixture::AppWorkspace,
+                            StoryFixture::AppCraft,
+                            StoryFixture::AppCollections,
+                        ] {
+                            fixture.seed(&mut store);
+                        }
+                        let sections = [
+                            ("workspace", "Workspace & Settings"),
+                            ("craft", "Craft & Overlays"),
+                            ("data", "Data & Collections"),
+                        ]
+                        .map(|(id, label)| {
+                            UiValue::Object(Arc::new(
+                                [("id".into(), id.into()), ("label".into(), label.into())].into(),
+                            ))
+                        });
+                        set(&mut store, "gallery.sections", Vec::from(sections));
+                        let mut ui = mount(gallery, "Main", store)?;
+                        let toolbar = ui.tree.find_by_key(ui.root(), "gallery_toolbar").unwrap();
+                        let id = ui
+                            .mounted()
+                            .unwrap()
+                            .module_local_path(&ui.store, toolbar, "gallery_tab")
+                            .expect("gallery section state");
+                        let _ = ui.store.set(id, section.into());
+                        Ok(ui)
+                    })
+                    .unwrap_or_else(|error| panic!("Gallery {section}: {error}"))
+                })
+            })
+            .collect();
+
+        let tested: Vec<_> = section_handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        (tested, editor_handle.join().unwrap())
+    });
+
+    for page in [gallery_pages, editor_coverage] {
         assert!(
             page.iter()
                 .any(|item| item.oracle == PageOracle::PaintDamage && item.probes > 1)
