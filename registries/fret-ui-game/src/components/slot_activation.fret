@@ -1,0 +1,50 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+export enum ActivationReason { Ready, Disabled, Resource, Cooldown }
+
+export struct SlotActivation {
+    reason: ActivationReason
+    enabled: Bool
+    label: String
+    badge: String
+}
+
+export fn slot_activation(
+    disabled: Bool,
+    insufficient_resource: Bool,
+    cooldown: Number,
+    allow_cooldown_queue: Bool,
+    cooldown_label: String,
+) -> SlotActivation {
+    let badge = cooldown_label == "" ? "Cooldown" : cooldown_label
+    let label = allow_cooldown_queue ? f"{badge}, queue available" : badge
+    let blocked: SlotActivation = {
+        reason: .Disabled,
+        enabled: false,
+        label: "Disabled",
+        badge: "Disabled",
+    }
+    let resource: SlotActivation = {
+        reason: .Resource,
+        enabled: false,
+        label: "Insufficient resource",
+        badge: "OOM",
+    }
+    let cooling: SlotActivation = {
+        reason: .Cooldown,
+        enabled: allow_cooldown_queue,
+        label: label,
+        badge: badge,
+    }
+    let ready: SlotActivation = { reason: .Ready, enabled: true, label: "", badge: "" }
+    disabled ? blocked : insufficient_resource ? resource : cooldown > 0.0 ? cooling : ready
+}
+
+export fn activation_ink(reason: ActivationReason) -> Color {
+    match reason {
+        .Cooldown => $GameTokens.signal.warning,
+        .Resource => $GameTokens.signal.danger,
+        _ => $GameTokens.muted,
+    }
+}

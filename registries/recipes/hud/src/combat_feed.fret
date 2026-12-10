@@ -1,0 +1,69 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import { HudTypography } from "@fret_ui/game/components/primitives.fret"
+
+const feed_slots: List<Int> = [0, 1, 2, 3, 4, 5]
+
+export enum CombatEventKind { Hit, Heal, Critical, Block, System }
+
+export struct CombatEvent {
+    id: RowKey
+    text: String
+    kind: CombatEventKind = .Hit
+}
+
+export component CombatFeed(
+    events: List<CombatEvent> = [],
+    label: String = "Combat feed",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::GameCombatFeed {
+    col &feed(
+        key: "hud-combat-feed",
+        w: clamp(0dp, 100%, 280dp * $GameViewportTokens.scale),
+        gap: 2dp * $GameViewportTokens.scale,
+        hit: .none,
+        role: .list,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        for index in feed_slots key index {
+            let entry: CombatEvent? = index < len(events) ? events[index] : null
+            let ink = match entry?.kind ?? CombatEventKind::System {
+                .Hit => $GameTokens.ink,
+                .Heal => $GameTokens.resource.health,
+                .Critical => $GameTokens.signal.warning,
+                .Block => $GameTokens.resource.shield,
+                .System => $GameTokens.accent,
+            }
+            frame(
+                item_key: index,
+                skin: HudTypography,
+                w: .fill,
+                h: 24dp * $GameViewportTokens.scale,
+                pad_x: $GameTokens.space_sm,
+                align_y: .center,
+                bg: $GameTokens.panel,
+                border_start_width: 2dp,
+                border_color: ink,
+                overflow: .clip,
+                opacity: entry == null ? 0.0 : 1.0,
+                role: .listitem,
+                a11y_label: entry?.text ?? "",
+            ) as part slot as export part event: Skin<Paint, Typography, Motion> {
+                text(
+                    entry?.text ?? "",
+                    w: .fill,
+                    h: .fill,
+                    font_numeric: .tabular,
+                    color: ink,
+                    truncate: true,
+                    selectable: false,
+                    a11y: .decorative,
+                )
+            }
+        }
+    }
+}

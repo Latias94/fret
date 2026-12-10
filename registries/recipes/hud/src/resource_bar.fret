@@ -1,0 +1,112 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import { HudLabel } from "@fret_ui/game/components/primitives.fret"
+
+import { ResourceKind, resource_ink } from "@fret_ui/game/components/combat_vitals.fret"
+
+component ResourceTrack(
+    label: String,
+    readout: String,
+    kind: ResourceKind,
+    current: Number?,
+    ghost: Number?,
+    preview: Number?,
+    shield: Number,
+) wraps headless::GameResourceBar {
+    let sample = current != null || ghost != null || preview != null || shield > 0.0
+    let fraction = clamp(0.0, current ?? 1.0, 1.0)
+    let trail = max(fraction, clamp(0.0, ghost ?? fraction, 1.0))
+
+    stack &track(
+        key: "hud-resource",
+        w: .fill,
+        h: 14dp * $GameViewportTokens.scale,
+        bg: $GameTokens.track,
+        border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+        radius: $GameTokens.radius / 2,
+        overflow: .clip,
+        hit: .none,
+        direction: .ltr,
+        role: .progressbar,
+        a11y_label: label,
+        aria_valuenow: fraction * 100.0,
+        aria_valuetext: readout,
+    ) as export part track: Skin<Paint> {
+        frame(
+            w: 100%,
+            h: .fill,
+            anchor: .top_start,
+            bg: $GameTokens.damage_ghost,
+            transform: { scale_x: trail, pivot: (0.0, 0.5) },
+        ) as export part ghost_trail: Skin<Paint>
+        frame(
+            w: 100%,
+            h: .fill,
+            anchor: .top_start,
+            bg: resource_ink(kind),
+            transform: { scale_x: fraction, pivot: (0.0, 0.5) },
+        ) as export part current: Skin<Paint>
+        frame(
+            w: 100%,
+            h: .fill,
+            anchor: .top_start,
+            bg: $GameTokens.accent,
+            opacity: 0.45,
+            border: { width: $GameTokens.outline_width, color: $GameTokens.accent },
+            transform: {
+                scale_x: sample ? clamp(0.0, preview ?? 0.0, 1.0) : 1.0,
+                pivot: (0.0, 0.5),
+            },
+        ) as export part preview: Skin<Paint>
+        frame(
+            w: 100%,
+            h: 3dp * $GameViewportTokens.scale,
+            anchor: .top_start,
+            bg: $GameTokens.resource.shield,
+            transform: { scale_x: sample ? clamp(0.0, shield, 1.0) : 1.0, pivot: (0.0, 0.5) },
+        ) as export part shield: Skin<Paint>
+    }
+}
+
+/// With no authored sample, project the four full-width fills through GameHudMount before painting.
+export component ResourceBar(
+    label: String = "Health",
+    readout: String = "",
+    kind: ResourceKind = .Health,
+    current: Number? = null,
+    ghost: Number? = null,
+    preview: Number? = null,
+    shield: Number = 0.0,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &resource(
+        w: clamp(0dp, 100%, 280dp * $GameViewportTokens.scale),
+        gap: $GameTokens.space_xs,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_xs) {
+            HudLabel(label: label, font_weight: 700)
+            if readout != "" {
+                HudLabel(label: readout, font_numeric: .tabular, color: $GameTokens.muted)
+                    as export part readout: Skin<Paint, Typography>
+            }
+        }
+        ResourceTrack(
+            label: label,
+            readout: readout,
+            kind: kind,
+            current: current,
+            ghost: ghost,
+            preview: preview,
+            shield: shield,
+        ) as export part track = track: Skin<Paint> {
+            export part ghost_trail = ghost_trail: Skin<Paint>
+            export part current = current: Skin<Paint>
+            export part preview = preview: Skin<Paint>
+            export part shield = shield: Skin<Paint>
+        }
+    }
+}

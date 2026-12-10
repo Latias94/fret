@@ -1,0 +1,171 @@
+@fret(1)
+import { GameTokens, HudButton, HudFocusSkin, hud_fade_in, hud_fade_out } from "@fret_ui/game"
+
+import { HudCueProfile, HudCueTokens } from "./cue_profiles.fret"
+
+export struct RadialItem {
+    id: String
+    label: String
+    disabled: Bool = false
+}
+
+skin RadialWedgeSkin(cue: HudCueProfile? = null) {
+    bg: $GameTokens.band
+    border: { width: $GameTokens.outline_width, color: $GameTokens.outline }
+    radius: $GameTokens.radius / 2
+    color: $GameTokens.ink
+    when .selected {
+        bg: cue == HudCueProfile::Radial ? $HudCueTokens.radial : $GameTokens.accent
+        border_color: cue == HudCueProfile::Radial ? $HudCueTokens.radial : $GameTokens.accent
+        color: $GameTokens.curtain
+    }
+    when .disabled {
+        bg: $GameTokens.track
+        border_color: $GameTokens.muted
+        color: $GameTokens.muted
+    }
+}
+
+component RadialMenuSurface(
+    value: String?,
+    label: String,
+    size: Int,
+    deadzone: Int,
+    start_angle: Int,
+    drag_through: Bool,
+    confirm_radius: Number?,
+) {
+    event change(String?)
+
+    stack &wheel(
+        w: size * 1dp,
+        h: size * 1dp,
+        skin: HudFocusSkin,
+        bg: $GameTokens.panel,
+        border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+        radius: 999dp,
+        overflow: .clip,
+        hit: .opaque,
+        role: .listbox,
+        a11y_label: label,
+        value: value,
+        deadzone: deadzone,
+        start_angle: start_angle,
+        drag_through: drag_through,
+        confirm_radius: confirm_radius,
+    )
+        @animation(frames: hud_fade_in, track: "arrival", duration: 140ms, phase: .enter)
+        @animation(
+            frames: hud_fade_out,
+            track: "departure",
+            duration: 120ms,
+            curve: .ease_in,
+            phase: .exit,
+        )
+        as export part wheel: Skin<Paint, Typography, Motion> {
+        slot {}
+    }
+}
+
+component RadialMenuView(
+    items: List<RadialItem>,
+    value: String?,
+    label: String,
+    size: Int,
+    deadzone: Int,
+    start_angle: Int,
+    drag_through: Bool,
+    confirm_radius: Number?,
+    cue: HudCueProfile?,
+) wraps headless::RadialMenu {
+    event change(String?)
+
+    RadialMenuSurface(
+        value: value,
+        label: label,
+        size: size,
+        deadzone: deadzone,
+        start_angle: start_angle,
+        drag_through: drag_through,
+        confirm_radius: confirm_radius,
+    ) as export part wheel = wheel: Skin<Paint, Typography, Motion> {
+        on change(id) => emit self::change(id)
+        fill {
+            stack(w: .fill, h: .fill, hit: .passthrough, direction: .ltr) {
+                for item, index in items key item.id {
+                    let angle = start_angle * 1deg + 1turn * (1.0 * index / max(1, len(items)))
+                    frame(
+                        w: 42%,
+                        h: 24dp,
+                        anchor: .center,
+                        offset_x: cos(angle) * size * 0.29dp,
+                        offset_y: sin(angle) * size * 0.29dp,
+                        hit: .passthrough,
+                    ) {
+                        text(
+                            item.label,
+                            skin: RadialWedgeSkin(cue: cue),
+                            w: .fill,
+                            h: .fill,
+                            truncate: true,
+                            text_align: .center,
+                            item_key: item.id,
+                            disabled: item.disabled,
+                            a11y_label: item.label,
+                            role: .option,
+                            selectable: false,
+                        ) as export part item: Skin<Paint, Typography, Motion>
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each wheel owns one confirmation transaction. Mount one wheel per player seat.
+export component RadialWheel(
+    items: List<RadialItem> = [],
+    value: String? = null,
+    label: String = "Action wheel",
+    cancel_label: String = "Cancel",
+    size: Int = 264,
+    deadzone: Int = 22,
+    start_angle: Int = 0,
+    drag_through: Bool = false,
+    confirm_radius: Number? = null,
+    show_cancel: Bool = false,
+    cue: HudCueProfile? = null,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event select(String)
+    event cancel()
+
+    col &radial(w: .fit, gap: $GameTokens.space_sm, align_x: .center, ...root)
+        as export part root: Skin<Paint, Typography, Motion> {
+        on cancel => emit self::cancel()
+        RadialMenuView(
+            items: items,
+            value: value,
+            label: label,
+            size: size,
+            deadzone: deadzone,
+            start_angle: start_angle,
+            drag_through: drag_through,
+            confirm_radius: confirm_radius,
+            cue: cue,
+        ) as export part wheel = wheel: Skin<Paint, Typography, Motion> {
+            on change(id) => {
+                if let selected = id {
+                    emit self::select(selected)
+                }
+            }
+            export part item = item: Skin<Paint, Typography, Motion>
+        }
+        if show_cancel {
+            HudButton(label: cancel_label)
+                as export part cancel = trigger: Skin<Paint, Typography, Motion> {
+                on press => emit self::cancel()
+            }
+        }
+    }
+}

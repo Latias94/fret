@@ -1,0 +1,78 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+const marker_slots: List<Int> = [0, 1, 2, 3, 4, 5, 6, 7]
+
+export enum MarkerFaction { Friendly, Hostile, Neutral }
+
+export struct WorldMarker {
+    id: RowKey
+    label: String
+    x: Number
+    y: Number
+    distance: String = ""
+    faction: MarkerFaction = .Neutral
+    offscreen: Bool = false
+    behind_camera: Bool = false
+    occluded: Bool = false
+}
+
+export component WorldMarkerPool(
+    markers: List<WorldMarker> = [],
+    label: String = "World markers",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::GameWorldMarkers {
+    stack &markers(
+        key: "hud-world-markers",
+        w: .fill,
+        h: .fill,
+        overflow: .clip,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        ...root,
+        direction: .ltr,
+    ) as export part root: Skin<Paint> {
+        for index in marker_slots key index {
+            let marker: WorldMarker? = index < len(markers) ? markers[index] : null
+            let offscreen = marker?.offscreen ?? false
+            let behind_camera = marker?.behind_camera ?? false
+            let occluded = marker?.occluded ?? false
+            let faction = marker?.faction ?? MarkerFaction::Friendly
+            let caption = marker?.label ?? ""
+            let distance = marker?.distance ?? ""
+            let x = marker?.x ?? 0.0
+            let y = marker?.y ?? 0.0
+            let ink = behind_camera ? $GameTokens.signal.warning : offscreen ? $GameTokens.accent : faction == MarkerFaction::Hostile ? $GameTokens.faction.enemy : faction == MarkerFaction::Friendly ? $GameTokens.faction.friendly : $GameTokens.faction.neutral
+            col &pin(
+                item_key: index,
+                w: 28dp * $GameViewportTokens.scale,
+                h: 28dp * $GameViewportTokens.scale,
+                anchor: .top_start,
+                transform: {
+                    x: x * 1dp - 14dp * $GameViewportTokens.scale,
+                    y: y * 1dp - 14dp * $GameViewportTokens.scale,
+                },
+                align_x: .center,
+                align_y: .center,
+                bg: $GameTokens.panel,
+                border: { width: $GameTokens.outline_width, color: ink },
+                radius: 999dp,
+                opacity: marker == null ? 0.0 : occluded ? 0.4 : 1.0,
+                role: .group,
+                a11y_label: distance == "" ? caption : f"{caption}, {distance}",
+            ) as export part slot: Skin<Paint, Typography, Motion> {
+                text(
+                    marker == null || offscreen ? "→" : "◆",
+                    font_size: 16dp * $GameViewportTokens.scale,
+                    color: $GameTokens.ink,
+                    transform: { rotate: offscreen ? atan2(y, x) : 0rad },
+                    selectable: false,
+                    a11y: .decorative,
+                )
+            }
+        }
+    }
+}
