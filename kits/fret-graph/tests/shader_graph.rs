@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gpu-tests"))]
 #[path = "shader_graph/metal.rs"]
 mod metal;
 mod support;
@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use fret_base::{BaseRuntime, CONTROL_TAGS};
 use fret_canvas::{CURVE_SDF_SHADER_WGSL, SdfCurveInstance, hit_test_cubic, sample_cubic_at_t};
 use fret_core::{
-    EditPhase, NodeKind, NodeStyle, TransactionSink, UiTree, layout::Direction, text::TextStyle,
+    Direction, EditPhase, NodeKind, NodeStyle, TransactionSink, UiTree, text::TextStyle,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountOptions};
+use fret_data::{DataStore, UiBlueprint, UiValue, parse_blueprint, patch::MountOptions};
 use fret_graph::{
     ConnectionRejectReason, ConnectionTarget, EdgeDraft, EdgeId, GRAPH_CANVAS_TAG, GraphConfig,
     GraphController, GraphEdge, GraphEdit, GraphHit, GraphInput, GraphLabelKind, GraphLodConfig,
@@ -832,26 +832,53 @@ fn mesh_covers(mesh: &fret_canvas::StrokeMesh, point: [f32; 2]) -> bool {
     })
 }
 
+fn shader_blueprint() -> UiBlueprint {
+    parse_blueprint(
+        r#"@fret(1)
+struct GraphPort {
+    node: u64,
+    port: u64,
+}
+
+struct GraphPreview {
+    state: String,
+    fixed: GraphPort,
+    target: GraphPort?,
+    replacing: u64?,
+    reason: String?,
+    cubic: List<List<Number>>,
+}
+
+struct GraphState {
+    lod: String,
+    zoom: Number,
+    selection_count: u64,
+    active_descendant: u64?,
+    active_descendant_name: String?,
+    active_port: GraphPort?,
+    active_port_name: String?,
+    hovered_port: GraphPort?,
+    preview: GraphPreview?,
+}
+
+extern readonly graph_state: GraphState? = "shader.graph"
+
+export component Shader() wraps headless::GraphCanvas {
+    render_slot &graph(w: 600px, h: 200px, a11y_label: "Shader graph")
+}
+"#,
+    )
+    .unwrap()
+}
+
 #[test]
 fn graph_projection_mount_publishes_hover_selection_preview_and_lod() {
-    let blueprint = parse_blueprint(
-        r#"@fret(1)
-extern readonly graph_state: Object? = "shader.graph"
-export template Shader {
-    graph_canvas {
-        key: "graph"
-        width: 600px
-        height: 200px
-    }
-}"#,
-    )
-    .unwrap();
     let tags: Vec<_> = CONTROL_TAGS
         .iter()
         .copied()
         .chain([GRAPH_CANVAS_TAG])
         .collect();
-    let compiled = blueprint.compile(&tags).unwrap();
+    let compiled = shader_blueprint().compile(&tags).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("shader.graph");
@@ -868,7 +895,7 @@ export template Shader {
         .unwrap();
     let mut base = BaseRuntime::default();
     base.attach(&mut tree, &mut store, &mounted).unwrap();
-    let root = tree.find_by_key(mounted.root(), "graph").unwrap();
+    let root = mounted.named_node("graph").unwrap();
     assert_eq!(mounted.tag(root), Some(GRAPH_CANVAS_TAG.tag));
     let mut binding = GraphMount::bind(&mut tree, &store, &mounted, root, path).unwrap();
     let mut graph = make_shader_graph(3, Rect::new(0.0, 0.0, 600.0, 200.0));
@@ -967,20 +994,12 @@ export template Shader {
 
 #[test]
 fn graph_projection_tracks_tab_active_descendant_without_selection_count_change() {
-    let blueprint = parse_blueprint(
-        r#"@fret(1)
-extern readonly graph_state: Object? = "shader.graph"
-export template Shader {
-    graph_canvas { key: "graph"; width: 600px; height: 200px }
-}"#,
-    )
-    .unwrap();
     let tags: Vec<_> = CONTROL_TAGS
         .iter()
         .copied()
         .chain([GRAPH_CANVAS_TAG])
         .collect();
-    let compiled = blueprint.compile(&tags).unwrap();
+    let compiled = shader_blueprint().compile(&tags).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("shader.graph");
@@ -997,7 +1016,7 @@ export template Shader {
         .unwrap();
     let mut base = BaseRuntime::default();
     base.attach(&mut tree, &mut store, &mounted).unwrap();
-    let root = tree.find_by_key(mounted.root(), "graph").unwrap();
+    let root = mounted.named_node("graph").unwrap();
     let binding = GraphMount::bind(&mut tree, &store, &mounted, root, path).unwrap();
     let mut graph = make_shader_graph(3, Rect::new(0.0, 0.0, 600.0, 200.0));
     let mut announcements = tree.subscribe_a11y_announcements(mounted.root());
@@ -1083,16 +1102,7 @@ export template Shader {
 
 #[test]
 fn mounted_graph_exposes_active_node_and_port_to_accessibility_until_they_disappear() {
-    let compiled = parse_blueprint(
-        r#"@fret(1)
-extern readonly graph_state: Object? = "shader.graph"
-export template Shader {
-    graph_canvas { key: "graph"; aria-label: "Shader graph"; width: 600px; height: 200px }
-}"#,
-    )
-    .unwrap()
-    .compile(&[GRAPH_CANVAS_TAG])
-    .unwrap();
+    let compiled = shader_blueprint().compile(&[GRAPH_CANVAS_TAG]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("shader.graph");
@@ -1109,7 +1119,7 @@ export template Shader {
         .unwrap();
     let mut base = BaseRuntime::default();
     base.attach(&mut tree, &mut store, &mounted).unwrap();
-    let root = tree.find_by_key(mounted.root(), "graph").unwrap();
+    let root = mounted.named_node("graph").unwrap();
     let binding = GraphMount::bind(&mut tree, &store, &mounted, root, path).unwrap();
     let mut announcements = tree.subscribe_a11y_announcements(mounted.root());
     let mut graph = make_shader_graph(1, Rect::new(0.0, 0.0, 600.0, 200.0));
@@ -1222,9 +1232,8 @@ fn wire_shaders_validate_without_an_adapter() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gpu-tests"))]
 #[test]
-#[ignore = "requires a live Metal adapter on the host"]
 fn shader_graph_1000_wires_gpu_draw_budget() {
     metal::render_wire_budget(&stress_graph(), &stroke_shader());
 }

@@ -11,12 +11,12 @@ use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
     ActiveInputDevice, EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PointerButton,
     PointerId, PseudoState, SeatId,
-    behaviors::DismissReason,
+    behaviors::{DismissReason, Layer, LayerKind, Placement},
     input::{InputRoutingVerdict, KeyCode, NavDirection},
     semantics::SemanticActionRequest,
 };
 use fret_data::{
-    DataStore, parse_blueprint,
+    DataStore, UiValue, parse_blueprint,
     patch::{MountDelta, MountOptions},
 };
 use fret_datetime::{
@@ -32,9 +32,9 @@ use fret_datetime::{
 };
 use fret_test::FretTester;
 
-const SKIN: &str = r##"@fret(1)
+const SKIN: &str = r#"@fret(1)
 struct Day {
-    date: String; column: Number; day: String; label: String;
+    date: String; column: Int; day: String; label: String;
     in_current_month: Bool; is_today: Bool; is_disabled: Bool; is_selected: Bool;
     is_range_start: Bool; is_range_end: Bool; is_in_range: Bool;
     is_in_preview_range: Bool; is_focused: Bool;
@@ -43,7 +43,7 @@ struct Week { key: String; cells: List<Day> }
 struct Weekday { short: String; full: String }
 struct CalendarView { month: String; label: String; weekdays: List<Weekday>; rows: List<Week> }
 struct DateView { open: Bool; draft: String; invalid: Bool; error: String?; value: String? }
-struct Segment { key: String; text: String; value: Number; min: Number; max: Number; step: Number; active: Bool }
+struct Segment { key: String; text: String; value: Int; min: Int; max: Int; step: Int; active: Bool }
 struct Slot { time: String; label: String }
 struct TimeView { value: String; text: String; segments: List<Segment>; slots: List<Slot> }
 
@@ -51,104 +51,130 @@ extern readonly calendar_view: CalendarView = "datetime.calendar"
 extern readonly date_view: DateView = "datetime.date"
 extern readonly time_view: TimeView = "datetime.time"
 
-style (.calendar-day[data-today="true"]) { bg: #e0efff }
-style (.calendar-day:disabled) { opacity: 0.45 }
+skin CalendarDay(today: Bool) {
+    when today { bg: #e0efff }
+    when .disabled { opacity: 0.45 }
+}
 
-template PickerSkin {
-    let calendar_data: CalendarView = calendar_view
-    let date_data: DateView = date_view
-    let time_data: TimeView = time_view
+component OtherControl() wraps headless::Button {
+    row(a11y_label: "Other control") {
+        text("Other control", selectable: false, a11y: .decorative)
+    }
+}
+
+component ValidationAlert(message: String, ...root: Props<A11y>) {
+    frame(role: .alert, a11y_label: message, ...root) {
+        text(message, selectable: false, a11y: .decorative)
+    }
+}
+
+component CalendarFixture(view: CalendarView) wraps headless::Calendar {
     col {
-        bg: #fff
-        base_button { text("Other control") }
-        date_picker {
-            text_input @part(input) { aria-label: "Start date"; width: 180px; height: 24px }
-            box @part(dialog) {
-                aria-label: "Choose a start date"
-                col {
-                    text(calendar_data.label)
-                    calendar {
-                        flex-direction: "column"
-                        box @part(previous-month) { width: 50px; height: 24px; text("Previous") }
-                        box @part(next-month) { width: 50px; height: 24px; text("Next") }
-                        box @part(grid) {
-                            flex-direction: "column"
-                            for week in (calendar_data.rows) key (week.key) @bounded(max: 12) {
-                                row @part(week) {
-                                    item-key: week.key
-                                    for day in (week.cells) key (day.date) @bounded(max: 7) {
-                                        box @part(day) {
-                                            class: "calendar-day"
-                                            item-key: day.date; width: 24px; height: 24px
-                                            text(day.day)
-                                        }
-                                    }
-                                }
-                            }
+        frame(w: 50px, h: 24px) as part previous_month {
+            text("Previous", selectable: false, a11y: .decorative)
+        }
+        frame(w: 50px, h: 24px) as part next_month {
+            text("Next", selectable: false, a11y: .decorative)
+        }
+        col as part grid {
+            for week in view.rows key week.key {
+                row(item_key: week.key) as part week {
+                    for day in week.cells key day.date @bounded(max: 7) {
+                        frame(w: 24px, h: 24px, item_key: day.date, skin: CalendarDay(today: day.is_today)) as part day {
+                            text(day.day, selectable: false, a11y: .decorative)
                         }
                     }
                 }
             }
-            if (date_data.invalid ?? false) { text(date_data.error ?? "") }
-        }
-        time_picker {
-            box @part(hour) { width: 40px; height: 24px; aria-label: "Start hour" }
-            box @part(minute) { width: 40px; height: 24px }
-            box @part(second) { width: 40px; height: 24px }
-            box @part(meridiem) { width: 40px; height: 24px }
-            text(time_data.text)
         }
     }
 }
 
-struct DateSegmentView { key: String; text: String; value: Number?; min: Number; max: Number; step: Number; active: Bool }
+component DatePickerFixture(view: DateView, calendar: CalendarView) wraps headless::DatePicker {
+    col {
+        text_input(w: 180px, h: 24px, a11y_label: "Start date") as part input
+        col(a11y_label: "Choose a start date") as part dialog {
+            text(calendar.label, selectable: false, a11y: .decorative)
+            CalendarFixture(view: calendar)
+        }
+        if view.invalid {
+            ValidationAlert(message: view.error ?? "")
+        }
+    }
+}
+
+component TimePickerFixture(view: TimeView) wraps headless::TimePicker {
+    col {
+        frame(w: 40px, h: 24px, a11y_label: "Start hour") as part hour
+        frame(w: 40px, h: 24px) as part minute
+        frame(w: 40px, h: 24px) as part second
+        frame(w: 40px, h: 24px) as part meridiem
+        text(view.text, selectable: false, a11y: .decorative)
+    }
+}
+
+export component PickerSkin() {
+    col(bg: #fff) {
+        OtherControl()
+        DatePickerFixture(view: date_view, calendar: calendar_view)
+        TimePickerFixture(view: time_view)
+    }
+}
+
+export component CalendarSkin() {
+    CalendarFixture(view: calendar_view)
+}
+
+struct DateSegmentView { key: String; text: String; value: Int?; min: Int; max: Int; step: Int; active: Bool }
 struct DateFieldView { value: String?; separator: String; segments: List<DateSegmentView>; invalid: Bool; error: String? }
 struct DateTimePickerView { value: String; draft: String?; date: DateFieldView; time: TimeView; calendar: CalendarView; invalid: Bool; error: String? }
 extern readonly field_view: DateFieldView = "datetime.field"
 extern readonly composite_view: DateTimePickerView = "datetime.composite"
 
-template SegmentedSkin {
-    let field_data: DateFieldView = field_view
-    let composite_data: DateTimePickerView = composite_view
-    col {
-        bg: #fff
-        date_field {
-            aria-label: "Start date"
-            aria-errormessage: field_data.invalid ? "#field_error" : null
-            row {
-                box @part(date-day) { width: 40px; height: 24px; text(field_data.segments[0].text ?? "") }
-                box @part(month) { width: 40px; height: 24px }
-                box @part(year) { width: 40px; height: 24px }
+component DateFieldFixture(view: DateFieldView) wraps headless::DateField {
+    col(a11y_label: "Start date") {
+        row {
+            frame(w: 40px, h: 24px) as part date_day {
+                text(view.segments[0]?.text ?? "", selectable: false, a11y: .decorative)
             }
-            if (field_data.invalid) {
-                text &field_error { key: "field-error"; role: "alert"; value: field_data.error ?? "" }
+            frame(w: 40px, h: 24px) as part month
+            frame(w: 40px, h: 24px) as part year
+        }
+        if view.invalid {
+            frame(role: .alert, a11y_label: view.error ?? "") as part error {
+                text(view.error ?? "", selectable: false, a11y: .decorative)
             }
         }
-        date_time_picker {
-            row {
-                box @part(year) { width: 40px; height: 24px }
-                box @part(month) { width: 40px; height: 24px }
-                box @part(date-day) { width: 40px; height: 24px }
-                box @part(hour) { width: 40px; height: 24px }
-                box @part(minute) { width: 40px; height: 24px }
-            }
-            if (composite_data.date.invalid) {
-                text @part(date-error) { role: "alert"; value: composite_data.date.error ?? "" }
-            }
-            if (composite_data.invalid && !composite_data.date.invalid) {
-                text @part(time-error) { role: "alert"; value: composite_data.error ?? "" }
-            }
-            box @part(drill-up) { width: 110px; height: 24px; text(composite_data.calendar.label) }
-            box @part(next-month) { width: 50px; height: 24px; text("Next") }
-            col @part(grid) {
-                for week in (composite_data.calendar.rows) key (week.key) @bounded(max: 12) {
-                    row @part(week) {
-                        item-key: week.key
-                        for day in (week.cells) key (day.date) @bounded(max: 7) {
-                            box @part(day) {
-                                item-key: day.date; width: 30px; height: 24px
-                                text(day.day)
-                            }
+    }
+}
+
+component DateTimePickerFixture(view: DateTimePickerView) wraps headless::DateTimePicker {
+    col {
+        row {
+            frame(w: 40px, h: 24px) as part year
+            frame(w: 40px, h: 24px) as part month
+            frame(w: 40px, h: 24px) as part date_day
+            frame(w: 40px, h: 24px) as part hour
+            frame(w: 40px, h: 24px) as part minute
+        }
+        if view.date.invalid {
+            ValidationAlert(message: view.date.error ?? "") as part date_error: Skin<A11y>
+        }
+        if view.invalid && !view.date.invalid {
+            ValidationAlert(message: view.error ?? "") as part time_error: Skin<A11y>
+        }
+        frame(w: 110px, h: 24px) as part drill_up {
+            text(view.calendar.label, selectable: false, a11y: .decorative)
+        }
+        frame(w: 50px, h: 24px) as part next_month {
+            text("Next", selectable: false, a11y: .decorative)
+        }
+        col as part grid {
+            for week in view.calendar.rows key week.key {
+                row(item_key: week.key) as part week {
+                    for day in week.cells key day.date @bounded(max: 7) {
+                        frame(w: 30px, h: 24px, item_key: day.date) as part day {
+                            text(day.day, selectable: false, a11y: .decorative)
                         }
                     }
                 }
@@ -157,7 +183,13 @@ template SegmentedSkin {
     }
 }
 
-"##;
+export component SegmentedSkin() {
+    col(bg: #fff) {
+        DateFieldFixture(view: field_view)
+        DateTimePickerFixture(view: composite_view)
+    }
+}
+"#;
 
 fn date(day: i8) -> Date {
     Date::new(2024, 2, day).unwrap()
@@ -374,7 +406,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     let meridiem = mounts[2].time_segment_node(TimeSegment::Meridiem).unwrap();
     let hour = mounts[2].time_segment_node(TimeSegment::Hour).unwrap();
     let grid = mounts[0].parts().part(PartId("grid")).unwrap();
-    let next_month = mounts[0].parts().part(PartId("next-month")).unwrap();
+    let next_month = mounts[0].parts().part(PartId("next_month")).unwrap();
     let project = |tester: &mut FretTester,
                    [calendar_mount, date_mount, time_mount]: &mut [DateTimeMount; 3],
                    date: &DatePickerState,
@@ -752,13 +784,17 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
 #[test]
 fn wrapped_editor_keeps_core_preedit_and_commits_the_raw_draft() {
     let skin = r#"@fret(1)
-template Wrapped {
-    row {
-        date_picker {
-            col { text("Start date"); text_input @part(input) { width: 160px; height: 24px } }
-            col @part(dialog) { text("Choose a date") }
+component Editor() wraps headless::DatePicker {
+    col {
+        col {
+            text("Start date", selectable: false)
+            text_input(w: 160px, h: 24px) as part input
         }
+        col as part dialog { text("Choose a date", selectable: false) }
     }
+}
+export component Wrapped() {
+    row { Editor() }
 }
 "#;
     let mut calendar = CalendarState::new(date(20), CalendarOptions::default());
@@ -882,15 +918,19 @@ template Wrapped {
 #[test]
 fn mounted_pickers_settle_atomic_semantic_edits_and_ignore_old_bindings() {
     let skin = r#"@fret(1)
-template Pickers {
+component DateEditor() wraps headless::DatePicker {
+    col { text_input(w: 160px, h: 24px) as part input }
+}
+component TimeEditor() wraps headless::TimePicker {
     col {
-        date_picker {
-            text_input @part(input) { width: 160px; height: 24px }
-        }
-        time_picker {
-            box @part(hour) { width: 40px; height: 24px }
-            box @part(minute) { width: 40px; height: 24px }
-        }
+        frame(w: 40px, h: 24px) as part hour
+        frame(w: 40px, h: 24px) as part minute
+    }
+}
+export component Pickers() {
+    col {
+        DateEditor()
+        TimeEditor()
     }
 }
 "#;
@@ -1126,7 +1166,11 @@ fn atomic_commit<T: Copy + std::fmt::Debug + PartialEq>(
 
 #[test]
 fn date_picker_browsing_preserves_pending_commit_ownership() {
-    let source = "@fret(1)\ntemplate Picker { date_picker { text_input @part(input) {} } }";
+    let source = r#"@fret(1)
+export component Picker() wraps headless::DatePicker {
+    col { text_input as part input }
+}
+"#;
     let mut tester = FretTester::mount(
         parse_blueprint(source).unwrap(),
         "Picker",
@@ -1203,20 +1247,16 @@ fn mounted_calendar_reveals_keyboard_focus_once_and_names_each_page_step() {
     let mut store = DataStore::new();
     let path = store.path("datetime.calendar");
     assert!(publish_calendar(&mut store, path, &calendar, &labels));
-    let skin = SKIN.replace(
-        "box @part(grid) {",
-        "box @part(grid) { height: 48px; scroll-axis: \"vertical\"; clip-children: true",
+    let skin = SKIN.replacen(
+        "col as part grid",
+        "scroll_view(axis: .y, h: 48px) as part grid",
+        1,
     );
-    let tags: Vec<_> = fret_base::CONTROL_TAGS
-        .iter()
-        .chain(DATETIME_TAGS)
-        .copied()
-        .collect();
     let mut tester = FretTester::mount_with_options(
         parse_blueprint(&skin).unwrap(),
-        "PickerSkin",
+        "CalendarSkin",
         (480.0, 450.0),
-        &tags,
+        DATETIME_TAGS,
         store,
         MountOptions {
             track_changes: true,
@@ -1234,8 +1274,8 @@ fn mounted_calendar_reveals_keyboard_focus_once_and_names_each_page_step() {
         })
         .unwrap();
     let grid = mounted.parts().part(PartId("grid")).unwrap();
-    let prev = mounted.parts().part(PartId("previous-month")).unwrap();
-    let next = mounted.parts().part(PartId("next-month")).unwrap();
+    let prev = mounted.parts().part(PartId("previous_month")).unwrap();
+    let next = mounted.parts().part(PartId("next_month")).unwrap();
     let project =
         |tester: &mut FretTester, mounted: &mut DateTimeMount, calendar: &CalendarState| {
             publish_calendar(&mut tester.store, path, calendar, &labels);
@@ -1289,31 +1329,24 @@ fn mounted_calendar_reveals_keyboard_focus_once_and_names_each_page_step() {
 
 #[test]
 fn controlled_date_picker_waits_for_open_and_dismissal_receipts() {
-    for (layer, outside_reason) in [
-        ("popover", DismissReason::PointerDownOutside),
-        ("modal", DismissReason::Backdrop),
-    ] {
-        let source = r#"@fret(1)
+    let source = r#"@fret(1)
 extern readonly popup_open: Bool = "datetime.open"
-template Picker {
-    date_picker {
-        text_input &opener @part(input) { width: 100px; height: 24px }
-        box @part(dialog) @anchor-to(&opener) {
-            layer: "LAYER"
-            open: popup_open
-            dismiss-on-backdrop: true
-            dismiss-on-blur: true
-            width: 120px; height: 48px; bg: #405060
-        }
+export component Picker() wraps headless::DatePicker {
+    col {
+        text_input(w: 100px, h: 24px) as part input
+        frame(w: 120px, h: 48px, bg: #405060, visible: popup_open) as part dialog
     }
 }
-"#
-        .replace("LAYER", layer);
+"#;
+    for (kind, outside_reason) in [
+        (LayerKind::Popover, DismissReason::PointerDownOutside),
+        (LayerKind::Modal, DismissReason::Backdrop),
+    ] {
         let mut store = DataStore::new();
         let open = store.path("datetime.open");
         assert!(store.set(open, false.into()));
         let mut tester = FretTester::mount_with_store(
-            parse_blueprint(&source).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Picker",
             (300.0, 160.0),
             DATETIME_TAGS,
@@ -1364,11 +1397,26 @@ template Picker {
                 assert!(tester.store.set(open, true.into()));
                 assert!(tester.tree.set_focus_in(root, input));
                 tester.pump(Duration::ZERO).unwrap();
+                tester
+                    .tree
+                    .open_layer(
+                        root,
+                        Layer::new(dialog, kind).with(|layer| {
+                            layer.anchor = Some(input);
+                            layer.placement = Some(Placement::default());
+                            layer.dismiss_on_escape = true;
+                            layer.dismiss_on_backdrop = true;
+                            layer.dismiss_on_blur = true;
+                            layer.hide_on_close = true;
+                        }),
+                    )
+                    .unwrap();
                 assert!(mounted.project_date_picker(&mut tester.tree, &picker));
+                tester.pump(Duration::ZERO).unwrap();
             }
             let opening = tester.tree.layer_open_generation(dialog).unwrap();
             if reason == DismissReason::Escape {
-                if layer == "popover" {
+                if kind == LayerKind::Popover {
                     tester.dispatch_raw(InputEvent::WindowFocus(false));
                     let [blur]: [_; 1] = tester
                         .tree
@@ -1430,6 +1478,12 @@ template Picker {
                     .settle_date_picker_dismissal(&mut tester.tree, &mut picker, attempt, true)
                     .is_none()
             );
+            if accepted {
+                assert!(tester.store.set(open, false.into()));
+                assert!(mounted.project_date_picker(&mut tester.tree, &picker));
+                tester.pump(Duration::ZERO).unwrap();
+                assert!(!tester.tree.layers().contains(dialog));
+            }
         }
     }
 }
@@ -1459,21 +1513,21 @@ fn segment_edge<T: Copy>(
 #[test]
 fn date_field_keeps_an_inflight_edit_when_an_auxiliary_error_part_changes() {
     let skin = r#"@fret(1)
-extern show_error: Bool
-template Field {
-    date_field {
-        box @part(date-day) { width: 40px; height: 24px }
-        box @part(month) { width: 40px; height: 24px }
-        box @part(year) { width: 40px; height: 24px }
-        if (show_error) {
-            text("Invalid date") @part(error) { role: "alert" }
+extern readonly errors: List<String> = "datetime.errors"
+export component Field() wraps headless::DateField {
+    col {
+        frame(w: 40px, h: 24px) as part date_day
+        frame(w: 40px, h: 24px) as part month
+        frame(w: 40px, h: 24px) as part year
+        for message in errors key message {
+            text(message, a11y_role: .alert) as part error
         }
     }
 }
 "#;
     let mut store = DataStore::new();
-    let show_error = store.path("show_error");
-    assert!(store.set(show_error, false.into()));
+    let errors = store.path("datetime.errors");
+    assert!(store.set(errors, Vec::<UiValue>::new().into()));
     let mut ui = FretTester::mount_with_options(
         parse_blueprint(skin).unwrap(),
         "Field",
@@ -1498,10 +1552,11 @@ template Field {
     let today = date(20);
     let mut field = DateFieldState::new(Some(today), today, DateFieldOptions::default()).unwrap();
     mounted.bind_date_field_edits(&ui.tree, &mut field).unwrap();
-    let day = mounted.parts().part(PartId("date-day")).unwrap();
+    let day = mounted.parts().part(PartId("date_day")).unwrap();
     let occupant = ui.tree.occupant_id(day).unwrap();
+    assert!(mounted.parts().part(PartId("error")).is_none());
     field.set_active_segment(DateSegment::Day);
-    for (revision, show) in [(1, true), (2, false)] {
+    for (revision, messages) in [(1, vec!["Invalid date".into()]), (2, Vec::new())] {
         assert!(
             field
                 .handle_key(
@@ -1516,7 +1571,8 @@ template Field {
             .edits()
             .find(|edit| edit.phase == EditPhase::Commit)
             .unwrap();
-        assert!(ui.store.set(show_error, show.into()));
+        let show = !messages.is_empty();
+        assert!(ui.store.set(errors, messages.into()));
         ui.with_mount(|tree, store, base, mount| {
             base.flush_with_mount_deltas(tree, store, mount, |tree, _, mount, delta| {
                 mounted.sync(tree, mount, delta);
@@ -1547,13 +1603,11 @@ template Field {
 #[test]
 fn secondary_gamepad_routes_to_the_focused_segment_and_detaching_unhides_meridiem() {
     let skin = r#"@fret(1)
-template Clock {
-    time_picker {
-        row {
-            box @part(hour) { width: 40px; height: 24px }
-            box @part(minute) { width: 40px; height: 24px }
-            box @part(meridiem) { key: "period"; width: 40px; height: 24px }
-        }
+export component Clock() wraps headless::TimePicker {
+    row {
+        frame(w: 40px, h: 24px) as part hour
+        frame(w: 40px, h: 24px) as part minute
+        frame(w: 40px, h: 24px) as part meridiem
     }
 }
 "#;
@@ -1636,22 +1690,15 @@ template Clock {
 fn date_picker_leaves_layer_exit_and_reopen_to_presence() {
     let skin = r#"@fret(1)
 extern readonly popup_open: Bool = "datetime.open"
-style (.popup) {
-    opacity: 1
-    @transition(opacity, 120ms, "linear")
-}
-style (.popup:starting) { opacity: 0 }
-style (.popup:ending) { opacity: 0 }
-template Picker {
-    date_picker {
-        text_input &opener @part(input) { width: 160px; height: 24px }
-        box @part(dialog) @anchor-to(&opener) {
-            class: "popup"
-            layer: "popover"
-            open: popup_open
-            placement: "below-start"
-            width: 120px; height: 48px
-            bg: #405060
+keyframes leave { from { opacity: 1.0 } to { opacity: 0.0 } }
+export component Picker() wraps headless::DatePicker {
+    col &surface @portal_host(space: .local, clip: .surface, modal: .surface) {
+        text_input &opener(w: 160px, h: 24px) as part input
+        if popup_open {
+            frame &popup(w: 120px, h: 48px, bg: #405060) as part dialog
+                @portal(to: &surface)
+                @anchor_to(&opener, placement: .bottom_start)
+                @animation(frames: leave, duration: 120ms, curve: .linear, track: "leave", phase: .exit)
         }
     }
 }
@@ -1676,7 +1723,6 @@ template Picker {
             DateTimeMount::bind(tree, mount, root).unwrap()
         })
         .unwrap();
-    let dialog = mounted.parts().part(PartId("dialog")).unwrap();
     let mut picker = DatePickerState::new(
         CalendarState::new(date(20), CalendarOptions::default()),
         DateFormatSpec::ISO,
@@ -1699,18 +1745,14 @@ template Picker {
     project(&mut tester, &mut mounted, &picker);
     picker.open_calendar();
     project(&mut tester, &mut mounted, &picker);
+    let dialog = mounted.parts().part(PartId("dialog")).unwrap();
     let first_open = tester.tree.layer_open_generation(dialog).unwrap();
     tester.settle(Duration::from_millis(16), 60).unwrap();
     assert_eq!(tester.tree.style(dialog).unwrap().opacity, 1.0);
 
     picker.handle_key(&KeyCode::Escape, Modifiers::default());
     project(&mut tester, &mut mounted, &picker);
-    assert!(
-        tester
-            .tree
-            .pseudo_state(dialog)
-            .contains(PseudoState::EXITING)
-    );
+    assert!(tester.tree.is_exiting_snapshot(dialog));
     assert!(tester.tree.layers().contains(dialog));
     assert!(!tester.tree.is_available(dialog));
     assert_eq!(tester.tree.layer_open_generation(dialog), None);
@@ -1720,24 +1762,24 @@ template Picker {
 
     picker.open_calendar();
     project(&mut tester, &mut mounted, &picker);
-    assert!(
-        !tester
-            .tree
-            .pseudo_state(dialog)
-            .contains(PseudoState::EXITING)
-    );
+    assert_eq!(mounted.parts().part(PartId("dialog")), Some(dialog));
+    assert!(!tester.tree.is_exiting_snapshot(dialog));
     assert!(
         tester
             .tree
             .layer_open_generation(dialog)
             .is_some_and(|generation| generation != first_open)
     );
-    assert!((tester.tree.style(dialog).unwrap().opacity - fading).abs() < 0.01);
+    let reopened = tester.tree.style(dialog).unwrap().opacity;
     tester.settle(Duration::from_millis(16), 60).unwrap();
     picker.revert();
     project(&mut tester, &mut mounted, &picker);
     tester.settle(Duration::from_millis(16), 60).unwrap();
     assert!(!tester.tree.layers().contains(dialog));
+    assert!(
+        (reopened - fading).abs() < 0.01,
+        "reopened opacity {reopened} did not resume exit opacity {fading}"
+    );
 }
 
 #[test]
@@ -1904,10 +1946,7 @@ fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receip
             .invalid(),
         Some(Invalid::True)
     );
-    let error = tester
-        .tree
-        .find_by_key(tester.root(), "field-error")
-        .unwrap();
+    let error = field_mount.parts().part(PartId("error")).unwrap();
     let error = lookup(&bridge, &live, error);
     assert_eq!(error.role(), Role::Alert);
     let error_id = error.locate().0;
@@ -2052,7 +2091,7 @@ fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receip
         .set_pseudo_state(field_root, PseudoState::READ_ONLY, false);
 
     let grid = composite_mount.parts().part(PartId("grid")).unwrap();
-    let drill_up = composite_mount.parts().part(PartId("drill-up")).unwrap();
+    let drill_up = composite_mount.parts().part(PartId("drill_up")).unwrap();
     let minute = composite_mount
         .time_segment_node(TimeSegment::Minute)
         .unwrap();
@@ -2081,7 +2120,7 @@ fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receip
     assert_eq!(composite.displayed().unwrap().minute(), 16);
 
     assert!(tester.tree.set_focus_in(tester.root(), grid));
-    let next = composite_mount.parts().part(PartId("next-month")).unwrap();
+    let next = composite_mount.parts().part(PartId("next_month")).unwrap();
     let next = widget(bridge.action(
         &mut tester.tree,
         request(lookup(&bridge, &live, next), Action::Click, None),
@@ -2360,7 +2399,7 @@ fn mounted_composite_routes_date_and_time_errors_to_the_focused_subfield() {
     let date_error = lookup(
         &bridge,
         &live,
-        mounted.parts().part(PartId("date-error")).unwrap(),
+        mounted.parts().part(PartId("date_error")).unwrap(),
     );
     assert_eq!(date_error.role(), Role::Alert);
     let date_error_id = date_error.locate().0;
@@ -2426,7 +2465,7 @@ fn mounted_composite_routes_date_and_time_errors_to_the_focused_subfield() {
     let time_error = lookup(
         &bridge,
         &live,
-        mounted.parts().part(PartId("time-error")).unwrap(),
+        mounted.parts().part(PartId("time_error")).unwrap(),
     );
     assert_eq!(time_error.role(), Role::Alert);
     let time_error_id = time_error.locate().0;
@@ -2497,13 +2536,11 @@ fn mounted_time_picker_jumps_to_segment_bounds_and_honors_edit_eligibility() {
     )
     .unwrap();
     let skin = r#"@fret(1)
-template Clock {
-    time_picker {
-        row {
-            box @part(hour) { width: 40px; height: 24px }
-            box @part(minute) { width: 40px; height: 24px }
-            box @part(second) { width: 40px; height: 24px }
-        }
+export component Clock() wraps headless::TimePicker {
+    row {
+        frame(w: 40px, h: 24px) as part hour
+        frame(w: 40px, h: 24px) as part minute
+        frame(w: 40px, h: 24px) as part second
     }
 }
 "#;

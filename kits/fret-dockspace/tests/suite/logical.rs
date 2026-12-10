@@ -1,8 +1,7 @@
 use std::{convert::Infallible, time::Duration};
 
 use fret_core::{
-    InputDeviceId, PointerButton, PointerId,
-    layout::Direction,
+    Direction, InputDeviceId, PointerButton, PointerId,
     text::{TextLayoutCache, TextStyle},
 };
 use fret_dockspace::{

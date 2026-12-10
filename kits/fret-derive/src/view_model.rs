@@ -30,6 +30,7 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
     let mut slots = Vec::new();
     let mut fields = Vec::new();
     let mut manifest = Vec::new();
+    let mut extern_types = Vec::new();
     for field in &named.named {
         let member = field.ident.as_ref().expect("named field");
         let Some(alias) = field_name(field, member)? else {
@@ -54,9 +55,11 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
             changed += __fret_sync_field(store, &mut previous.fields.#index, #path, &self.#member)?
                 as ::core::primitive::usize;
         });
-        manifest.push(quote!((#alias, #path, __FretExternType::<#ty, {
+        let extern_type = quote!(__FretExternType::<#ty, {
             ::core::matches!(<#ty as #data::UiValueCodec>::KIND, #data::ValueKind::Str)
-        }>::NAME)));
+        }>);
+        manifest.push(quote!((#alias, #path, #extern_type::ABI.0)));
+        extern_types.push(quote!((#path, #extern_type::ABI.1)));
     }
     if fields.is_empty() {
         return Err(Error::new(
@@ -76,6 +79,9 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
 
         const _: () = {
             #helpers
+
+            const __FRET_EXTERN_TYPES: &[(&::core::primitive::str, ::core::primitive::u16)] =
+                &[#(#extern_types,)*];
 
             impl #name {
                 /// Publishes changed fields and returns the number of store values updated.
@@ -114,25 +120,17 @@ pub(crate) fn expand(input: &DeriveInput) -> Result<TokenStream> {
                     output
                 }
 
-                /// Checks this view model's public, read-only externs against a linked module.
+                /// Checks host paths, public read-only access, and exact v1 ABI types.
                 /// Returns the first missing or incompatible host path.
                 pub fn verify_extern_schema(
                     module: &#data::patch::CompiledModule,
                 ) -> ::core::result::Result<(), &'static ::core::primitive::str> {
-                    let graph = module.type_graph();
-                    for &(_, path, ty) in Self::extern_schema_manifest() {
-                        let mut externs = module.documents().declarations("extern");
-                        let matched = ::core::iter::Iterator::any(&mut externs, |decl| {
-                            decl.arg(0).and_then(#data::BlueprintEntry::as_str)
-                                == ::core::option::Option::Some(path)
-                                && ::core::matches!(decl.prop("read-only").map(|entry| &entry.value),
-                                    ::core::option::Option::Some(#data::PropExpr::Literal(#data::UiValue::Bool(true))))
-                                && decl.prop("@secret").is_none()
-                                && decl.prop("@codec").is_none()
-                                && graph.declaration_type(decl.span).is_some_and(|id| {
-                                    __fret_extern_type_matches(graph, id, ty)
-                                })
-                        });
+                    let externs = module.public_bundle_externs().map_err(|_| __FRET_EXTERN_TYPES[0].0)?;
+                    for &(path, ty) in __FRET_EXTERN_TYPES {
+                        let matched = ::core::iter::Iterator::any(
+                            &mut externs.iter(),
+                            |&(host_path, readonly, type_id)| host_path == path && readonly && type_id == ty,
+                        );
                         if !matched {
                             return ::core::result::Result::Err(path);
                         }
@@ -221,11 +219,42 @@ fn is_bindable(name: &str) -> bool {
         })
         && !matches!(
             name,
-            "true" | "false" | "null" | "match" | "auto" | "let" | "readonly" | "secret"
+            "true"
+                | "false"
+                | "null"
+                | "let"
+                | "if"
+                | "else"
+                | "match"
+                | "for"
+                | "in"
+                | "when"
+                | "as"
+                | "part"
+                | "export"
+                | "override"
+                | "slot"
+                | "fill"
+                | "on"
+                | "set"
+                | "emit"
+                | "provide"
+                | "consume"
+                | "command_context"
         )
 }
 
+const TY_BOOL_ID: u16 = 0;
+const TY_INT_ID: u16 = 1;
+const TY_U64_ID: u16 = 2;
+const TY_NUMBER_ID: u16 = 3;
+const TY_LENGTH_ID: u16 = 6;
+const TY_COLOR_ID: u16 = 9;
+const TY_STRING_ID: u16 = 11;
+const NULLABLE_TYPE_BIT: u16 = 0x8000;
+
 fn helpers(data: &Path) -> TokenStream {
+    let nullable_string_id = TY_STRING_ID | NULLABLE_TYPE_BIT;
     quote! {
         fn __fret_sync_field<T: #data::UiValueCodec + ::core::clone::Clone + ::core::cmp::PartialEq>(
             store: &mut #data::DataStore,
@@ -267,61 +296,38 @@ fn helpers(data: &Path) -> TokenStream {
         struct __FretExternType<T, const TEXT: ::core::primitive::bool>(::core::marker::PhantomData<T>);
 
         impl<T: #data::UiValueCodec> __FretExternType<T, false> {
-            const NAME: &'static ::core::primitive::str = match T::KIND {
-                #data::ValueKind::Null => "Null",
-                #data::ValueKind::Bool => "Bool",
-                #data::ValueKind::I64 => "Int",
-                #data::ValueKind::U64 => "u64",
-                #data::ValueKind::F64 => "Number",
-                #data::ValueKind::Vec2 => "Vec2",
-                #data::ValueKind::Vec3 => "Vec3",
-                #data::ValueKind::Vec4 => "Vec4",
-                #data::ValueKind::Color => "Color",
-                #data::ValueKind::Length => "Length",
-                #data::ValueKind::Str => "String",
-                #data::ValueKind::Texture => "Texture",
-                #data::ValueKind::List => "List<Value>",
-                #data::ValueKind::Object => "Map<Value>",
+            const ABI: (&'static ::core::primitive::str, ::core::primitive::u16) = match T::KIND {
+                #data::ValueKind::Bool => ("Bool", #TY_BOOL_ID),
+                #data::ValueKind::I64 => ("Int", #TY_INT_ID),
+                #data::ValueKind::U64 => ("u64", #TY_U64_ID),
+                #data::ValueKind::F64 => ("Number", #TY_NUMBER_ID),
+                #data::ValueKind::Color => ("Color", #TY_COLOR_ID),
+                #data::ValueKind::Length => ("Length", #TY_LENGTH_ID),
+                _ => ::core::panic!("UiViewModel field has no supported @fret(1) extern type; use #[view_model(skip)] for host-only fields"),
             };
         }
 
         // The codec's borrowed view carries nullability even through Rust type aliases.
         trait __FretTextType {
-            const NAME: &'static ::core::primitive::str;
+            const ABI: (&'static ::core::primitive::str, ::core::primitive::u16);
         }
 
         impl __FretTextType for &::core::primitive::str {
-            const NAME: &'static ::core::primitive::str = "String";
+            const ABI: (&'static ::core::primitive::str, ::core::primitive::u16) =
+                ("String", #TY_STRING_ID);
         }
 
         impl __FretTextType for ::core::option::Option<&::core::primitive::str> {
-            const NAME: &'static ::core::primitive::str = "String?";
+            const ABI: (&'static ::core::primitive::str, ::core::primitive::u16) =
+                ("String?", #nullable_string_id);
         }
 
         impl<T: #data::UiValueCodec> __FretExternType<T, true>
         where
             T::Borrowed<'static>: __FretTextType,
         {
-            const NAME: &'static ::core::primitive::str = <T::Borrowed<'static> as __FretTextType>::NAME;
-        }
-
-        fn __fret_extern_type_matches(
-            graph: &#data::schema::TypeGraph,
-            id: #data::schema::TypeId,
-            expected: &::core::primitive::str,
-        ) -> ::core::primitive::bool {
-            use #data::schema::Type;
-
-            match graph.get_type(id) {
-                ::core::option::Option::Some(Type::Scalar(name, _)) => name.as_str() == expected,
-                ::core::option::Option::Some(Type::Nullable(inner)) => expected.strip_suffix('?')
-                    .is_some_and(|expected| __fret_extern_type_matches(graph, *inner, expected)),
-                ::core::option::Option::Some(Type::List(inner)) => expected == "List<Value>"
-                    && ::core::matches!(graph.get_type(*inner), ::core::option::Option::Some(Type::Value)),
-                ::core::option::Option::Some(Type::Map(inner)) => expected == "Map<Value>"
-                    && ::core::matches!(graph.get_type(*inner), ::core::option::Option::Some(Type::Value)),
-                _ => false,
-            }
+            const ABI: (&'static ::core::primitive::str, ::core::primitive::u16) =
+                <T::Borrowed<'static> as __FretTextType>::ABI;
         }
     }
 }
@@ -350,7 +356,7 @@ mod tests {
 
         let reserved = parse_quote! {
             #[view_model(prefix = "panel")]
-            struct Panel { readonly: bool }
+            struct Panel { r#match: bool }
         };
         assert!(expand(&reserved).is_err());
     }

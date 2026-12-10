@@ -431,7 +431,7 @@ fn paper_doll_bounds_zoom_and_cancels_only_the_owner_drag() {
 fn paper_doll_mounted_drag_isolates_two_mice_on_the_same_seat() {
     let mut ui = paper_doll_viewport();
     let root = ui.root();
-    let viewport = ui.tree.find_by_key(root, "doll").unwrap();
+    let viewport = ui.mounted().unwrap().named_node("doll").unwrap();
     let mut stage = PaperDollStage::new(0.5, 2.0, 0.125).unwrap();
     let owner = InputDeviceId(41);
     let peer = InputDeviceId(42);
@@ -489,13 +489,8 @@ fn paper_doll_mounted_drag_isolates_two_mice_on_the_same_seat() {
 
 fn paper_doll_viewport() -> FretTester {
     let source = r#"@fret(1)
-    template Stage {
-        viewport {
-            key: "doll"
-            width: 160px
-            height: 100px
-            interactive: true
-        }
+    export component Stage() {
+        viewport &doll(w: 160px, h: 100px, interactive: true)
     }
     "#;
     let mut ui = FretTester::mount(
@@ -512,7 +507,7 @@ fn paper_doll_viewport() -> FretTester {
 #[test]
 fn paper_doll_window_blur_restores_yaw_and_refocus_allows_a_fresh_drag() {
     let mut ui = paper_doll_viewport();
-    let viewport = ui.tree.find_by_key(ui.root(), "doll").unwrap();
+    let viewport = ui.mounted().unwrap().named_node("doll").unwrap();
     let mut stage = PaperDollStage::new(0.5, 2.0, 0.125).unwrap();
     let mouse = PointerId::Mouse;
     let at = |phase: PointerPhase, x| phase.at(mouse, [x, 20.0]);

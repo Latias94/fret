@@ -50,19 +50,27 @@ current binding. Revisions start at zero for each binding.
 ## Skin binding
 
 Compile with `mount::DATETIME_TAGS` alongside any built-in `fret_base::CONTROL_TAGS` the skin
-uses. Enable `MountOptions::track_changes` and attach the compiled mount to `BaseRuntime`.
-`DateTimeMount::bind` finds the authored parts for one controller instance.
+uses. In `@fret(1)`, use `wraps headless::Calendar`, `wraps headless::DatePicker`, or the
+corresponding controller name and mark each behavioral endpoint with `as part`. Enable
+`MountOptions::track_changes` and attach the compiled mount to `BaseRuntime`. `DateTimeMount::bind`
+finds the authored parts for one controller instance.
 
 | Tag | Parts |
 | --- | --- |
-| `calendar` | `grid` contains `week` rows and `day` cells. Put optional `previous-month`, `next-month`, `previous-year`, and `next-year` buttons beside the grid. |
-| `date_picker` | `input` is a `text_input`. An optional `dialog` can contain a separate `calendar` tag. A popover dialog binds `open` to the published view so Presence owns exit and reopen. An optional `trigger` opens the calendar. |
+| `calendar` | `grid` contains `week` rows and `day` cells. Put optional `previous_month`, `next_month`, `previous_year`, `next_year`, and `drill_up` buttons beside the grid. |
+| `date_picker` | `input` is a `text_input`. An optional `dialog` can contain a separate calendar component. An optional `trigger` opens the calendar. |
+| `date_field` | `year`, `month`, and `date_day` are required. An optional `error` part describes invalid input. |
 | `time_picker` | `hour` and `minute` are required. Add `second` or `meridiem` for the formats that display them. |
+| `date_time_picker` | Combines the date and time segments with calendar parts. `date_error` and `time_error` describe invalid input for their respective subfields. |
 
-Use `publish_calendar`, `publish_date_picker`, and `publish_time_picker` to populate caller-owned
-`PathId`s. A skin can consume the records through readonly `extern`s and lexical `let` bindings.
-Use each calendar row's `key` and each cell's ISO `date` as the matching `item-key`. The projected
-`column` is zero-based and preserves the position of a date next to empty boundary slots.
+Use the `publish_*` functions to populate caller-owned `PathId`s. A skin can consume the records
+through `extern readonly` declarations and lexical `let` bindings. Use each calendar row's `key`
+and each cell's ISO `date` as the matching `item_key`. The projected `column` is zero-based and
+preserves the position of a date next to empty boundary slots.
+
+Gate an anchored `@portal` on the published open value to let Presence own exit and reopen. For
+host-managed layer dismissal, configure a `Layer` with `UiTree::open_layer` and resolve its requests
+with `DateTimeMount::settle_date_picker_dismissal`.
 
 Publish view data, flush with `BaseRuntime::flush_with_mount_deltas`, and sync each `DateTimeMount`
 before applying its `project_*` method. This publishes visual state and accessibility on the same

@@ -32,6 +32,15 @@ fn render_interner(out: &mut String, actions: &[ActionHandle]) {
         let _ = writeln!(out, "    pub {}: ::fret_data::ActionId,", action.name.ident);
     }
     out.push_str("}\n");
+    let names = actions
+        .iter()
+        .map(|action| format!("{:?}", action.name.source))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "\n{DEAD_CODE}pub const HOST_ACTION_NAMES: &[&str] = &[{names}];"
+    );
     begin_impl(
         out,
         "Actions",
@@ -105,14 +114,14 @@ fn render_wire(out: &mut String, actions: &[ActionHandle]) {
         out,
         r#"
 {DEAD_CODE}impl Action {{
-    /// Reads the original JSON with the linked schema, then dispatches the typed action.
-    pub fn from_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
-        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_json_with_schema(source, module)?)
+    /// Reads an action envelope and checks it against the generated payload shape.
+    pub fn from_json(source: &str) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_json(source)?)
     }}
 
     /// Applies the JavaScript safe integer limit before typed dispatch.
-    pub fn from_js_safe_json(source: &str, module: &::fret_data::patch::CompiledModule) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
-        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_js_safe_json_with_schema(source, module)?)
+    pub fn from_js_safe_json(source: &str) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {{
+        Self::from_envelope(&::fret_data::ActionWireEnvelope::from_js_safe_json(source)?)
     }}
 
     /// Decodes a known host action with its declared payload contract.
@@ -161,13 +170,6 @@ fn render_wire(out: &mut String, actions: &[ActionHandle]) {
             match &action.payload {
                 Payload::Tuple { ty: codec, .. } => {
                     let decode = codec.decode();
-                    let decode = if let Some(wire) = &action.wire_codec {
-                        format!(
-                            "|value| ::fret_data::ActionWireEnvelope::decode_payload_with_codec({wire:?}, value).as_ref().and_then({decode})"
-                        )
-                    } else {
-                        decode
-                    };
                     let _ = writeln!(
                         out,
                         "            Actions::{constant} => payload.and_then({decode}).map(Self::{variant}).ok_or(::fret_data::ActionWireError::InvalidValue),",
@@ -206,13 +208,7 @@ fn render_wire(out: &mut String, actions: &[ActionHandle]) {
             let variant = &action.variant;
             match &action.payload {
                 Payload::Tuple { ty: codec, .. } => {
-                    let mut encode = format!("{}(value)", codec.encode());
-                    if let Some(wire) = &action.wire_codec {
-                        let _ = write!(
-                            encode,
-                            ".and_then(|value| ::fret_data::ActionWireEnvelope::encode_payload_with_codec({wire:?}, value))"
-                        );
-                    }
+                    let encode = format!("{}(value)", codec.encode());
                     let _ = writeln!(
                         out,
                         "            Self::{variant}(value) => (Actions::{constant}, ::fret_data::ActionWirePayload::Payload({encode}.ok_or(::fret_data::ActionWireError::InvalidValue)?)),",

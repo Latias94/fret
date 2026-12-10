@@ -29,15 +29,33 @@ let mut previous = HudSnapshot::default();
 assert_eq!(hud.sync_to_store(&mut store, &mut previous), Ok(2));
 assert_eq!(hud.sync_to_store(&mut store, &mut previous), Ok(0));
 
-let source = format!("@fret(1)\n{}", Hud::extern_declarations());
+let source = format!(
+    "@fret(1)\n{}\nexport component Main() {{ text(caption ?? \"Ready\") }}",
+    Hud::extern_declarations(),
+);
 let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
 assert_eq!(Hud::verify_extern_schema(&module), Ok(()));
 ```
 
-Each field uses its `UiValueCodec`. `rename` sets the Fret declaration name and
-the last segment of its host path. `skip` omits host-only fields. Model options
-`data_crate = ::your_alias` and `snapshot = YourSnapshot` override the dependency
-path and generated snapshot name.
+Each field uses its `UiValueCodec`. Supported extern types are `Bool`, `Int`, `u64`,
+`Number`, `Color`, `Length`, `String`, and `String?` (`Option<Arc<str>>`). Rust type
+aliases use the same codec as their underlying types. `rename` sets the Fret
+declaration name and the last segment of its host path. `skip` omits host-only
+fields. Model options `data_crate = ::your_alias` and `snapshot = YourSnapshot`
+override the dependency path and generated snapshot name.
+
+Vectors and untyped collections can still use `UiReflect` for inspection, but do
+not have an exact v1 extern ABI and cannot be included in a `UiViewModel`.
+
+```compile_fail,E0080
+use fret_derive::UiViewModel;
+
+#[derive(UiViewModel)]
+#[view_model(prefix = "hud")]
+struct Hud {
+    position: [f32; 2],
+}
+```
 
 Keep one snapshot per view model and store. A fresh snapshot synchronizes all
 fields, including absent optional values. Later calls skip fields whose Rust values
@@ -51,9 +69,11 @@ replacing any of its values from another source.
 `extern_schema_manifest()` returns a static slice of `(name, host path, Fret type)`
 tuples. Place the `extern readonly` declarations from `extern_declarations()` after a
 module's `@fret(1)` header so `fret check` and the LSP can use the generated types.
-Call `verify_extern_schema()` on the compiled module before mounting or replacing
-it to check host paths, linked types, and public read-only access. It allows extra
-externs and reports the first missing or incompatible path.
+Call `verify_extern_schema()` on the compiled module before mounting or replacing it.
+It matches public, read-only entries in the verified host bus by host path and
+exact ABI type, including nullability. Fret aliases that resolve to the same ABI
+type match, even if the local declaration names differ. Extra externs are allowed.
+The method returns the first missing or incompatible host path.
 
 ## Inspector reflection
 

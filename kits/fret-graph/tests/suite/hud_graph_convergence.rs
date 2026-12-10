@@ -1,4 +1,4 @@
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, fs, path::Path, sync::Arc, time::Duration};
 
 use fret_core::{
     ActionId, ActiveInputDevice, EditPhase, FocusMode, GestureCollector, GestureDelivery,
@@ -12,10 +12,7 @@ use fret_core::{
         arena::PointerSequence,
     },
 };
-use fret_data::{
-    DataStore, UiBlueprint, UiValue,
-    asset::{AssetBytes, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
-};
+use fret_data::{DataStore, PathId, UiBlueprint, UiValue};
 use fret_game::{
     mount::{GAME_TAGS, GameHudMount},
     resource_bar::{ResourceBar, TrailDecay},
@@ -52,109 +49,100 @@ const OUTPUT_ANCHOR: GraphPoint = [160.0, 96.0];
 const INPUT_ANCHOR: GraphPoint = [352.0, 160.0];
 const WIRE_MIDPOINT: GraphPoint = [256.0, 120.0];
 
+const APP_MANIFEST: &[u8] = br#"
+[package]
+name = "play_in_editor"
+version = "0.0.0"
+role = "app"
+entry = "src/play_in_editor.fret"
+
+[dependencies]
+"@fret_ui/game" = { path = "../fret-ui-game" }
+"@fret_ui/studio" = { path = "../fret-ui-studio" }
+"#;
+
 const PLAY_IN_EDITOR: &[u8] = br#"@fret(1)
-import "@fret-ui/game/tokens.fret" as game
-import "@fret-ui/game/components/pause_menu_shell.fret" as pause
-import "@fret-ui/studio/themes/dark.fret" as studio
+import { GameTokens } from "@fret_ui/game/tokens.fret"
 
-extern readonly graph_state: Object? = "editor.graph"
+import { PauseMenuShell } from "@fret_ui/game/components/pause_menu_shell.fret"
 
-template PlayInEditor {
-    row {
-        width: 100vw
-        height: 100vh
-        col {
-            key: "hud"
-            width: 320px
-            height: 100%
-            bg: $(game::hud.band)
-            row {
-                box { key: "move"; width: 160px; height: 160px }
-                box { key: "aim"; width: 160px; height: 160px }
-            }
-            game_resource_bar {
-                key: "health"
-                width: 240px
-                height: 14px
-                pointer-filter: "ignore-tree"
-                bg: $(game::hud.track)
-                box @part(ghost-trail) {
-                    key: "ghost"
-                    position: "absolute"
-                    inset-left: 0px
-                    width: 100%
-                    height: 100%
-                    bg: $(game::signal.warning)
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+extern readonly pause_open: Bool = "editor.pause_open"
+
+skin MeterFillSkin {
+    size: .fill
+    hit: .none
+    a11y: .decorative
+}
+
+component HealthMeter() wraps headless::GameResourceBar {
+    stack(w: 240px, h: 14px, hit: .none, bg: $GameTokens.track) {
+        frame(skin: MeterFillSkin, bg: $GameTokens.signal.warning) as part ghost_trail
+        frame(skin: MeterFillSkin, bg: $GameTokens.resource.health) as part current
+        frame(skin: MeterFillSkin) as part preview
+        frame(skin: MeterFillSkin) as part shield
+    }
+}
+
+component GraphCanvasSkin() wraps headless::GraphCanvas {
+    render_slot(size: .fill, bg: $StudioTokens.surface.viewport, hit: .opaque)
+}
+
+export component PlayInEditor() {
+    row(w: 100vw, h: 100vh) {
+        PauseMenuShell &hud(open: pause_open, host_width: 320px, host_height: .fill) {
+            fill content {
+                col(size: .fill, bg: $GameTokens.band) {
+                    row {
+                        frame &move(size: 160px, hit: .opaque)
+                        frame &aim(size: 160px, hit: .opaque)
+                    }
+                    HealthMeter &health()
                 }
-                box @part(current) {
-                    position: "absolute"
-                    inset-left: 0px
-                    width: 100%
-                    height: 100%
-                    bg: $(game::resource.health)
-                }
-                box @part(preview) { position: "absolute"; width: 100%; height: 100% }
-                box @part(shield) { position: "absolute"; width: 100%; height: 100% }
-            }
-            pause::PauseMenuShell {
-                root { width: 100%; height: 100% }
             }
         }
-        col {
-            key: "studio"
-            flex-grow: 1
-            height: 100%
-            graph_canvas {
-                key: "graph"
-                width: 100%
-                height: 100%
-                bg: $(studio::surface.viewport)
-            }
-            box {
-                key: "studio-modal"
-                position: "absolute"
-                width: 100%
-                height: 100%
-                pointer-filter: "stop"
-                bg: $(studio::surface.overlay)
-            }
+        stack &studio(w: 1fr, h: .fill) {
+            GraphCanvasSkin &graph()
+            frame &studio_modal(size: .fill, hit: .opaque, bg: $StudioTokens.surface.overlay)
         }
     }
 }
 "#;
 
 fn blueprint() -> UiBlueprint {
-    let mut roots = PackageRoots::new();
-    for root in ["@fret-ui/game", "@fret-ui/studio"] {
-        roots.insert_library(root).unwrap();
+    let mut files = vec![
+        ("app/fret.toml".into(), APP_MANIFEST.to_vec()),
+        (
+            "app/src/play_in_editor.fret".into(),
+            PLAY_IN_EDITOR.to_vec(),
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries");
+    for package in ["fret-ui-game", "fret-ui-studio", "fret-ui-icons"] {
+        collect_registry_files(&root, &root.join(package), &mut files);
     }
-    let entry = roots.resolve("play_in_editor.fret").unwrap();
-    let mut assets = MemoryAssetProvider::new(roots);
-    for (uri, source) in [
-        ("play_in_editor.fret", PLAY_IN_EDITOR),
-        (
-            "@fret-ui/game/tokens.fret",
-            include_bytes!("../../../../registries/fret-ui-game/tokens.fret"),
-        ),
-        (
-            "@fret-ui/game/components/primitives.fret",
-            include_bytes!("../../../../registries/fret-ui-game/components/primitives.fret"),
-        ),
-        (
-            "@fret-ui/game/components/pause_menu_shell.fret",
-            include_bytes!("../../../../registries/fret-ui-game/components/pause_menu_shell.fret"),
-        ),
-        (
-            "@fret-ui/studio/themes/dark.fret",
-            include_bytes!("../../../../registries/fret-ui-studio/themes/dark.fret"),
-        ),
-    ] {
-        assets.insert(uri, AssetBytes::Static(source)).unwrap();
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    UiBlueprint::from_package_files("app", files).unwrap()
+}
+
+fn collect_registry_files(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            collect_registry_files(root, &path, files);
+        } else {
+            let package_path = path
+                .strip_prefix(root)
+                .unwrap()
+                .iter()
+                .map(|component| component.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
+            files.push((package_path, fs::read(path).unwrap()));
+        }
     }
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &entry).unwrap() else {
-        panic!("the Play in Editor fixture must load synchronously");
-    };
-    blueprint
 }
 
 fn graph(viewport: Rect) -> GraphController {
@@ -296,7 +284,8 @@ struct PlayInEditor {
     ui: FretTester,
     owners: [NodeId; 3],
     panes: [NodeId; 2],
-    modals: [NodeId; 2],
+    pause_open: PathId,
+    studio_modal: NodeId,
     stacks: [ActivatableStack; 2],
     _mount_lifetime: Arc<()>,
     hud_meter: GameHudMount,
@@ -317,12 +306,14 @@ impl PlayInEditor {
         let mut store = DataStore::new();
         let path = store.path("editor.graph");
         assert!(store.set(path, UiValue::Object(Default::default())));
+        let pause_open = store.path("editor.pause_open");
+        assert!(store.set(pause_open, false.into()));
         let mut ui =
             FretTester::mount_with_store(blueprint(), "PlayInEditor", (960.0, 320.0), &tags, store)
                 .unwrap();
-        let panes = ["hud", "studio"].map(|key| node(&ui, key));
+        let panes = ["hud", "studio"].map(|name| node(&ui, name));
         let owners = ["move", "aim", "graph"].map(|key| node(&ui, key));
-        let modals = ["game-pause", "studio-modal"].map(|key| node(&ui, key));
+        let studio_modal = node(&ui, "studio_modal");
         assert_eq!(ui.tree.parent(panes[0]), ui.tree.parent(panes[1]));
         assert_eq!(ui.tree.parent(owners[2]), Some(panes[1]));
         let mount_lifetime = Arc::new(());
@@ -332,9 +323,7 @@ impl PlayInEditor {
                 .unwrap();
             ActivatableStack::new(&mut ui.tree, pane, InputRoutePolicy::GAME_AND_UI).unwrap()
         });
-        for modal in modals {
-            ui.tree.park_layer(modal).unwrap();
-        }
+        ui.tree.park_layer(studio_modal).unwrap();
         for owner in owners {
             ui.tree.set_click_action(owner, Some(CLICK));
         }
@@ -353,7 +342,8 @@ impl PlayInEditor {
             ui,
             owners,
             panes,
-            modals,
+            pause_open,
+            studio_modal,
             stacks,
             _mount_lifetime: mount_lifetime,
             hud_meter,
@@ -638,8 +628,20 @@ impl PlayInEditor {
 
     fn open_modal(&mut self, pane: usize) {
         let root = self.ui.root();
-        let layer = Layer::new(self.modals[pane], LayerKind::Modal)
-            .with(|layer| layer.anchor = Some(self.panes[pane]));
+        let modal = if pane == HUD {
+            assert!(self.ui.store.set(self.pause_open, true.into()));
+            self.ui.pump(Duration::ZERO).unwrap();
+            let scrim = child_part(&self.ui, self.panes[HUD], "scrim");
+            assert!(
+                self.ui.tree.close_layer(scrim),
+                "PauseMenuShell must have opened its scrim"
+            );
+            scrim
+        } else {
+            self.studio_modal
+        };
+        let layer =
+            Layer::new(modal, LayerKind::Modal).with(|layer| layer.anchor = Some(self.panes[pane]));
         self.ui.tree.open_layer(root, layer).unwrap();
         self.stacks[pane]
             .push(&mut self.ui.tree, layer.root, InputRoutePolicy::UI_ONLY)
@@ -658,7 +660,12 @@ impl PlayInEditor {
     }
 
     fn close_modal(&mut self, pane: usize) {
-        assert!(self.ui.tree.close_layer(self.modals[pane]));
+        let modal = self.stacks[pane].active_node();
+        assert!(self.ui.tree.close_layer(modal));
+        if pane == HUD {
+            assert!(self.ui.store.set(self.pause_open, false.into()));
+            self.ui.pump(Duration::ZERO).unwrap();
+        }
         self.stacks[pane].refresh(&mut self.ui.tree).unwrap();
         assert_eq!(
             self.stacks[pane].input_route_policy(),
@@ -667,10 +674,21 @@ impl PlayInEditor {
     }
 }
 
-fn node(ui: &FretTester, key: &str) -> NodeId {
+fn node(ui: &FretTester, handle: &str) -> NodeId {
+    ui.mounted()
+        .unwrap()
+        .named_node(handle)
+        .unwrap_or_else(|| panic!("missing handle &{handle}"))
+}
+
+fn child_part(ui: &FretTester, parent: NodeId, part: &str) -> NodeId {
+    let mounted = ui.mounted().unwrap();
     ui.tree
-        .find_by_key(ui.root(), key)
-        .unwrap_or_else(|| panic!("missing node {key}"))
+        .children(parent)
+        .iter()
+        .copied()
+        .find(|&node| mounted.part(node) == Some(part))
+        .unwrap_or_else(|| panic!("missing child part {part}"))
 }
 
 fn assert_transaction(samples: &[GraphTransaction], terminal: EditPhase) {
@@ -1234,7 +1252,7 @@ fn telemetry_at_120_hz_preserves_layout_and_the_active_graph_view() {
             .project_resource(&mut play.ui.tree, meter.project())
     );
     play.ui.pump(Duration::ZERO).unwrap();
-    let ghost = node(&play.ui, "ghost");
+    let ghost = child_part(&play.ui, node(&play.ui, "health"), "ghost_trail");
     let ghost_bounds = play.ui.tree.bounds(ghost).unwrap();
     let viewport = play.graph.viewport();
     let view = (play.graph.view().center(), play.graph.view().zoom());

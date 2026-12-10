@@ -5,7 +5,6 @@ use fret_data::{BlueprintNode, UiBlueprint};
 #[derive(Default)]
 pub(super) struct Attributes {
     docs: Vec<String>,
-    deprecated: Option<String>,
 }
 
 impl Attributes {
@@ -15,23 +14,12 @@ impl Attributes {
             .map_or_else(Vec::new, |snapshot| {
                 leading_docs(snapshot.bytes(), node.span.start)
             });
-        let deprecated = node
-            .prop("@deprecated:note")
-            .or_else(|| node.prop("@deprecated"))
-            .map(|entry| entry.as_str().unwrap_or_default().to_owned());
-        Self { docs, deprecated }
+        Self { docs }
     }
 
     pub fn render(&self, out: &mut String, indent: &str) {
         for line in &self.docs {
             let _ = writeln!(out, "{indent}{line}");
-        }
-        if let Some(note) = &self.deprecated {
-            if note.is_empty() {
-                let _ = writeln!(out, "{indent}#[deprecated]");
-            } else {
-                let _ = writeln!(out, "{indent}#[deprecated(note = {note:?})]");
-            }
         }
     }
 }

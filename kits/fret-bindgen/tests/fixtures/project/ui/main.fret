@@ -1,16 +1,7 @@
 @fret(1)
 
-import "../shared.fret"
-import "@kit/assets/hud.fret" as hud
-template Main {
-    hud::Hud()
-}
-template Other {
-    text {
-        value: unrelated.path
-    }
-    host_slot { key: "unrelated_slot"; }
-    custom {
-        @material("unrelated.wgsl")
-    }
+import { shared } from "../shared.fret"
+
+export component Main() {
+    text(f"{shared}")
 }

@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use fret_data::{
-    DataStore, PathOrigin, UiValue, parse_blueprint, store::InspectedValue, value::UiObject,
-};
+use fret_data::{DataStore, PathOrigin, UiValue, parse_blueprint, store::InspectedValue};
 use fret_derive::{UiReflect, UiViewModel};
+use fret_render::Color;
 
 type Caption = Option<Arc<str>>;
 
@@ -82,61 +81,70 @@ fn view_model_and_inspector_options_are_independent() {
     struct Panel {
         #[ui(rename = "editor.position")]
         #[view_model(rename = "offset")]
-        position: [f32; 2],
+        position: f64,
     }
 
-    let model = Panel {
-        position: [12.0, -3.0],
-    };
+    let model = Panel { position: 12.0 };
     let mut store = DataStore::new();
     let mut previous = PanelSnapshot::default();
     assert_eq!(model.sync_to_store(&mut store, &mut previous), Ok(1));
     let offset = store.find_path("layout.offset").unwrap();
-    assert_eq!(store.get(offset), Some(&UiValue::Vec2([12.0, -3.0])));
+    assert_eq!(store.get(offset), Some(&UiValue::F64(12.0)));
     assert!(store.find_path("editor.position").is_none());
     assert_eq!(
         Panel::extern_schema_manifest(),
-        &[("offset", "layout.offset", "Vec2")]
+        &[("offset", "layout.offset", "Number")]
     );
     assert_eq!(
         fret_data::UiReflect::get_field(&model, "editor.position"),
-        Some(UiValue::Vec2([12.0, -3.0]))
+        Some(UiValue::F64(12.0))
     );
 }
 
 #[test]
-fn collection_codecs_round_trip_through_the_authored_contract() {
+fn scalar_codecs_round_trip_through_the_mounted_contract() {
     #[derive(UiViewModel)]
     #[view_model(prefix = "status")]
     struct Status {
-        entries: Arc<[UiValue]>,
-        attributes: Arc<UiObject>,
+        enabled: bool,
+        gain: f64,
+        ink: Color,
+        label: String,
     }
 
     let source = format!(
-        "@fret(1)\n{}\ntemplate Main {{ col {{}} }}",
+        "@fret(1)\n{}\nexport component Main() {{ text &status_label(label, color: ink) }}",
         Status::extern_declarations()
     );
     let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
     assert_eq!(Status::verify_extern_schema(&module), Ok(()));
+    let ratio = source.replace("gain: Number", "gain: Ratio");
+    let ratio_module = parse_blueprint(&ratio).unwrap().compile(&[]).unwrap();
+    assert_eq!(
+        Status::verify_extern_schema(&ratio_module),
+        Err("status.gain")
+    );
+
+    let mut model = Status {
+        enabled: true,
+        gain: 0.5,
+        ink: Color::WHITE,
+        label: "Ready".into(),
+    };
     let mut store = DataStore::new();
+    let mut previous = StatusSnapshot::default();
+    assert_eq!(model.sync_to_store(&mut store, &mut previous), Ok(4));
     let mut tree = Default::default();
-    let _mount = module
+    let mut mount = module
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let model = Status {
-        entries: Arc::new([UiValue::I64(10), UiValue::Bool(false)]),
-        attributes: Arc::new(UiObject::from([("caption".into(), UiValue::from("Note"))])),
-    };
-    let mut previous = StatusSnapshot::default();
-    assert_eq!(model.sync_to_store(&mut store, &mut previous), Ok(2));
-    let entries = store.find_path("status.entries").unwrap();
-    let attributes = store.find_path("status.attributes").unwrap();
-    assert_eq!(store.get(entries), Some(&UiValue::List(model.entries)));
-    assert_eq!(
-        store.get(attributes),
-        Some(&UiValue::Object(model.attributes))
-    );
+    let label = mount.named_node("status_label").unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Ready");
+
+    model.label = "Playing".into();
+    assert_eq!(model.sync_to_store(&mut store, &mut previous), Ok(1));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Playing");
 }
 
 #[test]
@@ -203,9 +211,7 @@ fn rejects_mount_owned_paths_and_retries_against_live_extern_contracts() {
     let module = parse_blueprint(
         r#"@fret(1)
 extern readonly caption: String = "hud.player.caption"
-template Main {
-    text { value: caption }
-}
+export component Main() { row }
 "#,
     )
     .unwrap()
@@ -246,22 +252,36 @@ fn authored_manifest_round_trips_and_detects_linked_schema_drift() {
     );
     let declarations = Hud::extern_declarations();
     let compile = |declarations: &str| {
-        parse_blueprint(&format!("@fret(1)\n{declarations}"))
-            .unwrap()
-            .compile(&[])
-            .unwrap()
+        parse_blueprint(&format!(
+            "@fret(1)\n{declarations}\nexport component Main() {{ row }}"
+        ))
+        .unwrap()
+        .compile(&[])
+        .unwrap()
     };
     assert_eq!(Hud::verify_extern_schema(&compile(&declarations)), Ok(()));
-    let alias = declarations.replace("hp: Int", "hp: HitPoints");
+    let alias = declarations
+        .replace("hp: Int", "health: HitPoints")
+        .replace("player_id: u64", "player_id: RowKey")
+        .replace("caption: String?", "caption: Caption?");
     assert_eq!(
-        Hud::verify_extern_schema(&compile(&format!("type HitPoints = Int\n{alias}"))),
+        Hud::verify_extern_schema(&compile(&format!(
+            "type HitPoints = Int\ntype Caption = String?\n{alias}\nextern extra: Bool\n"
+        ))),
         Ok(())
     );
     for (old, new, path) in [
-        ("hp: Int", "hp: Material", "hud.player.hp"),
+        ("hp: Int", "hp: Number", "hud.player.hp"),
+        ("hp: Int", "hp: Int?", "hud.player.hp"),
+        ("player_id: u64", "player_id: Int", "hud.player.player_id"),
         ("caption: String?", "caption: String", "hud.player.caption"),
         ("readonly hp:", "hp:", "hud.player.hp"),
         ("readonly hp:", "readonly secret hp:", "hud.player.hp"),
+        (
+            "readonly hp: Int",
+            "readonly hp: Secret<Int>?",
+            "hud.player.hp",
+        ),
         ("hud.player.hp", "other.player.hp", "hud.player.hp"),
     ] {
         let mismatch = compile(&declarations.replace(old, new));

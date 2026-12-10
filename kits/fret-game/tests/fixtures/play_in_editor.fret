@@ -1,128 +1,54 @@
 @fret(1)
 
-import "@fret-ui/studio/components/status_bar.fret" as studio
-import "@fret-ui/game/index.fret" as game
-
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/studio/themes/light.fret" as studio
-}
-theme contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-    import "@fret-ui/game/themes/high_contrast.fret" as game
-}
+import { StatusBar } from "./studio/components/status_bar.fret"
+import { studio_dark } from "./studio/themes/dark.fret"
+import { studio_light } from "./studio/themes/light.fret"
+import { studio_high_contrast } from "./studio/themes/high_contrast.fret"
+import { ObjectiveBanner } from "./game/components/objective_banner.fret"
+import { GameTokens } from "./game/tokens.fret"
+import { desktop } from "./game/themes/desktop.fret"
+import { tv } from "./game/themes/tv.fret"
+import { hud_high_contrast } from "./game/themes/high_contrast.fret"
 
 extern readonly shield: Number = "play.health.shield"
 extern readonly objective: Number = "play.objective"
 extern readonly status: String = "editor.status"
+extern readonly light_mode: Bool = "editor.light_palette"
+extern readonly tv_mode: Bool = "play.tv"
 
-template PlayInEditor {
-    col {
-        width: 100vw
-        height: 100vh
-        bg: $(game::hud.band)
-        gap: 16px
-        align-items: "center"
-        studio::StatusBar(label: status, metric: "120 fps")
-        game::ObjectiveBanner(title: "Secure relay", progress: objective)
-        game_resource_bar {
-            key: "health"
-            aria-label: "Health"
-            width: 240px
-            height: 14px
-            pointer-filter: "ignore-tree"
-            bg: $(game::hud.track)
-            box @part(ghost-trail) {
-                key: "ghost"
-                position: "absolute"
-                inset-left: 0px
-                width: 100%
-                height: 100%
-                bg: $(game::signal.warning)
+export component PlayInEditor() {
+    col &pane(w: 100vw, h: 100vh, bg: $GameTokens.band, gap: 16px, align_x: .center) {
+        StatusBar &studio(label: status, role: .status, a11y_label: status)
+            @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : (light_mode ? studio_light : studio_dark)) {
+            fill trailing {
+                text("120 fps", w: 56dp, text_align: .end, font_numeric: .tabular, direction: .ltr)
             }
-            box @part(current) {
-                key: "current"
-                position: "absolute"
-                inset-left: 0px
-                width: 100%
-                height: 100%
-                bg: $(game::resource.health)
-            }
-            box @part(preview) {
-                key: "preview"
-                position: "absolute"
-                inset-left: 0px
-                width: 100%
-                height: 100%
-                bg: $(game::signal.danger)
-            }
-            box @part(shield) {
-                key: "shield"
-                position: "absolute"
-                inset-left: 0px
-                width: 100%
-                height: 3px
-                box {
-                    key: "shield-ink"
-                    width: 100%
-                    height: 100%
-                    bg: $(game::resource.shield)
-                    opacity: shield
+        }
+        ObjectiveBanner &objective_banner(title: "Secure relay", progress: objective)
+            @theme(apply: [tv_mode ? tv : desktop, $env.prefers_high_contrast ? hud_high_contrast : GameTokens])
+        game_resource_bar &health(w: 240px, h: 14px, hit: .none, a11y_label: "Health") {
+            stack(w: .fill, h: .fill, bg: $GameTokens.track) {
+                frame &ghost(w: .fill, h: .fill, bg: $GameTokens.signal.warning) as part ghost_trail
+                frame &current(w: .fill, h: .fill, bg: $GameTokens.resource.health) as part current
+                frame &preview(w: .fill, h: .fill, bg: $GameTokens.signal.danger) as part preview
+                frame &shield(w: .fill, h: 3px) as part shield {
+                    frame &shield_ink(w: .fill, h: .fill, bg: $GameTokens.resource.shield, opacity: ratio(shield))
                 }
             }
         }
-        game_compass_tape {
-            key: "tape"
-            width: 240px
-            height: 12px
-            align-items: "center"
-            justify-content: "center"
-            pointer-filter: "ignore-tree"
-            bg: $(game::hud.track)
-            box @part(slot) {
-                key: "waypoint"
-                item-key: "0"
-                width: 8px
-                height: 12px
-                bg: $(game::faction.friendly)
+        game_compass_tape &tape(w: 240px, h: 12px, hit: .none) {
+            stack(w: .fill, h: .fill, bg: $GameTokens.track) {
+                frame &waypoint(item_key: 0u64, w: 8px, h: 12px, anchor: .center, bg: $GameTokens.faction.friendly) as part slot
             }
         }
-        game_threat_ring {
-            key: "threats"
-            width: 96px
-            height: 96px
-            pointer-filter: "ignore-tree"
-            box @part(slot) {
-                key: "bearing"
-                item-key: "0"
-                width: 100%
-                height: 100%
-                align-items: "center"
-                box {
-                    key: "bearing-ink"
-                    width: 8px
-                    height: 14px
-                    bg: $(game::signal.danger)
-                }
+        game_threat_ring &threats(w: 96px, h: 96px, hit: .none) {
+            frame &bearing(item_key: 0u64, w: .fill, h: .fill) as part slot {
+                frame &bearing_ink(w: 8px, h: 14px, anchor: .top, bg: $GameTokens.signal.danger)
             }
         }
-        game_damage_numbers {
-            key: "damage"
-            width: 120px
-            height: 24px
-            pointer-filter: "ignore-tree"
-            align-items: "center"
-            text("18") @part(slot) {
-                key: "damage-number"
-                item-key: "0"
-                width: 64px
-                height: 24px
-                clip-children: true
-                white-space: "nowrap"
-                color: $(game::hud.ink)
-            }
+        game_damage_numbers &damage(w: 120px, h: 24px, hit: .none) {
+            text &damage_number("18", item_key: 0u64, w: 64px, h: 24px, overflow: .clip, max_lines: 1, color: $GameTokens.ink, a11y: .decorative)
+                as part slot
         }
     }
 }

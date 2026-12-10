@@ -1,117 +1,51 @@
 # fret-bindgen
 
-Generate Rust handles and name constants from a compiled `.fret` manifest. Use this library in `[build-dependencies]` for automatic generation or `[dev-dependencies]` to verify checked-in bindings. The developer CLI also provides `fret bindgen`. [fret-cli](../fret-cli/README.md)
+Generate host bindings from the five verified ABI v1 tables of a compiled `@fret(1)` App. Use `fret-bindgen` from `build.rs` or in a test that checks generated source into version control.
 
 ```rust
 use fret_bindgen::{Options, generate};
 use fret_data::parse_blueprint;
 
-let blueprint = parse_blueprint("@fret(1)\nextern hp: Number = \"player.hp\"\naction cast() = \"hud.cast\"\n")?;
+let blueprint = parse_blueprint(r#"@fret(1)
+extern readonly hp: Number = "player.hp"
+action cast(u64) = "hud.cast"
+export component Hud() { text(f"HP {hp}") }
+"#)?;
 let generated = generate(&blueprint, &Options::default())?;
 assert!(generated.code.contains("pub const PLAYER_HP"));
-assert!(generated.code.contains("pub const HUD_CAST"));
-assert!(generated.dependencies.is_empty());
+assert!(generated.code.contains("pub const HOST_SCHEMA_HASH"));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The compiler recognizes core tags by default. Set `Options::custom_tags` to the descriptors used by your runtime, such as `fret_base::CONTROL_TAGS` plus any table and grid tags.
+Use `generate_with_provider` for source closures loaded through an `AssetProvider`. `Generated::dependencies` contains their deduplicated source URIs and `Generated::manifest.dependencies` preserves provider revisions. A package with a `fret.toml` can be loaded with `UiBlueprint::from_package_files`. Set `Options::entry` to select one exported component name in `Entries`. Externs, actions and port descriptors describe the App-wide bus in every output.
 
-## Generate in `build.rs`
+## Bind and mount
 
-Add `fret-bindgen` and `fret-data` as build dependencies. For a single source file, register it with Cargo and write the generated module into `OUT_DIR`.
+Pass a verified `fret_data::runtime::FretBundle` to `Bindings::bind(&bundle, &mut store)`. It checks the full 128-bit `HOST_SCHEMA_HASH` before interning paths and actions. Use `Bindings::verify_schema` when another part of the host owns the store. Supply `bindings.paths.extern_paths()`, `HOST_ACTION_NAMES`, and `Some(HOST_SCHEMA_HASH)` in `BundleMountOptions` when mounting or reloading an App bundle.
 
-```rust,no_run
-use std::{env, fs, path::PathBuf};
-
-use fret_bindgen::{Options, generate};
-use fret_data::parse_blueprint;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "ui/inventory.fret";
-    println!("cargo:rerun-if-changed={source}");
-    let blueprint = parse_blueprint(&fs::read_to_string(source)?)?;
-    let generated = generate(&blueprint, &Options {
-        entry: Some("Inventory".into()),
-        module: Some("inventory_ui".into()),
-        ..Options::default()
-    })?;
-    let output = PathBuf::from(env::var("OUT_DIR")?).join("inventory.rs");
-    generated.write_if_changed(output)?;
-    Ok(())
-}
+```rust,ignore
+let bindings = Bindings::bind(&bundle, &mut store)?;
+let paths = bindings.paths.extern_paths();
+let mut mount = bundle.mount(Entries::HUD, &mut tree, &mut store, BundleMountOptions {
+    extern_paths: &paths,
+    actions: HOST_ACTION_NAMES,
+    host_schema_hash: Some(HOST_SCHEMA_HASH),
+    ..Default::default()
+})?;
 ```
 
-Include the module in the application with `include!(concat!(env!("OUT_DIR"), "/inventory.rs"));`. For imports, use `generate_with_provider` or load the blueprint with `fret_data::asset::load_blueprint` before calling `generate`. Map each URI in `Generated::dependencies` back to its on-disk file and print a `cargo:rerun-if-changed` line for each. This list covers the root and its transitive source documents.
+- `ENTRY_PORTS` gives the verified IDs, kind, flags, and type hashes for parameters, events and outputs. An output ID can be passed to `MountedBundle::output`.
+- Writable externs expose typed setters via `bindings.paths.writer(&mut store)`. Read-only handles provide `get` and `id`. `ViewModel::bind(&bundle, &mut store)` provides host setters for public externs, including those that are read-only from Fret. `sync_to_store` publishes queued fields and retains rejected and pending fields for retry.
+- Scalar types use `UiValueCodec`. Linked record, enum, list and nullable types have generated conversions. Records encode in verified field order. Enums use numeric tags and, for payload variants, an ordinal tag/payload pair. Secret-bearing externs and actions have no public value handles.
+- `bindings.decode_action(&event)` validates the payload of a known `UiAction::Trigger`. `Action::from_envelope`, `Action::from_json`, `Action::from_js_safe_json` and `Action::into_envelope` use the generated shape. Unit actions preserve an absent payload, nullable actions preserve explicit null, and named arguments use `ActionWirePayload::Fields`.
+- `Options::path_names`, `Options::action_names` and `Options::path_types` customize host identifiers and scalar `UiValueCodec` types. `Options::edition` controls Rust keyword handling. Use `Options::engine_schema` or `generate_with_descriptor_catalog` to check registered runtime descriptors.
 
-When edits to colors, layout, or animation leave the generated bytes identical, `write_if_changed` returns `false` and preserves the Rust file's modification time. Cargo can still rerun the build script and rebuild the calling crate when a watched source changes. Use CLI sync to keep visual sources out of Cargo's build inputs.
+## Synchronize generated source
 
-## Sync with the CLI
+Call `Generated::write_if_changed` in a build script or use `assert_bindings_in_sync` to verify a checked-in module. A presentation edit that preserves the generated contract keeps the file bytes and modification time. `abi_signatures` exposes stable per-descriptor signatures for ABI comparisons.
 
 ```bash
-fret bindgen ui/inventory.fret --entry Inventory --module inventory_ui -o src/generated/inventory.rs
+fret bindgen ui/hud.fret --entry Hud --module hud_ui -o src/generated/hud.rs
 ```
 
-Include the output with `include!("generated/inventory.rs");` from `src/lib.rs` or `src/main.rs`. Rerun the command when the feature's path or action contract changes. Both `-o` and `--output` preserve the existing file's modification time whenever the generated bytes match.
-
-## Check in bindings and detect drift in CI
-
-Add `fret-bindgen` to `[dev-dependencies]`. Include the generated Rust file as an ordinary module so the application and rust-analyzer can read it directly. Use a test to keep the file synchronized with its source. In this example, `FRET_SYNC_BINDINGS=1 cargo test sync_fret_bindings` updates the file, and ordinary test runs check for drift without writing it.
-
-```rust,no_run
-use std::{env, fs, path::Path};
-
-use fret_bindgen::{Options, assert_bindings_in_sync, sync_bindings_file};
-use fret_data::parse_blueprint;
-
-#[test]
-fn sync_fret_bindings() -> Result<(), Box<dyn std::error::Error>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let blueprint = parse_blueprint(&fs::read_to_string(root.join("ui/inventory.fret"))?)?;
-    let options = Options {
-        entry: Some("Inventory".into()),
-        ..Options::default()
-    };
-    let path = root.join("src/generated/inventory.rs");
-    if env::var_os("FRET_SYNC_BINDINGS").as_deref() == Some("1".as_ref()) {
-        sync_bindings_file(&blueprint, &options, &path)?;
-    }
-    assert_bindings_in_sync(&blueprint, &options, path)?;
-    Ok(())
-}
-```
-
-## Generated API
-
-- `Bindings::bind(&compiled, &mut store, mount.namespace())` compares the generated 64-bit `SCHEMA_HASH` with the linked module before interning paths and actions. The fingerprint covers extern names, types, write authority, privacy, action signatures, and codecs. A module loaded from `.fretb` uses the same fingerprint. Call `Bindings::verify_schema(&compiled)` before mounting to detect a mismatch before mounting changes the store. Hosts that already verified the schema can use `Bindings::intern`.
-- `bindings.decode_action(&event)` checks both the interner ID and payload of a `UiAction::Trigger`. A known action with an invalid payload returns `None` from `decode_action` and `ActionWireError::InvalidValue` from `action_envelope`. Actions outside the feature return `None`.
-- `Action::from_envelope(&envelope)` and `action.into_envelope()` use `fret_data::ActionWireEnvelope`. For example, `action pause()`, `action cast_skill(u64) = "hud.cast"`, and `action set_note(String?) = "editor.note"` generate `Pause`, `CastSkill(u64)`, and `SetNote(Option<Arc<str>>)`. `action resize(width: Size, height: Size)` generates `Resize { width: Size, height: Size }` with an `ActionWirePayload::Fields` envelope. Use `from_json_with_schema` and `to_json_with_schema` with the compiled module for schema-dependent values such as `Size`. The envelope preserves the difference between the absent payload of `Pause` and the explicit null of `SetNote(None)`.
-- `Action::from_json(source, &compiled)` decodes raw JSON using the linked types before dispatch. At a JavaScript or WASM host boundary, use `Action::from_js_safe_json` to read the original JSON and `ActionWireEnvelope::to_js_safe_json_with_schema` to send it. These methods reject bare signed integers outside `[-9007199254740991, 9007199254740991]`. A `u64` uses `{"$u64":"18446744073709551615"}` with an exact decimal string. The linked `Map<T>` codec treats `$u64` as an ordinary map key.
-- An action declared with `@codec(...)` uses the linked logical Rust type and the shared runtime codec. For `action resize(Length) @codec("length-text")`, `Resize` carries a Rust `Length` and its envelope carries the corresponding length string.
-- `export enum`, `export struct`, and `export type` generate Rust declarations with their authored type parameters. Non-generic nominal types provide `from_ui_value` and `into_ui_value` methods. Generated paths and actions use codecs for their linked concrete types, including generic instances. Unit cases encode as strings, positional cases as one-member objects, and named cases as objects containing a `fields` wrapper. A field with a default has an outer `Option` for omission. A nullable field uses `Option` for null, so a defaulted nullable field distinguishes `None` from `Some(None)`. Applying `?` to an already nullable type argument keeps one nullable layer.
-- `Length` maps to `fret_core::layout::Length`. Generated `Size` values accept ordinary lengths, including `Length::Auto`, through `.into()`. `Size::Calc(text)` carries the original calculation text and validates it with the runtime wire codec during encoding.
-- `bindings.paths.writer(&mut store)` projects host data into the store. For `extern selection: String = "inventory.selected"`, use `writer.set_inventory_selected(selection)` and `writer.get_inventory_selected()`. String scalar getters borrow stored strings. Generated nominal and nullable path adapters decode owned values through the linked shape. Scalar handles use the sealed built-in `UiValueCodec` implementations. `Int`, `u64`, and `Number` map to `i64`, `u64`, and `f64`.
-- `ViewModel::bind(&compiled, &mut store)` binds the public typed externs used by the generated feature. Call its `set_*` methods to queue host-owned values and `sync_to_store(&mut store)` to publish pending fields. Repeated values and changes reverted before synchronization cause no store calls. Sync returns the number of changes and retains rejected and pending fields for retry. Bind a new model to restore its host snapshot after replacing the owning store.
-- `VirtualSliceOracle::visible_rows(first..last)` borrows the visible half-open range from a host slice. A columnar host can implement the trait with `Rows<'a>` set to a tuple of borrowed slices for the same range. An out-of-bounds window returns `None`.
-- Writable store paths have typed `set` or `DataStore::set_typed` access. Read-only paths expose `get` and `id`. Typed readers for `extern readonly` allow host updates through the trusted `DataStore`. An undeclared path or one declared as dynamic `Value` is exposed as a dynamic handle.
-- `Locals::DRAFT.path(&mount, instance)`, `.get(&mount, &store, instance)`, and `.set(&mount, &mut store, instance, value)` address a live instance of the declaring template. Use `local:Template::state` or `local:Template::state[0]` for overrides. Imported private template owner names include their source URI followed by `#`.
-- Generated environment and theme paths use `.get(&store, &mount)`. Use `.get_at(&store, &mount, node)` to read a node's lexical token override.
-- Vector channels expose `path`, `channel`, and `get`. Writable channels also expose `set`, which merges into the current vector. Channel overrides accept `f32` or `f64`. Use `pos[0]` for the component when a flat key `pos.x` exists. If `pos[0]` is itself a flat key, use `channel:pos[0]` for the component. Prefix a global path beginning with `local:`, `channel:`, or `global:` with `global:` when overriding it.
-- `Templates`, `Themes`, `Slots`, and `Assets` expose manifest names as string constants. Exported constants, functions, contexts, and keyframes also have name constants. Generated declaration names follow the root file's visible bindings, including selective aliases and same-package exports. Authored documentation and deprecation notes are forwarded to the corresponding Rust items. `Generated::manifest` records linked type and path names, template contracts, public parts, and import projections with their provider revisions. Its `actions` and `enum_payloads` maps describe the `Unit`, `Tuple`, and `NamedFields` payload shapes with source and Rust types. The dependency revisions are available independently of the Rust bytes used by `write_if_changed`.
-
-The generated code depends on `fret-data`, plus `fret-render` for `Color` or `Texture` and `fret-core` for `Length`. A type override must be valid in the generated module and use a preexisting `UiValueCodec` implementation. Use a qualified path such as `crate::Level` to refer to a host alias.
-
-Generated path and action fields use snake case, constants use uppercase, and action variants use PascalCase. Field keywords receive a trailing underscore. The default Rust edition is 2024. Use `Options::edition` or `--edition` to select a target edition. Use `Options::path_names` and `Options::action_names` or the matching CLI flags to pick names and resolve collisions. Overrides keep the original strings used for interning.
-
-Set `Options::engine_schema` to the runtime's `EngineSchemaManifest` to check the linked descriptors and include `ENGINE_SCHEMA_DIGEST` in the bindings. Use `generate_with_descriptor_catalog` to validate qualified registrations against a `fret_data::schema::DescriptorCatalog`.
-
-`abi_signatures(&compiled, &options)` derives the signatures used to compare a proposed revision with its baseline. Use the same options on both sides. Its stable keys cover generated paths, actions, nominal types, and the other published contracts.
-
-## Generate native POD declarations
-
-Set `Options::target` to `TargetLanguage::C99`, `TargetLanguage::Cpp20`, or `TargetLanguage::CSharp` to emit fixed-layout declarations for public `extern readonly` records with required scalar and vector fields. The field order, offsets, and padding match the generated Rust `push_constants` blocks. Use `Options::module` to give a feature's native names a distinct prefix.
-
-Native records use a 32-bit Boolean, 64-bit `Int`, `u64`, and `Number`, and packed 32-bit components for vectors and linear colors. Generated C and C++ headers assert size, alignment, and field offsets at compile time. C99 uses the alignment attribute supported by MSVC, GCC, or Clang. C# uses explicit field offsets and exposes `AbiAlignment` for native storage. When passing a pointer to native code, place the record in storage that satisfies `AbiAlignment`.
-
-## Keep `ModuleAction` scoped to a feature
-
-Give each UI feature its own `.fret` entry document and Rust bindings module. Select its entry with `--entry` or `Options::entry` and import its generated `Action` as `ModuleAction` in the feature's Rust handler. Match every variant so Rust flags a new action at compile time. Keep document-level `action` declarations scoped to that feature, since the manifest also includes actions declared at the top level. Route domain intents such as equipping an item through `ModuleAction`. Let `fret-base` own transient hover, input drafts, and popup state.
+For native hosts, select `TargetLanguage::C99`, `Cpp20` or `CSharp`. Each output embeds the full hash and the verified `EntryPortDesc` records. C and C++ headers expose `EntryPortCount` and emit `EntryPorts` when the count is positive. C# exposes a read-only `EntryPorts` span. Supported public read-only records produce POD declarations that follow the verified `ExternSlotDesc`. Booleans occupy one byte, integers and numbers occupy eight bytes, and colors contain four premultiplied linear `f32` channels. C and C++ headers check size, alignment and field offsets. C# uses explicit field offsets and reports storage alignment in `AbiAlignment`.
