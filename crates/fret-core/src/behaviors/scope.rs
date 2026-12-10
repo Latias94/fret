@@ -466,6 +466,7 @@ impl ScopeTree {
     pub(super) fn assign_layer_mount(&mut self, root: NodeId, mount: NodeId) {
         if let Some(mut scope) = self.presentation(root) {
             scope.mount_scope = Some(mount);
+            scope.scope_extent = ScopeExtent::LocalPanel;
             if scope.parent_presentation.is_none() {
                 scope.logical_parent = self
                     .scope_for(mount, ScopeKind::Mount)
@@ -905,7 +906,7 @@ impl UiTree {
         command: Option<&CommandContext>,
         portal: bool,
     ) -> Result<(Layer, Option<OccupantId>), TreeError> {
-        let mut opener = if let Some(command) = command {
+        let opener = if let Some(command) = command {
             Some(
                 command
                     .target_occupant(self)
@@ -916,41 +917,73 @@ impl UiTree {
         } else {
             None
         };
-        layer.parent_layer =
-            self.logical_layer_parent(surface, layer, opener.map(|opener| opener.node), portal);
-        if opener.is_none() {
-            opener = layer
-                .parent_layer
-                .and_then(|parent| self.occupant_id(parent));
-        }
-        if opener.is_some_and(|opener| {
-            self.is_within(opener.node, layer.root)
-                || layer.hide_when_detached && !self.anchor_presents_on(surface, opener.node)
-                || layer
-                    .parent_layer
-                    .is_some_and(|parent| !self.scope_contains(parent, opener.node))
+        let mount = self.mount_scope(layer.root).or_else(|| {
+            layer
+                .anchor
+                .filter(|_| layer.kind == LayerKind::Tooltip)
+                .and_then(|anchor| self.mount_scope(anchor))
+        });
+        let opener_node = opener.map(|opener| opener.node);
+        if opener_node.is_some_and(|node| {
+            self.is_lexically_within(node, layer.root)
+                || (layer.hide_when_detached || mount.is_some())
+                    && !self.anchor_presents_on(surface, node)
+                || mount.is_some_and(|mount| {
+                    self.mount_scope(node) != Some(mount) || !self.is_available(node)
+                })
         }) {
             return Err(TreeError::InvalidLayer);
         }
+        layer.parent_layer =
+            self.logical_layer_parent(surface, layer, opener_node, mount, portal)?;
+        let opener = match (opener, layer.parent_layer) {
+            (None, Some(parent)) => Some(self.occupant_id(parent).ok_or(TreeError::InvalidLayer)?),
+            (opener, _) => opener,
+        };
         Ok((layer, opener))
     }
 
-    pub(super) fn logical_layer_parent(
+    fn logical_layer_parent(
         &self,
         surface: NodeId,
         layer: Layer,
         opener: Option<NodeId>,
+        mount: Option<NodeId>,
         portal: bool,
-    ) -> Option<NodeId> {
-        layer.parent_layer.or_else(|| {
-            if layer.kind == LayerKind::Persistent && !portal {
-                return None;
+    ) -> Result<Option<NodeId>, TreeError> {
+        let authorized = |parent| {
+            if self.layer_surface(parent) != Some(surface)
+                || !self.layer_presentation_is_live(parent)
+                || !self.is_painted(parent)
+                || self.is_lexically_within(parent, layer.root)
+                || self
+                    .surface_ancestors(parent)
+                    .any(|node| node == layer.root)
+                || self
+                    .logical_layer_ancestors(parent)
+                    .any(|ancestor| ancestor == layer.root)
+            {
+                return false;
             }
-            self.surface_ancestors(
-                opener.unwrap_or_else(|| self.parent(layer.root).unwrap_or(surface)),
-            )
-            .find(|&node| node != layer.root && self.scope_tree.presentation(node).is_some())
-        })
+            let parent_mount = self.mount_scope(parent);
+            let contains_opening_mount = parent_mount.is_none()
+                && opener.is_some()
+                && mount.is_some_and(|mount| self.is_within(mount, parent));
+            self.layer_mount(parent) == parent_mount
+                && (parent_mount == mount || contains_opening_mount)
+                && opener.is_none_or(|node| self.scope_contains(parent, node))
+        };
+        if let Some(parent) = layer.parent_layer {
+            return authorized(parent)
+                .then_some(Some(parent))
+                .ok_or(TreeError::InvalidLayer);
+        }
+        if layer.kind == LayerKind::Persistent && !portal {
+            return Ok(None);
+        }
+        Ok(self
+            .surface_ancestors(opener.unwrap_or_else(|| self.parent(layer.root).unwrap_or(surface)))
+            .find(|&node| authorized(node)))
     }
 
     pub(super) fn register_layer_scope(
@@ -1129,15 +1162,19 @@ impl UiTree {
     }
 
     pub(crate) fn layer_matches_mount(&self, layer: Layer, target: Option<NodeId>) -> bool {
-        if let Some(panel) = self.portal_modal_panel(layer.root) {
-            return target.is_some_and(|node| {
-                self.surface_ancestors(node)
-                    .any(|ancestor| ancestor == panel)
-                    || self.layer_contains_hit(layer, node)
-            });
-        }
-        self.layer_mount(layer.root)
+        let Some(scope) = self.scope_tree.presentation(layer.root) else {
+            return true;
+        };
+        scope
+            .mount_scope
             .is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
+            && scope.modal_panel.is_none_or(|panel| {
+                target.is_some_and(|node| {
+                    self.surface_ancestors(node)
+                        .any(|ancestor| ancestor == panel)
+                        || self.layer_contains_hit(layer, node)
+                })
+            })
     }
 
     pub(crate) fn layer_applies_with_global_scope(&self, surface: NodeId, layer: Layer) -> bool {
