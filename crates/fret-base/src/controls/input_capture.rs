@@ -512,8 +512,10 @@ impl InputCapture {
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
-            } if matches!(stroke.key, KeyCode::Enter | KeyCode::Space)
-                && !stroke.modifiers.shortcut() =>
+            } if matches!(
+                stroke.key,
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space
+            ) && !stroke.modifiers.shortcut() =>
             {
                 true
             }

@@ -42,6 +42,9 @@ mod app_live;
 mod component_behavior;
 #[path = "fixtures/cpu_preview.rs"]
 mod cpu_preview;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../fret-test/tests/zag_matrix_app/live_access.rs"]
+mod live_access;
 #[path = "registries/selection.rs"]
 mod selection;
 #[path = "registries/studio_tokens.rs"]
@@ -50,6 +53,13 @@ mod studio_tokens;
 mod style_scope;
 #[path = "registries/visual_qa.rs"]
 mod visual_qa;
+// Run the Zag cases that use the vertical kit dev dependencies in this existing binary.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../fret-test/tests/zag_matrix_app/vertical_kits.rs"]
+mod zag_app_vertical_kits;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../fret-test/tests/zag_matrix_studio/canvas.rs"]
+mod zag_studio_canvas;
 
 fn tags() -> Vec<CustomTagSpec> {
     fret_base::CONTROL_TAGS

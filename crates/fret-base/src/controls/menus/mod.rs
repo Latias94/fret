@@ -12,8 +12,8 @@ mod radio;
 use std::{sync::Arc, time::Duration};
 
 use fret_core::{
-    ChangeReason, ChangeSource, EditPhase, FocusMode, InputEvent, NodeId, PseudoState as P, SeatId,
-    UiTree,
+    ChangeReason, ChangeSource, EditPhase, FocusMode, InputEvent, NodeId, OccupantId,
+    PseudoState as P, SeatId, UiTree,
     behaviors::{Interaction, LayerKind},
     input::{ControlKeys, EventKind, HitFilter, KeyCode, NavDirection, PointerButton},
     semantics::{Orientation, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R},
@@ -257,7 +257,7 @@ pub(crate) struct Menus {
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
-    trigger: Option<NodeId>,
+    trigger: Option<OccupantId>,
     pending_open: PendingIntentSlot<PendingMenuOpenPayload>,
     context_anchor: Option<Option<NodeId>>,
     context_point: Option<[f32; 2]>,

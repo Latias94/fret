@@ -19,6 +19,7 @@ mod field_validation;
 mod gesture_heap;
 mod ime_bidi_controls;
 mod menu_chain_corridor;
+mod menu_trigger_activation;
 mod mount_interaction_limits;
 mod mount_retirement;
 mod mounted_heap_baseline;

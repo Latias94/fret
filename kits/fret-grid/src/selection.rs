@@ -24,6 +24,7 @@ pub(super) struct GridSelection {
     active: HashMap<SeatId, ActiveItem>,
     marquees: HashSet<SeatId>,
     device_presses: HashMap<(InputDeviceId, PointerId), OccupantId>,
+    intended: bool,
     bound: bool,
     mounted: bool,
 }
@@ -42,6 +43,7 @@ impl Default for GridSelection {
             active: HashMap::new(),
             marquees: HashSet::new(),
             device_presses: HashMap::new(),
+            intended: false,
             bound: false,
             mounted: false,
         }
@@ -292,7 +294,7 @@ impl CollectionTopology<RowKey> for Items<'_> {
                     ItemEligibility::FOCUSABLE | ItemEligibility::SELECTABLE,
                     enabled,
                 );
-            } else if let Some(&(generation, cached)) = slots.cached_eligibility.get(key)
+            } else if let Some(&(generation, cached, _)) = slots.cached_eligibility.get(key)
                 && generation == location.generation
             {
                 flags = cached;
@@ -425,12 +427,8 @@ impl Grid {
         cursor: SeatSelectionCursor<RowKey>,
         proposal: &UiValue,
     ) {
-        // Proposals contain each selected key once and use the presentation order.
-        let proposed_count = selection_keys(proposal).try_fold(0, |count, key| {
-            self.selected().contains(&key).then_some(count + 1)
-        });
         self.set_selection_anchor(seat, cursor);
-        if proposed_count == Some(self.selected().len()) {
+        if self.selection_matches(proposal) {
             return;
         }
 
@@ -445,6 +443,13 @@ impl Grid {
         if let Some(cursor) = selected.reanchor_with_topology(seat, &previous, &canonical) {
             self.set_selection_anchor(seat, cursor);
         }
+    }
+
+    pub(super) fn selection_matches(&self, proposal: &UiValue) -> bool {
+        // Proposals contain each selected key once and use the presentation order.
+        selection_keys(proposal).try_fold(0, |count, key| {
+            self.selected().contains(&key).then_some(count + 1)
+        }) == Some(self.selected().len())
     }
 
     pub(super) fn valid_selection_value(&self, value: &UiValue) -> bool {
@@ -483,8 +488,13 @@ impl Grid {
         self.selection.core.set_cursor(seat, cursor);
     }
 
-    pub(super) fn reset_selection_delta(&mut self) {
+    pub(super) fn reset_selection_intent(&mut self) {
         self.selection.delta.clear();
+        self.selection.intended = false;
+    }
+
+    pub(super) fn selection_intended(&self) -> bool {
+        self.selection.intended
     }
 
     pub(super) fn selection_changed(&self) -> bool {
@@ -598,7 +608,13 @@ impl Grid {
             return false;
         };
         let seat = SeatId::PRIMARY;
-        if !self.select_for_seat(Some(tree), seat, &key, SelectionOp::Replace, None) {
+        if !self.select_for_seat(
+            Some(tree),
+            seat,
+            &key,
+            self.activation_op(Modifiers::default()),
+            None,
+        ) {
             return false;
         }
         self.cancel_focus(seat);
@@ -711,7 +727,39 @@ impl Grid {
                     NavDirection::Down
                 };
                 self.cancel_focus(seat);
-                let _ = self.reorder_selection(seat, direction);
+                if !self
+                    .reorder_selection_in(Some((tree, parent)), seat, direction)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            InputEvent::Confirm { .. }
+            | InputEvent::KeyDown {
+                stroke:
+                    fret_core::KeyStroke {
+                        key: KeyCode::GamepadSouth,
+                        ..
+                    },
+                repeat: false,
+            } => {
+                let Some(target) = tree.input_activation().or(response.target) else {
+                    return false;
+                };
+                let key = if target == parent {
+                    self.selection_cursor_for_seat(seat)
+                        .cloned()
+                        .or_else(|| self.items(Some(tree), seat).edge(false).cloned())
+                } else {
+                    self.resident_item(tree, target).cloned()
+                };
+                let Some(key) = key else {
+                    return false;
+                };
+                self.cancel_focus(seat);
+                if !self.activate_item(tree, seat, &key, Modifiers::default()) {
+                    return false;
+                }
             }
             InputEvent::KeyDown { stroke, repeat }
                 if tree.input_control_key() == Some(parent)
@@ -726,7 +774,12 @@ impl Grid {
                 let modifiers = stroke.modifiers;
                 match stroke.key {
                     KeyCode::Arrow(direction) if modifiers.alt => {
-                        let _ = self.reorder_selection(seat, direction);
+                        if !self
+                            .reorder_selection_in(Some((tree, parent)), seat, direction)
+                            .unwrap_or(false)
+                        {
+                            return false;
+                        }
                     }
                     KeyCode::Arrow(direction) => {
                         self.move_for_seat(Some(tree), seat, direction, modifiers);
@@ -762,13 +815,7 @@ impl Grid {
                             .or_else(|| items.edge(false))
                             .cloned();
                         if let Some(key) = key {
-                            let column = self.desired_column(seat);
-                            let op = self.activation_op(modifiers);
-                            if self.select_for_seat(Some(tree), seat, &key, op, column)
-                                && let Some(cell) = self.cell_of(&key)
-                            {
-                                self.reveal_cell(cell);
-                            }
+                            self.activate_item(tree, seat, &key, modifiers);
                         }
                     }
                     KeyCode::Space => {}
@@ -788,6 +835,7 @@ impl Grid {
                         self.selection
                             .core
                             .select_all(&items, &mut self.selection.delta);
+                        self.selection.intended = true;
                         self.selection.core.set_cursor(
                             seat,
                             SeatSelectionCursor {
@@ -839,6 +887,24 @@ impl Grid {
         }
     }
 
+    fn activate_item(
+        &mut self,
+        tree: &UiTree,
+        seat: SeatId,
+        key: &RowKey,
+        modifiers: Modifiers,
+    ) -> bool {
+        let column = self.desired_column(seat);
+        let op = self.activation_op(modifiers);
+        if self.select_for_seat(Some(tree), seat, key, op, column)
+            && let Some(cell) = self.cell_of(key)
+        {
+            self.reveal_cell(cell);
+            return true;
+        }
+        false
+    }
+
     fn select_for_seat(
         &mut self,
         tree: Option<&UiTree>,
@@ -884,6 +950,7 @@ impl Grid {
         selection
             .core
             .select(seat, key, op, &items, &mut selection.delta);
+        selection.intended = true;
         self.set_active(seat, key.clone(), column);
         true
     }
@@ -1116,6 +1183,7 @@ impl Grid {
         self.selection
             .core
             .select_all(&SelectionKeys(&keys), &mut self.selection.delta);
+        self.selection.intended = true;
         self.set_selection_anchor(
             seat,
             SeatSelectionCursor {

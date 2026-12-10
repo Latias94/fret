@@ -8,7 +8,7 @@ use dockspace::{
     TabKey,
 };
 use dockspace_chrome::TabStripHit;
-use fret_core::PointerButton;
+use fret_core::{InputDeviceId, PointerButton, PointerId};
 
 use crate::{DockChromeState, PanePlacement, PointerClearance, SolvedSurface, SurfaceHit};
 
@@ -97,14 +97,40 @@ impl PendingDrag {
 pub struct DockInputController {
     pending_drag: Option<PendingDrag>,
     primary_press: bool,
-    middle_press: Option<TabPress>,
+    middle_press: Option<MiddlePress>,
+    last_drag_update: Option<DragUpdate>,
+}
+
+/// A button edge qualified by its physical pointer. A plain [`PointerButton`]
+/// represents the default mouse and keeps single-pointer host routing unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockPointerButton {
+    pub device: InputDeviceId,
+    pub pointer: PointerId,
+    pub button: PointerButton,
+}
+
+impl From<PointerButton> for DockPointerButton {
+    fn from(button: PointerButton) -> Self {
+        Self {
+            device: InputDeviceId::DEFAULT,
+            pointer: PointerId::Mouse,
+            button,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TabPress {
-    surface: SurfaceId,
     tabs_node: NodeId,
     key: TabKey,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MiddlePress {
+    owner: DockPointerButton,
+    surface: SurfaceId,
+    tab: Option<TabPress>,
 }
 
 impl DockInputController {
@@ -126,12 +152,14 @@ impl DockInputController {
         chrome: &mut DockChromeState,
         surface: &SolvedSurface,
         point: LogicalPoint,
-        button: PointerButton,
+        button: impl Into<DockPointerButton>,
         clearance: PointerClearance,
         metrics: &dyn LayoutMetrics,
     ) -> Result<(PointerRoute, DockInputOutcome), DockError> {
-        if button == PointerButton::Middle {
-            self.middle_press = None;
+        let edge = button.into();
+        let button = edge.button;
+        if button == PointerButton::Middle && self.middle_press.is_some() {
+            return Ok((PointerRoute::Blocked, DockInputOutcome::default()));
         }
         if clearance != PointerClearance::Unobstructed {
             return Ok((PointerRoute::Blocked, DockInputOutcome::default()));
@@ -160,7 +188,11 @@ impl DockInputController {
                     Ok((PointerRoute::Blocked, outcome))
                 }
                 hit if button == PointerButton::Middle => {
-                    self.middle_press = tab_press(surface, hit);
+                    self.middle_press = Some(MiddlePress {
+                        owner: edge,
+                        surface: surface.surface(),
+                        tab: tab_press(hit),
+                    });
                     Ok((PointerRoute::Dock, outcome))
                 }
                 _ => Ok((PointerRoute::Dock, outcome)),
@@ -233,7 +265,7 @@ impl DockInputController {
                             .map(|pane| pane.item)
                     });
                 }
-                outcome.repaint |= raised;
+                outcome.repaint |= raised || outcome.focus_item.is_some();
                 Ok((PointerRoute::Dock, outcome))
             }
             SurfaceHit::FloatingBody { .. } => {
@@ -518,6 +550,7 @@ impl DockInputController {
                 desktop,
             };
             let _ = dock.update_drag(&update, metrics)?;
+            self.last_drag_update = Some(update);
             outcome.repaint = true;
             outcome.manipulating = true;
             return Ok(outcome);
@@ -533,18 +566,19 @@ impl DockInputController {
         chrome: &mut DockChromeState,
         surface: &SolvedSurface,
         point: LogicalPoint,
-        button: PointerButton,
+        button: impl Into<DockPointerButton>,
         metrics: &dyn LayoutMetrics,
     ) -> Result<DockInputOutcome, DockError> {
         let mut outcome = DockInputOutcome::default();
+        let edge = button.into();
+        let button = edge.button;
         if button == PointerButton::Middle {
-            if let Some(press) = self.middle_press.take()
-                && surface
-                    .hit_test(point)
-                    .and_then(|hit| tab_press(surface, hit))
-                    == Some(press)
+            if let Some(press) = self.middle_press.take_if(|press| press.owner == edge)
+                && press.surface == surface.surface()
+                && let Some(tab) = press.tab
+                && surface.hit_test(point).and_then(tab_press) == Some(tab)
             {
-                close_tab_key(dock, chrome, press.key, &mut outcome)?;
+                close_tab_key(dock, chrome, tab.key, &mut outcome)?;
             }
             return Ok(outcome);
         }
@@ -564,6 +598,21 @@ impl DockInputController {
             return Ok(outcome);
         }
         if dock.is_dragging() {
+            let (modifiers, now, desktop) = self.last_drag_update.take().map_or_else(
+                || (DragModifiers::default(), Duration::ZERO, None),
+                |last| {
+                    let current =
+                        last.surface == Some(surface.surface()) && last.local_pos == Some(point);
+                    (last.modifiers, last.now, last.desktop.filter(|_| current))
+                },
+            );
+            let update = self
+                .pointer_move_on_desktop(dock, surface, point, modifiers, now, metrics, desktop);
+            self.last_drag_update = None;
+            if let Err(error) = update {
+                dock.cancel_drag();
+                return Err(error);
+            }
             let _ = dock.commit_drag()?;
             outcome.repaint = true;
             outcome.take_effects(dock);
@@ -624,10 +673,21 @@ impl DockInputController {
 
     /// Drops a pending middle-button close when its pointer leaves the surface.
     pub fn pointer_leave(&mut self, surface: SurfaceId) {
-        if self
-            .middle_press
-            .is_some_and(|press| press.surface == surface)
-        {
+        self.pointer_leave_for(surface, InputDeviceId::DEFAULT, PointerId::Mouse);
+    }
+
+    /// Drops the pending middle press only for the device and pointer leaving the surface.
+    pub fn pointer_leave_for(
+        &mut self,
+        surface: SurfaceId,
+        device: InputDeviceId,
+        pointer: PointerId,
+    ) {
+        if self.middle_press.is_some_and(|press| {
+            press.surface == surface
+                && press.owner.device == device
+                && press.owner.pointer == pointer
+        }) {
             self.middle_press = None;
         }
     }
@@ -636,6 +696,7 @@ impl DockInputController {
     /// Call on pointer cancellation or window blur.
     pub fn cancel(&mut self, dock: &mut Dockspace, chrome: &mut DockChromeState) -> bool {
         self.pending_drag = None;
+        self.last_drag_update = None;
         let had = std::mem::take(&mut self.primary_press)
             | self.middle_press.take().is_some()
             | dock.has_active_gesture();
@@ -650,7 +711,7 @@ impl DockInputController {
     }
 }
 
-fn tab_press(surface: &SolvedSurface, hit: SurfaceHit) -> Option<TabPress> {
+fn tab_press(hit: SurfaceHit) -> Option<TabPress> {
     let SurfaceHit::TabStrip {
         tabs_node,
         hit: TabStripHit::TabBody(key) | TabStripHit::TabClose(key),
@@ -659,11 +720,7 @@ fn tab_press(surface: &SolvedSurface, hit: SurfaceHit) -> Option<TabPress> {
     else {
         return None;
     };
-    Some(TabPress {
-        surface: surface.surface(),
-        tabs_node,
-        key,
-    })
+    Some(TabPress { tabs_node, key })
 }
 
 /// Hostless hover-dwell tracker that spring-loads inactive dock tabs during an external drag.

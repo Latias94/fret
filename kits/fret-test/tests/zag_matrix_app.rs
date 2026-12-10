@@ -29,6 +29,8 @@ use fret_ui_assets::BuiltinAssetProvider;
 mod collections;
 #[path = "zag_matrix_app/forms.rs"]
 mod forms;
+#[path = "zag_matrix_app/live_access.rs"]
+mod live_access;
 #[path = "zag_matrix_app/navigation.rs"]
 mod navigation;
 #[path = "zag_matrix_app/overlays.rs"]

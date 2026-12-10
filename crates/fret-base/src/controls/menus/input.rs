@@ -40,11 +40,12 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
-        if menu.kind == ControlKind::ContextMenu && control.part(TRIGGER) == Some(target) {
-            return None;
-        }
-        if menu.popup() && control.part(TRIGGER) == Some(target) {
-            if !control.writable() || control.secret {
+        if menu.popup() && self.menu_trigger(id) == Some(target) {
+            if menu.kind == ControlKind::ContextMenu
+                || !control.writable()
+                || control.secret
+                || !self.menu_trigger_enabled(tree, id, target)
+            {
                 return None;
             }
             if menu.open.presented {
@@ -318,7 +319,7 @@ impl BaseRuntime {
             return false;
         };
         let parent = self.enclosing_menu(input.tree, control.root);
-        let on_trigger = menu.popup() && control.part(TRIGGER) == Some(target);
+        let on_trigger = menu.popup() && self.menu_trigger(id) == Some(target);
         let popup = if menu.kind == ControlKind::MenuBar || menu.popup() && !on_trigger {
             Some(id)
         } else {
@@ -411,7 +412,7 @@ impl BaseRuntime {
         {
             let previous = self.bar_popup(input.tree, bar);
             let current = previous
-                .and_then(|previous| self.controls[previous].part(TRIGGER))
+                .and_then(|previous| self.menu_trigger(previous))
                 .or(Some(target));
             let order: SmallVec<[NodeId; 12]> = self
                 .menu_items(bar)
@@ -422,10 +423,9 @@ impl BaseRuntime {
                             .tree
                             .style(node)
                             .is_some_and(|style| style.tab_index.unwrap_or_default() >= 0)
-                        && self.part_owner(node).is_none_or(|owner| {
-                            owner.part != TRIGGER
-                                || self.menu_trigger_enabled(input.tree, owner.control, node)
-                        })
+                        && self
+                            .menu_trigger_owner(input.tree, node)
+                            .is_none_or(|id| self.menu_trigger_enabled(input.tree, id, node))
                         && input.tree.interaction_root(node) == input.surface
                         && menu_scope_eligible(input.tree, node, input.surface)
                 })

@@ -410,6 +410,7 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
 pub(crate) struct StoreView {
     selected: Option<PathId>,
     draft_seed: Option<DraftSeed>,
+    paused_draft: Option<PausedDraft>,
     draft_redacted: bool,
     issue: Option<WriteRejection>,
     page: usize,
@@ -421,6 +422,11 @@ struct DraftSeed {
     path: PathId,
     revision: u64,
     draft_revision: u64,
+}
+
+struct PausedDraft {
+    value: UiValue,
+    follows_seed: bool,
 }
 
 impl StoreView {
@@ -613,11 +619,50 @@ impl Session {
         if redacted && (!self.store_view.draft_redacted || nonempty) {
             self.reset_store_draft(tree, store);
             self.store_view.issue = None;
+        } else if self.picking && nonempty {
+            self.clear_store_draft_port(tree, store);
         }
         self.store_view.draft_redacted = redacted;
     }
 
     fn reset_store_draft(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        self.store_view.draft_seed = None;
+        self.store_view.paused_draft = None;
+        self.clear_store_draft_port(tree, store);
+    }
+
+    pub(crate) fn pause_store_draft(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        let draft = self.panel.ports.store_draft;
+        if let Some(value) = store
+            .public_value(draft)
+            .filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
+        {
+            self.store_view.paused_draft = Some(PausedDraft {
+                value: value.clone(),
+                follows_seed: self
+                    .store_view
+                    .draft_seed
+                    .as_ref()
+                    .is_some_and(|seed| store.revision(draft) == Some(seed.draft_revision)),
+            });
+            self.clear_store_draft_port(tree, store);
+        }
+    }
+
+    pub(crate) fn resume_store_draft(&mut self, store: &mut DataStore) {
+        if let Some(paused) = self.store_view.paused_draft.take() {
+            let draft = self.panel.ports.store_draft;
+            let _ = store.set(draft, paused.value);
+            if paused.follows_seed
+                && let Some(seed) = &mut self.store_view.draft_seed
+                && let Some(revision) = store.revision(draft)
+            {
+                seed.draft_revision = revision;
+            }
+        }
+    }
+
+    fn clear_store_draft_port(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         let draft = self.panel.ports.store_draft;
         let mount = &self.panel.mount;
         let editors: Vec<_> = mount
@@ -636,7 +681,6 @@ impl Session {
                 let _ = node.set_text("");
             }
         }
-        self.store_view.draft_seed = None;
         // Advance the revision even if a live edit already cleared the text, so a queued
         // cancellation cannot restore the previously published draft as its baseline.
         if !store.set(draft, "".into()) {

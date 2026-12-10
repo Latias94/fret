@@ -398,9 +398,12 @@ impl<'a> CurveEditor<'a> {
         }
         let [x, y] = point.map(f64::from);
         self.tangents()
-            .map(|handle| {
+            .filter_map(|handle| {
                 let [hx, hy] = self.data_to_screen(handle.point);
-                ((x - hx).hypot(y - hy), handle)
+                let clipped_x = hx.clamp(f64::from(self.bounds.x), right(self.bounds));
+                let clipped_y = hy.clamp(f64::from(self.bounds.y), bottom(self.bounds));
+                ((hx - clipped_x).hypot(hy - clipped_y) < f64::from(TANGENT_HANDLE_RADIUS))
+                    .then_some(((x - hx).hypot(y - hy), handle))
             })
             .filter(|(distance, _)| *distance <= f64::from(radius))
             .min_by(|(left, _), (right, _)| left.total_cmp(right))
@@ -431,6 +434,8 @@ impl<'a> CurveEditor<'a> {
             .visible_time(f64::from(self.bounds.x)..right(self.bounds))
     }
 }
+
+pub(crate) const TANGENT_HANDLE_RADIUS: f32 = 2.6;
 
 impl TimelineTrack {
     /// Samples the numeric track, including its outgoing Constant segments.

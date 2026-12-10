@@ -44,6 +44,8 @@ bitflags! {
         const EDITING = 1 << 15;
         /// Leaves Shift-modified navigation and submission keys to the focused text editor.
         const PRESERVE_SHIFT = 1 << 16;
+        /// Claims Ctrl plus Up or Down without other shortcut modifiers or Shift.
+        const CTRL_VERTICAL = 1 << 17;
     }
 }
 
@@ -56,6 +58,14 @@ impl ControlKeys {
         use NavDirection::{Down, Left, Right, Up};
         let modifiers = stroke.modifiers;
         if modifiers.shortcut() {
+            if modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.meta
+                && !modifiers.shift
+                && matches!(stroke.key, Arrow(Up | Down))
+            {
+                return self.contains(Self::CTRL_VERTICAL);
+            }
             if modifiers.alt && !modifiers.ctrl && !modifiers.meta && !modifiers.shift {
                 return match stroke.key {
                     Arrow(Down) => self.contains(Self::ALT_DOWN),

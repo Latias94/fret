@@ -8,6 +8,7 @@ use fret_core::{
     semantics::{SemanticsFlags, SemanticsRole},
 };
 use fret_data::UiValue;
+use fret_render::{Color, DrawCmd};
 use fret_test::{Finder, FretTester};
 use fret_tooling::oracle::{
     FormResetFrame, FormResetReplay, NumberFieldRepeatSample, OracleVerdict,
@@ -62,6 +63,50 @@ template Main {
     NumberField(value <=> count, min: 0, max: 5, step: 1)
 }
 "#;
+
+#[test]
+fn focused_input_high_contrast_selection_and_text_are_both_legible() {
+    let mut ui = mount_at(
+        r#"@fret(1)
+theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
+import "@fret-ui/app/components/field.fret"
+state value: String = "Selected text"
+template Main { Input(value <=> value) }
+"#,
+        &[],
+        SIZE,
+        |env| env.high_contrast = true,
+    );
+    let input = node(&ui, "input");
+    ui.dispatch(InputEvent::WindowFocus(true));
+    press(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(input));
+    assert!(ui.tree.window_has_focus(ui.root()));
+    assert!(ui.tree.set_text_selection_utf16(input, [0, 13]));
+    frame(&mut ui);
+    assert_eq!(ui.tree.copy_selection(ui.root()), Some("Selected text"));
+
+    let bg = ui.tree.style(node(&ui, "input_frame")).unwrap().background;
+    assert_eq!(bg, Color::BLACK);
+    let fill = ui.tree.text_style(input).unwrap().selection_color.unwrap();
+    let ink = ui.tree.style(input).unwrap().text_color;
+    assert!(ui.draw_list().commands().iter().any(|command| {
+        matches!(command, DrawCmd::SdfQuad { fill: actual, bounds: mark, .. }
+            if *actual == fill && mark.width > 0.0 && mark.height > 0.0)
+    }));
+    let luminance = |color: Color| color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
+    let selected = luminance(fill) * fill.a + luminance(bg) * (1.0 - fill.a);
+    let fill_contrast = (selected + 0.05) / (luminance(bg) + 0.05);
+    let text_contrast = (luminance(ink) + 0.05) / (selected + 0.05);
+    assert!(
+        fill_contrast >= 3.0,
+        "selection against input: {fill_contrast}:1"
+    );
+    assert!(
+        text_contrast >= 4.5,
+        "text against selection: {text_contrast}:1"
+    );
+}
 
 fn repeat_sample(ui: &FretTester) -> NumberFieldRepeatSample {
     NumberFieldRepeatSample::capture(

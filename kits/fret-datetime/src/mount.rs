@@ -7,7 +7,7 @@ use fret_base::{
     ProjectionSpec, WriteOutcome,
 };
 use fret_core::{
-    FocusMode, KeyStroke, NodeId, NodeKind, OccupantId, PseudoState, TransactionId, UiTree,
+    FocusMode, KeyStroke, NodeId, NodeKind, OccupantId, PseudoState, SeatId, TransactionId, UiTree,
     behaviors::{DismissAttempt, DismissReason, Interaction},
     input::{ControlKeys, KeyCode, NavDirection},
     semantics::{
@@ -648,6 +648,7 @@ pub struct DateTimeMount {
     edit_binding: TransactionId,
     edit_parts: EditParts,
     hidden_dialog: Mutex<Option<OccupantId>>,
+    hidden_time_parts: Mutex<[Option<OccupantId>; TIME_PARTS.len()]>,
     calendar_reveal: Mutex<Option<TransactionId>>,
 }
 
@@ -671,6 +672,7 @@ impl DateTimeMount {
             edit_binding: TransactionId::allocate(),
             edit_parts: edit_parts(tree, &parts),
             hidden_dialog: Mutex::new(None),
+            hidden_time_parts: Mutex::new([None; TIME_PARTS.len()]),
             calendar_reveal: Mutex::new(None),
             parts,
         })
@@ -701,7 +703,8 @@ impl DateTimeMount {
             .iter()
             .flatten()
             .any(|part| delta.sessions_reset.contains(&part.node));
-        if self.spec.tag != DATE_TIME_PICKER_TAG.tag || self.edit_parts != next || reset_endpoint {
+        let tracks_endpoints = matches!(self.spec.tag, "date_field" | "date_time_picker");
+        if !tracks_endpoints || self.edit_parts != next || reset_endpoint {
             self.edit_parts = next;
             self.edit_binding = TransactionId::allocate();
         }
@@ -711,7 +714,20 @@ impl DateTimeMount {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         if *hidden != dialog {
-            Self::set_dialog_hidden(tree, hidden, None);
+            Self::set_part_hidden(tree, hidden, None);
+        }
+        let hidden = self
+            .hidden_time_parts
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for ((_, part), hidden) in TIME_PARTS.into_iter().zip(hidden) {
+            let current = self
+                .parts
+                .part(part)
+                .and_then(|node| tree.occupant_id(node));
+            if *hidden != current {
+                Self::set_part_hidden(tree, hidden, None);
+            }
         }
         true
     }
@@ -721,7 +737,14 @@ impl DateTimeMount {
             .hidden_dialog
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::set_dialog_hidden(tree, hidden, None);
+        Self::set_part_hidden(tree, hidden, None);
+        for hidden in self
+            .hidden_time_parts
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Self::set_part_hidden(tree, hidden, None);
+        }
         self.parts.clear(tree, &self.projector);
     }
 
@@ -1205,7 +1228,7 @@ impl DateTimeMount {
         true
     }
 
-    /// Resolves the host's decision for the current Escape or outside-press attempt.
+    /// Resolves the host's decision for an Escape, outside-press, or blur attempt.
     pub fn settle_date_picker_dismissal(
         &self,
         tree: &mut UiTree,
@@ -1220,7 +1243,10 @@ impl DateTimeMount {
             || attempt.root != dialog.node
             || !matches!(
                 attempt.reason,
-                DismissReason::Escape | DismissReason::PointerDownOutside | DismissReason::Backdrop
+                DismissReason::Escape
+                    | DismissReason::PointerDownOutside
+                    | DismissReason::Backdrop
+                    | DismissReason::Blur
             )
             || !tree.resolve_dismiss_attempt(attempt, accept)
         {
@@ -1381,15 +1407,22 @@ impl DateTimeMount {
         invalid: bool,
         error: Option<NodeId>,
     ) {
-        for (segment, part) in TIME_PARTS {
-            let Some(node) = self.parts.part(part) else {
+        let mut hidden = self
+            .hidden_time_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for ((segment, part), hidden) in TIME_PARTS.into_iter().zip(hidden.iter_mut()) {
+            let occupant = self
+                .parts
+                .part(part)
+                .filter(|&node| self.parts.owns(tree, node))
+                .and_then(|node| tree.occupant_id(node));
+            let value = state.segment_value(segment);
+            Self::set_part_hidden(tree, hidden, occupant.filter(|_| value.is_none()));
+            let (Some(occupant), Some(value)) = (occupant, value) else {
                 continue;
             };
-            let Some(value) = state.segment_value(segment) else {
-                tree.set_control_hidden(node, true);
-                continue;
-            };
-            tree.set_control_hidden(node, false);
+            let node = occupant.node;
             let mut semantics = semantics::time_segment(&value);
             semantics.label = fallback_label(tree, node, segment.label());
             if invalid && tree.focused() == Some(node) {
@@ -1469,8 +1502,21 @@ impl DateTimeMount {
         stroke: &KeyStroke,
         rtl: bool,
     ) -> PickerUpdate<Option<Date>> {
+        self.date_field_key_for_seat(tree, state, node, stroke, rtl, SeatId::PRIMARY)
+    }
+
+    /// Routes a key stroke to the date segment focused by the dispatching seat.
+    pub fn date_field_key_for_seat(
+        &self,
+        tree: &UiTree,
+        state: &mut DateFieldState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+        seat: SeatId,
+    ) -> PickerUpdate<Option<Date>> {
         if self.spec.tag == DATE_FIELD_TAG.tag
-            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke, seat)
             && let Some(segment) = self.date_segment(tree, node)
         {
             state.set_active_segment(segment);
@@ -1488,8 +1534,21 @@ impl DateTimeMount {
         stroke: &KeyStroke,
         rtl: bool,
     ) -> PickerUpdate<Time> {
+        self.time_picker_key_for_seat(tree, state, node, stroke, rtl, SeatId::PRIMARY)
+    }
+
+    /// Routes a key stroke to the time segment focused by the dispatching seat.
+    pub fn time_picker_key_for_seat(
+        &self,
+        tree: &UiTree,
+        state: &mut TimePickerState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+        seat: SeatId,
+    ) -> PickerUpdate<Time> {
         if self.spec.tag == TIME_PICKER_TAG.tag
-            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+            && self.segment_key_allowed(tree, node, state.edit_binding(), stroke, seat)
             && let Some(segment) = self.time_segment(tree, node)
             && state.set_active_segment(segment)
         {
@@ -1507,8 +1566,21 @@ impl DateTimeMount {
         stroke: &KeyStroke,
         rtl: bool,
     ) -> PickerUpdate<DateTime> {
+        self.date_time_picker_key_for_seat(tree, state, node, stroke, rtl, SeatId::PRIMARY)
+    }
+
+    /// Routes a key stroke through the composite edit session of the dispatching seat.
+    pub fn date_time_picker_key_for_seat(
+        &self,
+        tree: &UiTree,
+        state: &mut DateTimePickerState,
+        node: NodeId,
+        stroke: &KeyStroke,
+        rtl: bool,
+        seat: SeatId,
+    ) -> PickerUpdate<DateTime> {
         if self.spec.tag != DATE_TIME_PICKER_TAG.tag
-            || !self.segment_key_allowed(tree, node, state.edit_binding(), stroke)
+            || !self.segment_key_allowed(tree, node, state.edit_binding(), stroke, seat)
         {
             return PickerUpdate::ignored();
         }
@@ -1530,6 +1602,7 @@ impl DateTimeMount {
         node: NodeId,
         binding: Option<TransactionId>,
         stroke: &KeyStroke,
+        seat: SeatId,
     ) -> bool {
         let intent = match stroke.key {
             KeyCode::Arrow(NavDirection::Left | NavDirection::Right) | KeyCode::Escape => {
@@ -1537,9 +1610,9 @@ impl DateTimeMount {
             }
             _ => Interaction::Edit,
         };
-        tree.focused() == Some(node)
+        tree.focused_for_seat(seat) == Some(node)
             && binding.is_none_or(|current| current == self.edit_binding)
-            && tree.can_interact_in(tree.interaction_root(node), node, intent)
+            && tree.can_interact_for_seat(tree.interaction_root(node), seat, node, intent)
     }
 
     /// Applies a live AccessKit or other semantic request to a DatePicker input or trigger.
@@ -1715,10 +1788,10 @@ impl DateTimeMount {
             .hidden_dialog
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Self::set_dialog_hidden(tree, &mut hidden, next);
+        Self::set_part_hidden(tree, &mut hidden, next);
     }
 
-    fn set_dialog_hidden(
+    fn set_part_hidden(
         tree: &mut UiTree,
         hidden: &mut Option<OccupantId>,
         next: Option<OccupantId>,
@@ -1726,13 +1799,13 @@ impl DateTimeMount {
         if *hidden == next || hidden.is_some_and(|previous| previous.tree != tree.id()) {
             return;
         }
-        if let Some(dialog) = std::mem::replace(hidden, next)
-            && dialog.is_live_in(tree)
+        if let Some(previous) = std::mem::replace(hidden, next)
+            && previous.is_live_in(tree)
         {
-            tree.set_control_hidden(dialog.node, false);
+            tree.set_control_hidden(previous.node, false);
         }
-        if let Some(dialog) = next {
-            tree.set_control_hidden(dialog.node, true);
+        if let Some(part) = next {
+            tree.set_control_hidden(part.node, true);
         }
     }
 

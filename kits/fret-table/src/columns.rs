@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::headers::{HeaderSpan, group_paths, header_spans, retain_leaves};
 use crate::{ColumnGroup, ColumnKey, HeaderCell, HeaderRow, TableError, finite};
-use fret_core::{TransactionId, input::DropZone};
+use fret_core::{TransactionId, input::DropZone, layout::Direction};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -200,13 +200,38 @@ impl Columns {
         &self,
         rank: usize,
         forward: bool,
+        direction: Direction,
     ) -> impl DoubleEndedIterator<Item = &ColumnKey> + Clone {
-        let candidates = if forward {
-            &self.order[rank + 1..]
-        } else {
-            &self.order[..rank]
+        let physical_rank = move |rank| {
+            if direction.is_rtl() && (self.left_count..self.center_end).contains(&rank) {
+                self.left_count + (self.center_end - 1 - rank)
+            } else {
+                rank
+            }
         };
-        candidates.iter().map(|&index| &self.defs[index].key)
+        let rank = physical_rank(rank);
+        let candidates = if forward {
+            rank + 1..self.order.len()
+        } else {
+            0..rank
+        };
+        candidates.map(move |rank| &self.defs[self.order[physical_rank(rank)]].key)
+    }
+
+    pub fn can_reveal(&self, key: &str, viewport: f64) -> bool {
+        let Some(rank) = self.rank(key) else {
+            return false;
+        };
+        let clip = self.center_clip(viewport);
+        if rank < self.left_count {
+            self.left.prefix(rank) < clip.start
+        } else if rank < self.center_end {
+            !clip.is_empty()
+        } else {
+            let band = rank - self.center_end;
+            clip.end < viewport
+                && viewport - self.right.total_size() + self.right.prefix(band + 1) > clip.end
+        }
     }
 
     pub fn reveal(&mut self, key: &str, scroll: f64, viewport: f64) -> f64 {
@@ -380,7 +405,13 @@ impl Columns {
         }
     }
 
-    pub fn window(&mut self, width: f64, scroll: f64, overscan: usize) -> ColumnWindow {
+    pub fn window(
+        &mut self,
+        width: f64,
+        scroll: f64,
+        overscan: usize,
+        direction: Direction,
+    ) -> ColumnWindow {
         let clip = self.center_clip(width);
         let mut columns = Vec::new();
         self.pinned(&mut columns, 0..self.left_count, 0.0, 0.0..clip.start);
@@ -407,9 +438,9 @@ impl Columns {
                 key: column.key.clone(),
                 index,
                 pin: column.pin,
-                x,
+                x: center_x(&clip, direction, x, width),
                 width,
-                visible: plan.visible.contains(&band),
+                visible: viewport > 0.0 && plan.visible.contains(&band),
             });
             x += width;
         }
@@ -419,7 +450,7 @@ impl Columns {
             width - self.right.total_size(),
             clip.end..width,
         );
-        let header_groups = self.build_header_groups(&columns, width, scroll, &clip);
+        let header_groups = self.build_header_groups(&columns, width, scroll, &clip, direction);
         ColumnWindow {
             columns,
             header_groups,
@@ -438,6 +469,7 @@ impl Columns {
         width: f64,
         scroll: f64,
         clip: &Range<f64>,
+        direction: Direction,
     ) -> Vec<HeaderRow> {
         let center_columns =
             &columns[self.left_count..columns.len() - (self.order.len() - self.center_end)];
@@ -480,8 +512,12 @@ impl Columns {
                     {
                         let left = axis.prefix(span.columns.start - first);
                         let right = axis.prefix(span.columns.end - first);
-                        let x = origin + left;
                         let width = right - left;
+                        let x = if span.pin == ColumnPin::None {
+                            center_x(clip, direction, origin + left, width)
+                        } else {
+                            origin + left
+                        };
                         cells.push(HeaderCell {
                             kind: span.kind.clone(),
                             pin: span.pin,
@@ -501,49 +537,53 @@ impl Columns {
             .collect()
     }
 
-    /// Converts a content-space interval to all intersecting logical column ranks.
-    pub fn overlapping(&mut self, range: Range<f64>) -> Range<usize> {
+    /// Converts a physical content interval into intersecting logical ranks in each pin region.
+    pub fn overlapping(&mut self, range: Range<f64>, direction: Direction) -> [Range<usize>; 3] {
         self.apply_pending_sizes();
         let left = self.left.total_size();
         let center = self.center.total_size();
-        let total = left + center + self.right.total_size();
-        let locate = |offset: f64| {
-            if offset < left {
-                let index = self.left.lookup(offset);
-                (index, self.left.prefix(index))
-            } else if offset < left + center {
-                let index = self.center.lookup(offset - left);
-                (index + self.left_count, left + self.center.prefix(index))
-            } else {
-                let index = self.right.lookup(offset - left - center);
-                (
-                    index + self.center_end,
-                    left + center + self.right.prefix(index),
-                )
-            }
+        let center_start = range.start - left;
+        let center_end = range.end - left;
+        let center_range = if direction.is_rtl() {
+            center - center_end..center - center_start
+        } else {
+            center_start..center_end
         };
-        let start = range.start.clamp(0.0, total);
-        let end = range.end.clamp(0.0, total);
-        if end <= start {
-            return 0..0;
-        }
-        let (first, _) = locate(start);
-        let (last, prefix) = locate(end);
-        first..(last + usize::from(prefix < end)).min(self.order.len())
+        [
+            overlapping_bands(&self.left, range.clone(), 0),
+            overlapping_bands(&self.center, center_range, self.left_count),
+            overlapping_bands(
+                &self.right,
+                range.start - left - center..range.end - left - center,
+                self.center_end,
+            ),
+        ]
     }
 
-    pub fn offscreen_column(&self, key: &str, left: f64, scroll: f64) -> Option<VisibleColumn> {
+    pub fn offscreen_column(
+        &self,
+        key: &str,
+        clip: &Range<f64>,
+        scroll: f64,
+        direction: Direction,
+    ) -> Option<VisibleColumn> {
         let index = self.rank(key)?;
         let band = index.checked_sub(self.left_count)?;
         let column = self
             .get(key)
             .filter(|column| column.pin == ColumnPin::None)?;
+        let width = f64::from(column.size);
         Some(VisibleColumn {
             key: column.key.clone(),
             index,
             pin: column.pin,
-            x: left + self.center.prefix(band) - scroll,
-            width: f64::from(column.size),
+            x: center_x(
+                clip,
+                direction,
+                clip.start + self.center.prefix(band) - scroll,
+                width,
+            ),
+            width,
             visible: false,
         })
     }
@@ -569,6 +609,30 @@ impl Columns {
             x += width;
         }
     }
+}
+
+pub(crate) fn center_x(clip: &Range<f64>, direction: Direction, x: f64, width: f64) -> f64 {
+    if direction.is_rtl() {
+        clip.start + (clip.end - x) - width
+    } else {
+        x
+    }
+}
+
+pub(crate) fn overlapping_bands(
+    axis: &VirtualAxis,
+    range: Range<f64>,
+    first: usize,
+) -> Range<usize> {
+    let start = range.start.clamp(0.0, axis.total_size());
+    let end = range.end.clamp(0.0, axis.total_size());
+    if end <= start {
+        return first..first;
+    }
+    let start_band = axis.lookup(start);
+    let end_band = axis.lookup(end);
+    first + start_band
+        ..first + (end_band + usize::from(axis.prefix(end_band) < end)).min(axis.band_count())
 }
 
 #[derive(Debug)]

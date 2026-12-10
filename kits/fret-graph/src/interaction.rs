@@ -10,6 +10,7 @@ use fret_core::{
     behaviors::{SelectionMode, SelectionOp},
 };
 use fret_render::Rect;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
@@ -196,24 +197,28 @@ impl GraphSelection {
         self.core.is_empty()
     }
 
-    fn click(&mut self, snapshot: &GraphSnapshot, key: GraphSelectId, toggle: bool) {
+    fn click(&mut self, seat: SeatId, snapshot: &GraphSnapshot, key: GraphSelectId, toggle: bool) {
         let op = if toggle {
             SelectionOp::Toggle
         } else {
             SelectionOp::Replace
         };
-        self.core
-            .select(SeatId::PRIMARY, &key, op, snapshot, &mut self.delta);
+        self.core.select(seat, &key, op, snapshot, &mut self.delta);
     }
 
     fn area(
         &mut self,
+        seat: SeatId,
         snapshot: &GraphSnapshot,
         keys: impl Iterator<Item = GraphSelectId>,
         toggle: bool,
     ) {
         if !toggle {
-            self.core.clear(&mut self.delta);
+            self.core.set_cursor(seat, Default::default());
+            let selected: SmallVec<[_; 16]> = self.iter().collect();
+            for key in selected {
+                self.core.remove(&key, &mut self.delta);
+            }
         }
         for key in keys {
             if toggle && self.contains(key) {
@@ -414,6 +419,7 @@ enum DragAction {
 struct GraphPointer {
     device: InputDeviceId,
     pointer: PointerId,
+    seat: SeatId,
 }
 
 #[derive(Debug)]
@@ -429,15 +435,15 @@ pub struct GraphController {
     snapshot: GraphSnapshot,
     geometry: GraphGeometry,
     view: ViewPanner,
-    // Device of the active capture in `view`.
-    pan_device: InputDeviceId,
+    pan_owner: KeyboardOwner,
     viewport: Rect,
     config: GraphConfig,
     selection: GraphSelection,
     hover: GraphHit,
     drag: Option<Drag>,
     keyboard: Option<KeyboardEdit>,
-    keyboard_port: Option<PortRef>,
+    keyboard_ports: FxHashMap<SeatId, PortRef>,
+    held_wire_keys: FxHashSet<(KeyboardOwner, KeyCode)>,
 }
 
 impl GraphController {
@@ -461,14 +467,18 @@ impl GraphController {
             geometry: GraphGeometry::new(&snapshot),
             snapshot,
             view,
-            pan_device: InputDeviceId::DEFAULT,
+            pan_owner: KeyboardOwner {
+                device: InputDeviceId::DEFAULT,
+                seat: SeatId::PRIMARY,
+            },
             viewport,
             config,
             selection: GraphSelection::default(),
             hover: GraphHit::Canvas,
             drag: None,
             keyboard: None,
-            keyboard_port: None,
+            keyboard_ports: FxHashMap::default(),
+            held_wire_keys: FxHashSet::default(),
         })
     }
 
@@ -536,13 +546,21 @@ impl GraphController {
     }
 
     pub fn focused_port(&self) -> Option<PortRef> {
-        self.keyboard_port
+        self.focused_port_for_seat(SeatId::PRIMARY)
+    }
+
+    pub fn focused_port_for_seat(&self, seat: SeatId) -> Option<PortRef> {
+        self.keyboard_ports.get(&seat).copied()
     }
 
     pub(crate) fn active_node(&self) -> Option<&GraphNode> {
-        let key = self.selection.core.cursor(SeatId::PRIMARY)?.range_head?;
+        self.active_node_for_seat(SeatId::PRIMARY)
+    }
+
+    pub fn active_node_for_seat(&self, seat: SeatId) -> Option<&GraphNode> {
+        let key = self.selection.core.cursor(seat)?.range_head?;
         match key {
-            GraphSelectId::Node(id) if self.selection.contains(key) => self
+            GraphSelectId::Node(id) => self
                 .snapshot
                 .node(id)
                 .filter(|node| node_visible(&self.snapshot, node)),
@@ -554,12 +572,12 @@ impl GraphController {
         self.keyboard
             .as_ref()
             .and_then(|edit| match edit {
-                KeyboardEdit::Connect { gesture, .. } => {
+                KeyboardEdit::Connect { owner, gesture } if owner.seat == SeatId::PRIMARY => {
                     gesture.preview.target.as_ref().map(ConnectionTarget::port)
                 }
-                KeyboardEdit::Nudge { .. } => None,
+                _ => None,
             })
-            .or(self.keyboard_port)
+            .or(self.focused_port())
             .filter(|reference| {
                 self.snapshot.node(reference.node).is_some_and(|node| {
                     !node.collapsed
@@ -699,6 +717,7 @@ impl GraphController {
         &mut self,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        self.held_wire_keys.clear();
         self.cancel(None, sink)
     }
 
@@ -719,7 +738,7 @@ impl GraphController {
         self.geometry = GraphGeometry::new(&snapshot);
         self.snapshot = snapshot;
         self.hover = GraphHit::Canvas;
-        self.keyboard_port = None;
+        self.keyboard_ports.clear();
         outcome.map(|_| ())
     }
 
@@ -757,7 +776,11 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        let owner = |pointer| GraphPointer { device, pointer };
+        let owner = |pointer| GraphPointer {
+            device,
+            pointer,
+            seat,
+        };
         match input {
             GraphInput::Press {
                 pointer,
@@ -774,7 +797,7 @@ impl GraphController {
                     .view
                     .begin_pan(pointer, button, position.map(f64::from), space_held)
                 {
-                    self.pan_device = device;
+                    self.pan_owner = KeyboardOwner { device, seat };
                     self.hover = GraphHit::Canvas;
                     return Ok(true);
                 }
@@ -879,7 +902,7 @@ impl GraphController {
         tool: SelectionTool,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        self.keyboard_port = None;
+        self.keyboard_ports.remove(&owner.seat);
         if tool == SelectionTool::Knife {
             self.drag = Some(Drag {
                 owner,
@@ -931,7 +954,8 @@ impl GraphController {
                     return Ok(false);
                 };
                 if toggle || !self.selection.contains(key) {
-                    self.selection.click(&self.snapshot, key, toggle);
+                    self.selection
+                        .click(owner.seat, &self.snapshot, key, toggle);
                 }
                 DragAction::Press {
                     key,
@@ -998,7 +1022,7 @@ impl GraphController {
             return Ok(false);
         }
         if self.view.captured_pointer().is_some() {
-            return Ok(owner.device == self.pan_device
+            return Ok(self.owns_pan(owner)
                 && self.view.update_pan(owner.pointer, position.map(f64::from)));
         }
         if let Some(drag) = &self.drag {
@@ -1254,7 +1278,7 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        if owner.device == self.pan_device
+        if self.owns_pan(owner)
             && self
                 .view
                 .finish_pan(owner.pointer, button, position.map(f64::from))
@@ -1282,18 +1306,23 @@ impl GraphController {
                 ..
             } => {
                 if !toggle && !exceeds_slop(screen, position) {
-                    self.selection.click(&self.snapshot, key, false);
+                    self.selection.click(owner.seat, &self.snapshot, key, false);
                 }
                 Ok(())
             }
             DragAction::Area(area) => {
-                self.finish_area(&area);
+                self.finish_area(owner.seat, &area);
                 Ok(())
             }
-            DragAction::Move(movement) => self.finish_move(movement.edit, movement.splice, sink),
+            DragAction::Move(movement) => {
+                let splice = movement
+                    .splice
+                    .filter(|candidate| self.splice_valid(candidate, validator));
+                self.finish_move(movement.edit, splice, sink)
+            }
             DragAction::Resize(resize) => self.finish_resize(resize.edit, sink),
             DragAction::Connect(connection) => {
-                Self::finish_connection(connection.gesture.edit, sink)
+                self.finish_connection(connection.gesture.edit, validator, sink)
             }
             DragAction::Knife(points) => {
                 let pane = self.pane_geometry();
@@ -1325,9 +1354,10 @@ impl GraphController {
             return Ok(true);
         }
         if let Some(pointer) = self.view.captured_pointer() {
-            return Ok(owner
-                .is_none_or(|owner| owner.device == self.pan_device && owner.pointer == pointer)
-                && self.view.cancel_pan(pointer));
+            return Ok(
+                owner.is_none_or(|owner| self.owns_pan(owner) && owner.pointer == pointer)
+                    && self.view.cancel_pan(pointer),
+            );
         }
         if self
             .drag
@@ -1494,8 +1524,14 @@ impl GraphController {
         Ok(())
     }
 
+    fn owns_pan(&self, owner: GraphPointer) -> bool {
+        self.pan_owner.device == owner.device && self.pan_owner.seat == owner.seat
+    }
+
     fn finish_connection<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &self,
         mut edit: EditSession<ConnectionStart, Option<EdgeDraft>>,
+        validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<(), S::Rejection> {
         let Some(id) = edit.active_tx() else {
@@ -1505,10 +1541,11 @@ impl GraphController {
             return Ok(());
         };
         let candidate = candidate.filter(|candidate| {
-            baseline
-                .original
-                .as_ref()
-                .is_none_or(|edge| candidate.from != edge.from() || candidate.to != edge.to())
+            validator.can_connect(&self.snapshot, *candidate).is_ok()
+                && baseline
+                    .original
+                    .as_ref()
+                    .is_none_or(|edge| candidate.from != edge.from() || candidate.to != edge.to())
         });
         let phase = if candidate.is_some() {
             EditPhase::Commit
@@ -1519,7 +1556,7 @@ impl GraphController {
             .map(|_| ())
     }
 
-    fn finish_area(&mut self, area: &AreaDrag) {
+    fn finish_area(&mut self, seat: SeatId, area: &AreaDrag) {
         let shape = area
             .overlay()
             .and_then(|overlay| AreaShape::new(&self.view, overlay));
@@ -1550,7 +1587,7 @@ impl GraphController {
                         .map(|(group, _)| GraphSelectId::Group(group.id)),
                 )
         });
-        self.selection.area(snapshot, keys, area.toggle);
+        self.selection.area(seat, snapshot, keys, area.toggle);
     }
 
     fn update_resize<S: TransactionSink<GraphTransaction> + ?Sized>(
@@ -1667,6 +1704,38 @@ impl GraphController {
         }
         submit_edit(GraphEdit::InsertReroute { edge, position }, sink)?;
         Ok(true)
+    }
+
+    fn splice_valid(&self, candidate: &GraphEdit, validator: &dyn GraphValidator) -> bool {
+        let GraphEdit::SpliceNodeOnEdge {
+            node,
+            edge,
+            in_port,
+            out_port,
+        } = *candidate
+        else {
+            return false;
+        };
+        let Some(original) = self.snapshot.edge(edge) else {
+            return false;
+        };
+        [
+            (original.from(), PortRef::new(node, in_port)),
+            (PortRef::new(node, out_port), original.to()),
+        ]
+        .into_iter()
+        .all(|(from, to)| {
+            validator
+                .can_connect(
+                    &self.snapshot,
+                    EdgeDraft {
+                        from,
+                        to,
+                        replacing: Some(edge),
+                    },
+                )
+                .is_ok()
+        })
     }
 
     fn splice_candidate(

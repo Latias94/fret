@@ -150,6 +150,16 @@ impl ActiveDrag {
         self.detached().is_none()
     }
 
+    pub(super) fn is_at_origin(&self, window: HostWindowId, surface: SurfaceId) -> bool {
+        self.is_attached()
+            && (self.window, self.surface) == (window, surface)
+            && match &self.state {
+                Drag::Native { origin, .. } => *origin == surface,
+                #[cfg(test)]
+                _ => true,
+            }
+    }
+
     pub(super) fn is_transferable(&self) -> bool {
         match self.state {
             Drag::Native { handoff, .. } => handoff.kind != DragKindId::DOCK,
@@ -164,7 +174,19 @@ impl ActiveDrag {
         let (ui, _) = surfaces.get_mut(&self.surface)?;
         if let Some(key) = self.press() {
             ui.tree.leave_transfer_drag(ui.root, key);
-            return ui.tree.take_transfer_drag(key).map(|(_, session)| session);
+            let session = ui
+                .tree
+                .take_transfer_drag(key)
+                .map(|(_, session)| session)?;
+            super::super::input::dispatch_surface_input(
+                ui,
+                &InputEvent::PointerLeave { id: key.pointer },
+                fret_core::InputOrigin::Real,
+                None,
+                (Some(key.device), None),
+                |_| None,
+            );
+            return Some(session);
         }
         #[cfg(test)]
         {

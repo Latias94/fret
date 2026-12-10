@@ -315,6 +315,7 @@ pub struct BaseRuntime {
     menu_alt_presses: FxHashMap<(NodeId, SeatId), fret_core::SeatStamp>,
     armed_captures: FxHashMap<(NodeId, SeatId), ControlId>,
     menu_bar_presses: FxHashMap<(NodeId, PointerContact), menus::MenuBarPress>,
+    wrapped_menu_triggers: FxHashMap<NodeId, ControlId>,
     menu_pointer_focus: menus::MenuPointerFocusTable,
     delegated_menu_closes: Vec<menus::MenuSwitch>,
     range_drags: FxHashMap<PointerContact, ControlId>,
@@ -888,6 +889,20 @@ impl BaseRuntime {
             }
         }
         affected.extend(parts_dirty.iter().copied());
+        for &node in delta
+            .dirty_parents
+            .iter()
+            .chain(&delta.spawned)
+            .chain(&delta.parts_changed)
+            .chain(&delta.props_changed)
+            .chain(&delta.sessions_reset)
+        {
+            if let Some(id) = self.enclosing_menu_trigger(tree, node)
+                && self.control_owned_by(id, instance)
+            {
+                affected.push(id);
+            }
+        }
         affected.sort_unstable();
         affected.dedup();
         for id in affected {
@@ -1372,8 +1387,13 @@ impl BaseRuntime {
             self.sync_sibling_tooltips(tree, id);
         } else {
             self.project_decorator_anchor(tree, control.root);
+            self.project_wrapped_menu_trigger(tree, control.root);
             for part in &control.parts {
                 self.project_decorator_anchor(tree, part.node);
+                self.project_wrapped_menu_trigger(tree, part.node);
+            }
+            if let Some(trigger) = self.menu_trigger(id) {
+                self.project_wrapped_menu_trigger(tree, trigger);
             }
         }
     }

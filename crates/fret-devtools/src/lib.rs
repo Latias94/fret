@@ -29,8 +29,8 @@ use std::{
 use fret_base::{BaseRuntime, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, NodeId, OccupantId, PathId, PointerButton, PointerId,
-    PseudoState, SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
+    InputDeviceId, InputEvent, InputResponse, KeyCode, NodeId, OccupantId, PathId, PointerButton,
+    PointerId, PseudoState, SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
 };
 use fret_data::{
     BlueprintError, DataStore, GuardedRowAction, UiValue, VirtualRowPoolError,
@@ -173,9 +173,17 @@ pub enum DevToolsError {
 /// discarding an open controller. The tree owns the observer and skin mounts until close.
 pub struct DevTools {
     session: Option<Session>,
-    picked_pointers: Vec<(SurfaceOrigin, StoreId, PointerId)>,
+    picked_pointers: Vec<PickedPointer>,
     event_capacity: NonZeroUsize,
     timing_capacity: NonZeroUsize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PickedPointer {
+    surface: SurfaceOrigin,
+    store: StoreId,
+    device: InputDeviceId,
+    pointer: PointerId,
 }
 
 impl fmt::Debug for DevTools {
@@ -341,6 +349,19 @@ impl DevTools {
         surface: NodeId,
         event: &InputEvent,
     ) -> Result<bool, DevToolsError> {
+        self.pick_input_for_device(tree, store, mounts, surface, InputDeviceId::DEFAULT, event)
+    }
+
+    /// Intercepts pick input from a known device and consumes only its own paired release.
+    pub fn pick_input_for_device(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: &mut [&mut MountedBlueprint],
+        surface: NodeId,
+        device: InputDeviceId,
+        event: &InputEvent,
+    ) -> Result<bool, DevToolsError> {
         if !self.picked_pointers.is_empty()
             && let InputEvent::PointerDown {
                 id,
@@ -354,7 +375,12 @@ impl DevTools {
             }
             | InputEvent::PointerCancel { id } = *event
         {
-            let pick = (tree.surface_origin(surface), store.id(), id);
+            let pick = PickedPointer {
+                surface: tree.surface_origin(surface),
+                store: store.id(),
+                device,
+                pointer: id,
+            };
             if let Some(index) = self
                 .picked_pointers
                 .iter()
@@ -390,8 +416,12 @@ impl DevTools {
                     session.set_view(tree, store, DevToolsView::Elements);
                 }
                 session.set_picking(tree, store, false)?;
-                self.picked_pointers
-                    .push((tree.surface_origin(surface), store.id(), id));
+                self.picked_pointers.push(PickedPointer {
+                    surface: tree.surface_origin(surface),
+                    store: store.id(),
+                    device,
+                    pointer: id,
+                });
                 true
             }
             InputEvent::WindowFocus(false) => {
@@ -716,10 +746,10 @@ impl DevTools {
             return Ok(());
         };
         session.check_owner(tree, store)?;
+        session.redact_store_draft(tree, store);
         if session.picking {
             return Ok(());
         }
-        session.redact_store_draft(tree, store);
         if session.selected_occupant().is_some() && session.selected_subject(tree).is_none() {
             session.select(tree, store, mounts, None)?;
         }
@@ -864,7 +894,9 @@ impl DevTools {
                 }
             }
             Some(actions::SELECT_PATH) if session.view == DevToolsView::Store => {
-                if let Some(path) = views::payload_path(payload.as_ref()) {
+                if !session.picking
+                    && let Some(path) = views::payload_path(payload.as_ref())
+                {
                     session.select_path(tree, store, path);
                 }
             }
@@ -872,7 +904,9 @@ impl DevTools {
                 session.store_view.page(text)
             }
             Some(actions::APPLY_DRAFT) if session.view == DevToolsView::Store => {
-                session.apply_draft(store, payload.as_ref())
+                if !session.picking {
+                    session.apply_draft(store, payload.as_ref());
+                }
             }
             Some(actions::PAUSE_EVENTS) => {
                 session.events.set_paused(!session.events.is_paused());
@@ -1042,6 +1076,12 @@ impl Session {
     ) -> Result<(), DevToolsError> {
         if self.picking == picking {
             return Ok(());
+        }
+        self.redact_store_draft(tree, store);
+        if picking {
+            self.pause_store_draft(tree, store);
+        } else {
+            self.resume_store_draft(store);
         }
         self.picking = picking;
         self.update_input_trace(tree);

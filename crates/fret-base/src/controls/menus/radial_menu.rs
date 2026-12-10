@@ -187,20 +187,16 @@ impl BaseRuntime {
                     return Some(true);
                 }
                 if let Some(KeyCode::Arrow(direction)) = input.key()
-                    && input.tree.input_control_key().is_some()
+                    && input.tree.input_control_key() == Some(control.root)
+                    && !input.composing
                 {
-                    let vector = match direction {
-                        NavDirection::Left => [-1.0, 0.0],
-                        NavDirection::Right => [1.0, 0.0],
-                        NavDirection::Up => [0.0, -1.0],
-                        NavDirection::Down => [0.0, 1.0],
-                        NavDirection::UpLeft => [-1.0, -1.0],
-                        NavDirection::UpRight => [1.0, -1.0],
-                        NavDirection::DownLeft => [-1.0, 1.0],
-                        NavDirection::DownRight => [1.0, 1.0],
-                    };
-                    self.aim_radial_menu(input.tree, input.surface, seat, id, vector, 0.0);
-                    return Some(true);
+                    return Some(self.step_radial_ring(
+                        input.tree,
+                        input.surface,
+                        seat,
+                        id,
+                        direction,
+                    ));
                 }
             }
             return None;

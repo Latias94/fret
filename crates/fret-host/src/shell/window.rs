@@ -68,6 +68,7 @@ records! {
         pub(super) environment: HostEnvironment,
         safe_area: fret_core::layout::Edges<f32>, root_font_size: f32,
         pub(super) revealed: bool, pub(super) occluded: bool,
+        focused: bool,
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         a11y_sampled_at: Option<Instant>,
         pub(super) semantic_flush: bool,
@@ -102,6 +103,7 @@ records! {
 impl NativeWindow {
     accessors! {
         fn new(window: Arc<dyn Window>, accesskit: Adapter, options: WindowOptions) -> Self = {
+            let focused = window.focused();
             let inner_size = window.surface_size();
             let coordinates = window.coordinates(1.0)
                 .with_policy(options.scale_policy, options.scale_snap);
@@ -112,6 +114,7 @@ impl NativeWindow {
                 safe_area: Default::default(),
                 root_font_size: fret_core::layout::ViewportMetrics::new([0.0; 2]).root_font_size,
                 revealed: false, occluded: false,
+                focused,
                 window, inner_size, coordinates, accesskit,
                 #[cfg(feature = "backend-wgpu")]
                 gpu: None,
@@ -300,7 +303,11 @@ impl NativeWindow {
     }
 
     pub(super) fn has_focus(&self) -> bool {
-        self.window.focused()
+        self.focused
+    }
+
+    pub(super) fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
     }
 
     pub(super) fn activate(&self) {

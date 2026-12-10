@@ -1,7 +1,7 @@
 @fret(1)
 
 import "@fret-ui/game/tokens.fret"
-import "cue_profiles.fret"
+export import "cue_profiles.fret"
 
 @layer(components)
 
@@ -100,16 +100,16 @@ export template DialogBox {
         row &dialog_actions {
             class: "hud-dialog-actions"
             for choice in (choices) key (choice.id) {
-                button &dialog_choice {
-                    class: f"hud-dialog-action {cue ?? ""}"
+                button &dialog_choice @class(hud-cue-click, cue != null) {
+                    class: "hud-dialog-action"
                     label: choice.label
                     disabled: choice.disabled
                     on click => emit self::choose(choice.id)
                 }
             }
             if (show_advance) {
-                button &dialog_advance export @part(advance) {
-                    class: f"hud-dialog-action {cue ?? ""}"
+                button &dialog_advance export @part(advance) @class(hud-cue-click, cue != null) {
+                    class: "hud-dialog-action"
                     label: advance_label
                     on click => emit self::advance()
                 }

@@ -36,6 +36,8 @@ layer components {
         width: 100%
         flex-shrink: 0
         padding-x: $(space.sm)
+        border-start-width: $(env.high-contrast) == true ? 4 : 0
+        border-color: alpha($(border.focus), 0)
         color: $(text.primary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
@@ -46,6 +48,7 @@ layer components {
     }
     style (.workbench-option[data-active="true"]) {
         bg: $(surface.hover)
+        border-color: $(border.focus)
     }
     style (.workbench-option:selected) {
         inset-shadow-color: $(accent.primary)

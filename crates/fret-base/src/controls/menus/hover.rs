@@ -257,7 +257,7 @@ impl BaseRuntime {
                 // sibling hit admitted by this sample, including its transient hit filter.
                 let hit = tree.hit_test_with(bar.root, point, filter)?;
                 let (next, trigger) = self.target(tree, hit)?;
-                if next == id || self.controls[next].part(TRIGGER) != Some(trigger) {
+                if next == id || self.menu_trigger(next) != Some(trigger) {
                     return None;
                 }
                 Some(MenuCorridorHover {
@@ -391,7 +391,7 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
-        let entry = if menu.popup() && control.part(TRIGGER) != Some(target)
+        let entry = if menu.popup() && self.menu_trigger(id) != Some(target)
             || menu.kind == ControlKind::MenuBar
             || control
                 .parts
@@ -431,7 +431,7 @@ impl BaseRuntime {
         }
         let protected = next.is_none()
             && child
-                .and_then(|child| self.controls[child].part(TRIGGER))
+                .and_then(|child| self.menu_trigger(child))
                 .is_some_and(|anchor| {
                     anchor != target && tree.pointer_hovers_for_device(device, pointer, anchor)
                 });
@@ -496,8 +496,8 @@ impl BaseRuntime {
         surface: NodeId,
         panel: NodeId,
     ) {
+        let trigger = self.menu_trigger(id);
         let control = &mut self.controls[id];
-        let trigger = control.part(TRIGGER);
         let Behavior::Menus(menu) = &mut control.behavior else {
             return;
         };
@@ -595,16 +595,15 @@ impl BaseRuntime {
         target: NodeId,
     ) -> Option<ControlId> {
         let panel = self.open_menu_content(tree, parent)?;
-        let owner = self.part_owner(target)?;
-        (owner.part == TRIGGER
-            && self.controls[owner.control].spec.kind == ControlKind::Menu
-            && self.enclosing_menu(tree, self.controls[owner.control].root) == Some(parent)
+        let id = self.menu_trigger_owner(tree, target)?;
+        (self.controls[id].spec.kind == ControlKind::Menu
+            && self.enclosing_menu(tree, self.controls[id].root) == Some(parent)
             && tree.layer_surface(panel) == Some(surface)
             && menu_scope_eligible(tree, target, panel)
             && !tree
                 .semantic_flags(target)
                 .contains(fret_core::semantics::SemanticsFlags::DISABLED))
-        .then_some(owner.control)
+        .then_some(id)
     }
 
     pub(super) fn valid_menu_hover(&self, tree: &UiTree, hover: MenuHover) -> bool {
@@ -851,7 +850,7 @@ impl BaseRuntime {
                 },
             );
         } else if let Some(child) = child
-            && self.controls[child].part(TRIGGER) != Some(target)
+            && self.menu_trigger(child) != Some(target)
         {
             self.close_menu(
                 tree,
@@ -914,7 +913,7 @@ impl BaseRuntime {
         let hit = tree.menu_bar_hit_test_for_device(surface, top.root, contact, point, filter)?;
         let (next, trigger) = self.target(tree, hit)?;
         if previous == next
-            || self.controls[next].part(TRIGGER) != Some(trigger)
+            || self.menu_trigger(next) != Some(trigger)
             || !tree.eligibility(trigger).is_focus_eligible()
             || !self.menu_trigger_enabled(tree, next, trigger)
             || !self.controls[next].writable()

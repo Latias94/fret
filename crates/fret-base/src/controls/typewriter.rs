@@ -247,6 +247,7 @@ impl Typewriter {
             projector.project(tree, &SPEC, text_node, Some(TEXT), text_proj);
         }
         if let Some(advance) = control.part(ADVANCE) {
+            tree.set_control_activation(advance, true);
             let surface = tree.interaction_root(control.root);
             let interactive = tree.can_interact_for_seat(
                 surface,
@@ -296,44 +297,45 @@ impl Typewriter {
             return false;
         }
 
-        let trigger_advance = match input.event {
-            InputEvent::Confirm { .. } => true,
+        let control = &runtime.controls[id];
+        let focused = || {
+            input
+                .target
+                .or(control.part(ADVANCE))
+                .or(Some(control.root))
+        };
+        let target = match input.event {
+            InputEvent::Confirm { .. } => focused(),
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
             } if matches!(stroke.key, KeyCode::Enter | KeyCode::Space)
                 && !stroke.modifiers.shortcut() =>
             {
-                true
+                focused()
             }
             InputEvent::PointerUp {
                 button: PointerButton::Primary,
                 ..
-            } => {
-                let control = &runtime.controls[id];
-                let advance = control.part(ADVANCE);
-                let text = control.part(TEXT);
-                input.target.is_some_and(|target| {
-                    target == control.root
-                        || advance.is_some_and(|node| within(input.tree, target, node))
-                        || text.is_some_and(|node| within(input.tree, target, node))
-                })
-            }
-            _ => false,
+            } => input.tree.input_activation().filter(|&target| {
+                target == control.root
+                    || [ADVANCE, TEXT].into_iter().any(|part| {
+                        control
+                            .part(part)
+                            .is_some_and(|node| within(input.tree, target, node))
+                    })
+            }),
+            _ => None,
         };
-        if !trigger_advance {
+        let Some(target) = target else {
             return false;
-        }
+        };
         let seat = input.seat;
         let source = match input.event {
             InputEvent::Confirm { device, .. } => device.source(),
             InputEvent::PointerUp { id, .. } => id.source(),
             _ => ChangeSource::Keyboard,
         };
-        let control = &runtime.controls[id];
-        let target = input
-            .target
-            .unwrap_or_else(|| control.part(ADVANCE).unwrap_or(control.root));
         let surface = input.surface;
         if !input
             .tree

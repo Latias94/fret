@@ -2105,6 +2105,20 @@ impl<A: HostApp> Driver<A> {
     ) -> Option<SurfaceId> {
         let id = HostWindowId::PRIMARY;
         let dock = self.session.dock.as_mut()?;
+        let button = press.map(|press| press.button);
+        if let Some(button) = button
+            && button != PointerButton::Primary
+        {
+            if button == PointerButton::Middle && dock.middle_presses.remove(&contact) {
+                dock.input.pointer_leave(DOCK_SURFACE);
+                return None;
+            }
+            return dock
+                .release_pane_capture(contact, Some(button))
+                .map(|capture| capture.placement.item)
+                .or_else(|| dock.hovered.get(&contact).copied())
+                .map(|item| dock.surface(item));
+        }
         if press.is_some_and(|press| dock.physical_presses.get(&contact) != Some(&press)) {
             return None;
         }
@@ -2117,15 +2131,18 @@ impl<A: HostApp> Driver<A> {
         }
         dock.physical_presses.remove(&contact);
         dock.swallowed_release.remove(&contact);
-        let hovered = dock.hovered.remove(&contact);
-        let target = dock
-            .captures
-            .remove(&contact)
+        let capture = dock.release_pane_capture(contact, button);
+        let hovered = if dock.captures.contains_key(&contact) {
+            dock.hovered.get(&contact).copied()
+        } else {
+            dock.hovered.remove(&contact)
+        };
+        let target = capture
             .map(|capture| capture.placement.item)
             .or(hovered)
             .map(|item| dock.surface(item));
         let dock_press = dock.dock_presses.remove(&contact);
-        if dock.middle_presses.remove(&contact) {
+        if button.is_none() && dock.middle_presses.remove(&contact) {
             dock.input.pointer_leave(DOCK_SURFACE);
         }
         if dock_press && dock.has_active_manipulation() {
@@ -2162,16 +2179,12 @@ impl<A: HostApp> Driver<A> {
                 return None;
             }
         }
-        if matches!(
-            event,
-            InputEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            }
-        ) && let Some(modal_pane) = pane_lock
+        if let InputEvent::PointerUp { button, .. } = *event
+            && let Some(modal_pane) = pane_lock
             && let Some(capture) = dock.captures.get(&contact)
+            && capture.owns(button)
         {
-            let surface = dock.surface(capture.placement.item);
+            let surface = dock.surface(capture.pane.placement.item);
             if surface != modal_pane {
                 self.dispatch_to(
                     event_loop,
@@ -2216,23 +2229,6 @@ impl<A: HostApp> Driver<A> {
             } => (Mouse::Rotate(delta, phase), position),
             InputEvent::DoubleTap { position, .. } => (Mouse::DoubleTap, position),
             InputEvent::PointerCancel { .. } => {
-                if press.is_some_and(|press| press.button != PointerButton::Primary) {
-                    if press.is_some_and(|press| press.button == PointerButton::Middle)
-                        && dock.middle_presses.remove(&contact)
-                    {
-                        dock.input.pointer_leave(DOCK_SURFACE);
-                        return None;
-                    }
-                    return dock
-                        .hovered
-                        .get(&contact)
-                        .or_else(|| {
-                            dock.captures
-                                .get(&contact)
-                                .map(|capture| &capture.placement.item)
-                        })
-                        .map(|&item| (dock.surface(item), event.clone()));
-                }
                 return self
                     .retire_dock_pointer(event_loop, contact, press)
                     .map(|surface| (surface, event.clone()));
@@ -2478,7 +2474,7 @@ impl<A: HostApp> Driver<A> {
         if ending {
             dock.dock_presses.remove(&contact);
         }
-        let capture = dock.captures.get(&contact).copied();
+        let capture = dock.captures.get(&contact).map(|capture| capture.pane);
         let metrics = dock_metrics();
         let modifiers = DragModifiers {
             suppress_docking: window.modifiers.state().alt_key(),
@@ -2657,8 +2653,10 @@ impl<A: HostApp> Driver<A> {
             window.set_dock_cursor(cursor);
         }
 
+        if let Mouse::Up(button) = phase {
+            dock.release_pane_capture(contact, Some(button));
+        }
         if ending {
-            dock.captures.remove(&contact);
             dock.physical_presses.remove(&contact);
             if source != PointerId::Mouse {
                 dock.hovered.remove(&contact);
@@ -2695,17 +2693,12 @@ impl<A: HostApp> Driver<A> {
                 {
                     dock.hovered.insert(contact, item);
                 }
-                if !outside_release
-                    && (matches!(phase, Mouse::Down(PointerButton::Primary))
-                        || capture.is_some() && !ending)
-                    && let Some(placement) = dock
-                        .presented
-                        .as_ref()
-                        .and_then(|frame| frame.surface.placement(item))
-                        .or(capture.map(|capture| capture.placement))
-                {
-                    dock.captures
-                        .insert(contact, PaneCapture { placement, local });
+                if !outside_release {
+                    let pressed = match phase {
+                        Mouse::Down(button) => Some(button),
+                        _ => None,
+                    };
+                    dock.update_pane_capture(contact, item, local, pressed);
                 }
                 self.apply_dock_outcome(event_loop, outcome);
                 if matches!(phase, Mouse::Down(_)) {
@@ -3189,6 +3182,7 @@ impl<A: HostApp> Driver<A> {
             Some(window.frame_input(ui, 0.0))
         };
         let sample = InputSample { event, origin };
+        let device = stamp.device().unwrap_or_default();
         #[cfg(feature = "devtools")]
         let visual_inspector = window.options.visual_inspector;
         let intercepted = prepare_native_input(
@@ -3204,11 +3198,12 @@ impl<A: HostApp> Driver<A> {
                 !matches!(stamp, InputStamp::Ime(ime) if !window.matches_ime_session(ime, ui))
             },
             |app, ui| {
-                let intercepted = app.intercept_input(surface, ui, &sample.event);
+                let intercepted =
+                    app.intercept_input_for_device(surface, ui, device, &sample.event);
                 #[cfg(feature = "devtools")]
                 let intercepted = intercepted
                     || ui
-                        .inspector_input(surface, app, visual_inspector, &sample.event)
+                        .inspector_input(surface, app, visual_inspector, device, &sample.event)
                         .unwrap_or_else(|error| {
                             app.on_error(id, &error.to_string());
                             true
@@ -3444,9 +3439,14 @@ impl<A: HostApp> Driver<A> {
         let captures: Vec<_> = dock
             .captures
             .iter()
-            .filter_map(|(&contact, capture)| {
-                (capture.placement.item == item)
-                    .then_some((contact, dock.physical_presses.get(&contact).copied()))
+            .filter(|(_, capture)| capture.pane.placement.item == item)
+            .map(|(&contact, capture)| {
+                let press = if capture.owns(PointerButton::Middle) {
+                    None
+                } else {
+                    dock.physical_presses.get(&contact).copied()
+                };
+                (contact, press)
             })
             .collect();
         let file_leave = dock
@@ -4026,6 +4026,7 @@ impl<A: HostApp> Driver<A> {
             }
             WindowEvent::CloseRequested => self.request_close(event_loop, id),
             WindowEvent::Focused(focused) => {
+                window.set_focused(focused);
                 if focused {
                     self.sync_environment(id, None, true);
                 }
@@ -4572,17 +4573,7 @@ impl<A: HostApp> Driver<A> {
                 }
                 dock.chrome.close_popup();
                 dock.popup_highlight = None;
-                dock.pending_focus = key.item();
-                dock.pending_reveal = key.item();
-                let target_surface = key.item().map(|item| dock.surface(item));
-                let effects = dock.dock.drain_effects();
-                self.run_dock_effects(event_loop, effects);
-                if let Some(surface) = target_surface {
-                    let previous = self.session.active_document_context();
-                    self.change_dock_focus(event_loop, Some(surface));
-                    self.publish_document_change(previous);
-                }
-                self.request_dock_redraw();
+                self.finish_dock_tab_activation(event_loop, key);
                 true
             }
             fret_core::KeyCode::Escape => {
@@ -4662,18 +4653,31 @@ impl<A: HostApp> Driver<A> {
         if let Some(strip) = frame.surface.strip(tabs_node) {
             dock.chrome.ensure_tab_visible(tabs_node, next_key, strip);
         }
-        dock.pending_focus = next_key.item();
-        dock.pending_reveal = next_key.item();
-        let target_surface = next_key.item().map(|item| dock.surface(item));
+        self.finish_dock_tab_activation(event_loop, next_key);
+        true
+    }
+
+    pub(super) fn finish_dock_tab_activation(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        key: dockspace::TabKey,
+    ) {
+        let dock = self.session.dock.as_mut().expect("docked window");
+        dock.pending_focus = key.item();
+        dock.pending_reveal = key.item();
         let effects = dock.dock.drain_effects();
         self.run_dock_effects(event_loop, effects);
-        if let Some(surface) = target_surface {
+        if let Some(surface) = self
+            .session
+            .dock
+            .as_ref()
+            .and_then(|dock| dock.presented_focus_request())
+        {
             let previous = self.session.active_document_context();
             self.change_dock_focus(event_loop, Some(surface));
             self.publish_document_change(previous);
         }
         self.request_dock_redraw();
-        true
     }
 
     pub(super) fn route_device_event(

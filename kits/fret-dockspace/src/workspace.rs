@@ -75,6 +75,9 @@ impl WorkspaceManager {
             dock.unzoom(surface)?;
             return Ok(None);
         }
+        if !dock.policy().allow_zoom {
+            return Err(DockError::PolicyRejected("zoom is disabled").into());
+        }
         if !loc.visible {
             dock.set_item_visibility(item, true)?;
         }

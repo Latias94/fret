@@ -15,7 +15,8 @@ pub mod surface;
 pub mod workspace;
 
 pub use input::{
-    DockInputController, DockInputOutcome, PaneCapture, PointerRoute, TabSpringLoad, activate_tab,
+    DockInputController, DockInputOutcome, DockPointerButton, PaneCapture, PointerRoute,
+    TabSpringLoad, activate_tab,
 };
 pub use measure::{StaticMetrics, TabLabelMeasurer, TabTextNodes};
 pub use paint::{DockPainter, paint_surface};

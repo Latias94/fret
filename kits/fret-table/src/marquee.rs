@@ -1,12 +1,14 @@
 use std::ops::Range;
 
-use fret_base::VirtualAxis;
 use fret_core::{
     SeatId,
     behaviors::{ItemEligibility, SelectionMode},
+    layout::Direction,
 };
 
-use crate::{CellKey, CellSelection, RowKey, Table, TableRowKey, TableWindow};
+use crate::{
+    CellKey, CellSelection, RowKey, Table, TableRowKey, TableWindow, columns::overlapping_bands,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarqueeTarget {
@@ -14,7 +16,7 @@ pub enum MarqueeTarget {
     Cells,
 }
 
-/// A scroll-independent rectangle in the table's complete logical content.
+/// A scroll-independent rectangle in the table's complete physical content.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableMarquee {
     pub target: MarqueeTarget,
@@ -30,6 +32,7 @@ pub(crate) struct MarqueeViewport {
     pub center_clip: Range<f64>,
     pub center_content: Range<f64>,
     pub sticky_inset: f64,
+    pub direction: Direction,
 }
 
 impl From<&TableWindow> for MarqueeViewport {
@@ -41,6 +44,7 @@ impl From<&TableWindow> for MarqueeViewport {
             center_clip: window.center_clip.clone(),
             center_content: window.center_content.clone(),
             sticky_inset: window.sticky_inset,
+            direction: window.direction,
         }
     }
 }
@@ -67,7 +71,15 @@ impl MarqueeViewport {
         } else if x >= clip.end && clip.end < self.size[0] {
             self.content_size[0] - self.size[0] + x
         } else {
-            (x + self.scroll[0]).clamp(self.center_content.start, self.center_content.end)
+            let offset = if self.direction.is_rtl() {
+                self.center_content.end
+                    - self.center_content.start
+                    - (clip.end - clip.start)
+                    - self.scroll[0]
+            } else {
+                self.scroll[0]
+            };
+            (x + offset).clamp(self.center_content.start, self.center_content.end)
         };
         [
             content_x.clamp(0.0, self.content_size[0]),
@@ -102,6 +114,9 @@ impl MarqueeViewport {
             edge(point[0], self.center_clip.clone()),
             edge(point[1], self.sticky_inset..self.size[1]),
         ];
+        if self.direction.is_rtl() {
+            direction[0] = -direction[0];
+        }
         let limit = self.scroll_limit();
         for axis in 0..2 {
             if (direction[axis] < 0.0 && self.scroll[axis] <= 0.0)
@@ -150,9 +165,10 @@ impl Table {
         }
         self.prepare_rows();
         self.update_row_axis();
-        let rows = overlapping(
+        let rows = overlapping_bands(
             self.row_axis.as_ref().expect("initialized row axis"),
             interval(marquee, 1),
+            0,
         );
         let keys = self.order.rows[rows]
             .iter()
@@ -172,10 +188,14 @@ impl Table {
                 self.row_selection_delta.clear();
             }
             MarqueeTarget::Cells => {
-                let columns = self.columns.overlapping(interval(marquee, 0));
+                let columns = self
+                    .columns
+                    .overlapping(interval(marquee, 0), self.direction);
                 self.cell_selection_keys.extend(keys.flat_map(|row| {
-                    self.columns
-                        .keys(columns.clone())
+                    columns
+                        .clone()
+                        .into_iter()
+                        .flat_map(|range| self.columns.keys(range))
                         .map(move |column| CellKey {
                             row: row.clone(),
                             column: column.clone(),
@@ -251,15 +271,4 @@ fn interval(marquee: TableMarquee, axis: usize) -> Range<f64> {
     } else {
         end
     }
-}
-
-fn overlapping(axis: &VirtualAxis, range: Range<f64>) -> Range<usize> {
-    let start = range.start.clamp(0.0, axis.total_size());
-    let end = range.end.clamp(0.0, axis.total_size());
-    if end <= start {
-        return 0..0;
-    }
-    let first = axis.lookup(start);
-    let last = axis.lookup(end);
-    first..(last + usize::from(axis.prefix(last) < end)).min(axis.band_count())
 }

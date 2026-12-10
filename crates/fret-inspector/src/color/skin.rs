@@ -106,6 +106,7 @@ pub struct ColorPickerParts {
     tracks: Vec<(Track, NodeId)>,
     plane_axes: [Option<NodeId>; 2],
     editors: Vec<TextPort>,
+    mode_buttons: Vec<(Command, NodeId)>,
 }
 
 impl ColorPickerParts {
@@ -193,6 +194,7 @@ impl ColorPickerParts {
         let mut tracks = Vec::new();
         let mut plane_axes = [None; 2];
         let mut editors: Vec<TextPort> = Vec::new();
+        let mut mode_buttons = Vec::new();
         let mut pending = tree.children(root).to_vec();
         while let Some(node) = pending.pop() {
             if !mount.is_live_node(node) || part_boundary(mount, node) {
@@ -204,6 +206,9 @@ impl ColorPickerParts {
             };
             if let Some(track) = Track::named(part) {
                 tracks.push((track, node));
+            }
+            if let Some(command) = Command::mode_button(part) {
+                mode_buttons.push((command, node));
             }
             if let Some(axis) = PlaneAxis::named(part)
                 && plane_axes[axis as usize].replace(node).is_some()
@@ -261,6 +266,7 @@ impl ColorPickerParts {
             tracks,
             plane_axes,
             editors,
+            mode_buttons,
         })
     }
 
@@ -518,7 +524,7 @@ impl ColorPickerController {
     pub fn detach(mut self, tree: &mut UiTree) -> ColorPicker {
         self.retire_input(tree);
         self.parts.keys(tree, false);
-        self.clear_numeric_semantics(tree, true);
+        self.clear_semantics(tree, true);
         self.picker
     }
 
@@ -541,6 +547,11 @@ impl ColorPickerController {
                 || self.parts.tracks.iter().any(|&(_, part)| part == node)
                 || self.parts.plane_axes.contains(&Some(node))
                 || self.parts.editors.iter().any(|part| part.node == node)
+                || self
+                    .parts
+                    .mode_buttons
+                    .iter()
+                    .any(|&(_, part)| part == node)
         };
         let changed = delta
             .sessions_reset
@@ -565,6 +576,7 @@ impl ColorPickerController {
                         Track::named(part).is_some()
                             || PlaneAxis::named(part).is_some()
                             || TextField::named(part).is_some()
+                            || Command::mode_button(part).is_some()
                     }) && self.parts.owns(tree, mount, node)
                 });
         if changed {
@@ -595,7 +607,7 @@ impl ColorPickerController {
         let parts = ColorPickerParts::resolve(tree, store, mount, root)?;
         self.retire_input(tree);
         self.parts.keys(tree, false);
-        self.clear_numeric_semantics(tree, true);
+        self.clear_semantics(tree, true);
         self.parts = parts;
         self.publish(tree, store)?;
         self.publish_swatches(store)?;
@@ -680,7 +692,7 @@ impl ColorPickerController {
             self.retire_input(tree);
             self.open = false;
             self.parts.keys(tree, false);
-            self.clear_numeric_semantics(tree, true);
+            self.clear_semantics(tree, true);
             self.events.push(ColorPickerEvent::Closed);
             self.publish(tree, store)?;
         }
@@ -767,13 +779,13 @@ impl ColorPickerController {
         Ok(true)
     }
 
-    /// Refreshes numeric semantics after a host change that did not borrow a mutable tree.
+    /// Refreshes numeric axes and mode button states from the current picker.
     pub fn sync_semantics(&self, tree: &mut UiTree) {
         if self.parts.tree != tree.id() {
             return;
         }
         if !self.open {
-            self.clear_numeric_semantics(tree, false);
+            self.clear_semantics(tree, false);
             return;
         }
         for &(track, node) in &self.parts.tracks {
@@ -803,9 +815,24 @@ impl ColorPickerController {
                 }),
             );
         }
+        for &(command, node) in &self.parts.mode_buttons {
+            let pressed = match command {
+                Command::Plane(plane) => plane == self.picker.plane(),
+                Command::Readout(readout) => readout == self.picker.readout(),
+                _ => continue,
+            };
+            tree.set_control_semantics(
+                node,
+                Some(ControlSemantics {
+                    role: SemanticsRole::Button,
+                    pressed: Some(pressed),
+                    ..Default::default()
+                }),
+            );
+        }
     }
 
-    fn clear_numeric_semantics(&self, tree: &mut UiTree, retire_axes: bool) {
+    fn clear_semantics(&self, tree: &mut UiTree, retire_axes: bool) {
         if self.parts.tree != tree.id() {
             return;
         }
@@ -820,6 +847,9 @@ impl ColorPickerController {
             if retire_axes {
                 let _ = tree.retire_occupant(node);
             }
+        }
+        for &(_, node) in &self.parts.mode_buttons {
+            tree.set_control_semantics(node, None);
         }
     }
 
@@ -1939,6 +1969,10 @@ enum Command {
 }
 
 impl Command {
+    fn mode_button(part: &str) -> Option<Self> {
+        Self::named(part).filter(|command| matches!(command, Self::Plane(_) | Self::Readout(_)))
+    }
+
     fn named(part: &str) -> Option<Self> {
         Some(match part {
             "sv-tab" => Self::Plane(ColorPlane::Sv),

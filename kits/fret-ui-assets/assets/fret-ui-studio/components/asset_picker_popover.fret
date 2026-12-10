@@ -125,9 +125,28 @@ export template AssetPickerPopover {
         box &asset_picker_anchor @part(anchor) {
             width: 100%
             slot trigger {
-                AssetReferenceField(label: label, reference: reference) {
-                    root { aria-expanded: open }
-                    on activate => emit self::open()
+                if (connected(open)) {
+                    AssetReferenceField(label: label, reference: reference) {
+                        root { aria-expanded: open }
+                        on activate => {
+                            if (open) {
+                                if (local_route(open)) {
+                                    set open = false
+                                } else {
+                                    emit write_intent(open, false)
+                                }
+                            } else {
+                                emit self::open()
+                            }
+                        }
+                    }
+                } else {
+                    AssetReferenceField(label: label, reference: reference) {
+                        root { aria-expanded: open }
+                        on activate => {
+                            if (!open) { emit self::open() }
+                        }
+                    }
                 }
             }
         }

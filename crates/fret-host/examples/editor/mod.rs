@@ -31,8 +31,8 @@ use fret_core::paint::{PaintOverlay, PaintOverlayContext};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{Blob, TextLayoutCache};
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
-    UiAction, UiCue, UiTree, UiValue,
+    ChangeSource, EditMode, EditPhase, InputDeviceId, InputEvent, InputResponse, NodeId, NodeKind,
+    NodeStyle, UiAction, UiCue, UiTree, UiValue,
 };
 use fret_data::asset::{
     AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
@@ -1066,6 +1066,16 @@ impl HostApp for Editor {
         ui: &mut HostedSurface,
         event: &InputEvent,
     ) -> bool {
+        self.intercept_input_for_device(id, ui, InputDeviceId::DEFAULT, event)
+    }
+
+    fn intercept_input_for_device(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        device: InputDeviceId,
+        event: &InputEvent,
+    ) -> bool {
         if id == PREVIEW {
             self.preview.capture_input(ui, event);
         }
@@ -1079,13 +1089,18 @@ impl HostApp for Editor {
                 &mut self.workspace.hierarchy.mount,
                 self.workspace.inspector.skin_mount(),
             ],
+            device,
             event,
         ))
         .unwrap_or(false)
         {
             return true;
         }
-        if let Some(target) = self.workspace.canvas.input(&mut ui.tree, ui.root, event) {
+        if let Some(target) = self
+            .workspace
+            .canvas
+            .input(&mut ui.tree, ui.root, device, event)
+        {
             self.workspace.diagnostics.record_input(
                 ui,
                 event,
