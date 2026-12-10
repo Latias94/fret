@@ -614,6 +614,13 @@ impl UiTree {
                 PlacementTarget::ViewportCenter => false,
                 PlacementTarget::ViewportTop(top) => !top.is_finite(),
                 PlacementTarget::Point(point) => point.iter().any(|value| !value.is_finite()),
+                PlacementTarget::Rect(rect) => {
+                    ![rect.x, rect.y, rect.width, rect.height]
+                        .into_iter()
+                        .all(f32::is_finite)
+                        || rect.width < 0.0
+                        || rect.height < 0.0
+                }
             })
             || layer.hide_when_detached
                 && Self::overlay_anchor(layer).is_some_and(|opener| !valid_anchor(opener))

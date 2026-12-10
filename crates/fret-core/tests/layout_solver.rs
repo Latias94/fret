@@ -896,6 +896,210 @@ fn anchored_portal_uses_all_eight_viewport_placements_and_hit_order() {
 }
 
 #[test]
+fn anchored_portal_has_twelve_logical_placements_in_both_direction_islands() {
+    use AnchorPlacement::*;
+    use PlacementSide::{Above, Below, Left, Right};
+    use fret_core::behaviors::PlacementAlign::{Center, End as AlignEnd, Start as AlignStart};
+
+    let cases = [
+        (
+            TopStart,
+            [87., 52.],
+            [103., 52.],
+            [Above, Above],
+            AlignStart,
+            "start",
+        ),
+        (
+            Top,
+            [92., 52.],
+            [98., 52.],
+            [Above, Above],
+            Center,
+            "center",
+        ),
+        (
+            TopEnd,
+            [97., 52.],
+            [93., 52.],
+            [Above, Above],
+            AlignEnd,
+            "end",
+        ),
+        (
+            BottomStart,
+            [87., 84.],
+            [103., 84.],
+            [Below, Below],
+            AlignStart,
+            "start",
+        ),
+        (
+            Bottom,
+            [92., 84.],
+            [98., 84.],
+            [Below, Below],
+            Center,
+            "center",
+        ),
+        (
+            BottomEnd,
+            [97., 84.],
+            [93., 84.],
+            [Below, Below],
+            AlignEnd,
+            "end",
+        ),
+        (
+            StartStart,
+            [67., 64.],
+            [123., 64.],
+            [Left, Right],
+            AlignStart,
+            "start",
+        ),
+        (
+            Start,
+            [67., 68.],
+            [123., 68.],
+            [Left, Right],
+            Center,
+            "center",
+        ),
+        (
+            StartEnd,
+            [67., 72.],
+            [123., 72.],
+            [Left, Right],
+            AlignEnd,
+            "end",
+        ),
+        (
+            EndStart,
+            [117., 64.],
+            [73., 64.],
+            [Right, Left],
+            AlignStart,
+            "start",
+        ),
+        (
+            End,
+            [117., 68.],
+            [73., 68.],
+            [Right, Left],
+            Center,
+            "center",
+        ),
+        (
+            EndEnd,
+            [117., 72.],
+            [73., 72.],
+            [Right, Left],
+            AlignEnd,
+            "end",
+        ),
+    ];
+    for (rtl, direction, popup_direction) in [
+        (false, LayoutDirection::Ltr, LayoutDirection::Rtl),
+        (true, LayoutDirection::Rtl, LayoutDirection::Ltr),
+    ] {
+        let (mut tree, surface, panel, anchor, overlay) = portal_fixture();
+        for (node, direction) in [(anchor, direction), (overlay, popup_direction)] {
+            tree.node_mut(node)
+                .unwrap()
+                .edit_style(|style| style.direction = direction)
+                .unwrap();
+        }
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+            .unwrap();
+        tree.open_portal_overlay(host, Layer::new(overlay, LayerKind::Persistent), None)
+            .unwrap();
+        for (logical, ltr, rtl_origin, sides, align, align_attr) in cases {
+            let [x, y] = if rtl { rtl_origin } else { ltr };
+            let side = sides[usize::from(rtl)];
+            let (physical_side, physical_align) = logical.resolve_side_align(rtl);
+            let expected_align = match (rtl, side, align) {
+                (true, Above | Below, AlignStart) => AlignEnd,
+                (true, Above | Below, AlignEnd) => AlignStart,
+                _ => align,
+            };
+            assert_eq!((physical_side, physical_align), (side, expected_align));
+            assert_eq!(
+                AnchorPlacement::from_side_align(side, expected_align, rtl),
+                logical
+            );
+            tree.set_anchor_placement(
+                overlay,
+                Some(AnchorPlacementSpec {
+                    target: anchor,
+                    placement: logical,
+                    offset: [-3., 4.],
+                    flip: false,
+                    clamp_to_viewport: false,
+                }),
+            )
+            .unwrap();
+            tree.layout(pass(200., 160.));
+            assert_eq!(
+                tree.visual_bounds(anchor),
+                Some(Rect::new(90., 60., 30., 20.))
+            );
+            let placed = tree.layer_placement(overlay).unwrap();
+            let surface_bounds = Rect::new(x, y, 20., 12.);
+            assert_eq!(placed.bounds, surface_bounds, "{logical:?} rtl={rtl}");
+            assert_eq!(placed.surface_bounds(), surface_bounds);
+            assert_eq!(placed.local_bounds(), Rect::new(x - 20., y - 10., 20., 12.));
+            assert_eq!(tree.visual_bounds(overlay), Some(surface_bounds));
+            assert_eq!((placed.side, placed.align), (side, align));
+            assert_eq!(
+                tree.state_attr(overlay, "data-side"),
+                Some(match side {
+                    Above => "top",
+                    Below => "bottom",
+                    Left => "left",
+                    Right => "right",
+                })
+            );
+            assert_eq!(tree.state_attr(overlay, "data-align"), Some(align_attr));
+            assert_eq!(tree.hit_test(surface, [x + 2., y + 2.]), Some(overlay));
+        }
+    }
+}
+
+#[test]
+fn virtual_caret_layers_use_popup_direction_without_a_live_anchor() {
+    use fret_core::behaviors::{Placement, PlacementAlign, PlacementTarget};
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let caret = Rect::new(110., 52., 0., 12.);
+    let popup = tree.spawn(
+        NodeKind::Box,
+        fixed(20., 12.).with(|style| style.direction = LayoutDirection::Rtl),
+    );
+    tree.open_layer(
+        surface,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::Rect(caret));
+            layer.placement = Some(Placement::default());
+        }),
+    )
+    .unwrap();
+    tree.layout(pass(200., 160.));
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(placed.target, PlacementTarget::Rect(caret));
+    assert_eq!(placed.bounds, Rect::new(90., 64., 20., 12.));
+    assert_eq!(placed.anchor_point, [110., 64.]);
+    assert_eq!(placed.arrow.unwrap().offset, 20.);
+    assert_eq!(
+        (placed.side, placed.align),
+        (PlacementSide::Below, PlacementAlign::Start)
+    );
+    assert_eq!(tree.state_attr(popup, "data-align"), Some("start"));
+    assert_eq!(tree.hit_test(surface, [100., 70.]), Some(popup));
+}
+
+#[test]
 fn portal_mirrors_logical_alignment_and_flips_or_clamps_once() {
     use AnchorPlacement::*;
     let (mut tree, surface, panel, anchor, overlay) = portal_fixture();
@@ -1127,6 +1331,129 @@ fn projective_portal_clamp_contains_the_reprojected_overlay() {
         );
     }
     assert_eq!(tree.hit_test(surface, [160., 48.]), Some(overlay));
+}
+
+#[test]
+fn rotated_perspective_portal_clamps_to_a_feasible_origin_and_keeps_its_local_pivot() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let panel = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(125.)), Fixed(Px(100.))),
+    );
+    let angle = std::f32::consts::FRAC_PI_3;
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            origin: [0.; 2],
+            translate: [100., 0.],
+            rotation: std::f32::consts::FRAC_PI_2,
+            scale: [angle.cos().recip(), 1.],
+            rotate_x: angle,
+            perspective: 200. * angle.tan(),
+            ..Default::default()
+        })
+        .unwrap();
+    let anchor = child(
+        &mut tree,
+        surface,
+        fixed(8., 10.).with(|style| {
+            style.offset_x = Some(Px(36.));
+            style.offset_y = Some(Px(110.));
+        }),
+    );
+    let overlay = child(
+        &mut tree,
+        panel,
+        fixed(20., 12.).with(|style| style.background = Color::WHITE),
+    );
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+        .unwrap();
+    let spec = AnchorPlacementSpec {
+        target: anchor,
+        placement: AnchorPlacement::BottomStart,
+        offset: [0.; 2],
+        flip: false,
+        clamp_to_viewport: false,
+    };
+    tree.open_portal_overlay(host, Layer::new(overlay, LayerKind::Persistent), Some(spec))
+        .unwrap();
+    tree.layout(pass(200., 160.));
+    let close = |actual: f32, expected: f32| {
+        assert!((actual - expected).abs() < 0.002, "{actual} != {expected}")
+    };
+    let panel_world = tree.world_homography(panel).unwrap();
+    for [u, v] in [[0., 0.], [65., 70.], [75., 70.], [85., 82.]] {
+        let [x, y] = panel_world.point([u, v]).unwrap();
+        close(x, (100. - v) / (1. - u / 200.));
+        close(y, u / (1. - u / 200.));
+    }
+    let before = tree.layer_placement(overlay).unwrap();
+    close(before.local_bounds().x, 75.);
+    close(before.local_bounds().y, 70.);
+    assert!(before.overflowed_viewport());
+
+    tree.set_anchor_placement(
+        overlay,
+        Some(AnchorPlacementSpec {
+            clamp_to_viewport: true,
+            ..spec
+        }),
+    )
+    .unwrap();
+    tree.layout(pass(200., 160.));
+    let placed = tree.layer_placement(overlay).unwrap();
+    let local = placed.local_bounds();
+    close(local.x, 160. / 1.8 - 20.);
+    close(local.y, 70.);
+    assert_eq!((local.width, local.height), (20., 12.));
+    assert_eq!(placed.available_size, [200., 40.]);
+    assert_eq!(placed.bounds, placed.surface_bounds());
+    assert!(!placed.overflowed_viewport());
+    let world = tree.world_homography(overlay).unwrap();
+    for point in [[0., 0.], [20., 0.], [20., 12.], [0., 12.]] {
+        let [x, y] = world.point(point).unwrap();
+        assert!(
+            (0. ..=200.).contains(&x) && (0. ..=160.002).contains(&y),
+            "{point:?} -> {x}, {y}"
+        );
+        assert!(placed.surface_bounds().contains(x, y) || (y - 160.).abs() < 0.002);
+    }
+    let hit = world.point([10., 6.]).unwrap();
+    assert_eq!(tree.hit_test(surface, hit), Some(overlay));
+    assert_eq!(tree.state_attr(overlay, "data-side"), Some("bottom"));
+    assert_eq!(tree.state_attr(overlay, "data-align"), Some("start"));
+    let arrow = placed.arrow.unwrap();
+    assert_eq!(arrow.edge, PlacementSide::Left);
+    assert!((0. ..12.).contains(&arrow.offset));
+    assert_eq!(placed.transform_origin(), [0., arrow.offset / 12.]);
+    let pivot = [0., arrow.offset];
+    let [pivot_x, pivot_y] = world.point(pivot).unwrap();
+    close(pivot_x, 40.);
+    tree.node_mut(overlay)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [0.5; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    let [scaled_x, scaled_y] = tree
+        .world_homography(overlay)
+        .unwrap()
+        .point(pivot)
+        .unwrap();
+    close(scaled_x, pivot_x);
+    close(scaled_y, pivot_y);
+    tree.set_transform_origin_explicit(overlay, true).unwrap();
+    let [center_x, center_y] = tree
+        .world_homography(overlay)
+        .unwrap()
+        .point([10., 6.])
+        .unwrap();
+    close(center_x, hit[0]);
+    close(center_y, hit[1]);
 }
 
 #[test]

@@ -10,6 +10,7 @@ pub mod selection;
 pub mod tooltip;
 pub mod wake;
 
+pub use crate::layout::{AnchorPlacement, AnchorPlacementSpec};
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
     TransactionTargetStatus, WriterAuthority,
@@ -30,10 +31,11 @@ pub use motion::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use placement::LayerFit;
-pub(crate) use placement::PlacementConstraints;
 pub use placement::{
-    PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide, PlacementSize,
-    PlacementTarget, compute_placement,
+    FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacedLayer, Placement,
+    PlacementAdjustments, PlacementAlign, PlacementConfigError, PlacementConstraints,
+    PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
+    PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
 };
 pub use scope::{
     FocusScopeBranch, InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId,

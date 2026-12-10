@@ -1,12 +1,21 @@
+mod geometry;
+mod pipeline;
+
 use bitflags::bitflags;
 use fret_render::Rect;
 
-use super::{Layer, axis_overflow, finite, rect_axes};
+use super::Layer;
 use crate::{
     AttrChannel, DirtyFlags, NodeId, PseudoState, UiTree,
     layout::{AnchorGeometry, ArrowLayout},
     tree::LayerProjection,
 };
+
+pub use geometry::{
+    FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacementOutcome, PlacementStatus,
+    PlacementVisibility,
+};
+pub use pipeline::{FallbackStrategy, PlacementConfigError, PlacementPipeline, PlacementStep};
 
 /// Reference geometry used to place an independently presented layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +28,8 @@ pub enum PlacementTarget {
     ViewportTop(f32),
     /// Surface-local logical coordinates. Inline alignment follows the placed node's direction.
     Point([f32; 2]),
+    /// Virtual reference in placement coordinates, including zero-area points and carets.
+    Rect(Rect),
 }
 
 bitflags! {
@@ -64,35 +75,37 @@ pub struct PlacedLayer {
     pub anchor_point: [f32; 2],
     /// Resolved side after applying overflow adjustments.
     pub side: PlacementSide,
-    /// Resolved alignment along the attachment edge.
+    /// Resolved logical alignment along the attachment edge.
     pub align: PlacementAlign,
     /// Arrow geometry when there is an anchor edge to point toward.
     pub arrow: Option<ArrowLayout>,
     /// Available width and height in logical pixels after accounting for the resolved side,
     /// viewport margin, and anchor gap.
     pub available_size: [f32; 2],
-    /// The placed border box before visual motion and transforms.
+    /// The placed border box in the entry point's placement space, before popup motion.
+    /// Retained panel layers use panel-local coordinates. Declarative portals use surface coordinates.
     pub bounds: Rect,
+    local_bounds: Rect,
+    surface_bounds: Rect,
+    visibility: PlacementVisibility,
+    overflowed_viewport: bool,
+    fit_status: FitStatus,
+    transform_origin: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerFit {
-    surface: NodeId,
-    target: PlacementTarget,
-    anchor: Rect,
-    viewport: Rect,
-    rule: Placement,
-    side: PlacementSide,
-    anchored: bool,
-    rtl_alignment: bool,
-    available_size: [f32; 2],
+    plan: FitPlan,
     pub(crate) constraints: PlacementConstraints,
 }
 
+/// Border-box constraints in the popup's local layout units.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PlacementConstraints {
-    pub(crate) max: [Option<f32>; 2],
-    pub(crate) width: Option<f32>,
+pub struct PlacementConstraints {
+    /// Maximum width and height, when constrained.
+    pub max: [Option<f32>; 2],
+    /// Width requested by matching or raising the intrinsic width to the reference width.
+    pub width: Option<f32>,
 }
 
 impl PlacementConstraints {
@@ -167,7 +180,7 @@ impl PlacementAlign {
         }
     }
 
-    fn mirrored(self) -> Self {
+    pub(crate) fn mirrored(self) -> Self {
         match self {
             Self::Start => Self::End,
             Self::Center => Self::Center,
@@ -231,26 +244,9 @@ impl Default for Placement {
 }
 
 impl Placement {
-    fn inner_view(self, viewport: Rect) -> [[f32; 2]; 2] {
-        rect_axes(viewport).map(|[start, extent]| {
-            let extent = finite(extent).max(0.0);
-            let margin = finite(self.margin).clamp(0.0, extent * 0.5);
-            [finite(start) + margin, extent - 2.0 * margin]
-        })
-    }
-
     /// Returns the maximum width and height for an intrinsic popup in this viewport.
     pub fn max_size(self, viewport: Rect) -> [Option<f32>; 2] {
-        let view = self.inner_view(viewport);
-        let resize = [
-            PlacementAdjustments::RESIZE_X,
-            PlacementAdjustments::RESIZE_Y,
-        ];
-        std::array::from_fn(|axis| {
-            self.adjustments
-                .contains(resize[axis])
-                .then_some(view[axis][1])
-        })
+        geometry::legacy_max_size(self.adjustments, viewport, self.margin)
     }
 }
 
@@ -261,67 +257,21 @@ pub fn compute_placement(
     viewport: Rect,
     placement: Placement,
 ) -> (Rect, PlacementSide) {
-    let max_size = placement.max_size(viewport);
-    let size = std::array::from_fn(|axis| {
-        finite(size[axis])
-            .max(0.0)
-            .min(max_size[axis].unwrap_or(f32::MAX))
-    });
-    let (bounds, side, _) = resolve_placement(anchor, size, viewport, placement);
-    (bounds, side)
-}
-
-fn resolve_placement(
-    anchor: Rect,
-    size: [f32; 2],
-    viewport: Rect,
-    placement: Placement,
-) -> (Rect, PlacementSide, PlacementAlign) {
-    use PlacementAdjustments as A;
-    let axis = placement.side.axis();
-    let cross = 1 - axis;
-    let anchor = rect_axes(anchor).map(|[start, extent]| [finite(start), finite(extent).max(0.0)]);
-    let view = placement.inner_view(viewport);
-    let [start, extent] = anchor[axis];
-    let gap = finite(placement.gap);
-    let (near, far) = (start - size[axis] - gap, start + extent + gap);
-    let (mut at, other) = if placement.side.before() {
-        (near, far)
-    } else {
-        (far, near)
-    };
-    let (mut side, flags) = (placement.side, placement.adjustments);
-    let overflow = |i, start| {
-        axis_overflow(view[i], [start, size[i]])
-            .into_iter()
-            .sum::<f32>()
-    };
-    let flip = [A::FLIP_X, A::FLIP_Y];
-    if flags.contains(flip[axis]) && overflow(axis, other) < overflow(axis, at) {
-        (at, side) = (other, side.opposite());
-    }
-    let [start, extent] = anchor[cross];
-    let excess = extent - size[cross];
-    let mut align = placement.align;
-    let mut across = start + excess * align.fraction();
-    if flags.contains(flip[cross]) && align != PlacementAlign::Center {
-        let mirrored = start + excess * align.mirrored().fraction();
-        if overflow(cross, mirrored) < overflow(cross, across) {
-            across = mirrored;
-            align = align.mirrored();
-        }
-    }
-    let slide = [A::SLIDE_X, A::SLIDE_Y];
-    let [x, y] = std::array::from_fn(|i| {
-        let wanted = if i == axis { at } else { across };
-        let [lo, span] = view[i];
-        if flags.contains(slide[i]) {
-            wanted.clamp(lo, lo + (span - size[i]).max(0.0))
-        } else {
-            wanted
-        }
-    });
-    (Rect::new(x, y, size[0], size[1]), side, align)
+    let pipeline =
+        PlacementPipeline::from_legacy_placement(placement, PlacementSize::empty(), false);
+    let input = GeometryInput::new(
+        NodeId::default(),
+        PlacementTarget::Rect(anchor),
+        viewport,
+        size,
+    );
+    let plan = FloatingEngine::resolve(input, &pipeline);
+    let size = geometry::cap_size(size, plan.constraints().max);
+    FloatingEngine::finish(&plan, size)
+        .placed()
+        .map_or((Rect::default(), placement.side), |placed| {
+            (placed.bounds, placed.side)
+        })
 }
 
 impl UiTree {
@@ -385,14 +335,22 @@ impl UiTree {
                 natural,
                 point_rtl,
                 anchor.map(|(bounds, rtl)| AnchorGeometry::new(bounds, None, rtl)),
-            );
+            )
+            .map(|mut fit| {
+                fit.plan.set_surface_projection(
+                    self.portal_parent(root)
+                        .and_then(|panel| self.world_homography(panel)),
+                    self.placement_viewport(entry.surface),
+                );
+                fit
+            });
         }
         let viewport = self.placement_viewport(entry.surface)?;
         let viewport = match self.layer_mount(root) {
             Some(owner) => viewport.intersection(self.mount_interaction_bounds(owner)?)?,
             None => viewport,
         };
-        LayerFit::resolve(
+        let mut fit = LayerFit::resolve(
             entry.surface,
             entry.layer,
             viewport,
@@ -402,14 +360,18 @@ impl UiTree {
                 self.anchor_presents_on(entry.surface, anchor)
                     .then_some(())?;
                 let bounds = self.visual_bounds(anchor)?;
-                let visible = self.visible_anchor_rect(anchor, self.bounds(anchor)?, viewport);
+                let layout = self.bounds(anchor)?;
+                let visible = self.visible_anchor_rect(anchor, layout, viewport);
                 Some(AnchorGeometry::new(
                     bounds,
                     visible,
                     self.layout.direction(anchor).is_rtl(),
                 ))
             },
-        )
+        )?;
+        fit.plan
+            .set_surface_projection(None, self.placement_viewport(entry.surface));
+        Some(fit)
     }
 
     pub(crate) fn layer_needs_fit(&self, root: NodeId, constraints: PlacementConstraints) -> bool {
@@ -428,8 +390,13 @@ impl UiTree {
             return false;
         };
         entry.constraints = Some(fit.constraints);
-        let placed = fit.place([bounds.width, bounds.height]);
-        self.publish_overlay_placement(root, placed, placed.projection(bounds))
+        let outcome = fit.place([bounds.width, bounds.height]);
+        if let Some(placed) = outcome.placed() {
+            self.publish_overlay_placement(root, placed, placed.projection(bounds))
+        } else {
+            self.clear_overlay_placement(root);
+            false
+        }
     }
 
     pub(crate) fn publish_overlay_placement(
@@ -520,173 +487,72 @@ impl LayerFit {
         point_rtl: bool,
         anchor: Option<AnchorGeometry>,
     ) -> Option<Self> {
-        let (target, mut rule) = layer.position()?;
-        let anchored = anchor.is_some();
-        let rtl_alignment = rule.side.axis() == 1
-            && anchor.as_ref().map_or_else(
-                || matches!(target, PlacementTarget::Point(_)) && point_rtl,
-                |anchor| anchor.rtl,
-            );
-        if rtl_alignment {
-            rule.align = rule.align.mirrored();
+        let (target, rule) = layer.position()?;
+        if anchor.is_none() && matches!(target, PlacementTarget::Anchor(_)) {
+            return None;
         }
-        let anchor_width = anchor.as_ref().map(|anchor| anchor.unclipped_width);
-        let anchor = match (anchor, target) {
-            (Some(anchor), _) => anchor.bounds,
-            (None, PlacementTarget::Anchor(_)) => return None,
-            (None, PlacementTarget::Point([x, y])) => Rect::new(x, y, 0.0, 0.0),
-            (None, PlacementTarget::ViewportCenter) => Rect::new(
-                viewport.x + viewport.width * 0.5,
-                viewport.y + viewport.height * 0.5,
-                0.0,
-                0.0,
-            ),
-            (None, PlacementTarget::ViewportTop(top)) => Rect::new(
-                viewport.x + viewport.width * 0.5,
-                viewport.y + top,
-                0.0,
-                0.0,
-            ),
-        };
-        let side = if matches!(
-            target,
-            PlacementTarget::ViewportCenter | PlacementTarget::ViewportTop(_)
-        ) {
-            PlacementSide::Below
+        let mut input = GeometryInput::new(surface, target, viewport, natural);
+        if let Some(anchor) = &anchor {
+            input.reference = Some(anchor.bounds);
+            input.reference_layout_width = Some(anchor.unclipped_width);
+            input.rtl = anchor.rtl;
         } else {
-            compute_placement(anchor, natural, viewport, rule).1
-        };
-        let inner = rule.inner_view(viewport);
-        let main = side.axis();
-        let cross = 1 - main;
-        let [start, span] = inner[main];
-        let [anchor_start, anchor_span] = rect_axes(anchor)[main];
-        let available_main = match target {
-            PlacementTarget::ViewportCenter => span,
-            PlacementTarget::ViewportTop(_) => start + span - anchor_start.max(start),
-            _ if side.before() => anchor_start - start - finite(rule.gap),
-            _ => start + span - anchor_start - anchor_span - finite(rule.gap),
-        };
-        let mut available_size = inner.map(|axis| axis[1]);
-        available_size[main] = available_main.clamp(0.0, span);
-        let mut constraints = PlacementConstraints::base(rule, viewport);
-        let size = layer.placement_size;
-        if size.contains(PlacementSize::FIT_AVAILABLE_MAIN) {
-            constraints.max[main] = Some(available_size[main]);
+            input.rtl =
+                matches!(target, PlacementTarget::Rect(_) | PlacementTarget::Point(_)) && point_rtl;
         }
-        if size.contains(PlacementSize::FIT_AVAILABLE_CROSS) {
-            constraints.max[cross] = Some(available_size[cross]);
-        }
-        if let Some(width) = anchor_width
-            && (size.contains(PlacementSize::MATCH_ANCHOR_WIDTH)
-                || size.contains(PlacementSize::MIN_ANCHOR_WIDTH) && natural[0] < width)
-        {
-            constraints.width = Some(width.min(constraints.max[0].unwrap_or(f32::MAX)));
-        }
+        let anchored = anchor.is_some() || matches!(target, PlacementTarget::Rect(_));
+        let pipeline =
+            PlacementPipeline::from_legacy_placement(rule, layer.placement_size, anchored);
+        let plan = FloatingEngine::resolve(input, &pipeline);
         Some(Self {
-            surface,
-            target,
-            anchor,
-            viewport,
-            rule,
-            side,
-            anchored,
-            rtl_alignment,
-            available_size,
-            constraints,
+            constraints: plan.constraints(),
+            plan,
         })
     }
 
-    pub(crate) fn place(self, size: [f32; 2]) -> PlacedLayer {
-        let size = size.map(|extent| finite(extent).max(0.0));
-        let main = self.side.axis();
-        let cross = 1 - main;
-        let mut rule = self.rule;
-        let (bounds, align) = match self.target {
-            PlacementTarget::Anchor(_) | PlacementTarget::Point(_) => {
-                rule.side = self.side;
-                rule.adjustments
-                    .remove([PlacementAdjustments::FLIP_X, PlacementAdjustments::FLIP_Y][main]);
-                let (bounds, _, align) = resolve_placement(self.anchor, size, self.viewport, rule);
-                (bounds, align)
-            }
-            PlacementTarget::ViewportCenter | PlacementTarget::ViewportTop(_) => {
-                let [x, y] = [self.anchor.x, self.anchor.y];
-                let top = if matches!(self.target, PlacementTarget::ViewportCenter) {
-                    y - size[1] * 0.5
-                } else {
-                    y
-                };
-                let view = rule.inner_view(self.viewport);
-                let wanted = [x - size[0] * 0.5, top];
-                let [x, y] = std::array::from_fn(|axis| {
-                    let [start, span] = view[axis];
-                    wanted[axis].clamp(start, start + (span - size[axis]).max(0.0))
-                });
-                (Rect::new(x, y, size[0], size[1]), PlacementAlign::Center)
-            }
-        };
-        let axes = rect_axes(self.anchor);
-        let mut anchor_point = [self.anchor.x, self.anchor.y];
-        let arrow = self.anchored.then(|| {
-            if !self.side.before() {
-                anchor_point[main] += axes[main][1];
-            }
-            let [start, span] = axes[cross];
-            anchor_point[cross] += span * align.fraction();
-            let [popup_start, popup_span] = rect_axes(bounds)[cross];
-            let offset = (start + span * 0.5 - popup_start).clamp(0.0, popup_span);
-            ArrowLayout {
-                offset,
-                edge: self.side.opposite(),
-            }
-        });
-        PlacedLayer {
-            surface: self.surface,
-            target: self.target,
-            anchor_point,
-            side: self.side,
-            align: if self.rtl_alignment {
-                align.mirrored()
-            } else {
-                align
-            },
-            arrow,
-            available_size: self.available_size,
-            bounds,
-        }
+    pub(crate) fn place(self, size: [f32; 2]) -> PlacementOutcome {
+        FloatingEngine::finish(&self.plan, size)
     }
 }
 
 impl PlacedLayer {
-    pub(crate) fn projection(self, layout: Rect) -> LayerProjection {
-        LayerProjection {
-            offset: [self.bounds.x - layout.x, self.bounds.y - layout.y],
-            origin: self.transform_origin(),
-        }
+    /// Placed border box in the popup's local positioning plane.
+    pub fn local_bounds(self) -> Rect {
+        self.local_bounds
     }
 
-    fn transform_origin(self) -> [f32; 2] {
-        let axes = rect_axes(self.bounds);
-        let offset = if let Some(arrow) = self.arrow {
-            let axis = arrow.edge.axis();
-            let mut point = [arrow.offset; 2];
-            point[axis] = if arrow.edge.before() {
-                0.0
-            } else {
-                axes[axis][1]
-            };
-            point
-        } else {
-            std::array::from_fn(|axis| self.anchor_point[axis] - axes[axis][0])
-        };
-        std::array::from_fn(|axis| {
-            let extent = axes[axis][1];
-            if extent > 0.0 {
-                finite(offset[axis] / extent).clamp(0.0, 1.0)
-            } else {
-                0.5
-            }
-        })
+    /// Placed border box projected onto the surface, before the popup's own visual effects.
+    pub fn surface_bounds(self) -> Rect {
+        self.surface_bounds
+    }
+
+    /// Visibility against the reference clip, independent of surface viewport overflow.
+    pub fn visibility(self) -> PlacementVisibility {
+        self.visibility
+    }
+
+    /// Whether any part of the placed box exceeds the final surface viewport.
+    pub fn overflowed_viewport(self) -> bool {
+        self.overflowed_viewport
+    }
+
+    /// Whether local sizing constraints could be applied.
+    pub fn fit_status(self) -> FitStatus {
+        self.fit_status
+    }
+
+    /// Automatic animation pivot as fractions of the final local border box.
+    pub fn transform_origin(self) -> [f32; 2] {
+        self.transform_origin
+    }
+
+    pub(crate) fn projection(self, layout: Rect) -> LayerProjection {
+        LayerProjection {
+            offset: [
+                geometry::saturated(self.local_bounds.x - layout.x),
+                geometry::saturated(self.local_bounds.y - layout.y),
+            ],
+            origin: self.transform_origin(),
+        }
     }
 }
