@@ -23,7 +23,7 @@ GPU pass and presentation run outside this measurement.
 
 ### 3D and GPU studio workbench
 
-`@fret-ui/studio` supplies the dense `.fret` skin for `editor`. The example wires a live external
+Studio supplies the dense `.fret` skin for `editor`. The example wires a live external
 GPU texture into the viewport and uses the modular workbench APIs for everyday editing tasks.
 [Editor layout](../examples/editor.fret) | [Studio registry](../registries/fret-ui-studio)
 
@@ -34,8 +34,8 @@ GPU texture into the viewport and uses the modular workbench APIs for everyday e
 - `fret-inspector` provides reflected multi-select scrubbing, HDR/OKHSL color picking, four
   keyframe states and transaction-based Undo.
 - `fret-canvas` backs the live 1D curve editor and multi-stop gradient ramp.
-- `fret-devtools` offers Elements, Cascade, Store, Events and Perf tabs. Closing it removes its
-  observer and stops frame sampling.
+- `fret-devtools` inspects elements, styling, store values, events, and performance. Closing it
+  removes its observer and stops frame sampling.
 
 On Apple M4, the offscreen scene measured **4.3 ms p95** through CPU submission and GPU
 completion, under the **8.33 ms** frame budget at 120 Hz. The workbench peaked at **25 renderer
@@ -53,19 +53,27 @@ at 1280 × 760, with 16 warmup frames and 120 timed samples. It reports the scen
 | `bevy_ui` | Retained ECS UI integrated with Bevy's app and render systems. |
 | `gpui` and `iced` | General desktop UI. Their standard application APIs manage native windows and event dispatch. |
 
-Fret combines direct pass integration with a persistent structure-of-arrays `UiTree` and authored
-UI data. `NodeId`s and layout caches survive between frames. Interned `DataStore` paths feed a
-static expression DAG, and interactions emit serializable `UiAction`s. Zero-recompile hot reload
-reconciles keyed nodes in place and can preserve focus, scroll and drafts. The host supplies the
-source bytes and controls when to reload. The offscreen live HUD check reports save-to-commit
-and save-to-GPU-submit timings separately. It enforces a 16 ms save-to-submit budget for
-blueprint, theme, atlas, and instance color changes and measures shader recompilation separately.
+Frozen `@fret(1)` ties the source revision to a lossless `fret-syntax` tree.
+`fret-compiler` checks the manifest, typed host interfaces, skins, and bindings.
+The resulting `.fretb` and `.fretpak` enter the mount pipeline through the
+zero-`unsafe` `fret-loader` verifier. `fret-data` owns binding settlement and
+reconciliation. The cutover plan tracks integration with the shipped examples
+and tools. [Architecture](architecture.md#frame-pipeline) | [Cutover plan](plans/23-fret-v1-cutover.md)
+
+`NodeId`s and layout caches survive between frames in the retained
+structure-of-arrays `UiTree`. `DataStore` values feed dependency-directed
+expressions, and interactions emit typed actions. Authored UI can change
+without rebuilding the host while the host schema stays compatible. Keyed
+reload reconciles live nodes in place and preserves compatible focus, scroll,
+and drafts. The offscreen live HUD check has a 16 ms save-to-submit budget
+for layout, theme, atlas, and instance color changes. It measures
+save-to-commit and shader recompilation separately.
 [Hot-reload ADR](adr/0005-keyed-reconciliation.md) |
 [Live HUD reload checks](../examples/README.md#live-hud-and-visual-ui-inspector)
 
 Fret's stateful fuzzer and property tests share an operation model for host receipts, reloads,
 virtualized rows, and input. After each operation the harness compares retained layout against a
-clean-cache Taffy pass and replays emitted updates into an AccessKit consumer. CI compares exact
+clean-cache layout pass inside `fret-core` and replays emitted updates into an AccessKit consumer. CI compares exact
 CPU pixels across its OS matrix and runs GPU pixel and CPU/GPU parity checks on macOS with scene
 tolerances and adapter metadata. A pixel mismatch saves `expected.png`, `actual.png`, `diff.png`,
 and a side-by-side `report.html`. A missing or unreadable baseline saves `actual.png` and an
@@ -74,38 +82,36 @@ HTML error report.
 
 ### When to pick something else
 
-Architecture has no free lunch. Every core advantage above comes with a deliberate trade-off:
-
-- **Ad-hoc debug panels and throwaway internal tools**: If you want ten lines of Rust reading and
-  mutating `&mut state` directly with zero data-projection boilerplate, `egui` is a better fit.
-- **Single-language pure-Rust refactoring.** The `.fret` and Rust boundary supports live skinning
-  and sandboxed mods. Projecting Rust values into `UiValue` and generated `fret-bindgen` handles
-  adds a step to host refactors. A code-driven Rust UI fits projects that want a single language.
-- **Web-ecosystem SaaS desktop apps**: Teams centered on browser APIs, arbitrary CSS descendant
-  selectors (`:has()`, `::before`), or existing web component ecosystems should stay on their web
-  stack rather than adopting Fret's `O(1)` single-node selector model.
+- **Ad hoc debug panels.** A panel built around direct access to `&mut state`
+  fits an immediate-mode toolkit such as `egui`.
+- **Single-language projects.** Live skinning and sandboxed Mods depend on an
+  explicit host schema. Choose a code-driven UI if your refactoring workflow
+  depends on keeping view and domain types in one Rust compilation unit.
+- **Browser-first applications.** A web stack fits products whose UI depends on
+  the browser DOM and existing web components.
 
 ### Where frame work goes
 
 | Stage | What Fret reuses |
 | --- | --- |
-| Bindings | Value-indexed selector buckets find subscribers in `O(1)` and fan out to the `k` matching targets. Derived expressions use equality cutoff. |
-| Layout and text | Per-node Taffy caches and containment bound layout invalidation. Parley's measurement and shaping paths have separate caches. |
+| Bindings | Changed values notify subscribed expressions. Unchanged derived values end propagation. |
+| Styling | Pure-static `skin` resolves each `when` predicate against one node in `O(1)`. Lexical `@theme` keeps scope state outside node storage. |
+| Layout and text | `fret-core` encapsulates Taffy and caches retained layout. Parley measurement and shaping have separate caches. |
 | Virtualization | `VirtualRowPool` recycles retained rows around the visible window. `VirtualAxis` supports variable-height offsets. |
 | Extraction | A reusable `DrawList` and `PaintCache` retain storage. B1 and B3 report zero Rust allocations in their warmed paths. |
-| GPU recording | Overlap-aware batching preserves visual order. Quads and glyphs use per-instance clipping, and `fret-wgpu` uses at most five built-in WGSL files. |
+| GPU recording | Overlap-aware batching preserves visual order. Compact quad indices address themed gradient and image records in the `PaintPayloadBuffer` SSBO. |
 
 The Apple M4 workload results include a **0.731 ms p95** B1 local update through GPU staging
 with two draws and a **0.246 ms p95** B3 selection update through CPU extraction. B4 includes
 completion of a Fret offscreen GPU frame. Peer timings cover different phases, as documented
 in the results. [B1–B7 timings and phase boundaries](../benches/fret-bench/RESULTS.md)
 
-## Native desktop with `@fret-ui/app`
+## Native desktop with `@fret_ui/app`
 
 App is the same engine's native desktop layer for launchers, settings and account dialogs, crash
 reporters, and lightweight companion utilities. It supplies themed `.fret` controls and can
-share a window and color scheme with Studio while keeping its own spacing and typography.
-Teams building SaaS desktop apps around browser widgets can use their existing web stack.
+share a window and host color preference with Studio while keeping separate lexical theme
+scopes for spacing and typography.
 [App registry](../registries/fret-ui-app) | [App and Studio coexistence fixture](../registries/coexistence.fret)
 
 Optional `fret-cpu` rasterizes the same `DrawList` into caller-owned pixel buffers without a

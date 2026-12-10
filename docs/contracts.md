@@ -1,184 +1,470 @@
 # Core Contracts
 
-These contracts define what the host can observe when Fret admits, mounts, updates and presents UI.
+These contracts describe the behavior visible to a host that compiles, verifies,
+mounts, updates, and presents Fret UI. The source and package contracts follow
+frozen `@fret(1)`. The compiler and loader APIs are available. The plan records
+which mount and tooling paths have adopted those APIs.
+[Language specification](fret-language-spec.md) | [Package and binary ABI](fret-pkg-abi-spec.md) | [Cutover plan](plans/23-fret-v1-cutover.md)
 
 ## Contract 1: `DrawList` & Hostless `wgpu` Rendering (`fret-render` + `fret-wgpu`)
 
-See [ADR-0021](./adr/0021-shared-drawlist.md) and [ADR-0022](./adr/0022-caller-owned-gpu-pass.md).
+1. **One paint ABI.** `DrawList` records ordered `DrawCmd` values of at most 64 B.
+   `GpuClip` is 112 B, `QuadInstance` is at most 64 B, and `GlyphInstance` is at
+   most 48 B. Frame-local side tables store transforms, materials, and decoration.
+   `DrawList::clear` preserves capacity. `DrawList::decoration` borrows contiguous
+   shadow and gradient-stop storage. Repeated extraction of unchanged decorated
+   geometry allocates zero bytes after warmup. `BorderWidths` describes logical
+   quad borders and `NineSliceInsets` describes sprite insets.
+2. **Indexed paint.** Quad instances carry 32-bit brush and nine-slice indices.
+   `PaintPayloadBuffer` resolves immutable templates by `(TemplateId, ThemeContextId)`
+   into `GpuGradientPayload` (176 B) and `GpuBgImagePayload` (48 B). `fret-wgpu`
+   binds the records as a read-only SSBO and gates uploads on payload changes.
+   `fret-cpu` reads equivalent indexed records from the same list. The context key
+   separates simultaneous themes. A gradient of two to eight stops fits in the
+   quad's draw without an offscreen pass. Color interpolation and compositing use
+   finite premultiplied linear RGBA. [Paint storage ABI](fret-pkg-abi-spec.md#34-cpu-rom-templates-0x07-vs-per-frame-multi-theme-gpu-paintpayloadbuffer-ssbo)
+3. **Surface coordinates.** `fret_render::SurfaceMapping` maps logical pixels
+   (`(0, 0)` at top left) to the physical content rectangle. `UiScalePolicy`
+   resolves the mapping and `ViewportMetrics::from(mapping)` takes its layout
+   projection. World-space `raster_scale` independently sets text raster density.
+   `Color` stores linear RGBA with explicit `from_srgb8`, `from_srgb`, and
+   `from_linear` constructors. `with_hdr_calibration` sets linear units per SDR
+   white and the peak relative to that white (both default to `1.0`).
+   `UiPassState::set_surface_calibration` updates that calibration without
+   invalidating geometry. An `Rgba16Float` target anchors ordinary UI white to
+   the host paper white and uses headroom for highlights. Texture and backdrop
+   output use a soft highlight shoulder. Blur uses Karis suppression above SDR
+   white and Gaussian weights below it. The host configures presentation and
+   output color space. [HDR integration](engine-integration.md#hdr-calibration-and-frame-costs)
+4. **Extract, prepare, record.** `WgpuUiRenderer` shares pipelines, textures,
+   materials, and public glyph atlas pages on a device. Pipeline keys include
+   SDR/HDR formats, MSAA, and standard or Reverse-Z depth comparison. `UiPassState`
+   owns per-surface instances, overlap-aware batching, and frame transforms.
+   Prepare reuse checks draw list identity and revision, font scope, logical size
+   and scale, 2D/3D mode, pass target, and resource revisions. A reuse hit skips
+   geometry collection and instance and atlas uploads. The caller owns device
+   error callbacks. `DrawList: Send` permits
+   double-buffering extraction and prepare with an available `FontResolver`.
+   - Wrap the caller pass with `UiRenderPass::new(&mut pass, attachment_size)`.
+     Supply its actual physical extent and use `with_scissor` for a narrower host
+     scissor. Use `render_screen` for overlays or offscreen surfaces and
+     `render_with_projection` for world panels. The camera, world model, pixels per
+     unit, gamma, HDR scale, and glyph display transfer policy update uniforms.
+     Re-extract text when its world-space raster scale changes.
+   - Record visible world panels whenever the caller redraws the 3D attachment.
+     Prepared instances replay against the caller's color and depth. Reverse-Z
+     uses a `Depth32Float` clear to `0.0` and a `GreaterEqual` pass target.
+     A post-upscaler pass uses depth at the output extent.
+     [World-space pass recipes](engine-integration.md#reverse-z-and-post-upscaler-world-panels)
+5. **Text and icons.** `TextLayoutCache` supplies glyph IDs through `FontResolver`.
+   The shared atlas namespaces those IDs by `FontScope`. Manual lists can share
+   an explicit namespace from `next_font_namespace()`. Re-extract or advance
+   manual revisions after changing the font database. Prepared and recorded
+   instances pin pages until their last GPU submission releases them.
+   `clear_glyph_atlas()` invalidates the next glyph-bearing prepare. Reprepare
+   deferred rasters until the visible set is resident and use `prewarm_glyphs`
+   during loading. The atlas reports `deferred_glyph_rasters` and `glyph_evictions`.
+   `GlyphRunSource::PrivateText` uses separately bounded residency and telemetry.
+   Small upright text uses coverage masks keyed by hint mode and subpixel
+   position. Color glyphs use `Rgba8UnormSrgb`, and transformed or large outlines
+   use distance fields with derivative-based antialiasing. `NodeKind::Icon` fits
+   a vector path into its content rect, snaps its bounds, pads stroke masks, and
+   tints through `color`. `DrawList::push_icon` records a `GlyphRun`. Reusing the
+   immutable icon shares its alpha mask at a given physical raster size. An
+   accessible name gives a plain icon image semantics.
+6. **External textures and materials.** Register
+   `ExternalTextureDesc { view, transfer, alpha, sampler, owner }` under a
+   `TextureId`. Premultiply filtered sprites in linear light before encoding
+   sRGB. Already-premultiplied engine textures remain zero-copy. The recorded
+   pass holds the `owner` lease through GPU completion. Replacing a view,
+   sampler, or lease with matching alpha and transfer modes preserves prepared
+   instances. Mode changes and removal invalidate the states using that texture.
+   Use `Repeat` and out-of-range UVs for tiling. `NineSliceInsets::inset_scale`
+   converts texel insets to logical border widths and defaults to `1`.
+   - Update dynamic textures before submitting dependent draws and call
+     `WgpuUiRenderer::mark_texture_updated` to refresh cached layer and backdrop
+     content. Clear transparent targets to `(0, 0, 0, 0)` and write premultiplied
+     RGB in the attachment's blending color space.
+   - A registered `CustomMaterial` uses `material_layout()` for group 0 with
+     dynamic globals, 64 B instance payloads, and clips. The material owns groups
+     1–3. `set_material_bind_group` preserves prepared instances. A pipeline
+     replacement or removal invalidates draws using that registration.
+     `vertex_count == 4` enables instanced quads. Other counts draw in order for
+     vertex-pulled geometry.
+   - Sprite and nine-slice sampling preserve stretch, tile, and tile-fit
+     behavior. Tiling clips the last repetition and tile-fit fits a whole number
+     of repetitions. A radial sweep starts at the top at zero angle and grows
+     clockwise for positive angles. CPU alpha hit testing uses the same mask.
+7. **Clipping and compositing.** Outer rects and border widths snap under one
+   surface rule, then inset to the padding-box radii shared by GPU, CPU, hit
+   testing, and editors. Open-axis clip flags and elliptical insets fit in
+   `GpuClip`. Custom materials apply `fret_clip_coverage` to premultiplied output.
+   Rectangular hardware scissors, per-instance rounded clips, and simple
+   per-node opacity preserve batching. `QuadDecoration` orders outer shadows
+   behind the quad and inset shadows inside the padding contour. Zero blur uses
+   analytical coverage. `BackgroundClip::BorderBox` places the border over the
+   fill. `PaddingBox` partitions fill and solid border. Supply unfaded colors so
+   `SdfQuad.opacity` applies the fade once.
+   - Group fades with overlapping paint, explicit isolation, and non-default
+     blend modes use isolated layer scopes. `prepare_layers` records cropped
+     intermediates. Use `WgpuUiRenderer::isolated_layer_target()` for materials
+     within a layer. Non-`SrcOver` scopes composite over the scene after rendering
+     their contents. Filters apply in order to straight linear RGBA before
+     re-premultiplication. Backdrop saturation adjusts the existing blur result.
+   - Screen and offscreen blur sample prior paint or the host's resolved
+     `BackdropSource::Copy`. Prefix replay uses a depthless 1× target and skips
+     inline slots. An inline `RenderSlot` records in the root pass. An isolated
+     layer containing a slot returns `RenderError::RenderSlotInIsolatedLayer`.
+     To blur slot content, resolve it to a scene texture before the foreground
+     pass. Supply an offscreen texture for blur behind a world panel. Zero blur
+     encodes zero blur passes and captures.
+   - `prepare_layers_cached` admits a single depthless, top-level `SrcOver` layer
+     of built-in quads after a full prepare hit. Layers with filters, scene
+     inputs, textures, materials, or slots follow regular preparation. Confirm
+     the encoded work with `LayerPrepass::submitted` after enqueueing it. An
+     unconfirmed attachment requires re-recording. `last_stats` reports encoded
+     prepasses, filter counts, copied bytes, and peak offscreen attachment bytes.
+     [Measured cache admission](adr/0023-measured-cache-admission.md)
 
-1. `DrawList` is a flat, ordered stream of `DrawCmd` values of at most 64 bytes (`GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`). `push_transform`, `push_material`, and quad and texture paint helpers store their payloads in frame-local side tables. `DrawList::clear` preserves capacity. `BorderWidths` stores logical quad borders independently of sprite `NineSliceInsets`. Secret text masks and placeholders use `GlyphRunSource::PrivateText` and a bounded cache with independent residency on each renderer. Public glyph cache budgets and statistics cover the shared public cache.
-   - `DrawList::decoration` returns a borrowed view of contiguous shadow and gradient-stop storage. After warmup, extracting the same decorated geometry does not allocate, even when the authored lists spill out of their inline storage.
-2. Coordinates are always surface-local logical pixels (`(0, 0)` top-left, `+x` right, `+y` down), mapped to the physical content rectangle through the surface's invertible coordinate mapping (`UiScalePolicy`, independent of `WorldSpace3D` `raster_scale`). `Color` stores linear RGBA with explicit `from_srgb8` / `from_srgb` / `from_linear` constructors.
-3. **Shared vs Per-Surface (`Extract → Prepare → Render`)**:
-   - `WgpuUiRenderer` shares pipelines, textures, materials, and the public glyph atlas on a device. Its pipeline keys cover mixed SDR/HDR formats, MSAA sample counts, and standard-Z `LessEqual` or Reverse-Z `GreaterEqual` depth comparison. The caller owns device error callbacks. Small upright text uses coverage masks with effective hint mode and subpixel position in the cache key. Color glyphs use `Rgba8UnormSrgb`. Rotated, nonuniformly scaled, large zoomed, and `WorldSpace3D` outline glyphs use Euclidean signed distance fields in `Texture2DArray` pages with derivative-based antialiasing.
-   - `UiPassState` owns per-surface instance storage, balanced `BoundsTree` batching, and frame transforms. Reuse checks the draw list identity, revision, and font scope, the logical size and scale, the 2D/3D mode, the pass target, and the revisions of resources in its batches. A hit uploads zero instance and atlas bytes.
-   - `UiRenderPass::new(&mut pass, attachment_size)` wraps the caller pass for every Fret recording into that pass. `render_screen(&pass_state, &mut ui_pass)` records an overlay or offscreen surface. `render_with_projection` also takes the camera transform for a world surface. Provide the actual physical attachment size and use `with_scissor` when the caller has set a narrower scissor. Projection, world model matrix, pixels-per-unit, gamma, HDR white scale, and per-pass grayscale glyph display transfer policy affect uniforms only. Use `raster_scale` for world-space glyph density and re-extract text at that scale.
-   - When a caller clears or redraws a 3D attachment each frame, record visible world-space UI into that pass each frame as well. A `PrepareSignature` hit reuses collected geometry, with zero CPU geometry collection and zero instance or atlas upload. The GPU replays visible draws against the caller's color and depth attachments. This path needs no persistent 4K HDR color cache (about 66 MB at 3840 × 2160 in `Rgba16Float`).
-   - Extracted glyph IDs are local to a `TextLayoutCache`, which implements `FontResolver`. The shared atlas uses the list's `FontScope`. Manual lists receive unique namespaces and can share one allocated with `fret_render::next_font_namespace()`. Re-extract or advance the manual revision after a font database change. Prepared and recorded glyph instances pin their atlas pages. The renderer reclaims pages once their last pass and GPU submission release them. `clear_glyph_atlas()` invalidates the next prepare of surfaces with glyph instances.
-   - `DrawList: Send` supports double-buffering across simulation and render threads. Hand the owned list and an independently available font resolver to preparation. The render thread can prepare frame N-1 while the simulation updates its tree and extracts frame N.
-   - The atlas limits new public rasters per preparation and reports `deferred_glyph_rasters` and `glyph_evictions`. Reprepare a deferred list until its visible working set is resident. The bounded working set includes pages pinned by earlier submissions. `prewarm_glyphs` fills common entries during loading. Private text retains independent residency and telemetry.
-   - `NodeKind::Icon` fits its declared SVG `view-box` (default `24×24`) inside its content rectangle, snaps icon bounds to physical pixels, pads stroke masks against overhang, and paints its paths with the node's `color`. Supply SVG `d` strings through `IconPath` with fill or stroke (`stroke-linecap`, `stroke-linejoin`, multi-path). `DrawList::push_icon` records the icon as a `GlyphRun`. Reuse the same immutable `Icon` or a clone to share its alpha mask at a given physical raster size on a shared renderer. Icon and text runs on the same atlas page share the glyph pipeline. An authored `aria-label` or `labelled-by` gives a plain icon image semantics.
-4. **Zero-copy viewports, premultiplied sprites and bidirectional render textures.** Register `ExternalTextureDesc { view, transfer, alpha, sampler, owner }` under a `TextureId`. Static filtered sprites premultiply in linear space at upload time (`sRGB decode -> linear premultiply -> sRGB encode`, registered as `AlphaMode::Premultiplied`) so transparent texels never fringe under bilinear or trilinear mip filtering; already-premultiplied engine `ExternalTexture`s remain zero-copy. `DrawCmd::Sprite` and `DrawCmd::ExternalTexture` use the registered `TextureSamplerDesc` for addressing and filtering. Supply UVs outside `[0, 1]` to tile a texture with `Repeat`. For a nine-sliced sprite, `NineSliceInsets::inset_scale` divides source texel insets into logical border widths and defaults to `1`. The recorded pass retains each thread-safe `owner` lease through GPU completion. Replacing a view, sampler, or lease with the same alpha and transfer modes updates prepared draws with zero instance uploads. A mode change or removal invalidates only states using that texture. `UiSurface::Offscreen` draws onto a caller render texture.
-   - Update a dynamic texture in place with `queue.write_texture` before submitting draws that sample it, and call `WgpuUiRenderer::mark_texture_updated` for the registered ID. The revision refreshes cached layer and backdrop content. The texture, registered view and geometry remain reusable when their descriptors are unchanged.
-   - Caller-owned transparent targets store premultiplied color. Clear to `wgpu::Color::TRANSPARENT` (`0, 0, 0, 0`). For a translucent tint, supply RGB multiplied by its alpha in the attachment's blending color space. Hardware sRGB attachments encode the linear premultiplied RGB on write. The standalone host's transparent surfaces use the same zero clear.
-5. **Batchable and vertex-pulled custom UI shaders.** Call `register_material("@pkg/name", MaterialDesc { target, pipeline, shader_clipped, batchable, extra_layouts })`. Use `material_layout()` for group 0, which holds the dynamic globals, material instances with a 64-byte payload, and clip storage. Materials own groups 1–3. `set_material_bind_group` updates prepared draws with zero instance uploads. Pipeline replacement and removal invalidate only states using the affected registration. `DrawCmd::CustomMaterial` uses `vertex_count == 4` for instanced quads. Other counts draw in paint order for vertex-pulled geometry.
-6. **Unified surface-snapped padding-box clipping and fast-path opacity.** Outer rects and painted border widths snap under one surface rule before insetting to padding-box inner radii (`rx = max(0, r - left/right)`, `ry = max(0, r - top/bottom)`, proportionally clamped), shared identically by GPU `FretClip`, CPU `hit.rs`, text editors, and custom materials. `PushClip(ClipShape)` keeps finite `bounds`, encodes open-axis clip flags in `GpuClip.meta[1]` (`refs.y`, with CPU open-axis re-expansion before coarse world-bounds intersection) and optional elliptical border insets in `GpuClip.meta[2..4]`, preserving `GpuClip == 112 B` and `DrawCmd <= 64 B`. Rectangular clips, rounded clips, and texture corner masks share existing batches. Custom materials set `shader_clipped` and multiply their premultiplied output by `fret_clip_coverage(input, item.clip)`. Hardware scissors support axis-aligned clips without radii. Per-node `opacity` folds at extraction with zero pass splits.
-7. **Quad, isolated-layer and 2D backdrop compositing.** Untransformed `ScreenOverlay` quads snap shared edges and hairlines to physical pixels. A `QuadDecoration` holds up to eight shadows in paint order, focus rings, border styling, and a linear, radial, or conic gradient with up to eight stops. Outer shadows paint behind the quad. Inset shadows paint over the fill inside the padding contour. Zero blur uses analytical edge coverage. `BackgroundClip::BorderBox` places the border over the fill, including for dashed borders. `PaddingBox` partitions the fill and solid border. Supply unfaded colors so `SdfQuad.opacity` fades the result once. A faded container with overlapping paint footprints, `isolate-layer`, or a non-default `blend-mode` emits an isolated `PushLayer`/`PopLayer` scope. Non-`SrcOver` layers such as `Multiply` do not seed their scratch target with the parent's scene. `prepare_layers` records cropped intermediate targets before the main pass. Custom materials inside one use `WgpuUiRenderer::isolated_layer_target()`. Any visible `ScreenOverlay` or `Offscreen` node can blur earlier paint. Screen HUD glass can sample the host's resolved 1× scene color (`BackdropSource::Copy`) after depth-tested rendering. The prefix replay uses a depthless 1× target, and the composite targets the caller's pass. Direct `WorldSpace3D` glass is unsupported. Disabling blur encodes no extra captures, copies, or filter passes.
-   - An inline `RenderSlot` uses the caller's root pass, including its available depth/stencil attachment. An isolated layer containing a slot returns `RenderError::RenderSlotInIsolatedLayer`. Backdrop prefix replay skips every inline slot batch. To blur such a draw, finish it in a host scene pass, then supply a resolved `BackdropSource::Copy` texture in the foreground pass. The capture reads only scene color. The caller manages depth, resolve and pass order. Reverse-Z uses `Depth32Float` cleared to `0.0`, with `PassTargetKey::with_depth_compare(CompareFunction::GreaterEqual)` and compatible scene projection. The post-upscaler pass loads matching output-resolution depth. [Engine recipes](engine-integration.md#reverse-z-and-post-upscaler-world-panels)
-   - `prepare_layers_cached` reuses color only for a single depthless, top-level `SrcOver` layer of built-in quads after a whole-prepare hit. A layer attachment and its confirmed extent belong to one `UiPassState`. The caller confirms via `LayerPrepass::submitted` after enqueuing the encoder. Dropping the token before confirmation requires re-recording. Filters, scene-backed layers, textures, materials and inline slots stay on the regular path. After preparation, `last_stats` reports actual encoded prepass and filter counts, copied regions in bytes, and peak pass-owned offscreen attachment bytes. [Measured cache admission](adr/0023-measured-cache-admission.md)
-
-8. **Authorable paint filters and sprite masks.** A nonidentity `filter` / `color-matrix` isolates a subtree and applies its composed filter to straight linear RGBA before re-premultiplication. Filter functions run in authored order. `backdrop-saturation` adjusts the blur result in linear light without a separate pass. Sprite and nine-slice sampling share `nine-slice-x` / `nine-slice-y` (`stretch`, `tile`, `tile-fit`), `omit-center`, and a radial sweep with CPU alpha hit testing. `tile` crops the last repetition and `tile-fit` fits a whole number of repetitions. A zero `radial-start-angle` points up and positive angles run clockwise.
-9. **Shared surface geometry.** `fret_render::SurfaceMapping` owns the logical to physical mapping, independent of device and layout. `fret_core::UiScalePolicy` resolves it and `ViewportMetrics::from(mapping)` takes its layout projection.
-   - `with_hdr_calibration` supplies linear units per SDR white and the display peak relative to that white. Both default to `1.0`. `UiPassState::set_surface_calibration` uses them without invalidating geometry. With calibration, `Rgba16Float` anchors ordinary UI white to the host paper white and uses headroom for highlights. External texture and backdrop output use a soft highlight shoulder. Blur weights samples above white by Karis luminance suppression and keeps ordinary SDR samples at their Gaussian weights. The host configures output color space and presentation.
-
----
+[Shared paint ADR](adr/0021-shared-drawlist.md) | [Caller-owned GPU pass ADR](adr/0022-caller-owned-gpu-pass.md)
 
 ## Contract 2: `@fret(1)` Source, Compiled Assets and Reactive State
 
-See [ADR-0003](./adr/0003-fret-source-model.md), [ADR-0004](./adr/0004-single-node-cascade.md), [ADR-0005](./adr/0005-keyed-reconciliation.md), [ADR-0006](./adr/0006-reactive-state.md), [ADR-0007](./adr/0007-lexical-themes.md), [ADR-0008](./adr/0008-injected-localization.md), [ADR-0009](./adr/0009-asset-resolution.md), and [ADR-0010](./adr/0010-restricted-mounts.md).
+### Source and bundle admission
 
-1. **Source, descriptors and shipping assets.** `@fret(1)` selects the source grammar. `fret-syntax` retains original bytes and diagnostic spans in a lossless CST. Unknown revisions support token indexing and lossless saving only. `fret-data` checks the typed graph against the host's pinned `EngineSchemaManifest`. A tag's `schema: 1` identifies its descriptor JSON shape. `CompiledIr` is span-free and grammar-revision-erased. An optional separate `DebugMap` supplies source locations. The `.fretb` loader validates section bounds, digests, behavior registrations and budgets, independently verifying derived types, routes, authority, privacy and effects under current grants before mounting without parsing source. [Language specification](fret-language-spec.md#43-four-layer-revision-matrix)
-2. **Composition and cascade.** `export import` republishes a package's public closure. Template parameters, nominal structs, enums, events, outputs and slots have closed signatures. A caller's `root { ... }` supplies fixed one-way presentation overrides through `forward root: Props<...>` to exactly one live `...root` receiver. Selectors match one node. Nested predicates refine that node, `@fact` supplies a module-private typed style fact and `@visual-from(&control, open)` subscribes to a settled visual channel. `export @part` publishes a bounded styling endpoint.
-   - Compare style layers in order `reset < base < components < overrides`, defaulting to `components`. Within a layer compare shared sheet, node-local and instance styles, then base or refined tier, then stable source order. Fixed node declarations and granted fixed caller overrides rank above styles. The winner owns the value, dependencies, write route and policy. Transitions affect the displayed sample.
-   - `UiTree::set_state_attr` contributes runtime `data-*` attributes on a channel. Clearing that channel preserves the remaining owners. `UiTree::state_attr` reads the most recently changed surviving value.
-   - `row`, `col`, `grid` and `spacer` supply layout defaults on one retained box. A static `display: "contents"` group retains structural and lexical ownership while its children occupy the parent's layout in source order.
-3. **Bindings and event settlement.** `value: expr` reads, `<=>` requires a writable target and `<=>?` forwards supply mode and any live writer. `using change`, `using blur` and `using enter` select supported commit policies. A connected null retains its writer even if a fallback supplies the display. Canonical vector-channel routes merge only the edited channel into the latest accepted parent value.
-   - `on select(item) => emit choose(item)` binds the payload for one invocation. A native handler can raise a declared template event with `emit self::activate()`. Evaluate bounded operations in order, including reads of earlier staged local writes. `set` changes local state and `emit write_intent(path, value)` proposes a host edit. Validate the whole batch before publishing local changes and ordered host intents under one transaction. The host owns acceptance and Undo. [Edit settlement](adr/0011-host-settled-edits.md)
-   - Bindgen consumes the same graph for `PathKey<T>`, nominal data, action arity and codecs. `fret_data::schema::author_type_name` supplies canonical base spellings such as `Int`, `u64`, and `Number`. `fret_data::wire` exposes dynamic value validation, tagged unsigned integer parsing, UTF-16 JSON key ordering, and JSON string escaping. `UiValueCodec` and `ActionInterner` expose typed values and action IDs to Rust hosts. `PatchOp` pins the physical declaration, baseline bytes and old value or absence. Preview recompiles all affected projections and reports changed winners, routes, privacy and sessions. Publication rechecks the writable scope and baseline before journaled atomic writes. [Validated tooling](adr/0024-validated-tooling.md)
-4. **Hostless seams**:
-   - **Localization.** Inject the resolver and catalog revision. A checked `t(...)` has a scalar and named inline signature. `rich_text` orders text and `InlineBox` placements with the translation and publishes localized alt text in reading order. On resolver failure discard partial output before trying the next locale. Document direction and ordered font fallback govern shaping.
-   - **Assets**: Sans-IO `AssetProvider` (`AssetBytes::{Static, Shared}`, `AssetStatus::{Ready, Pending, NotFound, Error}`, `rev: u64`), `MemoryAssetProvider`, `CompositeAssetProvider` (owner-consistent `fetch`/`revision`/`release`), and normalized `AssetUri`. Registered providers can accept scheme-qualified `scheme://path` names. Restricted mounts must explicitly allowlist each scheme. Sprite and viewport assets can report `Loading`, `Ready`, or `Error` without blocking paint. Callers publish registered texture IDs through `DataStore::set_texture_resolution`; unresolved bindings paint their fallback or emit no texture draw. `ResourceMap` supplies compressed atlas region or nine-patch metadata, and `set_render_target_resolution` binds host-registered `rt://` and `scene://` textures. The same region and authored geometry hold through `Loading` to `Ready`. `LiveOpsManifest::diff` requests only changed payloads. `LiveOpsAssetProvider::apply_patch` verifies SHA-256 against the supplied manifest and publishes bytes, revisions, and removals together. A failed hash preserves the active bundle.
-   - **Sandbox.** Host read, write and action prefix grants match a dot-delimited namespace. Asset prefixes match slash-delimited canonical paths, and scheme-qualified assets require a scheme grant. Restricted mounts require finite `GpuAdmissionLimits`. Check static maxima when linking. Before retiring any owner, reserve the candidate's scaled physical targets including retained exits against mount, surface and device quotas. Count implicit isolation, multisampled intermediates, blur, path clips, selector buckets and visual subscribers. A failed reservation discards the candidate. [Resource accounting](fret-language-spec.md#39-admission-and-resource-limits) Registered tags declare their capability through `CustomTagSpec::sandbox_tag`. `PatchOp` supports Serde transport, and `BlueprintDraft` validates a batch before applying it.
-   - **Restricted GPU work.** Extract each restricted mount into its own draw list and prepare it through a single `create_sandbox_pass_state(SandboxRenderQuota)` state. It caps physical pixel work, offscreen and filter passes, new glyph rasters and glyph page evictions for one preparation. Pixel work includes replay, filter taps and attachment copies. Its atlas only competes for its own pages. The mount draws with its prepared attachment extent and screen projection, using only registered built-in draw paths. The host owns the aggregate device budget and any engine passes.
-5. **Reflected edits and Undo.** `UiSchema` and `UiReflect` supply field metadata and access. Implement `UiReflect::try_set_field` for new adapters to apply a write or return `FieldRejection` with the object unchanged. Existing boolean setter implementations are supported by its default implementation. `InspectorController` groups `EditPhase::{Begin, Live, Commit, Cancel}` by gesture and submits document edits by stable target ID through a host-provided `TransactionSink`. The sink applies each edit atomically and returns canonical values for the host's Undo history or a structured `WriteRejection` that preserves the draft. `EditHistory::recording` wraps an applying sink in an optional `HistorySink` that records successful, nonempty edits.
-6. **In-place reload.** Preflight candidate structure, keys, bindings, permissions and physical layout bounds. At one publication point retire outdated owners, install the admitted layout and publish tree, store and routes together. Host revocation remains effective even if admission fails. Under a proved owner, use public `key:`, scoped handles, compiler-derived structural keys and typed business-key chains as correspondence evidence. An unrelated anonymous sibling insertion can preserve a named editor. Crossing an owner boundary resets its sessions. Preview and apply share `PatchImpactReport` decisions. Controllers that consume deltas set `MountOptions::track_changes` when calling `CompiledModule::mount` or `BlueprintDraft::mount_with_options` and drain after updates. Cancel controller state on `MountDelta::sessions_reset` before rebinding, and release removed nodes on `MountDelta::removed`. Without opt-in, mounts still update and unmount normally but return empty deltas.
-7. **A blueprint owns its declared children, cascade, and bound properties.** Rust writes bound values through `DataStore` and attaches dynamic children at trusted `host_slot` nodes or registered `CustomTagSpec` containers. Each `host_slot` declares a nonempty string literal `key`, used by `MountedBlueprint::host_slot` to locate the attachment point. A surviving host container preserves its Rust children and their sibling order. Retagging a `host_slot` removes the old container and its attached subtree. `MountedBlueprint::check_ownership` reports stray attachments. Subtrees outside a mount belong to Rust.
-8. **Mount ownership, per-surface environment and shared state.** A mount verifies its owning tree and store. Local `state`, `computed`, and authored tokens belong to their mount/lexical scope. Environment queries (`vw`, `vh`, `bp`, `safe-area`, `dpi`, `scale`, effective `color-scheme`, `high-contrast`) are scoped per `(tree, presenting_surface)`. Within a surface, explicit subtree tokens fall back from nearest lexical scope -> named theme -> mount theme -> package defaults (slot content preserves caller scope; popups inherit their opener's logical scope). Unmounting removes the retained subtree and releases its declarations and values. Dropping the mount handle schedules store cleanup for the next flush, mount, or path update. `DataStore::remove_tree` releases the tree's mounts immediately. Host paths remain shared. `extern` kind and read-only contracts remain active until their last mount releases them. Host writes must match the declared kind, and read-only paths reject UI writes.
-9. **Local reactive work.** `DataStore::flush` settles shared computed paths and drains bindings only for its target tree. `MountedBlueprint::flush` drains only that mount's bindings. Value changes notify structural readers by path. Computed graph replacement sorts only computed paths and their dependency edges. Selector lookup is `O(1)` per subscribed tree, followed by `O(k)` work for matching readers.
-10. **Shared preferences, local density.** Trusted mounts can apply orthogonal `Palette × Density` themes (including `@theme(contrast: true)`) matching the presenting surface. Alias imports isolate component names and tokens. Companions share `SelectionCore`, `RowKey`, `VirtualAxis`, and `HostedSurface` `MountDelta` dispatch without introducing another layout or input pipeline.
-11. **Surface breakpoints.** Set `SurfaceEnvironment::with_breakpoints` per presenting surface. For logical widths below `640`, `1024`, and `1280`, `$(env.bp)` returns `sm`, `md`, and `lg` respectively. Widths starting at `1280` return `xl`. Metric-only updates keep the surface's breakpoint configuration.
-12. **Source snapshots.** `DataStore::snapshot` records initialized public host and local source values by path name. Secret paths, derived values, projections and pooled row state are omitted. `hydrate` applies compatible values through ordinary dirty notifications and respects the destination's type and privacy. Mount named state before hydrating it, and use the same mount namespace to restore mount-level values.
-13. **Persistent template rows.** `VirtualRowPool` takes a bounded window of keys and a fixed-topology template. Surviving keys keep their local state. Recycled slots retain their nodes and local paths, restore template defaults and project the entering row's values. Capture `SlotToken` with a deferred write or stamp the action with `guard_action` at capture time. Validate it immediately before routing. A parked slot or an earlier pool lifetime cannot accept the old token. Controllers consume each live row mount's `MountDelta` to reset their sessions after a recycle.
+1. **Source.** `fret-syntax` selects the grammar from the first non-trivia line
+   `@fret(1)` and retains original bytes and spans in a lossless CST. Unknown
+   revisions support indexing and saving. `fret-compiler` enforces the exact
+   lowercase `fret.toml` and `fret.lock` filenames. It resolves dependencies from
+   manifest constraints and available candidates, links imports through
+   `[exports]`, and validates types, bindings, skins, language and control
+   contracts, and manifest lints. The frozen Package and Binary ABI
+   specification defines lockfile-pinned selection.
+   Libraries link statically. Apps and Mods produce deterministic ABI v1 `.fretb`
+   bundles, and a Mod can pack assets in a flat `.fretpak`.
+2. **Binary verification.** `fret-loader` enforces `#![forbid(unsafe_code)]` and
+   accepts supplied bytes, binding expectations, and profile limits.
+   `verify_fretb_envelope` checks the 64 B header, ascending section directory,
+   16 B alignment, zero padding, domain-separated BLAKE3-128 digest, and
+   signature policy. `verify_fretpak_envelope` checks the 48 B header, ordered
+   directory and its digest, 16 B zero-gap alignment, and the payload digest
+   of entry 0 (`mod.fretb`). Full archive admission checks the asset payload
+   digests in `entries[1..]`. Mount admission uses
+   `AssetProvider::probe_decoded_gpu_bytes` to enforce decoded VRAM budgets.
+   Section verification independently checks `TypeTable` structure and taint,
+   `FlatExprDag` exact types and live registers, and resource minima.
+   Admission precedes publication of bindings, routes, and runtime state by
+   `fret-data`.
+3. **Authority and cost.** Restricted mounts require explicit grants for host
+   paths, actions, tags, assets, and schemes. Path and action grants match
+   dot-delimited namespaces. Asset grants match slash-delimited canonical paths,
+   with separate scheme grants. Check the candidate and reserve
+   physical GPU resources including retained exits before publication. The
+   restricted GPU path uses `create_sandbox_pass_state(SandboxRenderQuota)` to
+   bound pixels, offscreen and filter work, glyph rasters, and atlas evictions.
+   A Mod receives the narrower `@mod override` capability envelope and a finite
+   `MountProfile`. Independently derived minima and cumulative limits guard load.
+   The frame-boundary `ModRuntimeLedger` guards live amplification. A rejected
+   candidate preserves the live mount, routes, and reservations. Host revocations
+   still retire the leases they govern.
+4. **Evolution.** `HostSchemaHash` pins externs, actions, controller wraps,
+   material layouts, and entry ports. `PresentationHash` identifies the
+   presentation revision for reload. `fret_compiler::diff_app_abi` compares public
+   parts, capability masks, token and discrete-enum ABIs, and host schema hashes.
+   A stale part is skipped locally (`W601`). A narrowed capability (`W602`),
+   incompatible token (`E612`), target mismatch (`E609`), or quota breach (`W603`)
+   rejects the Mod or schedules frame-boundary quarantine according to the ABI.
+   The 12-pool relocation watermark rolls back failed Mod attachment.
 
-For declarative `@virtual`, the viewport and loop pin the same adapter revision. Verify visible, pinned, sticky and overscan occupants within capacity. In two dimensions, bound each axis and their product and preserve `(row_key, col_key)` identity in `VirtualCell<T>`. Reflected channels expose `Consensus<T>` independently of edit eligibility. [Windowed collections](fret-language-spec.md#37-windowed-collections-and-inspectors)
+[Source ADR](adr/0003-fret-source-model.md) | [Restricted mount ADR](adr/0010-restricted-mounts.md) | [Mod admission and evolution](fret-pkg-abi-spec.md#4-zero-trust-mod-mount-admission-mountprofile-frame-boundary-ledger-and-evolution-matrix)
+
+### Composition, style, and layout
+
+- `component` declares typed inputs, outputs, events and slots. Filled content
+  keeps its caller's lexical context. `...root: Props<...>` grants named
+  capabilities and is spread once on the single root node. `as export part
+  name: Skin<...>` exposes a typed visual endpoint. A forwarded part's capability
+  set is a subset of the original. `override part` and `@mod override` use those
+  explicit grants.
+- Pure-static `skin` resolves discrete parameters, token slots, and bounded
+  `when` predicates. A pseudo-state predicate checks one node in `O(1)`.
+  `@visual_from(&handle, .hover)` explicitly supplies a read-only state to the
+  target. The atomic-slot precedence is primitive defaults, resting values,
+  dynamic responses, and authorized external overrides. The winning declaration
+  owns the property and its dependency edges. Controller write routes come from
+  typed channel bindings.
+- `@theme` applies typed token tables in lexical scope. In a list of themes the
+  last applicable table for a schema wins. `ThemeScopePool` keeps scope state at
+  `0 B/node` overhead. A paint switch replaces the scope context and refreshes
+  its dynamic paint readers. Metrics and layout changes walk only marked lexical
+  branches. Projected slots retain the caller's scope. Portals retain lexical
+  theme, direction, and context while resetting typography to the scope baseline.
+- `fret-core` encapsulates Taffy. Host APIs use `fret_core::Direction` and Fret's
+  retained layout types. The six v1 topologies use a single `Size` slot per axis.
+  `.contents` preserves lexical ownership while splicing flow children into the
+  effective layout parent. `@container`, `split_scope`, and `@portal` have bounded
+  layout proofs. `dp` scales with density and `rem` also follows accessibility
+  text scaling. The 64-bit 10,000-node heap limits are 8,350,000 B before layout
+  and 8,600,000 B after layout. The v1 SoA and scope-pool addition stays within
+  200 KiB. Warmed no-op frames and steady-state update paths reuse storage.
+
+[Skin ADR](adr/0004-single-node-cascade.md) | [Theme ADR](adr/0007-lexical-themes.md) | [Layout ADR](adr/0015-incremental-layout.md)
+
+### Bindings, actions, and privacy
+
+- Shared typed `extern` values live in `DataStore`. Instance-local state stays
+  with its owning instance. `DataStore::flush` settles shared computed paths and
+  drains bindings for the target tree. A mount flush settles its own bindings.
+  Changed paths notify their readers and equality cuts off propagation. Mounts
+  retain extern type and write contracts while live. Each mount verifies its
+  tree and store. Unmount releases local state and subscriptions.
+  `DataStore::remove_tree` releases the tree's mounts.
+- A one-way `:` binding supplies a value. `inout!` requires `<=>` and a writable
+  place. `<=>?` forwards channel presence and any available writer. A supplied
+  null can retain a writer. Omission can select a local backing slot or fall
+  through a relay. `using .change | .blur | .enter` spells the available policies.
+  Validate event effects as a batch. Evaluate operations in order against
+  staged values, then publish successful local changes and ordered host intents
+  together. `set` updates local state and `write_intent` proposes an edit. The
+  host settles domain writes and Undo. A vector-channel write merges the edited
+  channel into the latest accepted parent value. Bindgen preserves the declared
+  action shape, including absent payloads, explicit nullable values, named
+  fields, and lossless `u64`.
+- An outer `Secret<T>` keeps data and discriminants private. Public control flow,
+  keys, geometry, action occurrence, and public writes accept public inputs. A
+  `ContainsSecret(τ)` struct, enum, or list retains public outer structure and
+  tainted secret projections. Branchless computation retains taint. For example,
+  a comparison of a secret with a public value yields `Secret<Bool>`. Source
+  validation and binary verification check the applicable taint rules independently.
+- Secret text and wrapped inputs require proven extrinsic width and constant
+  height, with explicit extrinsic height for multiline content. Clipping on both
+  axes, fixed baseline and overflow metrics, and masked accessibility and
+  telemetry keep secret content from controlling public observations. Public
+  snapshots include public initialized source values. Hydration applies
+  compatible values through normal dirty notifications. Mount the same named
+  scope before hydrating its local values.
+- A typed `PatchOp` pins a physical source declaration and expected baseline.
+  Preview validates affected candidates and reports changes to values, routes,
+  privacy, and sessions. Publication rechecks the baseline and writable scope
+  before installing the approved files with atomic per-file replacement. On
+  failure it performs best-effort rollback of files already installed and
+  reports any rollback errors alongside the publication error. [Tooling ADR](adr/0024-validated-tooling.md)
+
+[Reactive-state ADR](adr/0006-reactive-state.md) | [Host-settled edits](adr/0011-host-settled-edits.md) | [Language specification](fret-language-spec.md)
+
+### Hostless seams, retained mounts, and virtualization
+
+- The host injects localization, locale revision, document direction, and font
+  fallback. The compiler checks each `t(...)` against the pinned scalar and inline
+  signatures. Resolution discards a failed locale's partial output before trying
+  the next admitted locale. `rich_text` places inline boxes in translation order
+  and exposes their alternatives at the corresponding accessible positions.
+  [Localization ADR](adr/0008-injected-localization.md)
+- The host injects assets through `AssetProvider`. It registers ready textures
+  before publishing them with `DataStore::set_texture_resolution`. Pending and
+  failed results can use a fallback or omit the texture draw. `ResourceMap`
+  supplies atlas and slice metadata, and `set_render_target_resolution` binds
+  host-registered render targets. Composite providers fetch, revise, and release
+  assets through the same owner. LiveOps updates validate bytes before
+  publishing revisions and removals together. [Asset ADR](adr/0009-asset-resolution.md)
+- A mount owns its authored children and bound properties. Hosts set bound values
+  through `DataStore` and attach Rust-owned children through a trusted `host_slot`
+  or registered extension container. `MountedBlueprint::host_slot` looks up
+  the attachment by its authored key. A surviving attachment retains its Rust
+  children in order. A retired attachment retires the attached subtree.
+- Reconcile validated assets in place. The `Survivor Map` matches explicit handles
+  by component instance, loop-key stack, and handle symbol, and anonymous stateful
+  sites by owner, loop-key stack, static lexical call-site ordinal, and callee or
+  tag. Check focus, drafts, IME, captures, and tracks for compatibility before
+  transferring them. `PatchImpactReport` describes affected resources. Consumers
+  that opt into `MountDelta` reset `sessions_reset` before rebinding and release
+  `removed` instances. [Reload ADR](adr/0005-keyed-reconciliation.md)
+- `VirtualRowPool` reuses retained slots around a bounded visible window. Adapter
+  keys identify items and surviving keys retain their state. `for item in
+  @virtual(adapter, ...)` reads a host-injected `VirtualAdapter<T>` under a bounded
+  viewport. The viewport and loop share the adapter revision. Include pinned,
+  visible, and overscan occupants in capacity. A reused slot retires its prior
+  routes and semantic IDs. Capture a `SlotToken` for deferred work and validate it
+  immediately before delivery. Two-dimensional grids retain the
+  `(row_key, col_key)` pair. [Virtualization ADR](adr/0014-keyed-virtualization.md)
 
 ### Headless Controller Authoring
 
-The static `ControlSpec` supplies built-in descriptors through `CONTROL_TAGS` to
-the compiler, mount validator, and `fret check`. External controllers register
-their own `CustomTagSpec` and use the same part, projection, and write protocols.
-Each interactive target has **1 Primary + N Decorators**. The primary owns activation, focus, role and geometry. Multiple observers may attach to the primary. Only one claimant may hold each exclusive secondary route in a live generation.
-Use `MountedParts` to sync part bindings from mount deltas and `ControlProjector`
-to apply `Projection` on the bound owner. Express a transition over `ControlReadView`
-as `StepOutput` with state changes, `EffectOp`s, and an optional `EditProposal`.
-Drive `ControlledPort` with the routed origin and current binding; settle host
-receipts against the edit key and latest accepted or observed revision. A `Field`
-validation response is current only while its generation-stamped `ValidationKey`
-still identifies the pending request for the field's current value.
-[ADR-0011](./adr/0011-host-settled-edits.md) | [ADR-0012](./adr/0012-skin-agnostic-controls.md)
+`ControlSpec` and `CONTROL_TAGS` publish built-in contracts for `BaseRuntime`.
+`wraps headless::Control` binds a component to its controller and semantic parts.
+Custom controllers use their registered descriptors. One primary owns activation,
+focus, role, and geometry. Decorators claim or observe admitted secondary routes,
+with at most one claimant per exclusive route and live generation.
+`MountedParts` consumes mount deltas and `ControlProjector` applies `Projection`
+to the owner. `ControlReadView` and `StepOutput` describe a transition with
+`EffectOp`s and an optional `EditProposal`. `ControlledPort` settles receipts by
+edit key and current revision. `ValidationKey` identifies the current field
+validation request and value generation.
 
-### Retained-Heap Baselines
-
-- `authored_tree_heap` retains 8,318,364 bytes before layout and 8,494,472 bytes after layout for 10,000 authored nodes. The 64-bit test limits are 8,350,000 and 8,600,000 bytes respectively.
-- `mounted_heap_baseline` retains 397,220 bytes after mounting 24 reactive template rows with 24 toggle controllers, and 614,086 bytes after layout and flush. The test measures after compiling the template and registering the font. It asserts zero allocations in warmed no-op and incremental flushes, including controller synchronization.
-- Both measurements use `allocation_counter` on arm64 macOS with the default test profile.
-
----
+`UiSchema` and `UiReflect` supply reflected field metadata. `UiReflect::try_set_field`
+applies a write or returns `FieldRejection` with the object intact. The inspector
+reports `Consensus<T>` independently from edit eligibility. `InspectorController`
+groups `Begin`, `Live`, `Commit`, and `Cancel` by gesture and submits stable target
+IDs to a host `TransactionSink`. The sink applies an edit atomically and returns
+canonical values, or returns a `WriteRejection` that preserves the draft.
+`EditHistory::recording` records accepted, nonempty edits. [Edit settlement ADR](adr/0011-host-settled-edits.md) | [Headless controls ADR](adr/0012-skin-agnostic-controls.md)
 
 ## Contract 3: Unified Input, Cues, Semantics & Dock Host (`fret-core`, `fret-a11y`, `fret-host`)
 
-See [ADR-0013](./adr/0013-retained-lifecycle.md), [ADR-0014](./adr/0014-keyed-virtualization.md), [ADR-0015](./adr/0015-incremental-layout.md), [ADR-0016](./adr/0016-retained-text-editing.md), [ADR-0017](./adr/0017-semantic-projection.md), and [ADR-0018](./adr/0018-unified-input-routing.md).
+### Input, IME, and cues
 
-1. **Press-time input ownership, surface mapping, IME, privacy & 3D pass-through.** Each presented surface supplies `(logical_extent, physical_content_rect, safe_insets, invertible_point_mapping)` via hostless `UiScalePolicy` and one of four explicit root sizing modes (`Surface`, `Pane`, `IntrinsicCrossFill`, `Intrinsic { max }`); presses in letterbox bars pass to the 3D game. Resolve a fresh press against the HUD, eligible 3D panel hits, and the nearest scene occluder, and retain its owner through release or cancellation (active 3D captures project onto the panel's infinite plane). `UiTree::dispatch(root, event, DispatchOptions)` routes pointer, keyboard, gamepad, and IME events and returns `InputResponse`. Primary shortcut modifiers (`Cmd` vs `Ctrl`) are host-supplied runtime configuration. `NodeEligibility` and `pointer-filter` (`pass | stop | stop-scroll | ignore-self | ignore-tree`) govern picking while keeping passive HUD passthrough intact. `can_interact_in(root, id, intent)` adds ancestor availability, reachability, modal and focus scope, and read-only restrictions for edits (read-only `TextInput` still permits drag-selection and clipboard copy). One physical-snapped logical text origin drives glyphs, caret, selection, pointer hit-testing, UTF-16 ranges, Parley first-line baseline, and `ime_query(root, &mut text)`. `PasswordInput` enforces a dual contract: visual `secret` masking is separate from `PathPrivacy::Secret`; a granted one-shot host submit receipt revalidates the current draft and privacy generation before consumption, while public projections (Inspector, AccessKit, clipboard, snapshots) redact them and submit intents carry no plaintext.
-   - **Scroll routing.** W3C `overscroll-behavior: contain` stops chaining at the edge of an axis with positive scroll range. A zero-overflow axis passes the delta to the next eligible target. Opt-in `RoutingTrace` captures per-axis decisions along the actual hit path. The Why-Not Inspector reports the responsible node and outcome. [Input routing](adr/0018-unified-input-routing.md)
-2. **Multi-seat focus, keymaps, commands and sensory cues.** `Navigate`, `Confirm`, `Cancel`, `Trigger`, and host edits carry `SeatId` (plus `SurfaceId` and `TransactionId` for edits). Each seat owns its focus, gamepad `engaged` state, active input device, and controller glyph family. A node's `@focus` block specifies directional neighbors and the fallback when a target is unavailable. Resolve after layout within the seat, surface and modal scope. A `keymap` owns declared `@shortcut` routes. A `choreography` edge schedules admitted tracks and cues on host time. Set a nonzero `UiTree::set_cue_capacity` to collect cues and drain them through `UiTree::drain_cues()` with the originating seat.
-3. **Unified semantics, recycled-row ID rotation & zero-GPU idle flush.** `labelled_by_targets()` and `described_by_targets()` expose ordered, deduplicated multi-target ARIA relations across authored and controller contributions. Retirement removes stale targets. `SemanticsNode` supplies the retained semantic state used by AccessKit, `fret-devtools`, and `fret-test`. Each active `A11yCursor` pulls geometry, semantic, and removal changes through an immutable tree reference. Moving or scrolling a published container does not republish descendants or their text runs. When a `VirtualRowPool` slot leaves the window, the tree retires its active input, command and active-descendant state and rotates the external `AccessId`s of its subtree. AccessKit observes removal of the old row and addition of the next occupant. On idle windows, host semantic flushes run on a dedicated per-window coalesced entry point before swapchain image acquisition (`0` GPU submissions), and `show(None)` publishes an empty native window root. `UiObserver`, `UiSnapshot`, and `FrameStats` expose opt-in frame observations and upload counters.
-4. **Contained docking and cold-start persistence (`dockspace`, `fret-dockspace`, `fret-host`).**
-   `LogicalHost` owns splits, tabs, and contained floats in the primary window. The host supplies
-   geometry, pointer clearance, and time. It requests a redraw when `paint_display_list_with`
-   returns `Deferred` and settles each ready token with `finish_presentation` as `Presented` or
-   `Dropped`. Only a presented frame updates visible pane routing; a dropped frame keeps the last
-   committed placement. Composition preserves the order and clips of chrome, panes, popups, and
-   feedback, and retains each pane's draw resources. CPU damage covers the old and new visible
-   regions when panes move. The window aggregates semantics for visible panes and routes actions
-   back to their pane.
+- Each surface supplies a logical extent, physical content rectangle, safe
+  insets, and invertible mapping. Root sizing modes include `Surface`, `Pane`,
+  `IntrinsicCrossFill`, and `Intrinsic { max }`. Presses in letterbox bars pass to
+  the scene. Resolve a fresh press against the HUD, eligible 3D panels, and scene
+  occlusion, then hold its owner through release or cancellation. Active 3D
+  captures project onto the panel plane. `WorldPointerRouter::pointer_verdict`
+  reads sequence ownership and passive hover in constant time.
+- `UiTree::dispatch` routes pointer, keyboard, gamepad, and IME input under
+  `DispatchOptions` and returns `InputResponse`. `NodeEligibility` applies reachability,
+  modal, focus, and read-only rules. `AlphaMaskHitFilter` admits opaque sprite points
+  for screen and ray hits. `capture_edit_pointer` ties capture and pointer-lock
+  lifetime to edit eligibility. Read-only text retains selection and copy.
+- A container with `overscroll: .contain` stops chaining at the edge of an axis
+  with positive scroll range. Zero-overflow axes pass the delta along the hit
+  path. `RoutingTrace` exposes the decision and responsible node on demand.
+- One snapped text origin drives glyphs, caret, selection, hits, baseline, and
+  IME positioning. `ime_query` supplies current geometry. The Wayland surrounding
+  text bridge uses a bounded UTF-8 excerpt and checks editor identity, session,
+  document revision, and edit boundaries before applying deletion. The editor
+  owns preedit. Password masking protects display and the `Secret<T>` binding
+  protects data. A granted one-shot submit receipt revalidates the current draft
+  and privacy generation before consumption. The receipt allows the authorized
+  host to retrieve the value after the submit intent arrives.
+- Navigation, activation, cancellation, and edits carry their `SeatId`. Edits
+  also carry `SurfaceId` and `TransactionId`. Each seat owns its focus, gamepad
+  engagement, active input device, and glyph family. The host supplies
+  primary shortcut modifiers. `@focus(...)` sets neighbors and fallback policy.
+  `keymap` and `@shortcut` declare scoped routes. Choreography advances on the
+  host clock. Set `UiTree::set_cue_capacity` and drain `UiTree::drain_cues()` to
+  read seat-tagged cue feedback.
 
-   Same-item layout retains the tree, scroll, draft, and preedit and updates the IME caret in
-   window coordinates. Changing the editing target ends the old IME session first.
-   Wayland surrounding-text deletion uses a bounded UTF-8 excerpt from the current editor.
-   The host validates the editor identity, session, document revision, and edit boundaries
-   against the published excerpt. The editor retains ownership of active or pending preedit.
-   `active_document_context` follows committed focus and Document/Utility roles. Escape cancels
-   the captured docking drag and consumes its matching release; ordinary Escape follows IME and
-   overlay routing. `FloatPane` requests a contained float; `CloseTab` requests an app-approved
-   close. Save and restore the upstream dockspace document using stable external item keys.
-5. **External widget controllers & primitive enablers** receive routed input, may capture the pointer, and publish actions, cues, and semantics through `UiTree`. A built-in `viewport` uses an optional external texture and supports interactive surface coordinates. Use `fret-canvas` for 2D canvas input and painting. In `fret-base`, a `menu_bar` coordinates hover switching among its authored `menu` controls. Use `capture_edit_pointer` for gestures that write values. Losing edit eligibility retires the capture and pointer lock, and the controller can roll back its own transaction. `HostApp::handle_semantic_action` gets first claim on validated activation, numeric edits, expansion, and collapse. Returning `false` allows the built-in controller to try the request. String edits go directly to the core text editor. An open menu's trigger may receive activation to close it. [ADR-0012](./adr/0012-skin-agnostic-controls.md)
-6. **Overlay geometry, atomic modal dismissal and input.** Overlays support `PlacementTarget::{Anchor, ViewportCenter, ViewportTop, Point}` and `PlacementSize` (`MATCH_ANCHOR_WIDTH`, `MIN_ANCHOR_WIDTH`, `FIT_AVAILABLE_MAIN`, `FIT_AVAILABLE_CROSS`, at most one post-flip re-measure), with `hide_when_detached` tracking visible anchor bounds and opening entity identity. Menus and modals shield background input; non-modal popovers expose it unless seated above an active modal. Modal dismissal requests (`DismissAttempt`) have **no closing side effects until accepted**, trigger only on intentional Escape or primary scrim press (never wheel), and the active modal consumes the initiating gesture through release. Exiting modals immediately drop occlusion. A linked menu group closes together on outside light dismissal and can forward the dismissing press when configured. Tooltip timing uses the caller's clock with warm-group grace windows and passes input through.
-   - A surface declared `OverlayHostScope::WorldSpace3D` owns its portals and constrains overlay presentation to panel bounds. The host projects `[data-occluded]` with `WorldUiPanel::project_occlusion` using the router's scene-distance test. Use `AlphaMaskHitFilter` to accept hits at the sprite's opaque pixels for both screen events and panel rays. `WorldPointerRouter::pointer_verdict` reads the current sequence owner and passive hover in constant time. A scene-owned sequence retains the gesture through release.
-   - **Desktop popup presentation.** `HostCommand::OpenPopup` requires native global positioning to present a distinct `SurfaceId` supplied via `add_tab` or `restore_tab`. The popup follows its owner and anchor until either is retired. `HostCommand::ClosePopup` explicitly retires it. The platform fallback is an in-tree popup when global coordinates are unavailable, as on Wayland. Choose the in-tree popup on those platforms while `fret-host`'s automatic fallback is pending. [ADR-0018](./adr/0018-unified-input-routing.md)
-7. **Drag-and-drop & external files.** `DragPayload` supports multi-item handles (`SmallVec<[u64; 2]>`), `DragEffect::{Move, Copy, Link}`, and `DragPreview::Subtree(NodeId)` / template previews. Cross-window drops arrive with `source == None`. For host-handled drops, capture a receipt from the receiving tree with `capture_drop_destination` and pass it to `DragSession::complete`. Retiring the destination's identity before delivery produces `DragCancel`. When deferring a delivered `DragEnd`, check `DropDestination::is_valid_in` against the receiving tree before applying it. Surfaces route platform file drags to a `DropTarget` accepting `DragKindId::EXTERNAL_FILES`, emitting one `UiAction::ExternalFileDrop` with target and ordered paths. [ADR-0018](./adr/0018-unified-input-routing.md)
-   - `DragSession::into_external_drop` transfers ownership to an `ExternalDropHandoff` while the host resolves a 3D destination. The host's `finish` settles the lease with `Commit` or `Cancel`. Revoked and dropped handoffs settle as cancellations.
-8. **Native GPU lifecycle.** `HostSession::with_gpu` accepts an engine's associated WGPU instance, adapter, device, queue, feature and limit requirements, and per-device `DeviceErrorState`. The engine forwards errors and loss from its device callbacks to that observer. After loss, including at startup, `HostApp::recover_shared_gpu` supplies a replacement with the original requirements and a fresh observer. A host-owned GPU is replaced by the host. Recovery drops the old device-scoped state and recreates the instance and live window surfaces before calling `HostApp::on_gpu_recovered` to rebuild application resources (reusing the same static-sprite linear-premul upload path).
+[Input routing ADR](adr/0018-unified-input-routing.md) | [Text editing ADR](adr/0016-retained-text-editing.md) | [Motion ADR](adr/0020-data-driven-motion.md)
 
-### Presence and Semantic Projection
+### Presence and semantic projection
 
-- **Presence**: Conditional branches and overlays settle closure before flushing
-  payload bindings, preserving the outgoing paint on the first exit frame. Exit
-  retires input and accessibility immediately. Reopening resumes from the current
+- Conditional branches and overlays settle closure before payload flush. A
+  bounded exit snapshot retains last-frame paint and its resources. Input, focus,
+  commands, and semantics retire at close. Reopening can resume from the current
   sample and invalidates the retiring `transition_epoch`. Placement supplies the
-  animation pivot, including when a popup flips. [ADR-0013](./adr/0013-retained-lifecycle.md)
-- **Semantic state and actions**: Toggle controls publish `Role::Button` with an
-  explicit `pressed: Option<bool>` semantic property, which the AccessKit bridge
-  projects as `Toggled::True` or `Toggled::False` while keeping plain buttons unset. Editable comboboxes project `EditableComboBox`; string `SetValue` and
-  `ReplaceSelectedText` go through the text editor and notify the controller to
-  refresh results. `SpinButton` can publish `aria-valuetext` alongside its numeric
-  value. Table nodes publish `column_count` from retained collection metadata.
-  `ShowContextMenu` routes a native semantic request through the eligible context
-  menu target. Urgent Toasts publish a separate assertive live region independently
-  of visual slot admission. [ADR-0017](./adr/0017-semantic-projection.md)
+  animation pivot. `@portal` and `@anchor_to` place overlays in the declared host
+  plane, including panel clipping and modality where configured.
+- `DismissAttempt` requests modal closure on Escape or primary scrim press.
+  Closure begins only on acceptance, and the modal consumes the initiating
+  gesture through release. Outside light dismissal can close a linked menu group
+  and forward the initiating press when configured. Tooltip timing uses host time
+  and warm-group grace. World panel portals remain within their owner. The host
+  can project scene occlusion through `WorldUiPanel::project_occlusion`.
+- `HostCommand::OpenPopup` presents a distinct admitted `SurfaceId` with native
+  global positioning and tracks its owner and anchor. `HostCommand::ClosePopup`
+  retires it. Use in-tree popups on platforms without global positioning.
+- `SemanticsNode` supplies one projection for AccessKit, observers, and tests.
+  Relation accessors expose ordered, deduplicated label and description targets
+  and remove them on retirement. `A11yCursor` reads incremental geometry,
+  semantic, and removal updates. Moving or scrolling a published container reuses
+  descendant state and text runs. Recycled slots rotate external `AccessId`s. Idle windows coalesce semantic-only
+  flushes before swapchain acquisition with zero GPU submissions. `show(None)`
+  publishes an empty window root. `UiObserver`, `UiSnapshot`, and `FrameStats`
+  expose opt-in observations.
+- Toggle buttons expose explicit `pressed` state, editable comboboxes route string
+  actions through the editor, and numeric controls can expose a spoken value
+  alongside the range. Tables expose retained column counts. Urgent toasts use
+  an assertive live region independent of visual admission. `a11y: .decorative`
+  hides visual chrome from semantics and focus while preserving paint.
+  `HostApp::handle_semantic_action` gets first claim on validated activation,
+  numeric edits, expansion, and collapse. Returning `false` delegates to the
+  built-in controller. `ShowContextMenu` resolves the eligible context target.
+  Text edits route to the core editor and notify the controlling component.
 
-### Scoped Commands
+[Presence ADR](adr/0013-retained-lifecycle.md) | [Semantic projection ADR](adr/0017-semantic-projection.md)
 
-See [ADR-0019](./adr/0019-scoped-commands.md).
-`CommandContext` captures one target route on one tree, surface, and seat. Layers inherit their
-opening context. A sparse slot resolves by key, with nearest providers winning and masks blocking
-both ancestor and fallback inheritance. `entity()` reads the canonical `entity` slot.
+### Scoped commands
 
-Hosts register `ContextFallback` layers in descending priority order. The first live layer with
-a value for an unmasked missing key supplies it. Updating or removing a layer revokes captured
-snapshots. Supply `with_origin` and a host-owned `with_owner` lifetime for a foreign tree's layer.
-End that lifetime or retire the layer when its window or document closes. When any value or route
-has a `ContextDomain`, all resolved values must share that domain. Mark truly workspace-wide
-fallback values with `ContextFallback::shared` to exempt them. Use
-`CommandRegistry::set_context_validator` to validate host handle generations and application-specific
-consistency rules. `CommandContext::is_valid_in` checks the captured route, focus identity, fallback
-lifetimes, domains and host authorization.
+`CommandContext` captures a route on one tree, surface, and seat. Layers inherit
+their opening context. A sparse slot resolves from the nearest unmasked provider.
+Host `ContextFallback` layers resolve missing values in priority order and revoke
+their snapshots on update or retirement. Supply `with_origin` and a host-owned
+`with_owner` lease for a foreign tree. All non-shared resolved values must agree
+with the route's `ContextDomain`. `CommandRegistry::set_context_validator` checks
+application handle generations and consistency.
 
-Use `evaluate_command` for regular command surfaces and `evaluate_overlay_command` for a selection
-that will close a layer. Obtain the opening snapshot from `layer_command_context` for display and
-retain the selection event's snapshot for execution. Each presentation has its own generation,
-including when the same node reopens. Both evaluation APIs use the same argument resolution and
-structured `CommandAvailability` as execution. Pass the same explicit arguments to both and derive
-command defaults from the captured context when they identify a target. Execution checks liveness,
-authorization, and eligibility of both the command target and the captured focus after closure
-before closing the layer, restoring focus, or queuing one action. `UndoPolicy` is host metadata.
-Shortcut chords retain their first stroke's scope. A disabled match consumes the shortcut, and
-hover-first shortcuts leave keyboard focus in place.
-9. **Native preferences and clipboard.** The host syncs window theme, native titlebar theme, zoomed viewport metrics, platform preferences and fallback locale before resolving mounted bindings. An explicit theme event survives native queries that have no theme. `HostApp::environment` can override preferences per surface. `HostApp::on_actions` borrows the session's `ClipboardService`. It supports text, HTML, RGBA8 images and custom MIME, plus the primary selection on Linux. `read_preferred` negotiates in caller preference order and returns a byte-limited representation. Plain text is truncated at complete extended grapheme boundaries, while HTML, images, and custom binary representations must fit intact. Native text and decoded-image backends may materialize the selected representation before enforcing the return-size limit. Automatic text-input and primary-selection pastes use a 1 MiB limit. A single-window close and a session exit are distinct `CloseReason`s. A session exit asks every admitted window before retiring surfaces.
-10. **External paint, cursor and scheduling.** Hosts borrow `PaintOverlay` for post-children paint under the widget's transform and ancestor clip. They borrow `CursorResolver` for eligible hit-route nodes in local coordinates, also after stationary-pointer reconciliation. Neither callback is retained by `UiTree`. With on-demand redraw, a `request_anim_frame(node)` issued by input wakes the next frame; one issued during a frame is consumed after presentation. Call again each frame for ongoing work. [ADR-0001](./adr/0001-hostless-runtime.md)
-11. **Text presentation and editing.** Label reveal counts extended grapheme clusters. `after-shaping` keeps full layout and only masks paint, while `before-shaping` measures the prefix. Per-glyph effects use the caller's animation clock and are neutral under reduced motion. Rich spans can set family, style, and background paint and expose an ID through `UiTree::text_link_at`. Editors take themeable caret, selection, and placeholder colors. Their maximum length counts Unicode scalar values, independent of the UTF-8 and UTF-16 offsets used by editing and IME.
-12. **Airspace Firewall.** External native content (WebView, hardware video decoders, 3D and map SDKs) must composite via offscreen `TextureId`, `render_slot`, or `Viewport` surfaces. Retained UI layers may not embed native OS child HWNDs or equivalent native child views. All embedded content participates in the shared clip, transform, and z-order rules so menus, popovers, and toasts remain unobstructed. The host owns the lifecycle of independent windows and native popups.
+Use `evaluate_command` for ordinary command surfaces and `evaluate_overlay_command`
+for a selection that closes a layer. Obtain display context from
+`layer_command_context` and execute with the selection event's snapshot and the
+same explicit arguments. Execution checks liveness, authorization, and eligibility
+before closure, focus restoration, or action delivery. Check both the target
+and the captured focus after closure. The host owns `UndoPolicy`. Chords retain
+first-stroke scope. A disabled match consumes the shortcut and hover-first
+routing preserves keyboard focus. [Scoped commands ADR](adr/0019-scoped-commands.md)
+
+### Docking and native presentation
+
+- `dockspace::host::LogicalHost` owns splits, tabs, and contained floats.
+  The host supplies geometry, pointer clearance, and time. Redraw after
+  `paint_display_list_with` returns `Deferred` and settle each ready token with
+  `finish_presentation` as `Presented` or `Dropped`. Only a presented frame
+  changes visible placement, pane input, and window semantics. Composition retains
+  pane draw resources and clips in dockspace order. CPU damage includes the old
+  and new bounds of moved panes.
+- A same-item layout change retains the tree, scroll, drafts, and preedit and
+  translates the IME caret into window coordinates. Changing the editing target
+  ends the old session first. `active_document_context` follows committed focus
+  and Document/Utility roles. Escape cancels a captured dock drag and consumes
+  its matching release. `FloatPane` requests a contained float and `CloseTab`
+  requests an app-approved close. Persist dockspace documents with stable
+  external item keys.
+- `DragPayload` carries item handles and `Move`, `Copy`, or `Link` effects. For a
+  host-handled drop, capture a receiving-tree receipt with
+  `capture_drop_destination` and pass it to `DragSession::complete`. Check a
+  deferred `DropDestination` before delivery. Retired destinations cancel the
+  drag. A cross-window drop arrives with `source == None`. `ExternalDropHandoff`
+  carries a lease to an external 3D destination. Dropped or revoked handoffs
+  settle as cancellations. A `DropTarget` admitting `DragKindId::EXTERNAL_FILES`
+  receives one `UiAction::ExternalFileDrop` with the target and ordered paths.
+- `HostSession::with_gpu` accepts the engine's WGPU resources, requirements, and
+  `DeviceErrorState`. The engine forwards errors and device loss. After loss,
+  `HostApp::recover_shared_gpu` supplies a matching replacement and fresh observer.
+  The host creates a replacement for a host-owned GPU. `HostApp::on_gpu_recovered`
+  rebuilds application resources after device-scoped state and surfaces reset.
+- The host syncs window and titlebar theme, zoom, platform preferences, and
+  locale before resolving bindings. An explicit theme update survives a native
+  query that offers no theme. `HostApp::environment` can override preferences
+  per surface. `HostApp::on_actions` borrows `ClipboardService`. Its
+  `read_preferred` negotiates representations in caller order. Text truncates
+  at complete grapheme boundaries. HTML, RGBA8 images, and custom bytes must
+  fit intact. Native backends can materialize the representation before the
+  return-size check. Automatic input and primary-selection pastes are limited
+  to 1 MiB. Closing a window and exiting the session use distinct `CloseReason`s.
+  Session exit asks each admitted window before retiring its surface.
+- `PaintOverlay` and `CursorResolver` are borrowed for their calls. The paint
+  callback runs in the widget's transform and ancestor clip. Cursor resolution
+  uses the eligible hit route, including after stationary-pointer reconciliation.
+  `request_anim_frame` wakes the next frame from input and is consumed after
+  presentation when issued during a frame. Renew the request for ongoing work.
+- Label reveal counts extended grapheme clusters. After-shaping reveal keeps
+  full layout and masks paint. Before-shaping reveal measures the visible
+  prefix. Per-glyph effects use the host clock and settle under reduced motion.
+  Editors count maximum length in Unicode scalar values, with UTF-8 and UTF-16
+  offsets for editing and IME.
+- WebViews, video, maps, and external 3D composite through offscreen `TextureId`,
+  `render_slot`, or `Viewport` surfaces. Fret owns their shared clip, transform,
+  hit testing, and z-order. Independent native windows and popups retain their
+  host-owned lifecycle. [Hostless runtime ADR](adr/0001-hostless-runtime.md)
 
 ### Tree and surface ownership
 
-- The docked primary window composites the visible `HostedSurface`s of one logical dockspace
-  container. Each independent application window or native popup presents its own active surface
-  through stock `winit`. Floating dock panes stay inside the primary container.
-- Each `UiTree` owns one `LayoutState` with one set of logical geometry per `NodeId`. Reuse
-  prepared geometry across projections of the same layout. Mount the blueprint in independent
-  `UiTree`s for simultaneous interactive views that require different layouts of the same HUD.
-  The mounts can share host data through a `DataStore`.
-- The host advances motion once per `UiTree` per frame. Multiple presenting roots in one tree
-  share that tick. Independent trees each receive their own tick. `SurfaceFrame::finish` takes
-  a tree-level tick on each invocation, so callers sharing a tree should schedule one tick
-  and lay out and extract additional roots directly. [ADR-0001](adr/0001-hostless-runtime.md)
+- The docked primary window composites the visible `HostedSurface`s of one logical
+  dockspace. Each independent window or native popup presents its own active
+  surface. Floating panes remain in the primary container.
+- Each `UiTree` owns one `LayoutState` with one logical geometry per `NodeId`.
+  Multiple projections of that layout can share prepared geometry. Simultaneous
+  interactive views with different layouts of the same HUD use independent trees
+  and can share `DataStore` values.
+- Advance motion once per tree per frame. `SurfaceFrame::finish` takes a tree-level
+  tick on each call. For multiple presenting roots in one tree, tick once and
+  lay out and extract additional roots directly. [Hostless runtime ADR](adr/0001-hostless-runtime.md)

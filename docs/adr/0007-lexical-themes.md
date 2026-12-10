@@ -1,40 +1,49 @@
-# ADR-0007: Resolve Themes by Presenting Surface and Lexical Scope
+# ADR-0007: Resolve Theme Contexts Through Lexical Scope
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
 
 ## Context & Decision Drivers
 
-- App and Studio skins can share a presenting surface while retaining different spacing and typography.
-- Slots and overlays can be presented under a different retained parent from their source.
-- Token lookup must preserve authoring intent across template and package boundaries.
+- Two surfaces can present different preferences while sharing component packages.
+- Projected slot content and overlays retain authoring scope distinct from visual parentage.
+- Palette changes need a compact context switch and targeted refresh of geometry-dependent readers.
 
 ## Decision Outcome
 
-The presenting surface supplies shared environment values through queries such as
-`$(env.color-scheme)`. Trusted mounts select the
-matching palette and contrast layers, then apply their explicit theme layers
-in order. Density is a named layer for metrics and can vary by mount or subtree.
+The host supplies the reserved `$env` and `$view` schemas. `tokens` defines
+package token types. `theme ... for` overlays token expressions before
+compile-time dependency evaluation. `@theme(apply: [...])` introduces a local
+lexical context. When applied themes define the same schema, the rightmost
+entry wins.
 
-An `@tokens` block declares typed exports or overrides a token in a locked
-projection. Resolve `$(app::accent.primary)` in the `app` namespace. Within that scope,
-search the nearest inline declaration, named subtree themes from inner to
-outer, active mount layers, and package defaults. Evaluate reactive token
-expressions where they were declared and update their readers when they change.
+Projected slot content keeps caller scope and slot fallback keeps declaration
+scope. `@portal` changes the overlay's layout parent. Theme, direction, and
+context follow lexical ownership through that move, and typography resets to
+the nearest scope's captured `theme_baseline`. [Language specification](../fret-language-spec.md)
 
-Projected slot content keeps the caller's scope; slot fallback uses the
-template's scope. An overlay inherits a uniquely resolved active opener's
-scope in the same authored body and can extend it locally. Otherwise it uses
-its declaration scope. See the [language reference](../fret-language-spec.md)
-and [Core Contracts](../contracts.md) for lookup and surface ownership.
+`ThemeScopePool` stores contexts and lexical parent links outside per-node
+storage. A retained node therefore adds **0 B/node** for theme membership.
+Changing a context is `O(1)` at the scope entry. Paint readers use token
+handles and scoped dynamic subscriptions. A change to layout or metrics uses a
+pruned, allocation-free cursor walk of the marked lexical subtree. A child
+scope that masks every changed schema ends that branch. Theme entries and
+local scope slots have their own bounded pool cost.
+
+`fret-core` provides `ThemeScopePool`, lexical scope frames, and the subtree
+geometry marker. The runtime cutover connects package theme scopes to
+presentation. [Cutover plan](../plans/23-fret-v1-cutover.md)
 
 ## Consequences & Trade-offs
 
-- **Gains**: A surface presents coherent shared preferences while components keep local density and token meaning through slot projection and overlay presentation.
-- **Costs**: Theme resolution carries lexical scope and opener identity through mount expansion and updates.
+| Gains | Costs |
+| --- | --- |
+| Surfaces share preferences without conflating lexical ownership, and ordinary nodes carry no theme-scope bytes. | Mount expansion tracks lexical scope, and geometry-affecting changes revisit the dependent lexical subtree. |
 
 ## Considered Options
 
-- **Surface preferences with lexical themes (Chosen)**: Shared context and local scope represent distinct sources of theme values.
-- **One process-wide theme (Rejected)**: A global lookup is simple but cannot express independent surface preferences or local density cleanly.
-- **Inheritance through the render parent (Rejected)**: Visual parenting is convenient for simple trees but changes the meaning of slotted content and overlays when they are presented elsewhere.
+| Option | Outcome | Reason |
+| --- | --- | --- |
+| Pooled contexts with lexical ownership | Chosen | Presentation context and projected source scope remain explicit and independently updateable. |
+| One process-wide theme | Rejected | Concurrent surfaces could not present distinct preferences. |
+| Visual-parent inheritance alone | Rejected | Slots and overlays would change meaning when projected to another parent. |

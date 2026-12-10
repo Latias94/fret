@@ -1,9 +1,9 @@
 @fret(1)
-
 action note(String?) = "replay.note"
 
-export template LegacyNoteEditor {
-    button("Clear note") {
-        on click => emit note()
+export component LegacyNoteEditor() {
+    row &clear_note(role: .button, a11y_label: "Clear note") {
+        on press => emit note()
+        text("Clear note", selectable: false)
     }
 }

@@ -1,1 +1,1 @@
-ability-hold = { $ability } をチャージするには { $key } を長押しします。
+ability-hold = { $ability }をチャージするには、{ $key }を長押ししてください。

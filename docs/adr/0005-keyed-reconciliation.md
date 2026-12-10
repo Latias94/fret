@@ -1,41 +1,48 @@
-# ADR-0005: Reconcile Validated Assets In Place
+# ADR-0005: Reconcile Compatible Instances with the Two-Level Survivor Map
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
 
 ## Context & Decision Drivers
 
-- Authors need to reload UI assets while the host and the user's interaction remain live.
-- A replacement can change what a node does, even when its authored identity is unchanged.
-- Invalid candidates must leave the currently mounted UI usable.
+- Live source changes should preserve compatible focus, input sessions and local edits.
+- Structural similarity alone must not transfer private interaction state to a different control.
+- A rejected candidate must leave the currently admitted presentation intact.
 
 ## Decision Outcome
 
-Build and validate a candidate against the mount's declarations, bindings,
-and applicable control-part contracts before committing it. A validation
-failure preserves the live tree and store state. A successful update
-reconciles the existing mount in place and retains compatible nodes.
+Prepare the new declaration graph as a candidate, validate its bindings and
+contracts, and publish it only after admission succeeds. Reconciliation consults
+the frozen two-level Survivor Map. Its primary identity is the authored handle
+`&id`, matched by `(ComponentInstanceId, InlineLoopKeyStack, HandleSymbol)`.
+Anonymous stateful nodes use the fallback tuple
+`(ComponentInstanceId, InlineLoopKeyStack, LexicalCallSiteOrdinal,
+CalleeOrTagId)`. The compiler assigns the ordinal to the static call site.
+Keyed loops accept public, non-null `RowKey`, `Int`, `u64`, `String`, or
+`DiscreteEnum` keys. [Language specification](../fret-language-spec.md) |
+[Package and binary ABI specification](../fret-pkg-abi-spec.md)
 
-Under a proved logical owner match explicit `key:` values, scoped `&handle`s,
-compiler-derived structural keys and then unambiguous anonymous positions. A
-sibling insertion can invalidate positional evidence while a named editor under
-the same owner survives. A change of template, projection, primary or business-key
-chain cuts correspondence. Check draft, focus, capture and IME eligibility
-independently and report each affected resource in `PatchImpactReport`.
-[Survivor map](../fret-language-spec.md#38-hot-reload-survivor-map)
+Reuse requires compatible node kind, value type, and ownership. A mismatch
+resets the affected session and removal releases the instance's resources.
+Tracked mounts opt into `MountOptions::track_changes`. Controllers consume
+`MountDelta::sessions_reset` before rebinding and release owners in
+`MountDelta::removed`. Source edits report their impact through
+`PatchImpactReport`. A rejected candidate leaves the admitted tree in place.
 
-Reinitialize incompatible sessions and retire removed instances. Controllers
-that opt into `MountDelta` use it to reset sessions before rebinding and to
-release removed nodes. [Core Contracts](../contracts.md) defines compatibility,
-ownership, and the delta lifecycle.
+The compiler emits owner/name and value-type hashes for local-state survivors
+in `TemplateRom`. Handle and static call-site matching across compiled-bundle
+mounts remain part of the runtime cutover. [Cutover plan](../plans/23-fret-v1-cutover.md)
 
 ## Consequences & Trade-offs
 
-- **Gains**: Valid asset edits preserve compatible interaction and local state, and invalid edits leave the current UI running.
-- **Costs**: Authors must provide stable identities where continuity matters. The runtime checks compatibility, and delta consumers handle resets as well as removals.
+| Gains | Costs |
+| --- | --- |
+| Compatible instances retain interaction state, while static identity and contract checks prevent unrelated nodes from inheriting it. | Authors need stable handles or loop keys when identity must survive structural edits. Incompatible sessions reset explicitly. |
 
 ## Considered Options
 
-- **Validated in-place reconciliation (Chosen)**: Validate before mutation and preserve retained state only where the new declaration shares its contract.
-- **Rebuild the tree on every reload (Rejected)**: Replacement simplifies matching at the cost of discarding compatible focus, drafts, and other retained interaction state.
-- **Binary hot-patching (Rejected)**: Reloading code for asset edits ties content delivery to the toolchain and code loader.
+| Option | Outcome | Reason |
+| --- | --- | --- |
+| Two-level Survivor Map with preflight | Chosen | Explicit identity handles restructures, and static call-site identity provides a constrained fallback. |
+| Rebuild the whole tree on every change | Rejected | This discards compatible interaction state and local edits. |
+| Match only by position or runtime traversal order | Rejected | Branch changes and sibling insertion can assign one control's state to another. |

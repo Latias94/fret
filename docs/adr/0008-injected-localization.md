@@ -1,40 +1,45 @@
-# ADR-0008: Inject Localization at the Host Boundary
+# ADR-0008: Inject Catalog Formatting at the Host Boundary
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
 
 ## Context & Decision Drivers
 
-- Declarative labels need to react to both message argument changes and language changes.
-- Hosts differ in how they store catalogs, format plural messages, and select a locale.
-- Layout and text shaping need language and direction metadata in addition to the message text.
+- Localized expressions depend on both typed arguments and the active locale/catalog revision.
+- Applications may use different catalog tooling and formatting implementations.
+- Inline content order and text direction must remain correct for shaping and accessibility.
 
 ## Decision Outcome
 
-The host supplies a `Localizer` and pinned message catalogs. Check each `t(...)`
-against the base message's scalar and inline signature. On resolver failure,
-discard all partial output before trying the next admitted locale. For `rich_text`,
-place each named prompt or icon as a Parley `InlineBox` in translation order and
-expose its localized alt at the same point in accessible text.
-[Localization and rendering values](../fret-language-spec.md#33-evaluation-localization-and-rendering-values)
+The package manifest's `[i18n]` section identifies its canonical Fluent catalog
+and supported locale inputs. The v1 compiler validates message argument and
+inline-slot signatures against those catalogs and encodes catalog data in the
+bundle's `I18nCatalog` section. Calls use `t(key, args: ..., inline: ...)`, and
+translations may reorder named inline slots. [Language specification](../fret-language-spec.md) |
+[Package and binary ABI specification](../fret-pkg-abi-spec.md)
 
-Localization expressions subscribe to their argument paths and to the locale
-revision. The localizer advances that revision when the locale or message data
-changes, and the runtime refreshes subscribed expressions during settlement.
+At runtime, the host supplies the formatter through the `Localizer` seam. It
+reports the active BCP 47 locale, text direction and a revision that changes
+with its active catalog data. The runtime reevaluates subscribed localization
+bindings when their arguments or locale revision changes, and uses translated
+inline order for both rich-text placement and accessible text. If a catalog
+cannot resolve a message, it discards partial output before the next admitted
+locale is tried. A Fluent adapter can implement the formatter, with catalogs
+owned by the host.
 
-The runtime uses the supplied locale and document direction for language-aware
-text shaping and directional layout. A lightweight message table or the
-optional Fluent adapter can supply the same interface. See
-[Core Contracts](../contracts.md) for the localization boundary and
-[companion kits](../../kits/README.md) for the Fluent adapter.
+The compiler validates and emits catalogs. The runtime cutover connects them to
+the `fret-data::Localizer` interface and CLI workflow. [Cutover plan](../plans/23-fret-v1-cutover.md)
 
 ## Consequences & Trade-offs
 
-- **Gains**: Hosts can use their own catalogs while retaining reactive declarative text and shared layout behavior.
-- **Costs**: Hosts integrate a formatter, keep its revision and language metadata current, and provide appropriate fonts for the languages they support.
+| Gains | Costs |
+| --- | --- |
+| Hosts choose catalog infrastructure while source contracts catch message mismatches and runtime bindings follow locale changes. | Hosts maintain catalog revisions and language metadata, and supply fonts for their supported scripts. |
 
 ## Considered Options
 
-- **Host-injected `Localizer` (Chosen)**: Catalog implementation stays with the host while the runtime owns binding refresh and presentation.
-- **Fluent embedded in the runtime (Rejected)**: A default formatter would simplify one integration but impose its dependency and catalog format on all hosts.
-- **Only host-preformatted strings (Rejected)**: This keeps translation outside the runtime but pushes declarative argument dependencies and refresh logic into application code.
+| Option | Outcome | Reason |
+| --- | --- | --- |
+| Manifest-declared catalogs with a host formatter seam | Chosen | Compile-time signatures and runtime locale choice have distinct owners. |
+| One mandatory embedded formatter | Rejected | Every host would inherit a formatter and catalog representation whether needed or not. |
+| Host-preformatted literal strings only | Rejected | Locale and argument dependencies would be duplicated in application code. |

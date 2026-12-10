@@ -1,52 +1,49 @@
-# ADR-0025: Distribute UI Components as Open Source Assets
+# ADR-0025: Distribute Reusable Components as Explicit Source Packages
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
 
 ## Context & Decision Drivers
 
-- Applications need reusable UI that they can inspect, customize, and validate with
-  the same tooling as their own `.fret` sources.
-- Official and third-party components need stable import identities and predictable
-  installation, while themes and skins evolve independently of controller behavior.
+- Applications need reusable UI that can be inspected and compiled with their own components.
+- Official and external packages need stable identities, explicit public imports and host capability contracts.
+- Embedded delivery, package installation and editable local sources have distinct owners.
 
 ## Decision Outcome
 
-Distribute templates, styles, themes, and supporting assets as `.fret` source packages
-under canonical package identities. Official App, Studio, Game (whitebox-first
-tactical archetypes reskinned via tokens and materials), and icon packages use
-the same source model and provider interfaces as external packages. Embedded
-delivery and filesystem overrides resolve through those interfaces.
+Distribute reusable templates, skins, themes, tokens and supporting sources as
+packages compiled by the `@fret(1)` toolchain. The canonical package
+identity is the exact manifest name, for example `@fret_ui/app` or
+`@fret_ui/studio`. Imports and dependency keys use that same identity. The
+package manifest declares its entry, dependencies, resources and `[exports]`
+table. External packages import explicit exported subpaths. Entry modules
+re-export the intended public declarations. Internal modules and
+files remain package implementation details. The frozen [package and binary
+ABI specification](../fret-pkg-abi-spec.md) defines manifest and export
+resolution.
 
-Registry manifests declare package identity, license, entry, files and checksums, and
-any dependencies or required kits. Verify package files and imports before installing.
-Import mode preserves package references. Copy mode rewrites them into editable project
-sources. Record the resolved packages, checksums, and import mappings in the lockfile.
-Preserve local edits on reinstall unless the caller explicitly requests replacement.
+The compiler links libraries into application bundles. Hosts may deliver
+verified bundles or serve source assets through an injected provider. Both
+paths honor manifest identity and export visibility.
+Third-party component skins attach to public `export part` contracts and
+declared controller protocols. Catalog
+stories serve documentation and preview. Release packages link the source
+closure declared by their manifests.
 
-A package entry uses `export import` to expose the public closure of component
-modules, preserving their projection, effective layer and source order. Style facts
-remain private to their defining projection. A library cannot export a rule in
-`overrides`. Keep catalog-only `@story` dependencies outside production imports,
-installation, embedded assets and generated host bindings. [Module linking](../fret-language-spec.md#31-symbols-types-and-values)
-
-Installed sources go through the ordinary compiler and validated reload path. Skins
-wire semantic parts and ports to the same headless controllers used by local sources.
-See the [core contracts](../contracts.md) for package resolution and runtime attachment,
-and the [CLI guide](../../kits/fret-cli/README.md) for installation behavior.
+Canonical manifests for official packages, embedded asset parity, CLI
+installation, and publication are covered by the registry and tooling cutover
+tracks. [Cutover plan](../plans/23-fret-v1-cutover.md)
 
 ## Consequences & Trade-offs
 
-- **Gains**: The same assets support built-in delivery, third-party publishing, local
-  overrides, and inspection with the ordinary authoring tools.
-- **Costs**: Installers track provenance and local edits, and consumers supply any
-  controller kits a source package declares.
+| Gains | Costs |
+| --- | --- |
+| Official and external components share inspectable source semantics and explicit package-level public interfaces. | Package owners curate exports and dependency metadata, while installer and embedded-provider paths need coordinated migration. |
 
 ## Considered Options
 
-- **Open source packages through shared interfaces (Chosen)**: Reusable UI remains
-  inspectable and participates in the same validation and reload flow as app sources.
-- **Platform-specific binary plugins (Rejected)**: Distribution would depend on
-  native loading and binary compatibility even for changes to templates or skins.
-- **Built-in registries only (Rejected)**: External authors would lack the same
-  package resolution and installation path used by the official packs.
+| Option | Outcome | Reason |
+| --- | --- | --- |
+| Explicit source packages with canonical identities and exports | Chosen | Hosts, editors and package providers can share one validated component contract. |
+| Native binary plugins for presentational changes | Rejected | Even source-only updates would require platform-specific loading and binary compatibility. |
+| A privileged built-in-only catalog | Rejected | External packages would have no reusable package/import contract. |

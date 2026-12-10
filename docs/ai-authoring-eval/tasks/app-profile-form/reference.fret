@@ -1,27 +1,52 @@
 @fret(1)
-
-import { Input } from "@fret-ui/app/components/field.fret"
-import { Switch } from "@fret-ui/app/components/switch.fret"
-import "@fret-ui/app/themes/dark.fret"
-
 extern draft_name: String = "profile.draft_name"
+
 extern draft_digest: Bool = "profile.draft_digest"
+
+extern readonly trimmed_name: String = "profile.trimmed_name"
+
 action save_profile(display_name: String, weekly_digest: Bool) = "profile.save"
 
-export template ProfileForm {
-    col {
-        width: 320px
-        padding: 12px
-        gap: 12px
-        Input(label: "Display name", value <=> draft_name)
-        Switch(label: "Send a weekly digest", checked <=> draft_digest)
-        button("Save changes") {
-            height: 36px
-            bg: $(accent.primary)
-            color: $(text.on-accent)
-            radius: $(radius.md)
-            disabled: trim(draft_name) == ""
-            on click => emit save_profile(display_name: trim(draft_name), weekly_digest: draft_digest)
+component NameInput(inout! value: String) wraps headless::TextInput {
+    frame &editor(w: 1fr, h: 36dp, pad_x: 8dp, bg: #263244, a11y_label: "Display name")
+        as part input {
+        text(value, w: 1fr, truncate: true)
+    }
+}
+
+component DigestSwitch(inout! checked: Bool) wraps headless::Switch {
+    row &trigger(a11y_label: "Send a weekly digest", pad: 8dp, gap: 8dp) as part trigger {
+        on press => emit write_intent(checked, !checked)
+        text("Send a weekly digest", selectable: false)
+        text(checked ? "On" : "Off", selectable: false)
+    }
+}
+
+skin SaveSkin {
+    bg: #2563eb
+    radius: 6dp
+    when .disabled { opacity: 0.5 }
+}
+
+export component ProfileForm() {
+    col(w: 320dp, pad: 12dp, gap: 12dp, color: #f8fafc, bg: #152037) {
+        text("Display name", selectable: false)
+        NameInput(value <=> draft_name)
+        DigestSwitch(checked <=> draft_digest)
+        row &save(
+            skin: SaveSkin,
+            role: .button,
+            a11y_label: "Save changes",
+            h: clamp(36dp, .fit, 56dp),
+            pad_x: 8dp,
+            disabled: trimmed_name == "",
+        ) {
+            on press => {
+                if trimmed_name != "" {
+                    emit save_profile(display_name: trimmed_name, weekly_digest: draft_digest)
+                }
+            }
+            text("Save changes", selectable: false)
         }
     }
 }

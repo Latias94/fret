@@ -1,23 +1,63 @@
 @fret(1)
-
-import { DockTab, DockTabBar } from "@fret-ui/studio/components/dock_tab_bar.fret"
-import { SplitPanel } from "@fret-ui/studio/components/split_panel.fret"
-import "@fret-ui/studio/themes/dark.fret"
+export struct DockTab {
+    id: RowKey
+    label: String
+    dirty: Bool
+    closable: Bool
+}
 
 extern readonly documents: List<DockTab> = "editor.documents"
+
 extern active_document: RowKey? = "editor.active_document"
+
 action close_document(document: RowKey) = "editor.close_document"
 
-export template EditorDock {
-    state split: Number = 0.72
-    SplitPanel(ratio <=> split, min_first: 180, min_second: 160) {
-        root { height: 300px }
-        slot first {
-            DockTabBar(tabs: documents, active <=> active_document) {
-                on close(request) => emit close_document(document: request.key)
-                slot panels { text("Document viewport") }
+component SplitPane(inout! value: Number, ...root: Props<Layout>) wraps headless::SplitPane {
+    row(...root, gap: 6dp) {
+        col(w: fr(value)) as part first {
+            slot first
+        }
+        frame(w: 6dp, h: .fill, bg: #394253) as part handle
+        col(w: fr(1.0 - value)) as part second {
+            slot second
+        }
+    }
+}
+
+component DockTabBar(tabs: List<DockTab>, inout! active: RowKey?) wraps headless::Tabs {
+    event close(document: RowKey)
+
+    row(gap: 4dp, a11y_label: "Documents") as part tab_list {
+        for tab in tabs key tab.id {
+            row &tab_row(gap: 4dp, pad: 4dp, item_key: tab.id) as part tab {
+                when tab.id == active { bg: #31476c }
+                on press => emit write_intent(active, tab.id)
+                text(tab.dirty ? f"{tab.label} •" : tab.label, selectable: false)
+                if tab.closable {
+                    row(role: .button, a11y_label: f"Close {tab.label}") {
+                        on press => emit self::close(document: tab.id)
+                        text("×", selectable: false)
+                    }
+                }
             }
         }
-        slot second { text("Inspector") }
+    }
+}
+
+export component EditorDock() {
+    state split: Number = 0.72
+
+    SplitPane(value <=> split, w: 640dp, h: 300dp) {
+        fill first {
+            col(gap: 8dp) {
+                DockTabBar(tabs: documents, active <=> active_document) {
+                    on close(document: id) => emit close_document(document: id)
+                }
+                text("Document viewport")
+            }
+        }
+        fill second {
+            text("Inspector")
+        }
     }
 }

@@ -1,39 +1,50 @@
 @fret(1)
-
 extern readonly status: String = "service.status"
 
-@tokens {
-    surface.base: #202630
-    text.primary: #edf3ff
-}
-
-export theme dark @theme(palette: "dark") {
-    @tokens {
-        surface.base: #202630
-        text.primary: #edf3ff
+export tokens StatusTokens as status_ui {
+    surface {
+        base: Color = #202630
+    }
+    text {
+        primary: Color = #edf3ff
     }
 }
 
-export theme light @theme(palette: "light") {
-    @tokens {
-        surface.base: #f5f8fd
-        text.primary: #202630
+export theme dark for StatusTokens {
+    surface {
+        base = #182431
+    }
+    text {
+        primary = #edf3ff
     }
 }
 
-export theme high_contrast @theme(contrast: true) {
-    @tokens {
-        surface.base: #000
-        text.primary: #fff
+export theme light for StatusTokens {
+    surface {
+        base = #f5f8fd
+    }
+    text {
+        primary = #202630
     }
 }
 
-export template ServiceStatus {
-    col {
-        padding: 16px
-        gap: 8px
-        bg: $(surface.base)
-        text("Service status") { color: $(text.primary) }
-        text(status) { color: $(text.primary) }
+export theme high_contrast for StatusTokens {
+    surface {
+        base = #000
+    }
+    text {
+        primary = #fff
+    }
+}
+
+export component ServiceStatus(use_light: Bool = false) {
+    col(w: 280dp, pad: 16dp, gap: 8dp, bg: $status_ui.surface.base, color: $status_ui.text.primary)
+        @theme(
+            apply: $env.prefers_high_contrast ? [use_light ? light : dark, high_contrast] : [
+                use_light ? light : dark,
+            ],
+        ) {
+        text("Service status", selectable: false)
+        text(status)
     }
 }

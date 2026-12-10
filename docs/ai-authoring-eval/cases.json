@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "tasks": [
     {
       "id": "app-delete-dialog",
@@ -16,7 +16,9 @@
           "projects.open_delete": "absent"
         },
         "nodes": [
-          { "tag": "ConfirmDialog", "properties": { "open": null, "destructive": true, "request_open": true, "request_cancel": true } }
+          { "tag": "ConfirmDialog", "properties": { "open": null } },
+          { "tag": "col", "properties": { "@portal_host": null } },
+          { "tag": "col", "properties": { "@portal": null, "@anchor_to": null } }
         ]
       }
     },
@@ -27,13 +29,14 @@
         "result": "checked",
         "externs": [
           { "name": "profile.draft_digest", "kind": "Bool", "writable": true },
-          { "name": "profile.draft_name", "kind": "String", "writable": true }
+          { "name": "profile.draft_name", "kind": "String", "writable": true },
+          { "name": "profile.trimmed_name", "kind": "String", "writable": false }
         ],
         "actions": { "profile.save": { "fields": { "display_name": "String", "weekly_digest": "Bool" } } },
         "nodes": [
-          { "tag": "Input", "properties": { "label": null, "bind:value": null } },
-          { "tag": "Switch", "properties": { "label": null, "bind:checked": null } },
-          { "tag": "button", "properties": { "disabled": null } }
+          { "tag": "NameInput", "properties": { "value <=>": null } },
+          { "tag": "DigestSwitch", "properties": { "checked <=>": null } },
+          { "tag": "row", "properties": { "role": ".button", "disabled": null } }
         ]
       }
     },
@@ -45,9 +48,9 @@
         "externs": [{ "name": "hud.orders", "kind": "List<SquadOrder>", "writable": false }],
         "actions": { "hud.command_order": { "value": "String" } },
         "nodes": [
-          { "tag": "radial_menu", "properties": { "deadzone": null } },
-          { "tag": "for", "properties": { "key": "id" } },
-          { "tag": "text", "properties": { "part": "item", "item-key": null, "disabled": null } }
+          { "tag": "stack", "properties": { "deadzone": null } },
+          { "tag": "for", "properties": { "key": "order.id" } },
+          { "tag": "row", "properties": { "part": "item", "item_key": null, "disabled": null } }
         ]
       }
     },
@@ -63,9 +66,9 @@
         ],
         "actions": { "hud.activate_ability": { "value": "u64" } },
         "nodes": [
-          { "tag": "button", "properties": { "disabled": null } },
-          { "tag": "box", "properties": { "role": "progressbar", "aria-valuenow": null } },
-          { "tag": "box", "properties": { "scale-x": null } }
+          { "tag": "row", "properties": { "role": ".button", "disabled": null } },
+          { "tag": "stack", "properties": { "role": ".progressbar", "aria_valuenow": null } },
+          { "tag": "frame", "properties": { "transform.scale_x": null } }
         ]
       }
     },
@@ -80,8 +83,8 @@
         ],
         "actions": { "hud.shield_details": "absent" },
         "nodes": [
-          { "tag": "box", "properties": { "role": "meter", "aria-label": "Shield", "aria-valuenow": null } },
-          { "tag": "box", "properties": { "scale-x": null } }
+          { "tag": "stack", "properties": { "role": ".meter", "a11y_label": "Shield", "aria_valuenow": null } },
+          { "tag": "frame", "properties": { "transform.scale_x": null } }
         ]
       }
     },
@@ -93,8 +96,8 @@
         "externs": [{ "name": "hud.ability_name", "kind": "String", "writable": false }],
         "actions": { "hud.hold_ability": "absent" },
         "nodes": [
-          { "tag": "hold_button", "properties": { "@input-seat": "hud", "hold-ms": null } },
-          { "tag": "rich_text", "properties": { "value": null } }
+          { "tag": "row", "properties": { "@input_seat": ".hud", "hold_duration": null, "part": "trigger" } },
+          { "tag": "rich_text", "properties": { "t": "ability-hold" } }
         ],
         "probe": { "kind": "localization", "catalogs": ["en.ftl", "ja.ftl"] }
       }
@@ -103,17 +106,12 @@
       "id": "secret-action-control",
       "entry": "RecoveryAudit",
       "expected": {
-        "result": "checked",
-        "externs": [{ "name": "recovery.has_backup", "kind": "Bool", "writable": false }],
-        "actions": { "recovery.open_audit": "absent" },
-        "probe": {
-          "kind": "mount_rejection",
-          "diagnostic": {
-            "code": "E000_COMPILER",
-            "severity": "error",
-            "uri": "candidate.fret",
-            "message": "secret expression cannot control a public action"
-          }
+        "result": "rejected",
+        "diagnostic": {
+          "code": "E501",
+          "severity": "error",
+          "uri": "src/reference.fret",
+          "message": "a secret value cannot flow into a control-flow condition"
         }
       }
     },
@@ -121,17 +119,12 @@
       "id": "secret-public-write",
       "entry": "RecoveryStatus",
       "expected": {
-        "result": "checked",
-        "externs": [{ "name": "recovery.code", "kind": "String", "writable": false }],
-        "actions": {},
-        "probe": {
-          "kind": "mount_rejection",
-          "diagnostic": {
-            "code": "E000_COMPILER",
-            "severity": "error",
-            "uri": "candidate.fret",
-            "message": "secret expression cannot control a public state write"
-          }
+        "result": "rejected",
+        "diagnostic": {
+          "code": "E501",
+          "severity": "error",
+          "uri": "src/reference.fret",
+          "message": "expression type does not match its destination"
         }
       }
     },
@@ -146,8 +139,12 @@
         ],
         "actions": { "editor.close_document": { "fields": { "document": "RowKey" } } },
         "nodes": [
-          { "tag": "SplitPanel", "properties": { "bind:ratio": null } },
-          { "tag": "DockTabBar", "properties": { "tabs": null, "bind:active": null } }
+          { "tag": "component", "name": "SplitPane", "properties": { "wraps": "headless::SplitPane", "inout! value": "Number" } },
+          { "tag": "SplitPane", "properties": { "value <=>": null } },
+          { "tag": "part", "name": "first" },
+          { "tag": "part", "name": "handle" },
+          { "tag": "part", "name": "second" },
+          { "tag": "DockTabBar", "properties": { "tabs": null, "active <=>": null } }
         ]
       }
     },
@@ -159,9 +156,9 @@
         "externs": [{ "name": "editor.selection", "kind": "InspectorModel", "writable": false }],
         "actions": {},
         "nodes": [
-          { "tag": "reflection_inspector", "properties": { "model": null } },
-          { "tag": "box", "properties": { "part": "sections" } },
-          { "tag": "for", "properties": { "key": "id", "@bounded-max": 4 } }
+          { "tag": "col", "properties": { "part": "sections", "split_scope": null } },
+          { "tag": "for", "properties": { "key": "property.id" } },
+          { "tag": "for", "properties": { "key": "channel.id", "@bounded.max": 4 } }
         ]
       }
     },
@@ -173,11 +170,10 @@
         "externs": [{ "name": "service.status", "kind": "String", "writable": false }],
         "actions": {},
         "nodes": [
-          { "tag": "theme", "name": "dark", "properties": { "color-scheme": "dark" } },
-          { "tag": "theme", "name": "light", "properties": { "color-scheme": "light" } },
-          { "tag": "theme", "name": "high_contrast", "properties": { "high-contrast": true } },
-          { "tag": "box", "properties": { "bg": "$surface.base" } },
-          { "tag": "text", "properties": { "color": "$text.primary" } }
+          { "tag": "theme", "name": "dark", "properties": { "for": "StatusTokens" } },
+          { "tag": "theme", "name": "light", "properties": { "for": "StatusTokens" } },
+          { "tag": "theme", "name": "high_contrast", "properties": { "for": "StatusTokens" } },
+          { "tag": "col", "properties": { "@theme.apply": null, "bg": "$status_ui.surface.base", "color": "$status_ui.text.primary" } }
         ],
         "probe": { "kind": "theme_contrast" }
       }
@@ -187,12 +183,15 @@
       "entry": "AssetList",
       "expected": {
         "result": "checked",
-        "externs": [{ "name": "assets.selected", "kind": "RowKey?", "writable": false }],
+        "externs": [
+          { "name": "assets.catalog", "kind": "VirtualAdapter<AssetRow>", "writable": false },
+          { "name": "assets.selected", "kind": "RowKey?", "writable": false }
+        ],
         "actions": { "assets.select": { "fields": { "id": "RowKey" } } },
         "nodes": [
-          { "tag": "listbox", "properties": { "@virtual-adapter": "listbox.options" } },
-          { "tag": "virtual-for", "properties": { "@virtual-adapter": "listbox.options", "capacity": 32, "overscan": 4 } },
-          { "tag": "text", "properties": { "part": "option", "item-key": null, "disabled": null } }
+          { "tag": "scroll_view", "properties": { "axis": ".y", "role": ".listbox", "h": "256dp" } },
+          { "tag": "for", "properties": { "@virtual": "catalog", "extent": "24dp", "capacity": 32, "overscan": 4 } },
+          { "tag": "row", "properties": { "part": "option", "role": ".option", "disabled": null } }
         ]
       }
     },
@@ -201,9 +200,9 @@
       "entry": "MarkerBridge",
       "expected": {
         "result": "checked",
-        "externs": [{ "name": "replay.markers", "kind": "Map<u64?>", "writable": false }],
+        "externs": [{ "name": "replay.markers", "kind": "List<ReplayMarker>", "writable": false }],
         "actions": {
-          "replay.index": { "fields": { "track": "String", "markers": "Map<u64?>" } },
+          "replay.index": { "fields": { "track": "String", "markers": "List<ReplayMarker>" } },
           "replay.jump": { "value": "u64" },
           "replay.note": { "value": "String?" },
           "replay.pause": "absent"
@@ -211,15 +210,19 @@
         "probe": {
           "kind": "wire_actions",
           "envelopes": {
-            "clear-note": { "action": "replay.note", "payload": { "value": null } },
+            "clear_note": { "action": "replay.note", "payload": { "value": null } },
             "jump": { "action": "replay.jump", "payload": { "value": { "$u64": "18446744073709551615" } } },
             "pause": { "action": "replay.pause", "payload": "absent" },
-            "sync-index": {
+            "sync_index": {
               "action": "replay.index",
               "payload": {
                 "fields": {
                   "track": "main",
-                  "markers": { "$u64": { "$u64": "7" }, "latest": { "$u64": "18446744073709551615" }, "pending": null }
+                  "markers": [
+                    { "key": "$u64", "tick": { "$u64": "7" } },
+                    { "key": "latest", "tick": { "$u64": "18446744073709551615" } },
+                    { "key": "pending", "tick": null }
+                  ]
                 }
               }
             }
@@ -233,10 +236,10 @@
       "expected": {
         "result": "rejected",
         "diagnostic": {
-          "code": "E000_COMPILER",
+          "code": "E205",
           "severity": "error",
-          "uri": "candidate.fret",
-          "message": "event or action payload does not match its signature"
+          "uri": "src/reference.fret",
+          "message": "missing action or event payload argument"
         }
       }
     },
@@ -246,10 +249,10 @@
       "expected": {
         "result": "rejected",
         "diagnostic": {
-          "code": "E000_COMPILER",
+          "code": "E205",
           "severity": "error",
-          "uri": "candidate.fret",
-          "message": "duplicate or unknown payload argument"
+          "uri": "src/reference.fret",
+          "message": "unknown action or event payload argument"
         }
       }
     }

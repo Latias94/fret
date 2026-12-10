@@ -1,12 +1,15 @@
 @fret(1)
+extern readonly has_backup: Secret<Bool> = "recovery.has_backup"
 
-extern readonly secret has_backup: Bool = "recovery.has_backup"
 action open_audit() = "recovery.open_audit"
 
-export template RecoveryAudit {
-    button("Open recovery audit") {
-        on click => {
-            if (has_backup) { emit open_audit() }
+export component RecoveryAudit() {
+    row &audit(role: .button, a11y_label: "Open recovery audit") {
+        on press => {
+            if has_backup {
+                emit open_audit()
+            }
         }
+        text("Open recovery audit", selectable: false)
     }
 }

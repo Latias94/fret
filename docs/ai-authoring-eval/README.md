@@ -1,8 +1,8 @@
 # First-attempt Fret authoring evaluation
 
-This corpus measures whether an agent's first complete `@fret(1)` submission meets a task's authoring contract. It contains 15 tasks, including 11 accepted modules, two typed-action compiler rejections, and two Secret privacy rejections at mount. The evaluator runs offline with the checkout's CLI and embedded packages. It takes saved submissions as input and makes no model calls.
+Corpus version 2 targets frozen `@fret(1)`. Its 15 tasks include 11 accepted modules, two typed-action compiler rejections, and two `Secret<T>` compiler rejections. Every task uses a self-contained App module with explicit host inputs. This lets the compiler test the corpus independently of the registry migration.
 
-[The corpus index](cases.json) pins each entry point and its expected result. Each task directory contains a standalone `prompt.md` and a `reference.fret`. The localization task also supplies two Fluent catalogs.
+Each task directory contains a standalone `prompt.md` and a `reference.fret`. The localization task also supplies two Fluent catalogs. The corpus index records entry names, host contracts, source requirements, and expected diagnostic codes. [Corpus index](cases.json)
 
 | Task | Exercise |
 | --- | --- |
@@ -13,47 +13,41 @@ This corpus measures whether an agent's first complete `@fret(1)` submission mee
 | [game-shield-hud](tasks/game-shield-hud/prompt.md) | Accessible meter and safe division |
 | [i18n-rich-shortcut](tasks/i18n-rich-shortcut/prompt.md) | Localized inline input prompt and seat routing |
 | [secret-action-control](tasks/secret-action-control/prompt.md) | Secret control taint on the occurrence of a payload-free action |
-| [secret-public-write](tasks/secret-public-write/prompt.md) | Secret data taint through a derived Boolean into public state |
+| [secret-public-write](tasks/secret-public-write/prompt.md) | A comparison whose result retains Secret taint at a public write |
 | [studio-dock-tabs](tasks/studio-dock-tabs/prompt.md) | Split pane, dock tabs and a typed close request |
 | [studio-property-inspector](tasks/studio-property-inspector/prompt.md) | Reflected rows, bounded channels and mixed values |
 | [theme-status-card](tasks/theme-status-card/prompt.md) | Light and dark palettes with a high-contrast overlay |
-| [virtual-asset-list](tasks/virtual-asset-list/prompt.md) | Paired adapter directives, bounded overscan and stable row keys |
-| [wire-action-envelopes](tasks/wire-action-envelopes/prompt.md) | Absent, explicit null, maximum `u64` and named `Map<u64?>` payloads |
+| [virtual-asset-list](tasks/virtual-asset-list/prompt.md) | Host `VirtualAdapter<T>`, bounded viewport and stable row keys |
+| [wire-action-envelopes](tasks/wire-action-envelopes/prompt.md) | Absent versus explicit null, maximum `u64`, and a named `List<ReplayMarker>` payload |
 | [wire-missing-payload](tasks/wire-missing-payload/prompt.md) | Nullable positional action called without an argument |
 | [wire-wrong-field](tasks/wire-wrong-field/prompt.md) | Named action called with an obsolete field |
 
 ## Validate the checked-in references
 
-Run from the repository root with the toolchain and locked dependencies already cached.
+Run from the repository root.
 
 ```sh
-cargo nextest run --offline --locked --manifest-path kits/Cargo.toml \
-  -p fret-cli --test zero_shot_ai_eval
+cargo nextest run -p fret-compiler --test ai_eval_references
 ```
 
-The default test evaluates every `reference.fret` and reports deviations by task ID. Each candidate runs in a fresh directory under Cargo's integration-test output directory. Set `FRET_EVAL_TMP_DIR` to an existing task scratch directory to choose a different location. The runner removes its temporary directories on exit.
+The test matches the 15 IDs in `cases.json` to the task directories and checks that each has a prompt and a canonically formatted reference. It supplies a minimal `fret.toml` through `MemoryPackageFs` for each module and includes both catalogs and locale configuration for the localization task. It compiles each reference with `compile_package` and reports failures by task ID.
 
-## Collect and score first attempts
+- Each accepted reference must compile with zero diagnostics and emit an App `.fretb` that passes `verify_fretb_envelope`.
+- Each rejected reference must produce exactly one source-spanned error and emit no `.fretb` or `.fretpak`. The test pins `E501` for both Secret cases and `E205` for both action cases, along with their messages and the exact byte range of each offending expression.
 
-1. Start a fresh agent context per task. Give it `prompt.md` and the common instruction, “Return one complete `@fret(1)` file. You may import the embedded Fret packages.” Supply the two `.ftl` files with the localization task as fixed inputs. Keep the references, [corpus index](cases.json), and grader output outside that context.
-2. For a prompt-only baseline, capture the first complete response before running a check or presenting any diagnostic. For comparisons with the Fret authoring skill or LSP, record which materials or editor assistance the agent could use while drafting. Freeze each first complete file before giving feedback on that file. Record the commit, corpus version, model, model settings, and assistance policy for each run.
-3. Save the first response as `<task-id>.fret` in your submissions directory, with only the Fret source. Score the frozen files by pointing the environment variable at that directory.
+## Collect first attempts
 
-```sh
-FRET_EVAL_CANDIDATES_DIR="$submissions" \
-  cargo nextest run --offline --locked --manifest-path kits/Cargo.toml \
-  -p fret-cli --test zero_shot_ai_eval --run-ignored only --no-capture
-```
+1. Start a fresh agent context per task. Give it `prompt.md` and ask for one complete, self-contained `@fret(1)` module. Supply the two `.ftl` files with the localization task. Keep the references, index, and grader output outside that context.
+2. Save the first complete response as `<task-id>.fret` before giving diagnostic feedback. For a prompt-only baseline, capture the response before running a check. For runs with the authoring skill or LSP, record the materials and editor assistance available while drafting.
+3. Record the commit, corpus version, model, model settings, and assistance policy. Compare rates within the same corpus version and assistance conditions.
 
-The scorer prints one `FRET_EVAL_SCORE` line with JSON containing the corpus version, `passed`, `total`, `pass_rate` as a fraction, and each task's result and failure reason. The denominator is all 15 tasks. A missing or unreadable submission earns zero for that task. The scoring command exits successfully once it produces a report, regardless of the measured rate. Compare rates within the same corpus version and reported assistance conditions.
+## Scoring contract
 
-## What earns a pass
+The reference test covers formatting, compiler diagnostics, and binary envelopes. First-attempt scoring for corpus v2 also needs source and host-contract checks and the mounted probes described here. The existing `fret-cli` scorer in `zero_shot_ai_eval.rs` awaits that tooling and mount integration before it can score corpus v2. [Implementation plan](../plans/23-fret-v1-cutover.md)
 
-- Static acceptance requires exit 0 and an empty diagnostic list from `fret check --deny-warnings`. The CLI schema must expose the exact extern names, types, and write grants and action IDs in the index. The linked module must have actual write routes for those writable externs. `fret-bindgen` must generate the selected entry and match every action's payload shape and types. Authored node gates check the requested control, directive, or property in the reachable entry and its local themes.
-- A typed-action rejection requires exit 1 and the single expected `fret check` diagnostic, matched by code, severity, URI, and message. `fret bindgen` must also reject the payload and emit no bindings. A Secret case must pass the static and manifest gates, then produce the single expected privacy diagnostic from a failed mount in `fret preview --check --backend cpu`.
-- The wire task mounts headlessly, triggers each keyed button, and requires one emitted action per click. It compares exact envelope values after schema-guided encoding and verifies decoding back to the same envelope. The host seed includes a maximum `u64`, a null map value, and an ordinary map key named `$u64`.
-- The localization task runs `fret l10n` against both pinned catalogs. The theme task runs `fret tokens check` and requires passing foreground/background pairs in dark, light, and high contrast.
+- For an accepted task, check the exported entry, extern names, types and write grants, live write routes, action payloads, and source requirements recorded in `cases.json`. In `nodes`, a `null` property expectation means the property or directive is present with an authored expression. Literal expectations pin spelling or value.
+- For a rejected task, match the single expected compiler diagnostic on the intended control-flow, write, or payload expression.
+- For localization, check both Fluent signatures at compile time and verify inline reading order and accessible alternatives when mounted. For theming, sample the resolved foreground and background in dark, light, and high contrast.
+- For the wire probe, press each button and round-trip its action through the host codec. Compare the expected envelopes, including a payload-free action, an explicit nullable payload, and nested nullable ticks. The string key `$u64` remains distinct from the tagged unsigned tick representation.
 
-Each task earns one point when all of its gates pass. The score measures checked source and host-facing contracts, with the explicit runtime probes above. Visual polish and full interaction coverage are outside this metric. For example, the virtual task checks the authored viewport, loop and payload contract without allocating a host catalog.
-
-When changing the benchmark, update the prompt, reference and expected gates together. Increment `version` in the corpus index for a change to the task set or scoring criteria and record the new version with subsequent runs.
+Each task earns one point when its applicable gates pass. Divide by all 15 tasks, counting missing or unreadable submissions as zero. Update the prompt, reference, index, and rejection expectations together. Increment the corpus version when tasks or scoring criteria change.

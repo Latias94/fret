@@ -1,29 +1,36 @@
 @fret(1)
+export struct ReplayMarker {
+    key: String
+    tick: u64?
+}
 
-extern readonly markers: Map<u64?> = "replay.markers"
+extern readonly markers: List<ReplayMarker> = "replay.markers"
+
 action pause() = "replay.pause"
-action note(String?) = "replay.note"
-action jump(u64) = "replay.jump"
-action sync_index(track: String, markers: Map<u64?>) = "replay.index"
 
-export template MarkerBridge {
-    row {
-        gap: 8px
-        button("Pause") {
-            key: "pause"
-            on click => emit pause()
+action note(String?) = "replay.note"
+
+action jump(u64) = "replay.jump"
+
+action sync_index(track: String, markers: List<ReplayMarker>) = "replay.index"
+
+export component MarkerBridge() {
+    row(gap: 8dp, color: #f8fafc) {
+        row &pause(role: .button, a11y_label: "Pause", pad: 8dp, bg: #30394a) {
+            on press => emit pause()
+            text("Pause", selectable: false)
         }
-        button("Clear note") {
-            key: "clear-note"
-            on click => emit note(null)
+        row &clear_note(role: .button, a11y_label: "Clear note", pad: 8dp, bg: #30394a) {
+            on press => emit note(null)
+            text("Clear note", selectable: false)
         }
-        button("Jump to last tick") {
-            key: "jump"
-            on click => emit jump(18_446_744_073_709_551_615u64)
+        row &jump(role: .button, a11y_label: "Jump to last tick", pad: 8dp, bg: #30394a) {
+            on press => emit jump(18_446_744_073_709_551_615u64)
+            text("Jump to last tick", selectable: false)
         }
-        button("Sync marker index") {
-            key: "sync-index"
-            on click => emit sync_index(track: "main", markers: markers)
+        row &sync_index(role: .button, a11y_label: "Sync marker index", pad: 8dp, bg: #30394a) {
+            on press => emit sync_index(track: "main", markers: markers)
+            text("Sync marker index", selectable: false)
         }
     }
 }

@@ -1,9 +1,9 @@
 @fret(1)
-
 action rename(asset: RowKey, title: String) = "assets.rename"
 
-export template RenameAsset {
-    button("Rename intro") {
-        on click => emit rename(asset: "intro", label: "Intro")
+export component RenameAsset() {
+    row &rename_intro(role: .button, a11y_label: "Rename intro") {
+        on press => emit rename(asset: 7u64, label: "Intro")
+        text("Rename intro", selectable: false)
     }
 }
