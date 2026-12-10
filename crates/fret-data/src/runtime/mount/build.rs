@@ -1092,10 +1092,18 @@ impl Build<'_> {
             }
             Some((self.mount.bundle.string(part.symbol)?, part.flags))
         });
-        // A wrapper's root export belongs to its own skin. Only the caller or
-        // a slot can assign that root a behavioral part in an enclosing control.
+        // A wrapper's root export belongs to its own skin or its own wrapped
+        // controller (`self_part`). Only the caller or a slot can assign that
+        // root a behavioral part in an enclosing control (`part_name`).
         let part_name = authored_part
             .filter(|_| site.controller.is_none())
+            .map(|(name, _)| SmolStr::new(name));
+        let self_part = authored_part
+            .filter(|(name, _)| {
+                controller
+                    .and_then(|tag| crate::schema::registered_tag(&self.mount.tags, tag))
+                    .is_some_and(|spec| spec.parts().iter().any(|part| part.name == *name))
+            })
             .map(|(name, _)| SmolStr::new(name));
         let mut writebacks = SmallVec::new();
         let mut props = Vec::new();
@@ -1310,6 +1318,7 @@ impl Build<'_> {
             record: node_record,
             tag,
             part_name,
+            self_part,
             input_role,
             host_slot,
             host_container,
