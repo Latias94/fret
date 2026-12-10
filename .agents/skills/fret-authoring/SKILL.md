@@ -1,130 +1,145 @@
 ---
 name: fret-authoring
-description: Author, rewrite, format, and validate @fret(1) modules, component skins, layouts, typed bindings, and source patches against Fret's frozen language specification, Taffy layout model, and pinned control descriptors.
+description: Author, rewrite, format, and validate @fret(1) modules, fret.toml manifests, typed skins, layouts, tokens/themes, Secret fields, and Mod overrides against Fret's frozen v1 specifications and pinned control contracts.
 ---
 
 # Fret `@fret(1)` Authoring & Best Practices
 
-Start every module with `@fret(1)` on its own logical line. Use `fret docs <tag>` for live effective properties, ports, events, parts, and projections; use `fret check <file> --schema-json` for the pinned schema; pass `--builtin` when importing official `@fret-ui/*` packages.
+Start every module with `@fret(1)` on its own logical line, rooted by an exact lowercase `fret.toml` (`E601`). Use `fret docs <symbol>` for live properties, ports, events, parts, and control contracts; use `fret check --schema-json` for the pinned schema; pass `--builtin` when importing official `@fret_ui/*` packages.
 
 ## Reference Map
 
-- **[Layout & DSL best practices](references/best-practices.md)** — authoritative playbook for Taffy layout (`grid`, `row`, `col`, `stack`, `scroll_view`), 2× scaling, RTL, `@style-facts`, `@visual-from`, `<=>?` / `using` ports, `fs_simple` fast paths, and Fret-vs-CSS divergences.
-- **[Frozen `@fret(1)` EBNF & schema quick reference](references/ebnf-quickref.md)** — grammar fragments, naming rules, and pinned schema enum tables.
-- **[Complete App, Studio & Game HUD recipes](references/recipes.md)** — end-to-end runnable templates.
+- **[Layout & DSL best practices](references/best-practices.md)** — authoritative playbook for the 6 layout topologies (`row`/`col`/`flow`/`grid`/`stack`/`frame`), single-slot `Size` algebra, `split_scope`, `@container`, `@anchor_to`, 2× scaling, RTL, pure-static `skin`, `@theme`, two-level `Secret<T>` firewall, `<=>`/`<=>?` ports, 120 Hz HUD motion, and Mod/SemVer boundaries.
+- **[Frozen `@fret(1)` EBNF & manifest quick reference](references/ebnf-quickref.md)** — closed reserved words, 16 numeric units, 17 parenthesized `@` directives, built-in types, and `fret.toml` `[lints]`.
+- **[Complete App, Studio & Game HUD recipes](references/recipes.md)** — end-to-end runnable `@fret(1)` modules.
 - **[Visual comparison workflow](references/figma-mcp-workflow.md)** — comparing design references with `fret preview --check` and `fret mcp`.
 
 ## Modern `@fret(1)` Idiomatic Exemplar
 
-Every new or rewritten component should follow this shape: typed `export enum` variants, `@style-facts` + nested predicate blocks, single-node selectors, `min-width: 0px` / `flex-shrink: 0` layout hygiene, `rem` + `"<ratio>x"` line-height, explicit `color` on `text`, and `forward root: Props<...>`.
+Every new or rewritten component should follow this shape: typed `tokens` + derived `theme for`, pure-static `skin` with `when` pseudo-state blocks (no CSS selectors, no `@style-facts`), 6 explicit layout topologies with single-slot `w`/`h` (`1fr`, `.fit`, `.fill`, `clamp(...)`), inherited typography (`rem` + `RatioScale` `1.4x`), explicit `as export part ...: Skin<...>` capability caps, and `...root: Props<...>`.
 
 ```fret
 @fret(1)
 
 export enum ActionTone { Quiet, Strong }
 
-context ink_primary: Color = #f1f4fb
+export tokens PanelTokens as ui {
+    surface {
+        panel: Color = #1b2029
+        control: Color = #2a3240
+        hover: Color = #343e50
+        pressed: Color = #222a36
+        accent: Color = #2563eb
+        accent_hover: Color = #1d4ed8
+    }
+    border {
+        subtle: Color = #2f3847
+        control: Color = #3d485c
+        accent: Color = #3b82f6
+        focus: Color = #60a5fa
+    }
+    text {
+        primary: Color = #f1f4fb
+        secondary: Color = #c8d2e3
+    }
+    space {
+        sm: Length = 8dp
+        md: Length = 12dp
+    }
+    radius {
+        sm: Length = 6dp
+        md: Length = 8dp
+    }
+    font {
+        body: Length = 0.875rem
+    }
+}
+
+export theme light for PanelTokens {
+    surface {
+        panel = #f8fafc
+        control = #e2e8f0
+        hover = #cbd5e1
+        pressed = #94a3b8
+    }
+    border {
+        subtle = #cbd5e1
+        control = #94a3b8
+    }
+    text {
+        primary = #0f172a
+        secondary = #334155
+    }
+}
 
 action save_panel() = "settings.save"
 
-@style-facts {
-    tone: ActionTone
-}
-
-style (.panel-grid) {
-    width: 360px
-    padding: 12px
-    gap: 10px
-    bg: #1b2029
-    radius: 8px
-    border-width: 1
-    border-color: #2f3847
-}
-
-style (.panel-label) {
-    min-width: 0px
-    color: #c8d2e3
-    font-size: 0.875rem
-    line-height: "1.4x"
-}
-
-style (.action-btn) {
-    min-height: max(32px, 0.875rem * 1.4 + 10px)
-    padding-start: 12px
-    padding-end: 12px
-    gap: 8px
-    align-items: "center"
-    justify-content: "center"
-    radius: 6px
-    bg: #2a3240
-    border-width: 1
-    border-color: #3d485c
-    cursor: "pointer"
-    @transition(bg, 80ms, "ease-out")
-    [tone=Strong] {
-        bg: #2563eb
-        border-color: #3b82f6
+export skin ActionButtonSkin(tone: ActionTone = .Quiet) {
+    h: clamp(32dp, .fit, 48dp)
+    pad_x: $ui.space.md
+    pad_y: 6dp
+    gap: $ui.space.sm
+    radius: $ui.radius.sm
+    border: { width: 1dp, color: $ui.border.control }
+    bg: $ui.surface.control
+    when tone == .Strong {
+        bg: $ui.surface.accent
+        border_color: $ui.border.accent
     }
-    :hover:not(:disabled) {
-        bg: #343e50
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled {
+        bg: $ui.surface.hover
+        when tone == .Strong {
+            bg: $ui.surface.accent_hover
+        }
     }
-    [tone=Strong]:hover:not(:disabled) {
-        bg: #1d4ed8
+    when .pressed && !.disabled {
+        bg: $ui.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    :active:not(:disabled) {
-        bg: #222a36
-        @transition(bg, 0ms, "linear")
+    when .focus_visible {
+        border_color: $ui.border.focus
     }
-    :focus-visible {
-        ring-width: 2
-        ring-offset: 2
-        ring-color: #60a5fa
-    }
-    :disabled {
+    when .disabled {
         opacity: 0.5
-        cursor: "auto"
     }
 }
 
-style (.action-caption) {
-    flex-shrink: 0
-    font-size: 0.875rem
-    line-height: "1.4x"
-    text-box-trim: "cap-alphabetic"
-}
-
-template ActionButton {
-    param label: String = "Save"
-    param tone: ActionTone = Quiet
+export component ActionButton(
+    label: String = "Save",
+    tone: ActionTone = .Quiet,
+    ...root: Props<Layout, Paint, A11y>,
+) {
     event activate()
-    forward root: Props<Layout, Paint, A11y>
-    consume ink_primary as ink
 
-    base_button &control ...root {
-        @fact(tone, tone)
-        class: "action-btn"
-        aria-label: label
+    row &surface(
+        ...root,
+        skin: ActionButtonSkin(tone: tone),
+        align_x: .center,
+        align_y: .center,
+        a11y_label: label,
+    ) as export part surface: Skin<Paint> {
         on press => emit self::activate()
-        text(label) {
-            export @part(caption)
-            class: "action-caption"
-            color: ink
-            selectable: false
-        }
+        text(label, selectable: false) as export part caption: Skin<Paint, Typography>
     }
 }
 
-export template SettingsPanel {
-    grid {
-        class: "panel-grid"
-        columns: [minmax(120px, auto), 1fr]
-        align-items: "center"
-        provide ink_primary: #ffffff
-        text("Workspace profile") {
-            class: "panel-label"
-            selectable: false
-        }
-        ActionButton &save_btn(label: "Save changes", tone: Strong) {
+export component SettingsPanel() {
+    grid(
+        w: 360dp,
+        cols: [minmax(120dp, 180dp), 1fr],
+        pad: $ui.space.md,
+        gap: 10dp,
+        align_y: .center,
+        bg: $ui.surface.panel,
+        radius: $ui.radius.md,
+        border: { width: 1dp, color: $ui.border.subtle },
+        color: $ui.text.primary,
+        font_size: $ui.font.body,
+        line_height: 1.4x,
+    ) {
+        text("Workspace profile", color: $ui.text.secondary, selectable: false)
+        ActionButton &save_btn(label: "Save changes", tone: .Strong) {
             on activate => emit save_panel()
         }
     }
@@ -133,18 +148,21 @@ export template SettingsPanel {
 
 ## Core Rules (Always Apply)
 
-1. **Layout (Taffy Flexbox, Grid & Stack)** — Prefer flat trees: `grid { columns: [minmax(120px, auto), 1fr] }` for aligned key/value rows, `row`/`col` for linear axes, `stack` for overlays. Remember `box` defaults to horizontal layout (`col` for vertical). Put `min-width: 0px` on flexible/truncating horizontal children, `min-height: 0px` on constrained vertical/scroll containers, and `flex-shrink: 0` on icons, badges, dividers, and headers. Bound popup lists with `max-height` + `placement-size: "fit-available-main"` + a dedicated inner `scroll_view` (never fixed `height`, never `overscroll-behavior` on non-scrollers).
-2. **2× Text Scale & RTL** — Use `rem` font sizes with `"<ratio>x"` line-height (`W143`) and `min-height: max(base_px, font_rem * ratio + pad)` so rows grow cleanly at `--text-scale 2`. Use logical properties (`padding-start/end`, `border-start-width`, `text-align: "start"`, logical radii) and lock physical islands (`direction: "ltr"`) for time digits, code paths, and physical gamepad clusters.
-3. **Single-Node Styling & Fast Paths** — Fret forbids `:has()` and descendant combinators. Drive cross-node visual state with `@style-facts` + `@fact(name, expr)` and `@visual-from(&ctrl, attr)` rather than string-concatenated classes or `DataStore` transient state (`W128`). Use nested predicate blocks inside `style (...)` rules, keep `:active` at `0ms` (`W141`), never let `:hover` override `:focus-visible` / `:selected` / `:checked` / `:drag-over` (`W112`/`W150`), and keep node trees flat to stay on `fs_simple`.
-4. **Headless Ownership & Controlled Ports** — Controllers in `fret-base` own interaction, focus, receipts, and boundary clamping; skins project controller state via `@visual-from` and `data-*` attributes instead of duplicating boundary checks. Use `<=>` / `<=>?` (`value <=>? outer ?? local_state`) and `using` for controlled writes (`W126`/`W127`), `export enum` (`PascalCase`) for semantic variants, stable typed `RowKey` for `for ... key (...)` (`W116`), and `export(package)` helpers to share structure across related skins.
-5. **Fret ≠ CSS/HTML Divergences** — Never put static `aria-hidden: true` on visible decorative chrome (it maps to `SemanticsFlags::HIDDEN` and paints 0 pixels, `W142`/`FRT-RT-013`). `text` nodes do not inherit `color` (`W139`). `selectable` and editor options are node properties, not `style` properties (`W145`/`W146`); default interactive chrome to `selectable: false` and diagnostic/error/log/ID text to `selectable: true`. Avoid unconditional static `aria-label` alongside `labelled-by`.
+1. **Explicit Topologies & Single-Slot `Size`** — Use `row`, `col`, `flow`, `grid`, `stack`, and `frame` with `display: .auto | .none | .contents` (never CSS `flex-direction`, `box`, or competing `min-width`/`width`/`max-width`). Express sizing in a single `w`/`h` slot (`120dp`, `50%`, `1fr`, `.fit`, `.fill`, `.split_lead`, `clamp(min, val, max)`, `calc(...)`). `w: 1fr` shrinks cleanly inside rows and grids; keep fixed-size icons, badges, and dividers at explicit `dp` or `.fit`. Never place an unbounded `scroll_view` inside `.fit` (`unbounded_scroll_viewport`) or an unconstrained `fill`/`1fr` child inside `.fit` (`empty_stretch_in_fit`).
+2. **2× Text Scale, Inherited Typography & RTL** — Typography (`color`, `font_size`, `line_height`, `font_family`, `font_weight`, `letter_spacing`, `text_align`, `direction`, `lang`) inherits down the tree (up to 11 bounded properties; set once on containers rather than repeating on every `text`). Use `rem` font sizes with typed `RatioScale` (`line_height: 1.4x`, never `"1.4x"` strings) and elastic `h: clamp(base_dp, .fit, max_dp)` so controls grow cleanly at 2× text scale. Default to logical edges (`pad_start`/`pad_end`, `text_align: .start`) and pin `direction: .ltr` on physical islands (time digits, coordinates, code paths, gamepad clusters).
+3. **Pure-Static `skin`, `@theme` & Fast Paths** — Legacy CSS selectors (`style (.cls)`, `layer`, `@style-facts`) are gone. Express reusable styling with `skin Name(...) { ... }` and single-node `when` predicates over the 15 closed pseudo-states (`.hover`, `.pressed`, `.focused`, `.focus_visible`, `.disabled`, `.readonly`, `.rtl`, `.checked`, `.selected`, `.open`, `.expanded`, `.active`, `.invalid`, `.loading`, `.dragging`). Keep `.pressed` at `0ms`, never let `.hover` override `.focus_visible`/`.selected`/`.checked`, switch palettes with `@theme(apply: light)` (`0 B/node`), and avoid dynamic gradients inside hot `for` loops (`hot_list_dynamic_gradient`).
+4. **Headless Ownership, Controlled Ports & `a11y: .decorative`** — Headless controllers (`wraps headless::Button`, `wraps headless::Slider`, etc.) own interaction, focus, receipts, and boundary clamping. Forward writable bindings with `<=>` / `<=>?` and `using` commit policies, key lists with stable `RowKey` (`for item in items key item.id`), and use `export(package)` helpers to eliminate duplicated skins. Use `a11y: .decorative` to hide visual chrome from AccessKit/focus without suppressing painting; use `visible: false` or `display: .none` to hide visuals. Default interactive chrome to `selectable: false` and diagnostic/error/log/ID text to `selectable: true`.
+5. **Two-Level `Secret<T>` Firewall** — Mark passwords, API keys, and tokens as `Secret<String>` (never nested `Secret<Secret<T>>`, `E506`). Prefer field-level `Secret<T>` over wrapping whole multi-field structs (`overbroad_secret_struct`). Outer `Secret<U>` cannot control `if`/`match`/`when`/public actions/public writes (`E501`), and secret `text` / `TextInput` nodes must have proven extrinsic dimensions (`w` + `truncate: true` or fixed `w` & `h`) to prevent layout-length side channels.
+6. **Package Hygiene, `as export part` & Mod Evolution** — Configure `[lints]` / `[workspace.lints]` in `fret.toml` (`manifest`, `layout`, `perf`, `security`, `a11y`, `mod_compat`). Expose deliberate `as export part <name>: Skin<Paint>` surfaces on skinnable components and treat exported tokens, `DiscreteEnum` variants, and part capability bits as semver-checked ABI (`fret semver-check`: removing a part triggers `W601`, narrowing caps triggers `W602`, breaking a token/enum triggers `E612`).
 
 ## Validate & Edit Workflow
 
 ```sh
 fret fmt panel.fret
-fret check panel.fret --entry SettingsPanel --builtin --deny-warnings
+fret check --deny-warnings
+fret build
+fret semver-check --baseline abi.json
 fret preview panel.fret --entry SettingsPanel --builtin --check --backend cpu --format json --out panel.png
 ```
 
-Pass `--data` for host fixtures. For official registry edits, mirror `registries/` byte-for-byte into `kits/fret-ui-assets/assets/` and verify `parity`, `craft_lints`, and affected GPU goldens. For typed source patches (`PatchOp`), pin declaration, baseline, and expected old value, inspect `fret mcp` `patch_sandbox` + `preview_check`, and publish with explicit writable files.
+For official registry edits, mirror `registries/` byte-for-byte into `kits/fret-ui-assets/assets/` and verify `parity`, lints, and affected Metal GPU goldens.

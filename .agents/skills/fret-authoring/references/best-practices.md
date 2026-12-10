@@ -1,166 +1,102 @@
 # `@fret(1)` Layout & Modern Component Best Practices
 
-This reference defines the authoritative authoring patterns for writing and rewriting `.fret` components across `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/game`, and `@fret-ui/hud`. Every pattern aligns with the frozen `@fret(1)` compiler, Taffy layout engine, `fret-core` paint/hit pipeline, `fret-base` headless controllers, and the `fret check` / `fret preview --check` ratchet suite.
+This reference is the authoritative playbook for writing and rewriting `.fret` packages and components across `@fret_ui/app`, `@fret_ui/studio`, `@fret_ui/game`, and `@fret_ui/hud`. Every pattern aligns with the frozen `@fret(1)` language specification (`docs/fret-language-spec.md`), package & ABI v1 specification (`docs/fret-pkg-abi-spec.md`), single-pass Taffy `0.16.1` solver, `fret-base` headless controllers, and the built-in compiler lint / preview oracle suite.
 
 ---
 
-## 1. Layout Constitution (Taffy Flexbox, Grid, Stack & Overlays)
+## 1. Layout Constitution (6 Topologies, Single-Slot `Size`, Overlays & Queries)
 
 ### Choose the Right Flat Container Primitive
-Avoid React/HTML-style wrapper stacks (`div` inside `div` inside `div`). Extra wrapper nodes inflate per-node memory budgets and push simple primitives off the `fs_simple` GPU fast path.
+Avoid React/HTML-style wrapper stacks (`div` inside `div`). Extra wrapper nodes bloat per-node memory and knock simple cards/buttons off the `fs_simple` GPU fast path.
 
 | Layout need | Preferred primitive | Avoid |
 | --- | --- | --- |
-| Horizontal linear strip | `row` (or `box`) | Unnecessary nested wrappers |
-| Vertical stack | `col` | Plain `box` without `flex-direction: "column"` (`box` defaults to horizontal!) |
-| Aligned 2D columns / key-value forms / dense grids | `grid` with `columns: [minmax(110px, auto), 1fr]` | Parallel `row` trees trying to fake column alignment |
-| Overlapping visual layers (focus overlays, badges, canvas + HUD) | `stack` | Fragile manual `position: "absolute"` coordinates everywhere |
-| Scrollable region | `scroll_view` | Setting `overscroll-behavior` or `scroll-axis` on `box`/`col`/`row` (`W104`) |
+| Horizontal linear strip (auto-reverses in RTL) | `row` | Nested horizontal wrappers |
+| Vertical stack | `col` | Faking vertical flow with non-vertical primitives |
+| Wrapping horizontal/vertical chips or tool palettes | `flow` | Manual row chunking in host state |
+| Aligned 2D columns / key-value forms / dense grids | `grid(cols: [minmax(110dp, 180dp), 1fr])` | Parallel `row` trees trying to fake column alignment |
+| Overlapping visual layers (focus overlays, badges, canvas + HUD) | `stack` | Manual absolute coordinates everywhere |
+| Single-child styled / clipped frame | `frame` | Wrapping a single child in a full flex `row`/`col` |
+| Scrollable viewport | `scroll_view` | Putting scroll properties on non-scrolling primitives |
+| Transparent semantic / conditional wrapper | `display: .contents` | Adding an extra layout box just to group children |
 
-### Flexbox Shrink, Clamp & Overflow Rules
-- **Always add `min-width: 0px`** on any flex child inside a `row` that wraps text, truncates with `text-overflow: "ellipsis"`, or holds a flexible input/value track. Without `min-width: 0px`, Taffy uses intrinsic min-content width and overflows its parent.
-- **Always add `min-height: 0px`** on flex children that contain a `scroll_view` or must shrink inside a bounded viewport/panel.
-- **Always add `flex-shrink: 0`** on icons, badges, keycap hints, dividers, and fixed headers/footers inside a `row` or `col` so long sibling labels cannot crush them to 0px.
-- **Never put `width: 100%` on a child inside a horizontal container** (`W144`). Use `flex-grow: 1` + `min-width: 0px` instead.
-- **Never hardcode fixed `height` on popup lists** (`W105`). Use `max-height` + `placement-size: "fit-available-main"` + a dedicated vertical `scroll_view` (`FRT-RT-011`) so short option lists hug their content and long lists scroll internally to the last enabled item.
-- **Separate swipeable edge containers from inner scrollers** (`W111`): in `Drawer` / `Sheet`, attach `@part(content)` to the outer panel and place an inner `scroll_view` inside the body slot.
-- **Keep inline `TextArea` scroll chaining natural** (`W124`): outside overlay content, do not trap ancestor scrolling with `overscroll-behavior: "contain"`.
+### Single-Slot `Size` Algebra & Overflow Hygiene
+`@fret(1)` replaces competing CSS `min-width`/`width`/`max-width`/`flex-grow`/`flex-shrink` with one `w` slot and one `h` slot per node:
 
-### Responsive 2× Text Scaling (WCAG 1.4.4), Pixel Snapping & Concentric Geometry
-- **Scalable typography**: declare UI font sizes in `rem` tokens and pair them with relative line-height multipliers like `line-height: "1.4x"` rather than fixed pixel line-heights (`W143`).
-- **Elastic row height**: never lock single-line controls, scrub handles, or avatar badges to fixed `height: 24px` / `width: 24px` when they hold `rem` text. Use `min-height: max(24px, $(font.size-md) * 1.4 + 6px)` (and `min-width: max(...)` where text sits inside pills/handles) so 1× layout stays pixel-exact while `--text-scale 2` expands cleanly without clipping or collapsing sibling bars to `0px`.
-- **Single-edge hairline dividers**: prefer `border-bottom-width: 1` / `border-start-width: 1` (physically snapped via `PixelSnap::border`) over extra 1px `box` nodes.
-- **Concentric corner radii** (`FRT-RT-006`): nested rounded children inside padded rounded parents must satisfy `inner_radius <= max(0, outer_radius - inset_padding)`. For flush top headers (e.g. embedded search inside a rounded popup), use a borderless top bar + bottom hairline divider.
+- **Use `w: 1fr` (or `clamp(min, 1fr, max)`) for flexible / truncating children** inside `row` and `grid`. In Fret's Taffy projection, `1fr` natively maps to a zero-minimum flexible track (`minmax(0, 1fr)`), so text with `truncate: true` shrinks cleanly without overflowing its parent. Avoid combining `truncate: true` with inline margins that squeeze siblings (`truncate_with_inline_margin`).
+- **Keep icons, badges, keycap hints, dividers, and headers at explicit `dp` or `.fit`** so long sibling labels never crush them.
+- **Never put `.fill` or `1fr` directly inside a `.fit` container without a minimum** (`empty_stretch_in_fit`), and **never put `scroll_view` inside an unconstrained `.fit` parent** (`unbounded_scroll_viewport`).
+- **Bound popup lists elastically**: size popup menus, selects, and command palettes with `h: clamp(0dp, .fit, 320dp)` + `@anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift)` + an inner bounded `scroll_view`, so short lists hug their content and long lists scroll internally to the last enabled item.
+- **Never overconstrain `aspect_ratio`**: when setting `aspect_ratio`, leave the derived axis at `.auto` (`aspect_ratio_overconstrained`). Fret locks both axes deterministically so `aspect_ratio` never reverse-inflates its parent.
+- **Use `split_scope` + `w: .split_lead` for aligned Studio inspectors**: configure an outer panel with `split_scope: { ratio: lead_ratio, min: 120dp, max: 320dp }` and mark label columns `w: .split_lead` instead of hardcoding magic label widths. Always supply both `min` and `max` (`split_scope_unbounded_lead`).
+- **Use `@container` for local responsive layouts**: attach `@container(...)` to size-providing parents (avoid mutating the container's own sizing inside its own breakpoint rule).
 
-### RTL Logical Edges & Local Portals
-- Default to logical layout/paint edges: `padding-start` / `padding-end`, `margin-start` / `margin-end`, `border-start-width` / `border-end-width`, `text-align: "start"`, and logical corner radii.
-- Explicitly pin `direction: "ltr"` on **physical-order islands** that must never mirror in RTL: time digits (`HH : MM : SS`), numeric coordinates, code/file paths, and physical gamepad diamond clusters (`LT`/`RT`, `X`/`B`).
-- Never flip an RTL icon twice (`W120`): choose either `mirror-rtl: true` OR an explicit RTL rule, never both.
-- For panel-scoped modals or split-screen overlays, use `@portal-host(space: local, clip: panel, modal: local)` and `@portal(to: &host)` without hardcoding `origin-x`/`origin-y` (`W108`). Assign `@input-seat(role)` on seat-scoped hosts so retirement cleanly closes only that seat's layers.
+### Responsive 2× Text Scaling (WCAG 1.4.4), Inherited Typography & Concentric Geometry
+- **Rely on bounded typography inheritance**: `color`, `font_size`, `line_height`, `font_family`, `font_weight`, `letter_spacing`, `text_align`, `direction`, and `lang` inherit cleanly down the tree into `text` and `rich_text` leaves. Set typography defaults on the container or theme token and override only where hierarchy changes.
+- **Scalable typography**: declare UI font sizes in `rem` tokens and pair them with typed `RatioScale` line heights (`line_height: 1.4x`, never string `"1.4x"` or fixed `px` line heights).
+- **Elastic row height**: never lock single-line controls, scrub handles, or badges holding `rem` text to a rigid `h: 24dp`. Use `h: clamp(24dp, .fit, 64dp)` (or `h: calc(0.875rem * 1.4 + 8dp)`) so 1× layout stays pixel-exact while 2× text scale expands cleanly without clipping glyphs or collapsing sibling tracks.
+- **Single-edge hairline dividers**: prefer `border_width` / single-edge borders (physically snapped at DPR) over extra 1px dummy nodes.
+- **Concentric corner radii**: nested rounded children inside padded rounded parents must satisfy `inner_radius <= max(0, outer_radius - inset_padding)`. For flush top headers inside a rounded popup (e.g., an embedded search input), use a borderless top bar + bottom divider.
 
-### Runnable Layout Exemplar (`grid` + `scroll_view` + 2× + RTL)
+### RTL Logical Edges & Single-Pass `@portal` / `@anchor_to`
+- Default to logical edges (`pad_start`/`pad_end`, `text_align: .start`, logical radii). Packages declaring RTL locales can enable `physical_edge_in_rtl_project` in `fret.toml [lints]` to catch accidental physical left/right offsets.
+- Explicitly pin `direction: .ltr` on **physical-order islands** that must never mirror in RTL: time digits (`HH : MM : SS`), numeric coordinates, code/file paths, and physical gamepad clusters (`LT`/`RT`, `X`/`B`).
+- Never flip an RTL icon twice: pick either automatic RTL mirroring or an explicit `when .rtl` rule, never both.
+- For panel-scoped modals, popovers, or split-screen HUD layers, pair `@portal_host(space: .local, clip: .panel, modal: .local)` on the host surface with `@portal(to: &host)` and `@anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift)`. Assign `@input_seat(.hud)` on seat-scoped hosts so disconnecting a seat retires only that seat's layers.
+
+### Runnable Layout Exemplar (`split_scope` + `rem`/`1.4x` + RTL Physical Island)
 
 ```fret
 @fret(1)
 
-style (.inspector-card) {
-    width: 320px
-    max-height: 240px
-    min-height: 0px
-    padding: 10px
-    gap: 8px
-    bg: #181c24
-    border-width: 1
-    border-color: #2d3544
-    radius: 8px
-}
+export component InspectorCard() {
+    state lead_ratio: Ratio = 0.36
 
-style (.inspector-header) {
-    flex-shrink: 0
-    padding-bottom: 6px
-    border-bottom-width: 1
-    border-color: #2d3544
-    align-items: "center"
-    justify-content: "space-between"
-    gap: 8px
-}
-
-style (.inspector-title) {
-    min-width: 0px
-    flex-grow: 1
-    color: #f1f5f9
-    font-size: 0.875rem
-    line-height: "1.4x"
-    text-align: "start"
-}
-
-style (.inspector-badge) {
-    flex-shrink: 0
-    min-height: max(20px, 0.75rem * 1.3 + 4px)
-    padding-start: 6px
-    padding-end: 6px
-    align-items: "center"
-    radius: 4px
-    bg: #243045
-}
-
-style (.inspector-badge-text) {
-    color: #93c5fd
-    font-size: 0.75rem
-    line-height: "1.3x"
-}
-
-style (.inspector-body) {
-    min-height: 0px
-    flex-grow: 1
-}
-
-style (.inspector-grid) {
-    gap: 6px
-    align-items: "center"
-}
-
-style (.field-label) {
-    min-width: 0px
-    color: #94a3b8
-    font-size: 0.8125rem
-    line-height: "1.4x"
-    text-align: "start"
-}
-
-style (.field-value) {
-    min-width: 0px
-    min-height: max(24px, 0.8125rem * 1.4 + 4px)
-    padding-start: 8px
-    padding-end: 8px
-    align-items: "center"
-    border-start-width: 2
-    border-color: #ef4444
-    radius: 4px
-    bg: #212733
-    direction: "ltr"
-}
-
-style (.field-value-text) {
-    min-width: 0px
-    color: #e2e8f0
-    font-size: 0.8125rem
-    line-height: "1.4x"
-}
-
-export template LayoutExemplar {
-    col {
-        class: "inspector-card"
-        row {
-            class: "inspector-header"
-            text("Transform") {
-                class: "inspector-title"
-                selectable: false
-            }
-            box {
-                class: "inspector-badge"
-                text("LOCAL") {
-                    class: "inspector-badge-text"
-                    selectable: false
-                }
+    col(
+        w: 360dp,
+        h: 240dp,
+        pad: 12dp,
+        gap: 8dp,
+        bg: #181c24,
+        radius: 8dp,
+        color: #f1f5f9,
+        font_size: 0.875rem,
+        line_height: 1.4x,
+    ) {
+        row(w: 1fr, pad_bottom: 6dp, gap: 8dp, align_y: .center, align_x: .between) {
+            text("Transform", w: 1fr, truncate: true, selectable: false)
+            frame(
+                h: clamp(20dp, .fit, 36dp),
+                pad_x: 6dp,
+                bg: #243045,
+                radius: 4dp,
+                color: #93c5fd,
+                font_size: 0.75rem,
+                line_height: 1.3x,
+            ) {
+                text("LOCAL", selectable: false)
             }
         }
-        scroll_view {
-            class: "inspector-body"
-            scroll-axis: "vertical"
-            grid {
-                class: "inspector-grid"
-                columns: [minmax(88px, auto), 1fr]
-                text("Position X") {
-                    class: "field-label"
-                    selectable: false
-                }
-                row {
-                    class: "field-value"
-                    text("-4.182 m") {
-                        class: "field-value-text"
-                        selectable: true
-                    }
+
+        col(
+            w: 1fr,
+            h: 1fr,
+            gap: 6dp,
+            split_scope: { ratio: lead_ratio, min: 96dp, max: 180dp },
+        ) {
+            row(w: 1fr, gap: 8dp, align_y: .center) {
+                text("Position X", w: .split_lead, color: #94a3b8, truncate: true, selectable: false)
+                row(
+                    w: 1fr,
+                    h: clamp(24dp, .fit, 48dp),
+                    pad_x: 8dp,
+                    align_y: .center,
+                    bg: #212733,
+                    radius: 4dp,
+                    border: { width: 1dp, color: #ef4444 },
+                    direction: .ltr,
+                ) {
+                    text("-4.182 m", w: 1fr, color: #e2e8f0, selectable: true)
                 }
             }
         }
@@ -170,44 +106,47 @@ export template LayoutExemplar {
 
 ---
 
-## 2. Single-Node Styling, `@style-facts`, `@visual-from` & Cascade Safety
+## 2. Pure-Static `skin`, `@theme`, State Priority & Motion Discipline
 
-### Replace Class Spaghetti with `@style-facts` + Nested Predicate Blocks
-Fret evaluates every selector strictly against **one node** (no descendant combinators, no `:has()`). Instead of concatenating class strings or duplicating dozens of top-level `.foo.bar.baz:hover` rules:
-- Declare typed module-level `@style-facts { variant: ButtonVariant; chosen: Bool }` and attach `@fact(variant, variant)` directly on the styled node. Choose custom fact names that do not collide with built-in descriptor facts (`selected`, `checked`, `open`, `disabled`).
-- Keep all variants and pseudo-states inside **one nested `style (...)` block** so cascade order is immediately readable.
-- Use `@class(key, cond)` only for optional boolean class toggles.
-- Never mirror transient visual state (`hovered`, `focused`, animation progress) into `extern` / `DataStore` (`W128`).
+### Pure-Static Skins Instead of CSS Selectors
+Fret has **zero CSS selectors, zero cascade layers, and zero `@style-facts`**. Every visual rule evaluates in `O(1)` against one node:
 
-### Project Controller State Immediately with `@visual-from`
-When a headless controller owns selection, open, active, checked, mixed, or disabled-boundary state, **never re-derive it from stale external bindings or duplicate boundary checks in `.fret`**.
-- Use `@visual-from(&ctrl, selected)` (or the controller's projected `data-*` attributes) on child indicators such as checkmarks, chevrons, active tracks, and stepper buttons.
-- This guarantees zero 1-frame lag between an accepted receipt and host binding readback, and guarantees UI matches controller truth when editing drafts.
+- Factor reusable visual styles into `export skin Name(variant: MyEnum = .Default) { ... }`. Skins are pure-static (`E504`/`E505` forbid runtime heap/state side effects) and compile into flat ROM tables.
+- Express interactive state changes using `when` over the **15 closed canonical pseudo-states**:
+  - Universal: `.hover`, `.pressed`, `.focused`, `.focus_visible`, `.disabled`, `.readonly`, `.rtl`
+  - Control projections: `.checked`, `.selected`, `.open`, `.expanded`, `.active`, `.invalid`, `.loading`, `.dragging`
+- Never mirror transient visual state (`hovered`, `focused`, animation progress) into `extern` / `DataStore`.
 
-### Cascade Layers, State-Indicator Preservation & Focus-Ring Hygiene
-- Cascade order is strictly `reset < base < components < overrides`. Library modules default to `components` and must never export `overrides`.
-- **State-indicator preservation (`W112`, `W150`)**: `:hover` must NEVER overwrite `:focus-visible`, `:selected`, `:checked`, or `:drag-over` borders/rings. Exclude higher-priority states explicitly (`:hover:not(:disabled):not(:selected)`) or place higher-priority state rules later in the same block.
-- **Tactile press (`W141`)**: any `:active` rule modifying `bg`, `border-color`, or transforms must reset `@transition(..., 0ms, "linear")`.
-- **Focus-ring integrity (`W106`, `FRT-RT-009`)**:
-  - In `@fret-ui/app`, use outward `ring-width: 2` + `ring-offset: 2` on solid/accent buttons (bypasses `clip-children` and keeps >= 3:1 contrast against accent fills), and clear any resting `inset-shadow-offset-x`/`y` to `0` whenever focus uses `inset-shadow-spread`.
-  - In `@fret-ui/studio`, use physically snapped hard inset rings (`blur == 0`, `inset-shadow-spread: 2px`, `inset-shadow-offset-x: 0`, `inset-shadow-offset-y: 0`) inside dense rows; for opaque canvas widgets (`NodeGraph`, `TimelineEditor`), render the focus indicator as a sibling/overlay *after* the canvas so the canvas never paints over it.
-- **Matched motion poses & idle quiescence (`W117`, `FRT-RT-008`)**: every animated overlay property (`opacity`, `scale-x/y`, `translate-x/y`) needs a matching `:starting` / `:ending` / `[data-state="closed"]` pose, and settled/paused widgets must drop to `WakeDemand::Parked` (0 idle redraws).
+### State-Indicator Preservation, Focus-Ring Integrity & Tactile Motion
+- **State-indicator preservation**: `.hover` must never overwrite `.focus_visible`, `.selected`, `.checked`, or `.dragging` cues. Exclude higher-priority states (`when .hover && !.disabled && !.selected`) or order higher-priority `when` blocks last.
+- **Instant tactile press**: any `when .pressed` block modifying `bg`, `border_color`, or transform should set `@transition(prop: .bg, duration: 0ms, curve: .linear)` so clicks feel instantaneous; keep hover/border/thumb micro-transitions at `80ms`–`120ms` `.ease_out`.
+- **Focus-ring contrast**:
+  - In `@fret_ui/app`, prefer outward focus rings with >= 3:1 contrast against both surface and accent fills so `clip_children` never slices them.
+  - In `@fret_ui/studio`, use physically snapped inset borders inside dense rows; for opaque canvas widgets (`NodeGraph`, `TimelineEditor`), place the focus indicator as a sibling overlay *after* the canvas in a `stack`.
+- **`@theme` zero-allocation switching**: define one canonical `export tokens ...` schema and derive `export theme light for ...`, `export theme high_contrast for ...` overrides. Apply `@theme(apply: ...)` at subtree boundaries. Keep high-frequency subtrees on paint/color token overrides so `@theme` stays layout-free (`theme_geom_invalidation_hotspot`).
+- **120 Hz HUD motion & exiting snapshots**:
+  - Drive enter/exit overlays with `keyframes` / `choreography` `phase: .enter` / `phase: .exit` (paint/transform/composite only on exit; layout animation on exit is a compile error `E212`).
+  - Keep `phase: .exit` durations short (`<= 260ms`, `exit_snapshot_long_duration`) so detached exiting snapshots release exclusive pool slots promptly.
+  - Honor `$env.prefers_reduced_motion` (automatic engine fast-forward); reserve `reduced_motion: .keep` strictly for first-party gameplay readouts (e.g., cast bars, QTE rings) — `@mod override` always obeys reduced motion.
+  - Avoid building dynamic gradients inside repeated `for` loops (`hot_list_dynamic_gradient`); prefer static token inks or shared skin gradients.
 
 ---
 
-## 3. Controlled State, `<=>?` Ports, Typed `RowKey` & Component API Hygiene
+## 3. Headless Ownership, `<=>?` Ports, `Secret<T>` & Mod/ABI Hygiene
 
-- **Controlled / uncontrolled port forwarding**: use `<=>` for required writable bindings and `<=>?` (`value <=>? outer ?? local_state`) to forward a caller's read/write authority and commit policy cleanly without manual boilerplate. Verify every hop preserves read and write domains (`W126`, `W127`) and wire `using` write intents where the host arbitrates receipts.
-- **Strict semantic typing**: use `export enum` (`PascalCase` cases) for component variants, sizes, tones, and item kinds; reserve lowercase string unions for intrinsic layout axes/directions (`"horizontal" | "vertical"`).
-- **Stable retained identity (`W116`)**: key dynamic lists with typed `RowKey` (`for item in (items) key (item.id)`). Never include active/selected state or list index in a retained node `key`, or toggling selection destroys and rebuilds nodes, breaking focus, IME, and transitions.
-- **Pure derived helpers**: pull formatting, clamping, and filtering expressions into pure module `fn` / `PureBlock` and compile-time `let` bindings (zero `DataStore` slot allocations).
-- **Single-receiver composition**:
-  - Use private `@part(...)` for controller attachments and `export @part(...)` for public styling endpoints (never two private `@part` annotations on one node, `W110`).
-  - Expose `forward root: Props<Layout, Paint, A11y>` with exactly one `...root` receiver per active branch, placed on the **semantic host** callers expect to size/position.
-  - When a focusable overlay `@part(trigger)` wraps a focusable custom child slot, set `focusable: false` on the wrapper to avoid double Tab stops (`W107`).
-  - Deduplicate parallel heavy skins (e.g. inline vs popover color pickers, menu item rows) into `export(package)` internal templates instead of maintaining two 500-line copies.
+### Headless Controllers & Controlled State
+- **Single source of truth**: controllers (`wraps headless::Button`, `wraps headless::Slider`, `wraps headless::Combobox`, etc.) own interaction, keyboard matrices, focus return, receipts, and boundary clamping. Never duplicate clamping or selection bookkeeping inside `.fret` event handlers.
+- **Controlled / uncontrolled forwarding**: use `inout!` (`<=>`) for required writable bindings and `inout` (`<=>?`) to forward optional caller bindings cleanly with `using` commit policies (`using .blur | .enter`, `.immediate`, etc.).
+- **Stable retained identity**: key every dynamic loop with stable `RowKey` (`for item in items key item.id`). Never bake selection state or list index into `key ...`, or toggling selection destroys focus, IME sessions, and active transitions.
+- **Single `...root` receiver & `export(package)` helpers**: accept `...root: Props<Layout, Paint, A11y>` and forward it to the single semantic host node callers expect to size/position. Share complex internal structures across sibling skins with `export(package) component` instead of duplicating 500-line files.
+- **Pure helpers**: move formatting, clamping, and derived labels into pure module `fn` / `const` / `let` bindings (`f"{value:.2}"` — `:.N` precision `0..=18` is valid only on `Number | Ratio` and their `Secret` wraps, `E210`).
 
-### Runnable Controlled-State Exemplar (`@style-facts` + `<=>?` + `RowKey` + `fn`)
+### Two-Level `Secret<T>` Firewall
+- **Wrap sensitive fields, not whole structs**: prefer `struct Credentials { username: String, password: Secret<String> }` over `Secret<Credentials>` (`overbroad_secret_struct`). Nested `Secret<Secret<T>>` is forbidden (`E506`).
+- **Never branch on or leak `Secret<U>`**: outer-secret values cannot drive `if`, `match`, `when`, public `emit`, or writes to public `extern` state (`E501`). Use branchless `?.` projection (`sec_opt?.field`), `??` with automatic secret promotion, and masked/redacted presentation.
+- **Lock secret text geometry**: any `text` or `TextInput` displaying `Secret<String>` must have proven extrinsic sizing (e.g., `w: 220dp, truncate: true` or fixed `w` and `h`) so secret string length can never leak through sibling layout positions.
+
+### Runnable Controlled-State & `Secret<T>` Exemplar
 
 ```fret
 @fret(1)
@@ -217,116 +156,108 @@ export enum PillTone { Neutral, Accent }
 export struct OptionItem {
     id: RowKey
     label: String
-    disabled: Bool = false
+    disabled: Bool
 }
 
-@style-facts {
-    tone: PillTone
-    chosen: Bool
+export struct AccountDraft {
+    username: String
+    api_token: Secret<String>
+}
+
+export skin OptionRowSkin(tone: PillTone = .Neutral, chosen: Bool = false) {
+    h: clamp(28dp, .fit, 56dp)
+    pad_x: 10dp
+    gap: 8dp
+    radius: 6dp
+    border: { width: 1dp, color: #334155 }
+    bg: #1e293b
+    when tone == .Accent {
+        border_color: #3b82f6
+    }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled {
+        bg: #273449
+    }
+    when chosen {
+        bg: #1d4ed8
+        border_color: #60a5fa
+        when .hover && !.disabled {
+            bg: #1d4ed8
+        }
+    }
+    when .pressed && !.disabled {
+        bg: #1e40af
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible {
+        border_color: #93c5fd
+    }
+    when .disabled {
+        opacity: 0.45
+    }
 }
 
 fn option_aria(label: String, chosen: Bool) -> String {
     chosen ? f"{label} (selected)" : label
 }
 
-style (.option-row) {
-    min-height: max(28px, 0.875rem * 1.4 + 6px)
-    padding-start: 10px
-    padding-end: 10px
-    gap: 8px
-    align-items: "center"
-    radius: 6px
-    border-width: 1
-    border-color: #334155
-    bg: #1e293b
-    cursor: "pointer"
-    @transition(bg, 80ms, "ease-out")
-    [tone=Accent] {
-        border-color: #3b82f6
-    }
-    :hover:not(:disabled) {
-        bg: #273449
-    }
-    [chosen=true] {
-        bg: #1d4ed8
-        border-color: #60a5fa
-    }
-    :active:not(:disabled) {
-        bg: #1e40af
-        @transition(bg, 0ms, "linear")
-    }
-    :focus-visible {
-        ring-width: 2
-        ring-offset: 2
-        ring-color: #93c5fd
-    }
-    :disabled {
-        opacity: 0.45
-        cursor: "auto"
-    }
-}
+export component OptionStack(
+    items: List<OptionItem>,
+    draft: AccountDraft,
+    tone: PillTone = .Neutral,
+) {
+    state active_key: RowKey = 1u64
 
-style (.option-text) {
-    min-width: 0px
-    flex-grow: 1
-    color: #f8fafc
-    font-size: 0.875rem
-    line-height: "1.4x"
-}
-
-export template OptionStack {
-    param items: List<OptionItem> = [
-        { id: "fast", label: "Fast Path" },
-        { id: "quality", label: "High Quality" },
-    ]
-    param tone: PillTone = Neutral
-    param inout selected: RowKey? = null
-    state local_selected: RowKey = "fast"
-    computed active_key: RowKey = selected ?? local_selected
-
-    col {
-        gap: 6px
-        padding: 8px
-        bg: #0f172a
-        for item in (items) key (item.id) {
-            base_button {
-                @fact(tone, tone)
-                @fact(chosen, active_key == item.id)
-                class: "option-row"
-                disabled: item.disabled
-                aria-label: option_aria(item.label, active_key == item.id)
-                on press => {
-                    set local_selected = item.id
-                }
-                text(item.label) {
-                    class: "option-text"
-                    selectable: false
-                }
+    col(w: 320dp, pad: 8dp, gap: 6dp, bg: #0f172a, color: #f8fafc, font_size: 0.875rem, line_height: 1.4x) {
+        row(w: 1fr, gap: 8dp, align_y: .center) {
+            text(draft.username, w: 100dp, truncate: true, selectable: true)
+            // Extrinsic fixed box prevents secret length from affecting sibling layout.
+            text(draft.api_token, w: 180dp, h: 24dp, truncate: true, selectable: false)
+        }
+        for item in items key item.id {
+            row(
+                w: 1fr,
+                align_y: .center,
+                skin: OptionRowSkin(tone: tone, chosen: active_key == item.id),
+                disabled: item.disabled,
+                a11y_label: option_aria(item.label, active_key == item.id),
+            ) as export part row_surface: Skin<Paint> {
+                on press => set active_key = item.id
+                text(item.label, w: 1fr, truncate: true, selectable: false)
             }
         }
     }
 }
 ```
 
+### Package Manifests (`fret.toml`), `[lints]` & Mod Compatibility
+- Root every package with exact lowercase `fret.toml` (`role = "library" | "app" | "mod"`). Libraries cannot export public `extern`/`action` bindings (`E109`); Mods cannot declare `Secret` types or escape `MountProfile` budgets (`E507`).
+- Configure team-wide rules via `[workspace.lints]` and per-package overrides in `[lints]` (`allow | warn | deny | forbid`, optional `priority`). Hard errors `E1xx`–`E6xx` can never be weakened.
+- Treat `as export part <name>: Skin<...>` and exported `tokens` / `enum` schemas as public Mod ABI (`fret semver-check`):
+  - Removing/renaming an `export part` triggers `mod_breaking_part_removed` (runtime `W601` graceful skip).
+  - Narrowing a part's capability mask triggers `mod_breaking_cap_narrowed` (runtime `W602` whole-Mod rollback).
+  - Removing or retyping an exported token or `enum` variant triggers `mod_breaking_token_abi` (runtime `E612` rollback).
+
 ---
 
 ## 4. Fret ≠ CSS/HTML Hard Divergences (Top Traps to Avoid)
 
-| Trap | Why it breaks in Fret | Required pattern | Guard |
+| Trap | Why it breaks in `@fret(1)` | Required pattern | Guard |
 | --- | --- | --- | --- |
-| `aria-hidden: true` on visible icon/badge/HUD overlay | Maps to `SemanticsFlags::HIDDEN` and **suppresses painting of the entire subtree** (0 pixels!) | Never set static `aria-hidden: true` on visible decorative chrome | `W142`, `FRT-RT-013` |
-| Assuming `text` inherits parent `color` | `text` nodes do NOT inherit `color` from ancestors (defaults to black on dark backgrounds) | Always set `color` explicitly on `text` or consume a `context` token | `W139` |
-| Putting `selectable`, `wrap`, or editor options inside `style (...)` | Node-only properties are silently ignored inside `style` blocks | Declare `selectable: true|false` directly on the node (`false` on chrome, `true` on diagnostics/errors/logs/IDs) | `W145`, `W146` |
-| Unconditional `labelled-by` + static `aria-label` | AccessKit prioritizes `label` while browsers prioritize `aria-labelledby`, diverging on live title updates | Choose one active naming source (or make them mutually exclusive) | Craft lint |
-| Passing `0.55` to a `0..100` `ProgressBar` | Renders as `1%` instead of `55%` | Match the component's documented scale (`0..100` vs `0..1`) | `W147` |
-| Using lowercase bare names for enum variants | `size != icon` fails to match `ButtonSize::Icon` and can silently turn branches into dead code | Always qualify `PascalCase` variants (`ButtonSize::Icon`, `DialogPresentation::Embedded`) | `W138` |
-| Static `DataStore` paths for hover/focus | Triggers store churn on every pointer move | Keep transient visual states in pseudo-states, `@style-facts`, `@visual-from`, or paint-only motion | `W128` |
-| Missing `export(package) style` on cross-file package styles | Component rules stay module-private and silently drop styles in sibling templates | Export shared package styles with `export(package) style (...)` | `W140` |
+| Writing CSS selectors, `style (.cls)`, `layer`, or `@style-facts` | Legacy CSS syntax does not exist in `@fret(1)` | Use pure-static `skin` + `when .hover && !.disabled` + `@theme` | `E101` |
+| Using `visible: false` / `display: .none` when only hiding from screen readers (or vice versa) | `visible: false` hides painting; screen-reader hiding is orthogonal | Use `a11y: .decorative` for visible decorative chrome (hides from AccessKit/focus only, paints normally); use `visible: false` / `display: .none` to hide visuals | Spec §3.2 |
+| Combining `min-width` / `width` / `max-width` or `flex-direction` | `@fret(1)` has single-slot `w`/`h` and explicit topology primitives | Pick `row`/`col`/`flow`/`grid`/`stack`/`frame` and single-slot `w: clamp(min, val, max)` or `w: 1fr` | `E101`, `layout` lints |
+| Putting `1fr`/`.fill` or `scroll_view` directly inside `.fit` | Unconstrained parent collapses or yields zero scroll range | Give the parent a definite or clamped axis (`h: clamp(0dp, .fit, 320dp)` or `h: 1fr`) | `empty_stretch_in_fit`, `unbounded_scroll_viewport` |
+| Leaving `Secret<String>` text with intrinsic `.fit` sizing | Secret length leaks through layout geometry | Lock `w` and `truncate: true` (or fixed `w` and `h`) on secret text/inputs | `E501` |
+| Publishing duplicate interactive roles on wrapper + wrapped control | Causes double announcements and duplicate Tab stops | Use `wraps Control`, avoid redundant `role`, and keep one focus owner | `redundant_accessible_role` |
+| Dynamic gradients inside `for` loops or long `phase: .exit` animations | Exhausts `dynamic_gradient_slots` or holds detached exiting snapshots too long | Hoist static token/skin gradients and keep exit tracks `<= 260ms` | `hot_list_dynamic_gradient`, `exit_snapshot_long_duration` |
+| Formatting integers/strings with `:.2` in `f"..."` | Precision specifiers `:.N` (`0..=18`) apply strictly to `Number | Ratio` (and their `Secret` wraps) | Pass `Number` or `Ratio` to `:.N`, or omit precision for `Int`/`u64`/`String` | `E210` |
+| Narrowing `export part` caps or retyping exported `tokens` in an App minor release | Breaks installed Mods at mount (`W602` / `E612`) | Run `fret semver-check` before shipping App ABI changes | `mod_compat` lints |
 
 ---
 
 ## 5. Pre-Ship Verification Checklist for Component Rewrites
 
-1. Format & strict lint: `fret fmt <file>` and `fret check <file> --builtin --deny-warnings`.
-2. Preview & oracle audit: `fret preview <file> --builtin --check --backend cpu --format json` across Light, Dark, High Contrast, RTL (`--rtl`), and 2× text scale (`--text-scale 2`).
-3. Official registry parity: mirror every `registries/` edit byte-for-byte into `kits/fret-ui-assets/assets/` and run `parity`, `craft_lints`, behavioral `registries` tests, and affected GPU goldens (`pixel_goldens` / `dynamic_state_goldens`), visually inspecting rendered PNGs.
+1. **Format, lint & build**: `fret fmt --check`, `fret check --deny-warnings`, `fret build`, and (for Apps with Mod surfaces) `fret semver-check`.
+2. **Preview & visual matrix**: `fret preview <file> --entry <Comp> --builtin --check --backend cpu --format json` across Light, Dark, High Contrast, RTL, and 2× text scale.
+3. **Official registry parity & GPU goldens**: mirror every `registries/` edit byte-for-byte into `kits/fret-ui-assets/assets/` and pass `parity`, behavioral `registries` tests, and affected Metal GPU goldens (`pixel_goldens` / `dynamic_state_goldens`) with visual PNG inspection.

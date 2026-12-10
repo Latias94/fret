@@ -8,32 +8,32 @@ All recipes below conform to the frozen `@fret(1)` specification (`docs/fret-lan
 @fret(1)
 
 export tokens SettingsTokens as st {
-    surface: {
+    surface {
         card: Color = #252b36
         action: Color = #304f87
         action_hover: Color = #3a5a99
     }
-    text: {
+    text {
         primary: Color = #f1f4fb
     }
-    space: {
+    space {
         sm: Length = 8dp
         md: Length = 16dp
     }
-    radius: {
+    radius {
         md: Length = 8dp
     }
 }
 
 export theme evening for SettingsTokens {
-    surface: {
-        card: #1d222c
+    surface {
+        card = #1d222c
     }
 }
 
 action save(preset: String, include_history: Bool) = "settings.save"
 
-skin ActionButtonSkin() -> Skin<Layout, Paint> {
+skin ActionButtonSkin {
     pad_x: 12dp
     pad_y: 8dp
     radius: $st.radius.md
@@ -59,12 +59,9 @@ export component SettingsScreen(w: Size = .fill) {
             text(include_history ? "History included" : "History excluded", color: $st.text.primary)
         }
 
-        row &save_btn(skin: ActionButtonSkin(), a11y_label: "Save settings") {
-            export part action_surface: Skin<Paint>
+        row &save_btn(skin: ActionButtonSkin, a11y_label: "Save settings") as export part action_surface: Skin<Paint> {
             on press => emit save(preset: "Desktop", include_history: include_history)
-            text("Save", color: $st.text.primary) {
-                export part caption: Skin<Paint, Typography>
-            }
+            text("Save", color: $st.text.primary) as export part caption: Skin<Paint, Typography>
         }
     }
 }
@@ -94,26 +91,24 @@ fn format_axis(value: Number) -> String {
 export component TransformWorkbench(secret_token: Secret<String>) {
     state lead_ratio: Ratio = 0.35
 
-    row(w: 1fr, h: 1fr) @split_scope(axis: .x, ratio <=> lead_ratio, min_lead: 180dp, max_lead: 420dp) {
-        col &scene(w: 1fr, h: 1fr, pad: 12dp, gap: 6dp) {
-            text("Scene", font_weight: 600)
-            // Secret text must carry a proven Extrinsic width and fixed height or single-line truncation.
-            text(secret_token, w: 180dp, max_lines: 1, truncate: .ellipsis)
+    col(w: 480dp, h: 240dp, pad: 12dp, gap: 6dp, split_scope: { ratio: lead_ratio, min: 120dp, max: 240dp }) {
+        row(w: 1fr, gap: 12dp, align_y: .center) {
+            text("API Token", w: .split_lead, font_weight: 600)
+            // Secret text must carry a proven extrinsic width and single-line truncation.
+            text(secret_token, w: 180dp, truncate: true)
         }
 
-        col &inspector(w: 1fr, h: 1fr, pad: 12dp, gap: 4dp) {
-            for entry in axes @key(entry.id) {
-                row(w: 1fr, gap: 12dp) {
-                    text(entry.label, w: 28dp)
-                    text(format_axis(entry.value), w: 1fr)
-                }
+        for entry in axes key entry.id {
+            row(w: 1fr, gap: 12dp, align_y: .center) {
+                text(entry.label, w: .split_lead)
+                text(format_axis(entry.value), w: 1fr)
             }
         }
     }
 }
 ```
 
-## 3. 120 Hz Game HUD (`choreo` + `keyframes` + `rich_text`)
+## 3. 120 Hz Game HUD (`choreography` + `keyframes` + `rich_text`)
 
 ```fret
 @fret(1)
@@ -123,14 +118,14 @@ export enum ChargeState { Charging, Ready }
 action charge() = "hud.charge"
 
 keyframes ready_pulse {
-    0% { opacity: 0.65 }
-    100% { opacity: 1.0 }
+    from { opacity: 0.65 }
+    to { opacity: 1.0 }
 }
 
 export component ChargeHud() {
     state charge_state: ChargeState = .Charging
 
-    choreo pulse(charge_state) {
+    choreography pulse(charge_state) {
         from .Charging -> .Ready {
             &trigger {
                 play ready_pulse duration: 180ms curve: .linear phase: .enter
@@ -141,14 +136,13 @@ export component ChargeHud() {
     grid(cols: [140dp, 1fr], gap: 12dp, pad: 12dp, bg: #181d2b) {
         text(
             match charge_state {
-                .Charging => "Charging"
-                .Ready => "Ready"
+                .Charging => "Charging",
+                .Ready => "Ready",
             },
             color: #b0f1ec,
         )
 
-        frame &trigger(pad_x: 12dp, pad_y: 8dp, a11y_label: "Charge shield") {
-            export part trigger_frame: Skin<Paint, Motion>
+        frame &trigger(pad_x: 12dp, pad_y: 8dp, a11y_label: "Charge shield") as export part trigger_frame: Skin<Paint, Motion> {
             on press => {
                 set charge_state = .Ready
                 emit charge()

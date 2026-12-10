@@ -20,12 +20,12 @@ Every module starts with `@fret(1)` on line 1. Packages are rooted by exact lowe
 | Imports & visibility | `import { A, B as C } from "./mod.fret"`, `import { Button } from "@fret_ui/app"`, `export`, `export(package)` (`E109` on public `extern`/`action` in libraries) |
 | Data types | `export enum Tone { Quiet, Strong }`, `export struct Item { id: RowKey, key: Secret<String> }`, `type Items = List<Item>` |
 | Pure functions & constants | `const max_rows: Int = 1_024`, `fn ratio_pct(v: Number) -> String { f"{v * 100.0:.1}%" }` |
-| Tokens & themes | `export tokens AppTokens as app { bg: Color = #111622 }`, `export theme light for AppTokens { bg: #f5f7fb }` |
+| Tokens & themes | `export tokens AppTokens as app { surface { bg: Color = #111622 } }`, `export theme light for AppTokens { surface { bg = #f5f7fb } }` |
 | Host bus | `extern readonly player: PlayerData = "game.player"`, `action cast(id: u64) = "game.cast"` |
-| Pure-static skin | `export skin CardSkin(tone: Tone) -> Skin<Layout, Paint> { bg: $app.bg; when .hover && !.disabled { bg: #1d2638 } }` |
+| Pure-static skin | `export skin CardSkin(tone: Tone = .Quiet) { bg: $app.surface.bg; when .hover && !.disabled { bg: #1d2638 } }` |
 | Mod override | `@mod override Card { part surface { bg: #181420; when .hover { bg: #261e34 } } }` (`role = "mod"` only -> `E507`) |
-| Keyframes & choreo | `keyframes fade_in { 0% { opacity: 0.0 } 100% { opacity: 1.0 } }`, `choreo panel_phase(phase: Phase) { from .Hidden -> .Open { &panel { play fade_in duration: 180ms curve: .ease_out phase: .enter } } }` |
-| Component & control wrap | `export component Btn(label: String, ...root: Props<Layout, Paint>) wraps Button { event press(); row &r(w: .fit, h: 36dp) { ...root; export part bg: Skin<Paint>; text(label) } }` |
+| Keyframes & choreography | `keyframes fade_in { from { opacity: 0 } to { opacity: 1.0 } }`, `choreography panel_phase(phase) { from .Hidden -> .Open { &panel { play fade_in duration: 180ms curve: .ease_out phase: .enter } } }` |
+| Component & control wrap | `export component Btn(label: String, ...root: Props<Layout, Paint>) wraps headless::Button { event press(); row &r(w: .fit, h: 36dp, ...root) as export part bg: Skin<Paint> { text(label) } }` |
 
 ## Six Layout Topologies & Single-Slot `Size`
 
@@ -39,8 +39,8 @@ Every module starts with `@fret(1)` on line 1. Packages are rooted by exact lowe
 | `frame` | Single-child styled/clipping 1×1 grid frame |
 
 - **Display mode**: `display: .auto | .none | .contents` (never `.flex`/`.grid`).
-- **Single-slot sizing**: `w: 240dp`, `w: .fit`, `w: .fill`, `w: 1fr`, `w: 50%`, `w: clamp(180dp, 24%, 420dp)`, `w: calc(100% - 16dp)`.
-- **17 parenthesized `@` directives** (unknown `@foo` -> `E108`): `@fret(1)`, `@theme(...)`, `@portal(...)`, `@portal_host(...)`, `@anchor_to(...)`, `@container(...)`, `@split_scope(...)`, `@virtual(...)`, `@bounded(...)`, `@mod(...)`, `@material(...)`, `@cue(...)`, `@transition(...)`, `@animate(...)`, `@input_seat(...)`, `@key(...)`, `@deprecated(...)` (check exact Appendix A table in `docs/fret-language-spec.md`).
+- **Single-slot sizing**: `w: 240dp`, `w: .fit`, `w: .fill`, `w: 1fr`, `w: 50%`, `w: .split_lead`, `w: clamp(180dp, 24%, 420dp)`, `w: calc(100% - 16dp)`.
+- **17 parenthesized `@` directives** (unknown `@foo` -> `E108`; `@fret(1)` is the module header and `@mod override` is a top-level declaration): `@virtual`, `@container`, `@portal_host`, `@portal`, `@anchor_to`, `@attach_to`, `@visual_from`, `@theme`, `@transition`, `@animation`, `@focus`, `@input_seat`, `@material`, `@shortcut`, `@bounded`, `@deprecated`, `@story` (see Appendix A in `docs/fret-language-spec.md`).
 
 ## `fret.toml` & `[lints]`
 

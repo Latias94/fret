@@ -1432,7 +1432,14 @@ impl Checker<'_> {
         restrict: bool,
     ) -> Option<Expr> {
         let node = ast.syntax().clone();
-        let hint = hint.or_else(|| property_type(n));
+        let hint = hint.or_else(|| property_type(n)).or_else(|| {
+            if matches!(n, "cols" | "rows") && matches!(&ast, ast::Expr::List(_)) {
+                let result = self.checked.types.list(TY_TRACK_SIZE_ID);
+                self.type_result(result, site, &node)
+            } else {
+                None
+            }
+        });
         // Check the taint of the assembled value as well as its leaves. This
         // includes composite style sinks such as transform and background image.
         let value = match ast {
