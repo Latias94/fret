@@ -217,7 +217,7 @@ impl UiTree {
         }) {
             return false;
         }
-        self.outside_dismissal_layer(root, hit, point, true)
+        self.outside_dismissal_layer(root, hit, shield, point, true)
             .is_some()
     }
 
@@ -1788,7 +1788,8 @@ impl UiTree {
             if !press.issued
                 && surface == root
                 && self.layer_dismissal_revision(press.root) == Some(press.revision)
-                && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+                && let Some(layer) =
+                    self.outside_dismissal_layer(root, dismissal_hit, shield, point, false)
                 && layer.root == press.root
                 && self.dismiss_layer(
                     layer,
@@ -1812,7 +1813,8 @@ impl UiTree {
             }
         } else if let Down(button) = phase
             && capture.is_none()
-            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+            && let Some(layer) =
+                self.outside_dismissal_layer(root, dismissal_hit, shield, point, false)
             && (button == PointerButton::Primary
                 || layer.kind != crate::behaviors::LayerKind::Modal
                     && !layer.needs_dismiss_receipt())
@@ -1901,7 +1903,8 @@ impl UiTree {
             && !control_wheel(phase)
             && capture.is_none()
             && !self.wheel_hits_modal_scrim(hit, shield)
-            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
+            && let Some(layer) =
+                self.outside_dismissal_layer(root, dismissal_hit, shield, point, true)
         {
             wheel_requested_dismissal =
                 self.dismiss_layer(layer, DismissReason::Wheel, source, self.event_seat());

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use fret_core::behaviors::scope::ScopeRecord;
 use fret_core::behaviors::{
-    Animation, DismissAttempt, FloatingSpec, Layer, LayerKind, OpenPresentation, OpeningId,
-    Placement, PlacementPipeline, PlacementSize, PlacementStatus, PlacementStep, PlacementTarget,
-    PortalClip, PortalHost, PortalModal, PresentationDestination, PresentationSource,
-    PresentationUpdate,
+    Animation, DismissAttempt, DismissReason, FloatingSpec, Layer, LayerKind, OpenPresentation,
+    OpeningId, OutsidePressPolicy, Placement, PlacementPipeline, PlacementSize, PlacementStatus,
+    PlacementStep, PlacementTarget, PortalClip, PortalHost, PortalModal, PresentationDestination,
+    PresentationSource, PresentationUpdate,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{
@@ -19,9 +19,9 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::SemanticsFlags;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    ActiveInputDevice, DirtyFlags, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, ScopeExtent, SeatId, Transform2d, TreeError, UiAction,
-    UiTree,
+    ActiveInputDevice, CommitPolicy, ContextFallback, DirtyFlags, EditMode, FocusMode, InputEvent,
+    NodeId, NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, ScopeExtent,
+    SeatId, Transform2d, TreeError, UiAction, UiTree, UiValue, WriteBinding,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -114,6 +114,22 @@ fn managed(root: NodeId, kind: LayerKind) -> Layer {
         layer.dismiss_on_escape = true;
         layer.dismiss_on_backdrop = true;
     })
+}
+
+fn paint_fills(tree: &UiTree, surface: NodeId, fill: Color) -> usize {
+    let mut draw = DrawList::new();
+    extract_draw_list(
+        tree,
+        surface,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut draw,
+    );
+    draw.commands()
+        .iter()
+        .filter(|command| matches!(command, DrawCmd::SdfQuad { fill: color, .. } if *color == fill))
+        .count()
 }
 
 #[test]
@@ -780,6 +796,10 @@ fn a_live_panel_contains_an_unprojectable_modal_and_an_exiting_parent_rejects_ne
     let parent = child(&mut tree, surface, [0.0, 115.0, 80.0, 40.0]);
     let candidate = child(&mut tree, surface, [0.0, 0.0, 25.0, 20.0]);
     let modal = child(&mut tree, surface, [0.0, 0.0, 40.0, 20.0]);
+    tree.node_mut(modal)
+        .unwrap()
+        .edit_style(|style| style.background = Color::WHITE)
+        .unwrap();
     let parent_opening = tree
         .open_presentation(OpenPresentation::surface(
             surface,
@@ -836,6 +856,8 @@ fn a_live_panel_contains_an_unprojectable_modal_and_an_exiting_parent_rejects_ne
         tree.visual_bounds(modal),
         Some(Rect::new(50.0, 50.0, 40.0, 20.0))
     );
+    assert_eq!(paint_fills(&tree, surface, Color::WHITE), 1);
+    assert_eq!(tree.hit_test(surface, [60.0, 60.0]), Some(modal));
     assert_eq!(
         tree.pointer_modal_shield_at(surface, [20.0, 20.0])
             .unwrap()
@@ -875,6 +897,649 @@ fn a_live_panel_contains_an_unprojectable_modal_and_an_exiting_parent_rejects_ne
             .is_none()
     );
     assert_ne!(tree.focused(), Some(modal));
+}
+
+#[test]
+fn same_root_replacement_keeps_modal_visible_and_old_credentials_inert() {
+    for retire in [false, true] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let mount = child(&mut tree, root, [0.0, 0.0, 160.0, 140.0]);
+        let modal = child(&mut tree, mount, [30.0, 30.0, 80.0, 80.0]);
+        let first = child(&mut tree, modal, [5.0, 5.0, 20.0, 20.0]);
+        let next = child(&mut tree, modal, [40.0, 40.0, 20.0, 20.0]);
+        tree.node_mut(modal)
+            .unwrap()
+            .edit_style(|style| style.background = Color::WHITE)
+            .unwrap();
+        let lifetime = Arc::new(());
+        tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 1, 0)
+            .unwrap();
+        let layer = managed(modal, LayerKind::Modal).with(|layer| {
+            layer.hide_on_close = true;
+            layer.initial_focus = Some(first);
+        });
+        let opening = tree
+            .open_presentation(OpenPresentation::surface(root, layer))
+            .unwrap();
+        tree.layout(pass(root));
+        assert_eq!(tree.focused(), Some(first));
+        let old_receipt = receipt(&mut tree, root, SeatId::PRIMARY);
+        let replacement = tree
+            .replace_presentation(
+                opening,
+                OpenPresentation::surface(
+                    root,
+                    layer.with(|layer| layer.initial_focus = Some(next)),
+                ),
+            )
+            .unwrap();
+        assert_ne!(opening, replacement);
+        assert!(tree.is_available(modal));
+        assert_eq!(tree.focused(), Some(next));
+        assert!(!tree.close_presentation(opening));
+        assert!(!tree.retire_presentation(opening));
+        assert!(!tree.resolve_dismiss_attempt(old_receipt, true));
+        assert_eq!(tree.opening_id(modal), Some(replacement));
+        tree.layout(pass(root));
+        assert_eq!(paint_fills(&tree, root, Color::WHITE), 1);
+        assert_eq!(tree.hit_test(root, [75.0, 75.0]), Some(next));
+        if retire {
+            tree.set_exit_transition(modal, true);
+            assert!(tree.retire_presentation(replacement));
+            assert!(tree.is_exiting_snapshot(modal));
+        } else {
+            assert!(tree.close_presentation(replacement));
+            assert!(!tree.layers().contains(modal));
+        }
+        assert!(tree.opening_id(modal).is_none());
+    }
+}
+
+#[test]
+fn frozen_lexical_parent_rejects_new_openings_before_replacement_or_quota_changes() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let mount = child(&mut tree, root, [0.0, 0.0, 180.0, 160.0]);
+    let frozen = child(&mut tree, mount, [0.0, 0.0, 60.0, 60.0]);
+    let candidate = child(&mut tree, frozen, [0.0, 0.0, 30.0, 20.0]);
+    let old = child(&mut tree, mount, [65.0, 0.0, 30.0, 20.0]);
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 2, 0)
+        .unwrap();
+    let opening = tree
+        .open_presentation(OpenPresentation::surface(
+            root,
+            managed(old, LayerKind::Popover),
+        ))
+        .unwrap();
+    tree.layout(pass(root));
+    assert!(tree.reserve_exit_snapshots(1));
+    let exit = tree.begin_exit_snapshot(frozen, 1).unwrap();
+    let request = OpenPresentation::surface(root, Layer::new(candidate, LayerKind::Popover));
+    let before = snapshot(&tree);
+    assert_eq!(
+        tree.open_presentation(request.clone()),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(
+        tree.replace_presentation(opening, request),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(snapshot(&tree), before);
+    assert_eq!(tree.opening_id(old), Some(opening));
+    assert_eq!(tree.check_mount_interaction_limits(mount, 1, 0), Ok(()));
+    assert!(tree.cancel_exit_snapshot(exit));
+    assert_eq!(tree.opening_id(candidate), None);
+    assert!(!tree.layers().is_layer_root(candidate));
+    assert_eq!(tree.opening_id(old), Some(opening));
+}
+
+#[test]
+fn a_new_opening_can_revoke_its_own_exit_snapshot() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let popup = child(&mut tree, root, [20.0, 20.0, 40.0, 40.0]);
+    tree.layout(pass(root));
+    assert!(tree.reserve_exit_snapshots(1));
+    let exit = tree.begin_exit_snapshot(popup, 1).unwrap();
+    let opening = tree
+        .open_presentation(OpenPresentation::surface(
+            root,
+            Layer::new(popup, LayerKind::Popover),
+        ))
+        .unwrap();
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert!(!tree.is_exiting_snapshot(popup));
+    assert!(!tree.cancel_exit_snapshot(exit));
+}
+
+#[test]
+fn menu_blur_receipts_are_revoked_when_the_only_authorizing_submenu_changes() {
+    #[derive(Clone, Copy, Debug)]
+    enum Revoke {
+        Disable,
+        Close,
+        Exit,
+        FreezeAncestor,
+        Replace,
+    }
+
+    for revoke in [
+        Revoke::Disable,
+        Revoke::Close,
+        Revoke::Exit,
+        Revoke::FreezeAncestor,
+        Revoke::Replace,
+    ] {
+        for delivered in [false, true] {
+            let mut tree = UiTree::new();
+            let root = surface(&mut tree);
+            let menu = child(&mut tree, root, [0.0, 0.0, 55.0, 90.0]);
+            let branch = child(&mut tree, menu, [60.0, 0.0, 50.0, 60.0]);
+            let submenu = child(&mut tree, branch, [0.0, 0.0, 50.0, 60.0]);
+            let parent = tree
+                .open_presentation(OpenPresentation::surface(
+                    root,
+                    managed(menu, LayerKind::Menu),
+                ))
+                .unwrap();
+            let mut request = OpenPresentation::surface(
+                root,
+                Layer::new(submenu, LayerKind::Menu).with(|layer| layer.dismiss_on_blur = true),
+            );
+            request.parent_opening = Some(parent);
+            let member = tree.open_presentation(request.clone()).unwrap();
+            tree.layout(pass(root));
+            assert!(
+                tree.dispatch(root, InputEvent::WindowFocus(false), Default::default())
+                    .consumed
+            );
+            assert!(tree.has_pending_dismiss_attempt(menu), "{revoke:?}");
+            let attempt = delivered.then(|| {
+                let attempt = tree.drain_dismiss_attempts().next().unwrap();
+                assert_eq!((attempt.root, attempt.reason), (menu, DismissReason::Blur));
+                attempt
+            });
+            let disable = PresentationUpdate {
+                dismiss_on_blur: Some(false),
+                ..Default::default()
+            };
+            let mut snapshot = None;
+            let replacement = match revoke {
+                Revoke::Disable => {
+                    tree.update_presentation(member, disable).unwrap();
+                    Some(member)
+                }
+                Revoke::Close => {
+                    assert!(tree.close_presentation(member));
+                    None
+                }
+                Revoke::Exit => {
+                    tree.set_exit_transition(submenu, true);
+                    assert!(tree.retire_presentation(member));
+                    None
+                }
+                Revoke::FreezeAncestor => {
+                    assert!(tree.reserve_exit_snapshots(1));
+                    snapshot = Some(tree.begin_exit_snapshot(branch, 1).unwrap());
+                    assert!(tree.layers().contains(submenu));
+                    assert_eq!(tree.opening_id(submenu), None);
+                    None
+                }
+                Revoke::Replace => {
+                    let mut next = request.clone();
+                    next.layer.dismiss_on_blur = false;
+                    Some(tree.replace_presentation(member, next).unwrap())
+                }
+            };
+            assert!(!tree.has_pending_dismiss_attempt(menu), "{revoke:?}");
+            if let Some(replacement) = replacement {
+                tree.update_presentation(
+                    replacement,
+                    PresentationUpdate {
+                        dismiss_on_blur: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            } else if matches!(revoke, Revoke::Exit) {
+                tree.cancel_exit(submenu);
+                assert!(tree.opening_id(submenu).is_some());
+            } else if let Some(snapshot) = snapshot {
+                assert!(tree.cancel_exit_snapshot(snapshot));
+                assert_eq!(tree.opening_id(submenu), Some(member));
+            } else {
+                tree.open_presentation(request).unwrap();
+            }
+            assert!(!tree.has_pending_dismiss_attempt(menu), "{revoke:?}");
+            assert!(tree.drain_dismiss_attempts().next().is_none(), "{revoke:?}");
+            if let Some(attempt) = attempt {
+                assert!(!tree.is_current_dismiss_attempt(attempt));
+                assert!(!tree.resolve_dismiss_attempt(attempt, true));
+            }
+            assert_eq!(tree.opening_id(menu), Some(parent));
+            let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+            let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+            let fresh = tree.drain_dismiss_attempts().next().unwrap();
+            assert_eq!((fresh.root, fresh.reason), (menu, DismissReason::Blur));
+        }
+    }
+}
+
+#[test]
+fn dismissal_does_not_write_to_a_recycled_binding_owner() {
+    for recycle in [false, true] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let target = child(&mut tree, root, [0.0, 0.0, 20.0, 20.0]);
+        let popup = child(&mut tree, root, [35.0, 35.0, 50.0, 50.0]);
+        let bind = |tree: &mut UiTree, path| {
+            tree.set_write_bindings(
+                target,
+                &[(
+                    "open".into(),
+                    WriteBinding {
+                        path,
+                        commit: CommitPolicy::Change,
+                    },
+                )],
+            );
+        };
+        bind(&mut tree, PathId(7));
+        let layer = managed(popup, LayerKind::Popover)
+            .with(|layer| layer.dismiss_open_target = Some(target));
+        tree.open_presentation(OpenPresentation::surface(root, layer))
+            .unwrap();
+        let attempt = receipt(&mut tree, root, SeatId::PRIMARY);
+        if recycle {
+            let owner = tree.occupant_id(target).unwrap();
+            tree.retire_occupant(target).unwrap();
+            assert!(!owner.is_live_in(&tree));
+            bind(&mut tree, PathId(8));
+        }
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        let writes: Vec<_> = tree
+            .drain_actions()
+            .filter_map(|action| match action {
+                UiAction::SetPath {
+                    path,
+                    mode: EditMode::Absolute(UiValue::Bool(false)),
+                    ..
+                } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes.as_slice(),
+            if recycle { &[][..] } else { &[PathId(7)] }
+        );
+    }
+}
+
+#[test]
+fn queued_command_context_rechecks_the_fallback_revision() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let opener = child(&mut tree, root, [0.0, 0.0, 30.0, 30.0]);
+    let popup = child(&mut tree, root, [40.0, 40.0, 30.0, 30.0]);
+    let context = Arc::new(
+        tree.capture_command_context(root, SeatId::PRIMARY, Some(opener))
+            .unwrap(),
+    );
+    assert!(tree.set_next_layer_command_context(popup, Arc::clone(&context)));
+    tree.push_context_fallback(ContextFallback::new([("document", 1_i64.into())]));
+    assert!(!context.is_valid_in(&tree));
+    let before = snapshot(&tree);
+    let layer = Layer::new(popup, LayerKind::Popover);
+    assert_eq!(tree.open_layer(root, layer), Err(TreeError::InvalidLayer));
+    assert_eq!(snapshot(&tree), before);
+    let context = Arc::new(
+        tree.capture_command_context(root, SeatId::PRIMARY, Some(opener))
+            .unwrap(),
+    );
+    assert!(tree.set_next_layer_command_context(popup, context));
+    tree.open_layer(root, layer).unwrap();
+    assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(opener));
+}
+
+#[test]
+fn revoking_a_domain_hit_invalidates_queued_commands_and_pending_pointer_dismissals() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let panel = child(&mut tree, root, [0.0, 0.0, 125.0, 125.0]);
+    let canvas = child(&mut tree, panel, [0.0, 0.0, 30.0, 30.0]);
+    let popup = child(&mut tree, panel, [15.0, 15.0, 25.0, 20.0]);
+    let deferred = child(&mut tree, root, [0.0, 0.0, 25.0, 20.0]);
+    tree.layout(pass(root));
+    let host = host(&tree, root, panel);
+    let registration = tree
+        .register_domain_hit(
+            host,
+            canvas,
+            1_i64.into(),
+            1,
+            Rect::new(10.0, 10.0, 8.0, 9.0),
+        )
+        .unwrap();
+    let hit = registration.hit();
+    let layer = managed(popup, LayerKind::Popover)
+        .with(|layer| layer.outside_press = OutsidePressPolicy::Sloppy);
+    tree.open_portal(host, layer, None, Some(&hit), SeatId::PRIMARY)
+        .unwrap();
+    tree.layout(pass(root));
+    let context = Arc::clone(tree.layer_command_context(popup, SeatId::PRIMARY).unwrap());
+    assert_eq!(context.target(), canvas);
+    assert!(tree.set_next_layer_command_context(deferred, Arc::clone(&context)));
+    let point = [100.0, 100.0];
+    let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
+    let _ = tree.dispatch_surface_pointer(root, down, Default::default());
+    assert!(tree.has_pending_outside_press(popup));
+    assert!(tree.has_pending_dismiss_attempt(popup));
+    let occupant = tree.occupant_id(canvas).unwrap();
+    drop(registration);
+    assert!(occupant.is_live_in(&tree));
+    assert!(!context.is_valid_in(&tree));
+    assert_eq!(tree.opening_id(popup), None);
+    assert!(!tree.has_pending_outside_press(popup));
+    assert!(!tree.has_pending_dismiss_attempt(popup));
+    assert_eq!(
+        tree.open_layer(root, Layer::new(deferred, LayerKind::Popover)),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(tree.opening_id(deferred), None);
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
+    let _ = tree.dispatch_surface_pointer(root, up, Default::default());
+    assert!(!tree.layers().contains(popup));
+}
+
+#[test]
+fn a_queued_command_cannot_open_a_portal_for_a_different_seat() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let panel = child(&mut tree, root, [0.0, 0.0, 150.0, 130.0]);
+    let opener = child(&mut tree, panel, [0.0, 0.0, 30.0, 30.0]);
+    let popup = child(&mut tree, panel, [50.0, 50.0, 25.0, 20.0]);
+    let host = host(&tree, root, panel);
+    let seat = SeatId(7);
+    let context = Arc::new(
+        tree.capture_command_context(root, seat, Some(opener))
+            .unwrap(),
+    );
+    assert!(tree.set_next_layer_command_context(popup, context));
+    let before = snapshot(&tree);
+    let layer = Layer::new(popup, LayerKind::Popover);
+    assert_eq!(
+        tree.open_portal_overlay_for_seat(host, layer, None, SeatId(8)),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(snapshot(&tree), before);
+    tree.open_portal_overlay_for_seat(host, layer, None, seat)
+        .unwrap();
+    assert_eq!(tree.presentation_seat(popup), Some(tree.seat_stamp(seat)));
+    assert_eq!(
+        tree.layer_command_context(popup, seat).unwrap().seat(),
+        seat
+    );
+}
+
+#[test]
+fn a_parked_portal_cannot_hide_its_own_lexical_command_owner() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let panel = child(&mut tree, root, [0.0, 0.0, 150.0, 130.0]);
+    let parent = child(&mut tree, root, [0.0, 0.0, 120.0, 120.0]);
+    let popup = child(&mut tree, parent, [0.0, 0.0, 25.0, 20.0]);
+    let shared = Arc::new(());
+    let independent = Arc::new(());
+    tree.set_command_scope_owner(root, Arc::downgrade(&shared));
+    tree.set_command_scope_owner(popup, Arc::downgrade(&independent));
+    tree.park_layer(popup).unwrap();
+    let host = host(&tree, root, panel);
+    let request = overlay(&tree, host, Layer::new(popup, LayerKind::Popover));
+    let before = snapshot(&tree);
+    assert_eq!(
+        tree.open_presentation(request),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(snapshot(&tree), before);
+    assert_eq!(tree.layer_surface(popup), None);
+    assert_eq!(tree.portal_host(popup), None);
+}
+
+#[test]
+fn retiring_the_owner_seat_leaves_a_surface_global_opening_reopenable() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let opener = child(&mut tree, root, [0.0, 0.0, 30.0, 30.0]);
+    let popup = child(&mut tree, root, [40.0, 40.0, 60.0, 55.0]);
+    let seat = SeatId(10);
+    let stamp = tree.seat_stamp(seat);
+    let context = tree
+        .capture_command_context(root, seat, Some(opener))
+        .unwrap();
+    let mut request = OpenPresentation::surface(root, managed(popup, LayerKind::Popover));
+    request.seat = Some(stamp);
+    request.source = PresentationSource::CommandContext(Arc::new(context));
+    let opening = tree.open_presentation(request).unwrap();
+    tree.layout(pass(root));
+    assert_eq!(tree.presentation_seat(popup), Some(stamp));
+    assert!(tree.layer_command_context(popup, seat).is_some());
+    tree.retire_input_seat(seat);
+    assert!(!tree.is_seat_stamp_live(stamp));
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert_eq!(tree.presentation_seat(popup), None);
+    assert_eq!(
+        tree.scope_tree()
+            .presentation_scope(popup)
+            .unwrap()
+            .opening_seat,
+        None
+    );
+    assert!(tree.layer_command_context(popup, seat).is_none());
+    tree.update_presentation(opening, PresentationUpdate::default())
+        .unwrap();
+    tree.set_exit_transition(popup, true);
+    assert!(tree.retire_presentation(opening));
+    tree.cancel_exit(popup);
+    let reopened = tree.opening_id(popup).unwrap();
+    assert_ne!(reopened, opening);
+    assert_eq!(tree.presentation_seat(popup), None);
+    assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(opener));
+}
+
+#[test]
+fn menu_close_checks_the_updated_invoker_focus_preference() {
+    for prefer_invoker in [false, true] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let previous = child(&mut tree, root, [0.0, 0.0, 15.0, 15.0]);
+        let invoker = child(&mut tree, root, [20.0, 0.0, 15.0, 15.0]);
+        let popup = child(&mut tree, root, [20.0, 20.0, 50.0, 35.0]);
+        assert!(tree.set_focus_in(root, previous));
+        let layer = Layer::new(popup, LayerKind::Menu).with(|layer| {
+            layer.anchor = Some(invoker);
+            layer.initial_focus = Some(popup);
+            layer.prefer_anchor_focus_on_close = !prefer_invoker;
+        });
+        let opening = tree
+            .open_presentation(OpenPresentation::surface(root, layer))
+            .unwrap();
+        assert_eq!(tree.focused(), Some(popup));
+        tree.update_presentation(
+            opening,
+            PresentationUpdate {
+                prefer_anchor_focus_on_close: Some(prefer_invoker),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tree.close_presentation(opening));
+        assert_eq!(
+            tree.focused(),
+            Some(if prefer_invoker { invoker } else { previous })
+        );
+    }
+}
+
+#[test]
+fn closing_a_cross_surface_modal_restores_an_idle_seats_route() {
+    let mut tree = UiTree::new();
+    let prior = surface(&mut tree);
+    let destination = surface(&mut tree);
+    let previous = child(&mut tree, prior, [0.0, 0.0, 30.0, 30.0]);
+    let modal = child(&mut tree, destination, [40.0, 40.0, 60.0, 55.0]);
+    let seat = SeatId(11);
+    assert!(tree.set_focus_for_seat(prior, seat, previous));
+    tree.clear_focus_for_seat(seat);
+    assert_eq!(tree.focused_for_seat(seat), None);
+    assert_eq!(tree.focus_surface(seat), Some(prior));
+    let layer = Layer::new(modal, LayerKind::Modal).with(|layer| layer.initial_focus = Some(modal));
+    let mut request = OpenPresentation::surface(destination, layer);
+    request.seat = Some(tree.seat_stamp(seat));
+    let opening = tree.open_presentation(request).unwrap();
+    assert_eq!(tree.focus_surface(seat), Some(destination));
+    assert_eq!(tree.focused_for_seat(seat), Some(modal));
+    assert!(tree.close_presentation(opening));
+    assert_eq!(tree.focused_for_seat(seat), None);
+    assert_eq!(tree.focus_surface(seat), Some(prior));
+}
+
+#[test]
+fn a_modal_with_a_virtual_floating_reference_survives_opener_retirement() {
+    for (target, recycle) in [
+        (PlacementTarget::ViewportCenter, false),
+        (
+            PlacementTarget::Rect(Rect::new(55.0, 65.0, 10.0, 8.0)),
+            true,
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let invoker = child(&mut tree, root, [0.0, 0.0, 30.0, 30.0]);
+        let modal = child(&mut tree, root, [0.0, 0.0, 30.0, 25.0]);
+        let mut request = OpenPresentation::surface(root, Layer::new(modal, LayerKind::Modal));
+        request.source = PresentationSource::Anchor(invoker);
+        request.floating = Some(FloatingSpec::new(target, AnchorPlacement::BottomStart));
+        let opening = tree.open_presentation(request).unwrap();
+        tree.layout(pass(root));
+        let placed = tree.layer_placement(modal).unwrap();
+        let prior_invoker = tree.occupant_id(invoker).unwrap();
+        if recycle {
+            tree.retire_occupant(invoker).unwrap();
+        } else {
+            assert!(tree.remove_subtree(invoker));
+        }
+        assert!(!prior_invoker.is_live_in(&tree));
+        assert_eq!(tree.layer_logical_opener(modal), None);
+        assert_eq!(tree.opening_id(modal), Some(opening));
+        tree.layout(pass(root));
+        assert_eq!(tree.layer_placement(modal), Some(placed));
+    }
+}
+
+#[test]
+fn submenu_corridor_uses_the_floating_reference_not_the_invoker() {
+    for explicit_invoker in [false, true] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let menu = child(&mut tree, root, [0.0, 0.0, 110.0, 100.0]);
+        let invoker = child(&mut tree, menu, [10.0, 40.0, 20.0, 20.0]);
+        let anchor = child(&mut tree, menu, [45.0, 40.0, 25.0, 20.0]);
+        let submenu = child(&mut tree, menu, [0.0, 0.0, 40.0, 35.0]);
+        let parent = tree
+            .open_presentation(OpenPresentation::surface(
+                root,
+                Layer::new(menu, LayerKind::Menu),
+            ))
+            .unwrap();
+        let mut request = OpenPresentation::surface(
+            root,
+            Layer::new(submenu, LayerKind::Menu).with(|layer| layer.safe_corridor = true),
+        );
+        request.parent_opening = Some(parent);
+        if explicit_invoker {
+            request.source = PresentationSource::Anchor(invoker);
+        }
+        let mut spec =
+            FloatingSpec::new(PlacementTarget::Anchor(anchor), AnchorPlacement::EndStart);
+        spec.pipeline = spec
+            .pipeline
+            .try_with_reference_offset([30.0, 0.0])
+            .unwrap();
+        request.floating = Some(spec);
+        tree.open_presentation(request).unwrap();
+        tree.layout(pass(root));
+        assert_eq!(
+            tree.layer_logical_opener(submenu),
+            tree.occupant_id(if explicit_invoker { invoker } else { menu })
+        );
+        let from_invoker = [25.0, 50.0];
+        let from_anchor = [68.0, 50.0];
+        let gap = [82.0, 50.0];
+        assert_ne!(tree.hit_test(root, gap), Some(anchor));
+        let pointer = |tree: &mut UiTree, point, delta| {
+            tree.dispatch_surface_pointer(
+                root,
+                PointerPhase::Move(delta).at(PointerId::Mouse, point),
+                Default::default(),
+            )
+            .target
+        };
+        let _ = pointer(&mut tree, from_invoker, [0.0; 2]);
+        let picked = pointer(&mut tree, gap, [57.0, 0.0]);
+        assert_ne!(picked, Some(invoker));
+        assert_ne!(picked, Some(anchor));
+        let _ = pointer(&mut tree, from_anchor, [-14.0, 0.0]);
+        assert_eq!(pointer(&mut tree, gap, [14.0, 0.0]), Some(anchor));
+        assert!(tree.pseudo_state(anchor).contains(PseudoState::HOVERED));
+        assert!(!tree.pseudo_state(invoker).contains(PseudoState::HOVERED));
+    }
+}
+
+#[test]
+fn an_unprojectable_surface_popup_neither_paints_nor_hits_but_a_frozen_popup_still_paints() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let anchor = child(&mut tree, root, [60.0, 40.0, 25.0, 20.0]);
+    let popup = child(&mut tree, root, [0.0, 0.0, 30.0, 20.0]);
+    let frozen = child(&mut tree, root, [0.0, 0.0, 25.0, 15.0]);
+    let frozen_color = Color::from_linear(0.4, 0.1, 0.8, 1.0);
+    for (node, color) in [(popup, Color::WHITE), (frozen, frozen_color)] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.background = color)
+            .unwrap();
+        let mut request = OpenPresentation::surface(root, Layer::new(node, LayerKind::Popover));
+        request.floating = Some(floating(anchor));
+        tree.open_presentation(request).unwrap();
+    }
+    tree.layout(pass(root));
+    assert!(tree.layer_placement(popup).is_some());
+    assert_eq!(paint_fills(&tree, root, Color::WHITE), 1);
+    assert_eq!(paint_fills(&tree, root, frozen_color), 1);
+    assert!(tree.reserve_exit_snapshots(1));
+    assert!(tree.begin_exit_snapshot(frozen, 1).is_some());
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate_z: 120.0,
+            perspective: 100.0,
+            ..Default::default()
+        })
+        .unwrap();
+    tree.layout(pass(root));
+    assert_eq!(
+        tree.placement_status(popup),
+        Some(PlacementStatus::Unprojectable)
+    );
+    assert_eq!(paint_fills(&tree, root, Color::WHITE), 0);
+    assert_eq!(paint_fills(&tree, root, frozen_color), 1);
+    let bounds = tree.bounds(popup).unwrap();
+    let unshifted = [bounds.x + 5.0, bounds.y + 5.0];
+    assert_eq!(tree.hit_test(root, unshifted), Some(root));
+    assert_eq!(tree.inspect_hit_test(root, unshifted), Some(root));
 }
 
 #[derive(Clone, Copy, Debug)]

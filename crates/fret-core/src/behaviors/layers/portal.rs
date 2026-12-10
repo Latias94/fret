@@ -56,8 +56,11 @@ impl PortalHost {
     }
 
     pub(super) fn admits(self, tree: &UiTree, node: NodeId) -> bool {
-        tree.anchor_presents_on(self.surface.node, node)
-            && tree.same_interaction_mount(self.panel(), node)
+        tree.anchor_presents_on(self.surface.node, node) && self.admits_owner(tree, node)
+    }
+
+    fn admits_owner(self, tree: &UiTree, node: NodeId) -> bool {
+        tree.same_interaction_mount(self.panel(), node)
             && tree.command_scope_owner(self.panel()) == tree.command_scope_owner(node)
             && tree.interaction_mount_live(node)
     }
@@ -276,7 +279,7 @@ impl UiTree {
             || opening_anchor.is_some_and(|node| !admitted(node))
             || has_command_source && opener.is_some_and(|node| !admitted(node))
             || !presenting.is_some_and(|node| host.admits(self, node))
-            || !self.same_interaction_mount(root, host.panel())
+            || !host.admits_owner(self, root)
             || self
                 .surface_ancestors(host.panel())
                 .any(|node| node == root)
@@ -447,22 +450,7 @@ impl UiTree {
         &self,
         root: NodeId,
     ) -> Option<(Rect, Option<(Rect, bool)>)> {
-        let Some(portal) = self.layers.portals.get(&root) else {
-            let surface = self.world_overlay_surface(root)?;
-            let mut viewport = self.placement_viewport(surface)?;
-            if let Some(mount) = self.layer_mount(root) {
-                viewport = viewport.intersection(self.mount_interaction_bounds(mount)?)?;
-            }
-            let layer = self.layers.layer(root)?;
-            let anchor = match layer.position()?.0 {
-                PlacementTarget::Anchor(anchor) => Some((
-                    self.visual_bounds(anchor)?,
-                    self.layout.direction(anchor).is_rtl(),
-                )),
-                _ => None,
-            };
-            return Some((viewport, anchor));
-        };
+        let portal = self.layers.portals.get(&root)?;
         let panel = portal.host.panel();
         let bounds = self.local_bounds(panel)?;
         let viewport = Rect::new(0.0, 0.0, bounds.width, bounds.height);

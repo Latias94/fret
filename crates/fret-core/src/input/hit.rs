@@ -156,9 +156,10 @@ impl UiTree {
             None
         } else {
             self.pointer_scope(root).filter(|&scope| {
-                skipped_menu.is_none_or(|menu| {
-                    self.layers().menu_group(self.routed_root(scope)) != Some(menu)
-                })
+                let scope_root = self.routed_root(scope);
+                !self.layers().is_unprojectable_non_modal(scope_root)
+                    && skipped_menu
+                        .is_none_or(|menu| self.layers().menu_group(scope_root) != Some(menu))
             })
         };
         let hit =
@@ -171,12 +172,21 @@ impl UiTree {
         let panel_modal = if INSPECT {
             None
         } else {
-            self.portal_modal_at(root, point)
+            self.portal_modal_at(root, point, None)
+        };
+        let panel_for = |target| {
+            let panel = panel_modal?;
+            if self.panel_shields_target(panel, target) {
+                Some(panel)
+            } else {
+                self.portal_modal_at(root, point, Some(target))
+            }
         };
         let scoped_shield = |target| {
             self.interactive_layers(root).rfind(|layer| {
                 self.layer_mount(layer.root).is_some()
                     && self.portal_modal_panel(layer.root).is_none()
+                    && !self.layers().is_unprojectable_non_modal(layer.root)
                     && self.layer_matches_mount(*layer, Some(target))
                     && self
                         .layer_scope_policy(layer.root)
@@ -188,7 +198,8 @@ impl UiTree {
         let mut shield = None;
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
-            if !self.portal_is_live(layer.root)
+            if self.layers().is_unprojectable_non_modal(layer.root)
+                || !self.portal_is_live(layer.root)
                 || self.portal_parent(layer.root).is_some_and(|_| {
                     !self.portal_contains_point(layer.root, point)
                         || !INSPECT
@@ -221,8 +232,9 @@ impl UiTree {
                 continue;
             }
             let extent = self.layer_local_extent(layer.root);
+            let panel = panel_for(layer.root);
             if !INSPECT
-                && (panel_modal.is_some_and(|panel| !self.layer_contains_hit(panel, layer.root))
+                && (panel.is_some_and(|panel| !self.layer_contains_hit(panel, layer.root))
                     || extent.is_some()
                         && (!self.interaction_mount_live(layer.root)
                             || !self.layer_mount_applies_at(layer.root, point)
@@ -253,7 +265,7 @@ impl UiTree {
                     shield
                         .or(modal.map(|layer| layer.root))
                         .or(scope)
-                        .or(panel_modal.map(|layer| layer.root)),
+                        .or(panel.map(|layer| layer.root)),
                 );
             }
             if shield.is_some() && menu_group.is_none() {
@@ -263,10 +275,10 @@ impl UiTree {
         if shield.is_some() {
             return (None, shield);
         }
-        if let Some(panel) = panel_modal {
+        let target = hit(root);
+        if let Some(panel) = target.map_or(panel_modal, panel_for) {
             return (None, Some(panel.root));
         }
-        let target = hit(root);
         if !INSPECT
             && let Some(local) = self
                 .mount_pointer_target(root, target, point)
