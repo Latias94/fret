@@ -1431,6 +1431,33 @@ fn scaled_overlay_panel_matches_the_surface_anchor_in_popup_local_units() {
 }
 
 #[test]
+fn centered_floating_remeasures_to_fit_around_its_offset_center() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let popup = child(&mut tree, surface, fixed(30., 80.));
+    let mut request = OpenPresentation::surface(surface, Layer::new(popup, LayerKind::Persistent));
+    let mut spec = bottom_start_floating(
+        PlacementTarget::ViewportCenter,
+        &[
+            PlacementStep::Offset {
+                main: 40.,
+                cross: 0.,
+            },
+            PlacementStep::Size(PlacementSize::FIT_AVAILABLE_MAIN),
+        ],
+    );
+    spec.allow_fit_remeasure = true;
+    request.floating = Some(spec);
+    tree.open_presentation(request).unwrap();
+
+    tree.layout(pass(100., 100.));
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(placed.available_size[1], 20.);
+    assert_eq!(placed.surface_bounds(), Rect::new(35., 80., 30., 20.));
+    assert_eq!(tree.visual_bounds(popup), Some(placed.surface_bounds()));
+}
+
+#[test]
 fn a_scoped_pass_settles_a_layer_presented_on_an_ordinary_child_surface() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));

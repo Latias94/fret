@@ -29,6 +29,8 @@ const X_PERSPECTIVE: Homography2d =
     Homography2d([[1.0, 0.0, -1.0 / 64.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
 const Y_PERSPECTIVE: Homography2d =
     Homography2d([[1.0, 0.0, 0.0], [0.0, 1.0, -1.0 / 64.0], [0.0, 0.0, 1.0]]);
+const RECEDING_Y: Homography2d =
+    Homography2d([[1.0, 0.0, 0.0], [0.0, 1.0, 1.0 / 16.0], [0.0, 0.0, 1.0]]);
 const THIN_FIT: Homography2d =
     Homography2d([[7168.0, 0.0, 0.0], [13312.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
 
@@ -360,6 +362,33 @@ fn viewport_attachments_apply_offsets_before_limited_shift() {
 }
 
 #[test]
+fn viewport_center_fit_is_symmetric_about_the_offset_on_each_locked_axis() {
+    let input = GeometryInput::new(
+        NodeId::default(),
+        PlacementTarget::ViewportCenter,
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        [80.0; 2],
+    );
+    for (shift_step, expected) in [
+        (None, [20.0, 20.0]),
+        (Some(shift(true, false)), [100.0, 20.0]),
+        (Some(shift(false, true)), [20.0, 100.0]),
+    ] {
+        let steps = [
+            Offset {
+                main: 40.0,
+                cross: -40.0,
+            },
+            Size(PlacementSize::FIT_AVAILABLE_MAIN | PlacementSize::FIT_AVAILABLE_CROSS),
+            shift_step.unwrap_or(Hide),
+        ];
+        let plan = FloatingEngine::resolve(input, &pipeline(&steps));
+        assert_eq!(plan.available_size(), expected);
+        assert_eq!(plan.constraints().max, expected.map(Some));
+    }
+}
+
+#[test]
 fn explicit_flip_resolves_outward_offset_before_size_shift_and_arrow() {
     let stages = pipeline(&[
         Arrow { padding: 5.0 },
@@ -586,6 +615,34 @@ fn virtual_reference_width_is_measured_in_the_popup_plane() {
 }
 
 #[test]
+fn perspective_width_matching_unprojects_the_virtual_horizontal_edge() {
+    let mut input = virtual_input(Rect::new(0.0, 8.0, 4.0, 0.0), VIEWPORT, [5.0, 10.0]);
+    for size in [
+        PlacementSize::MATCH_ANCHOR_WIDTH,
+        PlacementSize::MIN_ANCHOR_WIDTH,
+    ] {
+        let stages = pipeline(&[Size(size)]);
+        input.local_to_collision = Some(RECEDING_Y);
+        let plan = FloatingEngine::resolve(input, &stages);
+        assert_eq!(plan.fit_status(), FitStatus::Applied);
+        assert_eq!(plan.constraints().width, Some(8.0));
+        let placed = FloatingEngine::finish(&plan, [8.0, 10.0]).placed().unwrap();
+        assert_eq!(placed.local_bounds().width, 8.0);
+        assert_eq!(placed.bounds.width, 4.0);
+
+        for transform in [
+            Homography2d([[0.0; 3]; 3]),
+            Homography2d([[1.0, 0.0, 0.0], [0.0, 1.0, 1.0 / 8.0], [0.0, 0.0, 1.0]]),
+        ] {
+            input.local_to_collision = Some(transform);
+            let plan = FloatingEngine::resolve(input, &stages);
+            assert_eq!(plan.fit_status(), FitStatus::UnsupportedProjection);
+            assert_eq!(plan.constraints().width, None);
+        }
+    }
+}
+
+#[test]
 fn legacy_resize_maps_collision_axes_and_scale_to_local_caps() {
     let viewport = Rect::new(0.0, 0.0, 100.0, 80.0);
     for (adjustments, transform, max) in [
@@ -647,6 +704,29 @@ fn projective_flip_scores_the_corners_at_each_attachment() {
 }
 
 #[test]
+fn perspective_flip_keeps_a_fitting_top_start_flush_with_the_anchor() {
+    let viewport = Rect::new(0.0, 10.0, 64.0, 5.0);
+    let mut input = point_input([0.0, 12.0], viewport, [4.0, 16.0]);
+    input.placement = A::TopStart;
+    input.local_to_collision = Some(RECEDING_Y);
+    let stages = pipeline(&[Flip {
+        cross_axis: false,
+        fallback: FallbackStrategy::OppositeOnly,
+    }]);
+    let plan = FloatingEngine::resolve(input, &stages);
+    assert_eq!((plan.side(), plan.align()), (Above, PlacementAlign::Start));
+    let placed = FloatingEngine::finish(&plan, input.natural_local)
+        .placed()
+        .unwrap();
+    assert_eq!(placed.side, Above);
+    assert_eq!(placed.local_bounds(), Rect::new(0.0, 32.0, 4.0, 16.0));
+    assert_projected_inside(RECEDING_Y, placed.local_bounds(), viewport);
+    assert_eq!(RECEDING_Y.point([0.0, 48.0]), Some([0.0, 12.0]));
+    assert_eq!(RECEDING_Y.point([4.0, 48.0]), Some([1.0, 12.0]));
+    assert!(!placed.overflowed_viewport());
+}
+
+#[test]
 fn projective_shift_can_fit_along_only_the_permitted_axis() {
     let mut input = point_input([100.0, 0.0], SQUARE_VIEW, [32.0, 8.0]);
     input.local_to_collision = Some(X_PERSPECTIVE);
@@ -654,6 +734,37 @@ fn projective_shift_can_fit_along_only_the_permitted_axis() {
     assert_eq!(placed.local_bounds().y, 0.0);
     assert_eq!(placed.bounds.y, 0.0);
     assert_projected_inside(X_PERSPECTIVE, placed.local_bounds(), SQUARE_VIEW);
+}
+
+#[test]
+fn single_axis_shift_locks_collision_y_through_a_quarter_turn() {
+    let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let rotation = Homography2d([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [100.0, 0.0, 1.0]]);
+    let mut input = point_input([95.0, 50.0], viewport, [20.0, 10.0]);
+    input.local_to_collision = Some(rotation);
+    let before = place(input, &pipeline(&[]));
+    assert_eq!(before.bounds, Rect::new(95.0, 50.0, 10.0, 20.0));
+    let placed = place(input, &pipeline(&[shift(true, false)]));
+    assert_eq!(placed.local_bounds(), Rect::new(50.0, 0.0, 20.0, 10.0));
+    assert_eq!(placed.bounds, Rect::new(90.0, 50.0, 10.0, 20.0));
+    assert_projected_inside(rotation, placed.local_bounds(), viewport);
+}
+
+#[test]
+fn untethered_shift_keeps_a_projectable_box_when_full_containment_is_impossible() {
+    let mut input = point_input([100.0, 0.0], SQUARE_VIEW, [32.0, 200.0]);
+    input.local_to_collision = Some(X_PERSPECTIVE);
+    assert_eq!(
+        X_PERSPECTIVE.bounds(Rect::new(0.0, 0.0, 32.0, 200.0)),
+        Some(Rect::new(0.0, 0.0, 64.0, 400.0))
+    );
+    let placed = place(input, &pipeline(&[shift(true, true)]));
+    assert_finite(placed);
+    assert!(placed.overflowed_viewport());
+    assert_eq!(placed.local_bounds().height, 200.0);
+    for corner in corners(placed.local_bounds()) {
+        assert!(X_PERSPECTIVE.point(corner).is_some(), "{corner:?}");
+    }
 }
 
 #[test]
@@ -729,6 +840,29 @@ fn projected_arrow_uses_the_edge_actually_facing_the_reference() {
         .unwrap();
     assert_eq!(arrow.edge, Above);
     assert!((arrow.offset - 32.0 / 3.0).abs() < 1e-3, "{arrow:?}");
+}
+
+#[test]
+fn identity_projection_uses_the_same_arrow_as_untransformed_placement() {
+    let mut input = virtual_input(Rect::new(40.0, 50.0, 20.0, 0.0), VIEWPORT, [20.0, 10.0]);
+    let stages = pipeline(&[
+        Offset {
+            main: -20.0,
+            cross: 0.0,
+        },
+        Arrow { padding: 0.0 },
+    ]);
+    let untransformed = place(input, &stages);
+    input.local_to_collision = Some(Homography2d::IDENTITY);
+    let projected = place(input, &stages);
+    assert_eq!(untransformed.arrow, projected.arrow);
+    assert_eq!(
+        untransformed.arrow,
+        Some(ArrowLayout {
+            edge: Below,
+            offset: 10.0
+        })
+    );
 }
 
 fn diamond_input() -> GeometryInput {
@@ -823,6 +957,51 @@ fn surface_projection_uses_only_the_four_true_collision_corners() {
     assert!(!placed.overflowed_viewport());
 }
 
+#[test]
+fn composed_depth_must_be_in_front_of_the_near_plane() {
+    let mut input = point_input([0.0, 0.0], VIEWPORT, [20.0, 10.0]);
+    let scaled_identity = Homography2d(
+        Homography2d::IDENTITY
+            .0
+            .map(|column| column.map(|value| value / 128.0)),
+    );
+    let stages = pipeline(&[]);
+    for (local, surface) in [(Some(scaled_identity), None), (None, Some(scaled_identity))] {
+        input.local_to_collision = local;
+        input.collision_to_surface = surface;
+        assert_eq!(
+            place(input, &stages).surface_bounds(),
+            Rect::new(0.0, 0.0, 20.0, 10.0)
+        );
+    }
+    input.local_to_collision = Some(scaled_identity);
+    input.collision_to_surface = Some(scaled_identity);
+    let plan = FloatingEngine::resolve(input, &stages);
+    assert_eq!(
+        FloatingEngine::finish(&plan, input.natural_local).status,
+        PlacementStatus::Unprojectable
+    );
+}
+
+#[test]
+fn projection_and_shift_preserve_small_extents_at_large_local_origins() {
+    let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let left = 16_777_216.0;
+    let transform = Homography2d([
+        [128.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-128.0 * left, 0.0, 1.0],
+    ]);
+    let mut input = point_input([0.0, 0.0], viewport, [1.0, 10.0]);
+    input.local_to_collision = Some(transform);
+    for stages in [pipeline(&[]), pipeline(&[shift(true, true)])] {
+        let placed = place(input, &stages);
+        assert_eq!(placed.bounds.width, 128.0);
+        assert_eq!(transform.bounds(placed.local_bounds()), Some(placed.bounds));
+        assert!(placed.overflowed_viewport());
+    }
+}
+
 fn thin_fit_input() -> GeometryInput {
     let mut input = point_input(
         [0.0, 3170.0],
@@ -844,6 +1023,30 @@ fn projective_shift_finds_a_representable_origin_on_a_thin_fit() {
     let placed = place(input, &pipeline(&[shift(true, true)]));
     assert_projected_inside(THIN_FIT, placed.local_bounds(), input.viewport);
     assert!(!placed.overflowed_viewport());
+}
+
+#[test]
+fn thin_fit_search_reaches_representable_slices_beyond_the_nearest_vertices() {
+    let transform = Homography2d([
+        [257.0, 0.0, 0.0],
+        [263.0, 16.0, 0.0],
+        [0.0, -6_316_012.0, 1.0],
+    ]);
+    let viewport = Rect::new(0.0, 0.0, 520.0, 126.0);
+    let witness = Rect::new(-403_968.0, 394_752.0, 1.0, 1.0);
+    assert_eq!(
+        transform.bounds(witness),
+        Some(Rect::new(0.0, 20.0, 520.0, 16.0))
+    );
+    let mut input = point_input([0.0, 80.0], viewport, [1.0; 2]);
+    input.local_to_collision = Some(transform);
+    let stages = pipeline(&[shift(true, true)]);
+    let allocations = measure(|| {
+        let placed = black_box(place(black_box(input), &stages));
+        assert_projected_inside(transform, placed.local_bounds(), viewport);
+        assert!(!placed.overflowed_viewport());
+    });
+    assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
 }
 
 #[test]
