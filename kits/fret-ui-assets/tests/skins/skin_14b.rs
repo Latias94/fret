@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::borrow::Cow;
 
 use fret_base::{CONTROL_TAGS, PartId};

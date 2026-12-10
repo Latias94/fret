@@ -1,15 +1,13 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{sync::Arc, time::Duration};
 
-use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Role, TreeId},
 };
 use fret_base::{CONTROL_TAGS, PartId, PortMode};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, PointerButton, PointerId, UiAction,
+    InputEvent, KeyCode, KeyStroke, Modifiers, PointerButton, PointerId, UiAction,
     input::PointerPhase, text::TextLayoutCache,
 };
 use fret_data::{
@@ -21,6 +19,8 @@ use fret_data::{
 };
 use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::{IgnoreChanges, node};
 
 const OFFICIAL: &str = r#"
 @fret(1)
@@ -255,12 +255,6 @@ fn mount(source: &'static str) -> FretTester {
     ui
 }
 
-fn node(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree
-        .find_by_key(ui.root(), key)
-        .unwrap_or_else(|| panic!("missing {key}"))
-}
-
 fn key(ui: &mut FretTester, key: KeyCode) {
     assert!(
         ui.dispatch(InputEvent::KeyDown {
@@ -269,15 +263,6 @@ fn key(ui: &mut FretTester, key: KeyCode) {
         })
         .consumed
     );
-}
-
-struct IgnoreChanges;
-
-impl TreeChangeHandler for IgnoreChanges {
-    fn node_added(&mut self, _: &NodeRef<'_>) {}
-    fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
-    fn node_removed(&mut self, _: &NodeRef<'_>) {}
-    fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
 }
 
 #[derive(Default)]

@@ -584,6 +584,64 @@ fn typewriter_live_reduced_motion_finishes_once_discards_wakes_and_does_not_rewi
 }
 
 #[test]
+fn dialog_high_contrast_marks_disabled_choices_with_a_dashed_border_even_under_the_pointer() {
+    let mut preferences = environment(SIZE);
+    preferences.high_contrast = true;
+    let mut ui = mount(
+        r#"@fret(1)
+import { DialogBox } from "@fret-ui/hud/dialog_box.fret"
+theme high_contrast @theme(contrast: true) { import "@fret-ui/game/themes/high_contrast.fret" }
+action chosen(RowKey)
+template Scene {
+    DialogBox(line: "Choose a route", choices: [
+        { id: "dock", label: "Dock" },
+        { id: "bridge", label: "Bridge", disabled: true },
+    ]) { on choose(id) => emit chosen(id) }
+}
+"#,
+        store([]),
+        SIZE,
+        fret_data::patch::MountOptions {
+            environment: EnvironmentScope::Initial(preferences),
+            ..Default::default()
+        },
+    );
+    let [enabled, disabled] =
+        ["Dock", "Bridge"].map(|label| labelled_role(&ui, label, SemanticsRole::Button));
+    let normal = ui.tree.style(enabled).unwrap();
+    let locked = ui.tree.style(disabled).unwrap();
+    assert_eq!((normal.opacity, locked.opacity), (1.0, 1.0));
+    assert!(locked.border_width > 0.0);
+    assert_eq!(locked.decoration.unwrap().border_style, BorderStyle::Dashed);
+    assert_eq!(
+        normal
+            .decoration
+            .map_or(BorderStyle::Solid, |paint| paint.border_style),
+        BorderStyle::Solid
+    );
+    let access = AccessKitFrame::new(&ui);
+    assert!(access.node(disabled).is_disabled());
+    assert!(!access.node(disabled).supports_action(Action::Click));
+    assert!(access.node(enabled).supports_action(Action::Click));
+
+    let point = center(&ui, disabled);
+    ui.dispatch(fret_core::input::PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
+    present(&mut ui);
+    assert_eq!(
+        ui.tree.style(disabled).unwrap().border_color,
+        locked.border_color
+    );
+    super::click(&mut ui, disabled);
+    silent(&mut ui);
+    let point = center(&ui, enabled);
+    ui.dispatch(fret_core::input::PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
+    present(&mut ui);
+    assert!(ui.tree.pseudo_state(enabled).contains(PseudoState::HOVERED));
+    super::click(&mut ui, enabled);
+    take_trigger(&mut ui, "chosen", P1, Some("dock".into()));
+}
+
+#[test]
 fn opening_pause_during_a_hold_clears_capture_and_requires_a_new_press() {
     let mut ui = mount(
         r#"@fret(1)

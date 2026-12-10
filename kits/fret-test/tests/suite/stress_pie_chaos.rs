@@ -1,5 +1,4 @@
 #![cfg(not(target_arch = "wasm32"))]
-#![forbid(unsafe_code)]
 
 use std::{
     num::NonZeroU32,
@@ -106,7 +105,7 @@ fn studio_hud(tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
         .insert(
             "pie.fret",
             AssetBytes::Static(include_bytes!(
-                "../../fret-game/tests/fixtures/play_in_editor.fret"
+                "../../../fret-game/tests/fixtures/play_in_editor.fret"
             )),
         )
         .unwrap();

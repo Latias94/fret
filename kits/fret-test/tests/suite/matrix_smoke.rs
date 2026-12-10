@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 #![cfg(feature = "surface-audit")]
 
 use std::borrow::Cow;
@@ -85,7 +84,7 @@ macro_rules! app_asset {
     ($path:literal) => {
         (
             concat!("@fret-ui/app/", $path),
-            include_str!(concat!("../../../registries/fret-ui-app/", $path)),
+            include_str!(concat!("../../../../registries/fret-ui-app/", $path)),
         )
     };
 }
@@ -130,7 +129,7 @@ const APP_FILES: &[(&str, &str)] = &[
     app_asset!("themes/light.fret"),
     (
         "@fret-ui/icons/index.fret",
-        include_str!("../../../registries/fret-ui-icons/index.fret"),
+        include_str!("../../../../registries/fret-ui-icons/index.fret"),
     ),
 ];
 
@@ -479,8 +478,8 @@ fn app_contracts_run_on_both_skins() {
 #[test]
 fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
     // The fixture parks the caret timer so this test can require a fully parked surface.
-    let official = include_str!("../../../registries/fret-ui-studio/components/scrub_number.fret")
-        .replace(
+    let official =
+        include_str!("../../../../registries/fret-ui-studio/components/scrub_number.fret").replace(
             "key: \"input\"",
             "key: \"input\"\n                caret-blink-ms: 0",
         );
@@ -490,7 +489,7 @@ fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
         ("@fret-ui/studio/components/scrub_number.fret", &official),
         (
             "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../registries/fret-ui-studio/themes/light.fret"),
+            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
         ),
     ];
     let fixtures = [
@@ -690,7 +689,7 @@ const APP_EXTRA_FILES: &[(&str, &str)] = &[
     app_asset!("themes/light.fret"),
     (
         "@fret-ui/icons/index.fret",
-        include_str!("../../../registries/fret-ui-icons/index.fret"),
+        include_str!("../../../../registries/fret-ui-icons/index.fret"),
     ),
 ];
 
@@ -1059,23 +1058,23 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
         (REVISION, ORIGINAL),
         (
             "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../registries/fret-ui-studio/themes/light.fret"),
+            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
         ),
         (
             "@fret-ui/studio/components/tree_outliner.fret",
-            include_str!("../../../registries/fret-ui-studio/components/tree_outliner.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/tree_outliner.fret"),
         ),
         (
             "@fret-ui/studio/components/inspector_section.fret",
-            include_str!("../../../registries/fret-ui-studio/components/inspector_section.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/inspector_section.fret"),
         ),
         (
             "@fret-ui/studio/components/outliner_row.fret",
-            include_str!("../../../registries/fret-ui-studio/components/outliner_row.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/outliner_row.fret"),
         ),
         (
             "@fret-ui/icons/index.fret",
-            include_str!("../../../registries/fret-ui-icons/index.fret"),
+            include_str!("../../../../registries/fret-ui-icons/index.fret"),
         ),
     ];
     let tree_locators: &[(&str, Locator<'_>)] = &[
@@ -1148,8 +1147,8 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(passed, tree_fixtures.len() * 3 * PREFERENCES.len());
 
-    let official = include_str!("../../../registries/fret-ui-studio/components/scrub_number.fret")
-        .replace(
+    let official =
+        include_str!("../../../../registries/fret-ui-studio/components/scrub_number.fret").replace(
             "key: \"input\"",
             "key: \"input\"\n                caret-blink-ms: 0",
         );
@@ -1159,7 +1158,7 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
         ("@fret-ui/studio/components/scrub_number.fret", &official),
         (
             "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../registries/fret-ui-studio/themes/light.fret"),
+            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
         ),
     ];
     let scrub_fixtures = [
@@ -1372,19 +1371,19 @@ fn game_hud_contracts_run_on_both_skins() {
         (REVISION, ORIGINAL),
         (
             "@fret-ui/game/tokens.fret",
-            include_str!("../../../registries/fret-ui-game/tokens.fret"),
+            include_str!("../../../../registries/fret-ui-game/tokens.fret"),
         ),
         (
             "@fret-ui/hud/inventory_transfer.fret",
-            include_str!("../../../registries/recipes/hud/inventory_transfer.fret"),
+            include_str!("../../../../registries/recipes/hud/inventory_transfer.fret"),
         ),
         (
             "@fret-ui/hud/keybind_capture.fret",
-            include_str!("../../../registries/recipes/hud/keybind_capture.fret"),
+            include_str!("../../../../registries/recipes/hud/keybind_capture.fret"),
         ),
         (
             "@fret-ui/hud/typewriter_dialog.fret",
-            include_str!("../../../registries/recipes/hud/typewriter_dialog.fret"),
+            include_str!("../../../../registries/recipes/hud/typewriter_dialog.fret"),
         ),
     ];
     let official_locators: &[(&str, Locator<'_>)] = &[

@@ -28,6 +28,8 @@ use fret_ui_assets::BuiltinAssetProvider;
 mod collections;
 #[path = "zag_matrix_studio/color.rs"]
 mod color;
+#[path = "zag_matrix_studio/menus.rs"]
+mod menus;
 #[path = "zag_matrix_studio/numbers.rs"]
 mod numbers;
 #[path = "zag_matrix_studio/workbench.rs"]

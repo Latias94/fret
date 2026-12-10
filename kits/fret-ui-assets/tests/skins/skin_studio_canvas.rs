@@ -434,23 +434,23 @@ fn studio_canvas_sources_have_no_diagnostics() {
     for (file, source) in [
         (
             "index.fret",
-            include_str!("../../../registries/fret-ui-studio/index.fret"),
+            include_str!("../../../../registries/fret-ui-studio/index.fret"),
         ),
         (
             "node_graph.fret",
-            include_str!("../../../registries/fret-ui-studio/components/node_graph.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/node_graph.fret"),
         ),
         (
             "timeline_editor.fret",
-            include_str!("../../../registries/fret-ui-studio/components/timeline_editor.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/timeline_editor.fret"),
         ),
         (
             "vec_rows.fret",
-            include_str!("../../../registries/fret-ui-studio/components/vec_rows.fret"),
+            include_str!("../../../../registries/fret-ui-studio/components/vec_rows.fret"),
         ),
         (
             "canvas_workspace.fret",
-            include_str!("../../../registries/stories/studio/canvas_workspace.fret"),
+            include_str!("../../../../registries/stories/studio/canvas_workspace.fret"),
         ),
     ] {
         let diagnostics = source_diagnostics(

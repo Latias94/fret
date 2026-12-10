@@ -1,5 +1,4 @@
 //! Drives collisions between retained controls through input, layout, and publication.
-#![forbid(unsafe_code)]
 
 use std::time::Duration;
 

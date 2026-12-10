@@ -292,7 +292,7 @@ fn every_game_document_compiles_without_diagnostics() {
 
 #[test]
 fn all_recipes_fit_each_viewing_distance_and_long_locale() {
-    const CJK: &[u8] = include_bytes!("../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf");
+    const CJK: &[u8] = include_bytes!("../../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf");
     let blueprint = fixture(GAME_FIXTURE);
     for (theme, scale, size) in [
         ("hud::desktop", 1.0_f32, (960., 540.)),

@@ -92,12 +92,12 @@ fn mount(
 fn register_text_fallbacks(ui: &mut FretTester) {
     let text = ui.text_cache();
     assert_eq!(
-        text.register_font_bytes(include_bytes!("../../../examples/NotoSansHebrew.ttf")),
+        text.register_font_bytes(include_bytes!("../../../../examples/NotoSansHebrew.ttf")),
         1
     );
     assert_eq!(
         text.register_font_bytes(include_bytes!(
-            "../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf"
+            "../../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf"
         )),
         1
     );
@@ -149,7 +149,7 @@ template Main { Gallery() }
         );
     }
 
-    let editor = load(include_str!("../../../examples/editor.fret"));
+    let editor = load(include_str!("../../../../examples/editor.fret"));
     let open_editor = || {
         let mut store = DataStore::new();
         for empty in [

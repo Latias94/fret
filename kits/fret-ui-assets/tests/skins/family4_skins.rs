@@ -1,12 +1,9 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{sync::Arc, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget, accesskit};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
-    SeatId,
+    InputEvent, KeyCode, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId,
     behaviors::Interaction,
     semantics::{SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
@@ -19,6 +16,8 @@ use fret_data::{
 };
 use fret_test::{FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::key;
 
 const APP: &str = r#"
 @fret(1)
@@ -509,13 +508,6 @@ fn projected<'a>(consumer: &'a Tree, bridge: &Accessibility, node: NodeId) -> Op
     consumer
         .state()
         .node_by_tree_local_id(bridge.published_id(node)?, accesskit::TreeId::ROOT)
-}
-
-fn key(ui: &mut FretTester, code: KeyCode) {
-    ui.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke::logical(code, Default::default()),
-        repeat: false,
-    });
 }
 
 fn click(ui: &mut FretTester, bridge: &Accessibility, target: NodeId) -> bool {

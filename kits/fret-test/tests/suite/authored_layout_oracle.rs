@@ -62,7 +62,7 @@ impl Fixture {
         .unwrap();
         let mut text = TextLayoutCache::new();
         text.register_font_bytes(include_bytes!(
-            "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+            "../../../../registries/fret-ui-app/fonts/InterVariable.ttf"
         ));
         Self {
             tree,

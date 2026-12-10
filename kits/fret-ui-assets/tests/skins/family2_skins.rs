@@ -1,12 +1,10 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{sync::Arc, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, GraftTarget, accesskit};
 use fret_core::{
-    CommandDescriptor, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PseudoState, SeatId,
-    UiAction, text::TextLayoutCache,
+    CommandDescriptor, InputEvent, KeyCode, NavDirection, NodeId, PseudoState, SeatId, UiAction,
+    text::TextLayoutCache,
 };
 use fret_data::{
     UiValue,
@@ -16,6 +14,8 @@ use fret_data::{
 };
 use fret_test::{FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::key;
 
 struct FixtureAssets {
     source: Arc<[u8]>,
@@ -332,13 +332,6 @@ fn node(ui: &FretTester, key: &str) -> NodeId {
         .live_nodes()
         .find(|&node| ui.tree.key(node) == Some(key))
         .unwrap_or_else(|| panic!("missing {key}"))
-}
-
-fn key(ui: &mut FretTester, key: KeyCode) {
-    ui.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke::logical(key, Default::default()),
-        repeat: false,
-    });
 }
 
 fn update(

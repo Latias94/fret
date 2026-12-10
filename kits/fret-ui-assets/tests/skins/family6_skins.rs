@@ -1,9 +1,6 @@
-#![cfg(not(target_arch = "wasm32"))]
-#![forbid(unsafe_code)]
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler, common_filter};
+use accesskit_consumer::{NodeRef, Tree, common_filter};
 use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
     accesskit::{Action, ActionRequest, NodeId as AccessId, Role, TreeId, TreeUpdate},
@@ -31,6 +28,8 @@ use fret_table::{
 };
 use fret_test::{FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::IgnoreChanges;
 
 fn mount(source: &'static str) -> FretTester {
     mount_with_store(source, DataStore::new())
@@ -93,15 +92,6 @@ fn capture_skin(ui: &FretTester, name: &str) {
         .unwrap()
         .assert_golden(&path)
         .unwrap();
-}
-
-struct IgnoreChanges;
-
-impl TreeChangeHandler for IgnoreChanges {
-    fn node_added(&mut self, _: &NodeRef) {}
-    fn node_removed(&mut self, _: &NodeRef) {}
-    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
-    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
 }
 
 struct Consumer {

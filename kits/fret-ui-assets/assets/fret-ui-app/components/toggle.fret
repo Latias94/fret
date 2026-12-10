@@ -29,6 +29,10 @@ style (.app-toggle:checked:not(:disabled)) {
     bg: mix($(accent.subtle), $(accent.primary), 0.08)
     border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
 }
+style (.app-toggle:checked:disabled) {
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: 2px
+}
 style (.app-toggle:checked:hover:not(:disabled)) {
     bg: mix($(accent.subtle), $(accent.primary), 0.10)
     border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)

@@ -1,8 +1,6 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{num::NonZeroU16, sync::Arc, time::Duration};
 
-use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
     accesskit::{Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Role, TreeId},
@@ -24,18 +22,19 @@ use fret_data::{
 };
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
-    Date, DateConstraint, DateFilter, DateFormatSpec, DatePickerState, DateRange, HourCycle, Time,
-    TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
+    Date, DateConstraint, DateFieldOptions, DateFieldState, DateFilter, DateFormatSpec,
+    DatePickerState, DateRange, DateSegment, DateTimePickerError, DateTimePickerState,
+    DateValidationError, HourCycle, Time, TimeFormatSpec, TimePickerOptions, TimePickerState,
+    TimeSegment,
     mount::{
-        CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_picker,
-        publish_time_picker,
+        CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_field,
+        publish_date_picker, publish_date_time_picker, publish_time_picker,
     },
 };
 use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
 
-#[path = "fixtures/cpu_preview.rs"]
-mod cpu_preview;
+use super::{common::IgnoreChanges, cpu_preview};
 
 const FRAME: Duration = Duration::from_millis(16);
 const MONTH: &str = "test.month";
@@ -52,6 +51,8 @@ import "@fret-ui/app/themes/{theme}.fret"
 extern readonly month: CalendarView = "{MONTH}"
 extern readonly date: DatePickerView = "{DATE_PICKER}"
 extern readonly time: TimePickerView = "{TIME_PICKER}"
+extern readonly field: DateFieldView
+extern readonly composite: DateTimePickerView
 action dismiss()
 action choose(Value)
 template Main {{
@@ -110,7 +111,7 @@ fn mount_asset(
     .unwrap();
     assert_eq!(
         ui.text_cache().register_font_bytes(include_bytes!(
-            "../assets/fret-ui-app/fonts/InterVariable.ttf"
+            "../../assets/fret-ui-app/fonts/InterVariable.ttf"
         )),
         1
     );
@@ -192,15 +193,6 @@ fn key(ui: &mut FretTester, key: KeyCode) -> Option<NodeId> {
     });
     ui.dispatch_raw(InputEvent::KeyUp { stroke });
     response.target
-}
-
-struct IgnoreChanges;
-
-impl TreeChangeHandler for IgnoreChanges {
-    fn node_added(&mut self, _: &NodeRef<'_>) {}
-    fn node_removed(&mut self, _: &NodeRef<'_>) {}
-    fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>) {}
-    fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
 }
 
 struct LiveAccess {
@@ -574,6 +566,152 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
 
 fn time(hour: i8, minute: i8) -> Time {
     Time::new(hour, minute, 0, 0).unwrap()
+}
+
+#[test]
+fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
+    let labels = CalendarLocaleLabels::default();
+    let date = feb(14);
+    let options = DateFieldOptions {
+        constraint: DateConstraint {
+            max_date: Some(date),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut field = DateFieldState::new(Some(date), date, options.clone()).unwrap();
+    let mut picker = DateTimePickerState::new(
+        date.to_datetime(time(9, 30)),
+        options,
+        CalendarOptions::default(),
+        TimePickerOptions {
+            min_time: Some(time(9, 0)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut store = DataStore::new();
+    let field_path = store.path("field");
+    let picker_path = store.path("composite");
+    assert!(publish_date_field(&mut store, field_path, &field));
+    assert!(publish_date_time_picker(
+        &mut store,
+        picker_path,
+        &picker,
+        &labels
+    ));
+    let mut ui = mount(
+        "light",
+        false,
+        (480.0, 520.0),
+        "DateField(view: field)\nDateTimePicker(view: composite)",
+        store,
+    );
+    let mut field_mount = bind(&mut ui, "date_field");
+    let mut picker_mount = bind(&mut ui, "date_time_picker");
+    let field_day = part(&field_mount, "date-day");
+    let picker_day = part(&picker_mount, "date-day");
+    let picker_hour = part(&picker_mount, "hour");
+    let project_picker =
+        |ui: &mut FretTester, mount: &mut DateTimeMount, picker: &DateTimePickerState| {
+            publish_date_time_picker(&mut ui.store, picker_path, picker, &labels);
+            flush(ui, &mut [mount]);
+            ui.with_mount(|tree, store, _, mounted| {
+                assert!(mount.project_date_time_picker(tree, store, mounted, picker, &labels));
+            })
+            .unwrap();
+        };
+    assert!(field_mount.project_date_field(&mut ui.tree, &field));
+    project_picker(&mut ui, &mut picker_mount, &picker);
+    let mut native = LiveAccess::new(&mut ui);
+    let linked = |native: &LiveAccess, segment, error| {
+        let segment = native.node(segment).unwrap();
+        assert_eq!(segment.data().invalid(), Some(Invalid::True));
+        assert_eq!(
+            segment.data().error_message(),
+            Some(native.node(error).unwrap().locate().0)
+        );
+    };
+
+    focus(&mut ui, field_day);
+    assert!(field.set_segment_value(DateSegment::Day, 15).handled);
+    assert_eq!(field.validation(), Some(DateValidationError::OutOfRange));
+    assert!(publish_date_field(&mut ui.store, field_path, &field));
+    flush(&mut ui, &mut [&mut field_mount]);
+    assert!(field_mount.project_date_field(&mut ui.tree, &field));
+    let field_error = part(&field_mount, "error");
+    native.update(&mut ui);
+    linked(&native, field_day, field_error);
+
+    assert!(field.set_segment_value(DateSegment::Day, 14).handled);
+    assert!(publish_date_field(&mut ui.store, field_path, &field));
+    flush(&mut ui, &mut [&mut field_mount]);
+    assert!(field_mount.project_date_field(&mut ui.tree, &field));
+    native.update(&mut ui);
+    assert_eq!(native.node(field_day).unwrap().data().error_message(), None);
+    assert!(native.node(field_error).is_none());
+
+    focus(&mut ui, picker_day);
+    picker.set_active_date_segment(DateSegment::Day);
+    let up = KeyCode::Arrow(NavDirection::Up);
+    let down = KeyCode::Arrow(NavDirection::Down);
+    assert!(
+        picker
+            .handle_date_key(&up, Modifiers::default(), false)
+            .handled
+    );
+    assert_eq!(
+        picker.validation(),
+        Some(DateTimePickerError::Date(DateValidationError::OutOfRange))
+    );
+    project_picker(&mut ui, &mut picker_mount, &picker);
+    let date_error = part(&picker_mount, "date-error");
+    native.update(&mut ui);
+    linked(&native, picker_day, date_error);
+    assert_eq!(
+        native.node(picker_hour).unwrap().data().error_message(),
+        None
+    );
+
+    assert!(picker.set_active_time_segment(TimeSegment::Hour));
+    assert!(
+        picker
+            .handle_time_key(&KeyCode::Character("8".into()), Modifiers::default(), false)
+            .handled
+    );
+    assert!(
+        picker
+            .handle_date_key(&down, Modifiers::default(), false)
+            .handled
+    );
+    assert_eq!(
+        picker.validation(),
+        Some(DateTimePickerError::TimeOutOfRange)
+    );
+    focus(&mut ui, picker_hour);
+    project_picker(&mut ui, &mut picker_mount, &picker);
+    assert!(picker_mount.parts().part(PartId("date-error")).is_none());
+    let time_error = part(&picker_mount, "time-error");
+    native.update(&mut ui);
+    linked(&native, picker_hour, time_error);
+    assert_eq!(
+        native.node(picker_day).unwrap().data().error_message(),
+        None
+    );
+
+    assert!(
+        picker
+            .handle_time_key(&up, Modifiers::default(), false)
+            .handled
+    );
+    assert_eq!(picker.validation(), None);
+    project_picker(&mut ui, &mut picker_mount, &picker);
+    native.update(&mut ui);
+    assert_eq!(
+        native.node(picker_hour).unwrap().data().error_message(),
+        None
+    );
+    assert!(native.node(time_error).is_none());
 }
 
 fn put_time(store: &mut DataStore, state: &TimePickerState) {

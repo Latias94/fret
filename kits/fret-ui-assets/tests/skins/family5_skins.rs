@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{sync::Arc, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
@@ -22,6 +20,8 @@ use fret_data::{
 };
 use fret_test::{Finder, FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::node;
 
 const OFFICIAL: &str = r##"
 @fret(1)
@@ -629,12 +629,6 @@ fn mount(source: &str, template: &str) -> FretTester {
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
     ui
-}
-
-fn node(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree
-        .find_by_key(ui.root(), key)
-        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
 fn part(ui: &FretTester, root: &str, role: &str, key: &str) -> NodeId {

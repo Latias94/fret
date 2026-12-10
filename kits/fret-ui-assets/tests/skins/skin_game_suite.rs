@@ -34,107 +34,107 @@ fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
     let files: &[(&str, &str)] = &[
         (
             "fret-ui-game/index.fret",
-            include_str!("../../../registries/fret-ui-game/index.fret"),
+            include_str!("../../../../registries/fret-ui-game/index.fret"),
         ),
         (
             "fret-ui-game/components/aura_strip.fret",
-            include_str!("../../../registries/fret-ui-game/components/aura_strip.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/aura_strip.fret"),
         ),
         (
             "fret-ui-game/components/cast_bar.fret",
-            include_str!("../../../registries/fret-ui-game/components/cast_bar.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/cast_bar.fret"),
         ),
         (
             "fret-ui-game/components/party_frame.fret",
-            include_str!("../../../registries/fret-ui-game/components/party_frame.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/party_frame.fret"),
         ),
         (
             "fret-ui-game/components/perf_overlay.fret",
-            include_str!("../../../registries/fret-ui-game/components/perf_overlay.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/perf_overlay.fret"),
         ),
         (
             "fret-ui-game/components/prompt_legend.fret",
-            include_str!("../../../registries/fret-ui-game/components/prompt_legend.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/prompt_legend.fret"),
         ),
         (
             "fret-ui-game/components/stat_diff_card.fret",
-            include_str!("../../../registries/fret-ui-game/components/stat_diff_card.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/stat_diff_card.fret"),
         ),
         (
             "fret-ui-game/components/subtitle_overlay.fret",
-            include_str!("../../../registries/fret-ui-game/components/subtitle_overlay.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/subtitle_overlay.fret"),
         ),
         (
             "fret-ui-game/components/toast_queue.fret",
-            include_str!("../../../registries/fret-ui-game/components/toast_queue.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/toast_queue.fret"),
         ),
         (
             "fret-ui-game/components/turn_timeline.fret",
-            include_str!("../../../registries/fret-ui-game/components/turn_timeline.fret"),
+            include_str!("../../../../registries/fret-ui-game/components/turn_timeline.fret"),
         ),
         (
             "recipes/hud/index.fret",
-            include_str!("../../../registries/recipes/hud/index.fret"),
+            include_str!("../../../../registries/recipes/hud/index.fret"),
         ),
         (
             "recipes/hud/quest_tracker.fret",
-            include_str!("../../../registries/recipes/hud/quest_tracker.fret"),
+            include_str!("../../../../registries/recipes/hud/quest_tracker.fret"),
         ),
         (
             "recipes/hud/resource_bar.fret",
-            include_str!("../../../registries/recipes/hud/resource_bar.fret"),
+            include_str!("../../../../registries/recipes/hud/resource_bar.fret"),
         ),
         (
             "recipes/hud/compass_bar.fret",
-            include_str!("../../../registries/recipes/hud/compass_bar.fret"),
+            include_str!("../../../../registries/recipes/hud/compass_bar.fret"),
         ),
         (
             "recipes/hud/threat_ring.fret",
-            include_str!("../../../registries/recipes/hud/threat_ring.fret"),
+            include_str!("../../../../registries/recipes/hud/threat_ring.fret"),
         ),
         (
             "recipes/hud/damage_numbers.fret",
-            include_str!("../../../registries/recipes/hud/damage_numbers.fret"),
+            include_str!("../../../../registries/recipes/hud/damage_numbers.fret"),
         ),
         (
             "recipes/hud/combat_feed.fret",
-            include_str!("../../../registries/recipes/hud/combat_feed.fret"),
+            include_str!("../../../../registries/recipes/hud/combat_feed.fret"),
         ),
         (
             "recipes/hud/world_markers.fret",
-            include_str!("../../../registries/recipes/hud/world_markers.fret"),
+            include_str!("../../../../registries/recipes/hud/world_markers.fret"),
         ),
         (
             "recipes/hud/minimap_frame.fret",
-            include_str!("../../../registries/recipes/hud/minimap_frame.fret"),
+            include_str!("../../../../registries/recipes/hud/minimap_frame.fret"),
         ),
         (
             "recipes/hud/nameplate_pool.fret",
-            include_str!("../../../registries/recipes/hud/nameplate_pool.fret"),
+            include_str!("../../../../registries/recipes/hud/nameplate_pool.fret"),
         ),
         (
             "recipes/hud/cross_hotbar.fret",
-            include_str!("../../../registries/recipes/hud/cross_hotbar.fret"),
+            include_str!("../../../../registries/recipes/hud/cross_hotbar.fret"),
         ),
         (
             "recipes/hud/chat_overlay.fret",
-            include_str!("../../../registries/recipes/hud/chat_overlay.fret"),
+            include_str!("../../../../registries/recipes/hud/chat_overlay.fret"),
         ),
         (
             "recipes/hud/seat_modal_host.fret",
-            include_str!("../../../registries/recipes/hud/seat_modal_host.fret"),
+            include_str!("../../../../registries/recipes/hud/seat_modal_host.fret"),
         ),
         (
             "recipes/hud/touch_controls.fret",
-            include_str!("../../../registries/recipes/hud/touch_controls.fret"),
+            include_str!("../../../../registries/recipes/hud/touch_controls.fret"),
         ),
         (
             "stories/game/combat_and_rpg.fret",
-            include_str!("../../../registries/stories/game/combat_and_rpg.fret"),
+            include_str!("../../../../registries/stories/game/combat_and_rpg.fret"),
         ),
         (
             "stories/game/hud_kit_suite.fret",
-            include_str!("../../../registries/stories/game/hud_kit_suite.fret"),
+            include_str!("../../../../registries/stories/game/hud_kit_suite.fret"),
         ),
     ];
 
@@ -147,7 +147,7 @@ fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
         assert!(diagnostics.is_empty(), "{name}: {diagnostics:#?}");
     }
 
-    let quest = include_str!("../../../registries/recipes/hud/quest_tracker.fret");
+    let quest = include_str!("../../../../registries/recipes/hud/quest_tracker.fret");
     assert!(
         !quest.contains("#ade8d9"),
         "quest_tracker.fret must use game HUD semantic tokens instead of hardcoded #ade8d9"

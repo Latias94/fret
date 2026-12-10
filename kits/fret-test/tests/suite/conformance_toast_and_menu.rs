@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 use fret_base::{CONTROL_TAGS, Toast, ToastTimer};

@@ -19,6 +19,8 @@ use fret_render::{Color, Corners, Rect};
 use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
 
+use super::common::key;
+
 const PALETTES: [&str; 3] = ["light", "dark", "high-contrast"];
 
 fn mount(palette: &str, declarations: &str, body: &str, store: DataStore) -> FretTester {
@@ -112,13 +114,6 @@ fn labelled_part(ui: &FretTester, key: &str, label: &str) -> NodeId {
         })
         .unwrap_or_else(|| panic!("missing {key} for {label}"));
     ui.tree.parent(caption).unwrap()
-}
-
-fn key(ui: &mut FretTester, code: KeyCode) {
-    ui.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke::logical(code, Default::default()),
-        repeat: false,
-    });
 }
 
 fn hover(ui: &mut FretTester, id: NodeId) {
@@ -647,6 +642,59 @@ fn disabled_checkbox_group_items_keep_a_visible_checked_indicator() {
                 checked,
                 "{palette}/{label}"
             );
+        }
+    }
+}
+
+#[test]
+fn disabled_toggles_keep_a_contrasting_checked_inset_and_the_same_caption_ink() {
+    for palette in PALETTES {
+        let ui = mount(
+            palette,
+            "",
+            r#"
+            Toggle(label: "Pinned", checked: true, disabled: true)
+            Toggle(label: "Unpinned", checked: false, disabled: true)
+            ToggleGroup(selected: "checked", items: [
+                { id: "checked", label: "Checked item", disabled: true },
+                { id: "other", label: "Unchecked item", disabled: true },
+            ])
+            "#,
+            DataStore::new(),
+        );
+        for labels in [["Pinned", "Unpinned"], ["Checked item", "Unchecked item"]] {
+            let [checked, unchecked] = labels.map(|label| {
+                let caption = ui.tree.node_ids().find(|&node| {
+                    matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == label)
+                }).expect("toggle caption");
+                let button = ui.tree.parent(caption).unwrap();
+                assert_eq!(
+                    ui.tree.semantic_node(button).unwrap().role,
+                    SemanticsRole::Button
+                );
+                button
+            });
+            let captions = [checked, unchecked]
+                .map(|node| ui.tree.style(ui.tree.children(node)[0]).unwrap().text_color);
+            assert_eq!(captions[0], captions[1], "{palette}: disabled ink");
+            assert_ne!(captions[0], token(&ui, "$text.primary"));
+            for (node, checked) in [(checked, true), (unchecked, false)] {
+                let state = ui.tree.pseudo_state(node);
+                assert!(state.contains(PseudoState::DISABLED));
+                assert_eq!(state.contains(PseudoState::CHECKED), checked);
+                let style = style(&ui, node);
+                assert_eq!(
+                    style.decoration.is_some_and(|decoration| {
+                        decoration.shadows.iter().any(|mark| {
+                            mark.inset
+                                && mark.spread >= 2.0
+                                && contrast(mark.color, style.background) >= 3.0
+                        })
+                    }),
+                    checked,
+                    "{palette}/{labels:?}"
+                );
+            }
         }
     }
 }

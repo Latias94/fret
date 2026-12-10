@@ -459,19 +459,19 @@ fn app_virtual_collection_sources_have_no_diagnostics() {
     let files = [
         (
             "@fret-ui/app/components/combobox.fret",
-            include_str!("../../../registries/fret-ui-app/components/combobox.fret"),
+            include_str!("../../../../registries/fret-ui-app/components/combobox.fret"),
         ),
         (
             "@fret-ui/app/components/select.fret",
-            include_str!("../../../registries/fret-ui-app/components/select.fret"),
+            include_str!("../../../../registries/fret-ui-app/components/select.fret"),
         ),
         (
             "@fret-ui/app/components/command_palette.fret",
-            include_str!("../../../registries/fret-ui-app/components/command_palette.fret"),
+            include_str!("../../../../registries/fret-ui-app/components/command_palette.fret"),
         ),
         (
             STORY,
-            include_str!("../../../registries/stories/app/virtual_collections.fret"),
+            include_str!("../../../../registries/stories/app/virtual_collections.fret"),
         ),
     ];
     let mut provider = BuiltinAssetProvider::new();

@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 #![cfg(feature = "surface-audit")]
 
 use std::{iter::successors, time::Duration};
@@ -737,15 +736,15 @@ fn data_table_projects_row_column_indices_and_header_sort() {
         ),
         (
             "@fret-ui/app/themes/light.fret",
-            include_str!("../../../registries/fret-ui-app/themes/light.fret"),
+            include_str!("../../../../registries/fret-ui-app/themes/light.fret"),
         ),
         (
             "@fret-ui/app/components/data_table.fret",
-            include_str!("../../../registries/fret-ui-app/components/data_table.fret"),
+            include_str!("../../../../registries/fret-ui-app/components/data_table.fret"),
         ),
         (
             "@fret-ui/app/components/skeleton.fret",
-            include_str!("../../../registries/fret-ui-app/components/skeleton.fret"),
+            include_str!("../../../../registries/fret-ui-app/components/skeleton.fret"),
         ),
     ];
     let blueprint = MemoryFixtureAssets::new(FILES)

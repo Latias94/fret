@@ -144,7 +144,7 @@ layer components {
     }
     style (.studio-console-line) {
         display: "grid"
-        grid-template-columns: "max(64px, 6rem - 32px) 58px minmax(0, 1fr) 58px"
+        grid-template-columns: "max(64px, 6rem - 32px) max(58px, 3.625rem) minmax(0, 1fr) max(58px, 3.625rem)"
         min-height: $(density.row)
         column-gap: $(space.md)
         align-items: "start"

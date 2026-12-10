@@ -36,7 +36,7 @@ style (.hud-dialog-action) {
     color: $(hud.ink)
     cursor: "pointer"
 }
-style (.hud-dialog-action:hover) {
+style (.hud-dialog-action:hover:not(:disabled)) {
     border-color: $(hud.ink)
 }
 style (.hud-dialog-action:focus-visible) {
@@ -44,6 +44,7 @@ style (.hud-dialog-action:focus-visible) {
     ring-color: $(hud.accent)
 }
 style (.hud-dialog-action:disabled) {
+    border-style: "dashed"
     opacity: $(hud.disabled-opacity)
     cursor: "auto"
 }

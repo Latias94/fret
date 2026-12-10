@@ -1,13 +1,12 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, GraftTarget, accesskit};
+use fret_base::WriteOutcome;
 use fret_core::{
     ActiveInputDevice, ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode,
     KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, TransactionId,
-    UiAction, UiValue,
+    TransactionSink, UiAction, UiValue,
     input::{DragKindId, DropZone, PointerPhase},
     semantics::SemanticsRole,
     text::TextLayoutCache,
@@ -23,69 +22,69 @@ use fret_data::{
 };
 use fret_devtools::{DevTools, DevToolsAction, DevToolsSkin};
 use fret_inspector::{
-    DocumentId, InspectorAction, InspectorController, InspectorParts, InspectorTargets,
-    ModelInspectorParts, ReflectedSink, TargetId, TargetRef,
+    DocumentEdit, DocumentId, EditReceipt, InspectorAction, InspectorController, InspectorParts,
+    InspectorTargets, ModelInspectorParts, ReflectedSink, TargetId, TargetRef, WriteRejection,
     color::{ColorEditKind, ColorPicker, ColorPickerController, ColorPickerEvent},
 };
 use fret_render::Color;
 use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
 
-#[path = "fixtures/cpu_preview.rs"]
-mod cpu_preview;
-#[path = "fixtures/inspector_color.rs"]
+use super::{common::node, cpu_preview};
+
+#[path = "../fixtures/inspector_color.rs"]
 mod inspector_color;
 
 const HUD: &[(&str, &[u8], &[u8])] = &[
     (
         "index",
-        include_bytes!("../../../registries/recipes/hud/index.fret"),
-        include_bytes!("../assets/fret-ui-hud/index.fret"),
+        include_bytes!("../../../../registries/recipes/hud/index.fret"),
+        include_bytes!("../../assets/fret-ui-hud/index.fret"),
     ),
     (
         "hotbar",
-        include_bytes!("../../../registries/recipes/hud/hotbar.fret"),
-        include_bytes!("../assets/fret-ui-hud/hotbar.fret"),
+        include_bytes!("../../../../registries/recipes/hud/hotbar.fret"),
+        include_bytes!("../../assets/fret-ui-hud/hotbar.fret"),
     ),
     (
         "radial_wheel",
-        include_bytes!("../../../registries/recipes/hud/radial_wheel.fret"),
-        include_bytes!("../assets/fret-ui-hud/radial_wheel.fret"),
+        include_bytes!("../../../../registries/recipes/hud/radial_wheel.fret"),
+        include_bytes!("../../assets/fret-ui-hud/radial_wheel.fret"),
     ),
     (
         "dialog_box",
-        include_bytes!("../../../registries/recipes/hud/dialog_box.fret"),
-        include_bytes!("../assets/fret-ui-hud/dialog_box.fret"),
+        include_bytes!("../../../../registries/recipes/hud/dialog_box.fret"),
+        include_bytes!("../../assets/fret-ui-hud/dialog_box.fret"),
     ),
     (
         "quest_tracker",
-        include_bytes!("../../../registries/recipes/hud/quest_tracker.fret"),
-        include_bytes!("../assets/fret-ui-hud/quest_tracker.fret"),
+        include_bytes!("../../../../registries/recipes/hud/quest_tracker.fret"),
+        include_bytes!("../../assets/fret-ui-hud/quest_tracker.fret"),
     ),
     (
         "cue_profiles",
-        include_bytes!("../../../registries/recipes/hud/cue_profiles.fret"),
-        include_bytes!("../assets/fret-ui-hud/cue_profiles.fret"),
+        include_bytes!("../../../../registries/recipes/hud/cue_profiles.fret"),
+        include_bytes!("../../assets/fret-ui-hud/cue_profiles.fret"),
     ),
     (
         "typewriter_dialog",
-        include_bytes!("../../../registries/recipes/hud/typewriter_dialog.fret"),
-        include_bytes!("../assets/fret-ui-hud/typewriter_dialog.fret"),
+        include_bytes!("../../../../registries/recipes/hud/typewriter_dialog.fret"),
+        include_bytes!("../../assets/fret-ui-hud/typewriter_dialog.fret"),
     ),
     (
         "inventory_transfer",
-        include_bytes!("../../../registries/recipes/hud/inventory_transfer.fret"),
-        include_bytes!("../assets/fret-ui-hud/inventory_transfer.fret"),
+        include_bytes!("../../../../registries/recipes/hud/inventory_transfer.fret"),
+        include_bytes!("../../assets/fret-ui-hud/inventory_transfer.fret"),
     ),
     (
         "keybind_capture",
-        include_bytes!("../../../registries/recipes/hud/keybind_capture.fret"),
-        include_bytes!("../assets/fret-ui-hud/keybind_capture.fret"),
+        include_bytes!("../../../../registries/recipes/hud/keybind_capture.fret"),
+        include_bytes!("../../assets/fret-ui-hud/keybind_capture.fret"),
     ),
     (
         "hold_action",
-        include_bytes!("../../../registries/recipes/hud/hold_action.fret"),
-        include_bytes!("../assets/fret-ui-hud/hold_action.fret"),
+        include_bytes!("../../../../registries/recipes/hud/hold_action.fret"),
+        include_bytes!("../../assets/fret-ui-hud/hold_action.fret"),
     ),
 ];
 
@@ -235,12 +234,6 @@ fn mount_with_cues(
 fn pump(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(180)).unwrap();
     ui.pump(Duration::ZERO).unwrap();
-}
-
-fn node(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree
-        .find_by_key(ui.root(), key)
-        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
 fn labelled(ui: &FretTester, label: &str) -> NodeId {
@@ -2275,6 +2268,178 @@ impl InspectorTargets for EnumTargets {
     fn resolve_mut(&mut self, target: TargetRef) -> Option<&mut dyn UiReflect> {
         Some(self.0.get_mut(usize::try_from(target.target.0).ok()?)?)
     }
+}
+
+struct RejectBlendEdit;
+
+impl TransactionSink<DocumentEdit> for RejectBlendEdit {
+    type Receipt = EditReceipt;
+    type Rejection = WriteRejection;
+
+    fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
+        assert_eq!(edit.path.as_str(), "blend");
+        Err(WriteRejection {
+            code: "host-veto".into(),
+            message: "The material is in use".into(),
+        })
+    }
+}
+
+#[test]
+fn official_inspector_enum_paints_selection_separately_from_navigation_and_host_writeback() {
+    let mut ui = mount(
+        r#"
+        import "@fret-ui/studio/components/workbench_inspector.fret"
+        import "@fret-ui/studio/themes/dark.fret"
+        action edit(InspectorEditRequest)
+        "#,
+        r#"PropertyInspector(model: { document: 1u64, targets: [0u64] }, edit_request: edit) {
+            root { width: 370px; height: 390px; flex-shrink: 0 }
+        }"#,
+        DataStore::new(),
+        (390.0, 480.0),
+    );
+    let mut targets = EnumTargets::blend_modes(vec!["Opaque".into(), "Additive".into()]);
+    let mut controller = InspectorController::default();
+    let root = node(&ui, "property-inspector");
+    let mut parts = ui
+        .with_mount(|tree, store, _, mount| {
+            let mut parts = ModelInspectorParts::attach(tree, store, mount, root).unwrap();
+            parts
+                .publish(&mut controller, &targets, tree, store, mount)
+                .unwrap();
+            parts
+        })
+        .unwrap();
+    pump(&mut ui);
+    let trigger = labelled(&ui, "Blend mode");
+    assert!(ui.tree.set_focus_in(ui.root(), trigger));
+    key(&mut ui, KeyCode::Enter);
+    let panel = ui.tree.layers().paint_order().next().unwrap().root;
+    let [opaque, additive] = ["Opaque", "Additive"].map(|label| labelled(&ui, label));
+    let assert_selection = |ui: &FretTester, selected, active| {
+        let access = A11y::new(ui);
+        assert_eq!(ui.tree.focused(), Some(trigger));
+        assert_eq!(
+            access.node(trigger).data().active_descendant(),
+            Some(access.node(active).locate().0)
+        );
+        for option in [opaque, additive] {
+            assert_eq!(
+                access.node(option).data().is_selected(),
+                Some(option == selected)
+            );
+            assert_eq!(
+                ui.tree.state_attr(option, "data-active"),
+                (option == active).then_some("true")
+            );
+            let inset = ui
+                .tree
+                .style(option)
+                .unwrap()
+                .decoration
+                .is_some_and(|paint| {
+                    paint
+                        .shadows
+                        .iter()
+                        .any(|mark| mark.inset && mark.spread == 2.0 && mark.color.a > 0.0)
+                });
+            assert_eq!(inset, option == selected);
+        }
+    };
+    assert_selection(&ui, opaque, opaque);
+    let opaque_active = ui.tree.style(opaque).unwrap().background;
+    key(&mut ui, KeyCode::Arrow(NavDirection::Down));
+    assert_selection(&ui, opaque, additive);
+    assert_eq!(ui.tree.style(additive).unwrap().background, opaque_active);
+    assert_ne!(ui.tree.style(opaque).unwrap().background, opaque_active);
+    assert!(ui.take_output().actions.is_empty());
+    cpu_preview::write(&ui, "studio-inspector-enum-selection-and-active");
+
+    let request = |ui: &mut FretTester| {
+        let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
+        assert!(
+            ui.dispatch_raw(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false
+            })
+            .consumed
+        );
+        ui.dispatch_raw(InputEvent::KeyUp { stroke });
+        let [request]: [_; 1] = ui
+            .with_mount(|tree, store, _, mount| store.publish_frame(tree, [mount]).unwrap().actions)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(matches!(&request.action, UiAction::Trigger {
+            action, payload: Some(UiValue::Object(fields)), seat: SeatId::PRIMARY, ..
+        } if ui.store.action_interner().resolve(*action) == Some("edit")
+            && fields["value"].as_str() == Some("Additive")));
+        request
+    };
+    let vetoed = request(&mut ui);
+    let result = ui
+        .with_mount(|tree, store, _, mount| {
+            parts.handle_action(
+                &mut controller,
+                tree,
+                store,
+                mount,
+                &vetoed,
+                &mut RejectBlendEdit,
+            )
+        })
+        .unwrap();
+    let InspectorAction::Rejected(issue) = result else {
+        panic!("expected a veto, got {result:?}")
+    };
+    assert_eq!(issue.code.as_str(), "host-veto");
+    assert!(ui.acknowledge_base_write(&vetoed.action, WriteOutcome::Rejected(issue)));
+    ui.with_mount(|tree, store, _, mount| {
+        parts.publish(&mut controller, &targets, tree, store, mount)
+    })
+    .unwrap()
+    .unwrap();
+    pump(&mut ui);
+    assert_eq!(targets.0[0].value.as_str(), Some("Opaque"));
+    assert_selection(&ui, opaque, additive);
+
+    let retry = request(&mut ui);
+    let result = ui
+        .with_mount(|tree, store, _, mount| {
+            parts.handle_action(
+                &mut controller,
+                tree,
+                store,
+                mount,
+                &retry,
+                &mut ReflectedSink(&mut targets),
+            )
+        })
+        .unwrap();
+    assert!(matches!(result, InspectorAction::Applied(_)), "{result:?}");
+    assert_eq!(targets.0[0].value.as_str(), Some("Additive"));
+    ui.with_mount(|tree, store, _, mount| {
+        parts.publish(&mut controller, &targets, tree, store, mount)
+    })
+    .unwrap()
+    .unwrap();
+    let revision = ui.store.value_revision();
+    assert!(ui.acknowledge_base_write(
+        &retry.action,
+        WriteOutcome::Accepted {
+            canonical: "Additive".into(),
+            revision
+        }
+    ));
+    ui.pump_until_settled().unwrap();
+    assert!(!ui.tree.layers().contains(panel));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    key(&mut ui, KeyCode::Enter);
+    assert_selection(&ui, additive, additive);
+    key(&mut ui, KeyCode::Arrow(NavDirection::Up));
+    assert_selection(&ui, additive, opaque);
+    assert!(ui.take_output().actions.is_empty());
 }
 
 #[test]
