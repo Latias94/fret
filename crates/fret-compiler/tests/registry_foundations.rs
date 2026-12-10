@@ -110,6 +110,22 @@ fn insert_file(package_fs: &mut MemoryPackageFs, root: &Path, path: String) {
     package_fs.insert_bytes(path, bytes);
 }
 
+fn insert_src_fret_files(package_fs: &mut MemoryPackageFs, root: &Path, dir: &Path) {
+    for entry in disk_entries(dir) {
+        let path = entry.path();
+        if entry.file_type().expect("file type").is_dir() {
+            insert_src_fret_files(package_fs, root, &path);
+        } else if path.extension().is_some_and(|ext| ext == "fret") {
+            let rel = path
+                .strip_prefix(root)
+                .expect("relative registry path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            insert_file(package_fs, root, rel);
+        }
+    }
+}
+
 fn registry_fs() -> MemoryPackageFs {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut package_fs = MemoryPackageFs::new();
@@ -118,8 +134,18 @@ fn registry_fs() -> MemoryPackageFs {
             disk_entries(&root.join(package)).any(|entry| entry.file_name() == MANIFEST_FILENAME),
             "{package} must contain an exact lowercase {MANIFEST_FILENAME} directory entry"
         );
-        for file in std::iter::once(MANIFEST_FILENAME).chain(files.iter().copied()) {
-            insert_file(&mut package_fs, &root, format!("{package}/{file}"));
+        insert_file(
+            &mut package_fs,
+            &root,
+            format!("{package}/{MANIFEST_FILENAME}"),
+        );
+        insert_src_fret_files(&mut package_fs, &root, &root.join(package).join("src"));
+        for file in files {
+            let full = format!("{package}/{file}");
+            assert!(
+                package_fs.read_utf8(&full).is_some(),
+                "missing expected foundation module {full}"
+            );
         }
     }
     for (_, path) in APP_FONTS {
