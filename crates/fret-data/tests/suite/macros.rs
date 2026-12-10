@@ -17,7 +17,6 @@ data::fret_actions! {
     }
 }
 
-#[allow(dead_code)]
 mod external {
     #![no_implicit_prelude]
 
@@ -56,6 +55,14 @@ mod external {
 
     #[test]
     fn expands_without_a_prelude_or_unqualified_fret_types() {
+        let _ = (
+            DataStore,
+            FieldMeta,
+            UiSchema,
+            ActionInterner,
+            PathKey,
+            ActionId,
+        );
         let mut store = data::DataStore::new();
         let paths = ExternalPaths::intern(&mut store);
         let _ = store.set_typed(paths.visible, true);

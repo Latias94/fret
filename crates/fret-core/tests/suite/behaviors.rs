@@ -1,3 +1,5 @@
+use super::common::child;
+
 use fret_core::behaviors::{
     Animation, AnimationFill, AnimationIterations, Curve, FocusCause, FocusDirection,
     FocusRecovery, FocusScope, FocusStep, KeyframeTrack, Layer, LayerKind, MotionProperty,
@@ -12,20 +14,6 @@ use fret_core::{
     NodeId, NodeKind, NodeStyle, PseudoState, SeatId, Transform2d, UiAction, UiTree, UiValue,
 };
 use fret_render::{Color, Rect};
-
-fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
-    let id = tree.spawn(
-        NodeKind::Box,
-        NodeStyle::default().with(|style| {
-            style.focus_mode = fret_core::FocusMode::All;
-        }),
-    );
-    tree.node_mut(id)
-        .and_then(|mut node| node.set_bounds(bounds))
-        .unwrap();
-    tree.append_child(parent, id).unwrap();
-    id
-}
 
 fn navigate(tree: &mut UiTree, root: NodeId, direction: NavDirection) {
     let _ = tree.dispatch(

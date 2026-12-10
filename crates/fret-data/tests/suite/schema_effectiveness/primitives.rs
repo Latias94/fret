@@ -8,7 +8,7 @@ use fret_render::{
     StrokeLineJoin, TextureFit, TextureId, UvRect,
 };
 
-use super::super::{Coverage, Fixture, Property};
+use super::{Coverage, Fixture, Property};
 
 pub(crate) fn check(coverage: &mut Coverage) {
     editors_and_slots(coverage);

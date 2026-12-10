@@ -309,12 +309,14 @@ import "sub/../root.fret" as cycle"#,
 
 #[test]
 fn validates_package_prefixes_and_normalizes_asset_paths() {
+    let drive = 'C';
+    let drive_qualified = format!("{drive}:/card.fret");
     for invalid in [
         "",
         " ",
         "\u{2003}",
         "./ /",
-        "C:/card.fret",
+        &drive_qualified,
         "a\\b.fret",
         "/ui/card.fret",
         "@/card.fret",

@@ -1,3 +1,5 @@
+use super::common::mount;
+
 use fret_core::{
     ActiveInputDevice, DirtyFlags, InputEvent, NodeKind, PointerButton, PointerId, PseudoState,
     UiTree,
@@ -5,14 +7,10 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintNode, DataStore, MountId, PropExpr, UiValue, parse_blueprint,
-    patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
+    patch::{mount_blueprint, patch_blueprint},
     store::FlushStats,
 };
 use fret_render::{Color, Rect};
-
-fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
-    mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
-}
 
 fn normalize_material_motion(nodes: &mut [BlueprintNode]) {
     let material_property = |name: &str| match name {

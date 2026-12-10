@@ -29,7 +29,7 @@ fn bundled_cache_resolves_noto_sans_without_system_font_discovery() {
 }
 use parley::fontique::{FamilyId, FontInfoOverride};
 
-const CJK: &[u8] = include_bytes!("../../fret-wgpu/tests/fixtures/atlas_cjk.otf");
+const CJK: &[u8] = include_bytes!("../../../fret-wgpu/tests/fixtures/atlas_cjk.otf");
 
 fn register(cache: &mut TextLayoutCache, name: &str, bytes: &'static [u8]) -> (FamilyId, u64) {
     // Distinct blobs let us observe the chosen face even when the glyph outlines are identical.

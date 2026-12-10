@@ -7,7 +7,7 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, patch::MountOptions};
 use fret_render::{Color, Rect};
 
-use super::super::{Coverage, Fixture};
+use super::{Coverage, Fixture};
 
 pub(crate) fn check(coverage: &mut Coverage) {
     visual_parts(coverage);

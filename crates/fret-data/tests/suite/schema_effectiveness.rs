@@ -175,20 +175,18 @@ macro_rules! observe_fields {
     }};
 }
 
-mod schema_effectiveness {
-    pub(super) mod behavior;
-    pub(super) mod interaction;
-    pub(super) mod presentation;
-    pub(super) mod primitives;
-}
+mod behavior;
+mod interaction;
+mod presentation;
+mod primitives;
 
 #[test]
 fn every_schema_property_reaches_its_consumer() {
     let mut coverage = Coverage::default();
-    schema_effectiveness::presentation::check(&mut coverage);
-    schema_effectiveness::primitives::check(&mut coverage);
-    schema_effectiveness::behavior::check(&mut coverage);
-    schema_effectiveness::interaction::check(&mut coverage);
+    presentation::check(&mut coverage);
+    primitives::check(&mut coverage);
+    behavior::check(&mut coverage);
+    interaction::check(&mut coverage);
     coverage.assert_complete();
 }
 

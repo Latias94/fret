@@ -356,7 +356,7 @@ template Main {
         let mut text = TextLayoutCache::new();
         assert_eq!(
             text.register_font_bytes(include_bytes!(
-                "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+                "../../../../registries/fret-ui-app/fonts/InterVariable.ttf"
             )),
             1
         );
@@ -476,7 +476,7 @@ template Main {
         text.font_collection_mut().clear();
         assert_eq!(
             text.register_font_bytes(include_bytes!(
-                "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+                "../../../../registries/fret-ui-app/fonts/InterVariable.ttf"
             )),
             1
         );

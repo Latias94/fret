@@ -247,7 +247,7 @@ fn path_hints_preserve_authored_paths_and_exact_replacement_ranges() {
                 (
                     present,
                     include_str!(
-                        "../../../kits/fret-ui-assets/assets/fret-ui-app/themes/high_contrast.fret"
+                        "../../../../kits/fret-ui-assets/assets/fret-ui-app/themes/high_contrast.fret"
                     ),
                 ),
             ],

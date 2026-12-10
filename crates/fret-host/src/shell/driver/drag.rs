@@ -23,9 +23,19 @@ fn native_mouse_event(
     mapping: SurfaceMapping,
     cursor: Option<PhysicalPosition<f64>>,
     outside: bool,
+    captured: bool,
 ) -> Option<InputEvent> {
-    let point = match cursor.filter(|_| !outside) {
-        Some(cursor) => mapping.logical_point([cursor.x as f32, cursor.y as f32]),
+    let point = cursor
+        .map(|cursor| mapping.logical_point([cursor.x as f32, cursor.y as f32]))
+        .filter(|point| point.iter().all(|axis| axis.is_finite()))
+        .filter(|&point| {
+            !outside
+                || captured
+                    && matches!(event, Mouse::Move(_) | Mouse::Up(_))
+                    && !mapping.contains_logical_point(point)
+        });
+    let point = match point {
+        Some(point) => point,
         None if matches!(event, Mouse::Up(_)) => [f32::NAN; 2],
         None => return None,
     };
@@ -358,9 +368,16 @@ impl MouseDrag {
         device: InputDeviceId,
         event: Mouse,
         mapping: SurfaceMapping,
+        press: Option<PhysicalPress>,
     ) -> Option<InputEvent> {
         let cursor = self.native.cursor(window, device);
-        native_mouse_event(event, mapping, cursor.position, cursor.outside)
+        native_mouse_event(
+            event,
+            mapping,
+            cursor.position,
+            cursor.outside,
+            press.is_some(),
+        )
     }
 
     pub(super) fn attach_at(

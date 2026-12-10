@@ -1,8 +1,8 @@
 //! Native event translation, input dispatch, and interaction-side redraw requests.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
-use dockspace::{DragModifiers, ItemId, LogicalPoint};
+use dockspace::{DesktopDragInput, DragModifiers, ItemId, LogicalPoint};
 use fret_core::input::{
     InputDeviceId, PointerPhase as Mouse, ScrollPhase, ScrollSample, ScrollSessionState,
     ScrollSourceId,
@@ -1026,6 +1026,18 @@ fn locked_motion(
     scrub_mapping: Option<fret_render::SurfaceMapping>,
     delta: [f64; 2],
 ) -> Option<InputEvent> {
+    #[cfg(target_os = "macos")]
+    let delta = delta.map(|points| points * f64::from(scrub_mapping.unwrap_or(mapping).dpi()));
+    locked_physical_motion(owner, cursor, mapping, scrub_mapping, delta)
+}
+
+fn locked_physical_motion(
+    owner: LockOwner,
+    cursor: Option<PhysicalPosition<f64>>,
+    mapping: fret_render::SurfaceMapping,
+    scrub_mapping: Option<fret_render::SurfaceMapping>,
+    delta: [f64; 2],
+) -> Option<InputEvent> {
     (owner != LockOwner::None).then(|| {
         let point = cursor.map_or_else(
             || {
@@ -1034,10 +1046,8 @@ fn locked_motion(
             },
             |cursor| mapping.logical_point([cursor.x as f32, cursor.y as f32]),
         );
-        let scale = scrub_mapping.unwrap_or(mapping);
-        #[cfg(target_os = "macos")]
-        let delta = delta.map(|points| points * f64::from(scale.dpi()));
-        let delta = delta.map(|delta| (delta / f64::from(scale.scale())) as f32);
+        let scale = f64::from(scrub_mapping.unwrap_or(mapping).scale());
+        let delta = delta.map(|delta| (delta / scale) as f32);
         Mouse::Move(delta).at(PointerId::Mouse, point)
     })
 }
@@ -1770,6 +1780,77 @@ fn locked_relative_burst_coalesces_without_counting_absolute_cursor_events() {
 
 pub(super) use crate::driver_core::redraw_after_input;
 
+fn dock_pointer_position(
+    phase: Mouse,
+    point: [f32; 2],
+    desktop: Option<&DesktopDragInput>,
+    mapping: fret_render::SurfaceMapping,
+) -> Option<LogicalPoint> {
+    // Raw dock events carry their position through the desktop observation.
+    let local = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok();
+    let from_desktop = || {
+        let desktop = desktop?;
+        let viewport = desktop.viewport(DOCK_SURFACE)?;
+        let scale = if cfg!(target_os = "macos") {
+            viewport.scale_factor.get()
+        } else {
+            1.0
+        };
+        let [x, y] = mapping.logical_point([
+            ((desktop.cursor.x() - viewport.client_bounds.x()) * scale) as f32,
+            ((desktop.cursor.y() - viewport.client_bounds.y()) * scale) as f32,
+        ]);
+        LogicalPoint::new(x.into(), y.into()).ok()
+    };
+    match phase {
+        Mouse::Up(PointerButton::Primary) => from_desktop().or(local),
+        Mouse::Move(_) => local.or_else(from_desktop),
+        _ => local,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dock_release_prefers_the_desktop_sample_even_outside_the_client() {
+    use dockspace::{LogicalRect, PhysicalPoint, PhysicalRect, ScaleFactor, ViewportSnapshot};
+
+    let desktop = DesktopDragInput {
+        cursor: PhysicalPoint::new(-220.0, 150.0).unwrap(),
+        hovered_surface: None,
+        hovered_local_pos: None,
+        over_foreign_window: false,
+        over_own_chrome: false,
+        monitors: Vec::new(),
+        viewports: vec![ViewportSnapshot {
+            surface: DOCK_SURFACE,
+            outer_bounds: PhysicalRect::new(-208.0, 60.0, 416.0, 248.0).unwrap(),
+            client_bounds: PhysicalRect::new(-200.0, 100.0, 400.0, 200.0).unwrap(),
+            logical_bounds: LogicalRect::new(0.0, 0.0, 200.0, 100.0).unwrap(),
+            scale_factor: ScaleFactor::new(1.0).unwrap(),
+            is_focused: true,
+        }],
+    };
+    let mapping = SurfaceCoordinates::new([400, 200], 1.0, 2.0).mapping();
+    let up = Mouse::Up(PointerButton::Primary);
+    let release = LogicalPoint::new(-10.0, 25.0).unwrap();
+    assert_eq!(
+        dock_pointer_position(up, [5.0, 5.0], Some(&desktop), mapping),
+        Some(release)
+    );
+    assert_eq!(
+        dock_pointer_position(up, [f32::NAN; 2], Some(&desktop), mapping),
+        Some(release)
+    );
+    assert_eq!(
+        dock_pointer_position(up, [-10.0, 25.0], None, mapping),
+        Some(release)
+    );
+    assert_eq!(
+        dock_pointer_position(up, [f32::NAN; 2], None, mapping),
+        None
+    );
+}
+
 fn retire_window_presses(
     window: HostWindowId,
     native: &mut super::super::input::NativeInput,
@@ -2209,7 +2290,8 @@ impl<A: HostApp> Driver<A> {
             return None;
         }
         let window = self.session.windows.get_mut(&id)?;
-        let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok();
+        let position =
+            dock_pointer_position(phase, point, desktop.as_ref(), window.input_mapping());
         let clearance = {
             let frame = dock.presented.as_ref()?;
             let in_bounds = !window.occluded && frame.mapping.contains_logical_point(point);
@@ -2365,7 +2447,7 @@ impl<A: HostApp> Driver<A> {
         let middle_release = matches!(phase, Mouse::Up(PointerButton::Middle))
             && dock.middle_presses.remove(&contact);
         let ending = matches!(phase, Mouse::Up(PointerButton::Primary));
-        if dock_press && pane_lock.is_some() {
+        if dock_press && (pane_lock.is_some() || ending && position.is_none()) {
             if ending {
                 self.retire_dock_pointer(event_loop, contact, press);
             } else {
@@ -2374,12 +2456,11 @@ impl<A: HostApp> Driver<A> {
             return None;
         }
         if middle_release {
-            if pane_lock.is_some() {
+            let Some(point) = position.filter(|_| pane_lock.is_none()) else {
                 dock.input.pointer_leave(DOCK_SURFACE);
                 return None;
-            }
+            };
             let frame = dock.presented.as_ref()?;
-            let point = position.unwrap_or(LogicalPoint::ZERO);
             let metrics = dock_metrics();
             match dock.input.pointer_up(
                 &mut dock.dock,
@@ -2425,23 +2506,22 @@ impl<A: HostApp> Driver<A> {
                             )
                         })
                         .transpose(),
-                    Mouse::Up(button) => {
-                        let point = position.unwrap_or(LogicalPoint::ZERO);
-                        if dock.dock.is_dragging()
-                            && let Some(desktop) = desktop
-                        {
-                            let _ = dock.input.pointer_move_on_desktop(
-                                &mut dock.dock,
-                                &frame.surface,
-                                point,
-                                modifiers,
-                                now,
-                                &metrics,
-                                Some(desktop),
-                            );
-                        }
-                        dock.input
-                            .pointer_up(
+                    Mouse::Up(button) => position
+                        .map(|point| {
+                            if dock.dock.is_dragging()
+                                && let Some(desktop) = desktop
+                            {
+                                let _ = dock.input.pointer_move_on_desktop(
+                                    &mut dock.dock,
+                                    &frame.surface,
+                                    point,
+                                    modifiers,
+                                    now,
+                                    &metrics,
+                                    Some(desktop),
+                                );
+                            }
+                            dock.input.pointer_up(
                                 &mut dock.dock,
                                 &mut dock.chrome,
                                 &frame.surface,
@@ -2449,8 +2529,8 @@ impl<A: HostApp> Driver<A> {
                                 button,
                                 &metrics,
                             )
-                            .map(Some)
-                    }
+                        })
+                        .transpose(),
                     _ => Ok(None),
                 };
                 match result {
@@ -4181,16 +4261,9 @@ impl<A: HostApp> Driver<A> {
         };
         match sample {
             MouseSample::Moved { position } => {
-                if window.lock == LockOwner::FretWidget && window.continuous_grab.is_warp() {
-                    let bounds = window.coordinates.pixels.map(f64::from);
-                    window.continuous_grab.update_bounds(bounds);
-                    let win_ref = Arc::clone(&window.window);
-                    let warp_delta = window
-                        .continuous_grab
-                        .on_cursor_moved([position.x, position.y], |pos| {
-                            win_ref.warp_cursor(PhysicalPosition::new(pos[0], pos[1]))
-                        });
-                    let mapping = window.input_mapping();
+                if window.lock == LockOwner::FretWidget
+                    && window.continuous_grab.uses_cursor_motion()
+                {
                     let press = self
                         .session
                         .drag
@@ -4198,20 +4271,27 @@ impl<A: HostApp> Driver<A> {
                         .primary_press(device)
                         .filter(|press| press.window == id)
                         .map(|press| press.id);
-                    let scrub_mapping = window
-                        .scrub_mapping
-                        .filter(|_| window.scrub_press.is_none_or(|held| Some(held) == press));
+                    if window.scrub_press.is_some_and(|held| Some(held) != press) {
+                        return;
+                    }
+                    let bounds = window.coordinates.pixels.map(f64::from);
+                    window.continuous_grab.update_bounds(bounds);
+                    let delta = window
+                        .continuous_grab
+                        .on_cursor_moved(position.into(), |point| {
+                            window.window.warp_cursor(PhysicalPosition::from(point))
+                        });
                     let origin = window
                         .continuous_grab
                         .origin()
                         .map(|p| PhysicalPosition::new(p[0], p[1]))
                         .or(self.session.drag.native.cursor(id, device).position);
-                    if let Some(delta) = warp_delta
-                        && let Some(movement) = locked_motion(
+                    if let Some(delta) = delta
+                        && let Some(movement) = locked_physical_motion(
                             LockOwner::FretWidget,
                             origin,
-                            mapping,
-                            scrub_mapping,
+                            window.input_mapping(),
+                            window.scrub_mapping,
                             delta,
                         )
                     {
@@ -4633,16 +4713,6 @@ impl<A: HostApp> Driver<A> {
             }
             return;
         };
-        if owner == LockOwner::FretWidget
-            && self
-                .session
-                .windows
-                .get(&id)
-                .is_some_and(|window| !window.continuous_grab.uses_device_motion())
-        {
-            // Warp/Confined degradation derives displacement strictly from window cursor motion.
-            return;
-        }
         if self
             .session
             .driver
@@ -4655,10 +4725,21 @@ impl<A: HostApp> Driver<A> {
             };
             (id, owner) = target;
         }
+        let delta = if owner == LockOwner::FretWidget {
+            let Some(delta) = self.session.windows[&id]
+                .continuous_grab
+                .on_device_motion([x, y])
+            else {
+                return;
+            };
+            delta
+        } else {
+            [x, y]
+        };
         self.session
             .driver
             .mouse_motion
-            .push(id, device, owner, [x, y]);
+            .push(id, device, owner, delta);
     }
 
     fn route_scroll(
@@ -4775,13 +4856,10 @@ impl<A: HostApp> Driver<A> {
         else {
             return;
         };
-        let Some(point) = self.session.dock_desktop_point() else {
-            return;
-        };
         self.dispatch_native_pointer(
             event_loop,
             id,
-            Mouse::Move([0.0, 0.0]).at(PointerId::Mouse, point),
+            Mouse::Move([0.0, 0.0]).at(PointerId::Mouse, [f32::NAN; 2]),
             device,
             Some(press.id),
         );
@@ -4804,13 +4882,10 @@ impl<A: HostApp> Driver<A> {
         {
             return false;
         }
-        let Some(point) = self.session.dock_desktop_point() else {
-            return false;
-        };
         self.dispatch_native_pointer(
             event_loop,
             id,
-            Mouse::Up(press.id.button).at(press.id.pointer, point),
+            Mouse::Up(press.id.button).at(press.id.pointer, [f32::NAN; 2]),
             press.id.device,
             Some(press.id),
         );

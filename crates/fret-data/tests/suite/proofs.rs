@@ -398,33 +398,42 @@ fn provider() -> MemoryAssetProvider {
     }
     let mut provider = MemoryAssetProvider::new(roots);
     for (uri, source) in [
-        (BUTTON, include_str!("fixtures/native_proofs/button.fret")),
+        (
+            BUTTON,
+            include_str!("../fixtures/native_proofs/button.fret"),
+        ),
         (
             CONFIRM,
-            include_str!("fixtures/native_proofs/confirm_dialog.fret"),
+            include_str!("../fixtures/native_proofs/confirm_dialog.fret"),
         ),
-        (TOOLTIP, include_str!("fixtures/native_proofs/tooltip.fret")),
+        (
+            TOOLTIP,
+            include_str!("../fixtures/native_proofs/tooltip.fret"),
+        ),
         (
             PALETTE,
-            include_str!("fixtures/native_proofs/command_palette.fret"),
+            include_str!("../fixtures/native_proofs/command_palette.fret"),
         ),
         (
             TABLE,
-            include_str!("fixtures/native_proofs/data_table.fret"),
+            include_str!("../fixtures/native_proofs/data_table.fret"),
         ),
         (
             INSPECTOR,
-            include_str!("fixtures/native_proofs/workbench_inspector.fret"),
+            include_str!("../fixtures/native_proofs/workbench_inspector.fret"),
         ),
         (
             DOCK,
-            include_str!("fixtures/native_proofs/dock_tab_bar.fret"),
+            include_str!("../fixtures/native_proofs/dock_tab_bar.fret"),
         ),
         (
             COEXISTENCE,
-            include_str!("fixtures/native_proofs/coexistence.fret"),
+            include_str!("../fixtures/native_proofs/coexistence.fret"),
         ),
-        (HUD, include_str!("fixtures/native_proofs/phantom_hud.fret")),
+        (
+            HUD,
+            include_str!("../fixtures/native_proofs/phantom_hud.fret"),
+        ),
     ] {
         insert(&mut provider, uri, source);
     }

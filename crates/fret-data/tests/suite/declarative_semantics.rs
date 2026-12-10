@@ -1,3 +1,5 @@
+use super::common::mount;
+
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PseudoState, UiTree,
     semantics::{
@@ -7,14 +9,10 @@ use fret_core::{
 use fret_data::{
     DataStore, PathPrivacy, UiValue,
     blueprint::{parse_blueprint, parse_blueprint_with_file_id},
-    patch::{CustomTagSpec, MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint},
+    patch::{CustomTagSpec, MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_render::MaterialId;
 use smol_str::SmolStr;
-
-fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
-    mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
-}
 
 fn children<const N: usize>(tree: &UiTree, parent: NodeId) -> [NodeId; N] {
     tree.children(parent).try_into().unwrap()

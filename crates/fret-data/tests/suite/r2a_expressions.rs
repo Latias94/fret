@@ -1,3 +1,5 @@
+use super::common::compile;
+
 use UiValue::{F64, I64, Null, Object, Str, U64};
 use fret_core::layout::Length;
 use fret_data::{
@@ -9,11 +11,6 @@ use fret_data::{
 };
 use fret_syntax::{SyntaxKind, SyntaxNode};
 use std::sync::Arc;
-
-fn compile(source: &str) -> CompiledExpr {
-    CompiledExpr::compile_expr_with_access(source, |_| Err(PathAccessError::InvalidPath))
-        .unwrap_or_else(|error| panic!("{source}: {error}"))
-}
 
 fn eval(expr: &CompiledExpr, values: &[UiValue]) -> UiValue {
     expr.try_evaluate(values, None, &mut EvalScratch::default())

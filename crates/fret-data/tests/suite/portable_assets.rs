@@ -45,9 +45,9 @@ const SHARED: &[(&str, &str)] = &[
     ),
 ];
 
-const SINGLE_BINARY: &[u8] = include_bytes!("fixtures/portable-assets/single.fretb");
-const ALIASED_BINARY: &[u8] = include_bytes!("fixtures/portable-assets/aliased.fretb");
-const SHARED_BINARY: &[u8] = include_bytes!("fixtures/portable-assets/shared.fretb");
+const SINGLE_BINARY: &[u8] = include_bytes!("../fixtures/portable-assets/single.fretb");
+const ALIASED_BINARY: &[u8] = include_bytes!("../fixtures/portable-assets/aliased.fretb");
+const SHARED_BINARY: &[u8] = include_bytes!("../fixtures/portable-assets/shared.fretb");
 
 #[cfg(feature = "source")]
 #[test]

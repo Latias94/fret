@@ -1,3 +1,5 @@
+use super::common::fixed;
+
 use fret_core::layout::{
     AvailableSpace, Display, FlexDirection, LayoutPass, Length, Size, ViewportMetrics,
 };
@@ -5,14 +7,6 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache, TextStyle};
 use fret_core::{NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::{Color, DrawCmd, DrawList, Rect};
-
-fn fixed(width: f32, height: f32) -> NodeStyle {
-    NodeStyle::default().with(|style| {
-        style.width = Length::Px(width);
-        style.height = Length::Px(height);
-        style.flex_shrink = 0.0;
-    })
-}
 
 fn pass<'a>() -> LayoutPass<'a> {
     LayoutPass::new(ViewportMetrics::new([400.0, 200.0]))

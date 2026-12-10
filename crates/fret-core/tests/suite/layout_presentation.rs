@@ -1,3 +1,5 @@
+use super::common::fixed;
+
 use fret_core::layout::{
     AlignItems, Direction, Display, FlexDirection, LayoutPass, Length, Overflow, OverflowAnchor,
     Position, ScrollMode, ViewportMetrics,
@@ -9,14 +11,6 @@ use fret_render::{ClipShape, Color, DrawCmd, DrawList, Rect, UvRect};
 
 fn pass() -> LayoutPass<'static> {
     LayoutPass::new(ViewportMetrics::new([300.0, 200.0]))
-}
-
-fn fixed(width: f32, height: f32) -> NodeStyle {
-    NodeStyle::default().with(|style| {
-        style.width = Length::Px(width);
-        style.height = Length::Px(height);
-        style.flex_shrink = 0.0;
-    })
 }
 
 fn draw(tree: &UiTree, root: NodeId) -> DrawList {

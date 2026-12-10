@@ -58,7 +58,7 @@ fn a_clipped_masked_editor_keeps_the_public_sibling_still_and_clickable() {
         let mut text = TextLayoutCache::new();
         assert_eq!(
             text.register_font_bytes(include_bytes!(
-                "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+                "../../../../registries/fret-ui-app/fonts/InterVariable.ttf"
             )),
             1
         );

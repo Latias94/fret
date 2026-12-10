@@ -1,3 +1,5 @@
+use super::common::child;
+
 use fret_core::EventKind;
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
@@ -637,20 +639,6 @@ fn detaching_a_branch_retires_layers_inside_it_and_respects_anchor_policy() {
             (!hide_when_detached).then_some(root)
         );
     }
-}
-
-fn child(tree: &mut UiTree, parent: NodeId, bounds: Rect) -> NodeId {
-    let id = tree.spawn(
-        NodeKind::Box,
-        NodeStyle::default().with(|style| {
-            style.focus_mode = fret_core::FocusMode::All;
-        }),
-    );
-    tree.node_mut(id)
-        .and_then(|mut node| node.set_bounds(bounds))
-        .unwrap();
-    tree.append_child(parent, id).unwrap();
-    id
 }
 
 fn down(id: PointerId, x: f32, y: f32) -> InputEvent {

@@ -14,7 +14,7 @@ use fret_data::{
 };
 use fret_render::Color;
 
-use super::super::{Coverage, Fixture};
+use super::{Coverage, Fixture};
 
 pub(crate) fn check(coverage: &mut Coverage) {
     structure_and_cascade(coverage);

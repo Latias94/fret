@@ -7,7 +7,7 @@ use fret_data::{
 
 #[test]
 fn multiline_match_node_lowers_and_selects_each_alternative() {
-    let source = include_str!("../../fret-syntax/tests/fixtures/multiline_match_node.fret");
+    let source = include_str!("../../../fret-syntax/tests/fixtures/multiline_match_node.fret");
     let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

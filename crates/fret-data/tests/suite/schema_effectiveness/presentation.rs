@@ -14,7 +14,7 @@ use fret_core::{
 };
 use fret_render::{BackgroundClip, BlendMode, BorderStyle, Color, Corners, Gradient, Isolation};
 
-use super::super::{Coverage, Fixture};
+use super::{Coverage, Fixture};
 
 const RED: Color = Color::from_linear(1.0, 0.0, 0.0, 1.0);
 

@@ -1,3 +1,5 @@
+use super::common::mouse;
+
 use fret_core::behaviors::{FocusCause, Layer, LayerKind, Tooltip};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{LayoutPass, Length, Position, ViewportMetrics};
@@ -34,10 +36,6 @@ fn tooltip(tree: &mut UiTree, root: NodeId, x: f32) -> (NodeId, NodeId) {
     tree.set_tooltip(anchor, Some(Tooltip::new(content)))
         .unwrap();
     (anchor, content)
-}
-
-fn mouse(tree: &mut UiTree, root: NodeId, phase: PointerPhase, point: [f32; 2]) -> InputResponse {
-    tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default())
 }
 
 fn hover(tree: &mut UiTree, root: NodeId, point: [f32; 2]) -> InputResponse {

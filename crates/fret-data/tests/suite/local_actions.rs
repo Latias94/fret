@@ -1332,6 +1332,239 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
 }
 
 #[test]
+fn stale_controlled_commit_publishes_a_retired_receipt_for_its_occupant() {
+    use fret_core::{ChangeReason, CoreEditProposal, TransactionId, input::AuthoredEventInput};
+    use fret_data::frame::{EditSettlement, SettlementOutcome};
+
+    let program = compiled(
+        r#"@fret(1)
+        state accepted: Number = 1.0
+        template Main {
+            box &editor {
+                key: "editor"
+                opacity: accepted
+                on click => set accepted = $(input.player.device) == "gamepad" ? 0.5 : 0.25
+            }
+        }"#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                input_roles: vec![("player".into(), SeatId(1))],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mount.root();
+    let node = find(&tree, root, "editor");
+    let occupant = tree.occupant_id(node).unwrap();
+    let accepted = store
+        .find_path(&mount.namespace().qualify("accepted"))
+        .unwrap();
+    let surface = tree.surface_origin(root);
+    let route = mount.event_route(&tree, node, &EventKind::Click).unwrap();
+    let queue = |tree: &mut UiTree, tx| {
+        let mut proposal = CoreEditProposal::absolute(
+            tx,
+            EditPhase::Commit,
+            0.5.into(),
+            ChangeReason::Drag,
+            SeatId::PRIMARY,
+            surface,
+        )
+        .with_occupant(occupant);
+        proposal.readback_prop = Some("opacity");
+        assert!(route.dispatch_proposal(
+            tree,
+            node,
+            node,
+            &EventKind::Click,
+            AuthoredEventInput {
+                source_kind: ChangeSource::Mouse,
+                seat: SeatId::PRIMARY,
+                surface,
+                tx,
+                point: None,
+                command_context: None,
+                payload: None,
+            },
+            proposal,
+        ));
+        assert!(tree.queued_authored_input().0[0].1.input_is_current(tree));
+    };
+
+    let tx = TransactionId::allocate();
+    queue(&mut tree, tx);
+    mount
+        .set_input_role(&tree, &mut store, "player", SeatId::PRIMARY)
+        .unwrap();
+    assert!(!tree.queued_authored_input().0[0].1.input_is_current(&tree));
+    let retired = EditSettlement {
+        tx,
+        occupant,
+        outcome: SettlementOutcome::Retired,
+    };
+    let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert!(batch.actions.is_empty());
+    assert_eq!(batch.settlements, [retired]);
+    assert_eq!(store.get(accepted), Some(&1.0.into()));
+    assert_eq!(store.take_edit_settlement_for(occupant, tx), Some(retired));
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .settlements
+            .is_empty()
+    );
+
+    let fresh = TransactionId::allocate();
+    queue(&mut tree, fresh);
+    let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(
+        batch.settlements,
+        [EditSettlement {
+            tx: fresh,
+            occupant,
+            outcome: SettlementOutcome::Applied {
+                revision: store.revision(accepted).unwrap()
+            },
+        }]
+    );
+    assert_eq!(store.get(accepted), Some(&0.25.into()));
+}
+
+#[test]
+fn authored_input_route_follows_nested_row_projections_to_computed_roles() {
+    let program = compiled(
+        r#"@fret(1)
+        struct Row { id: Int; device: Value }
+        struct Group { id: Int; rows: List<Row> }
+        computed groups: List<Group> = [{id: 1, rows: [{id: 2, device: $(input.player.device)}]}]
+        action save(Value)
+        template Main {
+            for group in (groups) key (group.id) {
+                box &group {
+                    for row in (group.rows) key (row.id) {
+                        button &save { key: "save"; on click => emit save(row.device) }
+                    }
+                }
+            }
+        }"#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let [first, second] = [SeatId(1), SeatId(2)];
+    let mut mount = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                input_roles: vec![("player".into(), first)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mount.root();
+    let button = find(&tree, root, "save");
+    let observe = |tree: &mut UiTree, seat, device| {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::Confirm { seat, device },
+            Default::default(),
+        );
+    };
+    observe(&mut tree, first, ActiveInputDevice::Keyboard);
+    observe(&mut tree, second, ActiveInputDevice::Gamepad);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(tree.queued_authored_input().0[0].1.input_is_current(&tree));
+    observe(&mut tree, first, ActiveInputDevice::Gamepad);
+    assert!(matches!(
+        store.publish_frame(&mut tree, [&mut mount]).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad")
+    ));
+
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    mount
+        .set_input_role(&tree, &mut store, "player", second)
+        .unwrap();
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    tree.disconnect_gamepad_seat(second);
+    observe(&mut tree, second, ActiveInputDevice::Gamepad);
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert_eq!(find(&tree, root, "save"), button);
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(matches!(
+        store.publish_frame(&mut tree, [&mut mount]).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad")
+    ));
+}
+
+#[test]
+fn projected_write_rekeys_a_separate_loop_with_a_static_body() {
+    use fret_data::ValueKey;
+
+    let program = compiled(
+        r#"@fret(1)
+        struct Row { id: Int; label: String }
+        extern rows: List<Row>
+        template Editor {
+            for row in (rows) key (row.id) { text { value: row.label } }
+        }
+        template Watcher {
+            for row in (rows) key (row.label) { box { opacity: 0.5 } }
+        }"#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let list = store.path("rows");
+    let row = |id: i64, label: &str| record(&[("id", id.into()), ("label", label.into())]);
+    assert!(store.set(list, vec![row(1, "old"), row(2, "stable")].into()));
+    let mut editor = program
+        .mount(&mut tree, &mut store, "Editor", MountOptions::default())
+        .unwrap();
+    let mut watcher = program
+        .mount(&mut tree, &mut store, "Watcher", MountOptions::default())
+        .unwrap();
+    let writer = tree.children(editor.root())[0];
+    let [old, stable] = <[NodeId; 2]>::try_from(tree.children(watcher.root())).unwrap();
+    let old_occupant = tree.occupant_id(old).unwrap();
+    let label = store
+        .project_row(list, "id", &ValueKey::I64(1), 0, "label")
+        .unwrap();
+
+    assert!(store.set(label, "new".into()));
+    store
+        .publish_frame(&mut tree, [&mut editor, &mut watcher])
+        .unwrap();
+    let [new, survivor] = <[NodeId; 2]>::try_from(tree.children(watcher.root())).unwrap();
+    assert_ne!(tree.occupant_id(new), Some(old_occupant));
+    assert!(!old_occupant.is_live_in(&tree));
+    assert_eq!(survivor, stable);
+    assert_eq!(tree.children(editor.root())[0], writer);
+    assert_eq!(tree.kind(writer), Some(&NodeKind::Text("new".into())));
+}
+
+#[test]
 fn inactive_branch_input_roles_are_checked_at_mount_and_reload() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

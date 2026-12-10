@@ -1,3 +1,5 @@
+use super::common::mouse;
+
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, ClipboardIntent, DispatchOptions, EventKind,
     FocusMode, GamepadAxis, InputEvent, InputResponse, InputRoutePolicy, KeyCode, KeyStroke,
@@ -26,10 +28,6 @@ fn box_at(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect, mode: FocusMode
     }
     tree.node_mut(node).unwrap().set_bounds(rect).unwrap();
     node
-}
-
-fn mouse(tree: &mut UiTree, root: NodeId, phase: PointerPhase, point: [f32; 2]) -> InputResponse {
-    tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default())
 }
 
 fn press(

@@ -1,3 +1,5 @@
+use super::common::compile;
+
 use std::sync::Arc;
 
 use fret_core::{
@@ -16,11 +18,6 @@ use fret_data::{
     parse_blueprint,
 };
 use fret_render::Color;
-
-fn compile(source: &str) -> CompiledExpr {
-    CompiledExpr::compile_expr_with_access(source, |_| Err(PathAccessError::InvalidPath))
-        .unwrap_or_else(|error| panic!("{source}: {error}"))
-}
 
 fn evaluate(expr: &CompiledExpr, values: &[UiValue]) -> UiValue {
     expr.try_evaluate(values, None, &mut EvalScratch::default())
