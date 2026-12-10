@@ -1262,7 +1262,10 @@ impl MountedBundle {
                 {
                     candidate.focus_observations.insert(node.node, observation);
                 }
-                if old.part_name != node.part_name || old.parts != node.parts {
+                if old.part_name != node.part_name
+                    || old.self_part != node.self_part
+                    || old.parts != node.parts
+                {
                     candidate.changed_parts.insert(node.node);
                 }
                 if node.theme_scope.is_some() && old.theme_scope.is_some() && plan.same_schemas {

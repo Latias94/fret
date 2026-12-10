@@ -1179,6 +1179,14 @@ impl MountedBlueprint {
             }
             self.nodes.get(id)?.style.part.as_deref()
         };
+        /// Returns the part role a `wraps headless::*` control root declares for itself.
+        pub fn self_part(&self, id: NodeId) -> Option<&str> = {
+            #[cfg(feature = "source")]
+            if let Some(mount) = &self.mounted_bundle {
+                return self.is_live_node(id).then(|| mount.self_part(id)).flatten();
+            }
+            None
+        };
         /// Finds a declared host slot by its literal key. Repeated keys resolve in slot order.
         pub fn host_slot(&self, key: &str) -> Option<NodeId> = {
             #[cfg(feature = "source")]

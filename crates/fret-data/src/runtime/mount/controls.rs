@@ -75,6 +75,14 @@ impl MountedBundle {
             .as_deref()
     }
 
+    /// Returns the part role a live `wraps headless::*` control root declares for itself.
+    pub fn live_self_part(&self, node: NodeId) -> Option<&str> {
+        self.nodes
+            .get(*self.control_changes.live.get(&node)?)?
+            .self_part
+            .as_deref()
+    }
+
     pub(super) fn record_control_node(&mut self, node: NodeId, index: usize, live: bool) {
         let changes = &mut self.control_changes;
         if live {

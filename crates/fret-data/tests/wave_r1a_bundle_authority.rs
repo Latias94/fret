@@ -482,3 +482,75 @@ export component Main() {
         if matches!(item.action, UiAction::Trigger { action: delivered, .. } if delivered == *action)));
     assert_eq!(mount.output("accepted"), Some(&UiValue::I64(1)));
 }
+
+#[test]
+fn wrapped_control_root_self_part_satisfies_anatomy_and_keeps_part_contracts() {
+    use fret_data::schema::{PartPlacement, PartSpec, TagSpec};
+
+    const PARTS: &[PartSpec] = &[
+        PartSpec {
+            max_count: Some(1),
+            ..PartSpec::required("trigger")
+        },
+        PartSpec {
+            placement: PartPlacement::DescendantOf("item"),
+            ..PartSpec::optional("indicator")
+        },
+    ];
+    let tags = [TagSpec::new("checkbox", &[]).with_parts(PARTS)];
+
+    let valid = parse_blueprint(
+        r#"@fret(1)
+export component BoxCheck() wraps headless::Checkbox {
+    row &trigger(w: 24dp, h: 24dp) as export part trigger {
+        text("Check")
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = fret_data::patch::mount_blueprint_with_tags(
+        &mut tree, &mut store, valid, "BoxCheck", None, &tags,
+    )
+    .unwrap();
+    let trigger = mount.named_node("trigger").unwrap();
+    assert_eq!(mount.tag(trigger), Some("checkbox"));
+    assert_eq!(mount.self_part(trigger), Some("trigger"));
+    assert_eq!(mount.part(trigger), None);
+
+    let missing = parse_blueprint(
+        r#"@fret(1)
+export component MissingCheck() wraps headless::Checkbox {
+    row(w: 24dp, h: 24dp) { text("No trigger") }
+}
+"#,
+    )
+    .unwrap();
+    assert!(missing.compile(&tags).is_err());
+
+    let duplicate = parse_blueprint(
+        r#"@fret(1)
+export component DupCheck() wraps headless::Checkbox {
+    row(w: 24dp, h: 24dp) as export part trigger {
+        frame(w: 8dp, h: 8dp) as part trigger
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert!(duplicate.compile(&tags).is_err());
+
+    let misplaced = parse_blueprint(
+        r#"@fret(1)
+export component MisplacedCheck() wraps headless::Checkbox {
+    row(w: 24dp, h: 24dp) as export part indicator {
+        frame(w: 8dp, h: 8dp) as part trigger
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert!(misplaced.compile(&tags).is_err());
+}
