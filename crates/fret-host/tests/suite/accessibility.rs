@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use fret_core::EventKind;
 use std::sync::Arc;
 
@@ -288,8 +286,7 @@ impl HostedAccessibility {
             )
             .unwrap();
         let root = mount.root();
-        let mut text = TextLayoutCache::new();
-        assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        let text = test_text();
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
         Self {
@@ -1174,8 +1171,7 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
     let menu = tree.find_by_key(root, "trigger").unwrap();
     let peer = tree.find_by_key(root, "peer").unwrap();
     let mut ui = HostedSurface::new(tree, store, controls, root);
-    let mut text = TextLayoutCache::new();
-    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut text = test_text();
     ui.layout(
         UiSurface::ScreenOverlay {
             width: 200.0,
@@ -1337,8 +1333,7 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let inside = spawn_input(&mut tree, trap, "inside");
     tree.append_child(root, trap).unwrap();
     let mut ui = HostedSurface::new(tree, Default::default(), BaseRuntime::default(), root);
-    let mut text = TextLayoutCache::new();
-    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut text = test_text();
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let first = update(&mut bridge, &ui.tree, root, &mut text);
@@ -1402,3 +1397,4 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
         assert!(app.requests.is_empty());
     }
 }
+use super::common::test_text;

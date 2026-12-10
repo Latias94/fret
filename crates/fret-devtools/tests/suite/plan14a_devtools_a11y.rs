@@ -160,10 +160,6 @@ impl Scene {
     }
 }
 
-fn field<'a>(value: &'a UiValue, key: &str) -> &'a UiValue {
-    &value.as_object().unwrap()[key]
-}
-
 #[test]
 fn elements_details_track_live_semantics_and_redact_inherited_secrets() {
     let mut scene = Scene::new();
@@ -441,7 +437,7 @@ fn pick_does_not_intercept_cancelling_a_secondary_capture() {
 #[test]
 fn host_skin_wires_pick_and_renders_accessibility_details() {
     assert_skin_wires_pick_and_renders_accessibility_details(
-        include_str!("../../fret-host/src/session/devtools.fret"),
+        include_str!("../../../fret-host/src/session/devtools.fret"),
         "HostDevTools",
         "HostDevToolsRow",
         "pick",
@@ -451,9 +447,9 @@ fn host_skin_wires_pick_and_renders_accessibility_details() {
 
 #[test]
 fn studio_skin_wires_pick_and_renders_accessibility_details() {
-    let component = include_str!("../../../registries/fret-ui-studio/components/devtools.fret");
+    let component = include_str!("../../../../registries/fret-ui-studio/components/devtools.fret");
     let studio = [
-        include_str!("../../../registries/fret-ui-studio/themes/dark.fret"),
+        include_str!("../../../../registries/fret-ui-studio/themes/dark.fret"),
         component
             .trim_start()
             .strip_prefix("@fret(1)")
@@ -605,3 +601,4 @@ fn closed_devtools_restores_observer_and_stops_rows_projection_and_tracing() {
     assert!(scene.input(InputEvent::PointerUp { id, button, point }));
     assert!(!scene.input(InputEvent::PointerUp { id, button, point }));
 }
+use super::common::field;

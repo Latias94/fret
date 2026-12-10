@@ -1,5 +1,5 @@
 use fret_canvas::{GridAxis, MAX_GRID_LINES, ViewPanner};
-use fret_core::{KeyCode, PointerButton, PointerId};
+use fret_core::{InputDeviceId, KeyCode, PointerButton, PointerId};
 use fret_render::Rect;
 
 #[test]
@@ -59,6 +59,34 @@ fn captured_drag_claims_only_the_matching_pointer_and_button() {
     assert!(!view.cancel_pan(other));
     assert!(view.cancel_pan(mouse));
     assert_eq!(view.center(), [-350.0, -30.0]);
+}
+
+#[test]
+fn two_mice_do_not_share_pan_motion_or_terminal_events() {
+    let mut view = ViewPanner::new(Rect::new(0.0, 0.0, 100.0, 100.0), 0.1, 10.0).unwrap();
+    let [owner, other] = [InputDeviceId(1), InputDeviceId(2)];
+    let pointer = PointerId::Mouse;
+    let middle = PointerButton::Middle;
+    let start = [25.0, 25.0];
+    let outside = [125.0, 40.0];
+    assert!(view.begin_pan_for_device(owner, pointer, middle, start, false));
+    assert!(!view.begin_pan_for_device(other, pointer, middle, start, false));
+    assert!(!view.update_pan_for_device(other, pointer, outside));
+    assert!(!view.finish_pan_for_device(other, pointer, middle, outside));
+    assert!(!view.cancel_pan_for_device(other, pointer));
+    assert!(!view.end_pan_for_device(other, pointer, middle));
+    assert!(!view.update_pan(pointer, outside));
+    assert_eq!(view.center(), [0.0; 2]);
+    assert_eq!(view.captured_contact(), Some((owner, pointer)));
+    assert!(view.update_pan_for_device(owner, pointer, [35.0, 30.0]));
+    assert_eq!(view.center(), [-10.0, -5.0]);
+    assert!(view.finish_pan_for_device(owner, pointer, middle, outside));
+    assert_eq!(view.center(), [-100.0, -15.0]);
+    assert!(view.begin_pan_for_device(other, pointer, middle, start, false));
+    assert!(view.update_pan_for_device(other, pointer, outside));
+    assert!(view.cancel_pan_for_device(other, pointer));
+    assert_eq!(view.center(), [-100.0, -15.0]);
+    assert_eq!(view.captured_contact(), None);
 }
 
 #[test]

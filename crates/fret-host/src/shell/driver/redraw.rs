@@ -1192,13 +1192,13 @@ impl<A: HostApp> Driver<A> {
         let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
         let window = &host.windows[&id];
         let previous = window.active;
-        let requested_pane = dock.pending_focus.take().map(|item| dock.surface(item));
+        let requested_pane = dock.presented_focus_request();
+        dock.pending_focus = None;
         let available = |surface| dock.placement(surface).is_some();
         let active = if modal_pane.is_some() {
             modal_pane
         } else {
             requested_pane
-                .filter(|&surface| available(surface))
                 .or(previous.filter(|&surface| available(surface)))
                 .or_else(|| {
                     dock.presented

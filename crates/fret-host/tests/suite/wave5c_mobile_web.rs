@@ -25,6 +25,8 @@ use fret_host::{
 use fret_render::{DrawList, Rect};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::common::test_text;
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_mobile_browser_contracts() {
@@ -576,10 +578,4 @@ fn editor_fixture(
         .with_mapping(mapping(extent, 3.0))
         .layout(&mut tree, &mut text);
     (tree, root, editor, text)
-}
-
-fn test_text() -> TextLayoutCache {
-    let mut text = TextLayoutCache::new();
-    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
-    text
 }

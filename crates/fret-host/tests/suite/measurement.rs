@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{NodeId, NodeKind, UiTree};

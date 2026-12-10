@@ -812,10 +812,12 @@ impl<A: HostApp> Driver<A> {
                 .deferred_pane_close
                 .remove(&plan.generation)
                 .expect("matched close plan");
+            let previous = host.active_document_context();
             if let Some(dock) = &mut host.dock {
                 match dock.resolve_close(&upstream, decision) {
                     Ok(()) => {
                         self.run_dock_effects(event_loop, Vec::new());
+                        self.publish_document_change(previous);
                         self.request_dock_redraw();
                     }
                     Err(error) => self.app.on_error(plan.window, &error.to_string()),
@@ -1041,15 +1043,9 @@ impl<A: HostApp> Driver<A> {
                         }
                         AccessEventKind::AccessibilityDeactivated => dock.a11y.set_active(false),
                         AccessEventKind::ActionRequested(request) => {
-                            if !dock
-                                .presented
-                                .as_ref()
-                                .is_some_and(|frame| frame.surface.matches(&dock.dock))
-                            {
-                                return;
-                            }
                             if request.target_tree == accesskit::TreeId::ROOT {
-                                let Some(action) = dock.a11y.chrome_action(request.target_node)
+                                let Some(action) =
+                                    dock.published_chrome_action(request.target_node)
                                 else {
                                     return;
                                 };
@@ -1077,18 +1073,7 @@ impl<A: HostApp> Driver<A> {
                                         }
                                         dock.chrome.close_popup();
                                         dock.popup_highlight = None;
-                                        dock.pending_focus = key.item();
-                                        dock.pending_reveal = key.item();
-                                        let target_surface =
-                                            key.item().map(|item| dock.surface(item));
-                                        let effects = dock.dock.drain_effects();
-                                        self.run_dock_effects(event_loop, effects);
-                                        if let Some(surface) = target_surface {
-                                            let previous = self.session.active_document_context();
-                                            self.change_dock_focus(event_loop, Some(surface));
-                                            self.publish_document_change(previous);
-                                        }
-                                        self.request_dock_redraw();
+                                        self.finish_dock_tab_activation(event_loop, key);
                                     }
                                     (
                                         super::docking::DockChromeAction::CloseTab { key },
@@ -1157,12 +1142,7 @@ impl<A: HostApp> Driver<A> {
                                 return;
                             }
                             let target =
-                                dock.a11y.panes.keys().copied().find(|surface| {
-                                    dock.placement(*surface).is_some()
-                                        && self.session.surfaces.get(surface).is_some_and(
-                                            |(ui, _)| ui.tree_id == request.target_tree,
-                                        )
-                                });
+                                dock.published_pane(request.target_tree, &self.session.surfaces);
                             let Some(surface) = target else {
                                 return;
                             };

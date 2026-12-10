@@ -737,7 +737,13 @@ impl HostedSurface {
         };
         #[cfg(feature = "devtools")]
         if let Some(started) = started
-            && !inspector.detach_if_foreign(runtime.frame.tree, runtime.frame.store)
+            && !inspector.detach_if_foreign(
+                runtime.frame.tree,
+                runtime.frame.store,
+                self.root,
+                app,
+                surface,
+            )
         {
             inspector.present(runtime.frame.tree, self.root)?;
             let layout_start = Instant::now();
@@ -1116,6 +1122,10 @@ pub trait HostApp {
         fn on_gpu_recovered(&mut self, _gpu: &mut SharedGpuContext) -> () = ();
         /// Returns true to consume an event before the surface handles it.
         fn intercept_input(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _event: &InputEvent) -> bool = false;
+        /// Receives the native device identity before dispatch, or the default device for unstamped events.
+        fn intercept_input_for_device(
+            &mut self, id: SurfaceId, ui: &mut HostedSurface, _device: fret_core::InputDeviceId, event: &InputEvent,
+        ) -> bool = self.intercept_input(id, ui, event);
         /// Claims a validated accessibility request before the built-in widget controller.
         /// For a relative numeric action, the proposed value uses current surface state.
         fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;

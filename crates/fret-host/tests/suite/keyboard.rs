@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use fret_base::BaseRuntime;
 use fret_core::input::{KeyBinding, KeyChord, KeyCode, KeyStroke, Modifiers};
 use fret_core::{

@@ -596,10 +596,7 @@ impl super::Driver<()> {
         events: &dyn winit::event_loop::ActiveEventLoop,
         proxy: &crate::session::HostEventProxy,
     ) {
-        use crate::session::{
-            ActiveDocumentPane, FrameRequests, HostCommand, SharedCpuContext, driver::Driver,
-        };
-        use fret_data::frame::SurfaceFrameInput;
+        use crate::session::{ActiveDocumentPane, HostCommand, driver::Driver};
         use winit::event::WindowEvent;
 
         const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -608,27 +605,12 @@ impl super::Driver<()> {
 
         #[derive(Default)]
         struct App {
-            reject_first_frame: bool,
             fail_flush: bool,
             errors: Vec<(HostWindowId, String)>,
             presentations: Vec<(HostWindowId, SurfaceId)>,
             documents: Vec<Option<ActiveDocumentPane>>,
         }
         impl HostApp for App {
-            fn before_cpu_frame(
-                &mut self,
-                surface: SurfaceId,
-                _: &mut HostedSurface,
-                _: &mut SharedCpuContext,
-                _: SurfaceFrameInput,
-                _: &mut TextLayoutCache,
-            ) -> FrameRequests {
-                if surface == POPUP && std::mem::take(&mut self.reject_first_frame) {
-                    self.fail_flush = true;
-                }
-                FrameRequests::default()
-            }
-
             fn flush_surface_mounts(
                 &mut self,
                 id: SurfaceId,
@@ -713,7 +695,7 @@ impl super::Driver<()> {
         let native = driver.session.windows[&popup].window.id();
         assert_eq!(driver.session.windows[&popup].pending, Some(POPUP));
 
-        driver.app.reject_first_frame = true;
+        driver.app.fail_flush = true;
         driver.native_test_event(events, popup, WindowEvent::RedrawRequested);
         assert!(
             matches!(driver.app.errors.as_slice(), [(id, error)] if *id == popup && error.contains(ABORT))

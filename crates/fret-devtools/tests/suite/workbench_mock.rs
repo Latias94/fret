@@ -13,7 +13,7 @@ use fret_devtools::{
     workbench::mock::{AutoMock, ChaosBench, ChaosGlyphs, ChaosSeed, MockInput, MockNumber},
 };
 
-const SOURCE: &str = include_str!("fixtures/workbench_mock.fret");
+const SOURCE: &str = include_str!("../fixtures/workbench_mock.fret");
 const RATIO: &str = "preview.ratio";
 const PRIMARY: PointerButton = PointerButton::Primary;
 

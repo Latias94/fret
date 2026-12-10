@@ -56,9 +56,10 @@ high-contrast theme tokens.
 The standalone [Observatory skin](tests/fixtures/observatory.fret) shows the full mount contract.
 
 Each input trace row includes the hit path, scroll candidates, final target, outcome, and
-`blocked_by`, with the recorded `reason` and a readable `explanation`. `blocker_exiting` marks
-recorded blockers and skipped hits in a currently exiting branch. Node IDs use the same
-representation as the other models. Axis pairs are horizontal then vertical. A zero scroll
+`blocked_by`, with the recorded `reason` and an `explanation` based on the recorded decisions.
+`blocker_exiting` separately marks recorded blockers and skipped hits in a currently exiting
+branch. Node IDs use the same representation as the other models. Axis pairs are horizontal
+then vertical. A zero scroll
 range can explain why a candidate passed the delta. Ctrl+Wheel can bypass default scrolling
 without a node blocker. Layout bounds are `[x, y, width, height]` in logical layout pixels.
 

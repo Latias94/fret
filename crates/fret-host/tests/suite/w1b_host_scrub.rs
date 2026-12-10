@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use fret_host::{ContinuousGrab, ContinuousGrabMode, CursorGrab};
 
 #[test]

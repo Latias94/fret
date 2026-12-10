@@ -31,7 +31,9 @@ use fret_devtools::{
 };
 use fret_render::{BatchBreakReason, Color, DrawList, Rect};
 
-const SKIN: &str = include_str!("fixtures/observatory.fret");
+use super::common::field as get;
+
+const SKIN: &str = include_str!("../fixtures/observatory.fret");
 const SUBJECT: &str = r#"
     @fret(1)
 
@@ -239,10 +241,6 @@ impl Scene {
     fn model(&self, name: &str) -> &UiValue {
         self.store.public_value(self.path(name)).unwrap()
     }
-}
-
-fn get<'a>(value: &'a UiValue, field: &str) -> &'a UiValue {
-    &value.as_object().unwrap()[field]
 }
 
 #[test]
@@ -993,6 +991,75 @@ fn replacing_a_computed_expression_revokes_its_old_value_in_store_and_dag() {
 }
 
 #[test]
+fn pick_pause_keeps_an_open_draft_out_of_snapshots_after_privacy_changes() {
+    let mut scene = Scene::new();
+    let credential = scene.store.find_path("host.credential").unwrap();
+    scene.open();
+    scene.click("show_store");
+    scene.action(actions::SELECT_PATH, credential.0);
+    let draft = scene.path("store_draft");
+    let editor = scene.control("draft");
+    let text = "private-credential";
+    assert_eq!(scene.store.public_value(draft), Some(&text.into()));
+    assert!(format!("{:?}", scene.store.snapshot()).contains(text));
+
+    scene
+        .tools
+        .set_picking(&mut scene.tree, &mut scene.store, true)
+        .unwrap();
+    assert!(scene.store.set_privacy(credential, PathPrivacy::Secret));
+    assert!(!format!("{:?}", scene.store.snapshot()).contains(text));
+    scene.sync();
+    assert!(scene.tools.is_picking());
+    assert_eq!(scene.store.public_value(draft), Some(&"".into()));
+    assert!(
+        scene
+            .tree
+            .text_edit(editor)
+            .is_none_or(|editor| editor.draft().is_empty())
+    );
+    assert!(!format!("{:?}", scene.store.snapshot()).contains(text));
+
+    scene
+        .tools
+        .set_picking(&mut scene.tree, &mut scene.store, false)
+        .unwrap();
+    scene.sync();
+    assert_eq!(scene.store.public_value(draft), Some(&"".into()));
+    assert!(!format!("{:?}", scene.store.snapshot()).contains(text));
+    assert_eq!(scene.store.get(credential), Some(&text.into()));
+}
+
+#[test]
+fn pick_pause_restores_public_edits_without_rebasing_the_draft() {
+    let mut scene = Scene::new();
+    let count = scene.store.find_path("host.count").unwrap();
+    scene.open();
+    scene.click("show_store");
+    scene.action(actions::SELECT_PATH, count.0);
+    let draft = scene.path("store_draft");
+    assert!(scene.store.set(draft, "13".into()));
+    scene
+        .tools
+        .set_picking(&mut scene.tree, &mut scene.store, true)
+        .unwrap();
+    assert_eq!(scene.store.public_value(draft), Some(&"".into()));
+    assert!(scene.store.set(count, 19.into()));
+    scene
+        .tools
+        .set_picking(&mut scene.tree, &mut scene.store, false)
+        .unwrap();
+    scene.sync();
+    assert_eq!(scene.store.public_value(draft), Some(&"13".into()));
+    scene.click("apply");
+    assert_eq!(
+        get(get(scene.model("store_model"), "issue"), "code"),
+        &"revision-conflict".into()
+    );
+    assert_eq!(scene.store.get(count), Some(&19.into()));
+}
+
+#[test]
 fn store_draft_conflicts_keep_the_text_and_the_newer_host_value() {
     let mut scene = Scene::new();
     let count = scene.store.find_path("host.count").unwrap();
@@ -1473,4 +1540,45 @@ fn picked_pointers_keep_their_paired_releases_across_panel_close() {
         &mut scene,
         InputEvent::PointerUp { id, button, point }
     ));
+}
+
+#[test]
+fn two_mice_interleave_pick_releases_and_cancellations_independently() {
+    use fret_core::{InputDeviceId, PointerButton, PointerId};
+
+    let mut scene = Scene::new();
+    scene.open();
+    let rect = scene.tree.visual_bounds(scene.leaf).unwrap();
+    let point = [rect.x + 1.0, rect.y + 1.0];
+    let surface = scene.subject.root();
+    let [first, second] = [InputDeviceId(1), InputDeviceId(2)];
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let down = InputEvent::PointerDown { id, button, point };
+    let up = InputEvent::PointerUp { id, button, point };
+    let cancel = InputEvent::PointerCancel { id };
+    let send = |scene: &mut Scene, device, event: &InputEvent| {
+        scene
+            .tools
+            .pick_input_for_device(
+                &mut scene.tree,
+                &mut scene.store,
+                &mut [&mut scene.subject],
+                surface,
+                device,
+                event,
+            )
+            .unwrap()
+    };
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(send(&mut scene, first, &down));
+    assert!(!send(&mut scene, second, &up));
+    assert!(!send(&mut scene, second, &cancel));
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(send(&mut scene, second, &down));
+    assert!(scene.close());
+    assert!(!send(&mut scene, second, &cancel));
+    assert!(!send(&mut scene, second, &up));
+    assert!(send(&mut scene, first, &up));
+    assert!(!send(&mut scene, first, &up));
 }
