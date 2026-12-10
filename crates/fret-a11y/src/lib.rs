@@ -1736,7 +1736,11 @@ impl Accessibility {
                     }
                 } else {
                     let range = tree.selected_range_utf16(id)?;
-                    if !tree.edit_semantic_text_utf16(root, id, range, &value) {
+                    let replacement = text::pin_replacement(tree, id, &value);
+                    if !value.is_empty() && replacement.is_empty() {
+                        return Some(ActionResult::Handled);
+                    }
+                    if !tree.edit_semantic_text_utf16(root, id, range, &replacement) {
                         return None;
                     }
                 }
@@ -1938,10 +1942,7 @@ fn link_targets(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Vec<Node
     let relations = tree.authored_semantics(id).unwrap_or(semantic);
     let mut targets: Vec<_> = [
         semantic.active_descendant,
-        semantic
-            .properties
-            .as_ref()
-            .and_then(|props| props.error_message),
+        tree.semantic_error_message_target(id),
     ]
     .into_iter()
     .flatten()
