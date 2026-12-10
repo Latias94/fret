@@ -291,6 +291,9 @@ fn retiring_a_menu_bar_select_or_context_hold_preserves_a_replacement_capture() 
         );
         let capture = scene.tree.pointer_capture_for_device(MOUSE_A, id).unwrap();
         assert_eq!(capture.target, scene.node(surface, owner));
+        // Retiring SECONDARY immediately clears its own capture before any replacement is installed.
+        scene.tree.retire_input_seat(SECONDARY);
+        assert_eq!(scene.tree.pointer_capture_for_device(MOUSE_A, id), None);
         assert!(scene.tree.capture_controller_edit_pointer_for_device(
             MOUSE_A,
             capture,
@@ -300,7 +303,6 @@ fn retiring_a_menu_bar_select_or_context_hold_preserves_a_replacement_capture() 
             .tree
             .controller_capture_token_for_device(MOUSE_A, id)
             .unwrap();
-        scene.tree.retire_input_seat(SECONDARY);
         scene.advance(500);
         assert_eq!(
             scene.tree.controller_capture_token_for_device(MOUSE_A, id),

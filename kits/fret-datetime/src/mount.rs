@@ -990,18 +990,18 @@ impl DateTimeMount {
         for (part, forward, larger, label) in NAVIGATION {
             if let Some(node) = self.parts.part(part) {
                 tree.set_control_hidden(node, larger && state.view() != CalendarView::Day);
-                let override_label = match (state.view(), forward) {
-                    (CalendarView::Month, false) => Some(SmolStr::new("Previous year")),
-                    (CalendarView::Month, true) => Some(SmolStr::new("Next year")),
-                    (CalendarView::Year, false) => Some(SmolStr::new("Previous decade")),
-                    (CalendarView::Year, true) => Some(SmolStr::new("Next decade")),
-                    _ => fallback_label(tree, node, label),
+                let default_label = match (state.view(), forward) {
+                    (CalendarView::Month, false) => "Previous year",
+                    (CalendarView::Month, true) => "Next year",
+                    (CalendarView::Year, false) => "Previous decade",
+                    (CalendarView::Year, true) => "Next decade",
+                    _ => label,
                 };
                 self.button(
                     tree,
                     node,
                     part,
-                    override_label,
+                    fallback_label(tree, node, default_label),
                     !state.can_navigate_page(forward, larger),
                     None,
                 );

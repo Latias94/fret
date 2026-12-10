@@ -551,21 +551,24 @@ export template Main {
     super::frame(&mut ui);
     let marked = ui.tree.marked_range_utf16(editor).unwrap();
     let selection = ui.tree.selected_range_utf16(editor).unwrap();
+    let token = ui.tree.capture_ime_commit(editor).unwrap();
+    let focus_rev = ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png🌿葉");
     ui.click(&fret_test::Finder::Key("search_clear_hit"), true)
         .unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(
+        ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY),
+        focus_rev
+    );
     assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
     assert_eq!(ui.tree.selected_range_utf16(editor), Some(selection));
+    assert_eq!(ui.tree.capture_ime_commit(editor), Some(token));
     assert!(ui.take_output().actions.is_empty());
     assert!(
-        ui.dispatch(InputEvent::ImePreedit {
-            text: "葉".into(),
-            selection_utf16: None,
-        })
-        .consumed
+        ui.tree
+            .commit_ime_text(ui.root(), token, "葉", fret_core::ChangeSource::Keyboard,)
     );
-    assert!(ui.dispatch(InputEvent::TextCommit("葉".into())).consumed);
     super::frame(&mut ui);
     super::commit(&mut ui, "query", "png葉".into());
     set(&mut ui, "query", "png葉");

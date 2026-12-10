@@ -512,6 +512,11 @@ impl Hierarchy {
             .style(self.outline)
             .is_some_and(|style| style.direction == LayoutDirection::Rtl);
         self.paint.rows.clear();
+        let _ = self.base.set_tree_view_locked_rows(
+            tree,
+            self.control,
+            self.locks.iter().cloned().map(fret_base::RowKey::from),
+        );
         let view = self.base.tree_view(self.control).expect("mounted Outliner");
         for (key, item) in view.mounted_rows() {
             let Some(info) = view.row_info(key) else {
