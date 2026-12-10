@@ -1,0 +1,6 @@
+@fret(1)
+export { light } from "@fret_ui/app/themes/light.fret"
+
+export { dark } from "@fret_ui/app/themes/dark.fret"
+
+export { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"

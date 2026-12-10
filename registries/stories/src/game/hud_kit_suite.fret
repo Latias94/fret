@@ -1,0 +1,243 @@
+// fret-story {"schema": 1, "id": "game.hud-kit-suite", "title": "Controller-backed HUD", "symbols": ["hud::ResourceBar", "hud::CompassBar", "hud::ThreatRing", "hud::DamageNumberPool", "hud::CombatFeed", "hud::WorldMarkerPool", "hud::MinimapFrame", "hud::NameplatePool", "hud::CrossHotbar", "hud::ChatOverlay", "hud::SeatModalHost", "hud::TouchControls"], "viewport": [1024, 816]}
+@fret(1)
+@story("game.hud-kit-suite")
+
+import {
+    GameTokens,
+    GameViewportTokens,
+    HudButton,
+    HudFocusSkin,
+    HudLabel,
+    HudPanelSkin,
+} from "@fret_ui/game"
+
+import "@fret_ui/hud_recipes" as hud
+
+action activate_ability(trigger: hud::CrossTrigger, ability: RowKey) = "hud.demo.ability"
+
+action activate_touch(RowKey) = "hud.demo.touch"
+
+// Keep the eight newest messages. V1 requires explicit list slots for dynamic values.
+fn append_chat(messages: List<hud::ChatMessage>, message: hud::ChatMessage) -> List<
+    hud::ChatMessage,
+> = match len(messages) {
+    0 => [message],
+    1 => [messages[0], message],
+    2 => [messages[0], messages[1], message],
+    3 => [messages[0], messages[1], messages[2], message],
+    4 => [messages[0], messages[1], messages[2], messages[3], message],
+    5 => [messages[0], messages[1], messages[2], messages[3], messages[4], message],
+    6 => [messages[0], messages[1], messages[2], messages[3], messages[4], messages[5], message],
+    7 => [
+        messages[0],
+        messages[1],
+        messages[2],
+        messages[3],
+        messages[4],
+        messages[5],
+        messages[6],
+        message,
+    ],
+    _ => [
+        messages[1],
+        messages[2],
+        messages[3],
+        messages[4],
+        messages[5],
+        messages[6],
+        messages[7],
+        message,
+    ],
+}
+
+export component Story() {
+    state zoom: Int = 1
+    state paused: Bool = false
+    scroll_view &story_viewport(
+        key: "hud-kit-suite-scroll",
+        w: 100%,
+        h: 100vh,
+        axis: .y,
+        bg: $GameTokens.curtain,
+        color: $GameTokens.ink,
+    ) {
+        col(w: 100%, h: clamp(100vh, .fit, .unbounded), pad: 20dp, gap: 14dp) {
+            HudLabel(label: "Relay outpost", heading: true, role: .heading)
+            stack &field(
+                key: "hud-story-field",
+                w: 100%,
+                h: 316dp,
+                bg: $GameTokens.band,
+                border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+                overflow: .clip,
+            ) {
+                hud::CompassBar(
+                    heading: "NE 042°",
+                    labels: ["Relay", "Gate"],
+                    anchor: .top,
+                    offset_y: 12dp,
+                )
+                hud::ThreatRing(show_guide: true, anchor: .top, offset_y: 102dp)
+                hud::NameplatePool(
+                    plates: [
+                        { id: 3u64, name: "Iris", x: 168.0, y: 112.0, health: 0.76, shield: 0.24 },
+                        {
+                            id: 4u64,
+                            name: "Gate Warden",
+                            x: 680.0,
+                            y: 112.0,
+                            health: 0.52,
+                            shield: 0.1,
+                            hostile: true,
+                            elite: true,
+                        },
+                    ],
+                )
+                hud::WorldMarkerPool()
+                hud::DamageNumberPool()
+                hud::ResourceBar(
+                    label: "Health",
+                    anchor: .bottom_start,
+                    margin_start: 16dp,
+                    margin_bottom: 16dp,
+                )
+                hud::CombatFeed(anchor: .top_end, margin_end: 16dp, offset_y: 124dp)
+            }
+            flow(wrap: true, w: 100%, gap: 12dp, align_y: .start) {
+                col(w: clamp(244dp, 1fr, .unbounded), gap: 12dp) {
+                    hud::MinimapFrame(
+                        coordinates: f"E 128 · N 064 · {zoom}×",
+                        can_zoom_out: zoom > 1,
+                        can_zoom_in: zoom < 3,
+                    ) {
+                        on zoom_in => set zoom = min(3, zoom + 1)
+                        on zoom_out => set zoom = max(1, zoom - 1)
+                        fill map {
+                            stack(size: .fill, bg: $GameTokens.local_row) {
+                                frame(
+                                    anchor: .top_left,
+                                    offset_x: 18%,
+                                    offset_y: 20%,
+                                    w: 64%,
+                                    h: 62%,
+                                    border: { width: 1px, color: $GameTokens.outline },
+                                    radius: 4dp,
+                                )
+                                frame(
+                                    anchor: .top_left,
+                                    offset_x: 44%,
+                                    offset_y: 40%,
+                                    size: 12dp * zoom,
+                                    radius: 6dp * zoom,
+                                    bg: $GameTokens.accent,
+                                )
+                            }
+                        }
+                    }
+                    hud::TouchControls(
+                        actions: [{ id: 5u64, label: "Dash" }, { id: 6u64, label: "Ping" }],
+                        stick_x: 0.38,
+                        stick_y: -0.46,
+                    ) {
+                        on activate(id) => emit activate_touch(id)
+                    }
+                }
+                col(w: clamp(430dp, 1fr, .unbounded), gap: 12dp) {
+                    hud::CrossHotbar(
+                        active: .Right,
+                        left: {
+                            north: { id: 7u64, label: "Heal" },
+                            west: { id: 8u64, label: "Ward" },
+                            east: { id: 9u64, label: "Roll" },
+                            south: { id: 6u64, label: "Ping" },
+                        },
+                        right: {
+                            north: { id: 10u64, label: "Arc", cooldown: 0.65 },
+                            west: { id: 11u64, label: "Bolt" },
+                            east: { id: 12u64, label: "Snare", cooldown: 0.35 },
+                            south: { id: 13u64, label: "Strike" },
+                        },
+                    ) {
+                        on activate(trigger, ability) => emit activate_ability(
+                            trigger: trigger,
+                            ability: ability,
+                        )
+                    }
+                    ChatDemo()
+                }
+                col(w: clamp(268dp, 1fr, .unbounded), h: 220dp, bg: $GameTokens.band)
+                    @input_seat(.player_two) {
+                    hud::SeatModalHost(open: paused, title: "Player 2 paused") {
+                        fill content {
+                            col(pad: 12dp, gap: 8dp) {
+                                HudLabel(label: "Player 2", heading: true)
+                                HudButton(key: "hud-story-pause", label: "Pause pane") {
+                                    on press => set paused = true
+                                }
+                            }
+                        }
+                        fill modal {
+                            HudButton(key: "hud-story-resume", label: "Resume") {
+                                on press => set paused = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ChatDemo() {
+    state draft: String = ""
+    state message_seq: RowKey = 3u64
+    state messages: List<hud::ChatMessage> = [
+        { id: 1u64, author: "Iris", body: "Holding the north gate." },
+        { id: 2u64, author: "Moss", body: "On my way." },
+    ]
+    col(w: clamp(0dp, 100%, 360dp * $GameViewportTokens.scale), gap: $GameTokens.space_xs) {
+        hud::ChatOverlay(messages: messages, draft <=> draft, label: "Chat history")
+        ChatComposer(draft <=> draft) {
+            on send(message) => {
+                set messages = append_chat(
+                    messages,
+                    { id: message_seq, author: "You", body: message },
+                )
+                set message_seq = message_seq + 1u64
+                set draft = ""
+            }
+        }
+    }
+}
+
+component ChatComposer(inout! draft: String) {
+    event send(String)
+    row(w: .fill, skin: HudPanelSkin, align_y: .center, gap: $GameTokens.space_xs) {
+        text_input(
+            w: 1fr,
+            h: clamp(40dp * $GameViewportTokens.scale, .fit, .unbounded),
+            skin: HudFocusSkin,
+            pad: $GameTokens.space_sm * $GameViewportTokens.scale,
+            bg: $GameTokens.curtain,
+            border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+            radius: $GameTokens.radius / 2,
+            value <=> draft using .change,
+            a11y_label: "Chat message",
+            placeholder: "Type a message…",
+            max_length: 256,
+        ) {
+            on submit => {
+                if draft != "" {
+                    emit self::send(draft)
+                }
+            }
+        }
+        HudButton(label: "Send", disabled: draft == "") {
+            on press => {
+                if draft != "" {
+                    emit self::send(draft)
+                }
+            }
+        }
+    }
+}

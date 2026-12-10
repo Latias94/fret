@@ -1,0 +1,68 @@
+// fret-story {"schema": 1, "id": "app.overlays", "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast", "UndoToast"], "viewport": [720, 760]}
+@fret(1)
+@story("app.overlays")
+
+import "@fret_ui/app" as app
+
+export import "./_themes.fret"
+
+const commands: List<app::CommandItem> = [
+    { id: 1u64, label: "Check project diagnostics", detail: "cargo check", shortcut: "Ctrl+K" },
+    { id: 2u64, label: "Save draft", detail: "workspace.save", shortcut: "Ctrl+S" },
+    { id: 3u64, label: "Export", detail: "fret export", shortcut: "Ctrl+E" },
+]
+
+fn action_label(key: RowKey) -> String {
+    match key {
+        1u64 => "check",
+        2u64 => "save",
+        3u64 => "export",
+        5u64 => "zoom",
+        6u64 => "remove",
+        _ => "None",
+    }
+}
+
+export component Story() {
+    state alert_open: Bool = false
+    state undo_open: Bool = true
+    state selection: String = "None"
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 24dp,
+        gap: 12dp,
+        bg: $app::AppTokens.surface.base,
+        color: $app::AppTokens.text.primary,
+        text_style: $app::AppTokens.font.body,
+    ) {
+        app::AlertDialog(open <=> alert_open, title: "Remove draft?")
+        app::CommandPalette(open: true, presentation: "embedded", items: commands) {
+            on select(key) => set selection = action_label(key)
+        }
+        app::ContextMenu(
+            label: "Project actions",
+            items: [
+                { id: 2u64, label: "Save draft" },
+                { id: 3u64, label: "Export" },
+                { id: 4u64, label: "View", items: [{ id: 5u64, label: "Zoom" }] },
+                { id: 6u64, label: "Remove draft", variant: "destructive" },
+            ],
+        ) {
+            fill {
+                app::Button(label: "Project actions")
+            }
+            on select(key) => set selection = action_label(key)
+        }
+        text(f"Last action: {selection}", role: .status, selectable: true)
+        app::ToastViewport()
+        app::Toast(open: true, title: "Draft saved", tone: .Success)
+        app::UndoToast(open: undo_open, title: "Archived 'fret-native-studio'", remaining: 0.65) {
+            on undo => {
+                set selection = "undo"
+                set undo_open = false
+            }
+            on dismiss => set undo_open = false
+        }
+    }
+}

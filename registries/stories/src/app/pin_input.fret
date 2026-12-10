@@ -1,0 +1,11 @@
+// fret-story {"schema": 1, "id": "app.pin-input", "title": "Verification code", "symbols": ["PinInput"], "viewport": [560, 544]}
+@fret(1)
+@story("app.pin-input")
+
+import { PinInputStory } from "@fret_ui/app/stories/pin_input.fret"
+
+export import "./_themes.fret"
+
+export component Story() {
+    PinInputStory()
+}

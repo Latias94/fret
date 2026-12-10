@@ -1,0 +1,33 @@
+// fret-story {"schema": 1, "id": "coexistence", "title": "App settings in a Studio workspace", "symbols": ["app::Input", "app::NumberField", "studio::StatusBar"], "viewport": [520, 240]}
+@fret(1)
+@story("coexistence")
+
+import { Input, NumberField } from "@fret_ui/app"
+
+import { StatusBar, StudioTokens } from "@fret_ui/studio"
+
+export {
+    dark as app_dark,
+    high_contrast as app_high_contrast,
+    light as app_light,
+} from "@fret_ui/app"
+
+export { studio_dark, studio_high_contrast, studio_light } from "@fret_ui/studio"
+
+export component Story() {
+    state project_name: String = "Atlas"
+    state sample_count: Number? = 8.0
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: $StudioTokens.space.xl,
+        gap: $StudioTokens.space.md,
+        bg: $StudioTokens.surface.base,
+        text_style: $StudioTokens.font.body,
+        color: $StudioTokens.text.primary,
+    ) {
+        StatusBar(label: "Atlas")
+        Input(label: "Project name", value <=> project_name)
+        NumberField(label: "Samples", value <=> sample_count, min: 1, max: 64)
+    }
+}

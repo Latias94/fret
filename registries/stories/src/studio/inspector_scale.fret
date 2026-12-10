@@ -1,0 +1,44 @@
+// fret-story {"schema": 1, "id": "studio.inspector-scale", "title": "Inspector text scaling", "symbols": ["PropertyInspector", "PropertyRow"], "viewport": [720, 480]}
+@fret(1)
+@story("studio.inspector-scale")
+
+import {
+    PropertyGroup,
+    PropertyInspector,
+    PropertyRow,
+    StudioDensityTokens,
+    StudioTokens,
+} from "@fret_ui/studio"
+
+export { studio_dark as dark } from "@fret_ui/studio"
+
+skin InspectorInputSkin {
+    h: clamp($StudioDensityTokens.density.input, .fit, 64dp)
+    pad_x: $StudioTokens.space.sm
+    bg: $StudioTokens.surface.input
+    color: $StudioTokens.text.primary
+    text_style: $StudioTokens.font.body
+    border: { width: 1px, color: $StudioTokens.border.subtle }
+    radius: $StudioTokens.radius.xs
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export component Story() {
+    state name: String = "Ắg"
+    col(w: 100%, h: 100vh, pad: 24dp, gap: 12dp, bg: $StudioTokens.surface.frame) {
+        PropertyGroup(label: "Object properties", label_ratio: 0.4, w: clamp(0dp, 100%, 440dp)) {
+            PropertyRow(label: "Object name") {
+                fill control(field_label, _, _, _) {
+                    text_input(
+                        key: "inspector-text",
+                        w: 100%,
+                        skin: InspectorInputSkin,
+                        a11y_label: field_label,
+                        value <=> name using .change,
+                    )
+                }
+            }
+        }
+        PropertyInspector(w: clamp(0dp, 100%, 440dp), h: 180dp)
+    }
+}

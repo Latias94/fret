@@ -1,0 +1,43 @@
+@fret(1)
+import { AppTokens } from "./_gallery_palette.fret"
+
+export skin GalleryPageSkin {
+    w: clamp(0dp, 100%, 1320dp)
+    self_align_x: .center
+    gap: $AppTokens.space.lg
+    pad: $AppTokens.space.xl
+    text_style: $AppTokens.font.body
+    color: $AppTokens.text.primary
+}
+
+export skin GalleryTitleSkin {
+    font_size: $AppTokens.font.size_3xl
+    font_weight: 650
+    color: $AppTokens.text.primary
+    letter_spacing: -0.6px
+}
+
+export skin GalleryCopySkin {
+    font_size: $AppTokens.font.size_md
+    color: $AppTokens.text.secondary
+    overflow_wrap: .anywhere
+}
+
+export skin GalleryNoteSkin {
+    ...GalleryCopySkin
+    font_size: $AppTokens.font.size_sm
+}
+
+export skin GalleryMonoSkin {
+    text_style: $AppTokens.font.code
+    font_size: $AppTokens.font.size_xs
+    font_numeric: .tabular
+    color: $AppTokens.text.secondary
+}
+
+export component GalleryHeading(title: String, description: String) {
+    col(gap: $AppTokens.space.xs) {
+        text(title, skin: GalleryTitleSkin, role: .heading, selectable: false)
+        text(description, skin: GalleryCopySkin, selectable: true)
+    }
+}
