@@ -30,7 +30,7 @@ probe. [AI authoring eval](ai-authoring-eval/README.md)
 | --- | --- | --- |
 | Reload, restricted mounts, and portals | `cargo nextest run -p fret-data --test instance_reload --test phase_a_gpu --test portal_admission` | Exercise reuse of keyed nodes and eligible edits. Test the resource ceiling and one step above it, with exiting branches and other mounts on the surface. Check the prior tree, values, focus, and reservations after a rejected update. |
 | Windowed rows and mixed values | `cargo nextest run -p fret-data --test native_virtual_audit --test consensus` | Move business keys, recycle slots, and reject receipts for stale occupants. Check mixed selection and uniformly null selection. |
-| Semantic projection | `cargo nextest run -p fret-a11y --test live_controls --test virtual_row_pool` | Exercise a controller through independent skins. Check incremental AccessKit updates for live labels and descriptions, including attached tooltip removal. Verify focus and the active descendant after a row slot changes occupant. |
+| Semantic projection | `cargo nextest run -p fret-a11y --test suite` | Exercise a controller through independent skins. Check incremental AccessKit updates for live labels and descriptions, including attached tooltip removal. Verify focus and the active descendant after a row slot changes occupant. |
 | Input diagnostics | `cargo nextest run -p fret-devtools --test why_not` | On the same hit path, exercise scroll containment at an edge and at zero overflow. Inspect the per-axis decision in `RoutingTrace` and the Why-Not Inspector. |
 | Retained heap | `cargo nextest run -p fret-core --test authored_tree_heap` | Check the 10,000-node fixture before and after layout, as well as allocation-free hot style updates and scroll and clip queries. |
 | Themed paint ABI | `cargo nextest run -p fret-render --test paint_payload` | Check the storage-buffer layout, independent payloads for one template under two themes, stable indices, and upload reuse on warmed frames. |
@@ -42,3 +42,5 @@ including `pixel_tests`, `vello_layer`, `pixel_goldens`, and the renderer upload
 atlas, and shader regressions. Inspect the rendered PNGs and diffs and verify the
 heap, allocation, and ABI budgets. Replay the pinned fuzz corpus for regressions
 in parser recovery, sandboxing, or retained state transitions. [CI gates](../.github/workflows/ci.yml) | [Verification layers](architecture.md#retained-state-interaction-and-verification)
+
+Organize new integration tests as submodules inside each crate's existing suite binary (`tests/suite/main.rs`, `tests/skins/main.rs`, `tests/controls/main.rs`, or `tests/waves/main.rs`) and share harness helpers through `common.rs`. Reserve top-level `tests/*.rs` binaries for CI- or doc-pinned `--test <name>` targets, feature-gated suites, and tests that install a global `allocation_counter` allocator so workspace link times stay bounded.

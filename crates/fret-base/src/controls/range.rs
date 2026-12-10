@@ -1767,7 +1767,9 @@ impl Range {
             _ => return None,
         };
         let step = match &self.model {
-            Model::Slider(slider) if matches!(key, PageUp | PageDown) || shift => slider.large_step,
+            Model::Slider(slider) if matches!(key, PageUp | PageDown) || shift => {
+                slider.large_step.max(numeric.step)
+            }
             _ => numeric.step,
         };
         self.adjust(control, target, numeric.value + step * sign)

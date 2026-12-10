@@ -392,6 +392,10 @@ mod native_mime {
 
 #[cfg(any(target_os = "windows", test))]
 mod windows_mime {
+    // A u64 and the MIME name, with room for native allocation padding.
+    const LENGTH_RECORD_MAX: usize =
+        (size_of::<u64>() + 2 * super::MIME_LABEL_MAX + 1).next_power_of_two();
+
     pub(super) fn registration_name(name: &str) -> std::borrow::Cow<'_, str> {
         if name.len() == 52 {
             std::borrow::Cow::Owned(format!("{name}\0"))
@@ -404,6 +408,20 @@ mod windows_mime {
         let mut record = (len as u64).to_le_bytes().to_vec();
         record.extend_from_slice(mime.as_bytes());
         record
+    }
+
+    pub(super) fn read_padding_record<E>(
+        mime: &str,
+        bytes: &mut Vec<u8>,
+        size: Option<std::num::NonZeroUsize>,
+        read: impl FnOnce(&mut Vec<u8>) -> Result<usize, E>,
+    ) -> Result<(), E> {
+        if size.is_some_and(|size| size.get() <= LENGTH_RECORD_MAX) {
+            let mut record = Vec::new();
+            read(&mut record)?;
+            trim_padding(mime, &record, bytes);
+        }
+        Ok(())
     }
 
     pub(super) fn trim_padding(mime: &str, record: &[u8], bytes: &mut Vec<u8>) {
@@ -454,9 +472,12 @@ mod native_mime {
         raw::get_vec(format, &mut bytes).map_err(native_error)?;
         if let Some(length) = register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get()))
         {
-            let mut record = Vec::new();
-            raw::get_vec(length.get(), &mut record).map_err(native_error)?;
-            windows_mime::trim_padding(mime, &record, &mut bytes);
+            windows_mime::read_padding_record(
+                mime,
+                &mut bytes,
+                raw::size(length.get()),
+                |record| raw::get_vec(length.get(), record).map_err(native_error),
+            )?;
         }
         Ok(bytes)
     }
@@ -1172,6 +1193,28 @@ mod tests {
         let mut payload = vec![0x0f, 0, 0, 0];
         windows_mime::trim_padding(&name, &record, &mut payload);
         assert_eq!(payload, [0x0f, 0]);
+    }
+
+    #[test]
+    fn windows_length_record_is_bounded_before_copying_native_bytes() {
+        use std::num::NonZeroUsize;
+
+        let mime = "application/octet-stream";
+        let mut payload = vec![42, 0, 0, 0];
+        for size in [NonZeroUsize::new(513), NonZeroUsize::new(1 << 20), None] {
+            windows_mime::read_padding_record::<()>(mime, &mut payload, size, |_| {
+                panic!("invalid clipboard length metadata must not be read");
+            })
+            .unwrap();
+            assert_eq!(payload, [42, 0, 0, 0]);
+        }
+        windows_mime::read_padding_record(mime, &mut payload, NonZeroUsize::new(512), |out| {
+            *out = windows_mime::length_record(mime, 2);
+            out.resize(512, 0);
+            Ok::<_, ()>(out.len())
+        })
+        .unwrap();
+        assert_eq!(payload, [42, 0]);
     }
 
     #[test]

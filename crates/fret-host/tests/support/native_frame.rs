@@ -1334,6 +1334,9 @@ mod live {
         impl ApplicationHandler for Suite {
             fn can_create_surfaces(&mut self, events: &dyn ActiveEventLoop) {
                 let Some(proxy) = self.0.take() else { return };
+                #[cfg(target_os = "windows")]
+                decorated_window_dock_bounds_start_inside_the_outer_frame(events);
+                confined_scrub_delivers_only_the_captured_mouse_motion(events, &proxy);
                 dropped_dock_frame_keeps_pointer_and_accessibility_routes(events, &proxy);
                 modal_sibling_retires_captured_touch_before_deferred_blur(events, &proxy);
                 Driver::<()>::native_dock_escape(events, &proxy);
@@ -1375,6 +1378,33 @@ mod live {
     // Compile the scenarios on macOS too. AppKit requires an event loop on the process main thread.
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     const _: fn() = native_window_driver_regressions;
+
+    #[cfg(target_os = "windows")]
+    fn decorated_window_dock_bounds_start_inside_the_outer_frame(events: &dyn ActiveEventLoop) {
+        use crate::session::docking::native_dock::{client_bounds, outer_bounds};
+        use winit::{dpi::PhysicalSize, window::WindowAttributes};
+
+        let window = events
+            .create_window(
+                WindowAttributes::default()
+                    .with_visible(false)
+                    .with_decorations(true)
+                    .with_surface_size(PhysicalSize::new(320, 200)),
+            )
+            .unwrap();
+        let client = client_bounds(window.as_ref()).unwrap();
+        let outer = outer_bounds(window.as_ref()).unwrap();
+        assert!(client.x() >= outer.x());
+        assert!(
+            client.y() > outer.y(),
+            "the client origin must include the title bar"
+        );
+        let size = window.surface_size();
+        assert_eq!(
+            [client.width(), client.height()],
+            [f64::from(size.width), f64::from(size.height)]
+        );
+    }
 
     impl<A: HostApp> Driver<A> {
         pub(in crate::session) fn native_test_session(root: HostedSurface) -> HostSession {
@@ -1550,6 +1580,76 @@ mod live {
         );
         tree.set_click_action(root, Some(CLICK));
         HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    fn confined_scrub_delivers_only_the_captured_mouse_motion(
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
+    ) {
+        use crate::session::{ContinuousGrabMode, CursorGrab, LockOwner};
+        use fret_core::input::InputDeviceId;
+        use winit::event::{DeviceEvent, DeviceId};
+
+        let session = Driver::<App>::native_test_session(button());
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.native_test_move(events, [20.0, 20.0]);
+        driver.native_test_button(events, ElementState::Pressed);
+        let press = driver
+            .session
+            .drag
+            .native
+            .primary_press(InputDeviceId::DEFAULT)
+            .unwrap();
+        let window = driver.session.windows.get_mut(&PRIMARY).unwrap();
+        let origin = window.cursor.unwrap();
+        assert_eq!(
+            window.continuous_grab.begin(
+                Some(origin.into()),
+                window.coordinates.pixels.map(f64::from),
+                |mode| mode == CursorGrab::Confine,
+                |_| false,
+            ),
+            ContinuousGrabMode::Confined
+        );
+        window.lock = LockOwner::FretWidget;
+        window.scrub_press = Some(press.id);
+        window.scrub_mapping = Some(window.input_mapping());
+        driver.app.input.clear();
+
+        driver.native_test_move(events, [28.0, 20.0]);
+        driver.route_device_event(
+            events,
+            None,
+            DeviceEvent::PointerMotion { delta: (8.0, 0.0) },
+        );
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::PointerMoved {
+                device_id: Some(DeviceId::from_raw(7)),
+                position: PhysicalPosition::new(origin.x + 80.0, origin.y),
+                primary: true,
+                source: PointerSource::Mouse,
+            },
+        );
+        driver.native_test_move(events, [28.0, 20.0]);
+        driver.native_test_move(events, [24.0, 20.0]);
+        let deltas: Vec<_> = driver
+            .app
+            .input
+            .iter()
+            .filter_map(|(_, event)| {
+                if let InputEvent::PointerMove { delta, .. } = event {
+                    Some(*delta)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(deltas, [[8.0, 0.0], [-4.0, 0.0]]);
+        assert_eq!(driver.session.windows[&PRIMARY].scrub_press, Some(press.id));
+        driver.native_test_button(events, ElementState::Released);
     }
 
     fn modal_sibling_retires_captured_touch_before_deferred_blur(

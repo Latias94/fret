@@ -403,6 +403,82 @@ fn error_message_links_follow_surface_privacy_identity_and_removal() {
     check(&mut bridge, &tree, false);
 }
 
+#[test]
+fn private_editor_tracks_merged_error_message_while_the_target_is_private() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("password".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    let authored = add_box(&mut tree, root);
+    let controlled = add_box(&mut tree, root);
+    let error = add_box(&mut tree, root);
+    set_semantics(
+        &mut tree,
+        editor,
+        SemanticsNode::new(SemanticsRole::TextInput).with(|semantics| {
+            semantics.flags = F::SECRET;
+            semantics.properties_mut().error_message = Some(authored);
+        }),
+    );
+    let mut control = ControlSemantics {
+        role: SemanticsRole::TextInput,
+        ..Default::default()
+    };
+    control.properties_mut().error_message = Some(controlled);
+    tree.set_control_semantics(editor, Some(control));
+    let mut feedback = ControlSemantics::default();
+    feedback.properties_mut().error_message = Some(error);
+    tree.set_control_semantic_feedback(editor, Some(feedback));
+    let set_flags = |tree: &mut UiTree, target, flags| {
+        set_semantics(
+            tree,
+            target,
+            SemanticsNode::default().with(|semantics| semantics.flags = flags),
+        );
+    };
+    set_flags(&mut tree, error, F::SECRET);
+    let mut bridge = active_bridge();
+    let check = |bridge: &mut Accessibility, tree: &UiTree, expected: Option<NodeId>| {
+        let delta = window_update(bridge, tree, root);
+        let password = node(&delta, bridge.published_id(editor).unwrap());
+        assert_eq!(password.role(), Role::PasswordInput);
+        assert_eq!(password.value(), None);
+        assert!(!password.supports_action(Action::ReplaceSelectedText));
+        assert_eq!(
+            password.error_message(),
+            expected.map(|target| bridge.published_id(target).unwrap())
+        );
+    };
+
+    check(&mut bridge, &tree, None);
+    set_flags(&mut tree, error, F::empty());
+    check(&mut bridge, &tree, Some(error));
+    for flags in [F::SECRET, F::HIDDEN, F::AGENT_HIDDEN] {
+        set_flags(&mut tree, error, flags);
+        check(&mut bridge, &tree, None);
+        set_flags(&mut tree, error, F::empty());
+        check(&mut bridge, &tree, Some(error));
+    }
+    tree.set_control_semantic_feedback(editor, None);
+    check(&mut bridge, &tree, Some(controlled));
+    set_flags(&mut tree, controlled, F::SECRET);
+    check(&mut bridge, &tree, None);
+    set_flags(&mut tree, controlled, F::empty());
+    check(&mut bridge, &tree, Some(controlled));
+    tree.set_control_semantics(editor, None);
+    check(&mut bridge, &tree, Some(authored));
+    set_flags(&mut tree, authored, F::SECRET);
+    check(&mut bridge, &tree, None);
+    set_flags(&mut tree, authored, F::empty());
+    check(&mut bridge, &tree, Some(authored));
+}
+
 #[derive(Default)]
 struct Announced(Vec<(String, Live)>);
 

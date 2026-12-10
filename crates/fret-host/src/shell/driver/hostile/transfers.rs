@@ -417,7 +417,9 @@ fn native_mice_keep_independent_transfers_within_and_across_windows() {
         let Some(MouseRoute::Pointer(Some(press))) = mouse.route(window, device, down) else {
             panic!("native mouse press expected");
         };
-        let event = mouse.input_event(window, device, down, mapping).unwrap();
+        let event = mouse
+            .input_event(window, device, down, mapping, Some(press))
+            .unwrap();
         dispatch_stamped_input(
             &mut source,
             &event,
@@ -435,7 +437,7 @@ fn native_mice_keep_independent_transfers_within_and_across_windows() {
             matches!(mouse.route(window, press.device, movement), Some(MouseRoute::Pointer(Some(key))) if key == press)
         );
         let event = mouse
-            .input_event(window, press.device, movement, mapping)
+            .input_event(window, press.device, movement, mapping, Some(press))
             .unwrap();
         dispatch_stamped_input(
             &mut source,

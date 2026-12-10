@@ -210,7 +210,7 @@ struct MountRuntime {
     owned_paths: FxHashSet<PathId>,
     changes: MountChanges,
     watched: FxHashSet<PathId>,
-    watched_rows: FxHashSet<PathId>,
+    watched_rows: RowWatches,
     projected: FxHashSet<PathId>,
     next_projections: FxHashSet<PathId>,
     schema: Option<Box<compat::MountSchema>>,
@@ -354,6 +354,8 @@ struct StoreState {
 }
 
 type RowLists = FxHashMap<SmolStr, FxHashMap<ValueKey, RowFields>>;
+type RowKeyFields = SmallVec<[SmolStr; 1]>;
+pub(crate) type RowWatches = FxHashMap<PathId, RowKeyFields>;
 
 #[derive(Default)]
 struct RowFields {
@@ -370,10 +372,14 @@ struct RowProjection {
     owner: MountToken,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct StagedWrites(FxHashMap<PathId, UiValue>);
 
 impl StagedWrites {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn get(&self, path: PathId) -> Option<&UiValue> {
         self.0.get(&path)
     }
@@ -1119,7 +1125,7 @@ pub struct DataStore {
     mounts: FxHashMap<MountToken, MountRuntime>,
     mount_roots: FxHashMap<(TreeId, NodeId), MountToken>,
     watches: FxHashMap<PathId, FxHashSet<MountToken>>,
-    row_watches: FxHashMap<PathId, FxHashSet<MountToken>>,
+    row_watches: FxHashMap<PathId, FxHashMap<MountToken, RowKeyFields>>,
     dropped_mounts: Arc<DroppedMounts>,
     pub(crate) choreography: crate::patch::choreography::Store,
     pub(crate) bundle_choreography: crate::runtime::mount::choreography::Store,
@@ -1995,7 +2001,15 @@ impl DataStore {
                 .iter()
                 .find(|role| role.profile.0.contains(&path))
             {
-                route.roles.push(role.binding.clone());
+                if !route
+                    .roles
+                    .iter()
+                    .any(|binding| Arc::ptr_eq(binding, &role.binding))
+                {
+                    route.roles.push(role.binding.clone());
+                }
+            } else if let Some(parent) = self.state.projection_parent(path) {
+                pending.push(parent);
             } else if let Some(computed) = self.slot(path).and_then(|slot| slot.computed.as_ref()) {
                 pending.extend(computed.expr.dependencies());
             }
@@ -3373,10 +3387,16 @@ impl DataStore {
                 value = UiValue::List(rows);
                 continue;
             }
-            let rekeyed = self.state.rows[&projection.list]
-                .keys()
-                .any(|field| row_key(row, field) != row_key(&edited, field));
             let list = projection.list;
+            let projected_keys = self.state.rows[&list].keys();
+            let watched_keys = self
+                .row_watches
+                .get(&list)
+                .into_iter()
+                .flat_map(|owners| owners.values().flatten());
+            let rekeyed = projected_keys
+                .chain(watched_keys)
+                .any(|field| row_key(row, field) != row_key(&edited, field));
             let slot = self.state.interner.index(list).expect("live row list");
             let state = &self.state.paths[slot];
             if !state
@@ -3675,9 +3695,22 @@ impl DataStore {
             let Some(mount) = self.mounts.get_mut(&token) else { return; };
             replace_watches(&mut self.watches, token, &mut mount.watched, next);
         };
-        pub(crate) fn watch_rows(&mut self, token: MountToken, next: FxHashSet<PathId>) -> () = {
+        pub(crate) fn watch_rows(&mut self, token: MountToken, next: RowWatches) -> () = {
             let Some(mount) = self.mounts.get_mut(&token) else { return; };
-            replace_watches(&mut self.row_watches, token, &mut mount.watched_rows, next);
+            for &path in mount.watched_rows.keys().filter(|path| !next.contains_key(path)) {
+                if let Some(owners) = self.row_watches.get_mut(&path) {
+                    owners.remove(&token);
+                    if owners.is_empty() {
+                        self.row_watches.remove(&path);
+                    }
+                }
+            }
+            for (&path, fields) in &next {
+                if mount.watched_rows.get(&path) != Some(fields) {
+                    self.row_watches.entry(path).or_default().insert(token, fields.clone());
+                }
+            }
+            mount.watched_rows = next;
         };
         fn notify(&mut self, path: PathId, old: Option<&UiValue>, rows_changed: bool) -> () = {
             if let Some(publication) = &mut self.publication {
@@ -3702,7 +3735,7 @@ impl DataStore {
         fn notify_watches(&mut self, path: PathId, rows_changed: bool, include: impl Fn(MountToken) -> bool) -> () = {
             let ordinary = self.watches.get(&path);
             let rows = self.row_watches.get(&path).filter(|_| rows_changed);
-            for token in ordinary.into_iter().chain(rows).flatten() {
+            for token in ordinary.into_iter().flatten().chain(rows.into_iter().flat_map(|owners| owners.keys())) {
                 if include(*token) && let Some(mount) = self.mounts.get_mut(token) { mount.changes.structural_dirty = true; }
             }
         };
@@ -4123,13 +4156,7 @@ impl DataStore {
     }
 
     pub(crate) fn has_staged_structural_changes(&self, owner: MountToken) -> bool {
-        let watched = |path| {
-            [&self.watches, &self.row_watches].iter().any(|watches| {
-                watches
-                    .get(&path)
-                    .is_some_and(|owners| owners.contains(&owner))
-            })
-        };
+        let watched = |path| self.mount_watches_path(owner, path);
         self.staged_paths_since(0).any(watched)
             || self.journal.as_ref().is_some_and(|journal| {
                 journal.touched.iter().any(|(&path, (before, old))| {
@@ -4154,10 +4181,16 @@ impl DataStore {
                 })
         };
         let affected = self.staged_paths_since(0).find_map(|path| {
-            [&self.watches, &self.row_watches]
+            self.watches
+                .get(&path)
                 .into_iter()
-                .filter_map(|watches| watches.get(&path))
                 .flatten()
+                .chain(
+                    self.row_watches
+                        .get(&path)
+                        .into_iter()
+                        .flat_map(|owners| owners.keys()),
+                )
                 .copied()
                 .find(|&owner| missing(owner))
                 .or_else(|| {
@@ -4207,13 +4240,7 @@ impl DataStore {
         owner: MountToken,
         path: PathId,
     ) -> bool {
-        self.watches
-            .get(&path)
-            .is_some_and(|owners| owners.contains(&owner))
-            || self
-                .row_watches
-                .get(&path)
-                .is_some_and(|owners| owners.contains(&owner))
+        self.mount_watches_path(owner, path)
             || self
                 .trees
                 .get(&tree)
@@ -4230,6 +4257,16 @@ impl DataStore {
                         .chain(readers.selectors.values().flatten())
                         .any(|&(id, _)| subs.bindings[id].owner == owner)
                 })
+    }
+
+    fn mount_watches_path(&self, owner: MountToken, path: PathId) -> bool {
+        self.watches
+            .get(&path)
+            .is_some_and(|owners| owners.contains(&owner))
+            || self
+                .row_watches
+                .get(&path)
+                .is_some_and(|owners| owners.contains_key(&owner))
     }
 
     pub(crate) fn replace_owned_bindings<E: Into<BindingExpr>>(
@@ -5151,7 +5188,7 @@ impl DataStore {
                 owned_paths: FxHashSet::default(),
                 changes: MountChanges::default(),
                 watched: FxHashSet::default(),
-                watched_rows: FxHashSet::default(),
+                watched_rows: RowWatches::default(),
                 projected: FxHashSet::default(),
                 next_projections: FxHashSet::default(),
                 schema: None,
@@ -5275,7 +5312,7 @@ impl DataStore {
 
     pub(crate) fn remove_mount(&mut self, token: MountToken) -> Option<MountChanges> {
         self.watch(token, FxHashSet::default());
-        self.watch_rows(token, FxHashSet::default());
+        self.watch_rows(token, RowWatches::default());
         let mount = self.mounts.remove(&token)?;
         self.mount_roots.remove(&(mount.tree, mount.root));
         self.choreography.remove(mount.tree, token);

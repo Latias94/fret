@@ -1309,6 +1309,27 @@ impl UiTree {
         None
     }
 
+    /// Returns the merged error-message target for retained dependency tracking, before
+    /// privacy and visibility filtering. Resolve exported relations through [`Self::semantic_node`].
+    pub fn semantic_error_message_target(&self, id: NodeId) -> Option<NodeId> {
+        let feedback = self
+            .control_semantic_feedback
+            .get(id)
+            .and_then(|node| node.properties.as_deref());
+        let control = self
+            .control_semantics
+            .get(id)
+            .and_then(|node| node.properties.as_deref());
+        let authored = self
+            .authored_semantics(id)
+            .and_then(|node| node.properties.as_deref());
+        // Feedback overlays primary control semantics, which overlay authored properties.
+        [feedback, control, authored]
+            .into_iter()
+            .flatten()
+            .find_map(|properties| properties.error_message)
+    }
+
     /// Resolves native semantics and redacts private content before it leaves the retained tree.
     pub fn semantic_node(&self, id: NodeId) -> Option<SemanticsNode> {
         self.resolve_semantic_node(id, self.semantic_flags(id), || {

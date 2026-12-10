@@ -1637,6 +1637,104 @@ fn virtual_cell_paging_reveals_the_same_column_and_extends_from_the_shift_anchor
 }
 
 #[test]
+fn shift_ranges_skip_recycled_disabled_rows_and_cells_until_enabled() {
+    for select_cells in [false, true] {
+        let mut ui = Fixture::new();
+        let surface = ui.mounted.root();
+        let table = ui.tables.get_mut(ui.id).unwrap();
+        table
+            .table
+            .set_rows(["a", "b", "c", "d"].map(Row::new).into())
+            .unwrap();
+        table
+            .table
+            .set_columns(vec![ColumnDef::new("value", 40.0)])
+            .unwrap();
+        table
+            .table
+            .set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+        assert!(table.table.set_row_height(20.0));
+        let show = |tree: &mut UiTree, table: &mut MountedTable, offset, height| {
+            let window = table.table.window(WindowRequest {
+                viewport: [40.0, height],
+                scroll: [0.0, offset],
+                overscan: [0, 0],
+                ..Default::default()
+            });
+            table
+                .reconcile_nodes(tree, &window, |tree, change| {
+                    if let TableNodeChange::Row(PoolChange::Bind { node, .. })
+                    | TableNodeChange::Cell(PoolChange::Bind { node, .. }) = change
+                    {
+                        tree.set_pseudo_state(node, PseudoState::DISABLED, false);
+                    }
+                })
+                .unwrap();
+            layout_and_settle(tree, table);
+            window
+        };
+        let target = |table: &MountedTable, key| {
+            if select_cells {
+                table.cell_node(&cell(key, "value"))
+            } else {
+                table.row_node(&row(key))
+            }
+        };
+        let skipped_head = if select_cells { "d" } else { "c" };
+        for (disabled, head) in [(true, skipped_head), (false, "b")] {
+            show(&mut ui.tree, table, 20.0, 40.0);
+            ui.tree.set_pseudo_state(
+                table.row_node(&row("b")).unwrap(),
+                PseudoState::DISABLED,
+                disabled,
+            );
+            ui.tree.set_pseudo_state(
+                table.cell_node(&cell("c", "value")).unwrap(),
+                PseudoState::DISABLED,
+                disabled,
+            );
+            for key in [KeyCode::PageDown, KeyCode::Arrow(NavDirection::Down)] {
+                let window = show(&mut ui.tree, table, 0.0, 20.0);
+                assert!(table.row_node(&row("b")).is_none());
+                assert!(table.cell_node(&cell("c", "value")).is_none());
+                table.table.clear_selection();
+                assert!(ui.tree.set_focus_in(surface, target(table, "a").unwrap()));
+                assert!(table.handle_row_key(
+                    &mut ui.tree,
+                    &window,
+                    &InputEvent::KeyDown {
+                        stroke: KeyStroke::logical(
+                            key,
+                            Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            },
+                        ),
+                        repeat: false,
+                    },
+                ));
+
+                let mut selected: Vec<_> = if select_cells {
+                    table.table.selected_cells().map(|(row, _)| row).collect()
+                } else {
+                    table
+                        .table
+                        .row_selection()
+                        .iter()
+                        .map(|row| row.as_str())
+                        .collect()
+                };
+                selected.sort_unstable();
+                assert_eq!(selected, ["a", head]);
+                let [_, offset] = table.take_scroll_offsets_in(&ui.tree).unwrap();
+                show(&mut ui.tree, table, offset, 20.0);
+                assert_eq!(ui.tree.focused(), Some(target(table, head).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
 fn passive_cell_recycling_rebinds_active_descendant_and_recovers_both_axes() {
     let mut ui = Fixture::new();
     let surface = ui.mounted.root();

@@ -39,12 +39,23 @@ export component DateTimePicker(
             }
         }
         if view.invalid && view.error != null {
-            text(
-                view.error ?? "",
-                color: $AppTokens.status.danger_ink,
-                role: .alert,
-                selectable: true,
-            ) as export part date_error: Skin<Paint, Typography>
+            if view.date.invalid {
+                text(
+                    view.error ?? "",
+                    color: $AppTokens.status.danger_ink,
+                    role: .alert,
+                    aria_live: .polite,
+                    selectable: true,
+                ) as export part date_error: Skin<Paint, Typography>
+            } else {
+                text(
+                    view.error ?? "",
+                    color: $AppTokens.status.danger_ink,
+                    role: .alert,
+                    aria_live: .polite,
+                    selectable: true,
+                ) as export part time_error: Skin<Paint, Typography>
+            }
         }
         CalendarBody(view: view.calendar, w: clamp(0dp, 100%, 352px)) {
             export part grid = grid

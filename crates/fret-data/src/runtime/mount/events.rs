@@ -145,6 +145,7 @@ pub(crate) struct BundleEventRoute {
     frame: usize,
     handler: usize,
     signature: Option<Vec<(Option<SmolStr>, u16)>>,
+    readbacks: Arc<BTreeMap<SmolStr, (usize, u32)>>,
 }
 
 pub(super) struct Site {
@@ -193,7 +194,10 @@ impl MountedBundle {
         let bus = self.bundle.host_bus().ok_or(rom::INVALID)?;
         let mut sites = BTreeMap::<
             NodeId,
-            Vec<(EventKind, usize, usize, Option<Vec<(Option<SmolStr>, u16)>>)>,
+            (
+                usize,
+                Vec<(EventKind, usize, usize, Option<Vec<(Option<SmolStr>, u16)>>)>,
+            ),
         >::new();
         for &Site {
             node,
@@ -203,7 +207,9 @@ impl MountedBundle {
         } in &self.event_sites
         {
             let owner = &self.rom.owners[&self.instances[frame].owner];
-            let handlers = sites.entry(self.nodes[node].node).or_default();
+            let (_, handlers) = sites
+                .entry(self.nodes[node].node)
+                .or_insert_with(|| (node, Vec::new()));
             for (handler, record) in owner
                 .children(body)
                 .filter(|(_, record)| record.tag == rom::ON)
@@ -285,7 +291,7 @@ impl MountedBundle {
                 }
             }
         }
-        let has_handlers = sites.values().any(|handlers| !handlers.is_empty());
+        let has_handlers = sites.values().any(|(_, handlers)| !handlers.is_empty());
         let mut image = Image {
             bundle: self.bundle.clone(),
             rom: self.rom.clone(),
@@ -335,7 +341,22 @@ impl MountedBundle {
         }
         let image = Arc::new(image);
         let lifetime = Arc::new(());
-        for (node, handlers) in sites {
+        for (node, (retained_index, handlers)) in sites {
+            let readbacks = Arc::new(
+                self.nodes[retained_index]
+                    .props
+                    .iter()
+                    .filter(|prop| {
+                        prop.guards.is_empty()
+                            && prop.directive.is_none()
+                            && prop.binding.taint == TAINT_PUBLIC
+                    })
+                    .filter_map(|prop| {
+                        let name = self.bundle.string(prop.binding.name)?;
+                        Some((SmolStr::new(name), (prop.instance, prop.binding.dag)))
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            );
             let routes = handlers
                 .into_iter()
                 .map(|(kind, frame, handler, signature)| BundleEventRoute {
@@ -344,6 +365,7 @@ impl MountedBundle {
                     frame,
                     handler,
                     signature,
+                    readbacks: readbacks.clone(),
                 });
             store.install_bundle_events(tree, node, token, &lifetime, routes);
         }
@@ -553,6 +575,48 @@ impl BundleEventRoute {
             .iter()
             .all(|action| tree.accepts_action(action))
             .then_some((script.locals, script.actions))
+    }
+
+    pub(crate) fn changes_request_readback(
+        &self,
+        store: &DataStore,
+        staged: &StagedWrites,
+        event: &AuthoredEvent,
+        prop: &str,
+    ) -> bool {
+        if staged.is_empty() {
+            return false;
+        }
+        let Some(&(frame, dag)) = self.readbacks.get(prop) else {
+            return false;
+        };
+        let frames = self
+            .image
+            .frames
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let globals = self
+            .image
+            .globals
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut before_script = Script {
+            image: &self.image,
+            frames: &frames,
+            globals: &globals,
+            store,
+            event,
+            scratch: UiTree::new(),
+            remaining: MAX_OPERATIONS,
+            captures: Values::new(),
+            locals: StagedWrites::default(),
+            host_writes: StagedWrites::default(),
+            actions: SmallVec::new(),
+        };
+        let before = before_script.eval(frame, dag);
+        before_script.locals = staged.clone();
+        let after = before_script.eval(frame, dag);
+        matches!((before, after), (Some(before), Some(after)) if before != after)
     }
 }
 

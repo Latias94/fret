@@ -1527,7 +1527,18 @@ impl DataStore {
             Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
             None => live,
         };
+        let edit = event.edit_proposal();
         if !current || !event.input_is_current(tree) {
+            if let Some(edit) = edit.filter(|edit| edit.phase == EditPhase::Commit) {
+                staged.push_settlement(
+                    EditSettlement {
+                        tx: edit.tx,
+                        occupant: event.source_occupant(),
+                        outcome: SettlementOutcome::Retired,
+                    },
+                    None,
+                );
+            }
             return;
         }
         if let Some(EditReceiptDependency { occupant, tx }) = event.edit_dependency() {
@@ -1545,12 +1556,12 @@ impl DataStore {
             }
         }
         let mount = routes.mount;
-        let edit = event.edit_proposal();
-        let prepared = if let Some((_, route)) = routes
+        let bundle_route = routes
             .bundle_routes
             .iter()
             .find(|(id, _)| *id == event.handler)
-        {
+            .map(|(_, route)| Arc::clone(route));
+        let prepared = if let Some(route) = &bundle_route {
             route
                 .prepare(tree, self, event)
                 .map(|(locals, actions)| Prepared {
@@ -1598,12 +1609,16 @@ impl DataStore {
                 let changed_readback =
                     edit.and_then(|edit| edit.readback_prop)
                         .is_some_and(|prop| {
-                            self.changes_request_readback(
-                                &prepared.locals,
-                                event.source,
-                                prop,
-                                (mount, tree, event.seat, event.surface.root),
-                            )
+                            if let Some(route) = &bundle_route {
+                                route.changes_request_readback(self, &prepared.locals, event, prop)
+                            } else {
+                                self.changes_request_readback(
+                                    &prepared.locals,
+                                    event.source,
+                                    prop,
+                                    (mount, tree, event.seat, event.surface.root),
+                                )
+                            }
                         });
                 readback = self
                     .publish_staged_write_revisions(prepared.locals)

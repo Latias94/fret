@@ -61,6 +61,13 @@ impl ContinuousGrab {
         matches!(self.mode, ContinuousGrabMode::Warp { .. })
     }
 
+    pub(crate) fn uses_cursor_motion(&self) -> bool {
+        matches!(
+            self.mode,
+            ContinuousGrabMode::Warp { .. } | ContinuousGrabMode::Confined
+        )
+    }
+
     /// Captured physical cursor origin to restore on release, Escape, or blur.
     pub fn origin(&self) -> Option<[f64; 2]> {
         self.origin
@@ -130,10 +137,10 @@ impl ContinuousGrab {
         delta.iter().all(|v| v.is_finite()).then_some(delta)
     }
 
-    /// Processes a physical `CursorMoved` sample in `Warp` mode.
+    /// Processes a physical `CursorMoved` sample in `Warp` or `Confined` mode.
     ///
     /// Suppresses synthetic warp echoes, computes the incremental physical delta,
-    /// and re-centers the cursor when approaching a surface edge.
+    /// and re-centers the cursor when approaching a surface edge in `Warp` mode.
     pub fn on_cursor_moved(
         &mut self,
         position: [f64; 2],
@@ -141,6 +148,12 @@ impl ContinuousGrab {
     ) -> Option<[f64; 2]> {
         if !position.iter().all(|v| v.is_finite()) {
             return None;
+        }
+        if self.mode == ContinuousGrabMode::Confined {
+            let previous = self.last_cursor.replace(position)?;
+            let delta = [position[0] - previous[0], position[1] - previous[1]];
+            return (delta != [0.0; 2] && delta.iter().all(|axis| axis.is_finite()))
+                .then_some(delta);
         }
         let ContinuousGrabMode::Warp {
             anchor,

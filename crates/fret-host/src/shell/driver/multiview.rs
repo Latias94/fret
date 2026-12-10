@@ -541,25 +541,6 @@ impl<A: HostApp> Driver<A> {
 }
 
 impl HostSession {
-    pub(super) fn dock_desktop_point(&self) -> Option<[f32; 2]> {
-        let id = HostWindowId::PRIMARY;
-        let cursor = desktop_cursor(self, id)?;
-        let window = self.windows.get(&id)?;
-        let client = client_bounds(
-            window.window.as_ref(),
-            outer_bounds(window.window.as_ref())?,
-        )?;
-        let scale = if cfg!(target_os = "macos") {
-            window.window.scale_factor()
-        } else {
-            1.0
-        };
-        Some(window.input_mapping().logical_point([
-            ((cursor.x() - client.x()) * scale) as f32,
-            ((cursor.y() - client.y()) * scale) as f32,
-        ]))
-    }
-
     pub(super) fn record_dock_window_placement(&mut self, id: HostWindowId) {
         let Some(dock) = &mut self.dock else { return };
         let Some(binding) = dock
@@ -618,7 +599,7 @@ impl HostSession {
         let dock = self.dock.as_ref()?;
         let presentation = dock.presented.as_ref()?;
         let outer = outer_bounds(window.window.as_ref())?;
-        let client = client_bounds(window.window.as_ref(), outer)?;
+        let client = client_bounds(window.window.as_ref())?;
         let size = presentation.mapping.logical_size();
         let logical = LogicalRect::new(0.0, 0.0, size[0].into(), size[1].into()).ok()?;
         let hit = native_drop_target(self, id);

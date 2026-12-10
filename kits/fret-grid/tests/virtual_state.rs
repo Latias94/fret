@@ -206,6 +206,48 @@ fn shift_range_uses_live_disabled_state_and_reanchors_in_presentation_order() {
 }
 
 #[test]
+fn shift_range_skips_a_disabled_recycled_cell_until_it_is_enabled() {
+    let (mut tree, surface, owner) = tree_with_owner();
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![20.0; 3],
+        column_widths: vec![20.0],
+    })
+    .unwrap();
+    grid.set_viewport([20.0; 2]).unwrap();
+    grid.set_options(GridOptions {
+        overscan: 0,
+        ..Default::default()
+    });
+    for (row, key) in ["a", "b", "c"].into_iter().enumerate() {
+        grid.insert_cell(Cell::new(row, 0), item(key)).unwrap();
+    }
+    let show = |grid: &mut Grid, tree: &mut UiTree, offset| {
+        grid.scroll_to([0.0, offset]);
+        grid.sync_nodes(tree, owner, &[], |tree, change| {
+            if let PoolChange::Bind { node, .. } = change {
+                tree.set_pseudo_state(node, PseudoState::DISABLED, false);
+            }
+        })
+        .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([20.0; 2])));
+    };
+    let middle = GridSlot::Item("b".into());
+    for (disabled, head, selected) in [(true, "c", ["a", "c"]), (false, "b", ["a", "b"])] {
+        show(&mut grid, &mut tree, 20.0);
+        tree.set_pseudo_state(grid.node(&middle).unwrap(), PseudoState::DISABLED, disabled);
+        for key in [KeyCode::PageDown, KeyCode::Arrow(NavDirection::Down)] {
+            show(&mut grid, &mut tree, 0.0);
+            assert!(grid.node(&middle).is_none());
+            assert!(tree.set_focus_in(surface, owner));
+            assert!(grid.select_item(&"a".into(), Modifiers::default()));
+            press(&mut grid, &mut tree, surface, owner, key, shift());
+            assert_selected(&grid, &selected);
+            assert_cursor(&grid, &tree, owner, head);
+        }
+    }
+}
+
+#[test]
 fn tab_edges_pages_and_space_use_the_logical_matrix() {
     let (mut grid, mut tree, surface, owner) = fixture();
     for (row, column, key) in [

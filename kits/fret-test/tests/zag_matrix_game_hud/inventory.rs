@@ -3,10 +3,11 @@
 use fret_a11y::accesskit::{Action, Role};
 use fret_base::RowKey;
 use fret_core::semantics::SemanticsRole;
-use fret_core::{TransactionSink, layout::Direction};
+use fret_core::{CursorIcon, TransactionSink, layout::Direction};
 use fret_game::inventory::{
     GridCell, InventoryGrid, InventoryMove, InventoryPlaceError, InventoryPlacement,
 };
+use fret_render::BorderStyle;
 
 use super::{
     AccessKitFrame, ActionResult, DOWN, FretTester, KeyCode, NavDirection, NodeId, P1, P2,
@@ -208,6 +209,177 @@ fn recycled_source_retires_its_accesskit_identity_and_cannot_be_dropped() {
     take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
     assert_eq!(picked(&ui, controller), None);
     silent(&mut ui);
+}
+
+const OFFICIAL_PREVIEW: &str = r#"@fret(1)
+import { InventoryTransfer, TransferSlotItem } from "@fret-ui/hud/inventory_transfer.fret"
+extern slots: List<TransferSlotItem>
+extern enabled: Bool
+extern preview_blocked: Bool
+extern drop_blocked: Bool
+action picked(RowKey)
+action previewed(Object)
+action moved(Object)
+action cancelled(RowKey)
+template Scene {
+    col { width: 100%; height: 100%; padding: 12px; gap: 12px; align-items: "start"
+        InventoryTransfer(slots: slots, label: "Inventory transfer", wrap: false, enabled: enabled,
+            preview_rejected: preview_blocked, drop_rejected: drop_blocked) {
+            on pickup(id) => emit picked(id)
+            on preview(proposal) => emit previewed(proposal)
+            on transfer(move) => emit moved(move)
+            on cancel(id) => emit cancelled(id)
+        }
+        button("Done") { key: "done"; height: 28px }
+    }
+}
+"#;
+
+fn inventory_with_preview() -> FretTester {
+    mount(
+        OFFICIAL_PREVIEW,
+        store([
+            ("slots", slots(true)),
+            ("enabled", true.into()),
+            ("preview_blocked", false.into()),
+            ("drop_blocked", false.into()),
+        ]),
+        SIZE,
+        Default::default(),
+    )
+}
+
+#[test]
+fn official_inventory_hot_disable_cancels_the_pick_and_blocks_slot_input() {
+    let mut ui = inventory_with_preview();
+    let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+    let target = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+    let root = labelled(&ui, "Inventory transfer");
+    let [from, to] = [source, target].map(|node| center(&ui, node));
+    assert!(
+        AccessKitFrame::new(&ui)
+            .node(source)
+            .supports_action(Action::Click)
+    );
+    ui.dispatch(DOWN.at(PointerId::Mouse, from));
+    take_trigger(&mut ui, "picked", P1, Some(UiValue::I64(7)));
+    assert_eq!(picked(&ui, root), Some(&RowKey::Int(7)));
+
+    set(&mut ui, "enabled", false);
+    present(&mut ui);
+    take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+    assert_eq!(picked(&ui, root), None);
+    assert_eq!(ui.tree.pointer_capture(PointerId::Mouse), None);
+    let access = AccessKitFrame::new(&ui);
+    for slot in [source, target] {
+        let semantic = access.node(slot);
+        assert_eq!(semantic.role(), Role::Button);
+        assert!(semantic.is_disabled());
+        assert!(!semantic.supports_action(Action::Click));
+        assert_eq!(
+            access.request(&mut ui, slot, Action::Click),
+            ActionResult::Ignored
+        );
+        assert_eq!(ui.tree.state_attr(slot, "data-picked"), None);
+        let style = ui.tree.style(slot).unwrap();
+        assert!(style.border_width > 0.0);
+        assert_eq!(style.decoration.unwrap().border_style, BorderStyle::Dashed);
+    }
+    ui.dispatch(UP.at(PointerId::Mouse, to));
+    ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, to));
+    assert_eq!(ui.tree.cursor_icon(PointerId::Mouse), CursorIcon::Default);
+    ui.dispatch(DOWN.at(PointerId::Mouse, to));
+    ui.dispatch(UP.at(PointerId::Mouse, to));
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(node(&ui, "done")));
+    key(&mut ui, KeyCode::Enter);
+    assert_eq!(picked(&ui, root), None);
+    silent(&mut ui);
+}
+
+#[test]
+fn official_rtl_inventory_rejection_marks_the_target_and_retries_by_pointer_and_keyboard() {
+    for (pointer, veto, attr) in [
+        (true, "preview_blocked", "data-preview-rejected"),
+        (false, "preview_blocked", "data-preview-rejected"),
+        (true, "drop_blocked", "data-drop-rejected"),
+        (false, "drop_blocked", "data-drop-rejected"),
+    ] {
+        let mut ui = inventory_with_preview();
+        ui.store.set_system_locale(Some("ar"), Direction::Rtl);
+        present(&mut ui);
+        let source = labelled_role(&ui, "Number slot", SemanticsRole::Button);
+        let target = labelled_role(&ui, "Text slot", SemanticsRole::Button);
+        let root = labelled(&ui, "Inventory transfer");
+        let [from, to] = [source, target].map(|node| center(&ui, node));
+        assert!(to[0] < from[0]);
+        let begin = |ui: &mut FretTester| {
+            if pointer {
+                ui.dispatch(DOWN.at(PointerId::Mouse, from));
+            } else {
+                assert_eq!(ui.tree.focused(), Some(source));
+                key(ui, KeyCode::Space);
+            }
+            take_trigger(ui, "picked", P1, Some(UiValue::I64(7)));
+            if pointer {
+                ui.dispatch(PointerPhase::Move([to[0] - from[0], 0.0]).at(PointerId::Mouse, to));
+            } else {
+                key(ui, KeyCode::Arrow(NavDirection::Left));
+            }
+            take_trigger(ui, "previewed", P1, transfer(UiValue::I64(7), "7".into()));
+            present(ui);
+            assert_eq!(ui.tree.state_attr(target, "data-drop-target"), Some("true"));
+        };
+        let finish = |ui: &mut FretTester| {
+            if pointer {
+                ui.dispatch(UP.at(PointerId::Mouse, to));
+            } else {
+                key(ui, KeyCode::Enter);
+            }
+            present(ui);
+        };
+        focus(&mut ui, P1, source);
+        begin(&mut ui);
+        let target_color = ui.tree.style(target).unwrap().border_color;
+        set(&mut ui, veto, true);
+        present(&mut ui);
+        assert_eq!(ui.tree.state_attr(source, attr), None);
+        assert_eq!(ui.tree.state_attr(target, attr), Some("true"));
+        assert_eq!(ui.tree.state_attr(target, "data-drop-target"), None);
+        let rejected = ui.tree.style(target).unwrap();
+        assert!(rejected.border_width > 0.0);
+        assert_ne!(rejected.border_color, target_color);
+        assert_eq!(
+            rejected.decoration.unwrap().border_style,
+            BorderStyle::Dashed
+        );
+        silent(&mut ui);
+        finish(&mut ui);
+        take_trigger(&mut ui, "cancelled", P1, Some(UiValue::I64(7)));
+        assert_eq!(picked(&ui, root), None);
+        assert_eq!(ui.tree.state_attr(target, attr), None);
+        assert_eq!(
+            ui.tree.focused(),
+            Some(if pointer { source } else { target })
+        );
+        if pointer {
+            key(&mut ui, KeyCode::Arrow(NavDirection::Left));
+        }
+        assert_eq!(ui.tree.focused(), Some(target));
+        key(&mut ui, KeyCode::Arrow(NavDirection::Right));
+        assert_eq!(ui.tree.focused(), Some(source));
+        silent(&mut ui);
+
+        set(&mut ui, veto, false);
+        present(&mut ui);
+        begin(&mut ui);
+        assert_eq!(ui.tree.state_attr(target, attr), None);
+        finish(&mut ui);
+        take_trigger(&mut ui, "moved", P1, transfer(UiValue::I64(7), "7".into()));
+        assert_eq!(picked(&ui, root), None);
+        assert_eq!(ui.tree.state_attr(target, "data-drop-target"), None);
+        silent(&mut ui);
+    }
 }
 
 const REJECTION: &str = r#"@fret(1)

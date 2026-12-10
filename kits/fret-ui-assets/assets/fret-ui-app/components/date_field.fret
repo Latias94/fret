@@ -44,7 +44,7 @@ export template DateField {
         text(label) { class: "app-field-label"; selectable: false }
         DateSegments(view: view)
         if (view.invalid && view.error != null) {
-            text(view.error ?? "") {
+            text(view.error ?? "") @part(error) {
                 class: "app-date-field-error"
                 aria-live: "polite"
                 selectable: true

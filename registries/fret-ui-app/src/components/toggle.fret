@@ -11,6 +11,12 @@ fn button_size(size: ToggleSize) -> ButtonSize {
     match size { .Xs => .Xs, .Sm => .Sm, .Md => .Md, .Lg => .Lg, .Xl => .Xl, .Icon => .Icon }
 }
 
+skin ToggleCheckedDisabledSkin {
+    when .checked && .disabled {
+        outline: { width: 2px, offset: -2px, color: $AppTokens.border.strong }
+    }
+}
+
 export component Toggle(
     inout checked: Bool = false,
     label: String = "Toggle",
@@ -22,7 +28,7 @@ export component Toggle(
     event change(Bool)
     row(
         w: .fit,
-        skin: [AppControl, ButtonSizeSkin(size: button_size(size))],
+        skin: [AppControl, ButtonSizeSkin(size: button_size(size)), ToggleCheckedDisabledSkin],
         ...root,
         value <=>? checked,
         disabled: disabled,

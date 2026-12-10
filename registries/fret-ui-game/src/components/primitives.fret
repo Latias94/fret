@@ -34,6 +34,7 @@ export skin HudActionSkin {
     bg: $GameTokens.band
     border: { width: $GameTokens.outline_width, color: $GameTokens.outline }
     radius: $GameTokens.radius / 2
+    cursor: .pointer
     @transition(prop: .bg, duration: 80ms, curve: .ease_out)
     @transition(prop: .border_color, duration: 80ms, curve: .ease_out)
     when .hover && !.disabled && !.selected { border_color: $GameTokens.ink }
@@ -42,7 +43,10 @@ export skin HudActionSkin {
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .selected { border_color: $GameTokens.accent }
-    when .disabled { opacity: $GameTokens.disabled_opacity }
+    when .disabled {
+        opacity: $GameTokens.disabled_opacity
+        cursor: .auto
+    }
 }
 
 export component HudButton(

@@ -37,7 +37,7 @@ use crate::motion;
 use crate::motion::Effect;
 use crate::sandbox::{Checked, Sandbox, SandboxLimit, SandboxLimits};
 use crate::schema::{PropSchema, PropType, edge_targets};
-use crate::store::{BindingExpr, Computed, DataStore, Definitions, Extern, LocalKind};
+use crate::store::{BindingExpr, Computed, DataStore, Definitions, Extern, LocalKind, RowWatches};
 use crate::value::{
     MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind, is_system_token,
     row_field, row_key, token_path,
@@ -1166,7 +1166,7 @@ pub(super) struct Expansion<'a> {
     surface: (TreeId, NodeId),
     pub(super) themes: &'a [SmolStr],
     pub(super) watched: FxHashSet<PathId>,
-    pub(super) watched_rows: FxHashSet<PathId>,
+    pub(super) watched_rows: RowWatches,
     pub(super) scoped_tokens: FxHashSet<PathId>,
     pub(super) theme_tokens: ThemeTokens,
     pub(super) visits: usize,
@@ -2918,7 +2918,10 @@ impl<'program> Expansion<'program> {
         let input_expr = self.bind(caller, input)?;
         let direct = input_expr.direct_path();
         if let Some(list) = direct {
-            self.watched_rows.insert(list);
+            let keys = self.watched_rows.entry(list).or_default();
+            if !keys.iter().any(|field| field == key) {
+                keys.push(key.into());
+            }
         } else {
             self.watched.extend(input_expr.dependencies());
         }
@@ -4044,7 +4047,7 @@ impl<'a> Expansion<'a> {
             themes,
             surface,
             watched: FxHashSet::default(),
-            watched_rows: FxHashSet::default(),
+            watched_rows: RowWatches::default(),
             scoped_tokens: FxHashSet::default(),
             theme_tokens: ThemeTokens::default(),
             visits: 0,

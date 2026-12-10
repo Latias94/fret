@@ -116,9 +116,8 @@ impl DataStore {
             && !self.state.is_redacted(*path)
             && self.state.projection_parent(*path).is_none()
             && self.path_dependents(*path).next().is_none()
-            && [&self.watches, &self.row_watches]
-                .into_iter()
-                .all(|watches| watches.get(path).is_none_or(FxHashSet::is_empty))
+            && !self.watches.contains_key(path)
+            && !self.row_watches.contains_key(path)
             && self.trees.values().all(|tree| {
                 tree.subs.paths.get(path).is_none_or(|readers| {
                     readers.selectors.is_empty()
