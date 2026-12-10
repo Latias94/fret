@@ -475,68 +475,134 @@ fn middle_click_closes_tab_respecting_close_policy_and_draining_effects() {
     let mut titles = TabTextNodes::new();
     let mut text = TextLayoutCache::new();
 
-    // Middle-click a tab with ClosePolicy::Disabled -> Vetoed, tab stays open.
     let solved = solve(&dock, &mut chrome, &mut titles, &mut text, 640.0);
-    let disabled_tab = solved
-        .tabs()
-        .iter()
-        .find(|t| t.item == Some(ItemId::new(2)))
-        .copied()
-        .unwrap();
-    let (route, outcome) = input
-        .pointer_down(
-            &mut dock,
-            &mut chrome,
-            &solved,
-            LogicalPoint::new(
-                f64::from(disabled_tab.bounds.x + disabled_tab.bounds.width * 0.5),
-                f64::from(disabled_tab.bounds.y + disabled_tab.bounds.height * 0.5),
+    let mut click = |id| {
+        let point = tab_center(&solved, id);
+        let (route, press) = input
+            .pointer_down(
+                &mut dock,
+                &mut chrome,
+                &solved,
+                point,
+                PointerButton::Middle,
+                CLEAR,
+                &DefaultMetrics,
             )
-            .unwrap(),
-            PointerButton::Middle,
-            CLEAR,
-            &DefaultMetrics,
-        )
-        .unwrap();
-    assert_eq!(route, PointerRoute::Dock);
+            .unwrap();
+        assert_eq!(route, PointerRoute::Dock);
+        assert_eq!(press.close_outcome, None);
+        assert!(!press.repaint);
+        assert!(dock.item_location(id).is_some());
+        input
+            .pointer_up(
+                &mut dock,
+                &mut chrome,
+                &solved,
+                point,
+                PointerButton::Middle,
+                &DefaultMetrics,
+            )
+            .unwrap()
+    };
+    let outcome = click(ItemId::new(2));
     assert_eq!(outcome.close_outcome, Some(CloseOutcome::Vetoed));
     assert!(!outcome.repaint);
-    assert!(dock.item_location(ItemId::new(2)).is_some());
-
-    // Middle-click a closable active tab -> closes immediately and drains FocusItem/effects outbox.
-    let closable_tab = solved
-        .tabs()
-        .iter()
-        .find(|t| t.item == Some(ItemId::new(1)))
-        .copied()
-        .unwrap();
-    let (route, outcome) = input
-        .pointer_down(
-            &mut dock,
-            &mut chrome,
-            &solved,
-            LogicalPoint::new(
-                f64::from(closable_tab.bounds.x + closable_tab.bounds.width * 0.5),
-                f64::from(closable_tab.bounds.y + closable_tab.bounds.height * 0.5),
-            )
-            .unwrap(),
-            PointerButton::Middle,
-            CLEAR,
-            &DefaultMetrics,
-        )
-        .unwrap();
-    assert_eq!(route, PointerRoute::Dock);
+    let outcome = click(ItemId::new(1));
     assert!(matches!(
         outcome.close_outcome,
         Some(CloseOutcome::Closed { .. })
     ));
     assert!(outcome.repaint);
     assert!(dock.item_location(ItemId::new(1)).is_none());
+    assert!(dock.item_location(ItemId::new(2)).is_some());
     let leftover: Vec<DockEffect> = dock.drain_effects();
     assert!(
         leftover.is_empty(),
         "middle-click tab close must drain DockEffect outbox, found {leftover:?}"
     );
+}
+
+fn tab_center(surface: &SolvedSurface, item: ItemId) -> LogicalPoint {
+    let bounds = surface
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(item))
+        .unwrap()
+        .bounds;
+    LogicalPoint::new(
+        f64::from(bounds.x + bounds.width * 0.5),
+        f64::from(bounds.y + bounds.height * 0.5),
+    )
+    .unwrap()
+}
+
+#[test]
+fn middle_press_cannot_close_after_a_different_release_leave_or_cancel() {
+    let mut dock = make_dock([]);
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let solved = solve(
+        &dock,
+        &mut chrome,
+        &mut TabTextNodes::new(),
+        &mut TextLayoutCache::new(),
+        640.0,
+    );
+    let tab = tab_center(&solved, MAIN);
+    let other = tab_center(&solved, ItemId::new(2));
+    let outside = LogicalPoint::new(40.0, 120.0).unwrap();
+    for (release, leave, cancel) in [
+        (outside, false, false),
+        (other, false, false),
+        (tab, true, false),
+        (tab, false, true),
+    ] {
+        let (route, pressed) = input
+            .pointer_down(
+                &mut dock,
+                &mut chrome,
+                &solved,
+                tab,
+                PointerButton::Middle,
+                CLEAR,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        assert_eq!(route, PointerRoute::Dock);
+        assert_eq!(pressed.close_outcome, None);
+        input
+            .pointer_move(
+                &mut dock,
+                &mut chrome,
+                &solved,
+                release,
+                DragModifiers::default(),
+                Duration::ZERO,
+                &DefaultMetrics,
+            )
+            .unwrap();
+        if leave {
+            input.pointer_leave(SURFACE);
+        }
+        if cancel {
+            assert!(input.cancel(&mut dock, &mut chrome));
+        }
+        for point in [release, tab] {
+            let outcome = input
+                .pointer_up(
+                    &mut dock,
+                    &mut chrome,
+                    &solved,
+                    point,
+                    PointerButton::Middle,
+                    &DefaultMetrics,
+                )
+                .unwrap();
+            assert_eq!(outcome.close_outcome, None);
+        }
+        assert!(dock.item_location(MAIN).is_some());
+        assert!(dock.item_location(ItemId::new(2)).is_some());
+    }
 }
 
 #[test]

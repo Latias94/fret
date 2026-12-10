@@ -10,7 +10,7 @@ use fret_core::{
         Interaction, SelectionMode, SelectionOp,
         selection::{GridCell, GridNavDelegate, GridTopology},
     },
-    semantics::SemanticsFlags,
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
 
 use crate::{
@@ -558,6 +558,46 @@ impl Grid {
             self.publish_selection(tree, parent);
         }
         handled
+    }
+
+    /// Routes an advertised action on a live local grid item. Mounted bindings use
+    /// [`crate::GridMounts::handle_selection_action`] to settle host receipts.
+    pub fn handle_selection_action(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        request: SemanticActionRequest,
+    ) -> bool {
+        if self.selection.bound || !self.route_selection_action(tree, surface, request) {
+            return false;
+        }
+        if let Some(parent) = self.slot_parent_in(tree) {
+            self.publish_selection(tree, parent);
+        }
+        true
+    }
+
+    pub(super) fn route_selection_action(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        request: SemanticActionRequest,
+    ) -> bool {
+        if request.action != SemanticsActions::ACTIVATE
+            || tree.semantics_id(request.target) != request.semantics_id
+            || !tree.semantic_action_allowed(surface, request.target, request.action)
+        {
+            return false;
+        }
+        let Some(key) = self.resident_item(tree, request.target).cloned() else {
+            return false;
+        };
+        let seat = SeatId::PRIMARY;
+        if !self.select_for_seat(Some(tree), seat, &key, SelectionOp::Replace, None) {
+            return false;
+        }
+        self.cancel_focus(seat);
+        true
     }
 
     pub(super) fn route_selection_input(

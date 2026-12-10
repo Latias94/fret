@@ -1,4 +1,6 @@
-use fret_core::NavDirection;
+use fret_core::{InputDeviceId, NavDirection};
+
+use crate::GraphNode;
 
 use super::{
     ConnectionGesture, ConnectionStart, ConnectionTarget, EdgeEnd, EditPhase, EditSession,
@@ -8,38 +10,64 @@ use super::{
     world_to_screen,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyboardOwner {
+    pub(super) device: InputDeviceId,
+    pub(super) seat: SeatId,
+}
+
 #[derive(Debug)]
 pub(super) enum KeyboardEdit {
     Nudge {
+        owner: KeyboardOwner,
         held: u8,
         edit: EditSession<MoveBaseline, GraphPoint>,
     },
-    Connect(Box<ConnectionGesture>),
+    Connect {
+        owner: KeyboardOwner,
+        gesture: Box<ConnectionGesture>,
+    },
+}
+
+impl KeyboardEdit {
+    fn owner(&self) -> KeyboardOwner {
+        match self {
+            Self::Nudge { owner, .. } | Self::Connect { owner, .. } => *owner,
+        }
+    }
 }
 
 impl GraphController {
     pub(super) fn handle_key<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
+        owner: KeyboardOwner,
         key: &KeyCode,
         modifiers: Modifiers,
         pressed: bool,
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        if self
+            .keyboard
+            .as_ref()
+            .is_some_and(|edit| edit.owner() != owner)
+        {
+            return Ok(false);
+        }
         if pressed && *key == KeyCode::Escape {
             return self.cancel(None, sink);
         }
         if let Some(KeyboardEdit::Nudge { .. }) = self.keyboard {
-            return self.nudge(key, modifiers, pressed, sink);
+            return self.nudge(owner, key, modifiers, pressed, sink);
         }
         if !pressed || modifiers.ctrl || modifiers.meta || modifiers.alt {
             return Ok(false);
         }
-        if let Some(KeyboardEdit::Connect(_)) = self.keyboard {
+        if let Some(KeyboardEdit::Connect { .. }) = self.keyboard {
             return match key {
                 KeyCode::Tab => self.cycle_wire_target(modifiers.shift, validator, sink),
                 KeyCode::Enter | KeyCode::NumpadEnter => {
-                    let Some(KeyboardEdit::Connect(gesture)) = self.keyboard.take() else {
+                    let Some(KeyboardEdit::Connect { gesture, .. }) = self.keyboard.take() else {
                         return Ok(false);
                     };
                     Self::finish_connection(gesture.edit, sink)?;
@@ -53,7 +81,7 @@ impl GraphController {
         }
         match key {
             KeyCode::Tab => Ok(self.cycle_node(modifiers.shift)),
-            KeyCode::Arrow(_) => self.nudge(key, modifiers, true, sink),
+            KeyCode::Arrow(_) => self.nudge(owner, key, modifiers, true, sink),
             KeyCode::Delete | KeyCode::Backspace => self.remove_selection(sink),
             KeyCode::Character(label) if label.eq_ignore_ascii_case("f") => {
                 Ok(self.frame(modifiers.shift))
@@ -61,7 +89,7 @@ impl GraphController {
             KeyCode::Character(label) if matches!(label.as_str(), "[" | "]") => {
                 Ok(self.cycle_source_port(label == "["))
             }
-            KeyCode::Enter | KeyCode::NumpadEnter => self.start_keyboard_wire(sink),
+            KeyCode::Enter | KeyCode::NumpadEnter => self.start_keyboard_wire(owner, sink),
             _ => Ok(false),
         }
     }
@@ -74,21 +102,19 @@ impl GraphController {
         self.hover = GraphHit::Canvas;
         match gesture {
             KeyboardEdit::Nudge { edit, .. } => self.cancel_move(edit, sink),
-            KeyboardEdit::Connect(gesture) => Self::cancel_connection(gesture.edit, sink),
+            KeyboardEdit::Connect { gesture, .. } => Self::cancel_connection(gesture.edit, sink),
+        }
+    }
+
+    pub(super) fn keyboard_connection_preview(&self) -> Option<&super::ConnectionPreview> {
+        match &self.keyboard {
+            Some(KeyboardEdit::Connect { gesture, .. }) => Some(&gesture.preview),
+            _ => None,
         }
     }
 
     fn cycle_node(&mut self, back: bool) -> bool {
-        let current = self
-            .selection
-            .core
-            .cursor(SeatId::PRIMARY)
-            .and_then(|cursor| cursor.range_head)
-            .filter(|key| self.selection.contains(*key))
-            .and_then(|key| match key {
-                GraphSelectId::Node(node) => Some(node),
-                _ => None,
-            });
+        let current = self.active_node().map(|node| node.id);
         let nodes = || {
             self.snapshot
                 .nodes()
@@ -154,6 +180,7 @@ impl GraphController {
 
     fn nudge<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
+        owner: KeyboardOwner,
         key: &KeyCode,
         modifiers: Modifiers,
         pressed: bool,
@@ -170,7 +197,7 @@ impl GraphController {
             return Ok(false);
         }
         let (mut held, mut edit) = match self.keyboard.take() {
-            Some(KeyboardEdit::Nudge { held, edit }) => (held, edit),
+            Some(KeyboardEdit::Nudge { held, edit, .. }) => (held, edit),
             _ if pressed => {
                 let Some(node) = self.selected_movable_nodes().min_by_key(|node| node.id) else {
                     return Ok(false);
@@ -192,7 +219,7 @@ impl GraphController {
             if held == 0 {
                 self.finish_move(edit, None, sink)?;
             } else {
-                self.keyboard = Some(KeyboardEdit::Nudge { held, edit });
+                self.keyboard = Some(KeyboardEdit::Nudge { owner, held, edit });
             }
             return Ok(was_held);
         }
@@ -216,7 +243,7 @@ impl GraphController {
                 edit.update_live(id, delta);
             }
         }
-        self.keyboard = Some(KeyboardEdit::Nudge { held, edit });
+        self.keyboard = Some(KeyboardEdit::Nudge { owner, held, edit });
         Ok(true)
     }
 
@@ -258,22 +285,16 @@ impl GraphController {
     }
 
     fn source_node(&self) -> Option<&crate::GraphNode> {
-        let selected = self
-            .selection
-            .core
-            .cursor(SeatId::PRIMARY)
-            .and_then(|cursor| cursor.range_head)
-            .filter(|key| self.selection.contains(*key));
-        let node = |key| match key {
-            GraphSelectId::Node(id) => self.snapshot.node(id).filter(|node| {
-                !node.collapsed && !node.ports.is_empty() && node_visible(&self.snapshot, node)
-            }),
-            _ => None,
-        };
-        selected.and_then(node).or_else(|| {
+        let has_ports = |node: &&GraphNode| !node.collapsed && !node.ports.is_empty();
+        self.active_node().filter(has_ports).or_else(|| {
             self.selection
                 .iter()
-                .filter_map(node)
+                .filter_map(|key| match key {
+                    GraphSelectId::Node(id) => self.snapshot.node(id),
+                    _ => None,
+                })
+                .filter(has_ports)
+                .filter(|node| node_visible(&self.snapshot, node))
                 .min_by_key(|node| node.id)
         })
     }
@@ -300,6 +321,7 @@ impl GraphController {
 
     fn start_keyboard_wire<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
+        owner: KeyboardOwner,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
         let Some(node) = self.source_node() else {
@@ -327,7 +349,10 @@ impl GraphController {
             return Ok(false);
         };
         self.keyboard_port = Some(fixed);
-        self.keyboard = Some(KeyboardEdit::Connect(Box::new(gesture)));
+        self.keyboard = Some(KeyboardEdit::Connect {
+            owner,
+            gesture: Box::new(gesture),
+        });
         Ok(true)
     }
 
@@ -337,7 +362,7 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        let Some(KeyboardEdit::Connect(mut gesture)) = self.keyboard.take() else {
+        let Some(KeyboardEdit::Connect { owner, mut gesture }) = self.keyboard.take() else {
             return Ok(false);
         };
         if let Some(start) = gesture.edit.baseline() {
@@ -391,7 +416,7 @@ impl GraphController {
                 }
             }
         }
-        self.keyboard = Some(KeyboardEdit::Connect(gesture));
+        self.keyboard = Some(KeyboardEdit::Connect { owner, gesture });
         Ok(true)
     }
 }

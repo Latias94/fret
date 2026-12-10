@@ -5,7 +5,7 @@
 
 use fret_base::{BaseRuntime, ControlKind, PartId};
 use fret_core::{
-    EditMode, NodeId, OccupantId, PseudoState, SeatId, UiTree,
+    EditMode, EditPhase, NodeId, OccupantId, PseudoState, SeatId, UiAction, UiTree,
     behaviors::{Interaction, LayerKind},
     paint::PaintCache,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -883,6 +883,237 @@ fn modal_exit_finding(
         Measurements::Constraints { guards },
     )
     .at(tree, modal)
+}
+
+/// Expected state of one rectangular pane in a settled dual-seat replay frame.
+#[derive(Debug, Clone, Copy)]
+pub struct SeatModalProbe {
+    pub seat: SeatId,
+    pub seat_generation: u64,
+    pub panel: NodeId,
+    pub modal: NodeId,
+    pub focus: Option<NodeId>,
+    /// Supply the previously observed generation when an opening must survive a replay step.
+    pub open_generation: Option<u64>,
+}
+
+/// Checks one replay frame on a shared surface, including exact action ownership and
+/// samples just inside and outside each edge of both panel-local pointer shields.
+pub fn inspect_dual_seat_modals(
+    tree: &UiTree,
+    surface: NodeId,
+    panes: [SeatModalProbe; 2],
+    actions: &[UiAction],
+    expected_action_seat: Option<SeatId>,
+) -> OracleFinding {
+    let mut guards = Vec::new();
+    let [first, second] = panes;
+    if first.seat == second.seat || first.panel == second.panel || first.modal == second.modal {
+        guards.push("distinct_panes_and_seats_required".into());
+    }
+    for (index, pane) in panes.into_iter().enumerate() {
+        if tree.input_seat_generation(pane.seat) != pane.seat_generation {
+            guards.push(format!("pane_{index}_seat_generation"));
+        }
+        if tree.focused_for_seat(pane.seat) != pane.focus
+            || pane.focus.is_some_and(|node| {
+                tree.focus_surface(pane.seat) != Some(surface)
+                    || !within_node(
+                        tree,
+                        node,
+                        pane.open_generation.map_or(pane.panel, |_| pane.modal),
+                    )
+            })
+        {
+            guards.push(format!("pane_{index}_focus"));
+        }
+        let generation = tree.layer_open_generation(pane.modal);
+        if generation != pane.open_generation
+            || generation.is_some() && tree.layer_surface(pane.modal) != Some(surface)
+        {
+            guards.push(format!("pane_{index}_open_generation"));
+        }
+        if !panel_shield_matches(tree, surface, pane) {
+            guards.push(format!("pane_{index}_shield_bounds"));
+        }
+    }
+    let action_matches = match (expected_action_seat, actions) {
+        (None, []) => true,
+        (Some(expected), [UiAction::Trigger { seat, source, .. }]) if expected == *seat => {
+            panes.iter().any(|pane| {
+                pane.seat == expected
+                    && (within_node(tree, *source, pane.panel)
+                        || within_node(tree, *source, pane.modal))
+            })
+        }
+        _ => false,
+    };
+    if !action_matches {
+        guards.push("action_seat_or_pane".into());
+    }
+    super::constraint_finding(
+        "dual-seat-modal-isolation",
+        guards,
+        "Each seat retains its own focus, modal generation, pointer shield, and action route",
+        "The modal replay diverged from its seat or pane boundaries",
+    )
+    .at(tree, surface)
+}
+
+fn panel_shield_matches(tree: &UiTree, surface: NodeId, pane: SeatModalProbe) -> bool {
+    let Some(bounds) = tree
+        .visual_bounds(pane.panel)
+        .filter(|rect| rect.width > 1.0 && rect.height > 1.0)
+    else {
+        return false;
+    };
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = bounds;
+    let left = x + 0.5;
+    let right = x + width - 0.5;
+    let top = y + 0.5;
+    let bottom = y + height - 0.5;
+    let mid_x = x + width * 0.5;
+    let mid_y = y + height * 0.5;
+    let shield_at = |point| {
+        tree.pointer_modal_shield_at(surface, point)
+            .map(|layer| layer.root)
+    };
+    let expected = pane.open_generation.map(|_| pane.modal);
+    tree.interaction_root(pane.panel) == surface
+        && [
+            [left, top],
+            [right, top],
+            [left, bottom],
+            [right, bottom],
+            [mid_x, mid_y],
+        ]
+        .into_iter()
+        .all(|point| shield_at(point) == expected)
+        && [
+            [x - 0.5, mid_y],
+            [x + width + 0.5, mid_y],
+            [mid_x, y - 0.5],
+            [mid_x, y + height + 0.5],
+        ]
+        .into_iter()
+        .all(|point| shield_at(point) != Some(pane.modal))
+}
+
+/// A settled form sample. The numeric value belongs to the public field under test.
+/// Sensitive inputs are recorded only as a redaction result.
+#[derive(Debug, Clone, Copy)]
+pub struct FormResetFrame {
+    pub value: Option<f64>,
+    pub dirty: bool,
+    pub invalid: bool,
+    pub commits: usize,
+    pub sensitive_redacted: bool,
+}
+
+impl FormResetFrame {
+    /// `state_nodes` contains the form and the fields whose projected state must reset.
+    /// `actions` contains the drained output of this step only.
+    pub fn capture(
+        tree: &UiTree,
+        state_nodes: &[NodeId],
+        value: Option<f64>,
+        actions: &[UiAction],
+        sensitive: NodeId,
+    ) -> Self {
+        let dirty = state_nodes
+            .iter()
+            .any(|&node| tree.state_attr(node, "data-dirty") == Some("true"));
+        let invalid = state_nodes.iter().any(|&node| {
+            tree.semantic_flags(node).contains(SemanticsFlags::INVALID)
+                || tree.state_attr(node, "data-error-code").is_some()
+        });
+        let commits = actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    UiAction::SetPath {
+                        phase: EditPhase::Commit,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let sensitive_redacted = tree
+            .semantic_node(sensitive)
+            .is_some_and(|sem| sem.flags.contains(SemanticsFlags::SECRET) && sem.value.is_none());
+        Self {
+            value,
+            dirty,
+            invalid,
+            commits,
+            sensitive_redacted,
+        }
+    }
+}
+
+/// Samples bracketing a reset, a late receipt from the first edit, and a second reset.
+#[derive(Debug, Clone, Copy)]
+pub struct FormResetReplay {
+    pub initial: FormResetFrame,
+    pub edited: FormResetFrame,
+    pub reset: FormResetFrame,
+    pub late_receipt: FormResetFrame,
+    pub second_reset: FormResetFrame,
+    pub late_receipt_accepted: bool,
+}
+
+pub fn inspect_form_initial_reset(replay: &FormResetReplay) -> OracleFinding {
+    let mut guards = Vec::new();
+    if !replay.initial.value.is_some_and(f64::is_finite)
+        || !replay.edited.value.is_some_and(f64::is_finite)
+        || replay.edited.value == replay.initial.value
+        || !replay.edited.dirty
+        || !replay.edited.invalid
+    {
+        guards.push("edited_invalid_state_not_exercised".into());
+    }
+    if replay.late_receipt_accepted {
+        guards.push("late_edit_receipt_accepted".into());
+    }
+    if replay.reset.commits > 1 {
+        guards.push("reset_emitted_duplicate_writes".into());
+    }
+    for (stage, frame) in [
+        ("reset", replay.reset),
+        ("late_receipt", replay.late_receipt),
+        ("second_reset", replay.second_reset),
+    ] {
+        if frame.value != replay.initial.value || frame.dirty || frame.invalid {
+            guards.push(format!("{stage}_initial_state_not_restored"));
+        }
+        if stage != "reset" && frame.commits != 0 {
+            guards.push(format!("{stage}_emitted_a_write"));
+        }
+    }
+    if ![
+        replay.initial,
+        replay.edited,
+        replay.reset,
+        replay.late_receipt,
+        replay.second_reset,
+    ]
+    .iter()
+    .all(|frame| frame.sensitive_redacted)
+    {
+        guards.push("sensitive_value_not_redacted".into());
+    }
+    super::constraint_finding(
+        "form-initial-value-reset",
+        guards,
+        "The form restores its initial value and ignores the late edit while preserving redaction",
+        "The form reset replay lost its initial state, write isolation, or redaction",
+    )
 }
 
 /// Identifies the authored invalid-state cue whose visibility the scenario expects.

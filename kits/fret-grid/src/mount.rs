@@ -5,8 +5,10 @@ use fret_base::{
     PortMode, WriteOutcome,
 };
 use fret_core::{
-    ChangeReason, EditPhase, InputEvent, InputResponse, NodeId, RemovalCursor, SeatSelectionCursor,
-    TransactionId, TreeId, UiAction, UiTree, UiValue, layout::Length, semantics::SemanticsRole,
+    ChangeReason, ChangeSource, EditPhase, InputEvent, InputResponse, NodeId, RemovalCursor,
+    SeatId, SeatSelectionCursor, TransactionId, TreeId, UiAction, UiTree, UiValue,
+    layout::Length,
+    semantics::{SemanticActionRequest, SemanticsRole},
 };
 use fret_data::{
     DataStore,
@@ -82,7 +84,8 @@ impl Entry {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        seat: fret_core::SeatId,
+        seat: SeatId,
+        source: ChangeSource,
         reason: ChangeReason,
         edit: impl FnOnce(&mut Grid, &mut UiTree) -> bool,
     ) -> bool {
@@ -115,7 +118,7 @@ impl Entry {
                 target: node,
                 surface: tree.interaction_root(node),
                 seat,
-                source: tree.active_input_device_for_seat(seat).source(),
+                source,
             };
             if let Some(key) = self.selection.commit_once(
                 tree,
@@ -206,8 +209,30 @@ impl GridMounts {
             InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => ChangeReason::StepKey,
             _ => ChangeReason::TriggerToggle,
         };
-        entry.edit_selection(tree, store, response.seat, reason, |grid, tree| {
+        let source = tree.active_input_device_for_seat(response.seat).source();
+        entry.edit_selection(tree, store, response.seat, source, reason, |grid, tree| {
             grid.route_selection_input(tree, event, response)
+        })
+    }
+
+    /// Routes a live pooled item's native activation through the mounted selection port.
+    pub fn handle_selection_action(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        node: NodeId,
+        request: SemanticActionRequest,
+    ) -> bool {
+        self.entries.get_mut(&node).is_some_and(|entry| {
+            entry.edit_selection(
+                tree,
+                store,
+                SeatId::PRIMARY,
+                ChangeSource::Programmatic,
+                ChangeReason::TriggerToggle,
+                |grid, tree| grid.route_selection_action(tree, surface, request),
+            )
         })
     }
 
@@ -221,12 +246,14 @@ impl GridMounts {
         end: [f64; 2],
         additive: bool,
     ) -> bool {
-        let seat = fret_core::SeatId::PRIMARY;
+        let seat = SeatId::PRIMARY;
+        let source = tree.active_input_device_for_seat(seat).source();
         self.entries.get_mut(&node).is_some_and(|entry| {
             entry.edit_selection(
                 tree,
                 store,
                 seat,
+                source,
                 ChangeReason::TriggerToggle,
                 |grid, tree| grid.commit_marquee(Some(tree), seat, start, end, additive),
             )

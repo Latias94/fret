@@ -51,6 +51,7 @@ pub(super) fn check_controls<'a>(
     let mut numeric_parts = HashSet::new();
     for control in descendants(&blueprint.declarations) {
         lint.scroll_properties(control);
+        lint.duplicate_accessible_name(control);
         if let Some(definition) = template_call(blueprint, control) {
             lint.shadowed_items_slot(control, definition);
             lint.template_dismiss(control, definition);
@@ -529,7 +530,7 @@ fn resize_axis<'a>(
     }
 }
 
-fn numeric_literal(entry: &BlueprintEntry) -> Option<f64> {
+pub(super) fn numeric_literal(entry: &BlueprintEntry) -> Option<f64> {
     let PropExpr::Literal(value) = &entry.value else {
         return None;
     };
