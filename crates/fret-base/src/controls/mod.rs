@@ -220,15 +220,16 @@ mod tests {
             struct Row { id: Int; checked: Bool }
             extern remote: Bool = "model.enabled"
             extern seed: List<Row> = "model.rows"
-            template Main {
+            export component Main() {
                 state enabled: Bool = false
                 state rows: List<Row> = seed
-                toggle { key: "slot"; box @part(trigger) {} }
-                toggle { key: "local"; value <=> enabled; box @part(trigger) {} }
-                toggle { key: "host"; value <=> remote; box @part(trigger) {} }
-                toggle { key: "read"; value: remote; box @part(trigger) {} }
-                for row in (rows) key (row.id) {
-                    toggle { key: "projected"; value <=> row.checked; box @part(trigger) {} }
+                toggle &local_slot { frame as export part trigger }
+                toggle &local(value <=> enabled) { frame as export part trigger }
+                toggle &host(value <=> remote) { frame as export part trigger }
+                toggle &read(value: remote) { frame as export part trigger }
+                row &rows_source(value <=> rows)
+                for item, index in rows key item.id {
+                    toggle(key: "projected", value <=> rows[index].checked) { frame as export part trigger }
                 }
             }
         "#,
@@ -261,15 +262,32 @@ mod tests {
                 },
             )
             .unwrap();
-        let local = mount.local_path(mount.root_instance(), "enabled").unwrap();
-        let rows = mount.local_path(mount.root_instance(), "rows").unwrap();
+        let path = |handle| {
+            mount
+                .write_binding(mount.named_node(handle).unwrap(), "value")
+                .unwrap()
+                .path
+        };
+        let local = path("local");
+        let rows = path("rows_source");
         let mut runtime = BaseRuntime::default();
         runtime.set_transactional_row_source(rows);
         runtime.attach(&mut tree, &mut store, &mount).unwrap();
 
         let [slot, local_toggle, host_toggle, read, projected] =
-            ["slot", "local", "host", "read", "projected"].map(|key| {
-                let node = tree.find_by_key(mount.root(), key).unwrap();
+            ["local_slot", "local", "host", "read", "projected"].map(|handle| {
+                let node = mount
+                    .named_node(handle)
+                    .or_else(|| {
+                        mount.live_nodes().find(|&node| {
+                            mount
+                                .active_prop(&store, node, "key")
+                                .as_ref()
+                                .and_then(UiValue::as_str)
+                                == Some(handle)
+                        })
+                    })
+                    .unwrap();
                 tree.occupant_id(node).unwrap()
             });
         let projection = mount.write_binding(projected.node, "value").unwrap().path;

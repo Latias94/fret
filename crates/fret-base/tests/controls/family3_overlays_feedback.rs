@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlId, EditKey, PartId, Toast, WriteOutcome, WriteRejection};
@@ -22,7 +24,18 @@ struct Scene {
 
 impl Scene {
     fn new(source: &str) -> Self {
-        let (base, tree, store, mount) = crate::common::mount(source, "Main", DataStore::new());
+        let mut store = DataStore::new();
+        for name in [
+            "parent_open",
+            "child_open",
+            "shown",
+            "expanded",
+            "payload",
+            "capacity",
+        ] {
+            store.path(name);
+        }
+        let (base, tree, store, mount) = crate::common::mount(source, "Main", store);
         let mut scene = Self {
             tree,
             store,
@@ -36,8 +49,7 @@ impl Scene {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree
-            .find_by_key(self.mount.root(), key)
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key)
             .unwrap_or_else(|| panic!("missing {key}"))
     }
 
@@ -133,46 +145,28 @@ impl Scene {
 
 const NESTED: &str = r#"
 @fret(1)
-
 extern parent_open: Bool = "parent_open"
 extern child_open: Bool = "child_open"
 action request_parent(Bool) = "request_parent"
-template Main {
-    box {
-        width: 480px
-        height: 360px
-        dialog &parent {
-            key: "parent"
-            open: parent_open
+component ControlledDialog() wraps headless::Dialog {
+    event open_change(Bool)
+    dialog &parent(key: "parent", open: parent_open) {
+        button(value: "Parent") as export part trigger
+        row(key: "parent-panel", w: 210px, h: 130px) as export part content {
+            button(key: "parent-cancel", value: "Cancel", autofocus: true) as export part close
+            dialog &child(key: "child", open <=> child_open) {
+                button(value: "Child") as export part trigger
+                row(key: "child-panel", w: 125px, h: 72px) as export part content {
+                    button(value: "Stay")
+                }
+            }
+        }
+    }
+}
+export component Main() {
+    row(w: 480px, h: 360px) {
+        ControlledDialog &parent {
             on open_change(open) => emit request_parent(open)
-            button @part(trigger) {
-                value: "Parent"
-            }
-            box @part(content) {
-                key: "parent-panel"
-                width: 210px
-                height: 130px
-                button @part(close) {
-                    key: "parent-cancel"
-                    value: "Cancel"
-                    autofocus: true
-                }
-                dialog &child {
-                    key: "child"
-                    open <=> child_open
-                    button @part(trigger) {
-                        value: "Child"
-                    }
-                    box @part(content) {
-                        key: "child-panel"
-                        width: 125px
-                        height: 72px
-                        button {
-                            value: "Stay"
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -180,22 +174,13 @@ template Main {
 
 const DIALOG_WITH_POPOVER: &str = r#"
 @fret(1)
-
-template Main {
-    box {
-        width: 480px
-        height: 360px
-        dialog {
-            key: "dialog"
-            default-open: true
-            box @part(content) {
-                width: 240px
-                height: 160px
-                popover {
-                    key: "popover"
-                    dismiss-on-escape: false
-                    button @part(trigger) { key: "trigger"; value: "Options"; width: 100px; height: 30px }
-                    box @part(content) { width: 90px; height: 32px }
+export component Main() {
+    row(w: 480px, h: 360px) {
+        dialog(key: "dialog", default_open: true) {
+            row(w: 240px, h: 160px) as export part content {
+                popover(key: "popover", dismiss_on_escape: false) {
+                    button(key: "trigger", value: "Options", w: 100px, h: 30px) as export part trigger
+                    row(w: 90px, h: 32px) as export part content
                 }
             }
         }
@@ -407,31 +392,26 @@ fn late_parent_receipt_cannot_replace_a_new_observation() {
 fn read_only_modal_requires_an_interactive_close_button() {
     for (close, expected) in [
         ("", true),
-        ("disabled: true", false),
-        ("display: \"none\"", false),
+        (", disabled: true", false),
+        (", display: .none", false),
     ] {
         let mut scene = Scene::new(&format!(
             r#"
-            @fret(1)
-            extern shown: Bool = "shown"
-            action done() = "done"
-            template Main {{
-                box {{
-                    width: 480px; height: 360px
-                    dialog {{
-                        key: "dialog"; open: shown
-                        dismiss-on-escape: false; dismiss-on-backdrop: false
-                        box @part(content) {{
-                            width: 200px; height: 100px
-                            button @part(close) {{
-                                value: "Close"; on click => emit done()
-                                {close}
-                            }}
-                        }}
-                    }}
+@fret(1)
+extern shown: Bool = "shown"
+action done() = "done"
+export component Main() {{
+    row(w: 480px, h: 360px) {{
+        dialog(key: "dialog", open: shown, dismiss_on_escape: false, dismiss_on_backdrop: false) {{
+            row(w: 200px, h: 100px) as export part content {{
+                button(value: "Close"{close}) as export part close {{
+                    on click => emit done()
                 }}
             }}
-            "#
+        }}
+    }}
+}}
+"#
         ));
         scene.set("shown", true);
         scene.pump(0);
@@ -447,23 +427,19 @@ fn read_only_modal_requires_an_interactive_close_button() {
 fn read_only_modal_accepts_a_delegated_backdrop_as_its_only_exit() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        extern shown: Bool = "shown"
-        action dismiss() = "dismiss"
-        template Main {
-            box {
-                width: 480px; height: 360px
-                dialog {
-                    key: "dialog"; open: shown
-                    dismiss-on-escape: false; dismiss-on-backdrop: true
-                    box @part(content) {
-                        key: "panel"; width: 200px; height: 100px
-                        on dismiss => emit dismiss()
-                    }
-                }
+@fret(1)
+extern shown: Bool = "shown"
+action dismiss() = "dismiss"
+export component Main() {
+    row(w: 480px, h: 360px) {
+        dialog(key: "dialog", open: shown, dismiss_on_escape: false, dismiss_on_backdrop: true) {
+            row(key: "panel", w: 200px, h: 100px) as export part content {
+                on dismiss => emit dismiss()
             }
         }
-        "#,
+    }
+}
+"#,
     );
     scene.set("shown", true);
     scene.pump(0);
@@ -501,44 +477,31 @@ fn read_only_modal_accepts_a_delegated_backdrop_as_its_only_exit() {
 #[test]
 fn edge_overlays_hold_the_release_until_the_receipt() {
     for (tag, accept) in [("drawer", true), ("sheet", false)] {
+        let control = if tag == "drawer" { "Drawer" } else { "Sheet" };
         let mut scene = Scene::new(&format!(
             r#"
 @fret(1)
-
 extern shown: Bool = "shown"
 action changes(Bool) = "changes"
-style (.panel) {{
-    opacity: 1
-    @transition(opacity, 120.0ms, "linear")
-}}
-style (.panel:ending) {{
-    opacity: 0
-}}
-template Main {{
-    box {{
-        width: 480px
-        height: 360px
-        {tag} &edge {{
-            key: "edge"
-            open: shown
-            on open_change(open) => emit changes(open)
-            swipe: true
-            side: "bottom"
-            box &panel @part(content) {{
-                key: "panel"
-                class: "panel"
-                width: 200px
-                height: 130px
-                box &handle @part(handle) {{
-                    key: "handle"
-                    width: 180px
-                    height: 30px
-                }}
-            }}
+keyframes fade_panel {{ from {{ opacity: 1 }} to {{ opacity: 0 }} }}
+component ControlledEdge() wraps headless::{control} {{
+    event open_change(Bool)
+    {tag} &edge(key: "edge", open: shown, swipe: true, side: "bottom") {{
+        row &panel(key: "panel", w: 200px, h: 130px)
+            @animation(frames: fade_panel, track: "fade", duration: 120ms, curve: .linear, phase: .exit)
+            as export part content {{
+            row &handle(key: "handle", w: 180px, h: 30px) as export part handle
         }}
     }}
 }}
-        "#
+export component Main() {{
+    row(w: 480px, h: 360px) {{
+        ControlledEdge &edge {{
+            on open_change(open) => emit changes(open)
+        }}
+    }}
+}}
+"#
         ));
         scene.set("shown", true);
         scene.pump(0);
@@ -599,40 +562,20 @@ template Main {{
 fn drawer_hands_off_touch_scroll_only_at_its_dismiss_edge() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        template Main {
-            box {
-                width: 480px
-                height: 360px
-                drawer &drawer {
-                    key: "drawer"
-                    default-open: true
-                    side: "bottom"
-                    box &panel @part(content) {
-                        key: "panel"
-                        width: 220px
-                        height: 170px
-                        box @part(handle) {
-                            width: 180px
-                            height: 20px
-                        }
-                        scroll_view &scroll {
-                            key: "scroll"
-                            scroll-axis: "vertical"
-                            width: 200px
-                            height: 120px
-                            box {
-                                height: 420px
-                                flex-shrink: 0
-                                width: 200px
-                            }
-                        }
-                    }
+@fret(1)
+export component Main() {
+    row(w: 480px, h: 360px) {
+        drawer &drawer(key: "drawer", default_open: true, side: "bottom") {
+            row &panel(key: "panel", w: 220px, h: 170px) as export part content {
+                row(w: 180px, h: 20px) as export part handle
+                scroll_view &scroll(key: "scroll", axis: .y, w: 200px, h: 120px) {
+                    row(h: 420px, w: 200px)
                 }
             }
         }
-    "#,
+    }
+}
+"#,
     );
     let panel = scene.node("panel");
     let scroll = scene.node("scroll");
@@ -674,24 +617,21 @@ fn pointer_up_can_be_the_only_fling_sample() {
         let overlay = tag != "toast_viewport";
         let source = if overlay {
             format!(
-                r#"{tag} &owner {{
-                key: "owner";                 default-open: true; side: "bottom"; swipe: true;
-                box @part(content) {{ width: 180px; height: 120px; box &grab @part(handle) {{ key: "grab"; width: 150px; height: 40px }} }}
-            }}"#
+                r#"{tag} &owner(key: "owner", default_open: true, side: "bottom", swipe: true) {{
+    row(w: 180px, h: 120px) as export part content {{ row &grab(key: "grab", w: 150px, h: 40px) as export part handle }}
+}}"#
             )
         } else {
             String::from(
-                r#"toast_viewport &owner { key: "owner"; box &grab @part(item) { key: "grab"; width: 150px; height: 40px } }"#,
+                r#"toast_viewport &owner(key: "owner") { row &grab(key: "grab", w: 150px, h: 40px) as export part item }"#,
             )
         };
         let mut scene = Scene::new(&format!(
             r"
 @fret(1)
 
-template Main {{
-    box {{
-        width: 480px
-        height: 360px
+export component Main() {{
+    frame(w: 480px, h: 360px) {{
         {source}
     }}
 }}
@@ -726,53 +666,46 @@ template Main {{
 #[test]
 fn attached_layers_observe_the_primary_and_route_only_secondary_activation() {
     const STACK: &str = r#"
-        @fret(1)
-        action save() = "save"
-        template Main {
-            box {
-                width: 480px
-                height: 360px
-                box {
-                    key: "stack"
-                    display: "contents"
-                    base_button &save {
-                        on press => emit save()
-                        box @part(trigger) {
-                            key: "save-trigger"
-                            width: 90px
-                            height: 32px
-                        }
-                    }
-                    box { key: "sibling"; width: 40px; height: 14px; }
-                    tooltip @attach-to(&save) {
-                        key: "tip"
-                        delay-ms: 20
-                        text @part(content) { key: "tip-content"; value: "Save"; }
-                    }
-                    hover_card @attach-to(&save) {
-                        key: "card"
-                        delay-ms: 20
-                        box @part(content) { width: 90px; height: 30px; }
-                    }
-                    popover @attach-to(&save, route: context) {
-                        key: "context"
-                        box @part(content) { width: 90px; height: 30px; }
-                    }
-                }
+@fret(1)
+action save() = "save"
+export component Main() {
+    row(w: 480px, h: 360px) {
+        row(key: "stack", display: .contents) {
+            base_button &save {
+                on press => emit save()
+                row(key: "save-trigger", w: 90px, h: 32px) as export part trigger
+            }
+            row(key: "sibling", w: 40px, h: 14px)
+            tooltip(key: "tip", delay_ms: 20) @attach_to(&save) {
+                text("Save", key: "tip-content") as export part content
+            }
+            hover_card(key: "card", delay_ms: 20) @attach_to(&save) {
+                row(w: 90px, h: 30px) as export part content
+            }
+            popover(key: "context") @attach_to(&save, route: .context) {
+                row(w: 90px, h: 30px) as export part content
             }
         }
-    "#;
+    }
+}
+"#;
     let grid = STACK.replace(
-        "width: 480px",
-        "width: 480px\n                display: \"grid\"\n                grid-template-columns: \"160px 100px\"",
+        "row(w: 480px, h: 360px)",
+        "grid(w: 480px, h: 360px, cols: [160px, 100px])",
     );
-    use fret_core::layout::Display;
-    for (source, layout) in [(STACK, Display::Flex), (grid.as_str(), Display::Grid)] {
+    use fret_core::layout::{ContainerTopology, DisplayMode};
+    for (source, layout) in [
+        (STACK, ContainerTopology::Row),
+        (grid.as_str(), ContainerTopology::Grid),
+    ] {
         let mut scene = Scene::new(source);
         let stack = scene.node("stack");
-        assert_eq!(scene.tree.style(stack).unwrap().display, Display::Contents);
+        assert_eq!(
+            scene.tree.style(stack).unwrap().display_mode,
+            DisplayMode::Contents
+        );
         let parent = scene.tree.parent(stack).unwrap();
-        assert_eq!(scene.tree.style(parent).unwrap().display, layout);
+        assert_eq!(scene.tree.style(parent).unwrap().topology, Some(layout));
         let trigger = scene.node("save-trigger");
         let tip = scene.control("tip");
         let card = scene.control("card");
@@ -783,7 +716,11 @@ fn attached_layers_observe_the_primary_and_route_only_secondary_activation() {
         let sibling = scene.tree.visual_bounds(scene.node("sibling")).unwrap();
         assert_eq!(
             sibling.x - bounds.x,
-            if layout == Display::Grid { 160.0 } else { 90.0 }
+            if layout == ContainerTopology::Grid {
+                160.0
+            } else {
+                90.0
+            }
         );
 
         scene.hover("save-trigger");
@@ -837,57 +774,25 @@ fn attached_layers_observe_the_primary_and_route_only_secondary_activation() {
 fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        template Main {
-            box {
-                width: 480px
-                height: 360px
-                flex-direction: "column"
-                gap: 60px
-                tooltip &outer {
-                    key: "outer"
-                    warm-group: "help"
-                    delay-ms: 70
-                    box @part(trigger) {
-                        key: "outer-trigger"
-                        width: 160px
-                        height: 50px
-                        tooltip &inner {
-                            key: "inner"
-                            warm-group: "help"
-                            delay-ms: 70
-                            box @part(trigger) {
-                                key: "inner-trigger"
-                                width: 90px
-                                height: 32px
-                            }
-                            text @part(content) {
-                                value: "Inner help"
-                            }
-                        }
-                    }
-                    text @part(content) {
-                        value: "Outer help"
-                    }
-                }
-                hover_card &card {
-                    key: "card"
-                    warm-group: "help"
-                    delay-ms: 70
-                    box @part(trigger) {
-                        key: "card-trigger"
-                        width: 90px
-                        height: 45px
-                    }
-                    box @part(content) {
-                        width: 160px
-                        height: 80px
-                    }
+@fret(1)
+export component Main() {
+    col(w: 480px, h: 360px, gap: 60px) {
+        tooltip &outer(key: "outer", warm_group: "help", delay_ms: 70) {
+            row(key: "outer-trigger", w: 160px, h: 50px) as export part trigger {
+                tooltip &inner(key: "inner", warm_group: "help", delay_ms: 70) {
+                    row(key: "inner-trigger", w: 90px, h: 32px) as export part trigger
+                    text("Inner help") as export part content
                 }
             }
+            text("Outer help") as export part content
         }
-    "#,
+        hover_card &card(key: "card", warm_group: "help", delay_ms: 70) {
+            row(key: "card-trigger", w: 90px, h: 45px) as export part trigger
+            row(w: 160px, h: 80px) as export part content
+        }
+    }
+}
+"#,
     );
     scene.hover("inner-trigger");
     scene.pump(69);
@@ -904,50 +809,27 @@ fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
 
 const POPOVER: &str = r#"
 @fret(1)
-
 extern shown: Bool = "shown"
 action request_open(Bool) = "request_open"
-template Main {
-    box {
-        width: 480px
-        height: 360px
-        flex-direction: "column"
-        scroll_view &scroll {
-            key: "scroll"
-            width: 180px
-            height: 68px
-            box {
-                height: 240px
-                flex-shrink: 0
-                flex-direction: "column"
-                popover &pop {
-                    key: "pop"
-                    open: shown
+component ControlledPopover() wraps headless::Popover {
+    event open_change(Bool)
+    popover &pop(key: "pop", open: shown, w: 100px, h: 30px) {
+        button &anchor(key: "anchor", value: "Launch", w: 90px, h: 28px) as export part trigger
+        row &panel(key: "panel", w: 120px, h: 40px) as export part content {
+            button(value: "Internal", autofocus: true)
+        }
+    }
+}
+export component Main() {
+    col(w: 480px, h: 360px) {
+        scroll_view &scroll(key: "scroll", w: 180px, h: 68px) {
+            col(h: 240px) {
+                ControlledPopover &pop {
                     on open_change(open) => emit request_open(open)
-                    width: 100px
-                    height: 30px
-                    button &anchor @part(trigger) {
-                        key: "anchor"
-                        value: "Launch"
-                        width: 90px
-                        height: 28px
-                    }
-                    box &panel @part(content) {
-                        key: "panel"
-                        width: 120px
-                        height: 40px
-                        button {
-                            value: "Internal"
-                            autofocus: true
-                        }
-                    }
                 }
             }
         }
-        button &outside {
-            key: "outside"
-            value: "Outside"
-        }
+        button &outside(key: "outside", value: "Outside")
     }
 }
 "#;
@@ -956,22 +838,16 @@ const DELEGATED_POPOVER: &str = r#"
 @fret(1)
 extern shown: Bool = "shown"
 action dismiss() = "dismiss"
-template Main {
-    box {
-        width: 480px; height: 360px; flex-direction: "column"
-        popover {
-            key: "pop"; open: shown
-            button @part(trigger) { key: "trigger"; value: "Launch"; width: 90px; height: 28px }
-            box @part(content) {
-                key: "panel"; width: 120px; height: 40px
+export component Main() {
+    col(w: 480px, h: 360px) {
+        popover(key: "pop", open: shown) {
+            button(key: "trigger", value: "Launch", w: 90px, h: 28px) as export part trigger
+            row(key: "panel", w: 120px, h: 40px) as export part content {
                 on dismiss => emit dismiss()
-                button { key: "inside"; value: "Inside"; autofocus: true }
+                button(key: "inside", value: "Inside", autofocus: true)
             }
         }
-        button {
-            key: "outside"; value: "Outside"; width: 100px; height: 30px
-            position: "absolute"; inset-bottom: 10px
-        }
+        button(key: "outside", value: "Outside", w: 100px, h: 30px, anchor: .bottom_start, offset_y: -10px)
     }
 }
 "#;
@@ -1001,9 +877,9 @@ fn read_only_popover_delegates_focus_leave_to_its_content() {
 fn immediate_outside_press_defers_popover_blur_to_the_host() {
     for (pointer, policy) in [
         (PointerId::Touch(1), ""),
-        (PointerId::Mouse, "sloppy-outside-press: true"),
+        (PointerId::Mouse, ", sloppy_outside_press: true"),
     ] {
-        let source = DELEGATED_POPOVER.replace("open: shown", &format!("open: shown; {policy}"));
+        let source = DELEGATED_POPOVER.replace("open: shown", &format!("open: shown{policy}"));
         let mut scene = Scene::new(&source);
         scene.set("shown", true);
         scene.pump(0);
@@ -1085,38 +961,19 @@ fn anchor_clip_restores_but_recycling_retires_the_opening() {
 fn layout_only_viewport_resize_restores_an_open_popover_anchor() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        template Main {
-            box {
-                width: 100%
-                height: 100%
-                flex-direction: "column"
-                box {
-                    height: 130px
-                    flex-shrink: 0
-                }
-                popover &pop {
-                    key: "pop"
-                    open: true
-                    height: 30px
-                    flex-shrink: 0
-                    button @part(trigger) {
-                        value: "Launch"
-                        width: 80px
-                        height: 28px
-                    }
-                    box @part(content) {
-                        width: 100px
-                        height: 36px
-                        text {
-                            value: "Details"
-                        }
-                    }
-                }
+@fret(1)
+export component Main() {
+    col(w: 100%, h: 100%) {
+        row(h: 130px)
+        popover &pop(key: "pop", open: true, h: 30px) {
+            button(value: "Launch", w: 80px, h: 28px) as export part trigger
+            row(w: 100px, h: 36px) as export part content {
+                text("Details")
             }
         }
-    "#,
+    }
+}
+"#,
     );
     let popover = scene.control("pop");
     assert!(scene.presented(popover));
@@ -1188,33 +1045,18 @@ fn an_anchored_callout_restores_to_a_reattached_anchor_with_the_same_identity() 
 fn a_callout_hides_when_its_anchor_scrolls_behind_the_scrollport_border() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        template Main {
-            scroll_view {
-                key: "scroll"
-                width: 160px
-                height: 100px
-                border-top-width: 40px
-                border-color: #000000
-                box {
-                    height: 240px
-                    flex-shrink: 0
-                    popover {
-                        key: "pop"
-                        open: true
-                        button @part(trigger) {
-                            key: "trigger"
-                            value: "Launch"
-                            width: 90px
-                            height: 28px
-                        }
-                        box @part(content) { key: "panel"; width: 120px; height: 40px }
-                    }
-                }
+@fret(1)
+export component Main() {
+    scroll_view(key: "scroll", w: 160px, h: 100px, border_top_width: 40px, border_color: #000000) {
+        row(h: 240px) {
+            popover(key: "pop", open: true) {
+                button(key: "trigger", value: "Launch", w: 90px, h: 28px) as export part trigger
+                row(key: "panel", w: 120px, h: 40px) as export part content
             }
         }
-        "#,
+    }
+}
+"#,
     );
     let surface = scene.mount.root();
     let scroll = scene.node("scroll");
@@ -1389,67 +1231,31 @@ fn keyboard_blur_does_not_steal_the_new_focus() {
 
 const HOVER: &str = r#"
 @fret(1)
-
 extern shown: Bool = "shown"
 action request_hover(Bool) = "request_hover"
-template Main {
-    box {
-        width: 480px
-        height: 360px
-        flex-direction: "column"
-        hover_card &hover {
-            key: "hover"
-            open: shown
-            on open_change(open) => emit request_hover(open)
-            delay-ms: 0
-            side: "right"
-            box &trigger @part(trigger) {
-                key: "trigger"
-                width: 80px
-                height: 35px
-            }
-            box &panel @part(content) {
-                key: "panel"
-                width: 120px
-                height: 60px
-                hover_card &middle {
-                    key: "middle"
-                    delay-ms: 0
-                    side: "right"
-                    box @part(trigger) {
-                        key: "middle-trigger"
-                        width: 50px
-                        height: 35px
-                    }
-                    box @part(content) {
-                        width: 110px
-                        height: 65px
-                        hover_card &leaf {
-                            key: "leaf"
-                            delay-ms: 0
-                            side: "right"
-                            box @part(trigger) {
-                                key: "leaf-trigger"
-                                width: 50px
-                                height: 35px
-                            }
-                            box @part(content) {
-                                key: "leaf-panel"
-                                width: 100px
-                                height: 70px
-                            }
-                        }
+component ControlledHoverCard() wraps headless::HoverCard {
+    event open_change(Bool)
+    hover_card &hover(key: "hover", open: shown, delay_ms: 0, side: "right") {
+        row &trigger(key: "trigger", w: 80px, h: 35px) as export part trigger
+        row &panel(key: "panel", w: 120px, h: 60px) as export part content {
+            hover_card &middle(key: "middle", delay_ms: 0, side: "right") {
+                row(key: "middle-trigger", w: 50px, h: 35px) as export part trigger
+                row(w: 110px, h: 65px) as export part content {
+                    hover_card &leaf(key: "leaf", delay_ms: 0, side: "right") {
+                        row(key: "leaf-trigger", w: 50px, h: 35px) as export part trigger
+                        row(key: "leaf-panel", w: 100px, h: 70px) as export part content
                     }
                 }
             }
         }
-        box &outside {
-            key: "outside"
-            position: "absolute"
-            inset-bottom: 0px
-            width: 120px
-            height: 30px
+    }
+}
+export component Main() {
+    col(w: 480px, h: 360px) {
+        ControlledHoverCard &hover {
+            on open_change(open) => emit request_hover(open)
         }
+        row &outside(key: "outside", w: 120px, h: 30px, anchor: .bottom_start, offset_y: -0px)
     }
 }
 "#;
@@ -1623,37 +1429,22 @@ fn shrinkable_toast_sequences_preserve_order_and_retire_slot_identity() {
 fn run_toasts(ops: &[ToastOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        extern expanded: Bool = "expanded"
-        style (.card) {
-            opacity: 1
-            @transition(opacity, 120.0ms, "linear")
+@fret(1)
+extern expanded: Bool = "expanded"
+keyframes fade_card { from { opacity: 1 } to { opacity: 0 } }
+export component Main() {
+    toast_viewport &toast(key: "toast", queue_capacity: 4, expanded: expanded) {
+        row @animation(frames: fade_card, track: "fade", duration: 120ms, curve: .linear, phase: .exit)
+            as export part item {
+            text("") as export part message
         }
-        style (.card:ending) {
-            opacity: 0
+        row @animation(frames: fade_card, track: "fade", duration: 120ms, curve: .linear, phase: .exit)
+            as export part item {
+            text("") as export part message
         }
-        template Main {
-            toast_viewport &toast {
-                key: "toast"
-                queue-capacity: 4
-                expanded: expanded
-                flex-direction: "column"
-                box @part(item) {
-                    class: "card"
-                    text @part(message) {
-                        value: ""
-                    }
-                }
-                box @part(item) {
-                    class: "card"
-                    text @part(message) {
-                        value: ""
-                    }
-                }
-            }
-        }
-    "#,
+    }
+}
+"#,
     );
     let toast = scene.control("toast");
     let mut queue = Vec::new();
@@ -1744,42 +1535,32 @@ enum UiOp {
 fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        extern shown: Bool = "shown"
-        extern payload: String = "payload"
-        action completed() = "completed"
-        keyframes leave {
-            from {
-                opacity: 1
+@fret(1)
+extern shown: Bool = "shown"
+extern payload: String = "payload"
+action completed() = "completed"
+keyframes leave {
+    from {
+        opacity: 1
+    }
+    to {
+        opacity: 0
+    }
+}
+skin PanelSkin {
+    @animation(track: "leave", frames: leave, duration: 120.0ms, curve: .linear, phase: .exit)
+}
+export component Main() {
+    dialog &dialog(key: "dialog", open <=> shown) {
+        row &panel(key: "panel", w: 120px, h: 40px, skin: PanelSkin) as export part content {
+            on animation_end => {
+                emit completed()
             }
-            to {
-                opacity: 0
-            }
+            text &message(payload, key: "message")
         }
-        style (.panel) {
-            @animation(track: "leave", frames: leave, duration: 120.0ms, curve: "linear", phase: "exit")
-        }
-        template Main {
-            dialog &dialog {
-                key: "dialog"
-                open <=> shown
-                box &panel @part(content) {
-                    key: "panel"
-                    class: "panel"
-                    width: 120px
-                    height: 40px
-                    text &message {
-                        key: "message"
-                        value: payload
-                    }
-                    on animation_end => {
-                        emit completed()
-                    }
-                }
-            }
-        }
-    "#,
+    }
+}
+"#,
     );
     let control = scene.control("dialog");
     let panel = scene.node("panel");
@@ -1793,7 +1574,7 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
                 scene.set("payload", payload.as_str());
                 scene.pump(0);
                 if !scene.presented(control)
-                    || !matches!(scene.tree.kind(message), Some(NodeKind::Text(text)) if text == &payload)
+                    || !matches!(scene.tree.text_content(message), Some(fret_core::text::TextContent::Plain(text)) if text == payload)
                 {
                     return Err("opening must replace the previous payload");
                 }
@@ -1930,21 +1711,16 @@ fn check_ops<Op: Copy + std::fmt::Debug>(
 fn reducing_capacity_never_evicts_accepted_toasts() {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-
-        extern capacity: Int = "capacity"
-        template Main {
-            toast_viewport &deck {
-                key: "deck"
-                queue-capacity: capacity
-                box @part(item) {
-                    text @part(message) {
-                        value: ""
-                    }
-                }
-            }
+@fret(1)
+extern capacity: Int = "capacity"
+export component Main() {
+    toast_viewport &deck(key: "deck", queue_capacity: capacity) {
+        row as export part item {
+            text("") as export part message
         }
-    "#,
+    }
+}
+"#,
     );
     let deck = scene.control("deck");
     scene.set("capacity", 4_i64);
@@ -1991,10 +1767,10 @@ fn reducing_capacity_never_evicts_accepted_toasts() {
 fn tooltip_duration_drives_hover_dwell() {
     let mut scene = Scene::new(
         r#"@fret(1)
-template Main {
-    tooltip { key: "tip"; delay: 250ms
-        box @part(trigger) { key: "trigger"; width: 100px; height: 32px; }
-        text("Help") @part(content)
+export component Main() {
+    tooltip(key: "tip", delay: 250ms) {
+        row(key: "trigger", w: 100px, h: 32px) as export part trigger
+        text("Help") as export part content
     }
 }
 "#,
@@ -2012,14 +1788,12 @@ fn stationary_scroll_clears_tooltip_dwell_and_visible_hover() {
     for shown in [false, true] {
         let mut scene = Scene::new(
             r#"@fret(1)
-template Main {
-    scroll_view {
-        key: "scroll"; width: 180px; height: 100px;
-        box {
-            height: 280px; flex-shrink: 0;
-            tooltip { key: "tip"; delay: 250ms;
-                box @part(trigger) { key: "trigger"; width: 100px; height: 32px; }
-                text("Help") @part(content)
+export component Main() {
+    scroll_view(key: "scroll", w: 180px, h: 100px) {
+        row(h: 280px) {
+            tooltip(key: "tip", delay: 250ms) {
+                row(key: "trigger", w: 100px, h: 32px) as export part trigger
+                text("Help") as export part content
             }
         }
     }

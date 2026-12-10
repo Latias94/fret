@@ -1000,11 +1000,7 @@ fn trigger_overflows(
         if !tree.eligibility(node).is_painted() {
             continue;
         }
-        if tree
-            .kind(node)
-            .and_then(|kind| kind.text_content())
-            .is_some()
-        {
+        if tree.text_content(node).is_some() {
             break node;
         }
         pending.extend(tree.children(node).iter().rev().copied());

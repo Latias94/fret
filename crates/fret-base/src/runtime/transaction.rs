@@ -1345,6 +1345,15 @@ impl BaseRuntime {
             self.normalize_edited_pin_input(id);
             return;
         };
+        // An unset or invalid external value does not replace a switch's accepted state.
+        let value = if control.spec.kind == ControlKind::Switch && !control.accepts_value(&value) {
+            if control.initialized {
+                return;
+            }
+            control.behavior.default_value()
+        } else {
+            value
+        };
         let value = self.normalize_pin_input_value(id, value);
         match self.controlled_port(id).expect("attached control").observe(
             value,

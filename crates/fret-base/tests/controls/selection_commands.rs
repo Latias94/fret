@@ -25,7 +25,6 @@ struct Skin {
     group: &'static str,
     rows: [&'static str; 4],
     prior: &'static str,
-    class: &'static str,
     nested: bool,
 }
 
@@ -40,7 +39,6 @@ const SKINS: [Skin; 2] = [
         group: "band",
         rows: ["walk", "trunk", "branch", "canopy"],
         prior: "station",
-        class: "polished",
         nested: false,
     },
     Skin {
@@ -53,7 +51,6 @@ const SKINS: [Skin; 2] = [
         group: "folio",
         rows: ["margin", "groove", "shelf", "panel"],
         prior: "workbench",
-        class: "engraved",
         nested: true,
     },
 ];
@@ -62,13 +59,13 @@ impl Skin {
     fn source(self, kind: &str, properties: &str) -> String {
         let opener = match kind {
             "select" | "command_palette" => format!(
-                r#"box &{0} @part(trigger) {{ key: "{0}"; width: 100px; height: 30px; aria-label: "Open" }}"#,
+                r#"row &{0}(key: "{0}", w: 100px, h: 30px, a11y_label: "Open") as export part trigger"#,
                 self.opener
             ),
             _ => String::new(),
         };
         let editor = format!(
-            r#"text_input &{0} @part(input) {{ key: "{0}"; height: 36px; width: 130px; aria-label: "Find" }}"#,
+            r#"text_input &{0}(key: "{0}", h: 36px, w: 130px, a11y_label: "Find") as export part input"#,
             self.editor
         );
         let outside = if matches!(kind, "combobox" | "autocomplete") {
@@ -90,27 +87,27 @@ impl Skin {
             let disabled = key == "birch";
             let row = if kind == "command_palette" {
                 format!(
-                    r#"box &{node} @part(option) {{
-                        key: "{node}"
-                        height: 32px
-                        text("") @part(option-label)
-                        text("") @part(shortcut)
-                        text("") @part(disabled-reason)
-                    }}"#
+                    r#"row &{node}(key: "{node}", h: 32px) as export part option {{
+    text as export part option_label
+    text as export part shortcut
+    text as export part disabled_reason
+}}"#
                 )
             } else if self.nested {
                 format!(
-                    r#"box &{node} @part(option) {{
-                        key: "{node}"
-                        item-key: "{key}"
-                        disabled: {disabled}
-                        height: 32px
-                        box {{ text("{label}") @part(option-label) }}
-                    }}"#
+                    r#"row &{node}(
+    key: "{node}",
+    item_key: "{key}",
+    disabled: {disabled},
+    hit: .opaque,
+    h: 32px,
+) as export part option {{
+    row {{ text("{label}", selectable: false) as export part option_label }}
+}}"#
                 )
             } else {
                 format!(
-                    r#"text &{node}("{label}") @part(option) {{ key: "{node}"; item-key: "{key}"; disabled: {disabled}; height: 32px }}"#
+                    r#"text &{node}("{label}", selectable: false, hit: .opaque, key: "{node}", item_key: "{key}", disabled: {disabled}, h: 32px) as export part option"#
                 )
             };
             rows.push_str(&row);
@@ -119,21 +116,21 @@ impl Skin {
         if kind == "command_palette" {
             rows = format!(
                 r#"{editor}
-                box &{0} @part(results) {{ key: "{0}"; flex-direction: "column"; {rows} }}"#,
+col &{0}(key: "{0}") as export part results {{ {rows} }}"#,
                 self.results
             );
         } else {
             rows = format!(
-                r#"box &{0} @part(group) {{ key: "{0}"; aria-label: "Plants"; flex-direction: "column"; {rows} }}"#,
+                r#"col &{0}(key: "{0}", a11y_label: "Plants") as export part group {{ {rows} }}"#,
                 self.group
             );
         }
         let content = format!(
-            r#"box &{0} @part(content) {{ key: "{0}"; flex-direction: "column"; width: 150px; {rows} }}"#,
+            r#"col &{0}(key: "{0}", w: 150px) as export part content {{ {rows} }}"#,
             self.content
         );
         let body = if self.nested {
-            format!("box {{ flex-direction: \"column\"; {outside}\nbox {{ {content} }} }}")
+            format!("col {{\n    {outside}\n    row {{ {content} }}\n}}")
         } else {
             format!("{outside}\n{content}")
         };
@@ -141,30 +138,29 @@ impl Skin {
             template,
             control,
             prior,
-            class,
             ..
         } = self;
+        let selection = if properties == "value <=> selection" {
+            "extern selection: String"
+        } else {
+            ""
+        };
+        let properties = if properties.is_empty() {
+            String::new()
+        } else {
+            format!(", {properties}")
+        };
         format!(
             r#"
 @fret(1)
-
-template {template} {{
-    box {{
-        width: 440px
-        height: 360px
-        flex-direction: "column"
-        box &{prior} {{
-            key: "{prior}"
-            focusable: true
-            height: 26px
-        }}
-        {kind} &{control} {{
-            key: "{control}"
-            class: "{class}"
-            {properties}
-            width: 180px
-            flex-direction: "column"
+{selection}
+export component {template}() {{
+    col(w: 440px, h: 360px) {{
+        button &{prior}(key: "{prior}", h: 26px)
+        {kind} &{control}(key: "{control}", w: 180px{properties}) {{
+            col {{
             {body}
+            }}
         }}
     }}
 }}
@@ -211,7 +207,9 @@ impl Harness {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
+            })
             .unwrap()
     }
 
@@ -533,14 +531,21 @@ fn autocomplete_arrow_accepts_the_only_match_before_form_submit() {
         let skin = SKINS[0];
         let source = skin.source("autocomplete", "");
         let source = source.replace(
-            "template Beacon",
-            "action submit() = \"save\"\ntemplate Beacon",
+            "export component Beacon",
+            "action submit() = \"save\"\nexport component Beacon",
         );
-        let mut source = source.replacen("    box {", "    form { on submit => emit submit()", 1);
-        let collection = source.find("autocomplete &dial {").unwrap();
-        source.insert_str(collection, "field { box @part(input) {");
+        let mut source = source.replacen(
+            "    col(w: 440px, h: 360px) {",
+            "    form(w: 440px, h: 360px) {\n        on submit => emit submit()\n        col {",
+            1,
+        );
+        let collection = source.find("autocomplete &dial(").unwrap();
+        source.insert_str(
+            collection,
+            "field { row as export part input {\n            ",
+        );
         let form_end = source.rfind("    }\n}").unwrap();
-        source.insert_str(form_end, "        } }\n");
+        source.insert_str(form_end, "        } } }\n");
         let mut ui = Harness::new(&source, skin.template);
         let input = ui.node(skin.editor);
         ui.focus(skin.editor);
@@ -713,7 +718,7 @@ fn palette_close_freezes_rendered_query_and_results_until_reopen() {
             assert!(!ui.tree.can_interact_in(root, row, Interaction::Read));
             assert!(!ui.tree.eligibility(second_row).is_painted());
             assert!(
-                matches!(ui.tree.kind(input), Some(fret_core::NodeKind::Text(query)) if query == "Launch")
+                matches!(ui.tree.text_content(input), Some(fret_core::text::TextContent::Plain(query)) if query == "Launch")
             );
             assert_eq!(
                 ui.tree.state_attr(row, "data-label"),
@@ -726,7 +731,7 @@ fn palette_close_freezes_rendered_query_and_results_until_reopen() {
             );
             ui.layout();
             assert!(
-                matches!(ui.tree.kind(input), Some(fret_core::NodeKind::Text(query)) if query.is_empty())
+                matches!(ui.tree.text_content(input), Some(fret_core::text::TextContent::Plain(query)) if query.is_empty())
             );
             assert_eq!(ui.collection(skin).command_results().len(), 2);
             assert!(ui.tree.eligibility(second_row).is_painted());
@@ -737,7 +742,9 @@ fn palette_close_freezes_rendered_query_and_results_until_reopen() {
 #[test]
 fn missing_content_is_reported_for_the_authored_skin() {
     for skin in SKINS {
-        let source = skin.source("select", "").replace(" @part(content)", "");
+        let source = skin
+            .source("select", "")
+            .replace(" as export part content", "");
         let mut runtime = BaseRuntime::default();
         let error = runtime
             .mount(
@@ -781,22 +788,19 @@ fn virtual_listbox_reuses_mounts_and_retires_stale_actions_across_ten_thousand_r
     const SLOTS: usize = 32;
     let mut ui = Harness::new(
         r#"@fret(1)
-template Spool { listbox &spool { key: "spool"; box @part(content) } }"#,
+export component Spool() {
+    listbox &spool(key: "spool") { row as export part content }
+}"#,
         "Spool",
     );
     let module = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Spindle {
-            state title: String = ""
-            text {
-                value: title
-                height: 20px
-                flex-shrink: 0
-            }
-        }
-    "#,
+@fret(1)
+export component Spindle() {
+    state title: String = ""
+    text(title, h: 20px)
+}
+"#,
     )
     .unwrap()
     .compile(&[])

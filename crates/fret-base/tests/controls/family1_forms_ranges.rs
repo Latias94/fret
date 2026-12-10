@@ -1,3 +1,5 @@
+use crate::fixture::{find_by_key, seed_externs};
+
 use std::sync::{Arc, OnceLock};
 
 use fret_base::{
@@ -19,58 +21,55 @@ use fret_data::{
 
 const FORM: &str = r#"
 @fret(1)
-
-state off: Bool = false
-state locked: Bool = false
+extern off: Bool
+extern locked: Bool
 state title: String = "Origin"
 action save() = "save"
-template Main {
-    form &form { key: "form";
-        flex-direction: "column"
+export component Main() {
+    form &form(key: "form") {
         on submit => emit save()
-        fieldset &group { key: "group";
-            flex-direction: "column"
-            field &field { key: "field";
-                required: true
-                box @part(input) {
-                    text_input &title { key: "title";
-                        value <=> title using blur
-                        width: 160px
-                        height: 32px
-                        select-all-on-focus: true
+        col {
+            fieldset &group(key: "group") {
+                col {
+                    field &field(key: "field", required: true) {
+                        row as export part input {
+                            text_input &title(
+                                key: "title",
+                                value <=> title using .blur,
+                                w: 160px,
+                                h: 32px,
+                                select_all_on_focus: true,
+                            )
+                        }
+                    }
+                    field(key: "number-field", disabled: off) {
+                        row as export part input {
+                            drag_number &number(
+                                key: "number",
+                                default_value: 20,
+                                minimum: 0,
+                                maximum: 100,
+                                allow_empty: true,
+                                scrub_input: true,
+                                read_only: locked,
+                            ) {
+                                row {
+                                    text_input &entry(
+                                        key: "entry",
+                                        w: 100px,
+                                        h: 32px,
+                                        select_all_on_focus: true,
+                                    ) as export part input
+                                    row &grip(key: "grip", w: 30px, h: 32px, hit: .opaque) as export part handle
+                                    button &less(key: "less", w: 24px, h: 32px) as export part decrease
+                                    button &more(key: "more", w: 24px, h: 32px) as export part increase
+                                }
+                            }
+                        }
                     }
                 }
             }
-            field {
-                id: "number-field"
-                disabled: off
-                box @part(input) {
-                    drag_number &number { key: "number";
-                        default-value: 20
-                        min: 0
-                        max: 100
-                        allow-empty: true
-                        scrub-input: true
-                        read-only: locked
-                        text_input &entry @part(input) { key: "entry";
-                            width: 100px
-                            height: 32px
-                            select-all-on-focus: true
-                        }
-                        box &grip @part(handle) { key: "grip";
-                            width: 30px
-                            height: 32px
-                        }
-                        button &less @part(decrease) { key: "less"; width: 24px; height: 32px }
-                        button &more @part(increase) { key: "more"; width: 24px; height: 32px }
-                    }
-                }
-            }
-        }
-        button &save @part(trigger) { key: "save";
-            value: "Save"
-            width: 100px
-            height: 32px
+            button &save(key: "save", value: "Save", w: 100px, h: 32px) as export part trigger
         }
     }
 }
@@ -78,85 +77,46 @@ template Main {
 
 const RANGES: &str = r#"
 @fret(1)
-
-state alternate: Bool = false
-state values: Value = null
-template Main {
-    box {
-        flex-direction: "column"
-        gap: 12px
-        slider &slider { key: "slider";
-            default-value: values
-            min: 0
-            max: 100
-            step: 1
-            large-step: 15
-            width: 240px
-            height: 28px
-            box &track @part(track) { key: "track";
-                width: 240px
-                height: 24px
-                box &low @part(thumb) { key: "low";
-                    width: 10px
-                    height: 12px
-                    disabled: true
-                }
-                box &high @part(thumb) { key: "high";
-                    width: 10px
-                    height: 12px
-                }
+extern alternate: Bool
+extern values: List<Number>?
+export component Main() {
+    col(gap: 12px) {
+        slider &slider(
+            key: "slider",
+            default_value: values,
+            minimum: 0,
+            maximum: 100,
+            step: 1,
+            large_step: 15,
+            w: 240px,
+            h: 28px,
+        ) {
+            row &track(key: "track", w: 240px, h: 24px) as export part track {
+                row &low(key: "low", w: 10px, h: 12px, disabled: true) as export part thumb
+                row &high(key: "high", w: 10px, h: 12px) as export part thumb
             }
         }
-        split_pane &split { key: "split";
-            default-value: 0.6
-            width: 220px
-            height: 28px
-            box @part(first)
-            box &divider @part(handle) { key: "divider";
-                width: 8px
-            }
-            box @part(second)
+        split_pane &split(key: "split", default_value: 0.6, w: 220px, h: 28px) {
+            row as export part first
+            row &divider(key: "divider", w: 8px) as export part handle
+            row as export part second
         }
-        scroll_area &area { key: "area";
-            width: 220px
-            height: 120px
-            if (!alternate) {
-                scroll_view @part(viewport) {
-                    id: "old-view"
-                    scroll-axis: "both"
-                    width: 220px
-                    height: 120px
-                    box {
-                        width: 520px
-                        height: 360px
-                        flex-shrink: 0
-                    }
+        scroll_area &area(key: "area", w: 220px, h: 120px) {
+            if !alternate {
+                scroll_view(key: "old-view", axis: .both, w: 220px, h: 120px) as export part viewport {
+                    row(w: 520px, h: 360px)
                 }
             }
-            if (alternate) {
-                scroll_view @part(viewport) {
-                    id: "new-view"
-                    scroll-axis: "both"
-                    width: 220px
-                    height: 120px
-                    box {
-                        width: 520px
-                        height: 360px
-                        flex-shrink: 0
-                    }
+            if alternate {
+                scroll_view(key: "new-view", axis: .both, w: 220px, h: 120px) as export part viewport {
+                    row(w: 520px, h: 360px)
                 }
             }
-            box &horizontal @part(horizontal-track) { key: "horizontal";
-                height: 10px
-                box &hthumb @part(horizontal-thumb) { key: "hthumb";
-                    height: 10px
-                }
+            row &horizontal(key: "horizontal", h: 10px) as export part horizontal_track {
+                row &hthumb(key: "hthumb", h: 10px) as export part horizontal_thumb
             }
-            box &vertical @part(vertical-track) { key: "vertical";
-                width: 12px
-                box &vthumb @part(vertical-thumb) { key: "vthumb";
-                    width: 12px
-                }
+            row &vertical(key: "vertical", w: 12px) as export part vertical_track {
+                row &vthumb(key: "vthumb", w: 12px) as export part vertical_thumb
             }
         }
     }
@@ -187,30 +147,40 @@ impl Ui {
     }
 
     fn with_store(source: &str, mut store: DataStore) -> Self {
+        seed_externs(
+            &mut store,
+            source,
+            &[
+                ("off", false.into()),
+                ("locked", false.into()),
+                ("alternate", false.into()),
+                ("first_disabled", false.into()),
+                ("later_disabled", true.into()),
+                ("unit", "kg".into()),
+                ("values", UiValue::Null),
+                ("resized_width", UiValue::Null),
+            ],
+        );
         let mut base = BaseRuntime::default();
         let mut tree = UiTree::new();
-        let mount = if std::ptr::eq(source, FORM) {
-            let options = MountOptions {
-                track_changes: true,
-                ..Default::default()
-            };
-            let mut mount = compiled_form()
-                .mount(&mut tree, &mut store, "Main", options)
-                .unwrap();
-            base.attach(&mut tree, &mut store, &mount).unwrap();
-            let _ = mount.take_delta(&mut store);
-            base.flush(&mut tree, &mut store, &mut mount).unwrap();
-            mount
+        let program = if std::ptr::eq(source, FORM) {
+            Arc::clone(compiled_form())
         } else {
-            base.mount(
-                &mut tree,
-                &mut store,
-                parse_blueprint(source).unwrap(),
-                "Main",
-                Default::default(),
-            )
-            .unwrap()
+            parse_blueprint(source)
+                .unwrap()
+                .compile(CONTROL_TAGS)
+                .unwrap()
         };
+        let options = MountOptions {
+            track_changes: true,
+            ..Default::default()
+        };
+        let mut mount = program
+            .mount(&mut tree, &mut store, "Main", options)
+            .unwrap();
+        base.attach(&mut tree, &mut store, &mount).unwrap();
+        let _ = mount.take_delta(&mut store);
+        base.flush(&mut tree, &mut store, &mut mount).unwrap();
         let mut ui = Self {
             tree,
             store,
@@ -230,7 +200,7 @@ impl Ui {
     }
 
     fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+        find_by_key(&self.tree, &self.store, &self.mount, self.mount.root(), key).unwrap()
     }
 
     fn state(&self, key: &str) -> &ControlState {
@@ -240,10 +210,11 @@ impl Ui {
     }
 
     fn set(&mut self, name: &str, value: UiValue) {
-        let path = self
-            .store
-            .find_path(&self.mount.namespace().qualify(name))
-            .unwrap();
+        let path = self.store.find_path(name).unwrap();
+        self.set_path(path, value);
+    }
+
+    fn set_path(&mut self, path: fret_data::PathId, value: UiValue) {
         assert!(self.store.set(path, value));
         self.base
             .flush(&mut self.tree, &mut self.store, &mut self.mount)
@@ -470,11 +441,8 @@ fn scrub_sequences_shrink_to_the_failing_operations() {
 #[test]
 fn number_press_blocks_steps_and_leaves_a_replacement_capture_intact() {
     let source = FORM
-        .replace("state locked", "state unit: String = \"kg\"\nstate locked")
-        .replace(
-            "min: 0\n                max: 100",
-            "min: 0\n                max: 100\n                unit: unit",
-        );
+        .replace("extern locked", "extern unit: String\nextern locked")
+        .replace("scrub_input: true,", "scrub_input: true, unit: unit,");
     let mut ui = Ui::new(&source);
     let pointer = PointerId::Mouse;
     let point = ui.center("grip");
@@ -516,7 +484,10 @@ fn number_press_blocks_steps_and_leaves_a_replacement_capture_intact() {
 
 #[test]
 fn numeric_modifiers_match_across_keys_wheel_and_scrub() {
-    let source = FORM.replace("scrub-input: true", "scrub-input: true; wheel-adjust: true");
+    let source = FORM.replace(
+        "scrub_input: true,",
+        "scrub_input: true, wheel_adjust: true,",
+    );
     let coarse = Modifiers {
         alt: true,
         ..Default::default()
@@ -575,7 +546,10 @@ fn closing_a_wheel_adjusted_overlay_blocks_momentum_on_the_background_number() {
         layout::{Length, Position},
     };
 
-    let source = FORM.replace("scrub-input: true", "scrub-input: true; wheel-adjust: true");
+    let source = FORM.replace(
+        "scrub_input: true,",
+        "scrub_input: true, wheel_adjust: true,",
+    );
     let mut ui = Ui::new(&source);
     let point = ui.center("grip");
     let popup = ui.tree.spawn(
@@ -632,14 +606,12 @@ fn closing_a_wheel_adjusted_overlay_blocks_momentum_on_the_background_number() {
 fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
     for logarithmic in [false, true] {
         let source = FORM
-            .replace("default-value: 20", "value <=> reading")
+            .replace("extern off", "extern reading: Number\nextern off")
+            .replace("default_value: 20", "value <=> reading")
+            .replace("minimum: 0", "minimum: 1")
             .replace(
-                "min: 0\n                        max: 100",
-                "min: 1\n                        max: 100",
-            )
-            .replace(
-                "scrub-input: true",
-                &format!("scrub-input: true; snap-step: 10; log-scale: {logarithmic}"),
+                "scrub_input: true,",
+                &format!("scrub_input: true, snap_step: 10, log_scale: {logarithmic},"),
             );
         let mut store = DataStore::new();
         let reading = store.path("reading");
@@ -684,7 +656,7 @@ fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
 
 #[test]
 fn only_a_short_handle_press_enters_edit_and_selects_all() {
-    let source = FORM.replace("select-all-on-focus: true", "select-all-on-focus: false");
+    let source = FORM.replace("select_all_on_focus: true", "select_all_on_focus: false");
     let mut ui = Ui::new(&source);
     let point = ui.center("grip");
     let pointer = PointerId::Mouse;
@@ -721,13 +693,16 @@ fn only_a_short_handle_press_enters_edit_and_selects_all() {
 
 #[test]
 fn touch_scrub_handle_and_shared_input_yield_vertical_pan() {
-    let source = FORM.replace(
-        "template Main {",
-        "template Main {\n    scroll_view &scroll { key: \"scroll\"; scroll-axis: \"vertical\"; width: 240px; height: 70px;",
-    ).replace(
-        "form &form { key: \"form\";",
-        "form &form { key: \"form\"; height: 300px; flex-shrink: 0;",
-    ) + "}\n";
+    let source =
+        FORM.replace(
+            "export component Main() {",
+            r#"export component Main() {
+    scroll_view &scroll(key: "scroll", axis: .y, w: 240px, h: 70px) {"#,
+        )
+        .replace(
+            r#"form &form(key: "form")"#,
+            r#"form &form(key: "form", h: 300px)"#,
+        ) + "}\n";
     let mut ui = Ui::new(&source);
     let pointer = PointerId::Touch(1);
     let button = PointerButton::Primary;
@@ -775,7 +750,11 @@ fn touch_scrub_handle_and_shared_input_yield_vertical_pan() {
 
 #[test]
 fn scrub_with_overflowing_travel_reaches_the_bound() {
-    let source = FORM.replace("scrub-input: true", "scrub-input: true; drag-speed: 1e308");
+    let speed = format!("{:.1}", 1e308_f64);
+    let source = FORM.replace(
+        "scrub_input: true,",
+        &format!("scrub_input: true, drag_speed: {speed},"),
+    );
     let mut ui = Ui::new(&source);
     let point = ui.center("grip");
     let pointer = PointerId::Mouse;
@@ -799,7 +778,7 @@ fn bound_steppers_do_not_offer_or_submit_an_edit() {
         (100, "more", NavDirection::Up),
     ] {
         let mut ui =
-            Ui::new(&FORM.replace("default-value: 20", &format!("default-value: {value}")));
+            Ui::new(&FORM.replace("default_value: 20", &format!("default_value: {value}")));
         let node = ui.node(blocked);
         assert!(ui.tree.pseudo_state(node).contains(PseudoState::DISABLED));
         assert!(!ui.tree.semantic_action_allowed(
@@ -831,17 +810,37 @@ fn bound_steppers_do_not_offer_or_submit_an_edit() {
     }
 }
 
+fn controlled_number(value: i64) -> String {
+    FORM.replace(
+        "export component Main()",
+        r#"action request(Number?) = "request"
+component ControlledNumber() wraps headless::DragNumber {
+    event change(Number?)
+    drag_number(key: "number", value: CONTROLLED_VALUE,
+        minimum: 0, maximum: 100, allow_empty: true, scrub_input: true, read_only: locked) {
+        slot
+    }
+}
+export component Main()"#,
+    )
+    .replace("CONTROLLED_VALUE", &value.to_string())
+    .replace(
+        r#"drag_number &number(
+                                key: "number",
+                                default_value: 20,
+                                minimum: 0,
+                                maximum: 100,
+                                allow_empty: true,
+                                scrub_input: true,
+                                read_only: locked,
+                            ) {"#,
+        "ControlledNumber &number {\n                                on change(value) => emit request(value)",
+    )
+}
+
 #[test]
 fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
-    let source = FORM
-        .replace(
-            r#"action save() = "save""#,
-            r#"action save() = "save"; action request(Value) = "request""#,
-        )
-        .replace(
-            "default-value: 20",
-            "value: 100; on change(value) => emit request(value)",
-        );
+    let source = controlled_number(100);
     for click in [true, false] {
         let mut ui = Ui::new(&source);
         ui.replace_text("entry", "24");
@@ -903,7 +902,7 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
 
 #[test]
 fn mixed_number_exposes_numeric_actions_and_accepts_precomputed_results() {
-    let mut ui = Ui::new(&FORM.replace("default-value: 20", "default-value: null"));
+    let mut ui = Ui::new(&FORM.replace("default_value: 20", "default_value: null"));
     let target = ui.node("entry");
     let surface = ui.mount.root();
     let sem = ui.tree.semantic_node(target).unwrap();
@@ -943,9 +942,10 @@ fn form_blur_reset_and_disabled_draft_use_current_membership() {
     ui.replace_text("title", "Changed");
     ui.key(KeyCode::Enter, false);
     let title = ui
-        .store
-        .find_path(&ui.mount.namespace().qualify("title"))
-        .unwrap();
+        .mount
+        .write_binding(ui.node("title"), "value")
+        .unwrap()
+        .path;
     assert_eq!(ui.store.get(title), Some(&UiValue::from("Origin")));
     assert!(ui.tree.pending_actions().is_empty());
     ui.replace_text("title", "Origin");
@@ -1011,15 +1011,7 @@ fn blurred_invalid_number_blocks_submit_and_recovers_focus() {
 
 #[test]
 fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
-    let source = FORM
-        .replace(
-            r#"action save() = "save""#,
-            r#"action save() = "save"; action request(Value) = "request""#,
-        )
-        .replace(
-            "default-value: 20",
-            "value: 20; on change(value) => emit request(value)",
-        );
+    let source = controlled_number(20);
     let mut ui = Ui::new(&source);
     ui.replace_text("entry", "24");
     ui.key(KeyCode::Tab, false);
@@ -1050,33 +1042,27 @@ fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
 fn wrapped_field_text_owns_its_port_and_rebaselines_a_pristine_read() {
     let source = r#"
 @fret(1)
-
 state title: String = ""
 action save() = "save"
-template Main {
-    form &form { key: "form";
-        flex-direction: "column"
+export component Main() {
+    form &form(key: "form") {
         on submit => emit save()
-        field &field { key: "field";
-            value <=> title using change
-            required: true
-            box @part(input) {
-                text_input &title { key: "title";
-                    width: 160px
-                    height: 32px
-                }
+        field &field(key: "field", value <=> title using .change, required: true) {
+            row as export part input {
+                text_input &title(key: "title", w: 160px, h: 32px)
             }
         }
-        button &save @part(trigger) { key: "save";
-            value: "Save"
-            width: 100px
-            height: 32px
-        }
+        button &save(key: "save", value: "Save", w: 100px, h: 32px) as export part trigger
     }
 }
 "#;
     let mut ui = Ui::new(source);
-    ui.set("title", "Loaded".into());
+    let title = ui
+        .mount
+        .write_binding(ui.node("field"), "value")
+        .unwrap()
+        .path;
+    ui.set_path(title, "Loaded".into());
     assert_eq!(ui.tree.state_attr(ui.node("field"), "data-dirty"), None);
     assert_eq!(
         ui.tree.text_edit(ui.node("title")).unwrap().draft(),
@@ -1113,24 +1099,20 @@ fn disabling_a_wrapped_editor_rebinds_the_field_to_the_second_editor() {
     let source = r#"
 @fret(1)
 extern title: String = "title"
-state first_disabled: Bool = false
+extern first_disabled: Bool
 action save() = "save"
-template Main {
+export component Main() {
     form {
-        flex-direction: "column"
         on submit => emit save()
-        field &field { key: "field"; required: true
-            value <=> title using enter
-            box @part(input) {
-                text_input &first { key: "first"; width: 100px; height: 28px
-                    disabled: first_disabled
-                }
+        field &field(key: "field", required: true, value <=> title using .enter) {
+            row as export part input {
+                text_input &first(key: "first", w: 100px, h: 28px, disabled: first_disabled)
             }
-            box @part(input) {
-                text_input &second { key: "second"; width: 100px; height: 28px }
+            row as export part input {
+                text_input &second(key: "second", w: 100px, h: 28px)
             }
         }
-        button &save @part(trigger) { key: "save"; width: 100px; height: 28px }
+        button &save(key: "save", w: 100px, h: 28px) as export part trigger
     }
 }
 "#;
@@ -1217,24 +1199,23 @@ fn required_field_searches_every_input_wrapper_before_submitting() {
     let source = r#"
 @fret(1)
 action save() = "save"
-template Main {
+export component Main() {
     form {
-        flex-direction: "column"
         on submit => emit save()
-        field &field { key: "field"; required: true
-            box @part(input) { FIRST_INPUT }
-            box @part(input) {
-                text_input &editor { key: "editor"; width: 100px; height: 28px }
+        field &field(key: "field", required: true) {
+            row as export part input { FIRST_INPUT }
+            row as export part input {
+                text_input &editor(key: "editor", w: 100px, h: 28px)
             }
         }
-        button &save @part(trigger) { key: "save"; width: 100px; height: 28px }
+        button &save(key: "save", w: 100px, h: 28px) as export part trigger
     }
 }
 "#;
     for first in [
         r#"text("Title")"#,
-        r#"text_input { value: "Disabled"; disabled: true; height: 28px }"#,
-        r#"box { disabled: true; text_input { value: "Disabled"; height: 28px } }"#,
+        r#"text_input(value: "Disabled", disabled: true, h: 28px)"#,
+        r#"row(disabled: true) { text_input(value: "Disabled", h: 28px) }"#,
     ] {
         let mut ui = Ui::new(&source.replace("FIRST_INPUT", first));
         assert!(!ui.click_submit());
@@ -1248,39 +1229,50 @@ template Main {
 
 #[test]
 fn deeply_nested_fields_find_the_first_disabled_and_enabled_targets() {
+    use std::fmt::Write;
     use std::{sync::mpsc, thread, time::Duration};
 
     let (finished, result) = mpsc::channel();
     let worker = thread::spawn(move || {
         let depth = 28;
-        let nested = format!(
-            "{}{}{}",
-            "box @part(input) { field {\n".repeat(depth),
+        let mut source = String::from(
             r#"
-                text_input @part(input) { key: "disabled-leaf"; disabled: true }
-                text_input @part(input) { key: "later-disabled"; disabled: true }
-            "#,
-            "} }\n".repeat(depth),
-        );
-        let source = r#"
 @fret(1)
-state later_disabled: Bool = true
+extern later_disabled: Bool
 action save() = "save"
-template Main {
+export component Main() {
     form {
         on submit => emit save()
-        field { key: "field"; required: true
-            NESTED_FIELDS
-            box @part(input) {
-                text_input { key: "enabled"; disabled: later_disabled }
-                text_input { key: "later-enabled"; disabled: later_disabled }
+        field &owner(key: "field", required: true) {
+            row as export part input { NestedFields0 }
+            row as export part input {
+                text_input(key: "enabled", disabled: later_disabled)
+                text_input(key: "later-enabled", disabled: later_disabled)
             }
         }
-        button @part(trigger) { key: "save" }
+        button(key: "save") as export part trigger
     }
 }
-"#;
-        let mut ui = Ui::new(&source.replace("NESTED_FIELDS", &nested));
+"#,
+        );
+        // Component calls keep each source block within the nesting limit.
+        for first in (0..depth).step_by(7) {
+            writeln!(source, "component NestedFields{first}() {{").unwrap();
+            let end = (first + 7).min(depth);
+            source.push_str("field {\n");
+            source.push_str(&"field as export part input {\n".repeat(end - first - 1));
+            if end == depth {
+                source.push_str(
+                    r#"text_input(key: "disabled-leaf", disabled: true) as export part input
+text_input(key: "later-disabled", disabled: true) as export part input
+"#,
+                );
+            } else {
+                writeln!(source, "row as export part input {{ NestedFields{end} }}").unwrap();
+            }
+            source.push_str(&"}\n".repeat(end - first + 1));
+        }
+        let mut ui = Ui::new(&source);
         let field = ui.node("field");
         assert_eq!(
             ui.tree.semantic_node(field).unwrap().controls,
@@ -1318,19 +1310,18 @@ fn required_portaled_field_blocks_submit_under_a_disabled_structural_parent() {
         r#"
 @fret(1)
 action save() = "save"
-template Main {
+export component Main() {
     form {
-        flex-direction: "column"
         on submit => emit save()
-        box { key: "panel"; width: 120px; height: 40px }
-        box { key: "disabled-parent"; disabled: true
-            box { key: "popup"
-                field { key: "field"; required: true
-                    text_input @part(input) { key: "editor"; width: 100px; height: 28px }
+        row(key: "panel", w: 120px, h: 40px)
+        row(key: "disabled-parent", disabled: true) {
+            row(key: "popup") {
+                field(key: "field", required: true) {
+                    text_input(key: "editor", w: 100px, h: 28px) as export part input
                 }
             }
         }
-        button @part(trigger) { key: "save"; width: 100px; height: 28px }
+        button(key: "save", w: 100px, h: 28px) as export part trigger
     }
 }
 "#,
@@ -1386,14 +1377,12 @@ fn split_with_no_measured_travel_exposes_a_fixed_domain_until_resized() {
         r#"
 @fret(1)
 state split_width: Int = 8
-template Main {
-    split_pane &split { key: "split"
-        width: split_width
-        height: 28px
-        default-value: 0.6
-        box @part(first)
-        box &divider @part(handle) { key: "divider"; width: 8px }
-        box @part(second)
+extern resized_width: Int?
+export component Main() {
+    split_pane &split(key: "split", w: (resized_width ?? split_width) * 1px, h: 28px, default_value: 0.6) {
+        row as export part first
+        row &divider(key: "divider", w: 8px) as export part handle
+        row as export part second
     }
 }
 "#,
@@ -1403,7 +1392,7 @@ template Main {
     let numeric = semantic.numeric.unwrap();
     assert_eq!(numeric.min, numeric.max);
     assert!(!semantic.actions.contains(SemanticsActions::SET_VALUE));
-    ui.set("split_width", 100.into());
+    ui.set("resized_width", 100.into());
     let semantic = ui.tree.semantic_node(divider).unwrap();
     let numeric = semantic.numeric.unwrap();
     assert_eq!([numeric.min, numeric.max, numeric.value], [0.0, 1.0, 0.6]);
@@ -1414,19 +1403,13 @@ template Main {
 fn split_stays_collapsed_at_the_resized_minimum_and_restores_its_ratio() {
     let source = r#"
 @fret(1)
-
 state split_width: Int = 220
-template Main {
-    split_pane &split { key: "split";
-        width: split_width
-        height: 28px
-        min-first: 44
-        default-value: 0.6
-        box &first @part(first) { key: "first" }
-        box &divider @part(handle) { key: "divider";
-            width: 8px
-        }
-        box @part(second)
+extern resized_width: Int?
+export component Main() {
+    split_pane &split(key: "split", w: (resized_width ?? split_width) * 1px, h: 28px, min_first: 44, default_value: 0.6) {
+        row &first(key: "first") as export part first
+        row &divider(key: "divider", w: 8px) as export part handle
+        row as export part second
     }
 }
 "#;
@@ -1435,7 +1418,7 @@ template Main {
     ui.key(KeyCode::NumpadEnter, false);
     let collapsed = 44.0 / 212.0;
     assert_eq!(ui.state("split").accepted_value(), &UiValue::F64(collapsed));
-    ui.set("split_width", 310.into());
+    ui.set("resized_width", 310.into());
     ui.layout();
     let first = ui.tree.bounds(ui.node("first")).unwrap();
     assert!((first.width - 44.0).abs() < 0.1, "{first:?}");
@@ -1451,7 +1434,7 @@ template Main {
 #[test]
 fn ranges_pick_editable_thumb_restore_split_and_retire_old_viewport() {
     let mut ui = Ui::new(RANGES);
-    ui.set("values", UiValue::List([20.into(), 80.into()].into()));
+    ui.set("values", UiValue::List([20.0.into(), 80.0.into()].into()));
     let track = ui.tree.bounds(ui.node("track")).unwrap();
     let point = [track.x + track.width * 0.3, track.y + track.height / 2.0];
     ui.pointer(
@@ -1523,31 +1506,29 @@ fn ranges_pick_editable_thumb_restore_split_and_retire_old_viewport() {
 fn slider_swap_checks_the_solved_thumb_and_hands_off_focus_on_applied_receipt() {
     let source = r#"
 @fret(1)
-
-state values: Value = null
-action request(Value) = "request"
-template Main {
-    slider &slider { key: "slider";
-        value: values
-        on change(value) => emit request(value)
-        min: 0
-        max: 100
-        step: 1
-        collision: "swap"
-        width: 240px
-        height: 28px
-        box &track @part(track) { key: "track";
-            width: 240px
-            height: 24px
-            box &low @part(thumb) { key: "low";
-                width: 10px
-                height: 12px
-            }
-            box &high @part(thumb) { key: "high";
-                width: 10px
-                height: 12px
-            }
+extern values: List<Number>?
+action request(List<Number>?) = "request"
+component ControlledSlider() wraps headless::Slider {
+    event change(List<Number>?)
+    slider(
+        key: "slider",
+        value: values,
+        minimum: 0,
+        maximum: 100,
+        step: 1,
+        collision: "swap",
+        w: 240px,
+        h: 28px,
+    ) {
+        row &track(key: "track", w: 240px, h: 24px) as export part track {
+            row &low(key: "low", w: 10px, h: 12px) as export part thumb
+            row &high(key: "high", w: 10px, h: 12px) as export part thumb
         }
+    }
+}
+export component Main() {
+    ControlledSlider &slider {
+        on change(value) => emit request(value)
     }
 }
 "#;
@@ -1568,7 +1549,7 @@ template Main {
         )
     };
 
-    let mut ui = Ui::new(&source.replace("key: \"high\";", "key: \"high\"; disabled: true;"));
+    let mut ui = Ui::new(&source.replace(r#"key: "high","#, r#"key: "high", disabled: true,"#));
     ui.set("values", initial.clone());
     ui.focus("low");
     assert!(set_value(&mut ui).is_none());
@@ -1628,10 +1609,9 @@ template Main {
         assert_eq!(ui.tree.focused(), Some(ui.node(focused)));
     }
 
-    let local = source.replace(
-        "value: values\n        on change(value) => emit request(value)",
-        "default-value: values",
-    );
+    let local = source
+        .replace("value: values,", "default_value: values,")
+        .replace("on change(value) => emit request(value)", "");
     let mut ui = Ui::new(&local);
     ui.set("values", initial.clone());
     ui.layout();

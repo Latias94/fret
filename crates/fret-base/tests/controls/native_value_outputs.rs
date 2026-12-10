@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, WriteOutcome, WriteRejection};
 use fret_core::{ChangeSource, SeatId, UiTree};
 use fret_data::{DataStore, UiValue, parse_blueprint};
@@ -5,25 +7,24 @@ use fret_data::{DataStore, UiValue, parse_blueprint};
 #[test]
 fn native_outputs_follow_controller_defaults_and_local_commits() {
     let source = r#"@fret(1)
-        template Selection {
-            out checked: Bool = &inner.value
-            switch &inner {
-                default-value: true
-                box @part(trigger) { key: "authored-trigger" }
-            }
-        }
-        template Main {
-            switch &implicit {
-                box @part(trigger) { key: "implicit-trigger" }
-            }
-            Selection &authored
-            box { key: "implicit-view"; disabled: &implicit.value }
-            box { key: "authored-view"; disabled: &authored.checked }
-            if (&implicit.value) {
-                box { key: "enabled-content" }
-            }
-        }
-        "#;
+export component Selection() {
+    out checked: Bool = &inner.value
+    switch &inner(default_value: true) {
+        row(key: "authored-trigger") as export part trigger
+    }
+}
+export component Main() {
+    switch &implicit {
+        row(key: "implicit-trigger") as export part trigger
+    }
+    Selection &authored
+    row(key: "implicit-view", disabled: &implicit.value)
+    row(key: "authored-view", disabled: &authored.checked)
+    if &implicit.value {
+        row(key: "enabled-content")
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::default();
     let mut base = BaseRuntime::default();
@@ -37,8 +38,8 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
         )
         .unwrap();
     let root = mount.root();
-    let implicit_view = tree.find_by_key(root, "implicit-view").unwrap();
-    let authored_view = tree.find_by_key(root, "authored-view").unwrap();
+    let implicit_view = find_by_key(&tree, &store, &mount, root, "implicit-view").unwrap();
+    let authored_view = find_by_key(&tree, &store, &mount, root, "authored-view").unwrap();
     assert_eq!(
         mount.active_prop(&store, implicit_view, "disabled"),
         Some(UiValue::Bool(false))
@@ -47,10 +48,10 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
         mount.active_prop(&store, authored_view, "disabled"),
         Some(UiValue::Bool(true))
     );
-    assert!(tree.find_by_key(root, "enabled-content").is_none());
+    assert!(find_by_key(&tree, &store, &mount, root, "enabled-content").is_none());
 
     for key in ["implicit-trigger", "authored-trigger"] {
-        let target = tree.find_by_key(root, key).unwrap();
+        let target = find_by_key(&tree, &store, &mount, root, key).unwrap();
         base.handle(
             &mut tree,
             &mut store,
@@ -72,11 +73,11 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
         mount.active_prop(&store, authored_view, "disabled"),
         Some(UiValue::Bool(false))
     );
-    assert!(tree.find_by_key(root, "enabled-content").is_some());
+    assert!(find_by_key(&tree, &store, &mount, root, "enabled-content").is_some());
 
     let reload = source.replace(
-        "box { key: \"enabled-content\" }",
-        "box { key: \"reloaded-content\" }",
+        "row(key: \"enabled-content\")",
+        "row(key: \"reloaded-content\")",
     );
     base.reload(
         &mut tree,
@@ -85,7 +86,7 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
         parse_blueprint(&reload).unwrap(),
     )
     .unwrap();
-    assert!(tree.find_by_key(root, "reloaded-content").is_some());
+    assert!(find_by_key(&tree, &store, &mount, root, "reloaded-content").is_some());
     assert_eq!(
         mount.active_prop(&store, authored_view, "disabled"),
         Some(UiValue::Bool(false))
@@ -94,7 +95,7 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
     base.hard_reset_mount_state(&mut tree, &mut store, &mut mount)
         .unwrap();
     base.flush(&mut tree, &mut store, &mut mount).unwrap();
-    assert!(tree.find_by_key(root, "reloaded-content").is_none());
+    assert!(find_by_key(&tree, &store, &mount, root, "reloaded-content").is_none());
     assert_eq!(
         mount.active_prop(&store, authored_view, "disabled"),
         Some(UiValue::Bool(true))
@@ -105,15 +106,14 @@ fn native_outputs_follow_controller_defaults_and_local_commits() {
 fn native_output_uses_accepted_receipts_and_external_values() {
     let source = parse_blueprint(
         r#"@fret(1)
-        extern enabled: Bool
-        template Main {
-            switch &control {
-                value <=> enabled
-                box @part(trigger) { key: "trigger" }
-            }
-            box { key: "mirror"; disabled: &control.value }
-        }
-        "#,
+extern enabled: Bool
+export component Main() {
+    switch &control(value <=> enabled) {
+        row(key: "trigger") as export part trigger
+    }
+    row(key: "mirror", disabled: &control.value)
+}
+"#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -125,8 +125,8 @@ fn native_output_uses_accepted_receipts_and_external_values() {
         .mount(&mut tree, &mut store, source, "Main", Default::default())
         .unwrap();
     let surface = mount.root();
-    let mirror = tree.find_by_key(surface, "mirror").unwrap();
-    let target = tree.find_by_key(surface, "trigger").unwrap();
+    let mirror = find_by_key(&tree, &store, &mount, surface, "mirror").unwrap();
+    let target = find_by_key(&tree, &store, &mount, surface, "trigger").unwrap();
     let activate = |base: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore| {
         base.handle(
             tree,

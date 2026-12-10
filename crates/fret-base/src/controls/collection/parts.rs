@@ -204,6 +204,7 @@ impl BaseRuntime {
                 let value = mount
                     .active_prop(store, node, "item-key")
                     .filter(is_row_key)
+                    .or_else(|| mount.active_prop(store, node, "key"))
                     .or_else(|| tree.key(node).map(UiValue::from));
                 let Some((key, value)) = value
                     .and_then(|value| Some((RowKey::from_value(&value)?, value)))
@@ -516,9 +517,6 @@ impl BaseRuntime {
 }
 
 pub(super) fn text_label(tree: &UiTree, node: NodeId) -> Option<SmolStr> {
-    match tree.kind(node)? {
-        NodeKind::Text(text) if !text.is_empty() => Some(text.clone()),
-        NodeKind::RichText(rich) if !rich.text.is_empty() => Some(rich.text.clone()),
-        _ => None,
-    }
+    let text = tree.text_content(node)?.as_str();
+    (!text.is_empty()).then(|| text.into())
 }

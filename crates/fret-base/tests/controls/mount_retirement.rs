@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
     ChangeSource, EditPhase, EventKind, NodeKind, NodeStyle, RemovalLagged, SeatId, UiAction,
@@ -13,7 +15,9 @@ fn base_retires_a_removed_mount_through_its_delta_after_the_removal_journal_lags
     let [mut removed, kept] = [(); 2].map(|_| {
         let blueprint = parse_blueprint(
             r#"@fret(1)
-template Main { toggle { box @part(trigger) } }"#,
+export component Main() {
+    toggle { row as export part trigger }
+}"#,
         )
         .unwrap();
         base.mount(&mut tree, &mut store, blueprint, "Main", Default::default())
@@ -58,7 +62,10 @@ fn recycled_control_rejects_a_receipt_before_its_mount_delta_is_delivered() {
     assert!(store.set(selected, false.into()));
     let module = parse_blueprint(
         r#"@fret(1)
-template Row { toggle &control { key: "control"; value <=> selected; box &target @part(trigger) { key: "target" } } }"#,
+extern selected: Bool
+export component Row() {
+    toggle &control(key: "control", value <=> selected) { row &target(key: "target") as export part trigger }
+}"#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)
@@ -69,8 +76,8 @@ template Row { toggle &control { key: "control"; value <=> selected; box &target
     let mount = pool.row_mount(&"old").unwrap();
     base.attach(&mut tree, &mut store, mount).unwrap();
     let _ = mount.take_delta(&mut store);
-    let root = tree.find_by_key(mount.root(), "control").unwrap();
-    let target = tree.find_by_key(root, "target").unwrap();
+    let root = find_by_key(&tree, &store, mount, mount.root(), "control").unwrap();
+    let target = find_by_key(&tree, &store, mount, root, "target").unwrap();
     let id = base.control(root).unwrap();
     let identities = [root, target].map(|node| tree.semantics_id(node));
     let commit = |base: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore| {
@@ -98,8 +105,14 @@ template Row { toggle &control { key: "control"; value <=> selected; box &target
     pool.reconcile(&mut tree, &mut store, surface, [("new", &[][..])])
         .unwrap();
     let mount = pool.row_mount(&"new").unwrap();
-    assert_eq!(tree.find_by_key(mount.root(), "control"), Some(root));
-    assert_eq!(tree.find_by_key(root, "target"), Some(target));
+    assert_eq!(
+        find_by_key(&tree, &store, mount, mount.root(), "control"),
+        Some(root)
+    );
+    assert_eq!(
+        find_by_key(&tree, &store, mount, root, "target"),
+        Some(target)
+    );
     for (node, old) in [root, target].into_iter().zip(identities) {
         assert_ne!(tree.semantics_id(node), old);
     }
@@ -130,15 +143,13 @@ fn retiring_an_edit_target_retracts_its_queued_commit() {
         assert!(store.set(selected, false.into()));
         let blueprint = parse_blueprint(
             r#"@fret(1)
+extern selected: Bool
 action notify()
-template Main {
-    toggle &control {
-        key: "control"
-        value <=> selected
-        box &target @part(trigger) { key: "target" }
+export component Main() {
+    toggle &control(key: "control", value <=> selected) {
+        row &target(key: "target") as export part trigger
     }
-    button &notice {
-        key: "notice"
+    button &notice(key: "notice") {
         on click => emit notify()
     }
 }"#,
@@ -147,8 +158,8 @@ template Main {
         let mount = base
             .mount(&mut tree, &mut store, blueprint, "Main", Default::default())
             .unwrap();
-        let target = tree.find_by_key(mount.root(), "target").unwrap();
-        let notice = tree.find_by_key(mount.root(), "notice").unwrap();
+        let target = find_by_key(&tree, &store, &mount, mount.root(), "target").unwrap();
+        let notice = find_by_key(&tree, &store, &mount, mount.root(), "notice").unwrap();
         let mut edit = |event| {
             base.handle(
                 &mut tree,

@@ -1,6 +1,8 @@
+use std::sync::{Arc, Weak};
+
 use fret_core::{NodeId, OccupantEpoch, OccupantId, TreeId, UiTree};
 use fret_data::{
-    patch::{CustomTagSpec, MountDelta, MountedBlueprint},
+    patch::{CompiledModule, CustomTagSpec, MountDelta, MountedBlueprint},
     schema::PartSpec,
 };
 use smallvec::SmallVec;
@@ -17,6 +19,7 @@ pub struct MountedParts {
     bindings: SmallVec<[(PartId, OccupantId); 6]>,
     generation: u32,
     source: Option<OccupantId>,
+    module: Weak<CompiledModule>,
 }
 
 impl MountedParts {
@@ -40,6 +43,7 @@ impl MountedParts {
             bindings: SmallVec::new(),
             generation: 0,
             source,
+            module: Arc::downgrade(mount.module()),
         };
         if source.is_some() {
             for node in owned_descendants(tree, mount, root) {
@@ -120,6 +124,10 @@ impl MountedParts {
         if mount.tree_id() != tree.id() || self.tree != tree.id() {
             return false;
         }
+        let reloaded = self.module.as_ptr() != Arc::as_ptr(mount.module());
+        if reloaded {
+            self.module = Arc::downgrade(mount.module());
+        }
         let source = (mount.is_live_node(self.root) && mount.tag(self.root) == Some(self.tag))
             .then(|| tree.occupant_id(self.root))
             .flatten();
@@ -142,17 +150,23 @@ impl MountedParts {
         };
         let mut changed = delta.sessions_reset.contains(&self.root);
         let mut released: SmallVec<[OccupantId; 6]> = SmallVec::new();
-        if !delta.parts_changed.is_empty() || !delta.dirty_parents.is_empty() {
-            self.bindings.retain(|&mut (_, occupant)| {
+        if reloaded || !delta.parts_changed.is_empty() || !delta.dirty_parents.is_empty() {
+            self.bindings.retain(|&mut (part, occupant)| {
                 let node = occupant.node;
-                let keep =
-                    mount.is_live_node(node) && boundary(tree, mount, node) == Some(self.root);
+                let keep = mount.is_live_node(node)
+                    && mount.part(node) == Some(part.0)
+                    && boundary(tree, mount, node) == Some(self.root);
                 if !keep {
                     released.push(occupant);
                     changed = true;
                 }
                 keep
             });
+        }
+        if reloaded {
+            for node in owned_descendants(tree, mount, self.root) {
+                changed |= self.update(tree, mount, node, |occupant| released.push(occupant));
+            }
         }
         for &node in delta
             .removed

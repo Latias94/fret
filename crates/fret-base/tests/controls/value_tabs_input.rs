@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::BaseRuntime;
 use fret_core::{
     InputDeviceId, InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode, KeyStroke,
@@ -9,29 +11,26 @@ use fret_data::{DataStore, parse_blueprint};
 
 const TABS: &str = r#"
 @fret(1)
-
-action close(RowKey) = "close"
-template Main {
-    tabs &tabs {
-        default-value: "first"
-        on close(request) => emit close(request.key)
-        box @part(strip) {
-            box &first @part(tab) {
-                id: "first"
-                item-key: "first"
-                closable: true
-                width: 80px
-                height: 30px
-            }
-            box &second @part(tab) {
-                id: "second"
-                item-key: "second"
-                closable: true
-                width: 80px
-                height: 30px
-                tab-index: -1
-            }
+action close(String) = "close"
+component ClosableTabs() wraps headless::Tabs {
+    event close(key: String)
+    tabs &tabs(default_value: "first") {
+        row as export part strip {
+            row &first(key: "first", item_key: "first", closable: true, w: 80px, h: 30px) as export part tab
+            row &second(
+                key: "second",
+                item_key: "second",
+                closable: true,
+                w: 80px,
+                h: 30px,
+                tab_index: -1,
+            ) as export part tab
         }
+    }
+}
+export component Main() {
+    ClosableTabs &tabs {
+        on close(key: closed) => emit close(closed)
     }
 }
 "#;
@@ -53,7 +52,7 @@ fn split_dispatch_keeps_middle_tab_presses_for_each_physical_mouse() {
     let surface = mount.root();
     tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 120.0])));
     let [first, second] = ["first", "second"].map(|key| {
-        let node = tree.find_by_key(surface, key).unwrap();
+        let node = find_by_key(&tree, &store, &mount, surface, key).unwrap();
         let rect = tree.visual_bounds(node).unwrap();
         [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
     });
@@ -124,7 +123,7 @@ fn tabs_navigation_does_not_retry_with_programmatic_focus() {
         )
         .unwrap();
     let surface = mount.root();
-    let first = tree.find_by_key(surface, "first").unwrap();
+    let first = find_by_key(&tree, &store, &mount, surface, "first").unwrap();
     assert!(tree.set_focus_in(surface, first));
     assert!(
         base.dispatch(
@@ -158,7 +157,7 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
         .unwrap();
     let surface = mount.root();
     tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 120.0])));
-    let header = tree.find_by_key(surface, "first").unwrap();
+    let header = find_by_key(&tree, &store, &mount, surface, "first").unwrap();
     let rect = tree.visual_bounds(header).unwrap();
     let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
     let pointer = PointerId::Mouse;

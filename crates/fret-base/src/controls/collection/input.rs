@@ -1,6 +1,7 @@
 use fret_core::{
     PointerId,
     input::{CueTrigger, Modifiers, PointerButton},
+    text::TextContent,
 };
 
 use crate::{controls::pointer_lease::PointerLease, virtual_axis::VirtualRange};
@@ -690,7 +691,7 @@ impl BaseRuntime {
             && collection.inline_input_value.is_empty()
             && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
                 if stroke.key == KeyCode::Backspace && stroke.modifiers.without_locks() == Modifiers::default())
-            && matches!(input.tree.kind(target), Some(NodeKind::Text(text)) if text.is_empty())
+            && matches!(input.tree.text_content(target), Some(TextContent::Plain(text)) if text.is_empty())
             && let Some(key) = self.controls[id]
                 .accepted_value()
                 .as_list()

@@ -9,7 +9,7 @@ use fret_core::{
         ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector,
         GestureRegistration, GestureSpec, OwnerStamp, PointerLockCursor, SequencePhase,
     },
-    layout::{FlexDirection, Length, Position},
+    layout::{AlignItems, AxisSizing, ContainerTopology, FlexDirection, Length, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsNumeric,
         SemanticsRole as Role,
@@ -48,8 +48,8 @@ const FILL: PartId = PartId("fill");
 const FIRST: PartId = PartId("first");
 const SECOND: PartId = PartId("second");
 const VIEWPORT: PartId = PartId("viewport");
-const AREA_TRACKS: [PartId; 2] = [PartId("horizontal-track"), PartId("vertical-track")];
-const AREA_THUMBS: [PartId; 2] = [PartId("horizontal-thumb"), PartId("vertical-thumb")];
+const AREA_TRACKS: [PartId; 2] = [PartId("horizontal_track"), PartId("vertical_track")];
+const AREA_THUMBS: [PartId; 2] = [PartId("horizontal_thumb"), PartId("vertical_thumb")];
 const AXES: [Orientation; 2] = [Orientation::Horizontal, Orientation::Vertical];
 
 const ORIENTATION: PropSpec =
@@ -115,6 +115,8 @@ pub(crate) const SLIDER: ControlSpec = ControlSpec {
         SLIDER_VALUE.value_properties()[1],
         PropSpec::new("min", PropType::Scalar),
         PropSpec::new("max", PropType::Scalar),
+        PropSpec::new("minimum", PropType::Scalar),
+        PropSpec::new("maximum", PropType::Scalar),
         STEP,
         PropSpec::new("large-step", PropType::Scalar),
         ORIENTATION,
@@ -945,8 +947,9 @@ impl Range {
         self.step = match &mut self.model {
             Model::Slider(slider) => {
                 let previous = (slider.domain, slider.gap_steps, slider.collision);
-                let min = number("min").unwrap_or(0.0);
-                let max = number("max").unwrap_or(100.0).max(min);
+                let [min, max] = crate::controls::drag_number::numeric_bounds(&prop);
+                let min = min.unwrap_or(0.0);
+                let max = max.unwrap_or(100.0).max(min);
                 let max = if (max - min).is_finite() { max } else { min };
                 let step = step.unwrap_or_else(|| {
                     if max > min {
@@ -1042,16 +1045,22 @@ impl Range {
                 }
             }
             Model::Split(split) => {
-                let direction = match self.axis {
-                    Orientation::Horizontal => FlexDirection::Row,
-                    Orientation::Vertical => FlexDirection::Column,
+                let (direction, topology) = match self.axis {
+                    Orientation::Horizontal => (FlexDirection::Row, ContainerTopology::Row),
+                    Orientation::Vertical => (FlexDirection::Column, ContainerTopology::Col),
                 };
-                if tree
-                    .style(root)
-                    .is_some_and(|style| style.flex_direction != direction)
-                {
+                if tree.style(root).is_some_and(|style| {
+                    style.flex_direction != direction
+                        || style.topology.is_some_and(|current| current != topology)
+                }) {
                     let _ = tree.node_mut(root).and_then(|mut node| {
-                        node.edit_style(|style| style.flex_direction = direction)
+                        node.edit_style(|style| {
+                            style.flex_direction = direction;
+                            if style.topology.is_some() {
+                                style.topology = Some(topology);
+                                style.align_items = AlignItems::STRETCH;
+                            }
+                        })
                     });
                 }
                 if let Some(handle) = part(HANDLE)
@@ -1911,6 +1920,29 @@ fn sync_pane(
     });
     let zero = Length::Px(0.0);
     let grow = grow * 2.0;
+    let slot = AxisSizing::ClampFr {
+        min: minimum,
+        fr: grow,
+        max: (maximum != Length::Auto).then_some(maximum),
+    };
+    if tree
+        .style(node)
+        .is_some_and(|style| style.topology.is_some())
+    {
+        let current = tree.style(node).and_then(|style| match axis {
+            Orientation::Horizontal => style.w,
+            Orientation::Vertical => style.h,
+        });
+        if current != Some(slot) {
+            let _ = tree.node_mut(node).and_then(|mut node| {
+                node.edit_style(|style| match axis {
+                    Orientation::Horizontal => style.w = Some(slot),
+                    Orientation::Vertical => style.h = Some(slot),
+                })
+            });
+        }
+        return;
+    }
     if tree.style(node).is_some_and(|style| {
         style.flex_basis != zero
             || style.flex_grow != grow
@@ -1950,11 +1982,7 @@ fn area_track_bounds(
     let cross = AXES[1 - axis_index(axis)];
     let [start, extent] = segment(viewport, cross);
     let style = tree.style(bar)?;
-    let length = if cross == Orientation::Horizontal {
-        style.width
-    } else {
-        style.height
-    };
+    let length = authored_axis_length(&style, cross);
     let measured = tree.bounds(bar).map_or(0.0, |rect| segment(rect, cross)[1]);
     let thickness = match length {
         Length::Px(_) | Length::Percent(_) => resolve_length(length, extent),
@@ -1993,11 +2021,7 @@ fn place_thumb(
     if width <= 0.0
         && let Some(style) = tree.style(thumb)
     {
-        let authored = if cross == Orientation::Horizontal {
-            style.width
-        } else {
-            style.height
-        };
+        let authored = authored_axis_length(&style, cross);
         width = match authored {
             Length::Px(_) | Length::Percent(_) => resolve_length(authored, cross_extent),
             _ => cross_extent,
@@ -2012,6 +2036,19 @@ fn place_thumb(
     let start = start + (extent - length).max(0.0) * fraction as f32;
     set_bounds(tree, thumb, with_segment(rect, axis, start, length));
     Some(start + length * 0.5)
+}
+
+fn authored_axis_length(style: &fret_core::NodeStyle, axis: Orientation) -> Length {
+    let (slot, length) = match axis {
+        Orientation::Horizontal => (style.w, style.width),
+        Orientation::Vertical => (style.h, style.height),
+    };
+    match slot {
+        Some(AxisSizing::Fixed(length) | AxisSizing::Length(length)) => length,
+        Some(AxisSizing::Percent(percent)) => Length::Percent(percent),
+        Some(_) => Length::Auto,
+        None => length,
+    }
 }
 
 fn place_fill(

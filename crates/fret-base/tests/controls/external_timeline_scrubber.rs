@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use crate::fixture::find_by_key;
+
 use fret_base::{
     ChangeReason, ControlMetadata, ControlPortSpec, ControlProjector, ControlledPort, EditKey,
     EditOrigin, EditProposal, EffectOp, MountedParts, PartId, PortKind, PortMode, Projection,
@@ -59,24 +61,13 @@ const TAGS: &[CustomTagSpec] = &[
 
 const SOURCE: &str = r#"
 @fret(1)
-
-template Timeline {
-    timeline_scrubber &timeline {
-        key: "timeline"
-        value <=> playback
-        width: 200px
-        height: 24px
-        box &track @part(track) {
-            width: 100px
-            height: 24px
-        }
-        box &playhead @part(playhead) {
-            width: 10px
-            height: 24px
-        }
-        box &handle @part(handle) {
-            width: 90px
-            height: 24px
+extern playback: Number
+export component Timeline() {
+    timeline_scrubber &timeline(key: "timeline", value <=> playback, w: 200px, h: 24px) {
+        row {
+            row &track(w: 100px, h: 24px) as export part track
+            row &playhead(w: 10px, h: 24px) as export part playhead
+            row &handle(w: 90px, h: 24px) as export part handle
         }
     }
 }
@@ -346,7 +337,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
         )
         .unwrap();
     let surface = mount.root();
-    let root = tree.find_by_key(surface, "timeline").unwrap();
+    let root = find_by_key(&tree, &store, &mount, surface, "timeline").unwrap();
     let mut foreign_port = ControlledPort::new(root, VALUE, UiValue::F64(0.0));
     let parts = MountedParts::new(&tree, &mount, root, &TAG);
     assert!(!foreign_port.sync(&mut tree, &DataStore::new(), &mount, &parts));
@@ -569,7 +560,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     assert_eq!(scrubber.port.view().accepted, &UiValue::F64(70.0));
     assert_ne!(scrubber.parts.part(HANDLE), Some(handle));
 
-    let local = rebound.replace("value <=> alternate", "default-value: 5.0");
+    let local = rebound.replace("value <=> alternate", "default_value: 5.0");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -600,15 +591,29 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
 
 #[test]
 fn authored_scrubs_publish_all_phases_and_keep_absolute_one_shots() {
-    let source = SOURCE.replace(
-        "template Timeline",
-        "extern playback: Number = \"playback\"\naction seek(Number) = \"timeline.seek\"\ntemplate Timeline",
-    ).replace("value <=> playback", "value: playback\n        on change(value) => emit seek(value)");
+    let source = r#"
+@fret(1)
+extern playback: Number
+action seek(Number) = "timeline.seek"
+component TimelineControl() wraps headless::TimelineScrubber {
+    event change(Number)
+    timeline_scrubber(key: "timeline", value: playback, w: 200px, h: 24px) {
+        row(w: 100px, h: 24px) as export part track
+        row(w: 10px, h: 24px) as export part playhead
+        row(w: 90px, h: 24px) as export part handle
+    }
+}
+export component Timeline() {
+    TimelineControl {
+        on change(value) => emit seek(value)
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let path = store.path("playback");
     assert!(store.set(path, UiValue::F64(10.0)));
-    let mut mount = parse_blueprint(&source)
+    let mut mount = parse_blueprint(source)
         .unwrap()
         .compile(TAGS)
         .unwrap()
@@ -623,7 +628,7 @@ fn authored_scrubs_publish_all_phases_and_keep_absolute_one_shots() {
         )
         .unwrap();
     let surface = mount.root();
-    let root = tree.find_by_key(surface, "timeline").unwrap();
+    let root = find_by_key(&tree, &store, &mount, surface, "timeline").unwrap();
     let mut scrubber = TimelineScrubber::new(&mut tree, &store, &mount, root);
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 24.0])));
     let origin = EditOrigin {
@@ -758,7 +763,7 @@ fn authored_scrubs_publish_all_phases_and_keep_absolute_one_shots() {
 fn external_edit_requires_owned_parts_and_a_current_part_session() {
     let source = SOURCE.replace(
         "    timeline_scrubber",
-        "    box &foreign { key: \"foreign\"; focusable: true; width: 30px; height: 24px }\n    timeline_scrubber",
+        "    row &foreign(key: \"foreign\", focusable: true, w: 30px, h: 24px)\n    timeline_scrubber",
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -779,11 +784,11 @@ fn external_edit_requires_owned_parts_and_a_current_part_session() {
         )
         .unwrap();
     let surface = mount.root();
-    let root = tree.find_by_key(surface, "timeline").unwrap();
+    let root = find_by_key(&tree, &store, &mount, surface, "timeline").unwrap();
     let mut scrubber = TimelineScrubber::new(&mut tree, &store, &mount, root);
     mount.take_delta(&mut store);
     let handle = scrubber.parts.part(HANDLE).unwrap();
-    let foreign = tree.find_by_key(surface, "foreign").unwrap();
+    let foreign = find_by_key(&tree, &store, &mount, surface, "foreign").unwrap();
     assert!(!scrubber.projector.project_part(
         &mut tree,
         &scrubber.parts,
@@ -915,8 +920,8 @@ fn external_edit_requires_owned_parts_and_a_current_part_session() {
 #[test]
 fn nested_boundary_retires_previously_owned_descendant_parts() {
     let source = SOURCE.replace(
-        "box &handle @part(handle) {\n            width: 90px\n            height: 24px\n        }",
-        "box &wrapper { key: \"wrapper\"; box &handle @part(handle) { key: \"handle\"; width: 90px; height: 24px } }",
+        "row &handle(w: 90px, h: 24px) as export part handle",
+        r#"row &wrapper(key: "wrapper") { row &handle(key: "handle", w: 90px, h: 24px) as export part handle }"#,
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -941,7 +946,7 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         )
         .unwrap();
     mount.take_delta(&mut store);
-    let root = tree.find_by_key(mount.root(), "timeline").unwrap();
+    let root = find_by_key(&tree, &store, &mount, mount.root(), "timeline").unwrap();
     let mut outer = MountedParts::new(&tree, &mount, root, &tags[0]);
     let handle = outer.part(HANDLE).unwrap();
     let projector = ControlProjector::new(&mut tree);
@@ -959,7 +964,7 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         FocusOnPointer::KeepPrior
     ));
     assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::KeepPrior);
-    let rebound = source.replace("box &wrapper", "nested &wrapper");
+    let rebound = source.replace("row &wrapper", "nested &wrapper");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -967,8 +972,11 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         parse_blueprint(&rebound).unwrap(),
     )
     .unwrap();
-    let wrapper = tree.find_by_key(root, "wrapper").unwrap();
-    assert_eq!(tree.find_by_key(wrapper, "handle"), Some(handle));
+    let wrapper = find_by_key(&tree, &store, &mount, root, "wrapper").unwrap();
+    assert_eq!(
+        find_by_key(&tree, &store, &mount, wrapper, "handle"),
+        Some(handle)
+    );
     assert!(outer.sync(&mut tree, &mount, &mount.take_delta(&mut store), &projector));
     assert_eq!(outer.part(HANDLE), None);
     assert_eq!(tree.focus_mode(handle), FocusMode::None);

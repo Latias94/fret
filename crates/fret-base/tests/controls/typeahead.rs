@@ -8,141 +8,75 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
 @fret(1)
-
 action clicked() = "clicked"
 action picked() = "picked"
-action renamed(Object) = "renamed"
-template Row {
-    state row_key: String = ""
-    state label: String = ""
-    box @part(item) {
-        height: 20px
-        width: 160px
-        text &row_label { key: "row_label";
-            text: label
-            width: 80px
-        }
-        text_input @part(input) {
-            width: 80px
-            height: 20px
+action renamed(key: RowKey, label: String) = "renamed"
+component RenameTree() wraps headless::TreeView {
+    event rename(key: RowKey, label: String)
+    tree_view &outline(
+        key: "outline",
+        row_template: "Row",
+        row_capacity: 4,
+        row_overscan: 0,
+        row_height: 20,
+        w: 160px,
+        h: 60px,
+    ) {
+        scroll_view(w: 160px, h: 60px, axis: .y) {
+            host_slot &rows(key: "rows") as export part content
         }
     }
 }
-template Controls {
-    box {
-        width: 410px
-        height: 380px
-        flex-direction: "column"
-        listbox &list { key: "list";
-            width: 160px
-            box @part(content) {
-                flex-direction: "column"
-                text @part(option) {
-                    value: "Other"
-                    item-key: "other"
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Pine"
-                    item-key: "pine"
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Pine Blocked"
-                    item-key: "blocked"
-                    disabled: true
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Pine Grove"
-                    item-key: "grove"
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Plum"
-                    item-key: "plum"
-                    height: 20px
-                }
+export component Row() {
+    state row_key: String = ""
+    state label: String = ""
+    row(h: 20px, w: 160px) as export part item {
+        text &row_label(label, key: "row_label", w: 80px)
+        text_input(w: 80px, h: 20px) as export part input
+    }
+}
+export component Outline() {
+    RenameTree &outline {
+        on rename(key: row, label: label) => emit renamed(key: row, label: label)
+    }
+}
+export component Controls() {
+    col(w: 410px, h: 380px) {
+        listbox &list(key: "list", w: 160px) {
+            col as export part content {
+                text("Other", item_key: "other", h: 20px) as export part option
+                text("Pine", item_key: "pine", h: 20px) as export part option
+                text("Pine Blocked", item_key: "blocked", disabled: true, h: 20px) as export part option
+                text("Pine Grove", item_key: "grove", h: 20px) as export part option
+                text("Plum", item_key: "plum", h: 20px) as export part option
             }
         }
-        select &select { key: "select";
-            multiple: true
-            text &select_trigger @part(trigger) { key: "select_trigger";
-                value: "Choose"
-                width: 100px
-                height: 20px
-            }
-            box @part(content) {
-                width: 160px
-                height: 60px
-                flex-direction: "column"
-                text @part(option) {
-                    value: "Other"
-                    item-key: "other"
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Pine"
-                    item-key: "pine"
-                    height: 20px
-                }
-                text @part(option) {
-                    value: "Pine Grove"
-                    item-key: "grove"
-                    height: 20px
-                }
+        select &select(key: "select", multiple: true) {
+            text &select_trigger("Choose", hit: .opaque, key: "select_trigger", w: 100px, h: 20px) as export part trigger
+            col(w: 160px, h: 60px) as export part content {
+                text("Other", item_key: "other", h: 20px) as export part option
+                text("Pine", item_key: "pine", h: 20px) as export part option
+                text("Pine Grove", item_key: "grove", h: 20px) as export part option
             }
         }
-        menu &menu { key: "menu";
-            text &trigger @part(trigger) { key: "trigger";
-                value: "Open"
-                width: 100px
-                height: 20px
-            }
-            box @part(content) {
-                width: 160px
-                height: 100px
-                flex-direction: "column"
-                menu_item &other @part(entry) { key: "other";
-                    aria-label: "Other"
-                    height: 20px
-                }
-                menu_item &pine @part(entry) { key: "pine";
-                    aria-label: "Pine"
-                    height: 20px
-                }
-                menu_item &blocked @part(entry) { key: "blocked";
-                    aria-label: "Pine Blocked"
-                    disabled: true
-                    height: 20px
-                }
-                menu_item &grove @part(entry) { key: "grove";
-                    aria-label: "Pine Grove"
+        menu &menu(key: "menu") {
+            text &trigger("Open", hit: .opaque, key: "trigger", w: 100px, h: 20px) as export part trigger
+            col(w: 160px, h: 100px) as export part content {
+                menu_item &other(key: "other", a11y_label: "Other", h: 20px) as export part entry
+                menu_item &pine(key: "pine", a11y_label: "Pine", h: 20px) as export part entry
+                menu_item &blocked(
+                    key: "blocked",
+                    a11y_label: "Pine Blocked",
+                    disabled: true,
+                    h: 20px,
+                ) as export part entry
+                menu_item &grove(key: "grove", a11y_label: "Pine Grove", h: 20px) as export part entry {
                     on select => emit picked()
-                    height: 20px
                     on click => {
                         emit clicked()
                     }
                 }
-                menu_item &plum @part(entry) { key: "plum";
-                    aria-label: "Plum"
-                    height: 20px
-                }
-            }
-        }
-        tree_view &outline { key: "outline";
-            row-template: "Row"
-            row-capacity: 4
-            row-overscan: 0
-            row-height: 20
-            on rename(request) => emit renamed(request)
-            width: 160px
-            height: 60px
-            scroll_view {
-                width: 160px
-                height: 60px
-                scroll-axis: "vertical"
-                host_slot &rows @part(content) { key: "rows" }
+                menu_item &plum(key: "plum", a11y_label: "Plum", h: 20px) as export part entry
             }
         }
     }
@@ -163,15 +97,20 @@ impl Scene {
     }
 
     fn with_source(source: &str) -> Self {
+        Self::mount(source, "Controls")
+    }
+
+    fn mount(source: &str, entry: &str) -> Self {
         let mut runtime = BaseRuntime::default();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        crate::fixture::seed_externs(&mut store, source, &[("muted", false.into())]);
         let mount = runtime
             .mount(
                 &mut tree,
                 &mut store,
                 parse_blueprint(source).unwrap(),
-                "Controls",
+                entry,
                 Default::default(),
             )
             .unwrap();
@@ -196,7 +135,9 @@ impl Scene {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
+            })
             .unwrap()
     }
 
@@ -287,9 +228,10 @@ impl Scene {
 
 #[test]
 fn disabled_ancestor_blocks_typeahead_and_enter_for_mounted_options() {
-    let source = SOURCE.replace(
-        "text @part(option) {\n                    value: \"Pine\"\n                    item-key: \"pine\"\n                    height: 20px\n                }",
-        r#"box { disabled: muted; text("Pine") @part(option) { item-key: "pine"; height: 20px } }"#,
+    let source = SOURCE.replace("action clicked()", "extern muted: Bool
+action clicked()").replace(
+        "text(\"Pine\", item_key: \"pine\", h: 20px) as export part option",
+        r#"row(disabled: muted) { text("Pine", item_key: "pine", h: 20px) as export part option }"#,
     );
     let mut scene = Scene::with_source(&source);
     let list = scene.node("list");
@@ -318,7 +260,9 @@ fn disabled_ancestor_blocks_typeahead_and_enter_for_mounted_options() {
 fn virtual_typeahead_cycles_from_the_pending_logical_match() {
     let mut scene = Scene::with_source(
         r#"@fret(1)
-template Controls { listbox &list { key: "list"; width: 160px; box @part(content) } }"#,
+export component Controls() {
+    listbox &list(key: "list", w: 160px) { row as export part content }
+}"#,
     );
     let list = scene.node("list");
     let id = scene.runtime.control(list).unwrap();
@@ -443,7 +387,7 @@ fn menu_space_search_suppresses_click_and_selection_until_timeout() {
 
 #[test]
 fn treeview_reveals_a_logical_match_and_activates_it_after_timeout() {
-    let mut scene = Scene::new();
+    let mut scene = Scene::mount(SOURCE, "Outline");
     let id = scene.add_tree_rows();
     let outline = scene.node("outline");
     assert_eq!(scene.active_label(outline), "Other");
@@ -475,7 +419,7 @@ fn treeview_reveals_a_logical_match_and_activates_it_after_timeout() {
 
 #[test]
 fn treeview_typeahead_leaves_preedit_and_commit_with_the_inline_editor() {
-    let mut scene = Scene::new();
+    let mut scene = Scene::mount(SOURCE, "Outline");
     let _ = scene.add_tree_rows();
     scene.type_key("p");
     assert!(scene.key(KeyCode::Function(2)).consumed);

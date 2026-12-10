@@ -38,9 +38,9 @@ use hover::{Hover, PATIENT_CLICK, Truncation, WARM_GRACE, hover_focus, opposite}
 use presentation::{LayerOpening, layer_live};
 pub(super) use swipe::{Swipe, SwipeDirection, cancel_swipe, route_swipe};
 
-const SAFE_ACTION: PartId = PartId("safe-action");
+const SAFE_ACTION: PartId = PartId("safe_action");
 const CLOSE: PartId = PartId("close");
-const AUTHORED_CLOSE: PartId = PartId("authored-close");
+const AUTHORED_CLOSE: PartId = PartId("authored_close");
 const OPEN: ControlPortSpec = ControlPortSpec {
     phase: fret_data::schema::PortPhase::Presence,
     name: "open",

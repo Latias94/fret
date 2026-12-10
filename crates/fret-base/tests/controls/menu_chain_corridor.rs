@@ -11,76 +11,46 @@ use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
 @fret(1)
-
-template MenuChain {
-    box {
-        width: 400px
-        height: 160px
-        flex-direction: "column"
-        menu &first {
-            key: "first"
-            height: 24px
-            flex-shrink: 0
-            box &first_trigger @part(trigger) {
-                key: "first_trigger"
-                width: 72px
-                height: 24px
-                aria-label: "File"
-            }
-            box &first_panel @part(content) {
-                key: "first_panel"
-                width: 72px
-                height: 48px
-                flex-direction: "column"
-                menu &second @part(entry) {
-                    key: "second"
-                    box &second_trigger @part(trigger) {
-                        key: "second_trigger"
-                        width: 72px
-                        height: 24px
-                        aria-label: "Recent"
-                    }
-                    box &second_panel @part(content) {
-                        key: "second_panel"
-                        width: 72px
-                        height: 48px
-                        flex-direction: "column"
-                        menu &third @part(entry) {
-                            key: "third"
-                            box &third_trigger @part(trigger) {
-                                key: "third_trigger"
-                                width: 72px
-                                height: 24px
-                                aria-label: "Projects"
-                            }
-                            box &third_panel @part(content) {
-                                key: "third_panel"
-                                width: 72px
-                                height: 48px
-                                menu_item &leaf @part(entry) {
-                                    key: "leaf"
-                                    width: 72px
-                                    height: 24px
-                                    aria-label: "Open"
-                                }
+export component MenuChain() {
+    col(w: 400px, h: 160px) {
+        menu &first(key: "first", h: 24px) {
+            row &first_trigger(
+                key: "first_trigger",
+                w: 72px,
+                h: 24px,
+                a11y_label: "File",
+            ) as export part trigger
+            col &first_panel(key: "first_panel", w: 72px, h: 48px) as export part content {
+                menu &second(key: "second") as export part entry {
+                    row &second_trigger(
+                        key: "second_trigger",
+                        w: 72px,
+                        h: 24px,
+                        a11y_label: "Recent",
+                    ) as export part trigger
+                    col &second_panel(key: "second_panel", w: 72px, h: 48px) as export part content {
+                        menu &third(key: "third") as export part entry {
+                            row &third_trigger(
+                                key: "third_trigger",
+                                w: 72px,
+                                h: 24px,
+                                a11y_label: "Projects",
+                            ) as export part trigger
+                            row &third_panel(key: "third_panel", w: 72px, h: 48px) as export part content {
+                                menu_item &leaf(
+                                    key: "leaf",
+                                    w: 72px,
+                                    h: 24px,
+                                    a11y_label: "Open",
+                                ) as export part entry
                             }
                         }
                     }
                 }
             }
         }
-        scroll_view &scroller {
-            key: "scroller"
-            width: 400px
-            height: 136px
-            scroll-axis: "vertical"
-            focusable: false
-            box &scroll_content {
-                key: "scroll_content"
-                width: 400px
-                height: 360px
-                flex-shrink: 0
-            }
+        scroll_view &scroller(key: "scroller", w: 400px, h: 136px, axis: .y, focusable: false) {
+            row &scroll_content(key: "scroll_content", w: 400px, h: 360px)
         }
     }
 }
@@ -130,7 +100,9 @@ impl MenuChain {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                crate::fixture::matches_key(&self.tree, &self.store, &self.mount, node, key)
+            })
             .unwrap_or_else(|| panic!("missing {key}"))
     }
 

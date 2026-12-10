@@ -6,10 +6,11 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, InputEvent, NodeKind, PseudoState as P, SeatId, UiTree, WakeReason,
+    ChangeSource, InputEvent, PseudoState as P, SeatId, UiTree, WakeReason,
     behaviors::Interaction,
     input::{KeyCode, PointerButton},
     semantics::{LiveRegion, SemanticsRole as R},
+    text::TextContent,
 };
 use fret_data::{
     UiValue,
@@ -193,8 +194,8 @@ impl Typewriter {
         };
         if self.has_text_prop {
             let matches_text = matches!(
-                tree.kind(text_node),
-                Some(NodeKind::Text(current)) if current.as_str() == self.text.as_str()
+                tree.text_content(text_node),
+                Some(TextContent::Plain(current)) if current == self.text.as_str()
             );
             if !matches_text {
                 let _ = tree.set_text_authoritative(text_node, self.text.clone());

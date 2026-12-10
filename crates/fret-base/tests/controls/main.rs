@@ -16,6 +16,7 @@ mod family5_disclosure_choices;
 mod family6_virtual_collections;
 mod feedback;
 mod field_validation;
+mod fixture;
 mod gesture_heap;
 mod ime_bidi_controls;
 mod menu_chain_corridor;

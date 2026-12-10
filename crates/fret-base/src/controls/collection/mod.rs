@@ -11,8 +11,8 @@ use std::{iter::successors, ops::Range, sync::Arc};
 
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, EditPhase, EventKind, InputEvent, NodeId,
-    NodeKind, OccupantId, PseudoState as P, SeatId, SeatSelectionCursor, SelectionCore,
-    SelectionDelta, TransactionId, UiTree,
+    OccupantId, PseudoState as P, SeatId, SeatSelectionCursor, SelectionCore, SelectionDelta,
+    TransactionId, UiTree,
     behaviors::{Interaction, PlacementTarget, SelectionMode},
     input::{ControlKeys, KeyCode, NavDirection},
     semantics::{SemanticsFlags as F, SemanticsRole as Role},
@@ -50,17 +50,17 @@ use virtual_window::Row;
 
 pub(crate) const OPTION: PartId = PartId("option");
 pub(crate) const GROUP: PartId = PartId("group");
-const GROUP_LABEL: PartId = PartId("group-label");
+const GROUP_LABEL: PartId = PartId("group_label");
 const LOADING: PartId = PartId("loading");
-const OPTION_LABEL: PartId = PartId("option-label");
-const VALUE_LABEL: PartId = PartId("value-label");
+const OPTION_LABEL: PartId = PartId("option_label");
+const VALUE_LABEL: PartId = PartId("value_label");
 const RESULTS: PartId = PartId("results");
 const SHORTCUT: PartId = PartId("shortcut");
-const DISABLED_REASON: PartId = PartId("disabled-reason");
+const DISABLED_REASON: PartId = PartId("disabled_reason");
 const EMPTY: PartId = PartId("empty");
 const CLOSE: PartId = PartId("close");
 const CHIP: PartId = PartId("chip");
-const CHIP_REMOVE: PartId = PartId("chip-remove");
+const CHIP_REMOVE: PartId = PartId("chip_remove");
 const CREATE: &str = "create";
 
 const STATUS: &[&str] = &[

@@ -1,3 +1,5 @@
+use crate::fixture::find_by_key;
+
 use fret_base::{BaseRuntime, ControlId, EditKey, RowKey, TreeRow, WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerId,
@@ -14,48 +16,39 @@ const PRIMARY: PointerButton = PointerButton::Primary;
 const RADIAL: &str = r#"
 @fret(1)
 extern choice: String?
-template Main {
-    radial_menu {
-        key: "control"
-        width: 200px; height: 200px
-        deadzone: 20
-        value <=> choice
-        box @part(item) { key: "east"; item-key: "east"; width: 24px; height: 24px }
-        box @part(item) { key: "south"; item-key: "south"; width: 24px; height: 24px; disabled: true }
-        box @part(item) { key: "west"; item-key: "west"; width: 24px; height: 24px }
-        box @part(item) { key: "north"; item-key: "north"; width: 24px; height: 24px }
+export component Main() {
+    radial_menu(key: "control", w: 200px, h: 200px, deadzone: 20, value <=> choice) {
+        row(key: "east", item_key: "east", w: 24px, h: 24px) as export part item
+        row(key: "south", item_key: "south", w: 24px, h: 24px, disabled: true) as export part item
+        row(key: "west", item_key: "west", w: 24px, h: 24px) as export part item
+        row(key: "north", item_key: "north", w: 24px, h: 24px) as export part item
     }
 }
 "#;
 
 const OUTLINE: &str = r#"
 @fret(1)
-action toggled(Object)
-template Main {
-    tree_view {
-        key: "control"
-        row-template: "Row"; row-height: 24; row-overscan: 0
-        width: 200px; height: 144px
-        on toggle(request) => emit toggled(request)
-        scroll_view {
-            width: 100%; height: 100%
-            scroll-axis: "vertical"
-            host_slot @part(content) { key: "content" }
+action toggled(key: RowKey, checked: Bool)
+component ToggleTree() wraps headless::TreeView {
+    event toggle(key: RowKey, checked: Bool)
+    tree_view(key: "control", row_template: "Row", row_height: 24, row_overscan: 0, w: 200px, h: 144px) {
+        scroll_view(w: 100%, h: 100%, axis: .y) {
+            host_slot(key: "content") as export part content
         }
     }
 }
-template Row {
-    state row_key: RowKey = ""
+export component Main() {
+    ToggleTree {
+        on toggle(key: row, checked: checked) => emit toggled(key: row, checked: checked)
+    }
+}
+export component Row() {
+    state row_key: RowKey = 0
     state label: String = ""
-    box @part(item) {
-        width: 200px; height: 24px
-        box @part(toggle) {
-            key: "toggle"
-            width: 28px; height: 24px
-            checked: (label == "Checked")
-        }
-        box @part(trigger) { key: "expand"; width: 28px; height: 24px }
-        box { key: "body"; width: 120px; height: 24px }
+    row(w: 200px, h: 24px) as export part item {
+        row(key: "toggle", w: 28px, h: 24px, checked: (label == "Checked")) as export part toggle
+        row(key: "expand", w: 28px, h: 24px) as export part trigger
+        row(key: "body", w: 120px, h: 24px)
     }
 }
 "#;
@@ -89,7 +82,7 @@ impl Ui {
 
     fn outline(settings: &str, rows: impl IntoIterator<Item = TreeRow<RowKey>>) -> Self {
         let mut ui = Self::mount(
-            &OUTLINE.replace("row-overscan: 0", settings),
+            &OUTLINE.replace("row_overscan: 0", settings),
             DataStore::new(),
         );
         ui.set_rows(rows);
@@ -109,7 +102,14 @@ impl Ui {
     }
 
     fn control_node(&self) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), "control").unwrap()
+        find_by_key(
+            &self.tree,
+            &self.store,
+            &self.mount,
+            self.mount.root(),
+            "control",
+        )
+        .unwrap()
     }
 
     fn accepted(&self) -> &UiValue {
@@ -117,13 +117,13 @@ impl Ui {
     }
 
     fn row_part(&self, key: &RowKey, part: &str) -> NodeId {
-        let row = self
-            .base
-            .tree_view(self.control())
-            .unwrap()
-            .row_node_by_key(key)
+        let view = self.base.tree_view(self.control()).unwrap();
+        let row = view.row_node_by_key(key).unwrap();
+        let (_, mount) = view
+            .row_slots()
+            .find(|(_, mount)| mount.is_live_node(row))
             .unwrap();
-        self.tree.find_by_key(row, part).unwrap()
+        find_by_key(&self.tree, &self.store, mount, row, part).unwrap()
     }
 
     fn layout(&mut self) {
@@ -362,10 +362,10 @@ fn radial_ignores_a_release_and_cancel_from_another_mouse() {
 
 #[test]
 fn radial_drag_through_checks_radius_and_sector_then_finishes_once() {
-    let mut ui = Ui::radial("deadzone: 20; drag-through: true; confirm-radius: 48");
+    let mut ui = Ui::radial("deadzone: 20, drag_through: true, confirm_radius: 48");
     let root = ui.control_node();
     let [x, y] = ui.center(root);
-    let east = ui.tree.find_by_key(root, "east").unwrap();
+    let east = find_by_key(&ui.tree, &ui.store, &ui.mount, root, "east").unwrap();
 
     ui.down([x, y]);
     ui.captured_by(root);
@@ -398,8 +398,8 @@ fn radial_drag_through_checks_radius_and_sector_then_finishes_once() {
 #[test]
 fn radial_confirm_radius_stays_outside_the_deadzone() {
     for (settings, radius) in [
-        ("deadzone: 32; drag-through: true; confirm-radius: 12", 32.0),
-        ("deadzone: 20; drag-through: true", 48.0),
+        ("deadzone: 32, drag_through: true, confirm_radius: 12", 32.0),
+        ("deadzone: 20, drag_through: true", 48.0),
     ] {
         let mut ui = Ui::radial(settings);
         let [x, y] = ui.center(ui.control_node());
@@ -431,7 +431,7 @@ fn radial_confirm_radius_stays_outside_the_deadzone() {
 #[test]
 fn radial_escape_and_pointer_cancel_disarm_the_release() {
     for cancel in cancellation_keys() {
-        let mut ui = Ui::radial("deadzone: 20; drag-through: true; confirm-radius: 48");
+        let mut ui = Ui::radial("deadzone: 20, drag_through: true, confirm_radius: 48");
         let root = ui.control_node();
         let [x, y] = ui.center(root);
         ui.down([x, y]);
@@ -470,7 +470,7 @@ fn tree_swipe_applies_the_initial_target_to_each_eligible_sibling_once() {
     let mut child_row = TreeRow::new_typed(child.clone(), "Child");
     child_row.parent = Some(branch.clone());
     let mut ui = Ui::outline(
-        "row-overscan: 0; swipe-toggle: true",
+        "row_overscan: 0, swipe_toggle: true",
         [
             TreeRow::new_typed(first.clone(), "Checked"),
             disabled_row,
@@ -533,7 +533,7 @@ fn tree_host_coalesced_swipe_visits_siblings_in_travel_order_after_readback() {
         if upward {
             order.reverse();
         }
-        let mut ui = Ui::outline("row-overscan: 0; swipe-toggle: true", rows.clone());
+        let mut ui = Ui::outline("row_overscan: 0, swipe_toggle: true", rows.clone());
         let source = ui.row_part(&order[0], "toggle");
         let occupant = ui.tree.occupant_id(source).unwrap();
         let start = ui.center(source);
@@ -592,7 +592,7 @@ fn tree_swipe_skips_horizontal_motion_and_segments_outside_the_rows() {
     let middle = RowKey::from("middle");
     let last = RowKey::from("last");
     let mut ui = Ui::outline(
-        "row-overscan: 0; swipe-toggle: true",
+        "row_overscan: 0, swipe_toggle: true",
         [
             TreeRow::new_typed(first.clone(), "First"),
             TreeRow::new_typed(middle.clone(), "Middle"),
@@ -620,7 +620,7 @@ fn tree_toggle_click_and_normal_row_controls_work_without_swiping() {
     let mut child = TreeRow::new_typed("child", "Child");
     child.parent = Some(branch.clone());
     let mut ui = Ui::outline(
-        "row-overscan: 0",
+        "row_overscan: 0",
         [
             TreeRow::new_typed(branch.clone(), "Branch"),
             child,
@@ -662,7 +662,7 @@ fn tree_swipe_cancellation_never_activates_the_terminal_row() {
     let second = RowKey::from("second");
     for cancel in cancellation_keys() {
         let mut ui = Ui::outline(
-            "row-overscan: 0; swipe-toggle: true",
+            "row_overscan: 0, swipe_toggle: true",
             [
                 TreeRow::new_typed(first.clone(), "First"),
                 TreeRow::new_typed(second.clone(), "Second"),
@@ -695,7 +695,7 @@ fn tree_swipe_cannot_survive_a_recycled_source_occupant() {
         ]
     };
     let mut ui = Ui::outline(
-        "row-overscan: 0; row-capacity: 2; swipe-toggle: true",
+        "row_overscan: 0, row_capacity: 2, swipe_toggle: true",
         rows(),
     );
     let start = ui.row_part(&first, "toggle");

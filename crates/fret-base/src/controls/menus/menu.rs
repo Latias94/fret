@@ -20,6 +20,8 @@ pub(super) struct MenuOpening {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use fret_data::{DataStore, parse_blueprint};
 
     use super::*;
@@ -31,24 +33,37 @@ mod tests {
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let depth = 30;
-                let mut source = String::from("@fret(1)\ntemplate Main {\n");
-                for index in 0..depth {
-                    use std::fmt::Write;
-                    writeln!(
-                        source,
-                        "menu {{ key: \"menu-{index}\"; box @part(trigger); col @part(content) {{"
-                    )
-                    .unwrap();
-                    if index == 0 {
-                        source.push_str(
-                            "menu { key: \"first\"; box @part(trigger); col @part(content) }\n",
-                        );
-                    }
-                }
-                source.push_str(&"} }\n".repeat(depth - 1));
-                source.push_str(
-                    "menu { key: \"last\"; box @part(trigger); col @part(content) }\n} } }\n",
+                let mut source = String::from(
+                    "@fret(1)\ncomponent Leaf(key: String) {\n    menu(key: key) { frame as export part trigger; col as export part content }\n}\n",
                 );
+                // Group several levels in each component to stay within syntax and expansion limits.
+                for first in (0..depth).step_by(10) {
+                    if first == 0 {
+                        source.push_str("export component Main() {\n");
+                    } else {
+                        writeln!(source, "component Branch{first}() {{").unwrap();
+                    }
+                    let end = (first + 10).min(depth);
+                    for index in first..end {
+                        writeln!(
+                            source,
+                            "menu(key: \"menu_{index}\") {{ frame as export part trigger; col as export part content"
+                        )
+                        .unwrap();
+                        if index == 0 {
+                            source.push_str("Leaf(key: \"first\")\n");
+                        }
+                    }
+                    if end < depth {
+                        writeln!(source, "Branch{end}").unwrap();
+                    }
+                    let first_branch = usize::from(first == 0);
+                    source.push_str(&"}\n".repeat(end - first - first_branch));
+                    if first == 0 {
+                        source.push_str("Leaf(key: \"last\")\n}\n");
+                    }
+                    source.push_str("}\n");
+                }
 
                 let mut tree = UiTree::new();
                 let mut store = DataStore::new();
@@ -63,12 +78,15 @@ mod tests {
                     )
                     .unwrap();
                 let id = |key: &str| {
-                    base.control(tree.find_by_key(mount.root(), key).unwrap())
-                        .unwrap()
+                    let node = mount.live_nodes().find(|&node| {
+                        mount.active_prop(&store, node, "key").as_ref().and_then(UiValue::as_str)
+                            == Some(key)
+                    }).unwrap();
+                    base.control(node).unwrap()
                 };
-                let parent = id("menu-0");
+                let parent = id("menu_0");
                 let mut expected = vec![id("first")];
-                expected.extend((1..depth).rev().map(|index| id(&format!("menu-{index}"))));
+                expected.extend((1..depth).rev().map(|index| id(&format!("menu_{index}"))));
                 expected.push(id("last"));
 
                 for close in [true, false] {
@@ -163,8 +181,12 @@ impl BaseRuntime {
             .collect();
         for (id, surface, layer) in menus {
             let control = &self.controls[id];
+            let direction = invoker_direction(tree, control.root, layer.anchor);
             if matches!(&control.behavior, Behavior::Menus(menu)
-                if menu.direction != invoker_direction(tree, control.root, layer.anchor))
+                if menu.direction != direction)
+                || tree
+                    .style(layer.root)
+                    .is_some_and(|style| style.direction != direction)
             {
                 self.project(tree, id);
             } else if layer.parent_layer.is_some() {
@@ -1038,7 +1060,14 @@ impl BaseRuntime {
 }
 
 fn invoker_direction(tree: &UiTree, root: NodeId, anchor: Option<NodeId>) -> LayoutDirection {
-    tree.resolved_layout_direction(anchor.unwrap_or(root))
+    anchor
+        .into_iter()
+        .chain([root])
+        .find(|&node| tree.authored_layout_direction(node).is_some())
+        .map_or_else(
+            || tree.root_direction(),
+            |node| tree.resolved_layout_direction(node),
+        )
         .into()
 }
 

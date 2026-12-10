@@ -1,6 +1,7 @@
 use fret_core::{
     NodeKind, NodeStyle, PointerFilter,
     layout::{Overflow, OverflowAnchor, Position},
+    text::TextContent,
 };
 use fret_data::{GuardedRowAction, PathId, patch::RowTemplateCandidate};
 
@@ -121,7 +122,7 @@ impl RowParts {
             }
         }
         if input.is_some_and(|node| {
-            !matches!(tree.kind(node), Some(NodeKind::Text(_)))
+            !matches!(tree.text_content(node), Some(TextContent::Plain(_)))
                 || mount.write_binding(node, "value").is_some()
                 || tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
         }) {
