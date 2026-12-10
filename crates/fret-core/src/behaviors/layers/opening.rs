@@ -1,0 +1,1321 @@
+use std::sync::Arc;
+
+use fret_render::Color;
+use smallvec::SmallVec;
+
+use super::{
+    DomainHit, Layer, LayerKind, LayerLinks, LayerStack, OpenLayer, OutsidePressPolicy, PortalHost,
+    ReturnFocus, authored_within, portal,
+};
+use crate::behaviors::{
+    FocusCause, Interaction, Placement, PlacementPipeline, PlacementSize, PlacementStatus,
+    PlacementTarget,
+};
+use crate::layout::{AnchorPlacement, AnchorPlacementSpec, PlacementDependencies};
+use crate::{
+    CommandContext, DirtyFlags, NodeId, OccupantId, SeatId, SeatStamp, TreeError, UiTree,
+    lifecycle::{LayerClose, Transition},
+    observe::InvalidationCause,
+};
+
+/// Credential issued for one live opening of a retained node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpeningId {
+    root: OccupantId,
+    generation: u64,
+}
+
+impl OpeningId {
+    /// The occupant that owns this opening.
+    pub fn root(self) -> OccupantId {
+        self.root
+    }
+
+    /// The presentation generation allocated when the opening was committed.
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+/// Where a layer presents its content and which plane it uses for placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationDestination {
+    /// An ordinary layer on the specified surface.
+    Surface(NodeId),
+    /// A retained portal positioned in its panel's local coordinates.
+    PortalPanel {
+        /// Admitted panel and its clipping and modal policies.
+        host: PortalHost,
+        /// Input seat that owns the opening.
+        seat: SeatStamp,
+    },
+    /// A declarative portal positioned against the surface after solving in its host's overlay plane.
+    PortalOverlayPlane {
+        /// Admitted panel supplying the overlay's layout space.
+        host: PortalHost,
+        /// Input seat that owns the opening.
+        seat: SeatStamp,
+    },
+}
+
+/// Invocation authority for an opening. The geometric reference can be configured separately.
+#[derive(Clone, Debug, Default)]
+pub enum PresentationSource<'a> {
+    /// Use the layer's configured opener, if any.
+    #[default]
+    None,
+    /// Invoke from a retained node.
+    Anchor(NodeId),
+    /// Use an already captured command route.
+    CommandContext(Arc<CommandContext>),
+    /// Invoke from a live panel-local domain hit.
+    DomainHit(&'a DomainHit),
+}
+
+/// Geometry and measurement policy for an independently placed layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingSpec {
+    /// Retained node or virtual reference in the destination's placement coordinates.
+    pub target: PlacementTarget,
+    /// Preferred logical attachment.
+    pub placement: AnchorPlacement,
+    /// Translation of the reference in logical inline and block coordinates.
+    pub reference_offset: [f32; 2],
+    /// Inset of the collision boundary.
+    pub margin: f32,
+    /// Collision, sizing, arrow and visibility stages.
+    pub pipeline: PlacementPipeline,
+    /// Allow one constrained solve after natural measurement selects the attachment.
+    pub allow_fit_remeasure: bool,
+}
+
+impl FloatingSpec {
+    /// Starts with one layout solve and the requested logical attachment.
+    pub fn new(target: PlacementTarget, placement: AnchorPlacement) -> Self {
+        Self {
+            target,
+            placement,
+            reference_offset: [0.0; 2],
+            margin: 0.0,
+            pipeline: PlacementPipeline::default(),
+            allow_fit_remeasure: false,
+        }
+    }
+
+    fn from_anchor(spec: AnchorPlacementSpec) -> Self {
+        Self {
+            reference_offset: spec.offset.map(crate::layout::normalize_anchor_offset),
+            pipeline: PlacementPipeline::from_anchor_spec(spec),
+            ..Self::new(PlacementTarget::Anchor(spec.target), spec.placement)
+        }
+    }
+}
+
+/// Complete description of a new presentation.
+#[derive(Clone, Debug)]
+pub struct OpenPresentation<'a> {
+    /// Retained root, presentation kind and policy.
+    pub layer: Layer,
+    /// Destination and coordinate plane.
+    pub destination: PresentationDestination,
+    /// Invocation authority.
+    pub source: PresentationSource<'a>,
+    /// Optional independent floating geometry.
+    pub floating: Option<FloatingSpec>,
+    /// Optional credential of the intended parent opening.
+    pub parent_opening: Option<OpeningId>,
+    /// Explicit input seat for a surface opening. Portal destinations carry their own seat.
+    pub seat: Option<SeatStamp>,
+}
+
+impl OpenPresentation<'_> {
+    /// Opens a layer on a surface.
+    pub fn surface(surface: NodeId, layer: Layer) -> Self {
+        Self::new(PresentationDestination::Surface(surface), layer)
+    }
+
+    /// Opens a portal using panel-local placement.
+    pub fn portal_panel(host: PortalHost, layer: Layer, seat: SeatStamp) -> Self {
+        Self::new(PresentationDestination::PortalPanel { host, seat }, layer)
+    }
+
+    /// Opens a declarative portal. By default it settles after one layout solve.
+    pub fn portal_overlay(host: PortalHost, layer: Layer, seat: SeatStamp) -> Self {
+        Self::new(
+            PresentationDestination::PortalOverlayPlane { host, seat },
+            layer,
+        )
+    }
+
+    fn new(destination: PresentationDestination, layer: Layer) -> Self {
+        Self {
+            layer,
+            destination,
+            source: PresentationSource::None,
+            floating: None,
+            parent_opening: None,
+            seat: None,
+        }
+    }
+}
+
+/// Changes geometry and visual or interaction policy within an existing opening.
+/// Use [`UiTree::replace_presentation`] to change its destination or invocation authority.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentationUpdate {
+    /// Bulk layer configuration. The root, kind, opener and parent must match the opening.
+    pub layer: Option<Layer>,
+    /// Replaces or clears custom floating geometry.
+    pub floating: Option<Option<FloatingSpec>>,
+    /// Replaces or clears the legacy positioning rule.
+    pub placement: Option<Option<Placement>>,
+    /// Replaces or clears the legacy placement reference.
+    pub placement_target: Option<Option<PlacementTarget>>,
+    /// Changes measurement constraint flags.
+    pub placement_size: Option<PlacementSize>,
+    /// Hides the presentation when the reference detaches.
+    pub hide_when_detached: Option<bool>,
+    /// Controls menu occlusion and trapping.
+    pub occlude: Option<bool>,
+    /// Preserves hover while travelling from opener to popup.
+    pub safe_corridor: Option<bool>,
+    /// Allows a menu's invoking control to toggle its opening.
+    pub toggle_opener: Option<bool>,
+    /// Color of a modal scrim.
+    pub scrim_color: Option<Color>,
+    /// Modal backdrop blur radius.
+    pub backdrop_blur: Option<f32>,
+    /// Multiplier for modal scrim opacity.
+    pub scrim_opacity: Option<f32>,
+    /// Allows Escape dismissal.
+    pub dismiss_on_escape: Option<bool>,
+    /// Allows outside-press dismissal.
+    pub dismiss_on_backdrop: Option<bool>,
+    /// Allows dismissal on window blur.
+    pub dismiss_on_blur: Option<bool>,
+    /// Determines which pointer phase can request dismissal.
+    pub outside_press: Option<OutsidePressPolicy>,
+    /// Allows dismissal by outside wheel input.
+    pub dismiss_on_wheel: Option<bool>,
+    /// Allows dismissal when focus leaves the layer.
+    pub dismiss_on_focus_outside: Option<bool>,
+    /// Requires host settlement of a non-modal dismissal.
+    pub managed_dismissal: Option<bool>,
+    /// Replaces or clears the authored `open` binding owner for dismissal.
+    pub dismiss_open_target: Option<Option<NodeId>>,
+    /// Allows an outside dismissal press to reach eligible content below.
+    pub click_through_dismiss: Option<bool>,
+    /// Replaces or clears the initial focus target.
+    pub initial_focus: Option<Option<NodeId>>,
+    /// Allows a modal's root to receive initial focus when needed.
+    pub initial_focus_or_root: Option<bool>,
+    /// Prefers the invoker on focus recovery.
+    pub prefer_anchor_focus_on_close: Option<bool>,
+    /// Blocks shortcuts outside the layer's scope.
+    pub block_shortcuts: Option<bool>,
+    /// Hides the retained content on close.
+    pub hide_on_close: Option<bool>,
+}
+
+impl PresentationUpdate {
+    fn apply(self, old: Layer) -> Layer {
+        let mut next = self.layer.unwrap_or(old);
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => { $(
+                next.$field = self.$field.unwrap_or(next.$field);
+            )+ };
+        }
+        apply!(
+            placement,
+            placement_target,
+            placement_size,
+            hide_when_detached,
+            occlude,
+            safe_corridor,
+            toggle_opener,
+            scrim_color,
+            backdrop_blur,
+            scrim_opacity,
+            dismiss_on_escape,
+            dismiss_on_backdrop,
+            dismiss_on_blur,
+            outside_press,
+            dismiss_on_wheel,
+            dismiss_on_focus_outside,
+            managed_dismissal,
+            dismiss_open_target,
+            click_through_dismiss,
+            initial_focus,
+            initial_focus_or_root,
+            prefer_anchor_focus_on_close,
+            block_shortcuts,
+            hide_on_close,
+        );
+        next
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryPoint {
+    Typed,
+    Legacy,
+    LegacyOverlay,
+    Restore,
+}
+
+struct OpeningRequest {
+    layer: Layer,
+    surface: NodeId,
+    portal: Option<portal::Presentation>,
+    floating: Option<FloatingSpec>,
+    seat: Option<SeatStamp>,
+    command: Option<Arc<CommandContext>>,
+    retained_opener: Option<OccupantId>,
+    entry_point: EntryPoint,
+}
+
+struct PreparedOpening {
+    request: OpeningRequest,
+    root: OccupantId,
+    logical_opener: Option<OccupantId>,
+    mount: Option<NodeId>,
+    modal_panel: Option<NodeId>,
+    menu_group: NodeId,
+    close: SmallVec<[NodeId; 4]>,
+    sibling: Option<NodeId>,
+    reopening: bool,
+}
+
+impl UiTree {
+    /// The credential of the current live opening, if the root is presented.
+    pub fn opening_id(&self, root: NodeId) -> Option<OpeningId> {
+        Some(OpeningId {
+            root: self.occupant_id(root)?,
+            generation: self.layer_open_generation(root)?,
+        })
+    }
+
+    /// The coordinate plane and portal host of a live opening.
+    pub fn presentation_destination(&self, root: NodeId) -> Option<PresentationDestination> {
+        self.opening_id(root)?;
+        let entry = self.layers.open_layer(root)?;
+        Some(match self.layers.portals.get(&root) {
+            Some(portal) if portal.overlay => PresentationDestination::PortalOverlayPlane {
+                host: portal.host,
+                seat: entry.seat?,
+            },
+            Some(portal) => PresentationDestination::PortalPanel {
+                host: portal.host,
+                seat: entry.seat?,
+            },
+            None => PresentationDestination::Surface(entry.surface),
+        })
+    }
+
+    /// The input seat captured for a live opening, when one owns it.
+    pub fn presentation_seat(&self, root: NodeId) -> Option<SeatStamp> {
+        self.opening_id(root)?;
+        self.layers.open_layer(root)?.seat
+    }
+
+    /// Validates and opens a layer atomically, returning its live opening credential.
+    pub fn open_presentation(
+        &mut self,
+        request: OpenPresentation<'_>,
+    ) -> Result<OpeningId, TreeError> {
+        let request = self.presentation_request(request, EntryPoint::Typed)?;
+        self.submit_opening(request, None)
+    }
+
+    /// Atomically replaces a live opening. A failed request leaves the old opening intact.
+    pub fn replace_presentation(
+        &mut self,
+        opening: OpeningId,
+        request: OpenPresentation<'_>,
+    ) -> Result<OpeningId, TreeError> {
+        let root = self.require_opening(opening)?;
+        let request = self.presentation_request(request, EntryPoint::Typed)?;
+        self.submit_opening(request, Some(root))
+    }
+
+    /// Reconfigures a live opening while preserving its credential, host, seat and command route.
+    pub fn update_presentation(
+        &mut self,
+        opening: OpeningId,
+        update: PresentationUpdate,
+    ) -> Result<(), TreeError> {
+        let root = self.require_opening(opening)?;
+        let entry = self
+            .layers
+            .open_layer(root)
+            .ok_or(TreeError::InvalidLayer)?;
+        let layer = update.apply(entry.layer);
+        let floating = update.floating.unwrap_or(entry.floating);
+        self.apply_presentation_update(root, layer, floating, false, false)
+    }
+
+    /// Opens a layer and saves each affected seat's focus and input surface.
+    /// The controller must close an active managed sibling before opening a submenu.
+    pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.seat = self.current_input_seat().map(|seat| self.seat_stamp(seat));
+        self.open_legacy_presentation(request, false)
+    }
+
+    /// Opens on behalf of an explicit seat, even when that seat has no focus.
+    pub fn open_layer_for_seat(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+        seat: SeatId,
+    ) -> Result<(), TreeError> {
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.seat = Some(self.seat_stamp(seat));
+        self.open_legacy_presentation(request, false)
+    }
+
+    /// Opens a layer using a previously captured invocation, such as a context-menu trigger.
+    pub fn open_layer_with_command_context(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+        opener: Arc<CommandContext>,
+    ) -> Result<(), TreeError> {
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.source = PresentationSource::CommandContext(opener);
+        self.open_legacy_presentation(request, false)
+    }
+
+    /// Opens an overlay on a portal host's content box for the primary seat.
+    pub fn open_portal_overlay(
+        &mut self,
+        host: PortalHost,
+        layer: Layer,
+        anchor: Option<AnchorPlacementSpec>,
+    ) -> Result<(), TreeError> {
+        self.open_portal_overlay_for_seat(host, layer, anchor, SeatId::PRIMARY)
+    }
+
+    /// Opens a declarative overlay for the specified seat using single-pass placement.
+    pub fn open_portal_overlay_for_seat(
+        &mut self,
+        host: PortalHost,
+        layer: Layer,
+        anchor: Option<AnchorPlacementSpec>,
+        seat: SeatId,
+    ) -> Result<(), TreeError> {
+        let mut request = OpenPresentation::portal_overlay(host, layer, self.seat_stamp(seat));
+        request.floating = anchor.map(FloatingSpec::from_anchor);
+        self.open_legacy_presentation(request, true)
+    }
+
+    /// Applies or clears an anchor on an open portal, using its declarative overlay plane.
+    pub fn set_anchor_placement(
+        &mut self,
+        root: NodeId,
+        anchor: Option<AnchorPlacementSpec>,
+    ) -> Result<(), TreeError> {
+        let entry = self
+            .layers
+            .open_layer(root)
+            .ok_or(TreeError::InvalidLayer)?;
+        if !self.layers.portals.contains_key(&root) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let layer = entry.layer.with(|layer| {
+            layer.placement = None;
+            layer.placement_target = None;
+        });
+        self.apply_presentation_update(
+            root,
+            layer,
+            anchor.map(FloatingSpec::from_anchor),
+            true,
+            false,
+        )
+    }
+
+    /// Reconfigures a live layer without replacing it. Returns `false` when there is no matching
+    /// opening to update, including when a change of surface, kind or parent requires reopening.
+    pub fn update_open_layer(
+        &mut self,
+        surface: NodeId,
+        mut layer: Layer,
+    ) -> Result<bool, TreeError> {
+        let root = layer.root;
+        let Some(entry) = self.layers.open_layer(root).filter(|entry| {
+            entry.surface == surface
+                && entry.layer.kind == layer.kind
+                && layer
+                    .parent_layer
+                    .is_none_or(|parent| entry.layer.parent_layer == Some(parent))
+        }) else {
+            return Ok(false);
+        };
+        layer.parent_layer = entry.layer.parent_layer;
+        if let Some(portal) = self.layers.portals.get(&root) {
+            layer.anchor = layer.anchor.or(entry.layer.anchor);
+            if portal.legacy_reference && layer.placement_target.is_none() {
+                layer.placement_target = entry.layer.placement_target;
+            }
+        }
+        self.apply_presentation_update(root, layer, entry.floating, false, true)?;
+        Ok(true)
+    }
+
+    pub(super) fn open_legacy_presentation(
+        &mut self,
+        request: OpenPresentation<'_>,
+        overlay: bool,
+    ) -> Result<(), TreeError> {
+        let entry_point = if overlay {
+            EntryPoint::LegacyOverlay
+        } else {
+            EntryPoint::Legacy
+        };
+        let request = self.presentation_request(request, entry_point)?;
+        self.submit_opening(request, None).map(|_| ())
+    }
+
+    pub(in crate::behaviors) fn reopen_exiting_layer(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+    ) -> Result<(), TreeError> {
+        let entry = self
+            .layers
+            .open_layer(layer.root)
+            .ok_or(TreeError::InvalidLayer)?;
+        let request = OpeningRequest {
+            layer,
+            surface,
+            portal: self.layers.portals.get(&layer.root).cloned(),
+            floating: entry.floating,
+            seat: entry.seat,
+            command: entry.command_opener.clone(),
+            retained_opener: self.stored_layer_opener(layer.root),
+            entry_point: EntryPoint::Restore,
+        };
+        self.submit_opening(request, None).map(|_| ())
+    }
+
+    fn require_opening(&self, opening: OpeningId) -> Result<NodeId, TreeError> {
+        let node = opening.root.node;
+        (self.opening_id(node) == Some(opening))
+            .then_some(node)
+            .ok_or(TreeError::InvalidLayer)
+    }
+
+    fn presentation_request(
+        &self,
+        request: OpenPresentation<'_>,
+        entry_point: EntryPoint,
+    ) -> Result<OpeningRequest, TreeError> {
+        let OpenPresentation {
+            mut layer,
+            destination,
+            source,
+            floating,
+            parent_opening,
+            seat,
+        } = request;
+        if let Some(parent) = parent_opening {
+            let parent = self.require_opening(parent)?;
+            if layer.parent_layer.is_some_and(|author| author != parent) {
+                return Err(TreeError::InvalidLayer);
+            }
+            layer.parent_layer = Some(parent);
+        }
+        let (surface, portal, mut seat) = match destination {
+            PresentationDestination::Surface(surface) => (surface, None, seat),
+            PresentationDestination::PortalPanel { host, seat: owner }
+            | PresentationDestination::PortalOverlayPlane { host, seat: owner } => {
+                if seat.is_some_and(|stamp| stamp != owner) {
+                    return Err(TreeError::InvalidLayer);
+                }
+                let overlay = matches!(
+                    destination,
+                    PresentationDestination::PortalOverlayPlane { .. }
+                );
+                (
+                    host.surface(),
+                    Some(portal::Presentation::new(host, overlay)),
+                    Some(owner),
+                )
+            }
+        };
+        if seat.is_some_and(|seat| !self.is_seat_stamp_live(seat)) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let mut portal = portal;
+        let mut command = match source {
+            PresentationSource::None => None,
+            PresentationSource::Anchor(anchor) => {
+                layer.anchor = Some(anchor);
+                if let Some(portal) = &mut portal {
+                    portal.opener = Some(self.occupant_id(anchor).ok_or(TreeError::InvalidLayer)?);
+                }
+                None
+            }
+            PresentationSource::CommandContext(command) => {
+                if command.surface_origin() != self.surface_origin(surface)
+                    || !command.is_valid_in(self)
+                    || seat.is_some_and(|seat| seat.seat != command.seat())
+                    || self.is_lexically_within(command.target(), layer.root)
+                {
+                    return Err(TreeError::InvalidLayer);
+                }
+                seat = Some(self.seat_stamp(command.seat()));
+                Some(command)
+            }
+            PresentationSource::DomainHit(hit) => {
+                let portal = portal.as_mut().ok_or(TreeError::InvalidLayer)?;
+                layer.anchor = Some(hit.admitted_canvas(self, portal.host)?);
+                portal.hit = Some(hit.clone());
+                None
+            }
+        };
+        if let Some(portal) = &mut portal {
+            // Legacy portal callers provide a source independently of the Layer configuration.
+            if entry_point == EntryPoint::Legacy {
+                layer.anchor = portal
+                    .opener
+                    .map(|opener| opener.node)
+                    .or_else(|| portal.hit.as_ref().and(layer.anchor));
+            }
+            if entry_point == EntryPoint::Legacy
+                || !portal.overlay && floating.is_none() && layer.position().is_none()
+            {
+                portal.legacy_reference = true;
+                layer.placement_target = Some(PlacementTarget::Point([0.0; 2]));
+            }
+            if entry_point == EntryPoint::LegacyOverlay {
+                layer.anchor = None;
+            }
+            if command.is_none()
+                && let Some(anchor) = layer.anchor
+            {
+                let seat = seat.ok_or(TreeError::InvalidLayer)?.seat;
+                let mut context = self
+                    .capture_command_context(surface, seat, Some(anchor))
+                    .ok_or(TreeError::InvalidLayer)?;
+                if let Some(hit) = &portal.hit {
+                    context.set_domain_hit(self, hit.clone());
+                }
+                if !context.is_valid_in(self) {
+                    return Err(TreeError::InvalidLayer);
+                }
+                command = Some(Arc::new(context));
+            }
+        }
+        Ok(OpeningRequest {
+            layer,
+            surface,
+            portal,
+            floating,
+            seat,
+            command,
+            retained_opener: None,
+            entry_point,
+        })
+    }
+
+    fn submit_opening(
+        &mut self,
+        mut request: OpeningRequest,
+        replacing: Option<NodeId>,
+    ) -> Result<OpeningId, TreeError> {
+        let root = request.layer.root;
+        if replacing.is_some_and(|old| old != root && self.layers.contains(root)) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let mount = self.layer_mount_owner(request.layer);
+        let opener_allowed = |tree: &Self, opener: &CommandContext| {
+            opener.surface_origin() == tree.surface_origin(request.surface)
+                && mount.is_none_or(|owner| tree.mount_scope(opener.target()) == Some(owner))
+        };
+        let queued = self.layers.next_command_openers.get(&root);
+        if request.command.is_none()
+            && matches!(
+                request.entry_point,
+                EntryPoint::Legacy | EntryPoint::LegacyOverlay
+            )
+        {
+            if queued.is_some_and(|context| {
+                context.surface() != request.surface
+                    && self.layers.world_overlay_hosts.contains(&context.surface())
+                    && context.is_valid_in(self)
+            }) {
+                return Err(TreeError::InvalidLayer);
+            }
+            request.command = queued
+                .filter(|opener| opener_allowed(self, opener))
+                .cloned();
+        } else if request
+            .command
+            .as_ref()
+            .is_some_and(|opener| !opener_allowed(self, opener))
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        let opener = if let Some(command) = &request.command {
+            Some(
+                command
+                    .target_occupant(self)
+                    .ok_or(TreeError::InvalidLayer)?,
+            )
+        } else if request.entry_point == EntryPoint::Restore {
+            request.retained_opener
+        } else {
+            Self::overlay_anchor(request.layer)
+                .map(|anchor| self.occupant_id(anchor).ok_or(TreeError::InvalidLayer))
+                .transpose()?
+        };
+        let (layer, logical_opener) = self.resolve_layer_opening(
+            request.surface,
+            request.layer,
+            opener,
+            request.portal.is_some(),
+        )?;
+        request.layer = layer;
+        if let Some(entry) = self.layers.open_layer(root)
+            && replacing != Some(root)
+            && !self.layer_is_retiring(root)
+        {
+            let opening = self.opening_id(root).ok_or(TreeError::InvalidLayer)?;
+            let same_layer = request.surface == entry.surface && request.layer == entry.layer;
+            let same_portal = self.layers.portals.get(&root) == request.portal.as_ref();
+            let same_seat = entry.seat == request.opening_seat(self);
+            if !same_layer || !same_portal || !same_seat {
+                return Err(TreeError::InvalidLayer);
+            }
+            if request.entry_point == EntryPoint::LegacyOverlay {
+                self.apply_presentation_update(root, layer, request.floating, false, false)?;
+            } else if request.floating != entry.floating
+                || request.entry_point == EntryPoint::Typed
+                    && (entry.command_opener != request.command
+                        || self.stored_layer_opener(root) != logical_opener)
+            {
+                return Err(TreeError::InvalidLayer);
+            }
+            return Ok(opening);
+        }
+        let prepared = self.prepare_opening(request, replacing, logical_opener, mount)?;
+        Ok(self.commit_opening(prepared))
+    }
+
+    fn prepare_opening(
+        &mut self,
+        request: OpeningRequest,
+        replacing: Option<NodeId>,
+        logical_opener: Option<OccupantId>,
+        mount: Option<NodeId>,
+    ) -> Result<PreparedOpening, TreeError> {
+        let layer = request.layer;
+        let id = layer.root;
+        let root = self.occupant_id(id).ok_or(TreeError::MissingNode)?;
+        if !self.interaction_mount_live(id) {
+            return Err(TreeError::MountRetired);
+        }
+        let opener = logical_opener.map(|opener| opener.node);
+        self.validate_layer_geometry(
+            request.surface,
+            layer,
+            request.floating,
+            request.portal.as_ref(),
+            logical_opener,
+        )?;
+        if let Some(portal) = &request.portal {
+            self.validate_portal_opening(portal, layer, request.floating, opener)?;
+        }
+        if request
+            .opening_seat(self)
+            .is_some_and(|seat| !self.is_seat_stamp_live(seat))
+            || logical_opener.is_some_and(|opener| !opener.is_live_in(self))
+            || request.entry_point == EntryPoint::Restore
+                && request
+                    .command
+                    .as_ref()
+                    .is_some_and(|command| !command.is_valid_in(self))
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        let reopening = self.layer_is_retiring(id) && self.layers.contains(id);
+        let menu_group = layer
+            .parent_layer
+            .filter(|_| layer.kind == LayerKind::Menu)
+            .and_then(|parent| self.layers.menu_group(parent))
+            .unwrap_or(id);
+        let mut close = self.layers_to_close(None, |_, root| {
+            Some(root) == replacing || reopening && root == id
+        });
+        let mut sibling = (menu_group != id)
+            .then_some(layer.parent_layer)
+            .flatten()
+            .and_then(|parent| {
+                self.layers
+                    .paint_order_in(request.surface)
+                    .find(|candidate| {
+                        candidate.kind == LayerKind::Menu
+                            && candidate.parent_layer == Some(parent)
+                            && candidate.root != id
+                            && !close.contains(&candidate.root)
+                            && !self.layer_is_retiring(candidate.root)
+                    })
+            });
+        if sibling.is_some_and(Layer::needs_dismiss_receipt) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let evicted = self.layers_to_close(None, |_, root| {
+            close.contains(&root) || sibling.is_some_and(|sibling| sibling.root == root)
+        });
+        let removed = |node| {
+            evicted
+                .iter()
+                .any(|&root| self.surface_ancestors(node).any(|id| id == root))
+        };
+        let dependencies = LayerStack::dependencies(
+            request.surface,
+            layer,
+            request.floating,
+            request.portal.as_ref(),
+        );
+        if dependencies
+            .into_iter()
+            .flatten()
+            .chain(
+                [opener, layer.anchor, layer.parent_layer]
+                    .into_iter()
+                    .flatten(),
+            )
+            .any(removed)
+            || evicted
+                .iter()
+                .any(|&root| root != id && authored_within(self, id, root))
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        if let Err(error) = self.check_mount_overlay(mount) {
+            if !matches!(error, TreeError::MountOverlayLimit(_)) {
+                return Err(error);
+            }
+            if !close.iter().any(|&root| self.layer_mount(root) == mount) {
+                if !evicted.iter().any(|&root| self.layer_mount(root) == mount) {
+                    return Err(error);
+                }
+                // An exit snapshot retains its mount reservation. Reclaim that slot in this commit.
+                close.clone_from(&evicted);
+                sibling = None;
+            }
+        }
+        self.validate_placement_graph(id, dependencies, &evicted)?;
+        let modal_panel = request
+            .portal
+            .as_ref()
+            .and_then(|portal| portal.modal_extent(layer))
+            .or_else(|| {
+                (layer.kind == LayerKind::Modal).then(|| {
+                    layer
+                        .parent_layer
+                        .into_iter()
+                        .flat_map(|parent| self.logical_layer_ancestors(parent))
+                        .find_map(|parent| {
+                            self.portal_modal_panel(parent).or_else(|| {
+                                self.layers
+                                    .portals
+                                    .get(&parent)
+                                    .and_then(|portal| portal.modal_extent(layer))
+                            })
+                        })
+                })?
+            });
+        Ok(PreparedOpening {
+            request,
+            root,
+            logical_opener,
+            mount,
+            modal_panel,
+            menu_group,
+            close,
+            sibling: sibling.map(|sibling| sibling.root),
+            reopening,
+        })
+    }
+
+    fn commit_opening(&mut self, prepared: PreparedOpening) -> OpeningId {
+        let PreparedOpening {
+            request,
+            root,
+            logical_opener,
+            mount,
+            modal_panel: panel,
+            menu_group,
+            mut close,
+            sibling,
+            reopening,
+        } = prepared;
+        let seat = request.opening_seat(self);
+        let OpeningRequest {
+            layer,
+            surface,
+            portal,
+            floating,
+            command: opener,
+            ..
+        } = request;
+        let id = layer.root;
+        self.layers.next_command_openers.remove(&id);
+        if reopening {
+            self.close_exiting_layer_for_reopen(id);
+            close.retain(|root| *root != id);
+        } else {
+            self.invalidate_exit(id);
+        }
+        let recoveries = self.close_layer_set(close, LayerClose::Blur, None);
+        self.restore_layer_focus(recoveries, |_, _| true);
+        if let Some(sibling) = sibling {
+            let _ = self.retire_layer(sibling);
+        }
+        let positioned = portal.is_some() || floating.is_some() || layer.position().is_some();
+        let opening_seat = seat.map(|seat| seat.seat);
+        if let Some(seat) = opening_seat {
+            self.note_seat_surface(surface, seat);
+        }
+        let open_generation = self.register_layer_scope(
+            surface,
+            layer,
+            logical_opener,
+            mount,
+            (portal.is_some(), panel),
+            opening_seat,
+        );
+        let local = self.layer_local_extent(id).is_some();
+        let seats: SmallVec<[_; 1]> = self
+            .focus_seats()
+            .filter(|&seat| {
+                let target = self.seat_scope_target(surface, seat);
+                let in_extent = !local
+                    || target.is_some_and(|node| self.layer_matches_mount(layer, Some(node)))
+                    || target.is_none()
+                        && (opening_seat == Some(seat)
+                            || opening_seat.is_none() && seat == SeatId::PRIMARY);
+                in_extent
+                    && (self.focus_surface(seat).is_some_and(|root| {
+                        root == surface
+                            || layer.kind == LayerKind::Modal
+                                && self.surface_ancestors(root).any(|node| node == surface)
+                    }) || target.is_some()
+                        || opening_seat == Some(seat)
+                        || seat == SeatId::PRIMARY && self.focused().is_none())
+            })
+            .collect();
+        let opener_node = logical_opener.map(|opener| opener.node);
+        let prefer_opener = layer.kind == LayerKind::Menu && layer.prefer_anchor_focus_on_close;
+        let return_focus = seats
+            .iter()
+            .map(|&seat| ReturnFocus {
+                seat,
+                surface: self.focus_surface(seat),
+                target: self
+                    .focused_for_seat(seat)
+                    .map(|id| self.focus_address(id, seat)),
+                opener: opener_node.map(|id| self.focus_address(id, seat)),
+                prefer_opener,
+            })
+            .collect();
+        let command_seat = opener.as_ref().map(|opener| opener.seat());
+        let mut command_openings = SmallVec::new();
+        if let Some(opener) = opener.as_ref() {
+            command_openings.push((
+                opener.seat(),
+                Arc::new(
+                    opener
+                        .as_ref()
+                        .clone()
+                        .for_layer_opening(id, open_generation),
+                ),
+            ));
+        }
+        let domain_hit = portal.as_ref().and_then(portal::Presentation::domain_hit);
+        let trapping = layer.kind.traps_focus() && !layer.is_passive_menu();
+        if trapping || layer.kind.is_popover() {
+            for seat in seats.iter().copied() {
+                if command_openings.iter().any(|(owner, _)| *owner == seat) {
+                    continue;
+                }
+                if let Some(mut context) =
+                    self.capture_command_context(surface, seat, opener_node.or(mount))
+                    && !self.is_within(context.target(), id)
+                {
+                    if let Some(hit) = domain_hit {
+                        context.set_domain_hit(self, hit.clone());
+                    }
+                    command_openings.push((
+                        seat,
+                        Arc::new(context.for_layer_opening(id, open_generation)),
+                    ));
+                }
+            }
+        }
+        if mount.is_none() && panel.is_none() {
+            self.clear_hovers(Some(id));
+        }
+        let state_parent = self.state_parent(id);
+        let was_parked = self.layers.is_closed(id);
+        if let Some(portal) = portal {
+            self.layers.portals.insert(id, portal);
+        }
+        self.layers.roots.insert(id, Some(surface));
+        self.layers.by_surface.entry(surface).or_default().push(id);
+        let entry = OpenLayer {
+            layer,
+            surface,
+            return_focus,
+            menu_group,
+            dismiss_attempt: None,
+            dismissal_revision: open_generation,
+            exit_editing: LayerClose::Cancel,
+            command_seat,
+            command_openings,
+            seat,
+            command_opener: opener,
+            floating,
+            measurement: None,
+            placement: PlacementStatus::Pending,
+        };
+        if let Some(owner) = mount
+            && let Some(scope) = self.layers.mounts.get_mut(&owner)
+        {
+            scope.overlays += 1;
+        }
+        let stack = &mut self.layers.open;
+        let index =
+            stack.partition_point(|entry| entry.layer.kind.paint_rank() <= layer.kind.paint_rank());
+        stack.insert(index, entry);
+        self.layers.links.insert(
+            id,
+            LayerLinks {
+                open_child_layers: 0,
+                active_descendant_lock: 0,
+            },
+        );
+        if let Some(parent) = layer.parent_layer {
+            self.update_open_child_count(parent, true);
+            if layer.kind == LayerKind::Modal {
+                self.invalidate_ancestor_dismissals(parent, open_generation);
+            }
+        }
+        self.state_parent_changed(id, state_parent);
+        self.project_layer_open(id);
+        if positioned {
+            self.reparent_layer_layout(id, None);
+            self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+        } else if let Some(parent) = self.parent(id) {
+            if was_parked {
+                self.reparent_layer_layout(id, Some(parent));
+            } else {
+                self.mark_semantics(parent);
+            }
+        }
+        if self.layout.retire_surface(id) {
+            self.mark_dirty(id, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+        }
+        self.layers_changed(id);
+        if (trapping || layer.block_shortcuts) && !layer.is_passive_menu() {
+            if let Some(mount) = panel.or(mount) {
+                self.cancel_key_chord_in_route(mount);
+            } else {
+                self.cancel_key_chord(surface);
+            }
+        }
+        if (trapping || layer.kind.is_popover()) && self.is_available(id) {
+            for seat in seats {
+                if layer.initial_focus_or_root && trapping {
+                    if !self
+                        .autofocus_in(surface, id, seat)
+                        .or(layer.initial_focus)
+                        .is_some_and(|child| {
+                            self.is_within(child, id)
+                                && self.restore_focus_directly(surface, seat, child)
+                        })
+                    {
+                        self.restore_focus_directly(surface, seat, id);
+                    }
+                    continue;
+                }
+                let focused = layer
+                    .initial_focus
+                    .filter(|&child| {
+                        self.is_within(child, id)
+                            && self.can_interact_for_seat(
+                                surface,
+                                seat,
+                                child,
+                                Interaction::Restore,
+                            )
+                    })
+                    .or_else(|| {
+                        (layer.kind == LayerKind::Modal || layer.kind.is_popover())
+                            .then(|| self.autofocus_in(surface, id, seat))
+                            .flatten()
+                    })
+                    .is_some_and(|child| {
+                        self.focus_in(surface, seat, Some(child), FocusCause::Restored)
+                    });
+                if !focused && trapping {
+                    self.focus_layer(surface, id, seat, |_, _| true);
+                }
+            }
+        }
+        self.on_lifecycle_transition(if trapping {
+            Transition::ModalOpened { root: id }
+        } else {
+            Transition::LayerOpened(id)
+        });
+        if !positioned {
+            self.start_deferred_animation(id);
+        }
+        self.reconcile_pointer_hover(surface);
+        OpeningId {
+            root,
+            generation: open_generation,
+        }
+    }
+
+    fn validate_layer_geometry(
+        &self,
+        surface: NodeId,
+        layer: Layer,
+        floating: Option<FloatingSpec>,
+        portal: Option<&portal::Presentation>,
+        opener: Option<OccupantId>,
+    ) -> Result<(), TreeError> {
+        self.kind(layer.root).ok_or(TreeError::MissingNode)?;
+        self.kind(surface).ok_or(TreeError::MissingNode)?;
+        let mount = self.layer_mount_owner(layer);
+        let valid_anchor = |anchor| {
+            self.kind(anchor).is_some()
+                && !self.is_lexically_within(anchor, layer.root)
+                && self.anchor_presents_on(surface, anchor)
+                && mount.is_none_or(|owner| self.mount_scope(anchor) == Some(owner))
+        };
+        let geometry_layer = layer.with(|layer| {
+            if let Some(floating) = floating {
+                layer.placement_target = Some(floating.target);
+            }
+        });
+        let target = floating
+            .map(|spec| spec.target)
+            .or_else(|| layer.position().map(|(target, _)| target));
+        if !self.layer_stays_in_overlay_host(
+            surface,
+            geometry_layer,
+            opener.map(|opener| opener.node),
+        ) || self
+            .surface_ancestors(surface)
+            .any(|node| node == layer.root)
+            || layer
+                .anchor
+                .is_some_and(|anchor| self.kind(anchor).is_none())
+            || layer.placement.is_some()
+                && target.is_none()
+                && !portal.is_some_and(|portal| portal.overlay)
+            || layer.hide_when_detached
+                && Self::overlay_anchor(layer).is_some_and(|anchor| !valid_anchor(anchor))
+            || floating.is_some_and(|spec| {
+                spec.margin < 0.0
+                    || !spec.margin.is_finite()
+                    || !spec.reference_offset.into_iter().all(f32::is_finite)
+            })
+            || target.is_some_and(|target| match target {
+                PlacementTarget::Anchor(anchor) => {
+                    !valid_anchor(anchor)
+                        || portal.is_some_and(|portal| {
+                            !self.is_available(anchor) || !portal.host.admits(self, anchor)
+                        })
+                }
+                PlacementTarget::ViewportCenter => false,
+                PlacementTarget::ViewportTop(top) => !top.is_finite(),
+                PlacementTarget::Point(point) => !point.into_iter().all(f32::is_finite),
+                PlacementTarget::Rect(rect) => {
+                    ![rect.x, rect.y, rect.width, rect.height]
+                        .into_iter()
+                        .all(f32::is_finite)
+                        || rect.width < 0.0
+                        || rect.height < 0.0
+                }
+            })
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        Ok(())
+    }
+
+    fn apply_presentation_update(
+        &mut self,
+        root: NodeId,
+        layer: Layer,
+        floating: Option<FloatingSpec>,
+        overlay_plane: bool,
+        legacy: bool,
+    ) -> Result<(), TreeError> {
+        self.opening_id(root).ok_or(TreeError::InvalidLayer)?;
+        let entry = self
+            .layers
+            .open_layer(root)
+            .ok_or(TreeError::InvalidLayer)?;
+        let old = entry.layer;
+        let surface = entry.surface;
+        if layer.root != root
+            || layer.kind != old.kind
+            || !legacy && layer.anchor != old.anchor
+            || layer.parent_layer != old.parent_layer
+            || self.layer_mount_owner(layer) != self.layer_mount(root)
+        {
+            return Err(TreeError::InvalidLayer);
+        }
+        let previous_portal = self.layers.portals.get(&root);
+        if previous_portal.is_some() && layer.anchor != old.anchor {
+            return Err(TreeError::InvalidLayer);
+        }
+        let mut portal = previous_portal.cloned();
+        if overlay_plane && let Some(portal) = &mut portal {
+            portal.overlay = true;
+            portal.legacy_reference = false;
+        }
+        if old == layer && entry.floating == floating && portal.as_ref() == previous_portal {
+            return Ok(());
+        }
+        self.validate_layer_geometry(
+            surface,
+            layer,
+            floating,
+            portal.as_ref(),
+            self.stored_layer_opener(root),
+        )?;
+        let previous = self.layers.is_positioned(root);
+        let positioned = portal.is_some() || floating.is_some() || layer.position().is_some();
+        let geometry_changed = old.position() != layer.position()
+            || old.placement_size != layer.placement_size
+            || entry.floating != floating
+            || portal.as_ref() != previous_portal;
+        let dependencies = LayerStack::dependencies(surface, layer, floating, portal.as_ref());
+        let scope_changed = old != layer;
+        let portal_kind_changed = portal.as_ref().map(|portal| portal.overlay)
+            != previous_portal.map(|portal| portal.overlay);
+        if dependencies != self.layers.placement_dependencies(root) || previous != positioned {
+            self.validate_placement_graph(root, dependencies, &[])?;
+        }
+        let Some(entry) = self.layers.open_layer_mut(root) else {
+            return Err(TreeError::InvalidLayer);
+        };
+        entry.layer = layer;
+        entry.floating = floating;
+        if portal_kind_changed && let Some(portal) = portal {
+            self.layers.portals.insert(root, portal);
+        }
+        if geometry_changed {
+            if (legacy || !positioned)
+                && self.clear_overlay_placement(root, PlacementStatus::Pending)
+            {
+                self.publish_placement_metrics_change();
+            }
+            if previous != positioned {
+                let parent = (!positioned).then(|| self.parent(root)).flatten();
+                self.reparent_layer_layout(root, parent);
+                if !positioned {
+                    self.start_deferred_animation(root);
+                }
+            }
+            if portal_kind_changed {
+                self.mark_dirty(root, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+            }
+            self.request_placement_refresh(root);
+        }
+        if scope_changed {
+            self.update_layer_scope(layer);
+            let authorization_changed = old.outside_press != layer.outside_press
+                || old.click_through_dismiss != layer.click_through_dismiss
+                || old.managed_dismissal != layer.managed_dismissal
+                || old.occlude != layer.occlude
+                || old.dismiss_on_backdrop != layer.dismiss_on_backdrop
+                || old.toggle_opener != layer.toggle_opener
+                || old.dismiss_open_target != layer.dismiss_open_target;
+            let attempt = self
+                .layers
+                .open_layer(root)
+                .and_then(|entry| entry.dismiss_attempt);
+            let revoke = attempt.is_some_and(|attempt| {
+                !layer.needs_dismiss_receipt()
+                    || old.dismiss_open_target != layer.dismiss_open_target
+                    || !self.is_current_dismiss_attempt(attempt)
+            });
+            if revoke {
+                self.revoke_layer_dismissal(root, crate::tree::next_identity());
+            } else if authorization_changed && let Some(entry) = self.layers.open_layer_mut(root) {
+                entry.dismissal_revision = crate::tree::next_identity();
+            }
+            self.invalidate(
+                root,
+                DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y,
+                InvalidationCause::Interaction,
+            );
+            if old.occlude != layer.occlude || old.block_shortcuts != layer.block_shortcuts {
+                self.invalidate_pointer_geometry();
+            }
+            if old.block_shortcuts != layer.block_shortcuts {
+                self.cancel_key_chord_in_route(self.layer_local_extent(root).unwrap_or(surface));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OpeningRequest {
+    fn opening_seat(&self, tree: &UiTree) -> Option<SeatStamp> {
+        if self.portal.is_some() || self.entry_point == EntryPoint::Restore {
+            self.seat
+        } else {
+            self.command
+                .as_ref()
+                .map(|command| tree.seat_stamp(command.seat()))
+                .or(self.seat)
+        }
+    }
+}
+
+impl LayerStack {
+    pub(crate) fn placement_dependencies(&self, root: NodeId) -> PlacementDependencies {
+        self.open_layer(root).map_or([None; 3], |entry| {
+            Self::dependencies(
+                entry.surface,
+                entry.layer,
+                entry.floating,
+                self.portals.get(&root),
+            )
+        })
+    }
+
+    fn dependencies(
+        surface: NodeId,
+        layer: Layer,
+        floating: Option<FloatingSpec>,
+        portal: Option<&portal::Presentation>,
+    ) -> PlacementDependencies {
+        let reference = floating
+            .map(|spec| spec.target)
+            .or_else(|| layer.position().map(|(target, _)| target));
+        let anchor = if let Some(PlacementTarget::Anchor(node)) = reference {
+            Some(node)
+        } else {
+            portal
+                .filter(|portal| portal.legacy_reference && floating.is_none())
+                .and(layer.anchor)
+        };
+        [
+            Some(surface),
+            portal.map(|portal| portal.host.panel()),
+            anchor,
+        ]
+    }
+}

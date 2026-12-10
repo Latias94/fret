@@ -49,7 +49,14 @@ impl UiTree {
         self.layout.settled_revision
     }
 
+    /// Advances when settled floating placements publish different available space.
+    pub fn placement_metrics_revision(&self) -> u64 {
+        self.layout.placement_metrics_revision
+    }
+
     pub(crate) fn publish_placement_metrics_change(&mut self) {
+        self.layout.placement_metrics_revision =
+            self.layout.placement_metrics_revision.wrapping_add(1);
         self.layout.settled_revision = self.layout.settled_revision.wrapping_add(1);
         self.layout.feedback_revision = self.layout.feedback_revision.wrapping_add(1);
     }
@@ -91,7 +98,7 @@ impl UiTree {
         let mut changes = SmallVec::<[_; 8]>::new();
         for (id, previous) in &mut observers {
             if !self.layout.is_exiting(id)
-                && scope.includes(&self.layout.nodes, id)
+                && scope.includes(&self.layout.nodes, &self.layers, id)
                 && let Some(bounds) = self.bounds(id)
                 && *previous != Some(bounds)
             {
@@ -282,7 +289,7 @@ impl UiTree {
             .filter_map(|(scroller, &offset)| {
                 if self.layout.is_exiting(scroller)
                     || self.styles.overflow_anchors.get(scroller) == Some(&OverflowAnchor::None)
-                    || !scope.includes(&self.layout.nodes, scroller)
+                    || !scope.includes(&self.layout.nodes, &self.layers, scroller)
                 {
                     return None;
                 }

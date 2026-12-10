@@ -2,7 +2,6 @@
 
 use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect};
 use slotmap::SparseSecondaryMap;
-use smallvec::SmallVec;
 
 use crate::{
     DirtyFlags, NodeId, UiTree,
@@ -195,21 +194,20 @@ impl UiTree {
             return Some(bounds);
         }
         let local = self.local_bounds(id)?;
-        let mut parents: SmallVec<[NodeId; 16]> = SmallVec::new();
         let mut parent = self.layout.parent(id);
-        let mut origin = [0.0; 2];
+        let mut sum = [0.0_f64; 2];
         while let Some(id) = parent {
             if let Some(bounds) = self.exit_snapshot_bounds(id) {
-                origin = [bounds.x, bounds.y];
+                sum[0] += f64::from(bounds.x);
+                sum[1] += f64::from(bounds.y);
                 break;
             }
-            parents.push(id);
+            let rect = self.spatial.bounds[id];
+            sum[0] += f64::from(rect.x);
+            sum[1] += f64::from(rect.y);
             parent = self.layout.parent(id);
         }
-        let origin = parents.iter().rev().fold(origin, |[x, y], &id| {
-            let rect = self.spatial.bounds[id];
-            [x + rect.x, y + rect.y]
-        });
+        let origin = sum.map(|origin| origin as f32);
         Some(local.translated(origin))
     }
 
@@ -322,8 +320,24 @@ impl UiTree {
     }
 
     fn compute_world_space(&self, id: NodeId) -> Option<TransformSpace> {
-        self.local_bounds(id)?;
-        self.world_space_with(id, |node, parent| self.parent_space(node, parent))
+        let mut world = TransformSpace::IDENTITY;
+        let mut node = id;
+        let mut remaining = self.len();
+        loop {
+            remaining = remaining.checked_sub(1)?;
+            let parent = self.route_parent(node);
+            world = self.parent_space(node, parent)?.compose(world);
+            if let Some(parent) = parent {
+                world = self
+                    .child_space(parent, TransformSpace::IDENTITY)
+                    .compose(world);
+                node = parent;
+            } else if let Some(panel) = self.portal_parent(node) {
+                node = panel;
+            } else {
+                return Some(world);
+            }
+        }
     }
 
     pub(crate) fn world_space_with(
@@ -331,22 +345,27 @@ impl UiTree {
         id: NodeId,
         to_parent: impl Fn(NodeId, Option<NodeId>) -> Option<TransformSpace>,
     ) -> Option<TransformSpace> {
-        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
-        let mut parent = None;
-        let mut world = path
-            .last()
-            .and_then(|&root| self.portal_parent(root))
-            .map_or(Some(TransformSpace::IDENTITY), |panel| {
-                self.world_space(panel)
-            })?;
-        while let Some(node) = path.pop() {
+        let mut world = TransformSpace::IDENTITY;
+        let mut node = id;
+        // Prepend edges while walking up. A portal root joins its panel's border space,
+        // while a routed child joins the parent's scrolled content space.
+        let mut remaining = self.len();
+        loop {
+            remaining = remaining.checked_sub(1)?;
+            let parent = self.route_parent(node);
+            world = to_parent(node, parent)?.compose(world);
             if let Some(parent) = parent {
-                world = self.child_space(parent, world);
+                world = self
+                    .child_space(parent, TransformSpace::IDENTITY)
+                    .compose(world);
+                node = parent;
+            } else if let Some(panel) = self.portal_parent(node) {
+                // Only the first routed branch uses the caller's geometry (for example FLIP preview).
+                return Some(self.world_space(panel)?.compose(world));
+            } else {
+                return Some(world);
             }
-            world = world.compose(to_parent(node, parent)?);
-            parent = Some(node);
         }
-        Some(world)
     }
 
     pub(crate) fn invalidate_affines(&mut self) {
@@ -496,16 +515,12 @@ impl UiTree {
         except: impl Fn(NodeId) -> bool,
         mut intersects: impl FnMut(ClipContour<'_>, TransformSpace) -> bool,
     ) -> Option<Rect> {
-        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
+        let root = self.routed_root(id);
         if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
             let [width, height] = map.logical_size();
             clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
         }
-        let mut origin = None;
-        let mut world = TransformSpace::IDENTITY;
-        if let Some(&root) = path.last()
-            && let Some((space, panel)) = self.portal_space(root)
-        {
+        if let Some((space, panel)) = self.portal_space(root) {
             let surface = self.layer_surface(root)?;
             clip = clip.intersection(self.placement_viewport(surface)?)?;
             if let Some(panel) = panel {
@@ -515,37 +530,36 @@ impl UiTree {
                     return None;
                 }
             }
-            world = space;
         }
-        while let Some(node) = path.pop() {
-            let bounds = match origin {
-                Some(origin) => self.local_bounds(node)?.translated(origin),
-                None => self.bounds(node)?,
-            };
-            if let Some(local) = self.space_for_bounds(node, bounds) {
-                world = world.compose(local);
+        for node in self.ancestors(id) {
+            if except(node) {
+                continue;
             }
-            if !except(node) {
-                if let Some(authored) = self.styles.box_clip_path(node) {
-                    let polygon = authored.resolve(bounds)?;
-                    let contour = polygon.contour();
-                    clip = clip.intersection(world.contour_bounds(contour)?)?;
-                    if !intersects(contour, world) {
-                        return None;
-                    }
-                }
-                if node != id
-                    && let Some(shape) = self.child_clip_shape(node, bounds)
-                {
-                    let contour = shape.resolve(self.space_snap(id, world));
-                    clip = clip.intersection(world.contour_bounds(contour)?)?;
-                    if !intersects(contour, world) {
-                        return None;
-                    }
+            let local = self.local_bounds(node)?;
+            let bounds = Rect::new(0.0, 0.0, local.width, local.height);
+            let authored = self.styles.box_clip_path(node);
+            let shape = (node != id)
+                .then(|| self.child_clip_shape(node, bounds))
+                .flatten();
+            if authored.is_none() && shape.is_none() {
+                continue;
+            }
+            let world = self.world_space(node)?;
+            if let Some(authored) = authored {
+                let polygon = authored.resolve(bounds)?;
+                let contour = polygon.contour();
+                clip = clip.intersection(world.contour_bounds(contour)?)?;
+                if !intersects(contour, world) {
+                    return None;
                 }
             }
-            world = self.child_space(node, world);
-            origin = Some([bounds.x, bounds.y]);
+            if let Some(shape) = shape {
+                let contour = shape.resolve(self.space_snap(id, world));
+                clip = clip.intersection(world.contour_bounds(contour)?)?;
+                if !intersects(contour, world) {
+                    return None;
+                }
+            }
         }
         Some(clip)
     }

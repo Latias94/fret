@@ -1,17 +1,11 @@
 //! Portal overlay roots are laid out after their host and placed from settled geometry.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use fret_render::Rect;
-use rustc_hash::FxHashSet;
-use slotmap::SparseSecondaryMap;
-use smallvec::SmallVec;
+use rustc_hash::FxHashMap;
 
-use crate::behaviors::{
-    FloatingEngine, GeometryInput, Layer, PlacementAlign, PlacementPipeline, PlacementSide,
-    PlacementTarget, PortalHost,
-};
+use crate::behaviors::{PlacementAlign, PlacementSide};
 use crate::tree::release_column;
-use crate::{NodeId, SeatId, TreeError, UiTree};
+use crate::{NodeId, TreeError, UiTree};
 
 /// Logical attachment of a portal to its anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,202 +132,147 @@ pub struct AnchorPlacementSpec {
     pub clamp_to_viewport: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Overlay {
-    pub(super) panel: NodeId,
-    pub(super) anchor: Option<AnchorPlacementSpec>,
-}
+pub(crate) type PlacementDependencies = [Option<NodeId>; 3];
 
 #[derive(Debug, Default)]
-pub(super) struct Overlays {
-    entries: SparseSecondaryMap<NodeId, Overlay>,
-    pub(super) pending: Vec<(NodeId, Overlay)>,
+pub(super) struct PlacementGraph {
+    indices: FxHashMap<NodeId, usize>,
+    nodes: Vec<PendingPlacement>,
+    edges: Vec<Dependent>,
+    ordered: Vec<usize>,
 }
 
-impl Overlays {
+#[derive(Debug)]
+struct PendingPlacement {
+    root: NodeId,
+    incoming: usize,
+    first_dependent: Option<usize>,
+}
+
+#[derive(Debug)]
+struct Dependent {
+    index: usize,
+    next: Option<usize>,
+}
+
+impl PlacementGraph {
+    pub(super) fn insert(&mut self, root: NodeId) {
+        self.indices.insert(root, self.nodes.len());
+        self.nodes.push(PendingPlacement {
+            root,
+            incoming: 0,
+            first_dependent: None,
+        });
+    }
+
+    pub(super) fn order(
+        &mut self,
+        tree: &UiTree,
+        proposed: Option<(NodeId, PlacementDependencies)>,
+    ) {
+        for index in 0..self.nodes.len() {
+            let root = self.nodes[index].root;
+            let dependencies = proposed.filter(|(node, _)| *node == root).map_or_else(
+                || tree.layers.placement_dependencies(root),
+                |(_, dependencies)| dependencies,
+            );
+            for target in dependencies.into_iter().flatten() {
+                // The proposal establishes a routing boundary before its first commit.
+                let dependency =
+                    std::iter::successors(Some(target), |&id| tree.parent(id)).find(|&id| {
+                        tree.layers.is_layer_root(id)
+                            || proposed.is_some_and(|(root, _)| root == id)
+                    });
+                let Some(&dependency) = dependency.and_then(|node| self.indices.get(&node)) else {
+                    continue;
+                };
+                self.edges.push(Dependent {
+                    index,
+                    next: self.nodes[dependency].first_dependent,
+                });
+                self.nodes[dependency].first_dependent = Some(self.edges.len() - 1);
+                self.nodes[index].incoming += 1;
+            }
+        }
+        self.ordered.extend(
+            self.nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, node)| (node.incoming == 0).then_some(i)),
+        );
+        let mut cursor = 0;
+        while let Some(&index) = self.ordered.get(cursor) {
+            let mut dependent = self.nodes[index].first_dependent;
+            while let Some(edge) = dependent.map(|edge| &self.edges[edge]) {
+                let unresolved = &mut self.nodes[edge.index].incoming;
+                *unresolved -= 1;
+                if *unresolved == 0 {
+                    self.ordered.push(edge.index);
+                }
+                dependent = edge.next;
+            }
+            cursor += 1;
+        }
+    }
+
+    pub(super) fn ready(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.ordered.iter().map(|&index| self.nodes[index].root)
+    }
+
+    pub(super) fn unresolved(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes
+            .iter()
+            .filter(|node| node.incoming != 0)
+            .map(|node| node.root)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.indices.clear();
+        self.nodes.clear();
+        self.edges.clear();
+        self.ordered.clear();
+    }
+
     pub(super) fn release_heap_columns(
         self,
         record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
     ) {
-        release_column(record, "layout.overlays.entries", self.entries);
-        release_column(record, "layout.overlays.pending", self.pending);
-    }
-
-    pub(super) fn get(&self, root: NodeId) -> Option<Overlay> {
-        self.entries.get(root).copied()
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(super) fn remove(&mut self, root: NodeId) {
-        self.entries.remove(root);
+        release_column(record, "layout.placement.indices", self.indices);
+        release_column(record, "layout.placement.nodes", self.nodes);
+        release_column(record, "layout.placement.edges", self.edges);
+        release_column(record, "layout.placement.ordered", self.ordered);
     }
 }
 
+pub(crate) fn normalize_anchor_offset(value: f32) -> f32 {
+    super::node::solver_length(value, false)
+}
+
 impl UiTree {
-    /// Opens an overlay on a portal host. Its available space comes from the panel's
-    /// content box. An unanchored overlay starts at the panel's logical start and top edges.
-    pub fn open_portal_overlay(
-        &mut self,
-        host: PortalHost,
-        layer: Layer,
-        anchor: Option<AnchorPlacementSpec>,
-    ) -> Result<(), TreeError> {
-        self.open_portal_overlay_for_seat(host, layer, anchor, SeatId::PRIMARY)
-    }
-
-    /// Opens an overlay portal owned by a specific input seat so seat retirement
-    /// closes only that seat's layers.
-    pub fn open_portal_overlay_for_seat(
-        &mut self,
-        host: PortalHost,
-        layer: Layer,
-        anchor: Option<AnchorPlacementSpec>,
-        seat: SeatId,
-    ) -> Result<(), TreeError> {
-        let root = layer.root;
-        let overlay = Overlay {
-            panel: host.panel(),
-            anchor,
-        };
-        self.validate_overlay(root, overlay)?;
-        // Use the existing layer lifecycle, paint order, focus routing, and clip host.
-        self.open_portal(host, layer, None, None, seat)?;
-        self.set_anchor_placement(root, anchor)
-    }
-
-    /// Applies or clears an anchor on an open portal. The portal uses the single-pass
-    /// overlay plane after calling this method, including when the anchor is absent.
-    pub fn set_anchor_placement(
+    pub(crate) fn validate_placement_graph(
         &mut self,
         root: NodeId,
-        mut anchor: Option<AnchorPlacementSpec>,
+        dependencies: PlacementDependencies,
+        evicted: &[NodeId],
     ) -> Result<(), TreeError> {
-        let panel = self.portal_parent(root).ok_or(TreeError::InvalidLayer)?;
-        if let Some(anchor) = &mut anchor {
-            anchor.offset = anchor
-                .offset
-                .map(|value| super::node::solver_length(value, false));
-        }
-        let overlay = Overlay { panel, anchor };
-        self.validate_overlay(root, overlay)?;
-        if self.layout.overlays.get(root) != Some(overlay) {
-            self.layout.overlays.entries.insert(root, overlay);
-            self.mark_dirty(root, crate::DirtyFlags::STYLE | crate::DirtyFlags::LAYOUT);
-        }
-        Ok(())
-    }
-
-    fn validate_overlay(&self, root: NodeId, overlay: Overlay) -> Result<(), TreeError> {
-        use std::iter::successors;
-        self.kind(root).ok_or(TreeError::MissingNode)?;
-        let surface = self
-            .layer_surface(root)
-            .unwrap_or_else(|| self.interaction_root(overlay.panel));
-        if overlay.anchor.is_some_and(|anchor| {
-            self.kind(anchor.target).is_none() || !self.anchor_presents_on(surface, anchor.target)
-        }) {
-            return Err(TreeError::InvalidLayer);
-        }
-        let dependencies = |overlay: Overlay| {
-            [
-                Some(overlay.panel),
-                overlay.anchor.map(|anchor| anchor.target),
-            ]
-        };
-        let mut visited = FxHashSet::default();
-        let mut next: SmallVec<[NodeId; 8]> = dependencies(overlay).into_iter().flatten().collect();
-        while let Some(node) = next.pop() {
-            for id in successors(Some(node), |&id| self.parent(id)) {
-                if id == root {
-                    return Err(TreeError::InvalidLayer);
-                }
-                if !visited.insert(id) {
-                    break;
-                }
-                if let Some(overlay) = self.layout.overlays.get(id) {
-                    next.extend(dependencies(overlay).into_iter().flatten());
-                } else if let Some(panel) = self.portal_parent(id) {
-                    next.push(panel);
-                }
+        let mut graph = std::mem::take(&mut self.layout.placement_graph);
+        for layer in self.layers.paint_order() {
+            if layer.root != root
+                && !evicted.contains(&layer.root)
+                && !self.layout.is_exiting(layer.root)
+            {
+                graph.insert(layer.root);
             }
         }
-        Ok(())
-    }
-
-    pub(crate) fn has_portal_overlay(&self, root: NodeId) -> bool {
-        self.layout.overlays.get(root).is_some()
-    }
-
-    pub(crate) fn has_anchored_portal_overlay(&self, root: NodeId) -> bool {
-        self.portal_anchor_target(root).is_some()
-    }
-
-    pub(crate) fn portal_anchor_target(&self, root: NodeId) -> Option<NodeId> {
-        Some(self.layout.overlays.get(root)?.anchor?.target)
-    }
-
-    pub(crate) fn portal_anchor_is_live(&self, root: NodeId) -> bool {
-        self.layout
-            .overlays
-            .get(root)
-            .and_then(|overlay| overlay.anchor)
-            .is_none_or(|anchor| {
-                self.is_available(anchor.target)
-                    && self
-                        .layer_surface(root)
-                        .is_some_and(|surface| self.anchor_presents_on(surface, anchor.target))
-            })
-    }
-
-    pub(crate) fn forget_portal_overlay(&mut self, root: NodeId) {
-        self.layout.overlays.remove(root);
-    }
-
-    pub(super) fn place_portal_overlay(
-        &mut self,
-        root: NodeId,
-        overlay: Overlay,
-        viewport: Rect,
-    ) -> Option<()> {
-        let surface = self.layer_surface(root)?;
-        let inner = self.local_content_bounds(overlay.panel)?;
-        let bounds = self.local_bounds(root)?;
-        let size = [bounds.width, bounds.height];
-        let local = FloatingEngine::panel_start(
-            inner,
-            size,
-            self.resolved_layout_direction(overlay.panel).is_rtl(),
-        );
-        let target = overlay
-            .anchor
-            .map_or(PlacementTarget::Point(local), |spec| {
-                PlacementTarget::Anchor(spec.target)
-            });
-        let mut input = GeometryInput::new(surface, target, viewport, size);
-        input.local_origin = local;
-        input.local_to_collision = Some(self.world_homography(overlay.panel)?);
-        let outcome = if let Some(spec) = overlay.anchor {
-            if !self.is_available(spec.target) {
-                return None;
-            }
-            let layout = self.bounds(spec.target)?;
-            input.reference = Some(self.visual_bounds(spec.target)?);
-            input.visible_reference = self.visible_anchor_rect(spec.target, layout, viewport);
-            input.reference_layout_width = Some(layout.width);
-            input.reference_clip = self.clip_in_surface(spec.target);
-            input.rtl = self.resolved_layout_direction(spec.target).is_rtl();
-            let plan = FloatingEngine::resolve(input, &PlacementPipeline::from_anchor_spec(spec));
-            FloatingEngine::finish(&plan, size)
+        graph.insert(root);
+        graph.order(self, Some((root, dependencies)));
+        let cyclic = graph.unresolved().next().is_some();
+        graph.clear();
+        self.layout.placement_graph = graph;
+        if cyclic {
+            Err(TreeError::InvalidLayer)
         } else {
-            FloatingEngine::place_at_local_origin(input, [inner.width, inner.height])
-        };
-        let placed = outcome.placed()?;
-        if self.publish_overlay_placement(root, placed, placed.projection(bounds)) {
-            self.publish_placement_metrics_change();
+            Ok(())
         }
-        Some(())
     }
 }

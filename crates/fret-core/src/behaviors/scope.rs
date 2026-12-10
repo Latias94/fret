@@ -7,8 +7,8 @@ use smallvec::SmallVec;
 
 use super::{DismissReason, Layer, LayerKind, NavTrap, PlacementTarget};
 use crate::{
-    CommandContext, NodeId, OccupantEpoch, OccupantId, PseudoState, SeatId, TreeError, TreeId,
-    UiTree, tree::next_identity,
+    NodeId, OccupantEpoch, OccupantId, PseudoState, SeatId, TreeError, TreeId, UiTree,
+    tree::next_identity,
 };
 
 /// A boundary registration issued by the scope tree of one [`TreeId`].
@@ -903,20 +903,9 @@ impl UiTree {
         &self,
         surface: NodeId,
         mut layer: Layer,
-        command: Option<&CommandContext>,
+        opener: Option<OccupantId>,
         portal: bool,
     ) -> Result<(Layer, Option<OccupantId>), TreeError> {
-        let opener = if let Some(command) = command {
-            Some(
-                command
-                    .target_occupant(self)
-                    .ok_or(TreeError::InvalidLayer)?,
-            )
-        } else if let Some(anchor) = Self::overlay_anchor(layer) {
-            Some(self.occupant_id(anchor).ok_or(TreeError::InvalidLayer)?)
-        } else {
-            None
-        };
         let mount = self.mount_scope(layer.root).or_else(|| {
             layer
                 .anchor

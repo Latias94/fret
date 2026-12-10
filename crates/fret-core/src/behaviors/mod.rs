@@ -21,8 +21,9 @@ pub use focus::{
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
-    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, Layer, LayerKind, LayerStack,
-    MountTimer, OutsidePressPolicy, PortalClip, PortalHost, PortalModal,
+    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec, Layer,
+    LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy, PortalClip,
+    PortalHost, PortalModal, PresentationDestination, PresentationSource, PresentationUpdate,
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
@@ -37,6 +38,7 @@ pub use placement::{
     PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
     PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
 };
+pub(crate) use placement::{PlacementMeasure, PlacementMeasurement};
 pub use scope::{
     FocusScopeBranch, InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId,
     ScopeKind, ScopePolicy, ScopeTree,

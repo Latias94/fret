@@ -47,7 +47,7 @@ enum PointerPressKind {
 #[derive(Clone, Copy, Debug)]
 struct DismissPress {
     root: NodeId,
-    generation: u64,
+    revision: u64,
     issued: bool,
     blocked: bool,
     through: Option<(OccupantId, Press)>,
@@ -227,7 +227,7 @@ impl UiTree {
             let PointerPressKind::Dismiss(dismiss) = press.kind else {
                 return false;
             };
-            if self.layer_open_generation(dismiss.root) != Some(dismiss.generation) {
+            if self.layer_dismissal_revision(dismiss.root) != Some(dismiss.revision) {
                 return false;
             }
             if dismiss.root == root
@@ -1787,7 +1787,7 @@ impl UiTree {
         {
             if !press.issued
                 && surface == root
-                && self.layer_open_generation(press.root) == Some(press.generation)
+                && self.layer_dismissal_revision(press.root) == Some(press.revision)
                 && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
                 && layer.root == press.root
                 && self.dismiss_layer(
@@ -1828,7 +1828,7 @@ impl UiTree {
             self.break_pointer_clicks(root, device, id, Some(button));
             if intentional {
                 let blocked = Self::blocks_outside_press(root, layer, dismissal_hit, shield);
-                if let Some(generation) = self.layer_open_generation(layer.root) {
+                if let Some(revision) = self.layer_dismissal_revision(layer.root) {
                     let through = underlay
                         .filter(|_| !blocked && button == PointerButton::Primary)
                         .and_then(|target| {
@@ -1847,7 +1847,7 @@ impl UiTree {
                         surface: root,
                         kind: PointerPressKind::Dismiss(DismissPress {
                             root: layer.root,
-                            generation,
+                            revision,
                             issued: false,
                             blocked,
                             through,
@@ -1865,14 +1865,14 @@ impl UiTree {
                     return InputResponse::routed(None, true);
                 }
             } else {
-                if let Some(generation) = self.layer_open_generation(layer.root)
+                if let Some(revision) = self.layer_dismissal_revision(layer.root)
                     && self.dismiss_layer(
                         layer,
                         layer.outside_dismiss_reason(),
                         source,
                         self.event_seat(),
                     )
-                    && self.layer_open_generation(layer.root) == Some(generation)
+                    && self.layer_dismissal_revision(layer.root) == Some(revision)
                 {
                     self.input.outside_presses.push(PointerPress {
                         device,
@@ -1881,7 +1881,7 @@ impl UiTree {
                         surface: root,
                         kind: PointerPressKind::Dismiss(DismissPress {
                             root: layer.root,
-                            generation,
+                            revision,
                             issued: true,
                             blocked: false,
                             through: None,

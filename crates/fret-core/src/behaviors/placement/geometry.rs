@@ -145,15 +145,6 @@ impl FitPlan {
     pub fn fit_status(&self) -> FitStatus {
         self.fit_status
     }
-
-    pub(super) fn set_surface_projection(
-        &mut self,
-        projection: Option<Homography2d>,
-        viewport: Option<Rect>,
-    ) {
-        self.input.collision_to_surface = projection;
-        self.input.surface_viewport = viewport;
-    }
 }
 
 /// Final result of placing the measured border box.
@@ -195,6 +186,20 @@ impl PlacementOutcome {
 pub struct FloatingEngine;
 
 impl FloatingEngine {
+    pub(super) fn initial_constraints(
+        input: &GeometryInput,
+        pipeline: &PlacementPipeline,
+        single_pass: bool,
+    ) -> PlacementConstraints {
+        let max = legacy_max_size(pipeline.legacy, clean_rect(input.viewport), pipeline.margin);
+        let width = if single_pass && pipeline.size.contains(PlacementSize::MATCH_ANCHOR_WIDTH) {
+            reference_width(input).map(|width| width.min(max[0].unwrap_or(f32::MAX)))
+        } else {
+            None
+        };
+        PlacementConstraints { max, width }
+    }
+
     /// Selects an attachment with the natural size and returns local measurement constraints.
     pub fn resolve(mut input: GeometryInput, pipeline: &PlacementPipeline) -> FitPlan {
         input.viewport = clean_rect(input.viewport);
@@ -854,14 +859,7 @@ fn measurement(
             }
         }
     }
-    let virtual_width = match (input.target, input.local_to_collision) {
-        (PlacementTarget::Rect(rect), None) => Some(rect.width),
-        _ => None,
-    };
-    let width = input
-        .reference_layout_width
-        .or(virtual_width)
-        .map(|width| finite(width).max(0.0))
+    let width = reference_width(input)
         .filter(|&width| {
             size.contains(Size::MATCH_ANCHOR_WIDTH)
                 || size.contains(Size::MIN_ANCHOR_WIDTH) && input.natural_local[0] < width
@@ -877,6 +875,16 @@ fn measurement(
         FitStatus::Unconstrained
     };
     (PlacementConstraints { max, width }, status)
+}
+
+fn reference_width(input: &GeometryInput) -> Option<f32> {
+    input
+        .reference_layout_width
+        .or(match (input.target, input.local_to_collision) {
+            (PlacementTarget::Rect(rect), None) => Some(rect.width),
+            _ => None,
+        })
+        .map(|width| finite(width).max(0.0))
 }
 
 fn fit_axes(transform: Homography2d) -> Option<[(usize, f64); 2]> {

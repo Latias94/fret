@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use super::{Placement, PlacementAdjustments, PlacementSize};
 use crate::{
-    behaviors::finite,
+    behaviors::{FloatingSpec, finite},
     layout::{AnchorPlacement, AnchorPlacementSpec},
 };
 
@@ -141,6 +141,20 @@ impl Default for PlacementPipeline {
 }
 
 impl PlacementPipeline {
+    pub(super) fn for_floating(mut self, spec: FloatingSpec, size: PlacementSize) -> Self {
+        self.preferred = Some(spec.placement);
+        self.reference_offset = spec.reference_offset;
+        self.margin = spec.margin;
+        self.size |= size;
+        self
+    }
+
+    pub(super) fn single_pass(mut self) -> Self {
+        // Side-dependent caps require a measured box. Matching a known width is independent of side.
+        self.size &= PlacementSize::MATCH_ANCHOR_WIDTH;
+        self
+    }
+
     /// Validates steps and compiles them into fixed fields. Input order is immaterial.
     pub fn try_from_steps(steps: &[PlacementStep]) -> Result<Self, PlacementConfigError> {
         use PlacementConfigError as Error;

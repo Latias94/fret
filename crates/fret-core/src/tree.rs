@@ -2087,8 +2087,9 @@ impl UiTree {
         let projection = projection.filter(|projection| {
             projection.offset != [0.0; 2] || projection.origin != Transform2d::default().origin
         });
-        let changed = update_sparse(&mut self.layer_projections, id, projection);
-        self.spatial_changed(id, changed);
+        if update_sparse(&mut self.layer_projections, id, projection) {
+            self.publish_spatial_change(id);
+        }
     }
 
     fn transform_geometry_changed(&mut self, id: NodeId, changed: bool, projective: bool) -> bool {
@@ -2423,11 +2424,16 @@ impl UiTree {
 
     pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
-            self.invalidate_affines();
-            self.mark_semantic_geometry(id);
-            self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
+            self.request_placement_refresh(id);
+            self.publish_spatial_change(id);
         }
         changed
+    }
+
+    fn publish_spatial_change(&mut self, id: NodeId) {
+        self.invalidate_affines();
+        self.mark_semantic_geometry(id);
+        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
     }
 }
 
