@@ -6,8 +6,9 @@ on:
     paths:
       - 'site/**'
       - 'docs/**'
-      - 'skills/fret-authoring/references/ebnf-quickref.md'
-      - 'skills/fret-authoring/references/recipes.md'
+      - '.agents/skills/fret-authoring/references/ebnf-quickref.md'
+      - '.agents/skills/fret-authoring/references/best-practices.md'
+      - '.agents/skills/fret-authoring/references/recipes.md'
       - 'assets/**'
       - 'examples/**'
       - 'crates/**'

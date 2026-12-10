@@ -110,7 +110,7 @@ Ordered by interaction complexity and user-visible impact (executed incrementall
 
 ## 5. Dogfooding-Driven DSL Lint & Preview Oracle Candidate Ledger
 
-Whenever an official component audit or visual bug hunt uncovers a recurring styling, layout, interaction, or `.fret` authoring trap (per [the component craft skill](../skills/fret-component-craft/SKILL.md)), log it here so it feeds directly back into `fret check`, `fret-lsp`, `fret preview --check`, and `fret skin check` (tracked in Plan `14b`, Plan `14d`, and [Plan 21b](plans/21-dx-extension-cookbook-and-doc-hygiene.md)):
+Whenever an official component audit or visual bug hunt uncovers a recurring styling, layout, interaction, or `.fret` authoring trap (per [the component craft skill](../.agents/skills/fret-component-craft/SKILL.md)), log it here so it feeds directly back into `fret check`, `fret-lsp`, `fret preview --check`, and `fret skin check` (tracked in Plan `14b`, Plan `14d`, and [Plan 21b](plans/21-dx-extension-cookbook-and-doc-hygiene.md)):
 
 | Rule ID | Target Tool | Status | Trigger Condition | Observed Dogfooding Examples | Suggested Hint / Auto-Fix |
 | --- | --- | --- | --- | --- | --- |

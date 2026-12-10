@@ -118,8 +118,8 @@ def check_markdown_file(path: Path) -> list[str]:
     text = markdown_prose(path.read_text(encoding="utf-8"))
     source = path.relative_to(ROOT)
     skill = None
-    if source.parts[0] == "skills" and len(source.parts) > 2:
-        skill = ROOT / "skills" / source.parts[1]
+    if source.parts[:2] == (".agents", "skills") and len(source.parts) > 3:
+        skill = ROOT / ".agents" / "skills" / source.parts[2]
     errors: list[str] = []
     for offset, raw in link_destinations(text):
         link = unescape(ESCAPE_RE.sub(r"\1", raw))
@@ -145,7 +145,11 @@ def check_markdown_file(path: Path) -> list[str]:
 
 
 def main() -> int:
-    files = [ROOT / "README.md", *(ROOT / "docs").rglob("*.md"), *(ROOT / "skills").rglob("*.md")]
+    files = [
+        ROOT / "README.md",
+        *(ROOT / "docs").rglob("*.md"),
+        *(ROOT / ".agents" / "skills").rglob("*.md"),
+    ]
     files = sorted(path for path in files if path.is_file())
     all_errors = [error for path in files for error in check_markdown_file(path)]
 

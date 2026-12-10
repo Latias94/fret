@@ -154,7 +154,7 @@ Start `fret mcp --workspace <dir>` for newline-delimited JSON-RPC over stdio. It
 and rollbacks for the entry during the session. `fret_apply_and_verify` publishes a verified batch
 to the workspace. To publish an approved sandbox batch instead, pass its approval digest to the CLI
 and pass the server's workspace as `--root` for a nested entry. Launch with
-`--allow-add` to permit registry installation. [Fret authoring skill](../../skills/fret-authoring/SKILL.md)
+`--allow-add` to permit registry installation. [Fret authoring skill](../../.agents/skills/fret-authoring/SKILL.md)
 
 Send the following requests after substituting the source baseline as above.
 
