@@ -87,13 +87,18 @@ flowchart TD
 - Delete legacy CSS-like selector/cascade/lowering in `crates/fret-data`; cut over cleanly to single `.fretb` ABI v1 compilation (`fret-compiler`) and zero-trust runtime mounting (`fret-loader`) into `UiTree` (including 12-pool Mod mount/rollback `W601`/`W602`/`W603`/`E612` and `FlatExprDag` evaluation using `FrameScratchBytes` `StrRef`).
 - Collapse all pre-release `v2`/`v3` or compatibility forks across `crates/` cleanly to canonical `v1`.
 - Align `fret-base` headless controls (`@wraps` protocols), `fret-a11y`, `fret-inspector` / `fret-devtools` (exposing `@theme` scopes, typography slots, `IS_EXITING_SNAPSHOT`, `export part` caps, Mod quotas), `fret-driver`, and `fret-host`.
+- **Runtime Hot-Path & Reload Hardening (P0, integrated right after core cutover)**:
+  1. Fix `diff_mask` bit alignment between `crates/fret-data/src/runtime/mount/pools.rs` and `style.rs` (`1 = paint`, `2 = metrics`, `4 = layout`) with Color-vs-Length invalidation regressions.
+  2. Replace `MountedBundle::flush()` full-tree `O(N)` rescan & per-node `Projection`/`BTreeMap` churn with reverse dirty-subscription indices (`PathId` / state / `PseudoState` / `ThemeContext` -> affected node bitset), `NodeId -> index` sparse map, and pre-decoded special-property flags so warmed 10k-node updates stay `O(affected)` and `0 B` allocated.
+  3. Add a **presentation-only fast path** to `MountedBundle::reload()` (skip cold `staging: UiTree::new()` rebuild when structural topology hash is unchanged, swapping ROM tables in place and dirtying only changed slots to push 5,000-node hot-reload publication from ~19 ms into `< 0.5 ms`) and replace full-tree `refresh_structure()` with **scoped incremental subtree reconciliation** for `if`/`for`/`@virtual` mutations.
 - **Gate**: Root `cargo test --workspace` compiles and passes 100%.
 
 #### Wave 4 — Toolchain (`check`, `build`, `fmt`, `semver-check`, `LSP`, `bindgen`, `test`) & Domain Kits (`kits/*`)
 - **`fret-tooling` & `fret-cli`**:
   - Redesign `fret check` around `fret-compiler` + `fret.toml [lints]`/`[workspace.lints]` (retire obsolete `W138`/`W139`/`W140`/`W143`/`W144`/`W145`/`W146`/`W149`; retain control/a11y protocol checks; ship `manifest`/`layout`/`perf`/`security`/`a11y`/`mod_compat` groups);
+  - **Unified Custom Control Catalog (`fret.toml` / `--catalog <path>`)**: eliminate the runtime-vs-CLI mismatch by feeding project-declared `DescriptorCatalog` / `CustomTagSpec` uniformly into `fret check`, `fret preview`, `fret-lsp`, `fret mcp`, `fret patch`, `fret skin`, `fret theme`, `fret tokens`, and `fret upgrade` instead of hardcoding `standard_tags()`;
   - Ship **`fret fmt`** (deterministic lossless `@fret(1)` CST formatter preserving trivia & comments with `--check` CI mode);
-  - Ship `fret build` (`.fretb` / `.fretpak`), `fret semver-check` (App → Mod ABI diff), and updated `fret preview --check` visual/layout oracles.
+  - Ship `fret build` (`.fretb` / `.fretpak`), `fret semver-check` (App → Mod ABI diff), updated `fret preview --check` visual/layout oracles, and compact single-roundtrip JSON diagnostics for AI authoring loops.
 - **`fret-bindgen` & `fret-derive`**: Consume `0x0A HostBusBindings` 5-table ABI (incl. `EntryPortDesc`), preserve `HostSchemaHash` zero-second rebuild isolation, zero `taffy::*` leakage.
 - **`fret-lsp`**: Single source of truth via `fret.toml`, Fret v1 CST completion/hover/goto/diagnostics/Quick-Fixes (`E601` rename, `@mod override` completions, `fret fmt` formatting provider).
 - **`fret-test` & Domain Kits**: Update `fret-test` (RTL, multi-`@theme`, Mod rollback, `Secret` firewall matrix) and migrate `fret-dockspace`, `fret-grid`, `fret-table`, `fret-datetime`, `fret-fluent`, `fret-game`, `fret-graph`, `fret-timeline` cleanly to Fret v1 (collapsing any legacy `v2`/`v3` forks to `v1`).
@@ -119,7 +124,14 @@ flowchart TD
 
 #### Wave 7 — Fuzzing, Benchmarks, Anti-Legacy Ratchets, Docs/ADRs/Skills & Main Merge Gate
 - **`fuzz/`**: Update/add targets for `@fret(1)` lexer + incremental CST, `fret-loader` `.fretb`/`.fretpak` zero-trust decoder, and `fret-compiler` DAG/Secret verifier; update corpus & verify `cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus`.
-- **`benches/fret-bench`**: Add Fret v1 10k-node memory guardrail, 120Hz `0 B` steady-state allocation, `split_scope`/multi-`@theme`, and `.fretb` mount benchmarks.
+- **`benches/fret-bench` & Performance Red-Gate Closure**:
+  - Migrate all benchmarks (`fret_hud_bench`, `gui_bench`, `matrix`, `.fretb` consumer) to canonical `@fret(1)` `FretBundle`/`MountedBundle` and re-measure on Apple M4 + Metal (`RESULTS.md`), explicitly closing every Wave 6 red gate:
+    1. `HudReload5000`: `< 0.5 ms` publication P99 via presentation-only fast path & scoped structural reconcile;
+    2. `HudRejectFretb`: `< 0.1 ms` / near-`0 B` static admission rejection via `FretBundle` `0x01 StaticAdmission` header (down from 54.5 ms / 24.1 MB);
+    3. `HudTelemetry`: `0 B` warmed steady-state allocations on 240 Hz numeric text updates (`crates/fret-core/src/text/cache/numeric.rs` zero-fallback path);
+    4. `HudScene10k`: pool per-frame scratch `Vec`s in `crates/fret-wgpu` (`batch.rs`, `renderer/prepare.rs`, `snap.rs`, `quad_style.rs`) to eliminate the `9,349 B/frame` allocation and trim Metal net UI P99;
+    5. `List10k` / `A11yScroll100k` / `Wires1000` / `GuiResize`: profile and cut transient per-frame allocations and resize spikes;
+    6. Re-verify already-closed dependency gates (`fret-data --no-default-features` zero `fret-syntax`/`fret-compiler`; `fret-host` `backend-cpu` zero `wgpu`).
 - **`tools/`**: Add anti-legacy-syntax ratchet in `tools/check_boundaries.py` (forbidding `@style-facts`, `layer base`, `style (.`, `$(` in `registries/` and `examples/`), update `tools/check_package.py` & `tools/smoke_packaged_crates.py` for `fret-loader`/`fret-compiler`.
 - **Docs, ADRs & Skills**: Rewrite `skills/fret-authoring/SKILL.md`, `skills/fret-component-craft/SKILL.md`, `docs/ai/`, `docs/ai-authoring-eval/`, core `docs/*.md`, and update/add `docs/adr/` entries to reflect unified Fret v1 v1 with zero legacy DSL drift.
 - **Final Merge Gate**: Re-sync `origin/main` and pass every check in `AGENTS.md` (root `--workspace`, `kits/` `--workspace`, `fuzz/` corpus, `fmt`, Clippy `-D warnings`, `wasm32-unknown-unknown`, `check_boundaries.py`, `check_docs.py`, and MacBook Metal `gpu-goldens`).
