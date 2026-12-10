@@ -890,6 +890,122 @@ export template Shader {
     assert_eq!(host.phases.last(), Some(&EditPhase::Cancel));
 }
 
+#[test]
+fn graph_projection_tracks_tab_active_descendant_without_selection_count_change() {
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern readonly graph_state: Object? = "shader.graph"
+export template Shader {
+    graph_canvas { key: "graph"; width: 600px; height: 200px }
+}"#,
+    )
+    .unwrap();
+    let tags: Vec<_> = CONTROL_TAGS
+        .iter()
+        .copied()
+        .chain([GRAPH_CANVAS_TAG])
+        .collect();
+    let compiled = blueprint.compile(&tags).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("shader.graph");
+    let mut mounted = compiled
+        .mount(
+            &mut tree,
+            &mut store,
+            "Shader",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut base = BaseRuntime::default();
+    base.attach(&mut tree, &mut store, &mounted).unwrap();
+    let root = tree.find_by_key(mounted.root(), "graph").unwrap();
+    let binding = GraphMount::bind(&mut tree, &store, &mounted, root, path).unwrap();
+    let mut graph = make_shader_graph(3, Rect::new(0.0, 0.0, 600.0, 200.0));
+    let mut announcements = tree.subscribe_a11y_announcements(mounted.root());
+    let mut host = ShaderHost {
+        document: graph.snapshot().clone(),
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+
+    assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+    base.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    assert!(announcements.pull(&tree).is_empty());
+    for (id, name) in [(0, "UV Scale"), (1, "Texture Sample")] {
+        let before = store.revision(path).unwrap();
+        assert!(
+            graph
+                .handle_input(
+                    GraphInput::Key {
+                        key: fret_core::KeyCode::Tab,
+                        modifiers: fret_core::Modifiers::default(),
+                        pressed: true,
+                    },
+                    &ShaderRules,
+                    &mut host,
+                )
+                .unwrap()
+        );
+        let projection = fret_graph::GraphProjection::read(&graph);
+        assert_eq!(projection.selection_count, 1);
+        assert_eq!(projection.active_node, Some(GraphNodeId(id)));
+        assert_eq!(projection.active_node_name.as_deref(), Some(name));
+        assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+        base.flush(&mut tree, &mut store, &mut mounted).unwrap();
+        assert!(store.revision(path).unwrap() > before);
+        let state = store.get(path).unwrap().as_object().unwrap();
+        assert_eq!(state["selection_count"], UiValue::U64(1));
+        assert_eq!(state["active_descendant"], UiValue::U64(id));
+        assert_eq!(state["active_descendant_name"].as_str(), Some(name));
+        assert_eq!(
+            tree.state_attr(root, "data-graph-active-descendant"),
+            Some(id.to_string().as_str())
+        );
+        let messages = announcements.pull(&tree);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, format!("Active node: {name}"));
+    }
+
+    assert!(
+        graph
+            .handle_input(
+                GraphInput::Key {
+                    key: fret_core::KeyCode::Character("]".into()),
+                    modifiers: fret_core::Modifiers::default(),
+                    pressed: true,
+                },
+                &ShaderRules,
+                &mut host
+            )
+            .unwrap()
+    );
+    let projection = fret_graph::GraphProjection::read(&graph);
+    assert_eq!(
+        projection.active_port,
+        Some(PortRef::new(GraphNodeId(1), FLOAT_IN))
+    );
+    assert_eq!(projection.active_port_name.as_deref(), Some("Float"));
+    assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+    base.flush(&mut tree, &mut store, &mut mounted).unwrap();
+    let state = store.get(path).unwrap().as_object().unwrap();
+    assert_eq!(
+        state["active_port"].as_object().unwrap()["port"],
+        UiValue::U64(FLOAT_IN.0)
+    );
+    assert_eq!(state["active_port_name"].as_str(), Some("Float"));
+    let messages = announcements.pull(&tree);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "Active port: Float");
+    let revision = store.revision(path);
+    assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+    assert_eq!(store.revision(path), revision);
+    assert!(announcements.pull(&tree).is_empty());
+}
+
 fn stroke_shader() -> String {
     format!("{}\n{STROKE_SHADER_WGSL}", fret_render::QUAD_SHADER_PRELUDE)
 }

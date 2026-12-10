@@ -612,7 +612,12 @@ impl Disclosure {
                     .controls
                     .extend(self.counterparts.get(&node).copied());
                 projection.semantics.aria_disabled = duplicate || self.locked(open);
-                projection.semantics.focus_when_disabled = self.locked(open);
+                projection.semantics.focus_when_disabled = self.locked(open)
+                    && !tree.authored_semantics(node).is_some_and(|semantics| {
+                        semantics
+                            .flags
+                            .contains(fret_core::semantics::SemanticsFlags::DISABLED)
+                    });
                 if control.writable() && !projection.semantics.aria_disabled {
                     projection.semantics.actions =
                         A::ACTIVATE | if open { A::COLLAPSE } else { A::EXPAND };
@@ -673,6 +678,18 @@ impl BaseRuntime {
         if disclosure.parts_dirty {
             disclosure.sync_parts(tree, &control.parts);
         }
+        let cancelled = disclosure.accordion
+            && control
+                .value_state
+                .logical_draft()
+                .is_some_and(|value| !disclosure.accepts(value));
+        if cancelled {
+            self.cancel(tree, id, true);
+        }
+        let control = &mut self.controls[id];
+        let Behavior::Disclosure(disclosure) = &mut control.behavior else {
+            return;
+        };
         let canonical = if control.value_state.secret {
             UiValue::Null
         } else {

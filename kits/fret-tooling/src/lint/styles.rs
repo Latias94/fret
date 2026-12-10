@@ -4,7 +4,7 @@ use fret_core::{NodeStyle, layout::Length};
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
     patch::CustomTagSpec,
-    schema::{Members, Type, TypeGraph},
+    schema::{Members, Type, TypeGraph, VISUAL_PROJECTION_STATES},
 };
 use fret_syntax::{SyntaxKind as K, decode_string_literal};
 
@@ -73,7 +73,7 @@ impl<'a> SkinLint<'a> {
                 "this interactive rule masks the coexisting `{}` indicator (`{properties}`)",
                 conflict.state
             ),
-            "guard this selector against the protected state or add a later combined-state rule",
+            "guard this selector against the protected state or give a combined-state rule higher cascade priority",
         );
         item.related_spans.push(self.related(
             conflict.earlier.span,
@@ -842,12 +842,11 @@ impl<'a> SkinLint<'a> {
                         }
                         let node = *target
                             .get_or_insert_with(|| unique_projection_target(style, owner, index));
-                        if node.is_some_and(|node| {
-                            node.prop(&attr_name).is_some() || node.prop("visual-from").is_some()
-                        }) {
+                        if node.is_some_and(|node| node.prop(&attr_name).is_some()) {
                             continue;
                         }
-                        node.and_then(|node| scopes.projected_domain(node, &attr_name))
+                        node.filter(|node| !visual_from_projects(node, &attr_name))
+                            .and_then(|node| scopes.projected_domain(node, &attr_name))
                             .or_else(|| known_runtime_data_domain(&attr_name))
                     };
                     let Some((type_label, allowed, nullable)) = domain else {
@@ -943,12 +942,34 @@ impl<'a, 'tags> SelectorScopes<'a, 'tags> {
         let values: &[&str] = match (controller.tag, attr) {
             ("switch", "data-state") => &["off", "on"],
             ("drag_number", "data-state") => &["idle", "editing", "scrubbing"],
+            ("hold_button", "data-state") => &["idle", "holding", "ready", "complete"],
+            ("typewriter", "data-state") => &["revealing", "complete"],
+            ("input_capture", "data-state") => &["idle", "capturing"],
+            ("slot_transfer", "data-state") => &["idle", "active"],
             ("drag_number", "data-scrubbing") => &["true"],
             (_, "data-member-edge") => &["only", "first", "middle", "last"],
             _ => return None,
         };
         Some(runtime_domain(attr, values))
     }
+}
+
+fn visual_channel(attr: &str) -> Option<&str> {
+    let channel = attr.strip_prefix("data-visual-")?;
+    VISUAL_PROJECTION_STATES
+        .iter()
+        .any(|(name, _)| *name == channel)
+        .then_some(channel)
+}
+
+fn visual_from_projects(node: &BlueprintNode, attr: &str) -> bool {
+    visual_channel(attr).is_some_and(|channel| {
+        text(node.prop("visual-from")).is_some_and(|link| {
+            link.split_ascii_whitespace()
+                .skip(1)
+                .any(|name| name == channel)
+        })
+    })
 }
 
 fn runtime_domain(attr: &str, values: &[&str]) -> ClosedDomain {
@@ -966,6 +987,10 @@ fn known_runtime_data_domain(attr: &str) -> Option<ClosedDomain> {
         "data-orientation" => &["horizontal", "vertical"],
         "data-drop-zone" => &["inside", "before", "after"],
         "data-instant" => &["group", "true", "false"],
+        "data-autoplay" => &["running", "paused"],
+        "data-tree-focused" | "data-preview-rejected" | "data-drop-rejected" => &["true"],
+        _ if visual_channel(attr).is_some() => &["true"],
+        "data-state" => return None,
         "data-active"
         | "data-disabled"
         | "data-open"

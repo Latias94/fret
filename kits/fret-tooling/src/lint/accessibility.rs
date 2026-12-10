@@ -14,6 +14,26 @@ use super::{
 };
 
 impl<'a> SkinLint<'a> {
+    pub(super) fn duplicate_accessible_name(&mut self, node: &BlueprintNode) {
+        if let (Some(reference), Some(label)) = (node.prop("labelled-by"), node.prop("aria-label"))
+            && !matches!(reference.value, PropExpr::Literal(UiValue::Null))
+            && reference
+                .as_str()
+                .is_none_or(|name| !name.trim().is_empty())
+            && label.as_str().is_some_and(|name| !name.trim().is_empty())
+        {
+            let mut item = self.warning(
+                label.span,
+                "W152_DUPLICATE_ACCESSIBLE_NAME",
+                "this node supplies both a static accessible label and a label reference",
+                "use the label reference for the name, or make the two naming properties mutually exclusive",
+            );
+            item.related_spans
+                .push(self.related(reference.span, "Label reference on the same node"));
+            self.warn_once(item);
+        }
+    }
+
     pub(super) fn icon_name(
         &mut self,
         node: &'a BlueprintNode,

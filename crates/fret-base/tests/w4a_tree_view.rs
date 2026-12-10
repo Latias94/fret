@@ -626,3 +626,28 @@ fn legacy_string_row_template_only_changes_the_key_presentation() {
     scene.click(numeric_node);
     assert_eq!(scene.selection(), [numeric.to_value()]);
 }
+
+#[test]
+fn immediate_f2_keeps_the_pending_shift_end_range_and_renames_the_revealed_row() {
+    let mut scene = Scene::new(
+        60.0,
+        3,
+        None,
+        (0..10).map(|index| TreeRow::new_typed(index.to_string(), format!("Row {index}"))),
+    );
+    scene.focus();
+    scene.key(KeyCode::Home, false);
+    scene.key(KeyCode::Enter, false);
+    assert_eq!(scene.selection(), [UiValue::from("0")]);
+    assert!(scene.view().row_node("9").is_none());
+    scene.key(KeyCode::End, true);
+    scene.key(KeyCode::Function(2), false);
+    scene.layout();
+    scene.refresh();
+    let expected: Vec<_> = (0..10)
+        .map(|index| UiValue::from(index.to_string()))
+        .collect();
+    assert_eq!(scene.selection(), expected);
+    let editor = scene.tree.focused().unwrap();
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "Row 9");
+}

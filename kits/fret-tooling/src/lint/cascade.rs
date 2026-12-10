@@ -253,6 +253,8 @@ impl Selector {
                 Some("[aria-current]")
             }
             Atom::State(state) if state == "focus-visible" => Some(":focus-visible"),
+            Atom::State(state) if state == "checked" => Some(":checked"),
+            Atom::State(state) if state == "selected" => Some(":selected"),
             _ => None,
         }
     }
@@ -913,8 +915,8 @@ fn state_conflicts<'a>(
         if next_poses.is_empty() || !INDICATORS.iter().any(|name| later.property(name).is_some()) {
             continue;
         }
-        for earlier in rules[..order].iter().filter(|rule| {
-            rule.layer == later.layer
+        for (_, earlier) in rules.iter().enumerate().filter(|(index, rule)| {
+            (rule.layer, *index) < (later.layer, order)
                 && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
         }) {
             let mut properties = Vec::new();

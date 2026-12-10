@@ -49,6 +49,8 @@ export template SplitPanel {
     param orientation: "horizontal" | "vertical" = "horizontal"
     param min_first: Int = 0
     param min_second: Int = 0
+    param max_first: Number? = null
+    param max_second: Number? = null
     param label: String = "Primary pane"
     forward root: Props<Layout, Paint, A11y>
     split_pane &split_panel @part(root) ...root {
@@ -60,6 +62,8 @@ export template SplitPanel {
         reset-ratio: reset_ratio
         min-first: min_first
         min-second: min_second
+        max-first: max_first
+        max-second: max_second
         col &first @part(first) export @part(first) {
             key: "first"
             class: "studio-split-pane"

@@ -806,6 +806,15 @@ impl Deck {
     }
 
     fn sync_timers(&mut self, now: Duration) {
+        self.sync_timers_with_promotions(now, now, &[]);
+    }
+
+    fn sync_timers_with_promotions(
+        &mut self,
+        now: Duration,
+        sampled: Duration,
+        presented: &[ToastId],
+    ) {
         self.timer_time = now;
         let expanded = self.expanded;
         let running = !self.paused && !self.suspended;
@@ -813,7 +822,12 @@ impl Deck {
             let active = running && entry.node.is_some() && (expanded || index == 0);
             match (active, entry.deadline) {
                 (true, Some(ToastDeadline::Remaining(remaining))) => {
-                    entry.deadline = Some(ToastDeadline::Running(now.saturating_add(remaining)));
+                    let start = if presented.contains(&entry.id) {
+                        now
+                    } else {
+                        sampled
+                    };
+                    entry.deadline = Some(ToastDeadline::Running(start.saturating_add(remaining)));
                 }
                 (false, Some(ToastDeadline::Running(deadline))) if deadline > now => {
                     entry.deadline = Some(ToastDeadline::Remaining(deadline - now));
@@ -1356,8 +1370,10 @@ impl BaseRuntime {
     pub(super) fn sync_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
         let now = self.timed.now(tree);
         let root = self.controls[id].root;
+        let mut presented = SmallVec::<[_; 3]>::new();
         if let Some(deck) = self.toast_deck_mut(id) {
             deck.observe_timer_state(tree, root, now);
+            presented.extend(deck.slots.iter().map(|slot| slot.toast));
         }
         while let Some(deadline) = self
             .toast_deck(id)
@@ -1368,9 +1384,9 @@ impl BaseRuntime {
                 deck.queue
                     .retain(|entry| entry.deadline != Some(ToastDeadline::Running(deadline)));
             }
-            self.sync_feedback_at(tree, id, deadline);
+            self.sync_feedback_at(tree, id, deadline, now, &presented);
         }
-        self.sync_feedback_at(tree, id, now);
+        self.sync_feedback_at(tree, id, now, now, &presented);
     }
 
     fn sync_due_toasts(&mut self, tree: &mut UiTree, id: ControlId) {
@@ -1383,7 +1399,14 @@ impl BaseRuntime {
         }
     }
 
-    fn sync_feedback_at(&mut self, tree: &mut UiTree, id: ControlId, now: Duration) {
+    fn sync_feedback_at(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        now: Duration,
+        sampled: Duration,
+        presented: &[ToastId],
+    ) {
         let control = &mut self.controls[id];
         let root = control.root;
         let Behavior::Feedback(feedback) = &mut control.behavior else {
@@ -1497,7 +1520,7 @@ impl BaseRuntime {
         deck.paused = deck.should_pause(tree, root);
         deck.suspended = deck.should_suspend(tree, root);
         deck.timer_projection_dirty = false;
-        deck.sync_timers(now);
+        deck.sync_timers_with_promotions(now, sampled, presented);
         if deck.hover.is_hovered()
             || deck.swipe.is_some()
             || (deck.paused || deck.suspended) && deck.countdowns().next().is_some()
@@ -1738,19 +1761,17 @@ impl BaseRuntime {
         } else {
             None
         };
-        let activation = match input.event {
-            InputEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            } if !input.cleanup_only => input.tree.input_activation().and_then(|target| {
+        let activation = if !input.cleanup_only {
+            input.tree.input_activation().and_then(|target| {
                 let owner = self.part_owner(target)?;
                 if !matches!(owner.part, TOAST_DISMISS | TOAST_ACTION) {
                     return None;
                 }
                 let card = self.toast_deck(owner.control)?.card(input.tree, target)?;
                 Some((owner.control, target, card.id))
-            }),
-            _ => None,
+            })
+        } else {
+            None
         };
         let ids: SmallVec<[_; 4]> = self
             .controls

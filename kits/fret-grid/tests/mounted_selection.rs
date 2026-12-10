@@ -5,7 +5,7 @@ use fret_core::{
     SeatId, UiAction, UiTree, UiValue,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
-    semantics::SemanticsFlags,
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
 use fret_data::{
     DataStore,
@@ -330,6 +330,85 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
     grid.assert_selection(&[RowKey::Int(7)]);
     grid.click(RowKey::from("7"), Modifiers::default());
     assert_eq!(grid.publish().len(), 2);
+}
+
+#[test]
+fn native_item_activation_settles_one_write_and_rejects_a_recycled_target() {
+    let mut grid = MountedGrid::new("selection <=> picked", UiValue::U64(7));
+    let surface = grid.mount.root();
+    let target = grid
+        .grids
+        .get(grid.node)
+        .unwrap()
+        .node(&GridSlot::Item(RowKey::Int(7)))
+        .unwrap();
+    let action = SemanticActionRequest::new(&grid.tree, target, SemanticsActions::ACTIVATE, None);
+    assert!(
+        grid.tree
+            .semantic_action_allowed(surface, target, action.action)
+    );
+    assert!(grid.grids.handle_selection_action(
+        &mut grid.tree,
+        &mut grid.store,
+        surface,
+        grid.node,
+        action
+    ));
+    grid.assert_selection(&[RowKey::Uint(7)]);
+    let events = grid.publish();
+    let [_, commit] = events.as_slice() else {
+        panic!("expected Begin and Commit, got {events:?}");
+    };
+    assert!(matches!(
+        commit.action,
+        UiAction::SetPath {
+            phase: EditPhase::Commit,
+            mode: EditMode::Absolute(UiValue::I64(7)),
+            ..
+        }
+    ));
+    let key = grid.grids.selection_edit_key(&commit.action).unwrap();
+    grid.update(UiValue::I64(7));
+    let revision = grid.store.revision(grid.picked).unwrap();
+    assert!(grid.grids.acknowledge_selection_write(
+        &mut grid.tree,
+        grid.node,
+        key,
+        WriteOutcome::Accepted {
+            canonical: UiValue::I64(7),
+            revision,
+        }
+    ));
+    grid.assert_selection(&[RowKey::Int(7)]);
+
+    let model = grid.grids.get_mut(grid.node).unwrap();
+    let replacement = RowKey::from("replacement");
+    model
+        .set_sections(vec![GridSection {
+            items: [replacement.clone(), RowKey::from("7"), RowKey::Uint(7)]
+                .map(|key| GridItem {
+                    value: key.to_value(),
+                    key,
+                })
+                .into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    model
+        .sync_nodes(&mut grid.tree, grid.node, &[], |_, _| {})
+        .unwrap();
+    grid.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 24.0])));
+    assert_eq!(model.node(&GridSlot::Item(replacement)), Some(target));
+    assert_ne!(grid.tree.semantics_id(target), action.semantics_id);
+    assert!(!grid.grids.handle_selection_action(
+        &mut grid.tree,
+        &mut grid.store,
+        surface,
+        grid.node,
+        action
+    ));
+    assert!(grid.publish().is_empty());
 }
 
 #[test]

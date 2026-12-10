@@ -140,7 +140,7 @@ pub enum CancelOutcome {
 pub struct ActivatableStack {
     hud: OccupantId,
     scope: ScopeId,
-    primary_base_policy: InputRoutePolicy,
+    default_policy: InputRoutePolicy,
     seats: FxHashMap<SeatId, SeatStack>,
 }
 
@@ -161,17 +161,11 @@ impl ActivatableStack {
         let scope = tree
             .set_active_stack_scope(hud, Some(policy.into()))
             .ok_or(StackError::HudUnavailable)?;
-        let _ = tree.set_active_stack_policy_for_seat(hud, SeatId::PRIMARY, Some(policy.into()));
-        let mut seats = FxHashMap::default();
-        seats.insert(
-            SeatId::PRIMARY,
-            SeatStack::new(tree.seat_stamp(SeatId::PRIMARY), policy),
-        );
         Ok(Self {
             hud: root,
             scope,
-            primary_base_policy: policy,
-            seats,
+            default_policy: policy,
+            seats: FxHashMap::default(),
         })
     }
 
@@ -190,16 +184,12 @@ impl ActivatableStack {
         self.input_route_policy_for_seat(SeatId::PRIMARY)
     }
 
-    /// Returns the route intent for one split-screen seat.
+    /// Returns the route intent for one split-screen seat, inheriting the HUD default
+    /// when that seat has no stack of its own.
     pub fn input_route_policy_for_seat(&self, seat: SeatId) -> InputRoutePolicy {
-        let base_policy = if seat == SeatId::PRIMARY {
-            self.primary_base_policy
-        } else {
-            InputRoutePolicy::GAME_ONLY
-        };
         self.seats
             .get(&seat)
-            .map_or(base_policy, SeatStack::input_route_policy)
+            .map_or(self.default_policy, SeatStack::input_route_policy)
     }
 
     /// Updates the HUD's route, for example when nearby world targets become selectable.
@@ -430,10 +420,9 @@ impl ActivatableStack {
             .seats
             .get(&seat)
             .and_then(|stack| stack.layers.last().copied());
-        let fallback_policy = self.input_route_policy_for_seat(seat);
         self.seats
             .entry(seat)
-            .or_insert_with(|| SeatStack::new(tree.seat_stamp(seat), fallback_policy))
+            .or_insert_with(|| SeatStack::new(tree.seat_stamp(seat), self.default_policy))
             .layers
             .push(StackLayer {
                 root,
@@ -517,8 +506,8 @@ impl ActivatableStack {
             }
         }
         let seat_policy = self.input_route_policy_for_seat(seat);
-        let _ =
-            tree.set_active_stack_policy_for_seat(self.hud.node, seat, Some(seat_policy.into()));
+        let policy = (seat_policy.mode != self.default_policy.mode).then(|| seat_policy.into());
+        let _ = tree.set_active_stack_policy_for_seat(self.hud.node, seat, policy);
         let Some(stack) = self.seats.get_mut(&seat) else {
             return;
         };

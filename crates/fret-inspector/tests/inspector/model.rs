@@ -738,6 +738,116 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
 }
 
 #[test]
+fn typed_property_inspector_color_and_revert_override_apply_to_every_target() {
+    let skin = r#"@fret(1)
+        extern readonly selection: InspectorModel = "selection"
+        action edit(InspectorEditRequest) = "edit"
+        template PropertyInspector {
+            reflection_inspector &panel {
+                key: "panel"
+                model: selection
+                edit-request: edit
+                box @part(sections) {
+                    for row in (&panel.rows) key (row.id) {
+                        if (row.path == "tint" && row.scalar.kind == "color" && row.scalar.editable) {
+                            button("Set tint") {
+                                key: "set-tint"
+                                on click => emit edit({ channel: row.scalar.id, color: #ff0000 })
+                            }
+                        }
+                        if (row.path == "weight") {
+                            text(row.override_state) { key: "override-state" }
+                            if (row.override_state == "overridden") {
+                                button("Revert weight") {
+                                    key: "revert-weight"
+                                    on click => emit edit({ op: "revert_override", path: row.path })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let selection = store.path("selection");
+    assert!(
+        store.set(
+            selection,
+            InspectorModel {
+                document: DOCUMENT,
+                targets: vec![A, B],
+            }
+            .to_value(),
+        )
+    );
+    let mut entries = Entries(BTreeMap::from([
+        (target(A), Entry::new()),
+        (target(B), Entry::new()),
+    ]));
+    let mut mount = parse_blueprint(skin)
+        .unwrap()
+        .compile(&[ModelInspectorParts::TAG_SPEC])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "PropertyInspector",
+            Default::default(),
+        )
+        .unwrap();
+    let panel = tree.find_by_key(mount.root(), "panel").unwrap();
+    let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
+    let mut controller = InspectorController::default();
+    parts
+        .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
+        .unwrap();
+    let state = tree.find_by_key(mount.root(), "override-state").unwrap();
+    assert_eq!(
+        mount.active_prop(&store, state, "value"),
+        Some("overridden".into())
+    );
+    for key in ["set-tint", "revert-weight"] {
+        let button = tree.find_by_key(mount.root(), key).unwrap();
+        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Keyboard));
+        let [request]: [_; 1] = store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .try_into()
+            .unwrap();
+        let result = parts.handle_action(
+            &mut controller,
+            &tree,
+            &store,
+            &mount,
+            &request,
+            &mut ReflectedSink(&mut entries),
+        );
+        let InspectorAction::Applied(receipt) = result else {
+            panic!("expected {key} to apply, got {result:?}");
+        };
+        assert_eq!(receipt.applied.changes.len(), 2);
+    }
+    for entry in entries.0.values() {
+        assert_eq!(
+            entry.values["tint"],
+            Color::from_linear(1.0, 0.0, 0.0, 1.0).into()
+        );
+        assert_eq!(entry.local, None);
+        assert_eq!(entry.get_field("weight"), Some(17.0.into()));
+    }
+    parts
+        .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
+        .unwrap();
+    assert_eq!(
+        mount.active_prop(&store, state, "value"),
+        Some("inherited".into())
+    );
+    assert!(tree.find_by_key(mount.root(), "revert-weight").is_none());
+}
+
+#[test]
 fn inspector_attachment_publishes_flat_rows_for_an_authored_skin() {
     let source = parse_blueprint(
         r#"@fret(1)

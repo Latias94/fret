@@ -99,21 +99,47 @@ impl BaseRuntime {
         let Some(view) = self.tree_view(id) else {
             return false;
         };
-        let key = view
-            .focus_request(seat)
-            .filter(|request| request.is_current(tree, control.root))
-            .map(|request| &request.key)
-            .or_else(|| {
-                view.active_entry(&control.accepted, seat)
-                    .map(|entry| &entry.key)
-            });
-        let Some(key) = key.cloned() else {
+        if seat != SeatId::PRIMARY
+            || control.secret
+            || !control.actions.contains_key(&("rename", control.root))
+        {
+            return false;
+        }
+        let root = control.root;
+        if let Some(key) = tree
+            .focused_for_seat(seat)
+            .and_then(|node| view.row_typed_key(node))
+            .cloned()
+        {
+            if let Some(view) = self.tree_view_mut(id) {
+                view.focus_requests.cancel(seat);
+                view.focus_requests.set_cursor(seat, key.clone());
+            }
+            return self.start_tree_rename(tree, surface, id, &key, seat);
+        }
+        if self
+            .tree_view_mut(id)
+            .is_some_and(|view| view.focus_requests.request_rename(tree, root, seat))
+        {
+            return true;
+        }
+        let Some(key) = self
+            .tree_view(id)
+            .and_then(|view| view.active_entry(&self.controls[id].accepted, seat))
+            .map(|entry| entry.key.clone())
+        else {
             return false;
         };
-        self.rename_tree_row_by_key(tree, store, surface, id, &key, seat)
+        if !self.focus_tree_item_by_key(tree, surface, id, &key, seat) {
+            return false;
+        }
+        if let Some(view) = self.tree_view_mut(id) {
+            view.focus_requests.request_rename(tree, root, seat);
+        }
+        self.refresh_tree_view(tree, store, id).is_ok()
     }
 
-    fn start_tree_rename(
+    pub(super) fn start_tree_rename(
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,

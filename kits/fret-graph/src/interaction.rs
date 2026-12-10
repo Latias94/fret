@@ -26,7 +26,7 @@ use crate::{
     placement::ResizeBaseline,
     transaction::MoveBaseline,
 };
-use keyboard::KeyboardEdit;
+use keyboard::{KeyboardEdit, KeyboardOwner};
 
 const DRAG_SLOP: f32 = 3.0;
 const MAX_AUTO_PAN_STEP: f64 = 0.05;
@@ -87,8 +87,8 @@ pub enum SelectionTool {
 
 /// Input already routed to this pane by the host.
 ///
-/// [`GraphController::handle_input`] uses [`InputDeviceId::DEFAULT`]. Use
-/// [`GraphController::handle_input_for_device`] to route samples from separate devices.
+/// [`GraphController::handle_input`] uses the default device and primary seat. Use
+/// [`GraphController::handle_input_for_seat`] when routing input with both identities.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphInput {
     Press {
@@ -111,7 +111,7 @@ pub enum GraphInput {
     PointerCancel {
         pointer: PointerId,
     },
-    /// Route key-down (including repeats) and key-up from the focused canvas.
+    /// Route key-down (including repeats) and key-up with the same device and seat.
     Key {
         key: KeyCode,
         modifiers: Modifiers,
@@ -526,8 +526,8 @@ impl GraphController {
     }
 
     pub fn connection_preview(&self) -> Option<&ConnectionPreview> {
-        if let Some(KeyboardEdit::Connect(gesture)) = &self.keyboard {
-            return Some(&gesture.preview);
+        if let Some(preview) = self.keyboard_connection_preview() {
+            return Some(preview);
         }
         match &self.drag.as_ref()?.action {
             DragAction::Connect(drag) => Some(&drag.gesture.preview),
@@ -537,6 +537,29 @@ impl GraphController {
 
     pub fn focused_port(&self) -> Option<PortRef> {
         self.keyboard_port
+    }
+
+    pub(crate) fn active_node(&self) -> Option<&GraphNode> {
+        let key = self.selection.core.cursor(SeatId::PRIMARY)?.range_head?;
+        match key {
+            GraphSelectId::Node(id) if self.selection.contains(key) => self
+                .snapshot
+                .node(id)
+                .filter(|node| node_visible(&self.snapshot, node)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_port(&self) -> Option<PortRef> {
+        self.keyboard
+            .as_ref()
+            .and_then(|edit| match edit {
+                KeyboardEdit::Connect { gesture, .. } => {
+                    gesture.preview.target.as_ref().map(ConnectionTarget::port)
+                }
+                KeyboardEdit::Nudge { .. } => None,
+            })
+            .or(self.keyboard_port)
     }
 
     pub fn set_snap_config(&mut self, snap: SnapConfig) -> bool {
@@ -704,12 +727,24 @@ impl GraphController {
         self.handle_input_for_device(InputDeviceId::DEFAULT, input, validator, sink)
     }
 
-    /// Routes input with its physical device identity. Pointer captures accept samples
-    /// from their initiating device and pointer. For mounted gestures, pass the device
-    /// from the routed pointer sequence (`sequence.key.device`).
+    /// Routes input from a physical device on the primary seat.
     pub fn handle_input_for_device<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
         device: InputDeviceId,
+        input: GraphInput,
+        validator: &dyn GraphValidator,
+        sink: &mut S,
+    ) -> Result<bool, S::Rejection> {
+        self.handle_input_for_seat(device, SeatId::PRIMARY, input, validator, sink)
+    }
+
+    /// Pointer captures accept samples from their initiating device and pointer. Keyboard
+    /// edits accept keys from their initiating device and seat. Cancel the pane's gesture
+    /// on focus loss or when retiring the owning seat.
+    pub fn handle_input_for_seat<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        device: InputDeviceId,
+        seat: SeatId,
         input: GraphInput,
         validator: &dyn GraphValidator,
         sink: &mut S,
@@ -753,7 +788,14 @@ impl GraphController {
                 key,
                 modifiers,
                 pressed,
-            } => self.handle_key(&key, modifiers, pressed, validator, sink),
+            } => self.handle_key(
+                KeyboardOwner { device, seat },
+                &key,
+                modifiers,
+                pressed,
+                validator,
+                sink,
+            ),
             GraphInput::InsertReroute { position } => self.insert_reroute(position, sink),
             GraphInput::Reconnect {
                 pointer,

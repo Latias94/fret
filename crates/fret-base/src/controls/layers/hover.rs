@@ -47,6 +47,7 @@ pub(super) struct Hover {
     pub(super) suppressed: bool,
     pub(super) close_attempted: bool,
     pub(super) close_deadline: Option<Duration>,
+    pub(super) unavailable_close: bool,
     // Clock rebasing can change the anchor before the next mutable tree update.
     pub(super) reposition_cursor: bool,
 }
@@ -93,6 +94,14 @@ impl Hover {
             entry.metadata.corridor = None;
             entry.metadata.holds()
         });
+    }
+
+    pub(super) fn lose_trigger(&mut self) {
+        self.pointers = HoverTracker::default();
+        self.focus = None;
+        self.suppressed_focus = None;
+        self.clear_close_timing();
+        self.unavailable_close |= self.automatic;
     }
 
     fn retain_eligible_pointers(
@@ -376,7 +385,8 @@ impl Layers {
             && self
                 .content
                 .is_some_and(|content| !tree.layers().active_descendant_lock(content))
-            && (self.presented(tree)
+            && (self.hover.unavailable_close
+                || self.presented(tree)
                 || self.truncation_allows_presentation(tree, self.trigger.map(|id| id.node))
                     == Some(false))
     }
@@ -390,7 +400,10 @@ impl Layers {
         if self.hover.interested() {
             self.hover.close_attempted = false;
         }
-        if !self.close_delay.is_zero() && self.hover_close_ready(tree, draft_busy) {
+        if !self.hover.unavailable_close
+            && !self.close_delay.is_zero()
+            && self.hover_close_ready(tree, draft_busy)
+        {
             self.hover
                 .close_deadline
                 .get_or_insert_with(|| now.saturating_add(self.close_delay));
@@ -662,6 +675,21 @@ impl BaseRuntime {
         })
     }
 
+    pub(in crate::runtime) fn settle_unavailable_hover(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) {
+        let control = &self.controls[id];
+        if let Behavior::Layers(layers) = &control.behavior
+            && layers.hover.unavailable_close
+            && layers.hover_close_ready(tree, hover_draft_busy(control))
+        {
+            self.drive_hover(tree, store, id, layers.surface(tree, control.root));
+        }
+    }
+
     pub(super) fn drive_hover(
         &mut self,
         tree: &mut UiTree,
@@ -674,6 +702,9 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &control.behavior else {
             return;
         };
+        let root = control.root;
+        let kind = layers.kind;
+        let warm_group = layers.warm_group.clone();
         let sibling_blocked = control.spec.kind == ControlKind::Tooltip
             && control
                 .decorator_anchor
@@ -738,6 +769,29 @@ impl BaseRuntime {
                 .map_or(SeatId::PRIMARY, |stamp| stamp.seat);
             (seat, ChangeSource::Programmatic)
         };
+        let reason = ChangeReason::Programmatic;
+        if request_open && warm_open {
+            let peers: SmallVec<[ControlId; 4]> = tree
+                .layers()
+                .paint_order_in(surface)
+                .filter_map(|layer| self.part_owner(layer.root).map(|owner| owner.control))
+                .filter(|&peer| {
+                    let peer = &self.controls[peer];
+                    matches!(&peer.behavior, Behavior::Layers(other)
+                        if other.kind == kind && other.warm_group == warm_group
+                            && other.hover.automatic && other.presented(tree))
+                        && tree.same_interaction_mount(root, peer.root)
+                })
+                .collect();
+            for peer in peers {
+                self.handoff_tooltip(tree, store, peer, (surface, seat, source), now);
+                if matches!(&self.controls[peer].behavior, Behavior::Layers(peer) if peer.presented(tree))
+                {
+                    self.project(tree, id);
+                    return;
+                }
+            }
+        }
         let Behavior::Layers(layers) = &mut self.controls[id].behavior else {
             return;
         };
@@ -758,8 +812,8 @@ impl BaseRuntime {
                 .hover
                 .close_deadline
                 .is_none_or(|deadline| deadline <= now);
-        let reason = ChangeReason::Programmatic;
-        if let Some(target) = target {
+        let close_unavailable = layers.hover.unavailable_close;
+        if let Some(target) = target.or(close_unavailable.then_some(root)) {
             if request_open {
                 layers.hover.automatic = true;
                 layers.hover.warm_open = warm_open;
@@ -775,6 +829,7 @@ impl BaseRuntime {
                         open: true,
                         dismiss: None,
                         reason,
+                        allow_unavailable: false,
                     },
                 );
                 if opening.is_none()
@@ -785,18 +840,20 @@ impl BaseRuntime {
                 }
             } else if can_close && let Some(content) = content {
                 layers.hover.close_attempted = true;
-                if let Some(intent) = DismissIntent::new(
-                    tree,
-                    EditOrigin {
-                        target: content,
-                        surface,
-                        seat,
-                        source,
-                    },
-                    reason,
-                ) {
+                if !close_unavailable
+                    && let Some(intent) = DismissIntent::new(
+                        tree,
+                        EditOrigin {
+                            target: content,
+                            surface,
+                            seat,
+                            source,
+                        },
+                        reason,
+                    )
+                {
                     self.request_layer_close(tree, store, id, target, intent);
-                } else if !permitted {
+                } else if !permitted || layers.hover.unavailable_close {
                     self.write_layer(
                         tree,
                         store,
@@ -809,12 +866,51 @@ impl BaseRuntime {
                             open: false,
                             dismiss: None,
                             reason,
+                            allow_unavailable: close_unavailable,
                         },
                     );
                 }
             }
         }
         self.project(tree, id);
+    }
+
+    fn handoff_tooltip(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        (surface, seat, source): (NodeId, SeatId, ChangeSource),
+        now: Duration,
+    ) {
+        let control = &mut self.controls[id];
+        let Some((trigger, content)) = control.part(TRIGGER).zip(control.part(CONTENT)) else {
+            return;
+        };
+        let Behavior::Layers(layers) = &mut control.behavior else {
+            return;
+        };
+        if layers.hover.close_attempted {
+            return;
+        }
+        let reason = ChangeReason::Programmatic;
+        if let Some(intent) = DismissIntent::new(
+            tree,
+            EditOrigin {
+                target: content,
+                surface,
+                seat,
+                source,
+            },
+            reason,
+        ) {
+            layers.hover.close_attempted = true;
+            self.request_layer_close(tree, store, id, trigger, intent);
+            if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+                layers.hover.warm = Some(now.saturating_add(WARM_GRACE));
+            }
+            self.project(tree, id);
+        }
     }
 }
 

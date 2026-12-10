@@ -255,6 +255,7 @@ impl RoutingEvent {
             }
             InputEvent::KeyDown { .. }
             | InputEvent::KeyUp { .. }
+            | InputEvent::GamepadButton { .. }
             | InputEvent::Confirm { .. }
             | InputEvent::Cancel { .. }
             | InputEvent::Navigate { .. } => Some(Self::Key),

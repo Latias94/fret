@@ -37,12 +37,23 @@ style (.hud-story-button) {
 }
 
 export template Story {
-    col {
+    scroll_view &story_viewport {
+        key: "hud-kit-suite-scroll"
         width: 100vw
+        height: 100vh
+        scroll-axis: "vertical"
+        bg: $(game::hud.curtain)
+        HudKitSuite
+    }
+}
+
+template HudKitSuite {
+    col {
+        width: 100%
         min-height: 100vh
+        flex-shrink: 0
         padding: 20px
         gap: 14px
-        bg: $(game::hud.curtain)
         HudLabel(label: "Relay outpost", heading: true) { root { role: "heading" } }
         box &field {
             key: "hud-story-field"

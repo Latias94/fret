@@ -1,5 +1,5 @@
 use fret_core::{
-    NodeId, SeatId, UiTree, UiValue,
+    NodeId, SeatStamp, UiTree, UiValue,
     behaviors::{DomainHit, Layer, LayerKind, PortalClip, PortalHost, PortalModal},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -242,7 +242,7 @@ struct Request {
     opener: Option<NodeId>,
     hit: Option<DomainHit>,
     layer: Layer,
-    seat: SeatId,
+    seat: SeatStamp,
 }
 
 #[derive(Debug, Default)]
@@ -253,8 +253,10 @@ pub(super) struct Runtime {
     requests: FxHashMap<NodeId, Option<Layer>>,
     hits: FxHashMap<SmolStr, DomainHit>,
     active: FxHashMap<NodeId, Request>,
+    retired_open: FxHashSet<NodeId>,
+    resolved_seats: FxHashMap<NodeId, Option<SeatStamp>>,
     dirty: bool,
-    route: Option<(NodeId, SeatId)>,
+    route_surface: Option<NodeId>,
 }
 
 impl Runtime {
@@ -300,6 +302,8 @@ impl Runtime {
             }
             self.requests.remove(&id);
             self.active.remove(&id);
+            self.retired_open.remove(&id);
+            self.resolved_seats.remove(&id);
             if tree.kind(id).is_some() && !exiting.contains(&id) {
                 tree.unregister_layer(id);
                 changed = true;
@@ -311,6 +315,9 @@ impl Runtime {
 
     /// Supplies a descriptor Presence decision and optional explicit layer request.
     fn set_request(&mut self, id: NodeId, request: Option<Layer>) {
+        if request.is_none() {
+            self.retired_open.remove(&id);
+        }
         if self.requests.get(&id) != Some(&request) {
             self.requests.insert(id, request);
             self.dirty = true;
@@ -360,15 +367,35 @@ impl Runtime {
         tree: &mut UiTree,
         surface: NodeId,
         mount_root: NodeId,
-        seat: SeatId,
+        mut resolve_seat: impl FnMut(&UiTree, NodeId) -> Option<SeatStamp>,
     ) -> bool {
         let dirty = std::mem::take(&mut self.dirty);
-        if self.route.replace((surface, seat)) == Some((surface, seat)) && !dirty {
+        let surface_changed = self.route_surface.replace(surface) != Some(surface);
+        let active_invalid = self.active.iter().any(|(&id, previous)| {
+            !tree.is_seat_stamp_live(previous.seat) || tree.portal_host(id) != Some(previous.host)
+        });
+        let seats_changed = !dirty
+            && !surface_changed
+            && !active_invalid
+            && (self.resolved_seats.len() != self.sources.len()
+                || self.sources.iter().any(|&id| {
+                    self.resolved_seats.get(&id).copied().flatten() != resolve_seat(tree, id)
+                }));
+        if !dirty && !surface_changed && !active_invalid && !seats_changed {
             return false;
         }
         let mut changed = false;
         for &id in self.sources.difference(&self.managed) {
             changed |= tree.park_layer(id).is_ok();
+        }
+        // Any portal whose owning seat generation retired while its open request stayed true
+        // must remain closed until the open request clears, even if the seat ID is later reused.
+        for (&id, previous) in &self.active {
+            if !tree.is_seat_stamp_live(previous.seat)
+                && self.requests.get(&id).is_some_and(Option::is_some)
+            {
+                self.retired_open.insert(id);
+            }
         }
         let endpoints = || {
             self.endpoints
@@ -381,9 +408,21 @@ impl Runtime {
         let handles = index_handles(endpoints());
         let mut next = FxHashMap::default();
         let mut order = Vec::new();
+        self.resolved_seats.clear();
         for (id, endpoint) in endpoints() {
+            let stamp = if endpoint.is_portal() {
+                let resolved = resolve_seat(tree, id);
+                self.resolved_seats.insert(id, resolved);
+                resolved
+            } else {
+                None
+            };
             let request = (|| {
                 let target = endpoint.target.as_deref()?;
+                if self.retired_open.contains(&id) {
+                    return None;
+                }
+                let stamp = stamp?;
                 let host_id = resolve(&handles, endpoint, target).ok()??;
                 let host = hosts.get(&host_id)?;
                 let (opener, hit) = match &endpoint.opener {
@@ -399,7 +438,7 @@ impl Runtime {
                     .get(&id)
                     .copied()
                     .unwrap_or_else(|| Some(Self::default_layer(id)))?;
-                Some((host_id, *host, opener, hit, layer))
+                Some((host_id, *host, opener, hit, layer, stamp))
             })();
             if let Some(request) = request {
                 next.insert(id, request);
@@ -407,15 +446,17 @@ impl Runtime {
             }
         }
         self.active.retain(|&id, previous| {
-            if next
-                .get(&id)
-                .is_some_and(|&(host_id, host, opener, ref hit, layer)| {
-                    tree.capture_portal_host(surface, host_id, host.clip, host.modal)
-                        == Some(previous.host)
-                        && (opener, hit, layer) == (previous.opener, &previous.hit, previous.layer)
-                        && (opener.is_none() && hit.is_none() || previous.seat == seat)
-                        && tree.portal_host(id) == Some(previous.host)
-                })
+            if tree.is_seat_stamp_live(previous.seat)
+                && next
+                    .get(&id)
+                    .is_some_and(|&(host_id, host, opener, ref hit, layer, stamp)| {
+                        tree.capture_portal_host(surface, host_id, host.clip, host.modal)
+                            == Some(previous.host)
+                            && (opener, hit, layer)
+                                == (previous.opener, &previous.hit, previous.layer)
+                            && previous.seat == stamp
+                            && tree.portal_host(id) == Some(previous.host)
+                    })
             {
                 return true;
             }
@@ -435,14 +476,14 @@ impl Runtime {
         while !order.is_empty() {
             let attempted = order.len();
             order.retain(|&id| {
-                let (host_id, host, opener, hit, layer) = &next[&id];
+                let (host_id, host, opener, hit, layer, stamp) = &next[&id];
                 let Some(host) = tree.capture_portal_host(surface, *host_id, host.clip, host.modal)
                 else {
                     return true;
                 };
                 if !tree.same_interaction_mount(mount_root, id)
                     || tree
-                        .open_portal(host, *layer, *opener, hit.as_ref(), seat)
+                        .open_portal(host, *layer, *opener, hit.as_ref(), stamp.seat)
                         .is_err()
                 {
                     return true;
@@ -454,7 +495,7 @@ impl Runtime {
                         opener: *opener,
                         hit: hit.clone(),
                         layer: *layer,
-                        seat,
+                        seat: *stamp,
                     },
                 );
                 changed = true;

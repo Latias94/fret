@@ -33,6 +33,8 @@ use fret_ui_assets::BuiltinAssetProvider;
 
 #[path = "fixtures/cpu_preview.rs"]
 mod cpu_preview;
+#[path = "fixtures/inspector_color.rs"]
+mod inspector_color;
 
 const HUD: &[(&str, &[u8], &[u8])] = &[
     (
@@ -1635,6 +1637,17 @@ import "@fret-ui/app/components/carousel.fret"
 import "@fret-ui/app/themes/light.fret"
 "#;
 
+fn active_carousel_slide(ui: &FretTester) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    mount
+        .live_nodes()
+        .find(|&node| {
+            mount.part(node) == Some("slide")
+                && ui.tree.state_attr(node, "data-active") == Some("true")
+        })
+        .unwrap_or_else(|| node(ui, "slide"))
+}
+
 #[test]
 fn app_requests_remain_host_owned_and_carousel_is_bounded() {
     let official = r#"
@@ -1827,18 +1840,18 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
                 .contains(PseudoState::SELECTED)
         );
 
-        let mut slide = node(&ui, "slide");
+        let mut slide = active_carousel_slide(&ui);
         for label in ["Second", "Blocked"] {
             click(&mut ui, next);
             assert!(!ui.tree.is_available(slide));
-            slide = node(&ui, "slide");
+            slide = active_carousel_slide(&ui);
             assert_eq!(
                 ui.tree.semantic_node(slide).unwrap().label.as_deref(),
                 Some(label)
             );
         }
         click(&mut ui, next);
-        assert_eq!(node(&ui, "slide"), slide);
+        assert_eq!(active_carousel_slide(&ui), slide);
         a11y.update(&ui);
         assert!(a11y.node(next).is_disabled());
         assert!(!a11y.node(previous).is_disabled());
@@ -1897,7 +1910,7 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
     let assert_page = |ui: &FretTester, label, status: &str| {
         assert_eq!(
             ui.tree
-                .semantic_node(node(ui, "slide"))
+                .semantic_node(active_carousel_slide(ui))
                 .unwrap()
                 .label
                 .as_deref(),
@@ -1909,6 +1922,15 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
         );
     };
     assert_page(&ui, "East", "1 / 4");
+    let east = ui.tree.occupant_id(active_carousel_slide(&ui)).unwrap();
+    let all_slides: Vec<_> = ui
+        .mounted()
+        .unwrap()
+        .live_nodes()
+        .filter(|&node| ui.mounted().unwrap().part(node) == Some("slide"))
+        .map(|node| (node, ui.tree.occupant_id(node).unwrap()))
+        .collect();
+    assert_eq!(all_slides.len(), 4);
     let next = labelled(&ui, "Next slide");
     click(&mut ui, next);
     let actions = ui.take_output().actions;
@@ -1930,12 +1952,27 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
     assert!(
         matches!(write, UiAction::SetPath { path, mode: EditMode::Absolute(value), .. } if *path == page && (value.as_i64() == Some(2) || value.as_f64() == Some(2.0)))
     );
+    let revision = ui.store.revision(page).unwrap() + 1;
+    assert!(ui.acknowledge_base_write(
+        write,
+        fret_base::WriteOutcome::Accepted {
+            canonical: 2.into(),
+            revision,
+        }
+    ));
+    pump(&mut ui);
+    assert_eq!(ui.store.get(page), Some(&UiValue::Null));
+    assert_page(&ui, "South", "2 / 4");
+    for (slide, occupant) in all_slides {
+        assert_eq!(ui.tree.occupant_id(slide), Some(occupant));
+    }
     assert!(ui.store.set(page, 2.into()));
     pump(&mut ui);
     assert_page(&ui, "South", "2 / 4");
     assert!(ui.store.set(slides, rows([item("east", "East")])));
     pump(&mut ui);
     assert_page(&ui, "East", "1 / 1");
+    assert_eq!(ui.tree.occupant_id(active_carousel_slide(&ui)), Some(east));
     assert_eq!(ui.store.get(page), Some(&UiValue::I64(2)));
     assert!(A11y::new(&ui).node(next).is_disabled());
 }
@@ -2553,6 +2590,265 @@ fn official_inspector_enum_popup_keeps_the_tail_option_visible_and_clickable() {
         payload.as_object().unwrap()["value"].as_str(),
         Some(last_label)
     );
+}
+
+#[test]
+fn property_inspector_emits_color_updates_and_reverts_model_overrides() {
+    let mut ui = FretTester::mount(
+        load_with_cues(inspector_color::SCENE, None),
+        "Scene",
+        (540.0, 620.0),
+        &tags(ModelInspectorParts::TAG_SPEC),
+    )
+    .unwrap();
+    let mut targets = inspector_color::TintTargets::new();
+    let mut controller = InspectorController::default();
+    let mut parts = inspector_color::publish(&mut ui, &mut controller, &targets);
+    pump(&mut ui);
+    let swatch = labelled(&ui, "Choose color for mixed selection");
+    let row = std::iter::successors(Some(swatch), |&node| ui.tree.parent(node))
+        .find(|&node| ui.tree.key(node) == Some("property"))
+        .unwrap();
+    assert!(ui.tree.find_by_key(row, "mixed").is_some());
+    assert!(ui.tree.find_by_key(row, "inspector-text").is_none());
+    let [rim] = Finder::Label("Rim")
+        .and(Finder::Role(SemanticsRole::Button))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    assert_eq!(ui.tree.key(rim), Some("tint-swatch"));
+    let reset = ui.tree.find_by_key(row, "reset").unwrap();
+
+    ui.click(&Finder::Label("Choose color for mixed selection"), true)
+        .unwrap();
+    let opened = triggers(&mut ui);
+    assert!(
+        matches!(opened.as_slice(), [(name, Some(row_key), SeatId::PRIMARY)]
+        if name == "editor.inspector_color_show" && row_key.as_str().is_some()),
+        "expected the picker open request, got {opened:?}"
+    );
+    let picker_root = ui.tree.find_by_key(row, "color-picker-panel").unwrap();
+    let mut picker = ui
+        .with_mount(|tree, store, _, mount| {
+            let mut picker = ColorPickerController::attach(
+                tree,
+                store,
+                mount,
+                picker_root,
+                ColorPicker::new(inspector_color::INHERITED).unwrap(),
+            )
+            .unwrap();
+            picker.open(tree, store).unwrap();
+            assert!(mount.set_local(
+                store,
+                mount.instance(picker_root).unwrap(),
+                "popup_open",
+                true.into()
+            ));
+            picker
+        })
+        .unwrap();
+    pump(&mut ui);
+    let plane = ui.tree.find_by_key(picker_root, "color-picker-sv").unwrap();
+    let surface = ui.root();
+    let plane_point = point(&ui, plane);
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        let event = phase.at(PointerId::Mouse, plane_point);
+        let mut response = ui.dispatch(event.clone());
+        picker
+            .handle_input(&mut ui.tree, &mut ui.store, surface, &event, &mut response)
+            .unwrap();
+    }
+    pump(&mut ui);
+    let chosen = picker.picker().linear();
+    assert_ne!(chosen, inspector_color::INHERITED);
+    assert!(
+        picker
+            .drain_events()
+            .any(|event| matches!(event, ColorPickerEvent::Edit(edit)
+        if edit.phase == EditPhase::Commit && edit.after == chosen))
+    );
+
+    let apply = ui.tree.find_by_key(picker_root, "apply-color").unwrap();
+    assert_eq!(ui.tree.hit_test(surface, point(&ui, apply)), Some(apply));
+    click(&mut ui, apply);
+    let edits = triggers(&mut ui);
+    let [(name, Some(payload), SeatId::PRIMARY)] = edits.as_slice() else {
+        panic!("expected one typed color edit, got {edits:?}");
+    };
+    assert_eq!(name, "edit_color");
+    let payload = payload.as_object().unwrap();
+    let path = payload["path"].as_str().unwrap();
+    assert_eq!(path, "tint");
+    assert_eq!(payload["value"].as_color(), Some(chosen));
+    controller
+        .write_field(
+            path,
+            None,
+            payload["value"].clone(),
+            &mut ReflectedSink(&mut targets),
+        )
+        .unwrap();
+    assert!(
+        targets
+            .0
+            .iter()
+            .all(|tint| tint.override_color == Some(chosen))
+    );
+
+    picker.close(&mut ui.tree, &mut ui.store).unwrap();
+    ui.with_mount(|tree, store, _, mount| {
+        assert!(mount.set_local(
+            store,
+            mount.instance(picker_root).unwrap(),
+            "popup_open",
+            false.into()
+        ));
+        parts
+            .publish(&mut controller, &targets, tree, store, mount)
+            .unwrap();
+    })
+    .unwrap();
+    pump(&mut ui);
+    assert_eq!(ui.tree.occupant_id(reset).unwrap().node, reset);
+    assert!(ui.tree.set_focus_in(surface, reset));
+    key(&mut ui, KeyCode::Enter);
+    let [(name, Some(path), SeatId::PRIMARY)] = &triggers(&mut ui)[..] else {
+        panic!("expected a reset request");
+    };
+    assert_eq!(name, "reset_override");
+    assert_eq!(path.as_str(), Some("tint"));
+    controller
+        .revert_override(path.as_str().unwrap(), &mut ReflectedSink(&mut targets))
+        .unwrap();
+    assert!(targets.0.iter().all(|tint| tint.override_color.is_none()));
+    ui.with_mount(|tree, store, _, mount| {
+        parts.publish(&mut controller, &targets, tree, store, mount)
+    })
+    .unwrap()
+    .unwrap();
+    pump(&mut ui);
+    assert!(ui.tree.find_by_key(row, "reset").is_none());
+    let [tint] = Finder::Label("Tint")
+        .and(Finder::Role(SemanticsRole::Button))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    assert_eq!(ui.tree.key(tint), Some("tint-swatch"));
+}
+
+#[test]
+fn open_workbench_color_picker_locks_all_editors_when_props_change() {
+    use fret_core::behaviors::Interaction;
+
+    let mut ui = mount(
+        r#"import "@fret-ui/studio/components/workbench_color_picker.fret"
+        import "@fret-ui/studio/themes/dark.fret"
+        extern readonly locked: Bool
+        extern readonly disabled: Bool"#,
+        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", material: null, read_only: locked, disabled: disabled)"#,
+        store([("locked", false.into()), ("disabled", false.into())]),
+        (540.0, 620.0),
+    );
+    let root = node(&ui, "color-picker-panel");
+    let mut picker = ui
+        .with_mount(|tree, store, _, mount| {
+            let mut picker = ColorPickerController::attach(
+                tree,
+                store,
+                mount,
+                root,
+                ColorPicker::new(Color::from_srgb8(109, 201, 224, 255)).unwrap(),
+            )
+            .unwrap();
+            picker.open(tree, store).unwrap();
+            assert!(mount.set_local(
+                store,
+                mount.instance(root).unwrap(),
+                "popup_open",
+                true.into()
+            ));
+            picker
+        })
+        .unwrap();
+    pump(&mut ui);
+    let parts = [
+        "plane",
+        "hue-track",
+        "alpha-track",
+        "exposure-track",
+        "red-number",
+        "green-number",
+        "blue-number",
+        "alpha-number",
+        "exposure-number",
+        "hex",
+    ]
+    .map(|part| {
+        let mount = ui.mounted().unwrap();
+        mount
+            .live_nodes()
+            .find(|&node| mount.part(node) == Some(part))
+            .unwrap()
+    });
+    let surface = ui.root();
+    let drive = |ui: &mut FretTester, picker: &mut ColorPickerController, event: InputEvent| {
+        let mut response = ui.dispatch(event.clone());
+        picker
+            .handle_input(&mut ui.tree, &mut ui.store, surface, &event, &mut response)
+            .unwrap();
+    };
+    let initial = picker.picker().linear();
+    let plane = point(&ui, parts[0]);
+    drive(
+        &mut ui,
+        &mut picker,
+        PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, plane),
+    );
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_some());
+    for path in ["locked", "disabled"] {
+        let path = ui.store.path(path);
+        assert!(ui.store.set(path, true.into()));
+        pump(&mut ui);
+        assert!(ui.tree.layers().contains(root));
+        drive(
+            &mut ui,
+            &mut picker,
+            PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, plane),
+        );
+        assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+        assert_eq!(picker.picker().linear(), initial);
+        assert!(!picker.drain_events().any(
+            |event| matches!(event, ColorPickerEvent::Edit(edit) if edit.phase == EditPhase::Commit)
+        ));
+        for part in parts {
+            assert!(!ui.tree.can_interact_in(surface, part, Interaction::Edit));
+        }
+        for part in &parts[..4] {
+            let point = point(&ui, *part);
+            for phase in [
+                PointerPhase::Down(PointerButton::Primary),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                drive(&mut ui, &mut picker, phase.at(PointerId::Mouse, point));
+            }
+        }
+        assert_eq!(picker.picker().linear(), initial);
+        assert!(picker.drain_events().next().is_none());
+        assert!(ui.tree.can_interact_in(
+            surface,
+            node(&ui, "color-picker-close"),
+            Interaction::Activate
+        ));
+        assert!(ui.store.set(path, false.into()));
+        pump(&mut ui);
+        for part in &parts[..9] {
+            assert!(ui.tree.can_interact_in(surface, *part, Interaction::Edit));
+        }
+    }
 }
 
 #[test]

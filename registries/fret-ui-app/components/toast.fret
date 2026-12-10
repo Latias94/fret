@@ -71,9 +71,6 @@ style (.app-toast-viewport) {
     z-index: 20
     pointer-filter: "ignore-self"
 }
-style (.app-toast-viewport[data-state="expanded"]) {
-    pointer-filter: "pass"
-}
 style (.app-toast-card.app-overlay-surface) {
     grid-column: 1
     min-height: 48px

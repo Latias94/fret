@@ -4,7 +4,120 @@ use crate::controls::pointer_lease::PointerLease;
 
 use super::*;
 
+#[derive(Debug)]
+pub(in crate::runtime) struct MenuKeyEntry {
+    seat: fret_core::SeatStamp,
+    bar: ControlId,
+    opener: Option<fret_core::OccupantId>,
+}
+
 impl BaseRuntime {
+    pub(in crate::runtime) fn route_menu_entry_key(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        event: &InputEvent,
+    ) -> Option<fret_core::input::InputResponse> {
+        let key = (surface, seat);
+        let focus = tree.focused_for_seat(seat);
+        if matches!(event, InputEvent::WindowFocus(false)) {
+            self.menu_alt_presses
+                .retain(|(root, _), _| *root != surface);
+            self.menu_key_entries
+                .retain(|(root, _), _| *root != surface);
+        }
+        let enter = match event {
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            } => {
+                self.menu_alt_presses.remove(&key);
+                let modifiers = stroke.modifiers;
+                if stroke.key == KeyCode::Escape && !modifiers.shortcut() && !modifiers.shift {
+                    let entry = self.menu_key_entries.get(&key)?;
+                    let active = tree.is_seat_stamp_live(entry.seat)
+                        && focus.is_some_and(|node| {
+                            self.target(tree, node)
+                                .and_then(|(id, _)| self.menu_bar_for(tree, id))
+                                == Some(entry.bar)
+                        });
+                    if !active {
+                        self.menu_key_entries.remove(&key);
+                        return None;
+                    }
+                    if self.bar_popup(tree, entry.bar).is_some() {
+                        return None;
+                    }
+                    let entry = self.menu_key_entries.remove(&key)?;
+                    if let Some(opener) = entry.opener.filter(|opener| opener.is_live_in(tree)) {
+                        let _ = tree.set_focus_for_seat(surface, seat, opener.node);
+                    } else {
+                        tree.clear_focus_for_seat(seat);
+                    }
+                    return Some(menu_key_response(tree, seat));
+                }
+                if stroke.key == KeyCode::Modifier
+                    && modifiers.alt
+                    && !modifiers.ctrl
+                    && !modifiers.shift
+                    && !modifiers.meta
+                {
+                    self.menu_alt_presses.insert(key, tree.seat_stamp(seat));
+                }
+                stroke.key == KeyCode::Function(10) && !modifiers.shortcut() && !modifiers.shift
+            }
+            InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Modifier => self
+                .menu_alt_presses
+                .remove(&key)
+                .is_some_and(|stamp| tree.is_seat_stamp_live(stamp)),
+            _ => false,
+        };
+        if !enter
+            || !tree.window_has_focus(surface)
+            || tree.input_route_policy_for_seat(surface, seat, focus.unwrap_or(surface))
+                == fret_core::InputRoutePolicy::EngineOnly
+        {
+            return None;
+        }
+        let current_bar = focus
+            .and_then(|node| self.target(tree, node))
+            .and_then(|(id, _)| self.menu_bar_for(tree, id));
+        let mut candidates: SmallVec<[_; 4]> = self
+            .controls
+            .iter()
+            .filter_map(|(id, control)| {
+                (control.spec.kind == ControlKind::MenuBar
+                    && tree.interaction_root(control.root) == surface
+                    && focus.is_none_or(|node| tree.same_interaction_mount(node, control.root)))
+                .then_some(id)
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&id| (current_bar != Some(id), id));
+        for bar in candidates {
+            if current_bar == Some(bar) {
+                return Some(menu_key_response(tree, seat));
+            }
+            if let Some(target) = self.menu_items(bar).into_iter().find(|&node| {
+                self.part_owner(node).is_none_or(|owner| {
+                    owner.part != TRIGGER || self.menu_trigger_enabled(tree, owner.control, node)
+                }) && tree.can_interact_for_seat(surface, seat, node, Interaction::Focus)
+            }) && tree.set_focus_for_seat(surface, seat, target)
+            {
+                self.menu_key_entries.insert(
+                    key,
+                    MenuKeyEntry {
+                        seat: tree.seat_stamp(seat),
+                        bar,
+                        opener: focus.and_then(|node| tree.occupant_id(node)),
+                    },
+                );
+                return Some(menu_key_response(tree, seat));
+            }
+        }
+        None
+    }
+
     pub(super) fn sync_menu_bar_focus(&mut self, tree: &mut UiTree, bar: ControlId) {
         let items = self.menu_items(bar);
         let control = &mut self.controls[bar];
@@ -407,4 +520,14 @@ pub(super) struct MenuTarget {
     pub(super) hover: Option<MenuHover>,
     pub(super) focus: MenuInitialFocus,
     pub(super) point: Option<[f32; 2]>,
+}
+
+fn menu_key_response(tree: &UiTree, seat: SeatId) -> fret_core::input::InputResponse {
+    fret_core::input::InputResponse {
+        consumed: true,
+        target: tree.focused_for_seat(seat),
+        seat,
+        verdict: fret_core::input::InputRoutingVerdict::ControlDefault,
+        ..Default::default()
+    }
 }

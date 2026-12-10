@@ -927,3 +927,25 @@ fn changing_swipe_direction_or_motion_retires_the_swipe_and_its_offset() {
         assert_eq!(scene.toasts().next().unwrap().id, toast);
     }
 }
+
+#[test]
+fn outside_click_closing_submenu_chain_emits_one_root_dismiss() {
+    let source = MENUS
+        .replace("template Main", "action dismissed()\ntemplate Main")
+        .replace(
+            "key: \"main-panel\";",
+            "key: \"main-panel\"; on dismiss => emit dismissed();",
+        );
+    let mut scene = Scene::new(&source, &[]);
+    open_submenu(&mut scene, false);
+    scene.click(MOUSE_A, PointerButton::Primary, [18.0, 200.0]);
+    assert!(scene.opening("main-panel").is_none());
+    assert!(scene.opening("submenu").is_none());
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
+    assert_eq!(actions.iter().filter(|action| matches!(action, UiAction::Trigger { action, .. } if scene.store.action_interner().resolve(*action) == Some("dismissed"))).count(), 1);
+}

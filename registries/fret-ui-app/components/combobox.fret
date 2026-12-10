@@ -189,9 +189,34 @@ style (.app-tag-input-remove) {
 style (.app-tag-input-empty) {
     line-height: max(22px, $(font.size-sm) * 1.5)
 }
-style (.app-tag-input-check) {
+style (.app-combobox-check) {
+    flex-shrink: 0
+    pointer-filter: "ignore-tree"
     opacity: 0
     [data-visual-selected] { opacity: 1 }
+}
+template AppComboboxOption {
+    param key_value: RowKey
+    param label: String
+    param disabled: Bool
+    box &combobox_option @part(option) {
+        key: "combobox_option"
+        class: "app-combobox-option"
+        item-key: key_value
+        aria-label: label
+        disabled: disabled
+        text &combobox_option_label @part(option-label) {
+            class: "app-combobox-caption"
+            value: label
+        }
+        box @visual-from(&combobox_option, selected) {
+            class: "app-combobox-check"
+            icons::Icon(
+                path: $(icons::icon.check),
+                color: disabled ? $(text.disabled) : $(accent.brand),
+            )
+        }
+    }
 }
 export template Combobox {
     param items: List<ChoiceItem> = []
@@ -253,51 +278,11 @@ export template Combobox {
                             focusable: false
                             if (virtualized) {
                                 for item @virtual(adapter: "combobox.options", capacity: 64) {
-                                    box &combobox_option @part(option) {
-                                        key: "combobox_option"
-                                        class: "app-combobox-option"
-                                        item-key: item.id
-                                        aria-label: item.label
-                                        disabled: item.disabled == true
-                                        text &combobox_option_label @part(option-label) {
-                                            class: "app-combobox-caption"
-                                            value: item.label
-                                        }
-                                        if (value == item.id) {
-                                            icons::Icon &combobox_option_check(
-                                                path: $(icons::icon.check),
-                                                color: item.disabled == true ? $(text.disabled) : $(accent.brand),
-                                            ) {
-                                                root {
-                                                    pointer-filter: "ignore-tree"
-                                                }
-                                            }
-                                        }
-                                    }
+                                    AppComboboxOption(key_value: item.id, label: item.label, disabled: item.disabled == true)
                                 }
                             } else {
-                                for option in (items) key (option.id) {
-                                    box &combobox_option @part(option) {
-                                        key: "combobox_option"
-                                        class: "app-combobox-option"
-                                        item-key: option.id
-                                        aria-label: option.label
-                                        disabled: option.disabled == true
-                                        text &combobox_option_label @part(option-label) {
-                                            class: "app-combobox-caption"
-                                            value: option.label
-                                        }
-                                        if (value == option.id) {
-                                            icons::Icon &combobox_option_check(
-                                                path: $(icons::icon.check),
-                                                color: option.disabled == true ? $(text.disabled) : $(accent.brand),
-                                            ) {
-                                                root {
-                                                    pointer-filter: "ignore-tree"
-                                                }
-                                            }
-                                        }
-                                    }
+                                for item in (items) key (item.id) {
+                                    AppComboboxOption(key_value: item.id, label: item.label, disabled: item.disabled == true)
                                 }
                             }
                             text &combobox_empty @part(empty) {
@@ -388,8 +373,7 @@ export template TagInput {
                                     selectable: false
                                 }
                                 box &selected_mark @visual-from(&tag_option, selected) {
-                                    class: "app-tag-input-check"
-                                    pointer-filter: "ignore-tree"
+                                    class: "app-combobox-check"
                                     icons::Icon(path: $(icons::icon.check), size: 16, color: $(accent.brand))
                                 }
                             }

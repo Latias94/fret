@@ -868,3 +868,25 @@ fn final_non_looping_autoplay_page_is_silent_and_manual_navigation_announces_onc
     scene.at(301);
     assert!(announcements.pull(&scene.tree).is_empty());
 }
+
+#[test]
+fn drawer_accepts_fresh_stationary_release_and_displacement_only_release() {
+    for moved in [false, true] {
+        let mut scene = Scene::new(
+            &scene_source("", &drawer("side: \"left\"; swipe-threshold: 45", "")),
+            &[],
+        );
+        let start = scene.point("panel");
+        let distance = if moved { 20.0 } else { 60.0 };
+        let end = [start[0] - distance, start[1]];
+        scene.at(0);
+        scene.dispatch(DEFAULT, PointerPhase::Down(PRIMARY).at(MOUSE, start));
+        if moved {
+            scene.at(20);
+            scene.dispatch(DEFAULT, PointerPhase::Move([-distance, 0.0]).at(MOUSE, end));
+        }
+        scene.at(21);
+        scene.dispatch(DEFAULT, PointerPhase::Up(PRIMARY).at(MOUSE, end));
+        assert!(scene.opening("panel").is_none(), "moved = {moved}");
+    }
+}

@@ -84,7 +84,8 @@ pub struct TimelineController {
     scroll: f64,
     track_viewport_height: f64,
     pub(crate) rows_revision: TransactionId,
-    authoritative_revision: Option<u64>,
+    accepted_revision: Option<u64>,
+    snapshot_revision: Option<u64>,
     playhead: f64,
     range_bar: Option<TimeRangeBar>,
     transport_gesture: Option<TransportGesture>,
@@ -178,7 +179,8 @@ impl TimelineController {
             scroll: 0.0,
             track_viewport_height: 0.0,
             rows_revision: TransactionId::allocate(),
-            authoritative_revision: None,
+            accepted_revision: None,
+            snapshot_revision: None,
             playhead,
             range_bar: None,
             transport_gesture: None,
@@ -194,21 +196,30 @@ impl TimelineController {
         &self.snapshot
     }
 
+    /// Records a successful host receipt before its canonical snapshot is available.
+    /// Snapshots older than this revision cannot replace the optimistic document.
+    pub fn accept_authoritative_revision(&mut self, revision: u64) {
+        self.accepted_revision = self.accepted_revision.max(Some(revision));
+    }
+
     /// Installs a host document revision, including canonical values after a commit or Undo.
     /// Surviving track and key IDs retain selection, and the reading position follows its track.
     /// Stale or duplicate revisions return `Ok(false)`. Retry a newer revision after an active
-    /// gesture ends if it returns [`TimelineError::Busy`].
+    /// gesture ends if it returns [`TimelineError::Busy`]. A Busy revision is known to be
+    /// canonical and already supersedes earlier snapshots, even before it can be installed.
     pub fn sync_authoritative_snapshot(
         &mut self,
         revision: u64,
         mut snapshot: TimelineSnapshot,
     ) -> Result<bool, TimelineError> {
         if self
-            .authoritative_revision
-            .is_some_and(|current| revision <= current)
+            .accepted_revision
+            .is_some_and(|current| revision < current)
+            || self.snapshot_revision == Some(revision)
         {
             return Ok(false);
         }
+        self.accept_authoritative_revision(revision);
         self.ensure_idle()?;
         snapshot.inherit_collapsed(&self.snapshot)?;
         let height = self.track_viewport_height;
@@ -240,7 +251,7 @@ impl TimelineController {
         self.snapshot = snapshot;
         self.clamp_playhead();
         self.scroll = scroll;
-        self.authoritative_revision = Some(revision);
+        self.snapshot_revision = Some(revision);
         self.rows_revision = TransactionId::allocate();
         Ok(true)
     }
@@ -854,7 +865,8 @@ impl TimelineController {
     }
 
     /// Submits a changed gesture once. Sink rejection restores all affected tracks together.
-    /// Feed host-normalized values back through [`Self::sync_authoritative_snapshot`].
+    /// Record the revision of a versioned receipt with [`Self::accept_authoritative_revision`]
+    /// and feed host-normalized values back through [`Self::sync_authoritative_snapshot`].
     pub fn commit_edit<S: TransactionSink<TimelineTransaction>>(
         &mut self,
         id: TransactionId,
@@ -890,6 +902,20 @@ impl TimelineController {
                 Err(rejection)
             }
         }
+    }
+
+    /// Commits a gesture to a versioned host and immediately records its accepted revision.
+    pub fn commit_edit_with_revision<S: TransactionSink<TimelineTransaction>>(
+        &mut self,
+        id: TransactionId,
+        sink: &mut S,
+        revision: impl FnOnce(&S::Receipt) -> u64,
+    ) -> Result<Option<S::Receipt>, S::Rejection> {
+        let receipt = self.commit_edit(id, sink)?;
+        if let Some(receipt) = &receipt {
+            self.accept_authoritative_revision(revision(receipt));
+        }
+        Ok(receipt)
     }
 
     /// Cancels only the matching gesture. Use this on pointer-capture loss or mount retirement.

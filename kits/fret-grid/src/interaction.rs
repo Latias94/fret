@@ -14,7 +14,7 @@ use fret_core::{
     behaviors::{Interaction, SelectionMode},
     input::{ControlKeys, DragKindId, DragPayload, DragSession, DropTarget, DropZone, DropZones},
     layout::{EdgeInsets, Length, Position},
-    semantics::SemanticsRole,
+    semantics::{SemanticsActions, SemanticsRole},
 };
 use fret_data::reflect::SmolStr;
 
@@ -679,6 +679,12 @@ impl Grid {
                 .pool
                 .set_item_semantics(tree, slot_key, role, position, None)
                 .ok_or(TreeError::MissingNode)?;
+            let mut semantics = tree.authored_semantics(node).cloned().unwrap_or_default();
+            semantics.actions.set(
+                SemanticsActions::ACTIVATE,
+                matches!(tile.slot, GridSlot::Item(_)),
+            );
+            tree.node_mut(node)?.set_semantics(Some(semantics))?;
             let occupancy = if responsive {
                 tile.slot.clone()
             } else {

@@ -42,8 +42,17 @@ impl Collection {
             .is_some_and(|input| tree.text_commit_is_ime(input))
     }
 
-    pub(in crate::runtime) fn preserves_editor_on_accept(&self, tree: &UiTree) -> bool {
-        self.multi_combobox() || self.has_active_ime(tree)
+    pub(in crate::runtime) fn preserves_editor_on_accept(
+        &self,
+        tree: &UiTree,
+        key: EditKey,
+    ) -> bool {
+        self.multi_combobox() || self.query_changed_since_submit(key) || self.has_active_ime(tree)
+    }
+
+    pub(super) fn query_changed_since_submit(&self, key: EditKey) -> bool {
+        self.submitted_query
+            .is_some_and(|(pending, revision)| pending == key && revision != self.query_revision)
     }
 
     pub(super) fn filter_options(&mut self) {
@@ -72,6 +81,7 @@ impl Collection {
         self.focus.clear();
         self.focus.clear_cursors();
         self.querying = false;
+        self.editor_edited = false;
         self.explicit_highlight = false;
         self.inline_input_value = SmolStr::default();
         self.filter_query = SmolStr::default();
@@ -85,6 +95,7 @@ impl Collection {
     }
 
     fn apply_query(&mut self, tree: &UiTree, query: SmolStr) {
+        self.query_revision = self.query_revision.wrapping_add(1);
         self.querying = true;
         self.reveal_after_layout = true;
         self.explicit_highlight = false;
@@ -122,7 +133,14 @@ impl BaseRuntime {
         id: ControlId,
         origin: EditOrigin,
     ) -> Option<EditKey> {
-        let value = UiValue::from(self.collection(id)?.inline_input_value.as_str());
+        let collection = self.collection(id)?;
+        if !collection.editor_edited {
+            if collection.open.presented && collection.close_on_select {
+                self.close_collection(tree, id, origin.source);
+            }
+            return self.collection_event_key(id, origin.seat);
+        }
+        let value = UiValue::from(collection.inline_input_value.as_str());
         self.submit_collection_value(tree, store, id, origin, value, None)
     }
 
@@ -195,6 +213,7 @@ impl BaseRuntime {
         {
             return false;
         }
+        collection.editor_edited = true;
         collection.apply_query(tree, text);
         true
     }

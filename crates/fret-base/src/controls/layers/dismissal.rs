@@ -277,6 +277,7 @@ impl BaseRuntime {
                 seat,
                 source,
                 open,
+                allow_unavailable: false,
                 dismiss: None,
                 reason,
             },
@@ -351,6 +352,7 @@ impl BaseRuntime {
             seat: intent.seat,
             source: intent.source,
             open: false,
+            allow_unavailable: false,
             dismiss: Some(intent),
             reason: intent.reason,
         };
@@ -371,9 +373,11 @@ impl BaseRuntime {
         let control = self.controls.get(request.id)?;
         if !control.writable()
             || control.port.is_secret(store)
-            || tree
-                .semantic_flags(control.root)
-                .intersects(Flags::HIDDEN | Flags::DISABLED | Flags::READ_ONLY)
+            || tree.semantic_flags(control.root).contains(Flags::READ_ONLY)
+            || !request.allow_unavailable
+                && tree
+                    .semantic_flags(control.root)
+                    .intersects(Flags::HIDDEN | Flags::DISABLED)
             || matches!(&control.behavior, Behavior::Layers(layers) if layers.requested_open == request.open)
             || control
                 .draft_phase()
@@ -618,6 +622,7 @@ pub(super) struct LayerWrite {
     pub(super) seat: SeatId,
     pub(super) source: ChangeSource,
     pub(super) open: bool,
+    pub(super) allow_unavailable: bool,
     pub(super) dismiss: Option<DismissIntent>,
     pub(super) reason: fret_core::ChangeReason,
 }

@@ -581,13 +581,20 @@ impl BaseRuntime {
         let activation = next.map(|index| tabs.queued_activations.remove(index));
         tabs.queued_activations
             .retain(|queued| !queued.matches_key(&settled));
+        let fallback_waiting = tabs
+            .fallback_request
+            .as_ref()
+            .is_some_and(|fallback| fallback.requested.is_none());
+        if (activation.is_some() || fallback_waiting)
+            && control.draft_phase() == Some(DraftPhase::Editing)
+            && matches!(
+                outcome,
+                SettlementOutcome::Rejected | SettlementOutcome::Superseded
+            )
+        {
+            self.cancel_edit(tree, settled.control, false, ChangeReason::StepKey);
+        }
         if let Some(queued) = activation {
-            if outcome == SettlementOutcome::Rejected
-                && self.controls[settled.control].draft_phase() == Some(DraftPhase::Editing)
-            {
-                // Rejection reopens the old seat's draft under a fresh transaction.
-                self.cancel_edit(tree, settled.control, false, ChangeReason::StepKey);
-            }
             self.select_focused_tab(
                 tree,
                 store,

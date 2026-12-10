@@ -189,6 +189,22 @@ impl Collection {
             .or_else(|| self.cursor_index(tree, accepted, seat))
     }
 
+    pub(super) fn activation_index(
+        &self,
+        tree: &UiTree,
+        accepted: &UiValue,
+        seat: SeatId,
+    ) -> Option<usize> {
+        let index = self.current_index(tree, accepted, seat);
+        if self.kind == ControlKind::Select {
+            index
+                .filter(|&index| self.enabled_live(tree, index))
+                .or_else(|| self.active.filter(|&index| self.enabled_live(tree, index)))
+        } else {
+            index
+        }
+    }
+
     pub(super) fn cursor_index(
         &self,
         tree: &UiTree,
@@ -823,6 +839,7 @@ impl BaseRuntime {
         };
         let key = self.begin_edit(tree, id, origin, reason)?;
         if let Some(collection) = self.collection_mut(id) {
+            collection.submitted_query = Some((key, collection.query_revision));
             if collection.multiple {
                 collection.pending_cursor = cursor.map(|cursor| (key, cursor));
             } else if collection.kind == ControlKind::Autocomplete {

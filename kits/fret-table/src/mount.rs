@@ -741,6 +741,7 @@ impl MountedTable {
                     tree.set_pseudo_state(node, PseudoState::SELECTED, selected);
                     let mut sem = tree.authored_semantics(node).cloned().unwrap_or_default();
                     sem.flags.set(SemanticsFlags::SELECTED, selected);
+                    sem.actions.insert(SemanticsActions::ACTIVATE);
                     tree.node_mut(node)?.set_semantics(Some(sem))?;
                     if tree.focus_mode(node) == fret_core::FocusMode::None {
                         tree.set_control_focus_mode(
@@ -1603,7 +1604,7 @@ impl MountedTable {
         self.refresh_scroll_requests();
     }
 
-    /// Routes the advertised row action without depending on a native accessibility adapter.
+    /// Routes advertised header, row, and cell actions independently of the native adapter.
     pub fn handle_row_action(
         &mut self,
         tree: &UiTree,
@@ -1615,10 +1616,22 @@ impl MountedTable {
         {
             return false;
         }
-        if request.action == SemanticsActions::ACTIVATE
-            && let Some(column) = self.header_targets.get(&request.target).cloned()
-        {
-            return self.sort_header(&column, false);
+        if request.action == SemanticsActions::ACTIVATE {
+            if let Some(column) = self.header_targets.get(&request.target).cloned() {
+                return self.sort_header(&column, false);
+            }
+            if let Some(key) = slot_target(&self.cell_targets, tree, request.target).cloned() {
+                if !self.cells.slot_token(&key).is_some_and(|token| {
+                    token.occupant().node == request.target && token.occupant().is_live_in(tree)
+                }) {
+                    return false;
+                }
+                return self.select_cell_for_seat(
+                    self.interaction(tree, surface, SeatId::PRIMARY),
+                    &key,
+                    SelectionOp::Replace,
+                );
+            }
         }
         let Some(key) = slot_target(&self.row_targets, tree, request.target).cloned() else {
             return false;

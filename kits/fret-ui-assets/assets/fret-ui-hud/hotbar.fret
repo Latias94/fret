@@ -29,7 +29,7 @@ style (.hud-hotbar-slot:selected) {
     border-width: $(hud.focus-width)
     border-color: $(hud.accent)
 }
-style (.hud-hotbar-slot:hover:not(:disabled)) {
+style (.hud-hotbar-slot:hover:not(:disabled):not(:selected)) {
     border-color: $(hud.ink)
 }
 style (.hud-hotbar-slot:focus-visible) {

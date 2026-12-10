@@ -374,6 +374,7 @@ impl Workspace {
     }
 
     fn sync_outliner_selection(&mut self, ui: &mut HostedSurface) -> Result<()> {
+        self.hierarchy.sync_settled_navigation(ui);
         if let Some((accepted, ids)) = self
             .hierarchy
             .selection_since(self.outliner_selection.as_ref())

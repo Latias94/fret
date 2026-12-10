@@ -502,3 +502,93 @@ fn masked_rtl_pin_preserves_privacy_and_completes_only_on_its_receipt() {
     assert_submit(&mut scene);
     assert!(published_actions(&mut scene).is_empty());
 }
+
+#[test]
+fn pin_typing_and_paste_replay_only_the_latest_draft_after_receipt() {
+    let mut scene = pin_form(false, true);
+    focus(&mut scene, "editor");
+    assert!(scene.send(InputEvent::TextCommit("1".into())).consumed);
+    let first = pending_pin_write(&mut scene, "1");
+    assert!(scene.send(InputEvent::TextCommit("2".into())).consumed);
+    let editor = scene.node("editor");
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "12");
+    let mut paste = scene.send(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Character("v".into()),
+            scene.tree.shortcut_platform().primary_modifiers(),
+        ),
+        repeat: false,
+    });
+    let request = paste.clipboard.take().unwrap();
+    assert!(
+        scene
+            .base
+            .apply_clipboard_paste(&mut scene.tree, request, "34-56")
+    );
+    scene.base.notify_text_edited(
+        &mut scene.tree,
+        &mut scene.store,
+        scene.mount.root(),
+        editor,
+        fret_core::ChangeSource::Keyboard,
+    );
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "123456");
+    assert!(published_actions(&mut scene).is_empty());
+    accept_pin(&mut scene, first, "1");
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "123456");
+    let latest = pending_pin_write(&mut scene, "123456");
+    let receipt = accept_pin(&mut scene, latest, "123456");
+    assert!(
+        matches!(published_actions(&mut scene).as_slice(), [UiAction::Trigger { action, .. }] if scene.store.action_interner().resolve(*action) == Some("pin.complete"))
+    );
+    assert!(
+        !scene
+            .base
+            .acknowledge_write(&mut scene.tree, &mut scene.store, latest, receipt)
+    );
+    assert!(published_actions(&mut scene).is_empty());
+}
+
+#[test]
+fn toast_queue_starts_unslotted_timeout_at_promotion_after_a_frame_jump() {
+    let mut scene = toast_scene("ltr", 1, "");
+    scene.sample_time(0);
+    let first = push_toast(&mut scene, "First", Some(Duration::from_secs(1)));
+    let next = push_toast(&mut scene, "Next", Some(Duration::from_secs(1)));
+    assert_eq!(toast_ids(&scene), [first, next]);
+    scene.advance_to(3000);
+    assert_eq!(toast_ids(&scene), [next]);
+    let card = scene
+        .base
+        .toast_presentations(scene.control("deck"))
+        .next()
+        .unwrap();
+    assert!(card.node.is_some());
+    assert_eq!(card.timer, ToastTimer::Running(Duration::from_secs(1)));
+    scene.advance_to(3999);
+    assert_eq!(toast_ids(&scene), [next]);
+    scene.advance_to(4000);
+    assert!(toast_ids(&scene).is_empty());
+}
+
+#[test]
+fn toast_enter_and_confirm_do_not_close_a_just_promoted_toast() {
+    for gamepad in [false, true] {
+        let mut scene = toast_scene("ltr", 1, "");
+        scene.sample_time(0);
+        push_toast(&mut scene, "First", Some(Duration::from_secs(1)));
+        let next = push_toast(&mut scene, "Next", None);
+        scene.layout();
+        scene.sample_time(1000);
+        focus(&mut scene, "dismiss-first");
+        if gamepad {
+            scene.send(InputEvent::Confirm {
+                seat: fret_core::SeatId::PRIMARY,
+                device: fret_core::ActiveInputDevice::Gamepad,
+            });
+        } else {
+            key_down(&mut scene, KeyCode::Enter, false);
+        }
+        assert_eq!(toast_ids(&scene), [next]);
+    }
+}

@@ -145,6 +145,10 @@ fn assert_option(scene: &Scene, key: &str, selected: bool, disabled: bool) {
 }
 
 fn selection_edit(scene: &mut Scene, expected: &str) -> EditKey {
+    selection_edit_from(scene, expected, ChangeSource::Keyboard)
+}
+
+fn selection_edit_from(scene: &mut Scene, expected: &str, source: ChangeSource) -> EditKey {
     let actions = actions(scene);
     let [
         UiAction::SetPath {
@@ -159,7 +163,7 @@ fn selection_edit(scene: &mut Scene, expected: &str) -> EditKey {
             tx,
             mode: EditMode::Absolute(value),
             seat: SeatId::PRIMARY,
-            source_kind: ChangeSource::Keyboard,
+            source_kind,
             ..
         },
     ] = actions.as_slice()
@@ -167,6 +171,7 @@ fn selection_edit(scene: &mut Scene, expected: &str) -> EditKey {
         panic!("expected one selection transaction, got {actions:?}");
     };
     assert_eq!(begin, tx);
+    assert_eq!(*source_kind, source);
     assert_eq!(*path, scene.store.path("selected"));
     assert_eq!(begin_path, path);
     assert_eq!(value.as_str(), Some(expected));
@@ -475,6 +480,99 @@ fn select_default_close_on_select_closes_for_same_and_new_values() {
             accept_selection(&mut scene, accepted, "birch");
         }
         assert_active(&scene, None);
+        assert!(actions(&mut scene).is_empty());
+    }
+}
+
+#[test]
+fn combobox_keeps_new_query_and_popup_when_older_selection_settles() {
+    let mut scene = mount("combobox", "", None);
+    press(&mut scene, KeyCode::Arrow(NavDirection::Down));
+    press(&mut scene, KeyCode::Enter);
+    let edit = selection_edit(&mut scene, "aster");
+    assert!(scene.send(InputEvent::TextCommit("Cedar".into())).consumed);
+    assert_active(&scene, Some("cedar"));
+    accept_selection(&mut scene, edit, "aster");
+    assert_active(&scene, Some("cedar"));
+    assert_eq!(collection(&scene).filter_query(), "Cedar");
+    assert_eq!(
+        scene.tree.text_edit(scene.node("opener")).unwrap().draft(),
+        "Cedar"
+    );
+    assert!(actions(&mut scene).is_empty());
+}
+
+#[test]
+fn autocomplete_enter_and_confirm_keep_an_unedited_numeric_key() {
+    for gamepad in [false, true] {
+        let mut scene = Scene::new(
+            r#"@fret(1)
+            extern selected: Value
+            template Main {
+                autocomplete { key: "collection"; value <=> selected
+                    text_input @part(input) { key: "opener"; width: 160px; height: 24px }
+                    col @part(content) {
+                        text("Cypress") @part(option) { item-key: 42; height: 24px }
+                    }
+                }
+            }
+        "#,
+            &[("selected", 42.into())],
+        );
+        scene.focus("opener");
+        scene.click("opener");
+        assert!(collection(&scene).open_state(&scene.tree).presented);
+        assert_eq!(collection(&scene).inline_input_value(), "Cypress");
+        if gamepad {
+            assert!(
+                scene
+                    .send(InputEvent::Confirm {
+                        seat: SeatId::PRIMARY,
+                        device: fret_core::ActiveInputDevice::Gamepad
+                    })
+                    .consumed
+            );
+        } else {
+            press(&mut scene, KeyCode::Enter);
+        }
+        assert_eq!(
+            scene.state("collection").accepted_value(),
+            &UiValue::I64(42)
+        );
+        assert!(actions(&mut scene).is_empty());
+    }
+}
+
+#[test]
+fn select_enter_and_confirm_commit_the_enabled_projected_highlight() {
+    for gamepad in [false, true] {
+        let mut scene = mount("select", "", None);
+        press(&mut scene, KeyCode::Arrow(NavDirection::Down));
+        press(&mut scene, KeyCode::Arrow(NavDirection::Down));
+        assert_active(&scene, Some("birch"));
+        let disabled = scene.store.path("disable_birch");
+        assert!(scene.store.set(disabled, true.into()));
+        flush(&mut scene);
+        assert_active(&scene, Some("aster"));
+        if gamepad {
+            assert!(
+                scene
+                    .send(InputEvent::Confirm {
+                        seat: SeatId::PRIMARY,
+                        device: fret_core::ActiveInputDevice::Gamepad
+                    })
+                    .consumed
+            );
+        } else {
+            press(&mut scene, KeyCode::Enter);
+        }
+        let source = if gamepad {
+            ChangeSource::Gamepad
+        } else {
+            ChangeSource::Keyboard
+        };
+        let edit = selection_edit_from(&mut scene, "aster", source);
+        accept_selection(&mut scene, edit, "aster");
         assert!(actions(&mut scene).is_empty());
     }
 }

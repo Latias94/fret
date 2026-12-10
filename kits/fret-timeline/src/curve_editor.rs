@@ -259,6 +259,13 @@ impl<'a> CurveEditor<'a> {
         ]
     }
 
+    pub(crate) fn visible_key_center(&self, key: &CurveKey) -> Option<[f32; 2]> {
+        let center = self
+            .data_to_screen(key.position_f64())
+            .map(|coord| coord as f32);
+        contains(self.bounds, center).then_some(center)
+    }
+
     pub fn screen_to_data(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         [
             self.time_axis().screen_to_time(x),
@@ -340,15 +347,17 @@ impl<'a> CurveEditor<'a> {
         }
         let radius = f64::from(radius);
         let [x, y] = point.map(f64::from);
-        let time = self.time_axis().visible_time((x - radius)..(x + radius))?;
+        let left = (x - radius).max(f64::from(self.bounds.x));
+        let right = (x + radius).min(right(self.bounds));
+        let time = self.time_axis().visible_time(left..right)?;
         self.tracks()
             .flat_map(|track| {
-                visible_keys(track, time).iter().map(move |key| {
-                    let [kx, ky] = self.data_to_screen(key.position_f64());
-                    (
+                visible_keys(track, time).iter().filter_map(move |key| {
+                    let [kx, ky] = self.visible_key_center(key)?.map(f64::from);
+                    Some((
                         (kx - x).hypot(ky - y),
                         TimelineSelectId::Key(track.id, key.id.into()),
-                    )
+                    ))
                 })
             })
             .filter(|(distance, _)| *distance <= radius)

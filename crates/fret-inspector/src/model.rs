@@ -156,8 +156,14 @@ fn descriptor() -> TagDescriptor {
         record("InspectorChoice", [("id", "String", false)], []),
         record(
             "InspectorEditRequest",
-            [("channel", "RowKey", false), ("value", "Value", false)],
             [],
+            [
+                ("channel", "RowKey"),
+                ("value", "Value"),
+                ("color", "Color"),
+                ("op", "String"),
+                ("path", "String"),
+            ],
         ),
     ];
     descriptor
@@ -439,9 +445,19 @@ impl ModelInspectorParts {
             .as_ref()
             .and_then(UiValue::as_object)
             .filter(|fields| fields.len() == 2);
-        let route = request.and_then(|fields| self.routes.get(fields.get("channel")?.as_str()?));
-        let value = request.and_then(|fields| fields.get("value"));
-        let (Some(route), Some(value)) = (route, value) else {
+        let Some((route, value)) = request.and_then(|fields| {
+            let route = self.routes.get(fields.get("channel")?.as_str()?)?;
+            let value = fields.get("value").or_else(|| {
+                if route.color_exposure && route.channel.is_none() {
+                    fields
+                        .get("color")
+                        .filter(|value| matches!(value, UiValue::Color(_)))
+                } else {
+                    None
+                }
+            })?;
+            Some((route, value))
+        }) else {
             return InspectorAction::Handled;
         };
         if controller.row_generation(&route.path) != route.generation {

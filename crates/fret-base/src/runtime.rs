@@ -309,6 +309,10 @@ pub struct BaseRuntime {
     tab_close_presses: FxHashMap<(NodeId, PointerContact), tabs::MiddleTabPress>,
     radials: FxHashMap<PointerContact, ControlId>,
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
+    radial_triggers: FxHashMap<(SeatId, fret_core::input::GamepadAxis), menus::RadialTriggerPress>,
+    picked_transfers: FxHashSet<ControlId>,
+    menu_key_entries: FxHashMap<(NodeId, SeatId), menus::MenuKeyEntry>,
+    menu_alt_presses: FxHashMap<(NodeId, SeatId), fret_core::SeatStamp>,
     armed_captures: FxHashMap<(NodeId, SeatId), ControlId>,
     menu_bar_presses: FxHashMap<(NodeId, PointerContact), menus::MenuBarPress>,
     menu_pointer_focus: menus::MenuPointerFocusTable,
@@ -969,6 +973,7 @@ impl BaseRuntime {
             self.project(tree, id);
             if let Behavior::Layers(layers) = &self.controls[id].behavior {
                 layers.sync_modal_exit_bindings(mount, store);
+                self.settle_unavailable_hover(tree, store, id);
             }
         }
         self.sync_changed_tab_panels(tree, delta);
@@ -1206,6 +1211,7 @@ impl BaseRuntime {
         removed: &mut SmallVec<[PartBinding; 8]>,
     ) {
         self.retire_control_lifecycle(tree, store, id, LifecycleRetire::Unmount);
+        self.picked_transfers.remove(&id);
         let control = self.controls.remove(id).expect("attached control");
         self.roots.remove(&control.root);
         if let Some(node) = control.decorator_anchor
@@ -1416,6 +1422,8 @@ impl BaseRuntime {
         self.advance_timer_clock(tree, elapsed);
         self.advance_spring_loads(tree, store);
         self.tick(tree, frame);
+        input_capture::InputCapture::advance(self, tree);
+        slot_transfer::SlotTransfer::advance(self, tree);
         self.reconcile_number_step_holds(tree);
         self.advance_menu_corridors(tree);
         self.reconcile_pending_layer_hover(tree);
@@ -1439,10 +1447,7 @@ impl BaseRuntime {
                 Behavior::Layers(_) => self.advance_layers(tree, store, id, elapsed),
                 Behavior::Feedback(_) => self.advance_feedback(tree, store, id, elapsed),
                 Behavior::TreeView(_) => self.advance_tree_view(tree, store, id, elapsed),
-                Behavior::Carousel(_)
-                | Behavior::Typewriter(_)
-                | Behavior::SlotTransfer(_)
-                | Behavior::InputCapture(_) => {
+                Behavior::Carousel(_) | Behavior::Typewriter(_) => {
                     self.advance_leaf(tree, store, id, elapsed);
                 }
                 _ => {}

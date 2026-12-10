@@ -287,12 +287,23 @@ impl MountedBlueprint {
                 revealed = true;
             }
         }
-        revealed |= self.portals.sync(
-            tree,
-            surface,
-            self.root,
-            store.mount_presentation_seat(self.token),
-        );
+        let mount_root = self.root;
+        let token = self.token;
+        let template = &self.template;
+        let program = &self.program;
+        let nodes = &self.nodes;
+        revealed |= self.portals.sync(tree, surface, mount_root, |tree, id| {
+            let role = if id == mount_root {
+                program.template_input_role(template)
+            } else {
+                nodes.get(id).and_then(|node| node.input_role.as_deref())
+            };
+            let seat = match role {
+                Some(role) => store.live_mount_input_role_seat(tree, token, role)?,
+                None => store.live_mount_presentation_seat(tree, token)?,
+            };
+            Some(tree.seat_stamp(seat))
+        });
         revealed
     }
 

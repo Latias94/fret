@@ -1445,3 +1445,108 @@ fn when_chord_continuation_and_timeout_require_the_live_filtered_context() {
     expire(&mut tree);
     assert!(tree.drain_actions().next().is_none());
 }
+
+#[test]
+fn gamepad_button_routes_to_explicit_seat_without_clobbering_primary_state() {
+    let (mut tree, surface, p1_node, p2_node) = setup();
+    let p2 = SeatId(2);
+    let action = ActionId(77);
+    let click_p1 = ActionId(78);
+    let click_p2 = ActionId(79);
+    tree.set_click_action(p1_node, Some(click_p1));
+    tree.set_click_action(p2_node, Some(click_p2));
+    assert!(tree.set_focus_for_seat(surface, SeatId::PRIMARY, p1_node));
+    assert!(tree.set_focus_for_seat(surface, p2, p2_node));
+
+    // Hold Shift on PRIMARY keyboard and verify P2 gamepad input never clobbers PRIMARY modifiers or device.
+    let _ = tree.dispatch(
+        surface,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Modifier,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            ),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(tree.input_modifiers().shift);
+
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Seat action"));
+    assert!(tree.install_keymap(
+        surface,
+        vec![KeyBinding::new(
+            KeyChord::single(KeyStroke::logical(
+                KeyCode::GamepadWest,
+                Modifiers::default()
+            )),
+            action,
+        )],
+    ));
+
+    let resp = tree.dispatch(
+        surface,
+        InputEvent::GamepadButton {
+            seat: p2,
+            button: KeyCode::GamepadWest,
+            pressed: true,
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(resp.consumed);
+    assert_eq!(resp.seat, p2);
+    assert_eq!(
+        tree.active_input_device_for_seat(p2),
+        fret_core::ActiveInputDevice::Gamepad
+    );
+    assert_ne!(
+        tree.active_input_device_for_seat(SeatId::PRIMARY),
+        fret_core::ActiveInputDevice::Gamepad
+    );
+    assert!(tree.input_modifiers().shift);
+    let cmd = emitted_command(&mut tree, action);
+    assert_eq!(cmd.target(), p2_node);
+    assert_eq!(cmd.seat(), p2);
+
+    // GamepadSouth activates P2's focused button with SeatId(2) and ChangeSource::Gamepad.
+    let resp = tree.dispatch(
+        surface,
+        InputEvent::GamepadButton {
+            seat: p2,
+            button: KeyCode::GamepadSouth,
+            pressed: true,
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(resp.consumed);
+    assert!(matches!(
+        tree.drain_actions().next(),
+        Some(UiAction::Trigger {
+            source,
+            action: act,
+            source_kind: ChangeSource::Gamepad,
+            seat,
+            ..
+        }) if source == p2_node && act == click_p2 && seat == p2
+    ));
+
+    // Non-gamepad KeyCodes must be rejected on InputEvent::GamepadButton.
+    let bad = tree.dispatch(
+        surface,
+        InputEvent::GamepadButton {
+            seat: p2,
+            button: KeyCode::Enter,
+            pressed: true,
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(!bad.consumed);
+    assert!(tree.drain_actions().next().is_none());
+}

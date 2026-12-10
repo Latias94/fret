@@ -1173,6 +1173,66 @@ fn app_toast_gap_pauses_timers_and_reused_cards_fade_in() {
 }
 
 #[test]
+fn app_expanded_toast_viewport_releases_the_underlying_hit_target_after_exit() {
+    let mut ui = mount(
+        r#"
+        button { key: "under_toasts"; position: "absolute"; inset: 0px; on click => emit closed() }
+        ToastViewport()
+    "#,
+        true,
+    );
+    let viewport = controller(&ui, "toast_viewport");
+    let toast = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("Saved", None))
+        .unwrap();
+    pump(&mut ui, 0);
+    let root = ui.root();
+    assert!(ui.tree.set_focus_in(root, part(&ui, viewport, "trigger")));
+    key(&mut ui, KeyCode::Enter);
+    pump(&mut ui, 120);
+    let deck = find(&ui, "toast_viewport");
+    assert_eq!(ui.tree.state_attr(deck, "data-state"), Some("expanded"));
+    let card = ui
+        .base
+        .toast_presentations(viewport)
+        .next()
+        .unwrap()
+        .node
+        .unwrap();
+    assert_ne!(
+        ui.tree.hit_test(root, point(&ui, card)),
+        Some(find(&ui, "under_toasts"))
+    );
+
+    assert!(ui.base.dismiss_toast(&mut ui.tree, viewport, toast));
+    for _ in 0..4 {
+        pump(&mut ui, 60);
+    }
+    assert!(ui.base.toast_presentations(viewport).next().is_none());
+    assert_eq!(ui.tree.state_attr(deck, "data-state"), Some("expanded"));
+    let bounds = ui.tree.bounds(deck).unwrap();
+    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let underlying = find(&ui, "under_toasts");
+    assert_eq!(ui.tree.hit_test(root, point), Some(underlying));
+    let _ = ui.take_output();
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        ui.dispatch(phase.at(PointerId::Mouse, point));
+    }
+    assert!(
+        matches!(ui.take_output().actions.as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == underlying && ui.store.action_interner().resolve(*action) == Some("closed"))
+    );
+}
+
+#[test]
 fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
     let raw = r##"
     meter &meter {

@@ -20,6 +20,7 @@ use fret_data::{
 };
 use fret_inspector::{
     DocumentId, InspectorController, InspectorTargets, ModelInspectorParts, TargetId, TargetRef,
+    color::ColorPickerParts,
 };
 use fret_render::{Affine2d, Color, DrawCmd, GlyphRunSource, PixelSnap, Rect};
 use fret_test::{Finder, FretTester};
@@ -327,6 +328,53 @@ fn game_pause_modal_stays_inside_the_play_pane() {
 }
 
 #[test]
+fn game_pause_host_dimensions_limit_the_modal_input_scope() {
+    let source = br#"@fret(1)
+import "@fret-ui/game/components/pause_menu_shell.fret"
+action outside()
+export template Scene {
+    box {
+        width: 100%
+        height: 100%
+        button { key: "outside"; width: 80px; height: 30px; position: "absolute"; inset-left: 360px; label: "Outside"; on click => emit outside() }
+        PauseMenuShell(host_width: 300px, host_height: 180px) {
+            slot content { button { key: "covered"; width: 80px; height: 30px; label: "Covered" } }
+            slot actions { button { key: "resume"; width: 100px; height: 26px; label: "Resume" } }
+        }
+    }
+}
+"#;
+    let mut memory = MemoryAssetProvider::default();
+    memory
+        .insert("pause.fret", AssetBytes::Static(source))
+        .unwrap();
+    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
+    let LoadOutcome::Ready(blueprint) = load_blueprint(
+        &mut assets,
+        &fret_data::asset::AssetUri::new("pause.fret").unwrap(),
+    )
+    .unwrap() else {
+        panic!("expected the pause fixture to load");
+    };
+    let mut ui = FretTester::mount(blueprint, "Scene", (480.0, 300.0), CONTROL_TAGS).unwrap();
+    ui.pump_until_settled().unwrap();
+    let host = keyed(&ui, "game-pause-host");
+    let pause = keyed(&ui, "game-pause");
+    assert_eq!(bounds(&ui, host), Rect::new(0.0, 0.0, 300.0, 180.0));
+    assert_eq!(bounds(&ui, pause), bounds(&ui, host));
+    assert!(contains(
+        bounds(&ui, host),
+        bounds(&ui, keyed(&ui, "game-pause-panel"))
+    ));
+    assert!(!ui.tree.set_focus_in(ui.root(), keyed(&ui, "covered")));
+    ui.click(&Finder::Key("outside"), true).unwrap();
+    assert!(
+        matches!(ui.take_output().actions.as_slice(), [fret_core::UiAction::Trigger { action, .. }]
+        if ui.store.action_interner().resolve(*action) == Some("outside"))
+    );
+}
+
+#[test]
 fn curtain_default_loading_text_meets_contrast() {
     let ui = story(
         "@fret-ui/stories/game/transition_curtain.fret",
@@ -401,7 +449,14 @@ fn workbench_editors_preserve_full_glyph_ink_at_double_text_scale() {
         panic!("inspector fixture must load synchronously");
     };
     let mut viewport = ViewportMetrics::new([440.0, 320.0]);
-    let tags = [CONTROL_TAGS, &[ModelInspectorParts::TAG_SPEC]].concat();
+    let tags = [
+        CONTROL_TAGS,
+        &[
+            ModelInspectorParts::TAG_SPEC,
+            ColorPickerParts::tag("hdr_color_picker"),
+        ],
+    ]
+    .concat();
     let mut ui = FretTester::mount(blueprint, "Fixture", viewport.size.into(), &tags).unwrap();
     ui.set_screen_overlay(true);
     let inspector = keyed(&ui, "property-inspector");

@@ -308,7 +308,6 @@ export template NumberField {
                     button &number_decrease @part(decrease) {
                         key: "number_decrease"
                         class: "app-number-step"
-                        disabled: &number.value != null && (&number.value ?? min) <= min
                         aria-label: t(
                             "fret-ui-app-number-field-decrease",
                             args: { label: label },
@@ -328,7 +327,6 @@ export template NumberField {
                     button &number_increase @part(increase) {
                         key: "number_increase"
                         class: "app-number-step"
-                        disabled: &number.value != null && (&number.value ?? max) >= max
                         aria-label: t(
                             "fret-ui-app-number-field-increase",
                             args: { label: label },

@@ -621,15 +621,34 @@ impl Carousel {
             })?
             .1
             .node;
-        if tree.swipe_press_reserved(target, root)
+        if std::iter::successors(Some(target), |&node| tree.parent(node))
+            .take_while(|&node| node != root)
+            .any(|node| {
+                tree.text_edit(node)
+                    .is_some_and(|edit| edit.config().is_some())
+                    || runtime.part_owner(node).is_some_and(|owner| {
+                        owner.control != id
+                            && matches!(
+                                runtime.controls[owner.control].spec.kind,
+                                ControlKind::Carousel
+                                    | ControlKind::DragNumber
+                                    | ControlKind::Slider
+                                    | ControlKind::SplitPane
+                                    | ControlKind::ScrollBar
+                                    | ControlKind::Drawer
+                                    | ControlKind::Sheet
+                            )
+                    })
+            })
             || !tree.can_interact_for_seat(input.surface, input.seat, target, Interaction::Pointer)
         {
             return None;
         }
         let lease = PointerLease::new(input.tree, input.pointer_route(), root)?;
-        let pressed = tree.occupant_id(target)?;
+        let capture = tree.pointer_capture_for_device(lease.device(), lease.pointer())?;
+        let pressed = tree.occupant_id(capture.target)?;
         let slide = tree.occupant_id(slide)?;
-        if !lease.has_capture_at(tree, pressed) {
+        if !within(tree, pressed.node, slide.node) || !lease.has_capture_at(tree, pressed) {
             return None;
         }
         let next = carousel.destination(control, Move::Next).is_some();
