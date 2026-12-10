@@ -1,0 +1,121 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin SliderThumbSkin {
+    ...FocusSkin
+    bg: $AppTokens.surface.raised
+    border: { width: 2px, color: $AppTokens.accent.primary }
+    radius: $AppTokens.radius.sm
+    when .hover { border_color: $AppTokens.accent.selection }
+    when .dragging { bg: $AppTokens.accent.selection_subtle }
+    when .invalid { border_color: $AppTokens.status.danger }
+}
+
+export component Slider<T>(
+    inout! value: T,
+    min: Number = 0.0,
+    max: Number = 100.0,
+    step: Number = 1.0,
+    orientation: String = "horizontal",
+    label: String = "Level",
+    aria_invalid: Bool = false,
+    range: Bool = false,
+    lower_label: String = "Minimum",
+    upper_label: String = "Maximum",
+    collision: String = "none",
+    min_steps_between_values: Int = 0,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Slider {
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=> value,
+        step: step,
+        orientation: orientation,
+        collision: collision,
+        min_steps_between_values: min_steps_between_values,
+        a11y_label: label,
+        aria_invalid: aria_invalid,
+    ) {
+        text(label, selectable: false)
+        stack(w: 100%, h: $AppDensityTokens.control.height, align: .center)
+            as export part track: Skin<Paint> {
+            when orientation == "vertical" { w: $AppDensityTokens.control.height; h: 160dp }
+            frame(
+                w: orientation == "vertical" ? 4px : 100%,
+                h: orientation == "vertical" ? 100% : 4px,
+                bg: $AppTokens.slider.track,
+                radius: 2px,
+                anchor: .center,
+                a11y: .decorative,
+                hit: .none,
+            )
+            frame(
+                w: orientation == "vertical" ? 4px : 0px,
+                h: orientation == "vertical" ? 0px : 4px,
+                radius: 2px,
+                bg: $AppTokens.accent.selection,
+                a11y: .decorative,
+                hit: .none,
+            ) as export part fill: Skin<Paint>
+            frame(
+                w: 16px,
+                h: 20px,
+                skin: SliderThumbSkin,
+                anchor: .center,
+                a11y_label: range ? lower_label : label,
+                aria_invalid: aria_invalid,
+            ) as export part thumb: Skin<Paint>
+            if range {
+                frame(
+                    w: 16px,
+                    h: 20px,
+                    skin: SliderThumbSkin,
+                    anchor: .center,
+                    a11y_label: upper_label,
+                    aria_invalid: aria_invalid,
+                ) as export part thumb: Skin<Paint>
+            }
+        }
+    }
+}
+
+export component RangeSlider(
+    inout! value: List<Number>,
+    min: Number = 0.0,
+    max: Number = 100.0,
+    step: Number = 1.0,
+    orientation: String = "horizontal",
+    aria_invalid: Bool = false,
+    lower_label: String = "Minimum",
+    upper_label: String = "Maximum",
+    collision: String = "none",
+    min_steps_between_values: Int = 0,
+    label: String = "Range",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    Slider::<List<Number>>(
+        value <=> value,
+        min: min,
+        max: max,
+        step: step,
+        orientation: orientation,
+        aria_invalid: aria_invalid,
+        range: true,
+        lower_label: lower_label,
+        upper_label: upper_label,
+        collision: collision,
+        min_steps_between_values: min_steps_between_values,
+        label: label,
+        ...root,
+    ) {
+        export part track = track
+        export part thumb = thumb
+        export part fill = fill
+    }
+}

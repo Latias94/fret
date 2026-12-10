@@ -1,0 +1,79 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { ChoiceItem } from "./select.fret"
+
+import { AppControl, ButtonSizeSkin, ButtonSize } from "./button.fret"
+
+export enum ToggleSize { Xs, Sm, Md, Lg, Xl, Icon }
+
+fn button_size(size: ToggleSize) -> ButtonSize {
+    match size { .Xs => .Xs, .Sm => .Sm, .Md => .Md, .Lg => .Lg, .Xl => .Xl, .Icon => .Icon }
+}
+
+export component Toggle(
+    inout checked: Bool = false,
+    label: String = "Toggle",
+    size: ToggleSize = .Md,
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Toggle {
+    event change(Bool)
+    row(
+        w: .fit,
+        skin: [AppControl, ButtonSizeSkin(size: button_size(size))],
+        ...root,
+        value <=>? checked,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+        align_y: .center,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on change => emit self::change(checked)
+        slot prefix
+        text(label, selectable: false)
+        slot suffix
+    }
+}
+
+export component ToggleGroup<T>(
+    items: List<ChoiceItem>,
+    inout! selected: T,
+    label: String = "Options",
+    multiple: Bool = false,
+    allow_empty: Bool = true,
+    orientation: String = "horizontal",
+    size: ToggleSize = .Md,
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::ToggleGroup {
+    event change(T)
+    flow(
+        dir: orientation == "vertical" ? .col : .row,
+        w: .fit,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=> selected,
+        multiple: multiple,
+        allow_empty: allow_empty,
+        orientation: orientation,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+    ) as export part root: Skin<Layout, Paint> {
+        on change => emit self::change(selected)
+        for item in items key item.id {
+            frame(
+                skin: [AppControl, ButtonSizeSkin(size: button_size(size))],
+                item_key: item.id,
+                disabled: item.disabled,
+                a11y_label: item.label,
+                aria_invalid: aria_invalid,
+            ) as export part item: Skin<Paint, Typography> {
+                text(item.label, selectable: false)
+            }
+        }
+    }
+}

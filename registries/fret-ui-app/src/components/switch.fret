@@ -1,0 +1,60 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { FocusSkin } from "./button.fret"
+
+export component Switch(
+    inout checked: Bool = false,
+    label: String = "Auto-save",
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Switch {
+    row &trigger(
+        w: .fit,
+        h: clamp($AppDensityTokens.control.height, .fit, 80dp),
+        gap: $AppTokens.space.md,
+        align_y: .center,
+        radius: $AppTokens.radius.sm,
+        skin: FocusSkin,
+        ...root,
+        value <=>? checked,
+        a11y_label: label,
+        aria_invalid: aria_invalid,
+    ) as export part trigger: Skin<Paint, Typography> {
+        when .hover && !.disabled { bg: $AppTokens.surface.hover }
+        when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+        row &track(
+            w: 34px,
+            h: 20px,
+            pad: 2px,
+            radius: $AppTokens.radius.pill,
+            bg: $AppTokens.surface.input,
+            border: { width: 1px, color: $AppTokens.border.strong },
+            a11y: .decorative,
+            hit: .none,
+        ) as export part track: Skin<Paint> @visual_from(&trigger, .checked) {
+            when .checked {
+                bg: $AppTokens.accent.selection;
+                border_color: $AppTokens.accent.selection
+            }
+            frame(
+                w: 14px,
+                h: 14px,
+                radius: $AppTokens.radius.pill,
+                bg: $AppTokens.text.muted,
+                transform: { x: 0px },
+                a11y: .decorative,
+                hit: .none,
+            )
+                as export part thumb: Skin<Paint>
+                @visual_from(&trigger, .checked)
+                @transition(prop: .x, duration: 120ms, curve: .ease_out) {
+                when .checked { bg: $AppTokens.text.on_selection; transform: { x: 14px } }
+                when .rtl && .checked { transform: { x: -14px } }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component Kbd(
+    label: String = "Enter",
+    accessible_label: String = label,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    frame(
+        w: .fit,
+        pad_x: $AppTokens.space.xs,
+        pad_y: 2px,
+        radius: $AppTokens.radius.xs,
+        bg: $AppTokens.surface.elevated,
+        border: { width: 1px, color: $AppTokens.border.subtle },
+        color: $AppTokens.text.secondary,
+        text_style: $AppTokens.font.code,
+        font_size: $AppTokens.font.size_xs,
+        ...root,
+        direction: .ltr,
+    ) as export part root: Skin<Paint, Typography> {
+        text(label, selectable: false, a11y_label: accessible_label)
+            as export part label: Skin<Paint, Typography>
+    }
+}

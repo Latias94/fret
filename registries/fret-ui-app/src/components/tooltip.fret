@@ -1,0 +1,112 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { AppControl } from "./button.fret"
+
+import {
+    OverlaySurfaceSkin,
+    OverlayTitleSkin,
+    OverlayDescriptionSkin,
+    PopupMotionSkin,
+} from "./overlay_motion.fret"
+
+export component Tooltip(
+    trigger_label: String = "Help",
+    message: String = "",
+    delay: Duration = 500ms,
+    close_delay: Duration = 0ms,
+    attached: Bool = false,
+    warm_group: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tooltip {
+    col &host(w: .fit, ...root, delay: delay, close_delay: close_delay, warm_group: warm_group)
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        row &trigger(
+            w: .fit,
+            skin: AppControl,
+            align_y: .center,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            slot trigger(tooltip_text: message) {
+                if !attached {
+                    Icon(
+                        glyph: $Icons.info,
+                        size: 14px,
+                        color: $AppTokens.text.muted,
+                        a11y: .decorative,
+                    );
+                    text(trigger_label, selectable: false)
+                }
+            }
+        }
+        if message != "" {
+            text(
+                message,
+                w: clamp(0dp, .fit, 272dp),
+                skin: [OverlaySurfaceSkin, PopupMotionSkin],
+                pad: $AppTokens.space.sm,
+                hit: .none,
+                selectable: false,
+            )
+                as export part content: Skin<Paint, Typography>
+                @portal(to: &host)
+                @anchor_to(&trigger, placement: .top_start, collision: .flip_shift)
+        }
+    }
+}
+
+export component HoverCard(
+    trigger_label: String = "Preview",
+    title: String = "Details",
+    description: String = "",
+    delay: Duration = 400ms,
+    close_delay: Duration = 0ms,
+    attached: Bool = false,
+    warm_group: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::HoverCard {
+    col &host(
+        w: .fit,
+        ...root,
+        delay: delay,
+        close_delay: close_delay,
+        warm_group: warm_group,
+        placement_gap: 8,
+        placement_margin: 4,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        row &trigger(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
+            }
+        }
+        col(
+            w: clamp(0dp, 272dp, 100vw),
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            a11y_label: title,
+        )
+            as export part content: Skin<Paint, Typography>
+            @portal(to: &host)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
+                text(title, skin: OverlayTitleSkin, selectable: false)
+                if description != "" {
+                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                }
+                slot
+            }
+        }
+    }
+}

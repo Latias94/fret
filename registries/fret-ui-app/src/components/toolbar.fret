@@ -1,0 +1,20 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component Toolbar(
+    label: String = "Toolbar",
+    orientation: String = "horizontal",
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Toolbar {
+    flow(
+        dir: orientation == "vertical" ? .col : .row,
+        gap: $AppTokens.space.xs,
+        ...root,
+        orientation: orientation,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part root: Skin<Layout, Paint> {
+        slot
+    }
+}

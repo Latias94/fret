@@ -1,0 +1,78 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export skin OverlaySurfaceSkin {
+    bg: $AppTokens.surface.overlay
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    border: { width: 1px, color: $AppTokens.border.subtle }
+    radius: $AppTokens.radius.md
+    pad: $AppTokens.space.md
+    gap: $AppTokens.space.sm
+}
+
+export skin OverlayTitleSkin {
+    color: $AppTokens.text.primary
+    font_size: $AppTokens.font.size_lg
+    font_weight: 600
+}
+
+export skin OverlayDescriptionSkin {
+    color: $AppTokens.text.secondary
+    font_size: $AppTokens.font.size_sm
+    overflow_wrap: .anywhere
+}
+
+export(package) keyframes popup_enter {
+    from { opacity: 0.0; transform: { y: -4dp } }
+    to { opacity: 1.0; transform: { y: 0dp } }
+}
+
+export(package) keyframes popup_exit {
+    from { opacity: 1.0; transform: { y: 0dp } }
+    to { opacity: 0.0; transform: { y: -4dp } }
+}
+
+export(package) keyframes modal_enter {
+    from { opacity: 0.0; scale: 0.98 }
+    to { opacity: 1.0; scale: 1.0 }
+}
+
+export(package) keyframes modal_exit {
+    from { opacity: 1.0; scale: 1.0 }
+    to { opacity: 0.0; scale: 0.98 }
+}
+
+export skin PopupMotionSkin {
+    @animation(
+        frames: popup_enter,
+        duration: 120ms,
+        track: "popup.enter",
+        curve: .ease_out,
+        phase: .enter,
+    )
+    @animation(
+        frames: popup_exit,
+        duration: 100ms,
+        track: "popup.exit",
+        curve: .ease_in,
+        phase: .exit,
+    )
+}
+
+export skin ModalMotionSkin {
+    @animation(
+        frames: modal_enter,
+        duration: 150ms,
+        track: "modal.enter",
+        curve: .ease_out,
+        phase: .enter,
+    )
+    @animation(
+        frames: modal_exit,
+        duration: 120ms,
+        track: "modal.exit",
+        curve: .ease_in,
+        phase: .exit,
+    )
+}

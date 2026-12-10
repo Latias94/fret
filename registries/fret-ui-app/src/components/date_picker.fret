@@ -1,0 +1,93 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { AppControl } from "./button.fret"
+
+import { FieldSkin } from "./field.fret"
+
+import { Calendar, CalendarView } from "./calendar.fret"
+
+import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+export struct DatePickerView {
+    open: Bool,
+    draft: String,
+    invalid: Bool,
+    error: String?,
+    value: String?
+}
+
+export component DatePicker(
+    view: DatePickerView,
+    calendar_view: CalendarView,
+    label: String = "Date",
+    placeholder: String = "",
+    trigger_label: String = "Choose date",
+    dialog_label: String = "Choose a date",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps DatePicker {
+    event dismiss()
+    col &host(w: clamp(0dp, 100%, 352px), gap: $AppTokens.space.xs, ...root)
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        text(label, selectable: false)
+        row &anchor(w: 100%, gap: $AppTokens.space.xs, align_y: .center) {
+            text_input(
+                w: 1fr,
+                skin: FieldSkin,
+                value: view.draft,
+                placeholder: placeholder,
+                a11y_label: label,
+                aria_invalid: view.invalid,
+                font_numeric: .tabular,
+                direction: .ltr,
+            ) as export part input: Skin<Paint, Typography>
+            frame(skin: AppControl, a11y_label: trigger_label, aria_expanded: view.open)
+                as export part trigger: Skin<Paint> {
+                icon(
+                    $Icons.chevron_down,
+                    size: 16px,
+                    color: $AppTokens.text.secondary,
+                    a11y: .decorative,
+                )
+            }
+        }
+        if view.invalid && view.error != null {
+            text(
+                view.error ?? "",
+                color: $AppTokens.status.danger_ink,
+                role: .alert,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part error: Skin<Paint, Typography>
+        }
+        col(
+            w: clamp(0dp, 352px, 100vw),
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            open: view.open,
+            a11y_label: dialog_label,
+        )
+            as export part dialog: Skin<Paint, Typography>
+            @portal(to: &host)
+            @anchor_to(&anchor, placement: .bottom_start, collision: .flip_shift) {
+            on dismiss => emit self::dismiss()
+            scroll_view(
+                w: 100%,
+                h: clamp(0dp, .fit, 420dp),
+                axis: .y,
+                overscroll: .contain,
+                focusable: false,
+            ) {
+                row(gap: $AppTokens.space.xs) as export part presets: Skin<Paint> {
+                    slot presets
+                }
+                Calendar(view: calendar_view, embedded: true)
+                row(gap: $AppTokens.space.xs) as export part footer: Skin<Paint> {
+                    slot footer
+                }
+            }
+        }
+    }
+}

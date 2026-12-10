@@ -1,0 +1,149 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppControl, FocusSkin } from "./button.fret"
+
+export component PinInput(
+    inout value: String = "",
+    label: String = "Verification code",
+    description: String = "",
+    error: String = "",
+    length: Int = 6,
+    pattern: String = "numeric",
+    separator_at: Int? = null,
+    separator: String = "–",
+    mask: Bool = false,
+    disabled: Bool = false,
+    autofocus: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::PinInput {
+    event complete(String)
+    let slot_count = clamp(1, length, 64)
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=>? value,
+        length: slot_count,
+        pattern: pattern,
+        mask: mask,
+        disabled: disabled,
+        a11y_label: label,
+        aria_invalid: error != "",
+    ) {
+        on complete => emit self::complete(value)
+        text(label, selectable: false)
+        stack(w: 100%, h: 48dp, direction: .ltr, skin: FocusSkin)
+            @visual_from(&pin_editor, .focus_visible) {
+            row(gap: $AppTokens.space.xs, align_y: .center, a11y: .decorative, hit: .none) {
+                for index in [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31,
+                    32,
+                    33,
+                    34,
+                    35,
+                    36,
+                    37,
+                    38,
+                    39,
+                    40,
+                    41,
+                    42,
+                    43,
+                    44,
+                    45,
+                    46,
+                    47,
+                    48,
+                    49,
+                    50,
+                    51,
+                    52,
+                    53,
+                    54,
+                    55,
+                    56,
+                    57,
+                    58,
+                    59,
+                    60,
+                    61,
+                    62,
+                    63,
+                ] key index {
+                    if index < slot_count {
+                        if index > 0 && index == separator_at && separator != "" {
+                            text(separator, selectable: false, a11y: .decorative)
+                        }
+                        text(
+                            "",
+                            w: 36px,
+                            h: 44px,
+                            text_align: .center,
+                            font_numeric: .tabular,
+                            skin: AppControl,
+                            selectable: false,
+                            a11y: .decorative,
+                        ) as export part slot: Skin<Paint, Typography>
+                    }
+                }
+            }
+            text_input &pin_editor(
+                w: 100%,
+                h: 100%,
+                opacity: 0.0,
+                autofocus: autofocus,
+                a11y_label: label,
+                aria_invalid: error != "",
+            ) as export part input: Skin<Paint>
+        }
+        if description != "" {
+            text(
+                description,
+                color: $AppTokens.text.secondary,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            )
+        }
+        if error != "" {
+            text(
+                error,
+                color: $AppTokens.status.danger_ink,
+                role: .alert,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            )
+        }
+    }
+}

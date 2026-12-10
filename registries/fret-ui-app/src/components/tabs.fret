@@ -1,0 +1,106 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { AppControl, FocusSkin } from "./button.fret"
+
+export struct TabItem {
+    id: RowKey,
+    label: String,
+    disabled: Bool = false,
+    content: String = "",
+    closable: Bool = false
+}
+
+export component Tabs(
+    items: List<TabItem>,
+    inout selected: RowKey? = null,
+    label: String = "Tabs",
+    indicator_duration: Int = 160,
+    activation: String = "automatic",
+    orientation: String = "horizontal",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs {
+    event change(RowKey)
+    event close(RowKey)
+    flow(
+        dir: orientation == "vertical" ? .row : .col,
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        ...root,
+        value <=>? selected,
+        activation: activation,
+        orientation: orientation,
+        indicator_duration: $env.prefers_reduced_motion ? 0 : indicator_duration,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        on change => {
+            if let key = selected {
+                emit self::change(key)
+            }
+        }
+        scroll_view(
+            w: orientation == "vertical" ? 160dp : 100%,
+            h: orientation == "vertical" ? 240dp : 64dp,
+            axis: orientation == "vertical" ? .y : .x,
+            focusable: false,
+            a11y_label: label,
+        ) as export part strip: Skin<Paint> {
+            flow(w: 100%, dir: orientation == "vertical" ? .col : .row, gap: $AppTokens.space.xs) {
+                slot tabs {
+                    for tab in items key tab.id {
+                        row(
+                            w: .fit,
+                            skin: AppControl,
+                            align_y: .center,
+                            item_key: tab.id,
+                            closable: tab.closable,
+                            disabled: tab.disabled,
+                            a11y_label: tab.label,
+                        ) as export part tab: Skin<Paint, Typography> {
+                            // Base routes close requests to the keyed tab or its close part.
+                            on close => emit self::close(tab.id)
+                            text(tab.label, selectable: false)
+                            if tab.closable {
+                                frame(
+                                    w: 24px,
+                                    h: 24px,
+                                    skin: FocusSkin,
+                                    item_key: tab.id,
+                                    a11y_label: f"Close {tab.label}",
+                                ) as export part close: Skin<Paint> {
+                                    on close => emit self::close(tab.id)
+                                    icon(
+                                        $Icons.close,
+                                        size: 14px,
+                                        anchor: .center,
+                                        color: $AppTokens.text.secondary,
+                                        a11y: .decorative,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                frame(
+                    w: 0px,
+                    h: 2px,
+                    bg: $AppTokens.accent.selection,
+                    a11y: .decorative,
+                    hit: .none,
+                ) as export part indicator: Skin<Paint>
+            }
+        }
+        for tab in items key tab.id {
+            col(w: 100%, gap: $AppTokens.space.sm, item_key: tab.id, a11y_label: tab.label)
+                as export part panel: Skin<Paint, Typography> {
+                slot panel(tab: tab) {
+                    text(tab.content, selectable: true)
+                }
+            }
+        }
+    }
+}

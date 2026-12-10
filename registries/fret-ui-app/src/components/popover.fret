@@ -1,0 +1,79 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppControl } from "./button.fret"
+
+import {
+    OverlaySurfaceSkin,
+    OverlayTitleSkin,
+    OverlayDescriptionSkin,
+    PopupMotionSkin,
+} from "./overlay_motion.fret"
+
+export component Popover(
+    inout open: Bool = false,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Show details",
+    attached: Bool = false,
+    auto_focus: Bool = true,
+    request_open: Bool = false,
+    request_dismiss: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Popover {
+    event open()
+    event dismiss()
+    col &host(
+        w: .fit,
+        ...root,
+        open <=>? open,
+        auto_focus: auto_focus,
+        delegate_open: request_open,
+        delegate_dismiss: request_dismiss,
+        placement_gap: 8,
+        placement_margin: 4,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        row &trigger(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            on click => {
+                if !open {
+                    emit self::open()
+                }
+            }
+            slot trigger {
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
+            }
+        }
+        col(
+            w: clamp(0dp, 272dp, 100vw),
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            a11y_label: title,
+        )
+            as export part content: Skin<Paint, Typography>
+            @portal(to: &host)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            on dismiss => emit self::dismiss()
+            scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
+                text(
+                    title,
+                    skin: OverlayTitleSkin,
+                    font_size: $AppTokens.font.size_md,
+                    selectable: false,
+                )
+                if description != "" {
+                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                }
+                slot body
+                slot footer
+            }
+        }
+    }
+}

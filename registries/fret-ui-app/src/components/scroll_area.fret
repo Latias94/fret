@@ -1,0 +1,62 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin ScrollThumbSkin {
+    ...FocusSkin
+    bg: $AppTokens.border.strong
+    radius: $AppTokens.radius.pill
+    when .hover { bg: $AppTokens.text.muted }
+    when .dragging { bg: $AppTokens.text.primary }
+}
+
+export component ScrollArea(
+    label: String = "Scroll area",
+    orientation: String = "vertical",
+    visibility: String = "scrolling",
+    reverse: Bool = false,
+    content_padding: String = "none",
+    overscroll: String = "auto",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::ScrollArea {
+    let padding = content_padding == "xs" ? $AppTokens.space.xs : content_padding == "sm" ? $AppTokens.space.sm : content_padding == "md" ? $AppTokens.space.md : content_padding == "lg" ? $AppTokens.space.lg : 0px
+    stack(w: 100%, h: 240dp, ...root, visibility: visibility, min_thumb_length: 18) {
+        scroll_view(
+            w: 100%,
+            h: 100%,
+            skin: FocusSkin,
+            axis: orientation == "both" ? .both : orientation == "horizontal" ? .x : .y,
+            overscroll: overscroll == "contain" ? .contain : .propagate,
+            pad: padding,
+            a11y_label: label,
+        ) as export part viewport: Skin<Paint> {
+            flow(
+                dir: orientation == "horizontal" ? .row : .col,
+                reverse: reverse,
+                cross_stretch: true,
+            ) {
+                slot
+            }
+        }
+        if orientation != "horizontal" {
+            frame(w: 8px, h: 100%, anchor: .end, radius: $AppTokens.radius.pill, a11y: .decorative)
+                as export part vertical_track: Skin<Paint> {
+                frame(w: 6px, h: 18px, skin: ScrollThumbSkin, a11y_label: label)
+                    as export part vertical_thumb: Skin<Paint>
+            }
+        }
+        if orientation != "vertical" {
+            frame(
+                w: 100%,
+                h: 8px,
+                anchor: .bottom,
+                radius: $AppTokens.radius.pill,
+                a11y: .decorative,
+            ) as export part horizontal_track: Skin<Paint> {
+                frame(w: 18px, h: 6px, skin: ScrollThumbSkin, a11y_label: label)
+                    as export part horizontal_thumb: Skin<Paint>
+            }
+        }
+    }
+}

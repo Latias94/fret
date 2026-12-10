@@ -1,0 +1,225 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { FocusSkin } from "./button.fret"
+
+import { Skeleton } from "./skeleton.fret"
+
+export enum DataTableVariant { Default, Card }
+
+export struct DataTableColumn {
+    id: RowKey,
+    label: String
+}
+
+export struct DataTableRow {
+    id: RowKey,
+    cells: List<DataTableColumn>
+}
+
+export skin TableRowSkin {
+    ...FocusSkin
+    bg: $AppTokens.surface.raised
+    border_bottom: { width: 1px, color: $AppTokens.border.subtle }
+    when .hover && !.selected { bg: $AppTokens.surface.hover }
+    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .active { border_color: $AppTokens.accent.selection }
+}
+
+export skin TableCellSkin {
+    ...FocusSkin
+    pad_start: $AppTokens.space.sm
+    pad_end: $AppTokens.space.sm
+    color: $AppTokens.text.primary
+    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .hover && !.selected { bg: $AppTokens.surface.hover }
+}
+
+component TableViewport(
+    row_height: Int,
+    viewport_height: Int,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps DataTable {
+    scroll_view(
+        key: "data_table_viewport",
+        w: 100%,
+        h: viewport_height * 1px,
+        ...root,
+        axis: .y,
+        row_height: row_height * 1px,
+        overscroll: .contain,
+        role: .box,
+    ) as export part viewport: Skin<Paint> {
+        slot
+    }
+}
+
+component TableCells(row: DataTableRow) {
+    for cell in row.cells key cell.id {
+        text(
+            cell.label,
+            w: 1fr,
+            skin: TableCellSkin,
+            item_key: cell.id,
+            role: .cell,
+            truncate: true,
+            selectable: true,
+        ) as export part cell: Skin<Paint, Typography>
+    }
+}
+
+component TableRow(
+    row: DataTableRow,
+    selected: RowKey?,
+    row_height: Int,
+    ...root: Props<Layout, Paint, Typography>,
+) {
+    row(
+        w: 100%,
+        h: row_height * 1px,
+        skin: TableRowSkin,
+        align_y: .center,
+        ...root,
+        item_key: row.id,
+        role: .row,
+        selected: selected == row.id,
+    ) as export part row: Skin<Paint, Typography> {
+        slot cell(row: row) {
+            TableCells(row: row) {
+                export part cell = cell
+            }
+        }
+    }
+}
+
+export component DataTable(
+    label: String = "Data table",
+    variant: DataTableVariant = .Default,
+    row_height: Int = 30,
+    viewport_height: Int = 96,
+    columns: List<DataTableColumn>? = null,
+    rows: List<DataTableRow>? = null,
+    adapter: VirtualAdapter<DataTableRow>? = null,
+    selected: RowKey? = null,
+    loading: Bool = false,
+    empty: Bool = false,
+    empty_label: String = "No rows",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(
+        key: "data_table",
+        w: 100%,
+        bg: $AppTokens.surface.raised,
+        radius: $AppTokens.radius.lg,
+        border: { width: 1px, color: $AppTokens.border.subtle },
+        overflow: .clip,
+        ...root,
+        role: .table,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        when variant == .Card { border_width: 0px; radius: 0px }
+        row(w: 100%, align_y: .center) as export part header: Skin<Paint> {
+            slot header
+        }
+        row(
+            key: "data_table_columns",
+            w: 100%,
+            bg: $AppTokens.surface.elevated,
+            align_y: .center,
+            role: .row,
+        ) as export part columns: Skin<Paint> {
+            slot columns {
+                if let headings = columns {
+                    for column in headings key column.id {
+                        stack(w: 1fr, h: row_height * 1px, overflow: .clip, item_key: column.id)
+                            as export part column_clip: Skin<Paint> {
+                            text(
+                                column.label,
+                                key: column.id,
+                                w: 100%,
+                                h: 100%,
+                                skin: TableCellSkin,
+                                font_weight: 500,
+                                item_key: column.id,
+                                role: .column_header,
+                                a11y_label: column.label,
+                                selectable: false,
+                                truncate: true,
+                            ) as export part column: Skin<Paint, Typography>
+                            if rows == null {
+                                frame(
+                                    key: "data_table_resize",
+                                    w: 8px,
+                                    h: 100%,
+                                    anchor: .end,
+                                    cursor: .col_resize,
+                                    hit: .opaque,
+                                    item_key: column.id,
+                                    a11y: .decorative,
+                                ) as export part resize_divider: Skin<Paint> {
+                                    when .hover || .pressed { bg: $AppTokens.border.strong }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TableViewport(row_height: row_height, viewport_height: viewport_height)
+            as export part viewport = viewport {
+            if loading {
+                slot loading {
+                    col(pad: $AppTokens.space.sm, gap: $AppTokens.space.xs, aria_busy: true)
+                        as export part loading: Skin<Paint> {
+                        Skeleton(h: 18px)
+                        Skeleton(w: 86%, h: 18px)
+                        Skeleton(w: 72%, h: 18px)
+                    }
+                }
+            } else if empty {
+                slot empty {
+                    text(empty_label, color: $AppTokens.text.secondary, selectable: false)
+                        as export part empty: Skin<Paint, Typography>
+                }
+            } else {
+                slot row {
+                    if let window = adapter {
+                        for row in @virtual(
+                            window,
+                            extent: row_height * 1px,
+                            capacity: 128,
+                            overscan: 4,
+                        ) {
+                            TableRow(row: row, selected: selected, row_height: row_height)
+                                as export part row = row {
+                                fill cell(row: row, relay: true) {
+                                    slot cell(row: row) {
+                                        TableCells(row: row) {
+                                            export part cell = cell
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let samples = rows {
+                        if len(samples) == 0 {
+                            text(empty_label, color: $AppTokens.text.secondary, selectable: false)
+                        }
+                        for row in samples key row.id {
+                            TableRow(row: row, selected: selected, row_height: row_height)
+                                as export part row = row {
+                                fill cell(row: row, relay: true) {
+                                    slot cell(row: row) {
+                                        TableCells(row: row) {
+                                            export part cell = cell
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

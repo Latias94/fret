@@ -1,0 +1,164 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { FocusSkin } from "./button.fret"
+
+import { FieldSkin } from "./field.fret"
+
+import { OptionSkin } from "./select.fret"
+
+export struct TimePickerSegment {
+    key: String,
+    text: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    step: Int,
+    active: Bool
+}
+
+export struct TimePickerSlot {
+    time: String,
+    label: String
+}
+
+export struct TimePickerView {
+    value: String,
+    text: String,
+    segments: List<TimePickerSegment>,
+    slots: List<TimePickerSlot>
+}
+
+export(package) skin DateTimeSegmentSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height, .fit, 80dp)
+    pad_x: $AppTokens.space.xs
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.xs
+    font_numeric: .tabular
+    text_align: .center
+    when .hover { bg: $AppTokens.surface.hover }
+    when .active { bg: $AppTokens.accent.selection_subtle }
+    when .invalid { color: $AppTokens.status.danger_ink }
+}
+
+component TimeSlotList(slots: List<TimePickerSlot>, inout selected: String = "", label: String) wraps headless::Listbox {
+    event change(String)
+    scroll_view(
+        w: 100%,
+        h: clamp(0dp, .fit, 200dp),
+        axis: .y,
+        value <=>? selected,
+        a11y_label: label,
+    ) as export part content: Skin<Paint> {
+        on change => emit self::change(selected)
+        for item in slots key item.time {
+            text(
+                item.label,
+                w: 100%,
+                skin: OptionSkin,
+                item_key: item.time,
+                a11y_label: item.label,
+                selectable: false,
+            ) as export part option: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component TimePicker(
+    view: TimePickerView,
+    label: String = "Time",
+    hour_label: String = "Hours",
+    minute_label: String = "Minutes",
+    second_label: String = "Seconds",
+    meridiem_label: String = "AM or PM",
+    slots_label: String = "Suggested times",
+    show_slots: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::TimePicker {
+    event select_slot(String)
+    state suggested: String = view.value
+    col(w: 100%, gap: $AppTokens.space.xs, ...root, a11y_label: label)
+        as export part root: Skin<Paint> {
+        text(label, font_weight: 500, selectable: false)
+        TimeSegments(
+            view: view,
+            hour_label: hour_label,
+            minute_label: minute_label,
+            second_label: second_label,
+            meridiem_label: meridiem_label,
+        ) {
+            export part hour = hour
+            export part minute = minute
+            export part second = second
+            export part meridiem = meridiem
+        }
+        if show_slots && len(view.slots) > 0 {
+            TimeSlotList(slots: view.slots, selected <=> suggested, label: slots_label) {
+                on change(time) => emit self::select_slot(time)
+            }
+        }
+    }
+}
+
+export component TimeSegments(
+    view: TimePickerView,
+    hour_label: String = "Hours",
+    minute_label: String = "Minutes",
+    second_label: String = "Seconds",
+    meridiem_label: String = "AM or PM",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(w: .fit, skin: FieldSkin, gap: 2px, align_y: .center, direction: .ltr, ...root)
+        as export part frame: Skin<Paint> {
+        for segment, index in view.segments key segment.key {
+            if index > 0 && segment.key != "meridiem" {
+                text(":", selectable: false, a11y: .decorative)
+            }
+            match segment.key {
+                "hour" => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: hour_label,
+                        selectable: false,
+                    ) as export part hour: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+                "minute" => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: minute_label,
+                        selectable: false,
+                    ) as export part minute: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+                "second" => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: second_label,
+                        selectable: false,
+                    ) as export part second: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+                _ => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: meridiem_label,
+                        selectable: false,
+                    ) as export part meridiem: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+            }
+        }
+    }
+}

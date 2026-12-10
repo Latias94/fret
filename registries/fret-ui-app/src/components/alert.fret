@@ -1,0 +1,40 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { StatusTone, StatusIcon, status_ink, status_tint, status_border } from "./badge.fret"
+
+export component Alert(
+    title: String = "Notice",
+    description: String = "",
+    tone: StatusTone = .Info,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: 100%,
+        pad: $AppTokens.space.md,
+        gap: $AppTokens.space.sm,
+        align_y: .start,
+        radius: $AppTokens.radius.md,
+        bg: status_tint(tone),
+        border: { width: 1px, color: status_border(tone) },
+        text_style: $AppTokens.font.body,
+        color: status_ink(tone),
+        ...root,
+        role: match tone { .Danger => .alert, _ => .status },
+        a11y_label: title,
+    ) as export part root: Skin<Paint, Typography> {
+        StatusIcon(tone: tone, margin_top: 2px) as export part icon = icon
+        col(w: 1fr, gap: $AppTokens.space.xs) as export part body: Skin<Paint, Typography> {
+            text(title, font_weight: 600, selectable: false)
+                as export part title: Skin<Paint, Typography>
+            if description != "" {
+                text(description, overflow_wrap: .anywhere, selectable: true)
+                    as export part description: Skin<Paint, Typography>
+            }
+            slot
+        }
+        row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
+            slot actions
+        }
+    }
+}
