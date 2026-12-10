@@ -261,143 +261,120 @@ fn check_rejects_a_future_revision_and_fmt_preserves_it() {
 }
 
 #[test]
-fn skin_lints_use_the_controller_contract_and_keep_working_drag_editors() {
+fn typed_skins_use_the_controller_part_and_key_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     fs::write(
         &path,
         r#"@fret(1)
-style (.option:focus-visible:not(:disabled)) { opacity: 0.6; }
-style (.number:indeterminate) { opacity: 0.5; }
-export component Entry() {
-    box {
-        select {
-            button @part(trigger) { label: "Choose"; }
-            box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
+skin OptionPaint {
+    when .active && !.disabled { opacity: 0.6 }
+}
+export component Entry() wraps headless::Select {
+    col {
+        row() as part trigger { text("Choose") }
+        col() as part content {
+            text("One", item_key: "one", skin: OptionPaint) as part option
         }
-        tabs { on close(request) => emit close_tab(request.key); button @part(tab) { item-key: "one"; label: "One"; } }
-        drag_number { box @part(input); }
-        drag_number { text @part(input) { class: "number"; } }
-        drag_number { text &plain_text @part(input); }
     }
 }
-action close_tab(Value) = "close-tab"
 "#,
     )
     .unwrap();
-    let output = fret(
-        temp.path(),
-        &["check", "entry.fret", "--deny-warnings", "--format=json"],
-    );
+    let args = ["check", "entry.fret", "--deny-warnings", "--format=json"];
+    assert_success(&fret(temp.path(), &args));
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace("as part option", "as part optio")).unwrap();
+    let output = fret(temp.path(), &args);
     assert!(!output.status.success());
     let items = diagnostics(&output);
-    let codes: Vec<_> = items
-        .iter()
-        .map(|item| item["code"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        codes,
-        [
-            "W101_UNSTYLED_CONTROL_STATE",
-            "W103_CONTROL_PART_AFFORDANCE",
-        ]
-    );
-    assert_eq!(
-        items[0]["fix"],
-        "use `.option[data-active=\"true\"]:not(:disabled)`"
-    );
-    assert!(items[1]["fix"].as_str().unwrap().contains("placeholder"));
     assert!(
-        items
+        items.iter().any(|item| {
+            item["code"] == "descriptor.unknown-part" && item["edits"][0]["replacement"] == "option"
+        }),
+        "{items:?}"
+    );
+    fs::write(&path, source.replace("item_key: \"one\", ", "")).unwrap();
+    let output = fret(temp.path(), &args);
+    assert!(!output.status.success());
+    assert!(
+        diagnostics(&output)
             .iter()
-            .all(|item| item["edits"].as_array().unwrap().is_empty())
+            .any(|item| { item["message"].as_str().unwrap().contains("item_key") }),
+        "{output:?}"
     );
 }
 
 #[test]
-fn select_focus_lint_checks_styles_visible_to_the_option() {
+fn select_option_skin_is_resolved_in_the_declaring_module() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("entry.fret"),
         r#"@fret(1)
 import "./skin.fret"
-style (.option:focus-visible) { opacity: 0.3; }
-style (.option[data-active="true"]) { opacity: 0.5; }
-export component Entry() { Skin(); }
+skin OptionPaint { when .focus_visible { opacity: 0.3 } }
+export component Entry() { SelectSkin() }
 "#,
     )
     .unwrap();
     let skin = temp.path().join("skin.fret");
     let source = r#"@fret(1)
-import "./style.fret"
-style (.option:not(:focus-visible)) { opacity: 0.2; }
-export component Skin() {
-    select {
-        button @part(trigger) { label: "Choose"; }
-        box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
+export component SelectSkin() wraps headless::Select {
+    col {
+        row() as part trigger { text("Choose") }
+        col() as part content {
+            text("One", item_key: "one", skin: OptionPaint) as part option
+        }
     }
 }
 "#;
     let rules = temp.path().join("style.fret");
-    fs::write(&rules, "@fret(1)\n// shared rules\n").unwrap();
     fs::write(&skin, source).unwrap();
     let check = || fret(temp.path(), &["check", "entry.fret", "--format=json"]);
-    let focus_warnings = |output: &Output| {
-        diagnostics(output)
-            .into_iter()
-            .filter(|item| item["code"] == "W101_UNSTYLED_CONTROL_STATE")
-            .collect::<Vec<_>>()
-    };
     let output = check();
-    assert_success(&output);
+    assert!(!output.status.success());
+    let items = diagnostics(&output);
     assert!(
-        focus_warnings(&output).is_empty(),
-        "{:?}",
-        diagnostics(&output)
+        items.iter().any(|item| {
+            item["uri"] == "skin.fret"
+                && item["severity"] == "error"
+                && item["message"].as_str().unwrap().contains("OptionPaint")
+        }),
+        "{items:?}"
     );
-
     fs::write(
         &rules,
-        "@fret(1)\nexport style (.option:focus-visible) { opacity: 0.5; }\n",
+        "@fret(1)\nexport skin OptionPaint { when .active && !.disabled { opacity: 0.5 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        &skin,
+        source.replacen(
+            "@fret(1)\n",
+            "@fret(1)\nimport { OptionPaint } from \"./style.fret\"\n",
+            1,
+        ),
     )
     .unwrap();
     let output = check();
     assert_success(&output);
-    let items = focus_warnings(&output);
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["uri"], "style.fret");
-
-    let active = r#"style (.option[data-active="true"]) { opacity: 0.5; }"#;
-    fs::write(&skin, format!("{source}\n{active}\n")).unwrap();
-    let output = check();
-    assert_success(&output);
-    assert!(
-        focus_warnings(&output).is_empty(),
-        "{:?}",
-        diagnostics(&output)
-    );
+    assert!(diagnostics(&output).is_empty());
 }
 
 #[test]
-fn tree_row_rename_reports_a_write_bound_editor() {
+fn tree_row_rename_rejects_writes_through_a_read_only_extern() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     let source = r#"@fret(1)
 
-extern caption: String = "caption"
+extern readonly caption: String = "caption"
 component Row() {
-    box @part(item) {
-        text_input @part(input) {
-            value <=> caption
-        }
-    }
+    text_input(value <=> caption, a11y_label: "Object name") as export part input
 }
-export component Entry() {
-    tree_view {
-        row-template: "Row"
-        scroll_view {
-            scroll-axis: "vertical"
-            host_slot &rows @part(content) { key: "rows" }
+export component Entry() wraps headless::TreeView {
+    col(row_template: "Row") {
+        scroll_view(axis: .y, h: 120px) {
+            host_slot &rows(key: "rows") as part content
         }
     }
 }
@@ -410,11 +387,14 @@ export component Entry() {
         )
     };
     let output = check();
-    assert_success(&output);
+    assert!(!output.status.success());
     let items = diagnostics(&output);
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["code"], "W103_CONTROL_PART_AFFORDANCE");
-    assert!(items[0]["fix"].as_str().unwrap().contains("bind:value"));
+    assert!(
+        items.iter().any(|item| {
+            item["severity"] == "error" && item["message"].as_str().unwrap().contains("caption")
+        }),
+        "{items:?}"
+    );
 
     fs::write(path, source.replace("value <=> caption", "value: caption")).unwrap();
     let output = check();
@@ -613,9 +593,7 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
                     let docs = fret(&work, &["docs", tag]);
                     assert_success(&docs);
                     let docs = std::str::from_utf8(&docs.stdout).unwrap();
-                    let Some(source) = minimal_skin(docs) else {
-                        continue;
-                    };
+                    let source = minimal_skin(docs).unwrap_or_else(|| panic!("{tag}: {docs}"));
                     let skin = work.join("skin.fret");
                     fs::write(&skin, source).unwrap();
                     for args in [
@@ -654,21 +632,25 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
             });
         }
     });
-    assert!(checked.load(Ordering::Relaxed) >= fret_base::CONTROL_TAGS.len());
+    assert_eq!(checked.load(Ordering::Relaxed), tags.len());
 }
 
 #[test]
 fn unbounded_scroll_warning_is_advisory_unless_denied() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("src")).unwrap();
-    fs::write(temp.path().join("fret.toml"), r#"[package]
+    fs::write(
+        temp.path().join("fret.toml"),
+        r#"[package]
 name = "scroll_test"
 version = "1.0.0"
 role = "app"
 entry = "src/entry.fret"
 [lints]
 unbounded_scroll_viewport = "warn"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let source = "@fret(1)\nexport component Main() { col(h: .fit) { scroll_view { row } } }\n";
     fs::write(temp.path().join("src/entry.fret"), source).unwrap();
     let args = ["check", "src/entry.fret", "--format=json"];

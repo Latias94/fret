@@ -108,3 +108,29 @@ fn check_preview_and_mcp_share_the_runtime_control_catalog() {
         }
     }
 }
+
+#[test]
+fn check_and_preview_reject_a_missing_required_catalog_part() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("fret.toml"), MANIFEST).unwrap();
+    fs::write(
+        root.join("controls.fret-controls.json"),
+        TAG.descriptor("studio-host", 1, "studio-host.knob")
+            .canonical_json(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.fret"),
+        ENTRY.replace(" as export part dial: Skin<Paint>", ""),
+    )
+    .unwrap();
+
+    let (checked, diagnostics) = run(root, &["check", "src/main.fret", "--format=json"], None);
+    let (rendered, preview) = run(root, &["preview", "src/main.fret", "--format=json"], None);
+    assert!(!checked, "{diagnostics}");
+    assert!(!rendered, "{preview}");
+    assert_eq!(diagnostics, preview["diagnostics"]);
+    assert_eq!(diagnostics[0]["message"], "`knob` requires part `dial`");
+}

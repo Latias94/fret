@@ -202,13 +202,19 @@ fn cookbook_fret_blocks_compile_with_the_builtin_packages() {
         } else {
             ""
         };
-        fs::write(dir.path().join("fret.toml"), format!(r#"[package]
+        fs::write(
+            dir.path().join("fret.toml"),
+            format!(
+                r#"[package]
 name = "cookbook"
 version = "1.0.0"
 role = "app"
 entry = "{file}"
 {dependencies}
-"#)).unwrap();
+"#
+            ),
+        )
+        .unwrap();
         fs::write(dir.path().join(&file), source).unwrap();
         check(dir.path(), &file);
     }

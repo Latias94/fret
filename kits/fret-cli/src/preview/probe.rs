@@ -223,18 +223,19 @@ mod tests {
         let blueprint = parse_blueprint(
             r#"@fret(1)
 component Item(...root: Props<Layout, A11y>) wraps headless::MenuItem {
-    row &item(...root, h: 24px, a11y_label: "Item") { text("Item") }
+    row(...root, key: "menu_item", h: 24px, a11y_label: "Item") as export part entry: Skin<Paint> {
+        text("Item", selectable: false)
+    }
 }
 
 component Popup() wraps headless::Menu {
     state open: Bool = false
-    col &menu(open <=> open) @portal_host(space: .local, clip: .surface, modal: .surface) {
-        row &trigger(key: "menu_button", w: 80px, h: 24px, a11y_label: "Menu") as part trigger {
-            text("Menu")
+    col(open <=> open) {
+        row(key: "menu_button", w: 80px, h: 24px, a11y_label: "Menu") as part trigger {
+            text("Menu", selectable: false)
         }
-        col(key: "panel", w: 100px) as part content @portal(to: &menu)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
-            Item() as part entry
+        col(key: "panel", w: 100px) as part content {
+            Item() as part entry = entry
         }
     }
 }
@@ -299,7 +300,7 @@ export component Main() {
         }
         probe.settle(3).unwrap();
         assert!(probe.runtime.tree.surface_layers(root).next().is_some());
-        let item = probe.mounted.named_node("item").unwrap();
+        let item = probe.runtime.tree.find_by_key(root, "menu_item").unwrap();
         assert_eq!(probe.runtime.tree.focused(), Some(item));
         assert!(probe.focus(Some("after")).unwrap());
         probe.settle(3).unwrap();

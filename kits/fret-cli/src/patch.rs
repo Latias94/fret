@@ -785,55 +785,59 @@ mod tests {
 
     #[test]
     fn post_publish_import_drift_restores_all_written_sources() {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
-            let entry = root.join("entry.fret");
-            let editable = root.join("editable.fret");
-            let label = root.join("label.fret");
-            let entry_bytes = b"@fret(1)\nimport \"./editable.fret\"\nimport \"./label.fret\"\nexport component Main() { text(\"A\"); }\n";
-            let editable_bytes = b"@fret(1)\nstate editable: Int = 1\n";
-            fs::write(&entry, entry_bytes).unwrap();
-            fs::write(&editable, editable_bytes).unwrap();
-            fs::write(&label, b"@fret(1)\nexport component Label() { text(\"Read only\") }\n").unwrap();
-            let (files, _) = Sources::default().resolve(&entry).unwrap();
-            let uri = files.project_uri(&entry).unwrap();
-            let before = load(&mut *files.provider().unwrap(), &uri).unwrap();
-            let backing = backing_paths(&files, &before);
-            let entry_after = b"@fret(1)\nexport component Main() { text(\"B\"); }\n";
-            let editable_after = b"@fret(1)\nstate editable: Int = 2\n";
-            let writes = vec![
-                Write {
-                    path: entry.clone(),
-                    before: Some(entry_bytes.to_vec()),
-                    after: entry_after.to_vec(),
-                },
-                Write {
-                    path: editable.clone(),
-                    before: Some(editable_bytes.to_vec()),
-                    after: editable_after.to_vec(),
-                },
-            ];
-            let error = publish_checked(
-                files.pinned_root(),
-                writes,
-                || Ok(()),
-                || {
-                    assert_eq!(fs::read(&entry)?, entry_after);
-                    assert_eq!(fs::read(&editable)?, editable_after);
-                    fs::write(&label, b"@fret(1)\n// external edit\n")?;
-                    verify_read_only_sources(&files, &before, &backing, |uri| {
-                        matches!(uri, "entry.fret" | "editable.fret")
-                    })
-                },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                error.contains("stale patch baseline: unwritten source label.fret"),
-                "{error}"
-            );
-            assert!(error.contains("transaction rolled back"), "{error}");
-            assert_eq!(fs::read(entry).unwrap(), entry_bytes);
-            assert_eq!(fs::read(editable).unwrap(), editable_bytes);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let entry = root.join("entry.fret");
+        let editable = root.join("editable.fret");
+        let label = root.join("label.fret");
+        let entry_bytes = b"@fret(1)\nimport \"./editable.fret\"\nimport \"./label.fret\"\nexport component Main() { text(\"A\"); }\n";
+        let editable_bytes = b"@fret(1)\nstate editable: Int = 1\n";
+        fs::write(&entry, entry_bytes).unwrap();
+        fs::write(&editable, editable_bytes).unwrap();
+        fs::write(
+            &label,
+            b"@fret(1)\nexport component Label() { text(\"Read only\") }\n",
+        )
+        .unwrap();
+        let (files, _) = Sources::default().resolve(&entry).unwrap();
+        let uri = files.project_uri(&entry).unwrap();
+        let before = load(&mut *files.provider().unwrap(), &uri).unwrap();
+        let backing = backing_paths(&files, &before);
+        let entry_after = b"@fret(1)\nexport component Main() { text(\"B\"); }\n";
+        let editable_after = b"@fret(1)\nstate editable: Int = 2\n";
+        let writes = vec![
+            Write {
+                path: entry.clone(),
+                before: Some(entry_bytes.to_vec()),
+                after: entry_after.to_vec(),
+            },
+            Write {
+                path: editable.clone(),
+                before: Some(editable_bytes.to_vec()),
+                after: editable_after.to_vec(),
+            },
+        ];
+        let error = publish_checked(
+            files.pinned_root(),
+            writes,
+            || Ok(()),
+            || {
+                assert_eq!(fs::read(&entry)?, entry_after);
+                assert_eq!(fs::read(&editable)?, editable_after);
+                fs::write(&label, b"@fret(1)\n// external edit\n")?;
+                verify_read_only_sources(&files, &before, &backing, |uri| {
+                    matches!(uri, "entry.fret" | "editable.fret")
+                })
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("stale patch baseline: unwritten source label.fret"),
+            "{error}"
+        );
+        assert!(error.contains("transaction rolled back"), "{error}");
+        assert_eq!(fs::read(entry).unwrap(), entry_bytes);
+        assert_eq!(fs::read(editable).unwrap(), editable_bytes);
     }
 }

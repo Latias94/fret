@@ -660,7 +660,7 @@ mod authoring_schema_tests {
 
     #[test]
     fn schema_only_exposes_author_visible_tags_and_properties() {
-        let schema = ProjectSchema::new(&crate::standard_tags());
+        let schema = ProjectSchema::new(crate::catalog::ProjectCatalog::default().tags());
         for name in ["scroll-view", "text-input", "text-area", "render-slot"] {
             assert!(schema.tag(name).is_none(), "{name}");
         }

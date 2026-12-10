@@ -1,6 +1,10 @@
 //! Descriptor documentation and minimal Fret skin examples.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use fret_data::schema::{
     BindingMode, DescriptorCatalog, PartDescriptor, PayloadDescriptor, Placement,
@@ -194,7 +198,7 @@ pub enum SkinError {
 }
 
 /// Generate a syntax- and descriptor-validated skin for the descriptor's package.
-/// Required inputs become component parameters supplied by the caller.
+/// Required inputs use typed parameters with sample defaults where available.
 pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
     fret_data::schema::validate_descriptor(tag)?;
     let counts = validate_descriptor(tag)?;
@@ -232,6 +236,8 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
     };
     let mut parameters = Vec::new();
     let mut properties = Vec::new();
+    let mut input_types = BTreeSet::new();
+    let mut output = String::from("@fret(1)\n\n");
     for (index, property) in tag
         .properties
         .iter()
@@ -243,11 +249,9 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
             properties.push("key: \"control\"".into());
             continue;
         }
-        let ty = input_type(property);
         let input = format!("skin_input_{index}");
-        let (mode, operator) = if property.modes.contains(&BindingMode::Read)
-            || property.modes.contains(&BindingMode::Fixed)
-        {
+        let fixed = property.modes.contains(&BindingMode::Fixed);
+        let (mode, operator) = if property.modes.contains(&BindingMode::Read) || fixed {
             ("", ": ")
         } else if property.modes.contains(&BindingMode::Write) {
             ("inout! ", " <=> ")
@@ -256,7 +260,19 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
                 "no binding mode for `{key}`"
             )));
         };
-        parameters.push(format!("{mode}{input}: {ty}"));
+        if fixed && property.kind == "Object" {
+            properties.push(format!("{key}: {{}}"));
+            continue;
+        }
+        let ty = input_type(&property.kind, property.nullable);
+        input_types.extend(type_names(&property.kind));
+        let default = if mode.is_empty() {
+            sample_input(&property.kind, property.nullable, tag)
+                .map_or_else(String::new, |value| format!(" = {value}"))
+        } else {
+            String::new()
+        };
+        parameters.push(format!("{mode}{input}: {ty}{default}"));
         properties.push(format!("{key}{operator}{input}"));
     }
     if let Some(port) = presence_port(tag)
@@ -274,8 +290,10 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
     {
         properties.push(part_key(tag, tag, key, 0)?);
     }
-    let mut output = format!(
-        "@fret(1)\n\nexport component {component}({}) {{\n    {} &control",
+    write_input_types(&mut output, tag, input_types);
+    let _ = write!(
+        output,
+        "export component {component}({}) {{\n    {} &control",
         parameters.join(", "),
         tag.key
     );
@@ -333,14 +351,86 @@ pub(crate) fn source_type(property: &PropertyDescriptor) -> String {
     )
 }
 
-fn input_type(property: &PropertyDescriptor) -> String {
-    let kind = match property.kind.as_str() {
+fn input_type(kind: &str, nullable: bool) -> String {
+    let kind = match kind {
         "I64" => "Int",
         "U64" => "u64",
         "Scalar" | "F64" => "Number",
+        "Object" => "SkinRecord",
         kind => kind,
     };
-    format!("{kind}{}", if property.nullable { "?" } else { "" })
+    format!("{kind}{}", if nullable { "?" } else { "" })
+}
+
+fn sample_input(kind: &str, nullable: bool, tag: &TagDescriptor) -> Option<&'static str> {
+    Some(match kind {
+        _ if nullable => "null",
+        "Bool" => "false",
+        "Color" => "#0000",
+        "Int" | "I64" => "0",
+        "u64" | "U64" | "RowKey" => "0u64",
+        "Number" | "Scalar" | "F64" => "0.0",
+        "Length" | "Size" => "0dp",
+        "String" => r#""""#,
+        _ if kind.starts_with("List<") => "[]",
+        _ if kind.starts_with("Consensus<") => ".SameNull",
+        "Object" => "{}",
+        _ if tag
+            .types
+            .iter()
+            .any(|record| record.id == kind && record.codec == "record") =>
+        {
+            "{}"
+        }
+        _ => return None,
+    })
+}
+
+fn type_names(kind: &str) -> impl Iterator<Item = &str> {
+    kind.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|name| !name.is_empty())
+}
+
+fn write_input_types<'a>(
+    output: &mut String,
+    tag: &'a TagDescriptor,
+    mut names: BTreeSet<&'a str>,
+) {
+    let mut records = BTreeSet::new();
+    while let Some(record) = tag.types.iter().find(|record| {
+        record.codec == "record"
+            && names.contains(record.id.as_str())
+            && !records.contains(record.id.as_str())
+    }) {
+        records.insert(record.id.as_str());
+        for field in &record.fields {
+            names.extend(type_names(&field.kind));
+        }
+    }
+    if names.contains("Object") {
+        output.push_str("struct SkinRecord {}\n\n");
+    }
+    if names.contains("Consensus") && !records.contains("Consensus") {
+        output.push_str("enum Consensus<T> { Same(T), SameNull, Mixed, Unavailable(String) }\n\n");
+    }
+    for record in tag
+        .types
+        .iter()
+        .filter(|record| records.contains(record.id.as_str()))
+    {
+        let _ = writeln!(output, "struct {} {{", record.id);
+        for field in &record.fields {
+            let nullable = field.nullable || !field.required;
+            let name = source_key(&field.key);
+            let ty = input_type(&field.kind, nullable);
+            let _ = write!(output, "    {name}: {ty}");
+            if let Some(default) = sample_input(&field.kind, nullable, tag) {
+                let _ = write!(output, " = {default}");
+            }
+            output.push('\n');
+        }
+        output.push_str("}\n\n");
+    }
 }
 
 pub(super) fn source_key(key: &str) -> String {

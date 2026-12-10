@@ -28,6 +28,7 @@ pub enum SourceDiagnosticCode {
     UnknownComponent,
     UnknownProperty,
     UnknownPart,
+    MissingPartKey,
     UnknownPublicPart,
     UnknownEvent,
     UnknownOutput,
@@ -80,6 +81,7 @@ impl SourceDiagnosticCode {
             Self::UnknownComponent => "authoring.unknown-component",
             Self::UnknownProperty => "descriptor.unknown-property",
             Self::UnknownPart => "descriptor.unknown-part",
+            Self::MissingPartKey => "descriptor.missing-part-key",
             Self::UnknownPublicPart => "descriptor.unknown-public-part",
             Self::UnknownEvent => "descriptor.unknown-event",
             Self::UnknownOutput => "descriptor.unknown-output",
@@ -317,7 +319,7 @@ pub fn projection_diagnostics(
         return diagnostics;
     }
     diagnostics.extend(crate::lint::naming_lints(projection, documents));
-    use fret_syntax::ast::{AstNode, WrapsClause};
+    use fret_syntax::ast::{AstNode, PartSpec, WrapsClause};
     diagnostics.extend(index.parse().root().descendants().filter_map(|node| {
         let controller = WrapsClause::cast(node)?.controller()?;
         let name = controller
@@ -333,6 +335,16 @@ pub fn projection_diagnostics(
             SourceDiagnosticCode::UnknownController,
             index.span(controller.syntax().range())?,
             format!("no control catalog registration for `{name}`"),
+        ))
+    }));
+    diagnostics.extend(index.parse().root().descendants().filter_map(|node| {
+        let part = PartSpec::cast(node)?;
+        let (name, property) = super::parts::missing_part_key(&part, catalog, scope)?;
+        Some(SourceDiagnostic::new(
+            index,
+            SourceDiagnosticCode::MissingPartKey,
+            index.span(part.name()?.syntax().range())?,
+            format!("part `{name}` requires `{property}` or an explicit `key`"),
         ))
     }));
     for template in index
@@ -412,7 +424,9 @@ pub fn projection_diagnostics(
                 if index.imports().iter().any(|import| {
                     import.alias.as_deref() == Some(namespace)
                         && projection.imports.get(&import.path).is_some_and(|target| {
-                            documents.iter().any(|document| document.index.uri() == target)
+                            documents
+                                .iter()
+                                .any(|document| document.index.uri() == target)
                         })
                 }) {
                     diagnostics.push(SourceDiagnostic::new(
@@ -529,7 +543,9 @@ fn unknown_member<'a>(
     // coming from the authored primitive or component receiving the properties.
     if site.owner.starts_with("headless::")
         && matches!(site.kind, D::Property | D::Event)
-        && super::catalog::standard_catalog().get(&tag.package, &tag.key).is_some()
+        && super::catalog::standard_catalog()
+            .get(&tag.package, &tag.key)
+            .is_some()
     {
         return None;
     }
@@ -549,10 +565,7 @@ fn unknown_member<'a>(
         }
         D::Part => (
             C::UnknownPart,
-            tag.parts
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
+            tag.parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
         ),
         D::PublicPart => (
             C::UnknownPublicPart,
@@ -625,7 +638,10 @@ fn site_error(
     None
 }
 
-fn native_record_port(tag: &TagDescriptor, property: &fret_data::schema::PropertyDescriptor) -> bool {
+fn native_record_port(
+    tag: &TagDescriptor,
+    property: &fret_data::schema::PropertyDescriptor,
+) -> bool {
     property.kind == "Object"
         && super::catalog::standard_catalog().get(&tag.package, &tag.key) == Some(tag)
         && tag.ports.iter().any(|port| {

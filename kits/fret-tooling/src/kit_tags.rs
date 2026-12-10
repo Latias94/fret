@@ -32,7 +32,7 @@ pub(super) const TAGS: &[CustomTagSpec] = &[
     CustomTagSpec::new("game_resource_bar", &[])
         .with_parts(&[
             PartSpec::required("current").with_max_count(1),
-            PartSpec::required("ghost-trail").with_max_count(1),
+            PartSpec::required("ghost_trail").with_max_count(1),
             PartSpec::required("preview").with_max_count(1),
             PartSpec::required("shield").with_max_count(1),
         ])

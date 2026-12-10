@@ -287,11 +287,24 @@ pub(super) fn stress(
     let uri = files.project_uri(&path)?;
     let mut provider = files.provider()?;
     let mut evidence = ReadSet::new(&mut *provider);
-    let package = files.compile_project();
+    let package = files.compile_entry(&uri)?;
+    let prepared = package
+        .as_ref()
+        .map(|package| preview::prepare_project(&evidence, &uri, package, files.catalog()));
+    let caller = prepared
+        .as_ref()
+        .and_then(|project| project.stress_fixture(options));
+    let prepared_fixture = caller
+        .as_ref()
+        .map(|(_, _, package)| preview::prepare_project(&evidence, &uri, package, files.catalog()));
     let mut success = true;
     let mut results = Vec::new();
     for variant in StressVariant::ALL {
         let options = PreviewOptions {
+            entry: caller
+                .as_ref()
+                .map(|(_, entry, _)| entry.clone())
+                .or_else(|| options.entry.clone()),
             theme: if variant.high_contrast() {
                 PreviewTheme::HighContrast
             } else {
@@ -307,12 +320,15 @@ pub(super) fn stress(
             catalog: files.catalog().clone(),
             ..options.clone()
         };
-        let preview = if let Some(package) = &package {
-            preview::preview_project(&mut evidence, &uri, package, &options)?
+        let mut preview = if let Some(package) = prepared_fixture.as_ref().or(prepared.as_ref()) {
+            package.render(&options)?
         } else {
             preview::preview_uri(&mut evidence, &uri, &options)?
         }
         .report;
+        if let Some((entry, _, _)) = &caller {
+            preview.set_entry(entry);
+        }
         let status = if preview.has_failures() {
             success = false;
             "failed"

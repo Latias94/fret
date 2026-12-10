@@ -125,7 +125,10 @@ impl ProjectCompilation {
     }
 
     pub fn matches_entry(&self, uri: &AssetUri) -> bool {
-        if self.entry_source().is_some_and(|source| source.uri() == uri.as_str()) {
+        if self
+            .entry_source()
+            .is_some_and(|source| source.uri() == uri.as_str())
+        {
             return true;
         }
         let Some(manifest) = self.manifests.get(&self.anchor.join(&self.package)) else {
@@ -172,6 +175,46 @@ impl ProjectCompilation {
             .map(|(path, bytes)| (self.anchor.join(path), bytes.as_slice()))
     }
 
+    pub(crate) fn app_source_pair(&self, file: u32) -> Option<(&str, &str)> {
+        let entry = self.entry.as_deref()?;
+        let (source, _) = self
+            .package_files()
+            .filter(|(name, bytes)| name.ends_with(".fret") && std::str::from_utf8(bytes).is_ok())
+            .nth(file as usize)?;
+        let prefix = format!("{}/src/", self.package);
+        source.starts_with(&prefix).then_some((entry, source))
+    }
+
+    pub(crate) fn recompile_sources(&self, sources: &[(&str, String)]) -> Option<Self> {
+        let mut captured = MemoryPackageFs::new();
+        for (name, bytes) in &self.files {
+            let bytes = sources
+                .iter()
+                .find_map(|(path, text)| (*path == name).then_some(text.as_bytes()))
+                .unwrap_or(bytes);
+            captured.insert_bytes(name, bytes.to_vec());
+        }
+        let relative = |path: &Path| {
+            Some(
+                path.strip_prefix(&self.anchor)
+                    .ok()?
+                    .to_str()?
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            )
+        };
+        let fs = ProjectFiles::new(
+            |file: &Path| captured.read_bytes(&relative(file)?),
+            |dir: &Path| captured.list_dir(&relative(dir)?),
+            |_| false,
+        );
+        compile_project(&fs, &self.anchor.join(&self.package), |path| {
+            self.sources.get(path).map_or_else(
+                || path.display().to_string(),
+                |source| source.uri().to_owned(),
+            )
+        })
+    }
+
     /// Resolves an import to a source in the captured compiler inputs.
     pub fn import_target(&self, source: &Path, authored: &str) -> Option<&Source> {
         let directory = source.parent()?;
@@ -189,10 +232,14 @@ impl ProjectCompilation {
         if dependency.is_none() && manifest.mod_target.as_ref()?.target != id {
             return None;
         }
-        let (root, manifest) = if let Some(path) = dependency.and_then(|spec| spec.path.as_deref()) {
+        let (root, manifest) = if let Some(path) = dependency.and_then(|spec| spec.path.as_deref())
+        {
             self.manifests.get_key_value(&join_relative(root, path)?)?
         } else {
-            let mut candidates = self.manifests.iter().filter(|(_, manifest)| manifest.name == id);
+            let mut candidates = self
+                .manifests
+                .iter()
+                .filter(|(_, manifest)| manifest.name == id);
             let candidate = candidates.next()?;
             if candidates.next().is_some() {
                 return None;
@@ -230,7 +277,9 @@ fn join_relative(root: &Path, relative: &str) -> Option<PathBuf> {
 }
 
 fn compiler_input(path: &Path, bytes: &[u8]) -> Vec<u8> {
-    if path.file_name().is_some_and(|name| name == MANIFEST_FILENAME)
+    if path
+        .file_name()
+        .is_some_and(|name| name == MANIFEST_FILENAME)
         && let Ok(text) = std::str::from_utf8(bytes)
     {
         return compiler_manifest(text).into_owned().into_bytes();

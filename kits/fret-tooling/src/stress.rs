@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::{
     Source,
+    project::ProjectCompilation,
     project_docs::{SourceModules, host_name, name, source_span},
 };
 use types::TypeShape;
@@ -177,12 +178,55 @@ pub fn parameter_fixture(blueprint: &UiBlueprint, entry: &str) -> Option<(String
     let modules = SourceModules::new(blueprint);
     let binding = modules.resolve(modules.root(), entry)?;
     let component = ast::Component::cast(binding.node.clone())?;
+    let snapshot = blueprint.source_snapshot(binding.file)?;
+    let uri = snapshot.uri().map_or("blueprint.fret", |uri| uri.as_str());
+    let (caller, text) =
+        parameter_caller(&component, std::str::from_utf8(snapshot.bytes()).ok()?, "")?;
+    Some((caller, Source::new(uri, text)))
+}
+
+/// Recompiles a disposable App with a caller next to the selected declaration.
+pub fn project_parameter_fixture(
+    project: &ProjectCompilation,
+    entry: &str,
+) -> Option<(String, ProjectCompilation)> {
+    project.bundle.as_ref()?;
+    let modules = SourceModules::for_project(project);
+    let binding = modules.resolve(modules.root(), entry)?;
+    let component = ast::Component::cast(binding.node.clone())?;
+    let (entry_path, owner_path) = project.app_source_pair(binding.file)?;
+    let entry_source = project.entry_source()?.text();
+    let owner_source = project
+        .source_file_ids()
+        .find_map(|(id, source)| (id == binding.file).then(|| source.text()))?;
+    let (caller, source) = parameter_caller(&component, owner_source, entry_source)?;
+    let mut overlays = vec![(owner_path, source)];
+    if owner_path != entry_path {
+        let mut from = entry_path.rsplit_once('/')?.0.split('/').peekable();
+        let mut to = owner_path.split('/').peekable();
+        while from.peek().is_some() && from.peek() == to.peek() {
+            from.next();
+            to.next();
+        }
+        let parent = "../".repeat(from.count());
+        let relative = if parent.is_empty() { "./" } else { &parent };
+        let import = format!("{relative}{}", to.collect::<Vec<_>>().join("/"));
+        overlays.push((
+            entry_path,
+            format!("{entry_source}\nexport {{ {caller} }} from {import:?}\n"),
+        ));
+    }
+    Some((caller, project.recompile_sources(&overlays)?))
+}
+
+fn parameter_caller(
+    component: &ast::Component,
+    text: &str,
+    entry_text: &str,
+) -> Option<(String, String)> {
     if component.type_params().is_some() {
         return None;
     }
-    let snapshot = blueprint.source_snapshot(binding.file)?;
-    let uri = snapshot.uri().map_or("blueprint.fret", |uri| uri.as_str());
-    let mut text = std::str::from_utf8(snapshot.bytes()).ok()?.to_owned();
     let (caller, prefix) = (0..)
         .map(|index| {
             (
@@ -190,7 +234,12 @@ pub fn parameter_fixture(blueprint: &UiBlueprint, entry: &str) -> Option<(String
                 format!("fret_stress_fixture{index}"),
             )
         })
-        .find(|(caller, prefix)| !text.contains(caller) && !text.contains(prefix))?;
+        .find(|(caller, prefix)| {
+            [text, entry_text]
+                .iter()
+                .all(|source| !source.contains(caller) && !source.contains(prefix))
+        })?;
+    let mut text = text.to_owned();
     let mut actuals = Vec::new();
     for param in component.parameters()?.parameters().filter(required_input) {
         let key = param.name().map(name)?;
@@ -217,7 +266,7 @@ pub fn parameter_fixture(blueprint: &UiBlueprint, entry: &str) -> Option<(String
         actuals.join(", ")
     )
     .ok()?;
-    Some((caller, Source::new(uri, text)))
+    Some((caller, text))
 }
 
 fn required_input(param: &ast::Param) -> bool {
@@ -231,8 +280,35 @@ pub fn synthesize(
     entry: &str,
     variant: StressVariant,
 ) -> Result<StressFixture, BlueprintError> {
-    let documents = compiled.documents();
-    let modules = SourceModules::new(documents);
+    synthesize_modules(
+        compiled,
+        &SourceModules::new(compiled.documents()),
+        entry,
+        variant,
+    )
+}
+
+/// Resolves types and declarations through the project's package facades.
+pub fn synthesize_project(
+    compiled: &CompiledModule,
+    project: &ProjectCompilation,
+    entry: &str,
+    variant: StressVariant,
+) -> Result<StressFixture, BlueprintError> {
+    synthesize_modules(
+        compiled,
+        &SourceModules::for_project(project),
+        entry,
+        variant,
+    )
+}
+
+fn synthesize_modules(
+    compiled: &CompiledModule,
+    modules: &SourceModules,
+    entry: &str,
+    variant: StressVariant,
+) -> Result<StressFixture, BlueprintError> {
     let components = modules.reachable_components(entry);
     let Some((_, root)) = components.first() else {
         return Err(BlueprintError::new(
@@ -279,7 +355,7 @@ pub fn synthesize(
                     continue;
                 };
                 let host = host_name(external.host_name(), &symbol);
-                let mut shape = TypeShape::from_source(&modules, file, ty);
+                let mut shape = TypeShape::from_source(modules, file, ty);
                 let secret = if let Some(&id) = public_types.get(host.as_str()) {
                     shape.link_public(compiled, id);
                     false
@@ -329,7 +405,7 @@ pub fn synthesize(
             if let Some(state) = local_states.get(&symbol) {
                 let label = format!("{owner}::{symbol}");
                 if let Some(value) =
-                    sample_state(&modules, &mut synth, *file, state, &label, &symbol)
+                    sample_state(modules, &mut synth, *file, state, &label, &symbol)
                 {
                     fixture.states.push(StateFixture {
                         owner: Some(span),
@@ -361,7 +437,7 @@ pub fn synthesize(
             synth.limit(&symbol, "entry state shadows the module state name");
             continue;
         }
-        if let Some(value) = sample_state(&modules, &mut synth, *file, state, &symbol, &symbol) {
+        if let Some(value) = sample_state(modules, &mut synth, *file, state, &symbol, &symbol) {
             fixture.states.push(StateFixture {
                 owner: None,
                 label: symbol.clone(),

@@ -351,6 +351,7 @@ struct Layer {
     uri: AssetUri,
     scope: usize,
     name: String,
+    alias: Option<String>,
     theme: Option<Theme>,
     fields: BTreeMap<String, Field>,
     metadata: Option<BlockMetadata>,
@@ -371,6 +372,7 @@ pub(super) struct Interchange {
     scopes: Vec<Scope>,
     layers: Vec<Layer>,
     visits: BTreeMap<(AssetUri, String), usize>,
+    schema_namespaces: BTreeMap<usize, String>,
 }
 
 impl Interchange {
@@ -380,7 +382,38 @@ impl Interchange {
     ) -> Result<Self, Error> {
         let mut graph = Self::default();
         graph.load_scope(root, "", modules)?;
+        graph.disambiguate_schemas();
         Ok(graph)
+    }
+
+    fn disambiguate_schemas(&mut self) {
+        let mut paths = BTreeMap::new();
+        let mut overlapping = BTreeSet::new();
+        for (id, layer) in self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| layer.theme.is_none() && !mode_schema(&layer.name))
+        {
+            let namespace = &self.scopes[layer.scope].namespace;
+            for path in layer.fields.keys() {
+                if let Some(previous) = paths.insert(qualify(namespace, path), id) {
+                    overlapping.extend([id, previous]);
+                }
+            }
+        }
+        for id in overlapping {
+            let layer = &self.layers[id];
+            let namespace = &self.scopes[layer.scope].namespace;
+            let alias = layer.alias.as_deref().unwrap_or(&layer.name);
+            self.schema_namespaces.insert(id, qualify(namespace, alias));
+        }
+    }
+
+    fn schema_namespace(&self, id: usize) -> &str {
+        self.schema_namespaces
+            .get(&id)
+            .unwrap_or(&self.scopes[self.layers[id].scope].namespace)
     }
 
     fn load_scope(
@@ -411,7 +444,9 @@ impl Interchange {
                 let id = self.add_layer(&tokens, uri, scope, &name, None)?;
                 self.bind(scope, name, id, exported)?;
                 if let Some(alias) = tokens.alias() {
-                    self.bind(scope, name_text(&alias), id, exported)?;
+                    let alias = name_text(&alias);
+                    self.bind(scope, alias.clone(), id, exported)?;
+                    self.layers[id].alias = Some(alias);
                 }
                 continue;
             }
@@ -516,6 +551,7 @@ impl Interchange {
             uri: uri.clone(),
             scope,
             name: name.to_owned(),
+            alias: None,
             theme,
             fields,
             metadata,
@@ -552,6 +588,11 @@ impl Interchange {
     }
 
     fn theme_chain(&self, name: &str) -> Result<(usize, Vec<usize>), Error> {
+        if let Some(&id) = self.scopes[0].names.get(name)
+            && self.layers[id].theme.is_some()
+        {
+            return self.theme_chain_from(id, name);
+        }
         let mut matches = self
             .layers
             .iter()
@@ -776,7 +817,7 @@ impl Interchange {
         schema: usize,
         id: usize,
     ) -> Result<(), Error> {
-        let scope = &self.scopes[self.layers[schema].scope].namespace;
+        let scope = self.schema_namespace(schema);
         let layer = &self.layers[id];
         if let Some(metadata) = &layer.metadata {
             for (path, properties) in &metadata.groups {
@@ -817,7 +858,7 @@ impl Interchange {
         let base = &self.layers[schema];
         let layer = &self.layers[id];
         let field = &layer.fields[local];
-        let scope = &self.scopes[base.scope].namespace;
+        let scope = self.schema_namespace(schema);
         let ty = base.fields[local].ty.as_deref().unwrap_or_default();
         let metadata = layer.metadata.as_ref().or(base.metadata.as_ref());
         let empty = TokenMetadata::default();
@@ -904,10 +945,7 @@ impl Interchange {
         query: &ast::Query,
     ) -> Result<String, Error> {
         let (id, tail) = self.reference_target(scope, path, query)?;
-        Ok(qualify(
-            &self.scopes[self.layers[id].scope].namespace,
-            &tail,
-        ))
+        Ok(qualify(self.schema_namespace(id), &tail))
     }
 
     fn reference_target(
@@ -1066,17 +1104,25 @@ fn read_literal(
             };
             (Kind::Color, color)
         }
-        "Length" => (
-            Kind::Dimension,
-            quantity(raw, &["px", "rem"])
-                .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?,
-        ),
+        "Length" => {
+            let logical = raw.strip_suffix("dp").map(|number| format!("{number}px"));
+            (
+                Kind::Dimension,
+                quantity(logical.as_deref().unwrap_or(raw), &["px", "rem"])
+                    .ok_or_else(|| invalid(path, "dimension unit must be dp, px or rem"))?,
+            )
+        }
         "Duration" => (
             Kind::Duration,
             quantity(raw, &["ms", "s"])
                 .ok_or_else(|| invalid(path, "duration unit must be ms or s"))?,
         ),
-        "Int" | "Number" => {
+        "Int" | "u64" | "Number" | "Ratio" | "RatioScale" => {
+            let raw = match ty {
+                "RatioScale" => raw.strip_suffix('x').ok_or_else(invalid_value)?,
+                "u64" => raw.strip_suffix("u64").unwrap_or(raw),
+                _ => raw,
+            };
             let number = read_number(raw).ok_or_else(invalid_value)?;
             if expected == Some(Kind::FontWeight) {
                 let value = match original {
@@ -1106,6 +1152,14 @@ fn read_literal(
                 _ => (Kind::String, Value::from(text)),
             }
         }
+        "SurfaceClip" if matches!(expr, ast::Expr::DotEnum(_)) => (Kind::String, Value::from(raw)),
+        "TextStyle" if matches!(expr, ast::Expr::Record(_)) => {
+            (Kind::String, Value::from(format!("{ty} {raw}")))
+        }
+        ty if ty.starts_with("AssetRef<") && ty.ends_with('>') => (
+            Kind::String,
+            Value::from(literal_string(expr).ok_or_else(invalid_value)?),
+        ),
         _ => return Err(invalid_value()),
     };
     if expected.is_some_and(|expected| expected != kind) {

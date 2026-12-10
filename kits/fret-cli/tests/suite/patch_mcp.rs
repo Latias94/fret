@@ -192,10 +192,14 @@ fn patch_pins_import_revisions_and_commits_localized_source_only() {
 fn patch_rejects_remapped_imports_and_keeps_mock_data_out_of_source() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let entry = root.join("entry.fret");
+    fs::create_dir(root.join("src")).unwrap();
+    let entry = root.join("src/entry.fret");
+    let manifest = root.join("fret.toml");
+    let app = "[package]\nname = 'demo'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/entry.fret'\n[dependencies]\n'@demo/skin' = { path = 'skin-a' }\n";
+    fs::write(&manifest, app).unwrap();
     let source = r#"@fret(1)
 
-import "@demo/skin/index.fret"
+import { Screen } from "@demo/skin"
 extern readonly greeting: String = "greeting"
 state name: String = "Old"
 export component Entry() {
@@ -205,29 +209,41 @@ export component Entry() {
     fs::write(&entry, source).unwrap();
     fs::write(root.join("mock.json"), r#"{"greeting":"Fixture"}"#).unwrap();
     for directory in ["skin-a", "skin-b"] {
-        fs::create_dir(root.join(directory)).unwrap();
-        fs::write(root.join(directory).join("index.fret"), SKIN).unwrap();
+        fs::create_dir_all(root.join(directory).join("src")).unwrap();
+        fs::write(
+            root.join(directory).join("fret.toml"),
+            "[package]\nname = '@demo/skin'\nversion = '1.0.0'\nrole = 'library'\n[exports]\n'.' = 'src/index.fret'\n",
+        )
+        .unwrap();
+        fs::write(root.join(directory).join("src/index.fret"), SKIN).unwrap();
     }
-    let baseline = cli_baseline(
+    let baseline = output_json(&command(
         root,
-        &["--package", "@demo/skin=skin-a", "--data", "mock.json"],
-    );
+        &[
+            "patch",
+            "src/entry.fret",
+            "--format=json",
+            "--data",
+            "mock.json",
+        ],
+        &[],
+    ))["baseline"]
+        .clone();
     let batch = serde_json::to_vec(&batch(
         &baseline,
-        state_op("entry.fret", "name", "Old", "New"),
+        state_op("src/entry.fret", "name", "Old", "New"),
     ))
     .unwrap();
     let common = [
         "patch",
-        "entry.fret",
+        "src/entry.fret",
         "--ops",
         "-",
         "--format=json",
         "--data",
         "mock.json",
-        "--package",
     ];
-    let preview = [common.as_slice(), &["@demo/skin=skin-a", "--sandbox"]].concat();
+    let preview = [common.as_slice(), &["--sandbox"]].concat();
     let report = output_json(&command(root, &preview, &batch));
     assert!(
         report["preview"]["semantics"]
@@ -243,14 +259,15 @@ export component Entry() {
         "--writable",
         entry.to_str().unwrap(),
     ];
-    let remapped = [common.as_slice(), &["@demo/skin=skin-b"], &commit].concat();
-    let stale = command(root, &remapped, &batch);
+    let commit = [common.as_slice(), &commit].concat();
+    fs::write(&manifest, app.replace("skin-a", "skin-b")).unwrap();
+    let stale = command(root, &commit, &batch);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("stale patch baseline"));
     assert_eq!(fs::read_to_string(&entry).unwrap(), source);
-    let pinned = [common.as_slice(), &["@demo/skin=skin-a"], &commit].concat();
+    fs::write(&manifest, app).unwrap();
     assert_eq!(
-        output_json(&command(root, &pinned, &batch))["status"],
+        output_json(&command(root, &commit, &batch))["status"],
         "committed"
     );
     assert_eq!(
@@ -260,14 +277,13 @@ export component Entry() {
 }
 
 #[test]
-fn patch_rejects_edits_to_one_disk_file_loaded_under_two_uris() {
+fn patch_rejects_one_package_loaded_under_two_identities() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let entry = r#"@fret(1)
 
-import "@demo/a/skin.fret" as a
-import "@demo/b/skin.fret" as b
-state name: String = "Old"
+import "@demo/a" as a
+import "@demo/b" as b
 export component Entry() {
     box {
         a::Screen()
@@ -275,52 +291,34 @@ export component Entry() {
     }
 }
 "#;
-    let skin = "@fret(1)\n\nstate caption: String = \"Original\"\nexport component Screen() {\n    text {\n        value: caption\n    }\n}\n";
-    fs::create_dir(root.join("skin")).unwrap();
-    fs::write(root.join("skin/skin.fret"), skin).unwrap();
-    fs::write(root.join("entry.fret"), entry).unwrap();
-    let common = [
-        "patch",
-        "entry.fret",
-        "--ops",
-        "-",
-        "--format=json",
-        "--package",
-        "@demo/a=skin",
-        "--package",
-        "@demo/b=skin",
-    ];
-    let baseline = cli_baseline(
+    let skin = "@fret(1)\nstate caption: String = \"Original\"\nexport component Screen() { text(caption) }\n";
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("skin/src")).unwrap();
+    fs::write(
+        root.join("fret.toml"),
+        "[package]\nname = 'demo'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/entry.fret'\n[dependencies]\n'@demo/a' = { path = 'skin' }\n'@demo/b' = { path = 'skin' }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("skin/fret.toml"),
+        "[package]\nname = '@demo/a'\nversion = '1.0.0'\nrole = 'library'\n[exports]\n'.' = 'src/skin.fret'\n",
+    )
+    .unwrap();
+    let path = root.join("skin/src/skin.fret");
+    fs::write(&path, skin).unwrap();
+    fs::write(root.join("src/entry.fret"), entry).unwrap();
+    let output = command(
         root,
-        &["--package", "@demo/a=skin", "--package", "@demo/b=skin"],
+        &["patch", "src/entry.fret", "--format=json", "--sandbox"],
+        &[],
     );
-    let operation = state_op("@demo/a/skin.fret", "caption", "Original", "Changed");
-    let batch = serde_json::to_vec(&batch(&baseline, operation)).unwrap();
-    let writable = [common.as_slice(), &["--writable", "skin/skin.fret"]].concat();
-    for mode in [
-        &["--sandbox"][..],
-        &[
-            "--commit",
-            "--baseline",
-            baseline.as_str().unwrap(),
-            "--approval",
-            "unapproved",
-        ][..],
-    ] {
-        let output = command(root, &[writable.as_slice(), mode].concat(), &batch);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{output:?}");
-        assert!(
-            error.contains("alias")
-                && error.contains("@demo/a/skin.fret")
-                && error.contains("@demo/b/skin.fret"),
-            "{error}"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("skin/skin.fret")).unwrap(),
-            skin
-        );
-    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        error.contains("@demo/a") && error.contains("@demo/b"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), skin);
 }
 
 fn tool(id: u64, name: &str, args: Value) -> Value {

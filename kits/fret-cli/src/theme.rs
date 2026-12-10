@@ -331,8 +331,10 @@ export component BrandButton() {
 }
 
 export component BrandToggle(inout checked: Bool = false) wraps headless::Toggle {
-    row(skin: BrandControl, value <=>? checked, a11y_label: "Keep enabled", align_y: .center) as export part trigger: Skin<Paint, Typography> {
-        text("Keep enabled", hit: .none)
+    col(w: .fit, value <=>? checked) {
+        row(skin: BrandControl, a11y_label: "Keep enabled", align_y: .center) as export part trigger: Skin<Paint, Typography> {
+            text("Keep enabled", hit: .none)
+        }
     }
 }
 "#;

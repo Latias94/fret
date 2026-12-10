@@ -294,6 +294,10 @@ impl PreviewReport {
         })
     }
 
+    pub(super) fn set_entry(&mut self, entry: &str) {
+        self.entry = Some(entry.to_owned());
+    }
+
     pub(super) fn has_failures(&self) -> bool {
         self.oracle.failed()
             || self.phases.cannot_preview()
@@ -688,12 +692,23 @@ pub(super) fn preview_project(
 /// Retains the checked mount adapter when presenting a project in multiple fixtures.
 pub(super) struct PreparedProject<'a> {
     uri: &'a AssetUri,
+    project: &'a ProjectCompilation,
     pub(super) compiled: Option<Arc<CompiledModule>>,
     pub(super) bundle: Option<&'a FretBundle>,
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
 impl PreparedProject<'_> {
+    pub(super) fn stress_fixture(
+        &self,
+        options: &PreviewOptions,
+    ) -> Option<(String, String, ProjectCompilation)> {
+        let compiled = self.compiled.as_deref()?;
+        let entry = requested_entry(compiled.documents(), options).ok()?;
+        let (caller, project) = stress::project_parameter_fixture(self.project, entry)?;
+        Some((entry.to_owned(), caller, project))
+    }
+
     pub(super) fn render(&self, options: &PreviewOptions) -> CliResult<PreviewResult> {
         if let Some(compiled) = &self.compiled {
             preview_checked(
@@ -701,6 +716,7 @@ impl PreparedProject<'_> {
                 Candidate::Project {
                     blueprint: compiled.documents(),
                     bundle: self.bundle,
+                    project: Some(self.project),
                 },
                 Some(compiled),
                 self.diagnostics.clone(),
@@ -733,6 +749,7 @@ pub(super) fn prepare_project<'a>(
     });
     PreparedProject {
         uri,
+        project,
         compiled,
         bundle: project.bundle.as_ref(),
         diagnostics,
@@ -828,6 +845,7 @@ enum Candidate<'a> {
     Project {
         blueprint: &'a UiBlueprint,
         bundle: Option<&'a FretBundle>,
+        project: Option<&'a ProjectCompilation>,
     },
     Draft {
         draft: &'a BlueprintDraft,
@@ -1011,6 +1029,7 @@ pub(super) fn skin_entry(
         &Candidate::Project {
             blueprint: compiled.documents(),
             bundle,
+            project: None,
         },
         compiled,
         &manifest,
@@ -1104,13 +1123,22 @@ fn render_entry(
         .expect("the entry has been validated");
     let tags = compiled.custom_tags();
     let stress = match options.stress_variant {
-        Some(variant) => match stress::synthesize(compiled, entry, variant) {
-            Ok(fixture) => Some(fixture),
-            Err(error) => {
-                report.blueprint_error(Phase::Mount, &error, tags);
-                return Ok(None);
+        Some(variant) => {
+            let fixture = match candidate {
+                Candidate::Project {
+                    project: Some(project),
+                    ..
+                } => stress::synthesize_project(compiled, project, entry, variant),
+                _ => stress::synthesize(compiled, entry, variant),
+            };
+            match fixture {
+                Ok(fixture) => Some(fixture),
+                Err(error) => {
+                    report.blueprint_error(Phase::Mount, &error, tags);
+                    return Ok(None);
+                }
             }
-        },
+        }
         None => None,
     };
     let mut mock = stress
@@ -1864,13 +1892,18 @@ export component Main() {
             "{denied:#?}"
         );
         assert_eq!(denied.report.phases.mount, Status::Failed, "{denied:#?}");
-        assert!(denied.report.issues.iter().any(|issue| {
-            issue.kind == "draft_validation"
-                && issue.message.contains("cannot enforce a blueprint sandbox policy")
-        }), "{denied:#?}");
+        assert!(
+            denied.report.issues.iter().any(|issue| {
+                issue.kind == "draft_validation"
+                    && issue
+                        .message
+                        .contains("path `host.caption` is not accessible")
+            }),
+            "{denied:#?}"
+        );
         assert!(denied.png.is_none());
         policy.allow_read("host.caption");
-        let unsupported = preview_draft(
+        let permitted = preview_draft(
             &mut assets,
             &uri,
             &draft,
@@ -1880,15 +1913,11 @@ export component Main() {
         )
         .unwrap();
         assert_eq!(
-            unsupported.report.phases.mount,
-            Status::Failed,
-            "{unsupported:#?}"
+            permitted.report.phases.mount,
+            Status::Passed,
+            "{permitted:#?}"
         );
-        assert!(unsupported.report.issues.iter().any(|issue| {
-            issue.kind == "draft_validation"
-                && issue.message.contains("cannot enforce a blueprint sandbox policy")
-        }), "{unsupported:#?}");
-        assert!(unsupported.png.is_none());
+        assert!(permitted.png.is_some());
         let allowed = preview_draft(
             &mut assets,
             &uri,

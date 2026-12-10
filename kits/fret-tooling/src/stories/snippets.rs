@@ -70,9 +70,10 @@ impl Story<'_> {
             .or_else(|| story_namespace(&self.uri))
             .and_then(|namespace| {
                 let (scope, _) = self.uri.package_id()?.rsplit_once('/')?;
-                modules.files().filter_map(|file| modules.uri(file)?.package_id()).find(|package| {
-                    package.rsplit_once('/') == Some((scope, namespace))
-                })
+                modules
+                    .files()
+                    .filter_map(|file| modules.uri(file)?.package_id())
+                    .find(|package| package.rsplit_once('/') == Some((scope, namespace)))
             });
         let matches = |file, reference: &str| {
             let (qualifier, spelling) = symbol_parts(reference);
@@ -100,7 +101,8 @@ impl Story<'_> {
             .reachable_components(STORY_ENTRY)
             .into_iter()
             .find_map(|(file, component)| {
-                node_uses(&component).any(|reference| matches(file, &reference))
+                node_uses(&component)
+                    .any(|reference| matches(file, &reference))
                     .then(|| (file, node_range(component.syntax())))
             })
     }

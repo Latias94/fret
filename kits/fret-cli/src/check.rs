@@ -221,28 +221,47 @@ fn inspect_package(
             policy,
         ));
     }
-    if (schema.is_some() || entry.is_some() || policy.is_some())
-        && !diagnostics
-            .iter()
-            .any(|item| item.severity == Severity::Error)
-        && let Some(blueprint) = package.blueprint()?
+    if !diagnostics
+        .iter()
+        .any(|item| item.severity == Severity::Error)
     {
-        let compiled = blueprint.clone().compile(catalog.tags())?;
-        let manifest =
-            entry.map_or_else(|| compiled.manifest_all(), |name| compiled.manifest(name));
-        match manifest {
-            Ok(manifest) => {
-                if let Some(schema) = &mut schema {
-                    schema.add(&blueprint, &manifest);
+        let needs_manifest = schema.is_some() || entry.is_some() || policy.is_some();
+        let result = package.blueprint().and_then(|blueprint| {
+            blueprint
+                .map(|blueprint| {
+                    let compiled = blueprint.compile(catalog.tags())?;
+                    let manifest = needs_manifest
+                        .then(|| {
+                            entry.map_or_else(
+                                || compiled.manifest_all(),
+                                |name| compiled.manifest(name),
+                            )
+                        })
+                        .transpose()?;
+                    Ok((compiled, manifest))
+                })
+                .transpose()
+        });
+        match result {
+            Ok(Some((compiled, manifest))) => {
+                if let (Some(schema), Some(manifest)) = (&mut schema, manifest) {
+                    schema.add(compiled.documents(), &manifest);
                 }
             }
-            Err(error) => diagnostics.extend(check_error(&error, "fret.toml", catalog.tags())),
-        }
-    } else if !diagnostics.iter().any(|item| item.severity == Severity::Error)
-        && let Some(schema) = &mut schema
-    {
-        for source in package.sources.values() {
-            schema.add_source(source.uri(), source.text())?;
+            Ok(None) => {
+                if let Some(schema) = &mut schema {
+                    for source in package.sources.values() {
+                        schema.add_source(source.uri(), source.text())?;
+                    }
+                }
+            }
+            Err(error) => {
+                let uri = package
+                    .source_file_ids()
+                    .find_map(|(id, source)| (id == error.span.file_id).then(|| source.uri()))
+                    .unwrap_or("fret.toml");
+                diagnostics.extend(check_error(&error, uri, catalog.tags()));
+            }
         }
     }
     sort_diagnostics(&mut diagnostics);
@@ -257,7 +276,11 @@ pub(super) fn project_diagnostics(
     roots: &PackageRoots,
     catalog: &ProjectCatalog,
 ) -> Vec<Diagnostic> {
-    let paths: BTreeMap<_, _> = package.sources.iter().map(|(path, source)| (source.uri(), path)).collect();
+    let paths: BTreeMap<_, _> = package
+        .sources
+        .iter()
+        .map(|(path, source)| (source.uri(), path))
+        .collect();
     let mut diagnostics = inspect_sources(
         package
             .sources
@@ -486,7 +509,12 @@ impl CheckAssets<'_> {
                 AssetStatus::Ready { bytes, .. } => Some((uri.as_str(), bytes.as_ref())),
                 _ => None,
             });
-        inspect_sources(sources, self.package_roots(), self.catalog.descriptors(), |_, _| None)
+        inspect_sources(
+            sources,
+            self.package_roots(),
+            self.catalog.descriptors(),
+            |_, _| None,
+        )
     }
 
     fn recover(&mut self, error: &BlueprintError, uri: &AssetUri) -> Vec<Diagnostic> {

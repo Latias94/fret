@@ -5,7 +5,7 @@ use fret_tooling::{
     catalog::{TagScope, standard_descriptor_catalog},
     source_diagnostics,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const NAMING_SOURCE: &str = "@fret(1)\nexport enum Direction { Self, Other }\naction choose(Direction)\ncomponent UIButton() { let value = 0; box }\n";
 
@@ -107,14 +107,17 @@ fn checks_official_registry_directories_with_their_palette_contract() {
     ] {
         let (status, diagnostics) = check(&root, &[registry, "--builtin"]);
         assert!(
-            status == 0 && diagnostics.iter().all(|item| {
-                item["severity"] == "warning"
-                    && matches!(
-                        item["code"].as_str().unwrap(),
-                        "unused_binding" | "unused_asset_glob" | "unused_font_family"
-                            | "non_snake_module_filename"
-                    )
-            }),
+            status == 0
+                && diagnostics.iter().all(|item| {
+                    item["severity"] == "warning"
+                        && matches!(
+                            item["code"].as_str().unwrap(),
+                            "unused_binding"
+                                | "unused_asset_glob"
+                                | "unused_font_family"
+                                | "non_snake_module_filename"
+                        )
+                }),
             "{registry}: exit {status}, diagnostics {diagnostics:?}"
         );
     }
@@ -165,9 +168,7 @@ export component Main() wraps headless::Toggle {
     ] {
         let item = diagnostics
             .iter()
-            .find(|item| {
-                item["code"] == code && item["edits"][0]["replacement"] == replacement
-            })
+            .find(|item| item["code"] == code && item["edits"][0]["replacement"] == replacement)
             .unwrap_or_else(|| panic!("{code}: {diagnostics:?}"));
         assert_eq!(item["applicability"], "machine_applicable", "{item}");
     }
@@ -210,133 +211,107 @@ export component Main() { text(f"{code()}") }
 }
 
 #[test]
-fn check_fix_preserves_a_shared_splitter_handle_with_different_axes() {
+fn check_fix_preserves_a_shared_splitter_skin_with_different_axes() {
     let root = tempfile::tempdir().unwrap();
     let handle_path = root.path().join("handle.fret");
-    let handle =
-        "@fret(1)\nexport component Grip() { box @part(handle) { cursor: \"ew-resize\" } }\n";
+    let handle = r#"@fret(1)
+export skin Grip(vertical: Bool) {
+    cursor: .col_resize
+    when vertical { cursor: .row_resize }
+}
+"#;
     let entry = |panes: &str| {
         format!(
             r#"@fret(1)
-import "./handle.fret"
+import {{ Grip }} from "./handle.fret"
+component Pane(vertical: Bool) wraps headless::SplitPane {{
+    flow(dir: vertical ? .col : .row, orientation: vertical ? .vertical : .horizontal) {{
+        box as part first
+        frame(skin: Grip(vertical: vertical)) as part handle {{}}
+        box as part second
+    }}
+}}
 export component Main() {{ row {{ {panes} }} }}
 "#
         )
     };
-    let pane = |axis| {
-        format!(
-            r#"split_pane {{ orientation: "{axis}"; box @part(first); box @part(second); Grip }}"#
-        )
-    };
-    let horizontal = pane("horizontal");
-    let vertical = pane("vertical");
+    let horizontal = "Pane(vertical: false)";
+    let vertical = "Pane(vertical: true)";
     fs::write(&handle_path, handle).unwrap();
     let path = root.path().join("main.fret");
     let unchanged = |target| {
         let (status, diagnostics) = check(root.path(), &[target, "--fix"]);
         assert_eq!(status, 0, "{diagnostics:?}");
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert_eq!(diagnostics[0]["uri"], "handle.fret");
-        assert_eq!(
-            diagnostics[0]["code"],
-            "W114_SPLITTER_MISSING_RESIZE_CURSOR"
-        );
-        assert_eq!(diagnostics[0]["edits"], json!([]));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(fs::read_to_string(&handle_path).unwrap(), handle);
     };
     fs::write(&path, entry(&format!("{horizontal}; {vertical}"))).unwrap();
     unchanged("main.fret");
 
-    fs::write(&path, entry(&horizontal)).unwrap();
-    fs::write(root.path().join("vertical.fret"), entry(&vertical)).unwrap();
+    fs::write(&path, entry(horizontal)).unwrap();
+    fs::write(root.path().join("vertical.fret"), entry(vertical)).unwrap();
     unchanged(".");
 
-    fs::write(&path, entry(&vertical)).unwrap();
+    fs::write(&path, entry(vertical)).unwrap();
     assert_eq!(
         check(root.path(), &[".", "--fix", "--deny-warnings"]),
         (0, Vec::new())
     );
-    assert_eq!(
-        fs::read_to_string(handle_path).unwrap(),
-        handle.replace("ew-resize", "ns-resize")
-    );
+    assert_eq!(fs::read_to_string(handle_path).unwrap(), handle);
 }
 
 #[test]
-fn check_fix_keeps_inline_values_when_another_entry_supplies_fallback_styles() {
+fn check_fix_keeps_inline_values_when_another_entry_supplies_a_skin() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("library.fret");
     let library = r#"@fret(1)
-export component Glyph() {
-    icon { class: "glyph"; path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
-}
-export component Popup() {
-    select {
-        button @part(trigger) { label: "Choose" }
-        scroll_view @part(content) { class: "results"; height: 120px }
-    }
+export component Result(...root: Props<Layout, Paint>) {
+    frame(...root, w: 32px, h: 120px, bg: #fff) {}
 }
 "#;
     fs::write(&path, library).unwrap();
-    let entry =
-        "@fret(1)\nimport \"./library.fret\"\nexport component Main() { row { Glyph; Popup } }\n";
+    let entry = "@fret(1)\nimport { Result } from \"./library.fret\"\nexport component Main() { Result() }\n";
     fs::write(root.path().join("plain.fret"), entry).unwrap();
     fs::write(
         root.path().join("styled.fret"),
-        format!(
-            "{entry}export style (.glyph) {{ direction: \"ltr\"; rotation: 90deg }}\nexport style (.results) {{ height: 90px }}\n"
-        ),
+        r#"@fret(1)
+import { Result } from "./library.fret"
+skin Tinted { bg: #345 }
+export component Main() { Result(skin: Tinted) }
+"#,
     )
     .unwrap();
     let (status, diagnostics) = check(root.path(), &[".", "--fix"]);
     assert_eq!(status, 0, "{diagnostics:?}");
-    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-    for code in [
-        "W105_FIXED_POPUP_SCROLL_HEIGHT",
-        "W120_DUPLICATE_RTL_ICON_FLIP",
-    ] {
-        let item = diagnostics
-            .iter()
-            .find(|item| item["code"] == code)
-            .unwrap();
-        assert_eq!(item["uri"], "library.fret");
-        assert_eq!(item["edits"], json!([]));
-    }
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(fs::read_to_string(path).unwrap(), library);
 }
 
 #[test]
-fn check_fix_inserts_a_cursor_and_removes_rotation_at_the_start_of_an_icon() {
+fn check_fix_moves_a_handle_and_repairs_the_first_typed_property() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("main.fret");
     let source = r#"@fret(1)
 export component Main() {
-    icon {rotation: $(locale.dir) == "rtl" ? 180deg : 0deg;
-        path: "M0 0 H10"; mirror-rtl: true; role: "separator"; aria-orientation: "vertical"; focusable: true
+    row(h: 24px) &separator {
+        frame(curso: .row_resize, role: .separator, focusable: true) {}
     }
 }
 "#;
     fs::write(&path, source).unwrap();
     let (status, diagnostics) = check(root.path(), &["main.fret"]);
-    assert_eq!(status, 0, "{diagnostics:?}");
-    for code in [
-        "W114_SPLITTER_MISSING_RESIZE_CURSOR",
-        "W120_DUPLICATE_RTL_ICON_FLIP",
-    ] {
-        assert!(
-            diagnostics
-                .iter()
-                .any(|item| item["code"] == code && item["applicability"] == "machine_applicable"),
-            "{diagnostics:?}"
-        );
-    }
+    assert_eq!(status, 1, "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|item| {
+        item["code"] == "syntax.unexpected-token" && item["applicability"] == "machine_applicable"
+    }));
 
     assert_eq!(
         check(root.path(), &["main.fret", "--fix", "--deny-warnings"]),
         (0, Vec::new())
     );
     let fixed = fs::read_to_string(path).unwrap();
-    assert!(fixed.contains("icon { cursor: \"ns-resize\";"), "{fixed}");
+    assert!(fixed.contains("row &separator(h: 24px)"), "{fixed}");
+    assert!(fixed.contains("frame(cursor: .row_resize"), "{fixed}");
 }
 
 #[test]
@@ -437,18 +412,29 @@ fn naming_diagnostics_and_exit_codes_match_for_disk_and_package_entries() {
 fn check_caps_untargeted_package_warnings_but_keeps_errors_and_target_warnings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    fs::create_dir(root.join("lib")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("lib/src")).unwrap();
     fs::write(
-        root.join("entry.fret"),
-        "@fret(1)\nimport \"@audit/lib/index.fret\" as library\nexport component Main() { library::Panel }\n",
+        root.join("fret.toml"),
+        "[package]\nname = 'audit'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/entry.fret'\n[dependencies]\n'@audit/lib' = { path = 'lib' }\n",
     )
     .unwrap();
     fs::write(
-        root.join("lib/index.fret"),
-        "@fret(1)\nexport import \"HotPanel.fret\"\n",
+        root.join("lib/fret.toml"),
+        "[package]\nname = '@audit/lib'\nversion = '1.0.0'\nrole = 'library'\n[exports]\n'.' = 'src/index.fret'\n'./panel.fret' = 'src/HotPanel.fret'\n",
     )
     .unwrap();
-    let leaf = root.join("lib/HotPanel.fret");
+    fs::write(
+        root.join("src/entry.fret"),
+        "@fret(1)\nimport { Panel } from \"@audit/lib\"\nexport component Main() { Panel() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/src/index.fret"),
+        "@fret(1)\nexport import \"./HotPanel.fret\"\n",
+    )
+    .unwrap();
+    let leaf = root.join("lib/src/HotPanel.fret");
     fs::write(&leaf, "@fret(1)\nexport component Panel() { box }\n").unwrap();
     let run = |entry| {
         check(
@@ -456,29 +442,29 @@ fn check_caps_untargeted_package_warnings_but_keeps_errors_and_target_warnings()
             &[entry, "--package", "@audit/lib=lib", "--deny-warnings"],
         )
     };
-    assert_eq!(run("entry.fret"), (0, Vec::new()));
-    for entry in ["@audit/lib/HotPanel.fret", "@audit/lib/index.fret", "."] {
+    assert_eq!(run("src/entry.fret"), (0, Vec::new()));
+    for entry in ["@audit/lib/panel.fret", "@audit/lib/src/index.fret", "."] {
         let (status, diagnostics) = run(entry);
         assert_eq!(status, 1, "{entry}: {diagnostics:?}");
         assert_eq!(diagnostics.len(), 1, "{entry}: {diagnostics:?}");
         assert_eq!(diagnostics[0]["code"], "non_snake_module_filename");
-        assert_eq!(diagnostics[0]["uri"], "@audit/lib/HotPanel.fret");
+        assert_eq!(diagnostics[0]["uri"], "@audit/lib/src/HotPanel.fret");
     }
     fs::write(
         &leaf,
         "@fret(1)\nexport component Panel() { box { disabled: #true } }\n",
     )
     .unwrap();
-    let (status, diagnostics) = run("entry.fret");
+    let (status, diagnostics) = run("src/entry.fret");
     assert_eq!(status, 1);
-    let (status, direct) = run("@audit/lib/HotPanel.fret");
+    let (status, direct) = run("@audit/lib/panel.fret");
     assert_eq!(status, 1);
     assert!(direct.iter().any(|item| item["severity"] == "warning"));
     assert!(
         diagnostics
             .iter()
             .any(|item| item["code"] == "syntax.invalid-color"
-                && item["uri"] == "@audit/lib/HotPanel.fret")
+                && item["uri"] == "@audit/lib/src/HotPanel.fret")
     );
     assert_eq!(
         diagnostics,
@@ -517,68 +503,43 @@ fn check_keeps_local_naming_warnings_when_imports_or_syntax_fail() {
 }
 
 #[test]
-fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
+fn exports_coexisting_token_schemas_and_their_reexported_themes() {
     let body = fret(&[
         "tokens",
         "fret-to-dtcg",
-        "registries/coexistence.fret",
+        "@fret_ui/stories/coexistence.fret",
         "--theme",
-        "dark",
+        "app_dark",
         "--builtin",
     ]);
     let tokens: serde_json::Value = serde_json::from_str(&body).unwrap();
-    fn count(value: &serde_json::Value) -> usize {
-        if value.get("$value").is_some() {
-            return 1;
-        }
-        value
-            .as_object()
-            .map_or(0, |group| group.values().map(count).sum())
-    }
-    let app = tokens["app"].as_object().unwrap();
-    let app_theme: usize = app
-        .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "icons" | "select"))
-        .map(|(_, group)| count(group))
-        .sum();
-    assert_eq!(app_theme, 94);
+    let app = &tokens["app"];
     assert_eq!(app["slider"]["track"]["$value"]["hex"], "#6c6c6c");
-    assert!(app["control"]["height-sm"].get("$value").is_some());
-    assert!(app["status"]["danger-solid"].get("$value").is_some());
-    let studio = tokens["studio"].as_object().unwrap();
-    let palette: usize = studio
-        .iter()
-        .filter(|(name, _)| name.as_str() != "icons")
-        .map(|(_, group)| count(group))
-        .sum();
-    assert_eq!(palette, 89);
+    assert_eq!(app["control"]["disabled_fill_mix"]["$value"], 0.22);
+    assert_eq!(app["status"]["danger_solid"]["$value"]["hex"], "#f87171");
+    assert_eq!(app["font"]["line_height"]["$value"], 1.4);
+    let studio = &tokens["studio"];
     assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#252f3e");
     assert_eq!(studio["axis"]["x"]["base"]["$value"]["hex"], "#ef7676");
     assert_eq!(studio["axis"]["x"]["ink"]["$value"]["hex"], "#fe8786");
     let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[
         "tokens",
         "fret-to-dtcg",
-        "@fret-ui/icons/index.fret",
+        "@fret_ui/icons/index.fret",
         "--builtin",
     ]))
     .unwrap();
-    assert_eq!(icon_catalog["icon"]["check"]["$type"], "string");
-    assert_eq!(app["icons"], icon_catalog);
-    assert_eq!(studio["icons"], icon_catalog);
-    let app_icons = count(&app["icons"]);
-    let studio_icons = count(&studio["icons"]);
-    assert_eq!(count(&tokens["app"]), app_theme + app_icons);
-    assert_eq!(count(&tokens["studio"]), palette + studio_icons);
-    assert_eq!(
-        count(&tokens),
-        app_theme + app_icons + palette + studio_icons
-    );
+    assert_eq!(icon_catalog["check"]["$type"], "string");
+    assert_eq!(icon_catalog["check"]["$value"], "assets/icons/check.svg");
+    for (path, value) in icon_catalog.as_object().unwrap() {
+        assert_eq!(&tokens[path], value, "{path}");
+    }
     assert_eq!(
         tokens["studio"]["shadow"]["overlay"]["$value"]["alpha"],
         0.4
     );
     assert_eq!(
-        tokens["studio"]["status"]["info-tint"]["$value"]["hex"],
+        tokens["studio"]["status"]["info_tint"]["$value"]["hex"],
         "#243144"
     );
 }

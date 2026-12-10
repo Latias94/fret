@@ -253,7 +253,11 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
             let (blueprint, diagnostics) =
                 preview::project_blueprint(&*provider, &project, &uri, files.catalog());
             let blueprint = blueprint.ok_or_else(|| {
-                diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+                diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             })?;
             generate(&blueprint, &options)?
         } else {

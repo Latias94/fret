@@ -25,8 +25,8 @@ fn run(root: &Path, args: &[&str], success: bool) -> String {
         .output()
         .unwrap();
     assert_eq!(
-        output.status.success(),
-        success,
+        output.status.code(),
+        Some(i32::from(!success)),
         "{args:?}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

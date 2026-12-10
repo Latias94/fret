@@ -9,8 +9,8 @@ fn report(dir: &Path, args: &[&str], success: bool) -> Value {
         .output()
         .unwrap();
     assert_eq!(
-        output.status.success(),
-        success,
+        output.status.code(),
+        Some(i32::from(!success)),
         "{args:?}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),

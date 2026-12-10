@@ -230,8 +230,12 @@ fn manifest_catalog_path(path: &Path, text: &str) -> Result<Option<PathBuf>, Pro
     };
     let name = Path::new(&catalog);
     if catalog.contains(['\\', ':', '*', '?', '[', ']', '{', '}'])
-        || catalog.split('/').any(|part| matches!(part, "" | "." | ".."))
-        || !name.components().all(|part| matches!(part, Component::Normal(_)))
+        || catalog
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || !name
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
     {
         return Err(ProjectCatalogError::new(
             path,

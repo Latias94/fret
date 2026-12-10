@@ -4,7 +4,10 @@ use std::{
     process::{Command, Output},
 };
 
-use fret_core::{UiTree, layout::{LayoutPass, ViewportMetrics}};
+use fret_core::{
+    UiTree,
+    layout::{LayoutPass, ViewportMetrics},
+};
 use fret_data::{DataStore, UiBlueprint, patch::mount_blueprint};
 use fret_tooling::registry_lock::FRET_LOCK_FILE as LOCK;
 use serde_json::{Value, json};
@@ -189,18 +192,19 @@ entry = "src/consumer.fret"
 }
 
 fn mount_consumer(root: &Path, consumer: &str, manifest: &str, added: &Value) {
-    let installed = added["written"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|path| {
-            let path = path.as_str().unwrap();
-            (path.to_owned(), fs::read(root.join(path)).unwrap())
-        });
+    let installed = added["written"].as_array().unwrap().iter().map(|path| {
+        let path = path.as_str().unwrap();
+        (path.to_owned(), fs::read(root.join(path)).unwrap())
+    });
     let files = [
         ("consumer/fret.toml".into(), manifest.as_bytes().to_vec()),
-        ("consumer/src/consumer.fret".into(), consumer.as_bytes().to_vec()),
-    ].into_iter().chain(installed);
+        (
+            "consumer/src/consumer.fret".into(),
+            consumer.as_bytes().to_vec(),
+        ),
+    ]
+    .into_iter()
+    .chain(installed);
     let blueprint = UiBlueprint::from_package_files("consumer", files).unwrap();
     let mut tree = UiTree::new();
     let mount = mount_blueprint(&mut tree, &mut DataStore::new(), blueprint, "Main", None).unwrap();

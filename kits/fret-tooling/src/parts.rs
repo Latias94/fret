@@ -53,6 +53,54 @@ pub(super) fn control_name(node: &SyntaxNode) -> Option<String> {
     node_name(node)
 }
 
+pub(super) fn missing_part_key(
+    part: &ast::PartSpec,
+    catalog: &DescriptorCatalog,
+    scope: &TagScope,
+) -> Option<(String, String)> {
+    if part.is_exported() || part.inner_part().is_some() {
+        return None;
+    }
+    let node = part.syntax().parent()?;
+    let surface = scope.resolve(catalog, &node_name(node)?).ok()??;
+    if surface.package != "fret-data" {
+        return None;
+    }
+    let (owner, control) = part_control(node, catalog, scope)?;
+    if std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .take_while(|ancestor| ancestor.range() != owner.range())
+        .any(|ancestor| {
+            ancestor.kind() == K::Slot
+                || ast::ForNode::cast(ancestor.clone())
+                    .and_then(|loop_node| loop_node.source()?.virtualization())
+                    .is_some()
+        })
+    {
+        return None;
+    }
+    let part = part.name().map(key_text)?;
+    let key = control
+        .parts
+        .iter()
+        .find(|descriptor| source_key(&descriptor.id) == part)?
+        .key
+        .as_deref()?;
+    let supplied = ast::child::<ast::Actuals>(node).is_some_and(|actuals| {
+        actuals
+            .syntax()
+            .children()
+            .any(|child| child.kind() == K::RootSpread)
+            || actuals
+                .arguments()
+                .filter_map(|argument| argument.key())
+                .any(|name| {
+                    let name = key_text(name);
+                    name == "key" || source_key(key) == name
+                })
+    });
+    (!supplied).then(|| (part, source_key(key)))
+}
+
 pub(super) fn validate_control_parts(
     control: &SyntaxNode,
     tag: &TagDescriptor,

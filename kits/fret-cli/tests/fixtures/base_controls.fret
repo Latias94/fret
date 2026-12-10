@@ -4,8 +4,10 @@ extern readonly relay: Bool = "relay"
 action request_relay() = "request_relay"
 
 export component Instrument() wraps headless::Toggle {
-    row(value: relay, a11y_label: "Relay") as part trigger {
+    col(value: relay) {
         on change => emit request_relay()
-        text("Relay", selectable: false)
+        row(a11y_label: "Relay") as part trigger {
+            text("Relay", selectable: false)
+        }
     }
 }

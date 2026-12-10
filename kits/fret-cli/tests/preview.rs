@@ -11,8 +11,8 @@ fn preview(args: &[&str], success: bool) -> Value {
         .output()
         .unwrap();
     assert_eq!(
-        output.status.success(),
-        success,
+        output.status.code(),
+        Some(i32::from(!success)),
         "{args:?}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -643,7 +643,7 @@ fn human_format_reports_coverage_and_cpu_skip_counts() {
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("pixels limited"), "{report}");
     assert!(
-        report.contains("coverage render_slot \"8\" path=\"/index/0/index/0\" rect=[0, 0, 80, 12]"),
+        report.contains("coverage render_slot \"8\" key=\"arena\" path=\"/index/0/key/arena/0\" rect=[0, 0, 80, 12]"),
         "{report}"
     );
     assert!(report.contains("cpu unsupported_slots=1"), "{report}");

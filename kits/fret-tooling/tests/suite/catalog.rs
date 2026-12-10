@@ -1,10 +1,11 @@
 use fret_data::schema::{DescriptorCatalog, PortPhase, TagDescriptor};
 use fret_tooling::{
-    ProjectSchema, project_symbol_docs, standard_tags,
+    ProjectSchema, project_symbol_docs,
     {
         catalog::{
-            TagResolveError, TagScope, canonical_descriptor_property, load_descriptor_catalog_json,
-            merge_descriptor_catalogs, presence_port, standard_descriptor_catalog,
+            ProjectCatalog, TagResolveError, TagScope, canonical_descriptor_property,
+            load_descriptor_catalog_json, merge_descriptor_catalogs, presence_port,
+            standard_descriptor_catalog,
         },
         docs::{minimal_skin, symbol_docs},
     },
@@ -140,11 +141,11 @@ fn scrubber() -> TagDescriptor {
 fn standard_catalog_covers_all_tags_and_keeps_runtime_contracts() {
     let catalog = standard_descriptor_catalog();
     let scope = TagScope::default();
-    for spec in standard_tags() {
+    for spec in ProjectCatalog::default().tags() {
         let tag = scope.resolve(&catalog, spec.tag).unwrap().unwrap();
         if let Some(expected) = spec.authoring_descriptor() {
             assert_eq!(tag, &expected);
-            catalog.validate_runtime(&spec, &tag.package).unwrap();
+            catalog.validate_runtime(spec, &tag.package).unwrap();
         }
     }
     for tag in catalog.iter().chain(std::iter::once(&scrubber())) {
@@ -387,10 +388,7 @@ fn scrubber_docs_and_skin_are_driven_by_the_descriptor() {
         canonical_descriptor_property(tag, "shown").unwrap().key,
         "visible"
     );
-    assert_eq!(
-        canonical_descriptor_property(tag, "bg").unwrap().key,
-        "bg"
-    );
+    assert_eq!(canonical_descriptor_property(tag, "bg").unwrap().key, "bg");
     assert_eq!(presence_port(tag).unwrap().phase, PortPhase::Presence);
     let skin = minimal_skin(tag).unwrap();
     assert!(skin.contains("default_visible: true"));

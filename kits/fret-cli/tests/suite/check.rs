@@ -3,7 +3,10 @@ use std::{
     process::{Command, Output},
 };
 
-use fret_core::{ChangeSource, EventKind, UiAction, UiTree, layout::{LayoutPass, ViewportMetrics}};
+use fret_core::{
+    ChangeSource, EventKind, UiAction, UiTree,
+    layout::{LayoutPass, ViewportMetrics},
+};
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::mount_blueprint};
 use serde_json::Value;
 
@@ -31,16 +34,25 @@ fn success(output: &Output) -> &str {
 fn check_fix_applies_parser_and_property_edits_in_one_run() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("main.fret");
-    let original = "@fret(1)\nexport component Main() { row { text('Hello'); row(opacit: 0.7) } }\n";
+    let original =
+        "@fret(1)\nexport component Main() { row { text('Hello'); row(opacit: 0.7) } }\n";
     std::fs::write(&source, original).unwrap();
     let output = Command::new(FRET)
         .current_dir(dir.path())
         .args(["check", "main.fret", "--fix", "--format", "json"])
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-    assert_eq!(std::fs::read_to_string(source).unwrap(),
-        original.replace("'Hello'", "\"Hello\"").replace("opacit:", "opacity:"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(source).unwrap(),
+        original
+            .replace("'Hello'", "\"Hello\"")
+            .replace("opacit:", "opacity:")
+    );
 }
 
 #[test]
@@ -109,14 +121,30 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
         ("tabs", "tab", "data-active"),
         ("drag_number", "input", "data-scrubbing"),
     ] {
-        let tag = schema["tags"].as_array().unwrap().iter().find(|tag| tag["name"] == name).unwrap();
-        let part = tag["parts"].as_array().unwrap().iter().find(|part| part["id"] == focus).unwrap();
+        let tag = schema["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tag| tag["name"] == name)
+            .unwrap();
+        let part = tag["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["id"] == focus)
+            .unwrap();
         assert_eq!(part["min"], 1, "{tag}");
         assert_eq!(tag["focus"]["owner"], focus);
         assert_eq!(tag["focus"]["parked_input"], name == "tabs");
         assert_eq!(tag["ports"][0]["property"], "value");
         assert_eq!(tag["ports"][0]["request"], "change");
-        assert!(tag["outputs"].as_array().unwrap().iter().any(|output| output["key"] == signal));
+        assert!(
+            tag["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|output| output["key"] == signal)
+        );
         if name == "tabs" {
             assert_eq!(part["key"], "item-key");
         }
@@ -127,9 +155,14 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
     assert!(generated.contains("pub const REQUEST_RELAY"));
 
     let dir = tempfile::tempdir().unwrap();
-    let source = include_str!("../fixtures/base_controls.fret").replace("as part trigger", "as part trigge");
+    let source =
+        include_str!("../fixtures/base_controls.fret").replace("as part trigger", "as part trigge");
     std::fs::write(dir.path().join("main.fret"), source).unwrap();
-    let output = Command::new(FRET).current_dir(dir.path()).args(["check", "main.fret"]).output().unwrap();
+    let output = Command::new(FRET)
+        .current_dir(dir.path())
+        .args(["check", "main.fret"])
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("descriptor.unknown-part"));
 }
@@ -159,8 +192,12 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     for tag in ["data_table", "data_grid", "icon", "slider"] {
         named("tags", tag);
     }
-    let thumb = named("tags", "slider")["parts"].as_array().unwrap().iter()
-        .find(|part| part["id"] == "thumb").unwrap();
+    let thumb = named("tags", "slider")["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["id"] == "thumb")
+        .unwrap();
     assert_eq!(thumb["min"], 1);
     assert!(thumb["placement"].is_string());
     let panel = named("components", "Panel");
@@ -170,7 +207,10 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     assert_eq!(panel["params"][0]["default"]["value"], r#""Open""#);
     assert_eq!(panel["slots"][0], "body");
     assert_eq!(panel["parts"][0], "surface");
-    assert_eq!(named("tokens", "$panel.primary")["themes"], serde_json::json!(["brand"]));
+    assert_eq!(
+        named("tokens", "$panel.primary")["themes"],
+        serde_json::json!(["brand"])
+    );
     let skin = named("skins", "PanelSkin");
     assert_eq!(skin["params"][0]["type"], "Variant");
     assert_eq!(skin["recipe"][0]["property"], "bg");
@@ -195,10 +235,21 @@ fn check_accepts_typography_and_exports_its_property_kinds() {
             .find(|item| item["name"] == name)
             .unwrap()
     };
-    for (name, kind) in [("font_size", "Length"), ("font_style", "String"), ("color", "Color"), ("line_height", "RatioScale")] {
+    for (name, kind) in [
+        ("font_size", "Length"),
+        ("font_style", "String"),
+        ("color", "Color"),
+        ("line_height", "RatioScale"),
+    ] {
         assert_eq!(property(name)["kind"], kind, "{name}");
     }
-    assert!(schema["skins"].as_array().unwrap().iter().any(|skin| skin["name"] == "Label"));
+    assert!(
+        schema["skins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skin| skin["name"] == "Label")
+    );
 }
 
 #[test]
@@ -206,16 +257,36 @@ fn check_rejects_malformed_typography_values() {
     let output = run(&["check", "check/invalid_typography.fret"]);
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{error}");
-    assert!(error.contains("[E205]") && error.contains("font_size: true") && error.contains('^'), "{error}");
+    assert!(
+        error.contains("[E205]") && error.contains("font_size: true") && error.contains('^'),
+        "{error}"
+    );
 }
 
 #[test]
 fn check_validates_typed_quad_decoration() {
-    let output = run(&["check", "check/quad_style.fret", "--schema-json", "--deny-warnings"]);
+    let output = run(&[
+        "check",
+        "check/quad_style.fret",
+        "--schema-json",
+        "--deny-warnings",
+    ]);
     let schema: Value = serde_json::from_str(success(&output)).unwrap();
-    let glass = schema["skins"].as_array().unwrap().iter().find(|skin| skin["name"] == "Glass").unwrap();
+    let glass = schema["skins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skin| skin["name"] == "Glass")
+        .unwrap();
     for property in ["bg", "border", "radius", "backdrop_blur"] {
-        assert!(glass["recipe"].as_array().unwrap().iter().any(|entry| entry["property"] == property), "{glass}");
+        assert!(
+            glass["recipe"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["property"] == property),
+            "{glass}"
+        );
     }
     let output = run(&["check", "check/invalid_quad_style.fret"]);
     let error = String::from_utf8(output.stderr).unwrap();
@@ -241,12 +312,27 @@ fn check_exports_the_w2a_compositing_schema() {
         "--deny-warnings",
     ]);
     let schema: Value = serde_json::from_str(success(&output)).unwrap();
-    assert_eq!(named(&schema["general_props"], "blend_mode")["kind"], "String");
-    assert_eq!(named(&schema["general_props"], "clip_path")["kind"], "String");
+    assert_eq!(
+        named(&schema["general_props"], "blend_mode")["kind"],
+        "String"
+    );
+    assert_eq!(
+        named(&schema["general_props"], "clip_path")["kind"],
+        "String"
+    );
     let tag = |name| named(&schema["tags"], name);
-    assert_eq!(named(&tag("render_slot")["properties"], "id")["kind"], "Int");
-    assert_eq!(named(&tag("render_slot")["properties"], "id")["required"], true);
-    assert_eq!(named(&tag("host_slot")["properties"], "key")["required"], true);
+    assert_eq!(
+        named(&tag("render_slot")["properties"], "id")["kind"],
+        "Int"
+    );
+    assert_eq!(
+        named(&tag("render_slot")["properties"], "id")["required"],
+        true
+    );
+    assert_eq!(
+        named(&tag("host_slot")["properties"], "key")["required"],
+        true
+    );
     let main = named(&schema["components"], "Main");
     assert_eq!(main["slots"], serde_json::json!(["overlay"]));
 }
@@ -256,15 +342,15 @@ fn check_rejects_invalid_w2a_compositing_and_slot_values() {
     let output = run(&["check", "check/invalid_w2a_compositing.fret"]);
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{error}");
-    assert!(error.contains("[E205]") && error.contains("rotate: ") && error.contains('^'), "{error}");
+    assert!(
+        error.contains("[E205]") && error.contains("rotate: ") && error.contains('^'),
+        "{error}"
+    );
 
     let output = run(&["check", "check/invalid_render_slot.fret"]);
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success(), "{error}");
-    assert!(
-        error.contains("render_slot id must fit in u32"),
-        "{error}"
-    );
+    assert!(error.contains("render_slot id must fit in u32"), "{error}");
     assert!(error.contains("invalid_render_slot.fret:") && error.contains('^'));
 }
 
@@ -272,12 +358,30 @@ fn check_rejects_invalid_w2a_compositing_and_slot_values() {
 fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     for (file, expected) in [
         ("hidden_argument.fret", "unknown argument `lable`"),
-        ("typed_default.fret", "expression type does not match its destination"),
-        ("wrong_inline_type.fret", "expression type does not match its destination"),
-        ("wrong_forwarded_type.fret", "expression type does not match its destination"),
-        ("wrong_style_property.fret", "unknown built-in property `algn_x`"),
-        ("wrong_style_expression.fret", "mutable binding is forbidden"),
-        ("wrong_element_property.fret", "unknown built-in property `algne_x`"),
+        (
+            "typed_default.fret",
+            "expression type does not match its destination",
+        ),
+        (
+            "wrong_inline_type.fret",
+            "expression type does not match its destination",
+        ),
+        (
+            "wrong_forwarded_type.fret",
+            "expression type does not match its destination",
+        ),
+        (
+            "wrong_style_property.fret",
+            "unknown built-in property `algn_x`",
+        ),
+        (
+            "wrong_style_expression.fret",
+            "mutable binding is forbidden",
+        ),
+        (
+            "wrong_element_property.fret",
+            "unknown built-in property `algne_x`",
+        ),
     ] {
         let file = format!("check/{file}");
         let output = run(&["check", &file]);
@@ -315,15 +419,25 @@ fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
 fn token_checks_resolve_lexical_slots_and_typed_theme_overrides() {
     for (file, message) in [
         ("call_site_tokens.fret", "unknown token slot `$ui.accent`"),
-        ("explicit_light.fret", "theme overrides unknown token `.light_only`"),
+        (
+            "explicit_light.fret",
+            "theme overrides unknown token `.light_only`",
+        ),
         ("projected_slot_token.fret", "unknown token schema `callee`"),
     ] {
         let output = run(&["check", &format!("check/{file}")]);
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(!output.status.success(), "{file} passed: {error}");
-        assert!(error.contains("[E413]") && error.contains(message), "{error}");
+        assert!(
+            error.contains("[E413]") && error.contains(message),
+            "{error}"
+        );
     }
-    success(&run(&["check", "check/lexical_scopes.fret", "--deny-warnings"]));
+    success(&run(&[
+        "check",
+        "check/lexical_scopes.fret",
+        "--deny-warnings",
+    ]));
     success(&run(&["check", "check/popup_parent_token.fret"]));
 }
 
@@ -435,7 +549,11 @@ fn builtin_library_indexes_resolve_the_palette_from_the_authored_modules() {
         let input = format!("@fret_ui/{package}/index.fret");
         success(&run(&["check", &input, "--builtin", "--format", "json"]));
 
-        let component = if package == "app" { "button" } else { "tool_strip" };
+        let component = if package == "app" {
+            "button"
+        } else {
+            "tool_strip"
+        };
         let source = format!("@fret_ui/{package}/components/{component}.fret");
         success(&run(&["check", &source, "--builtin", "--entry", template]));
     }
@@ -448,7 +566,9 @@ fn standalone_package_checks_catalog_public_roles_and_respect_authored_palettes(
     let dependency = dir.path().join("palette");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(dependency.join("src")).unwrap();
-    std::fs::write(root.join("fret.toml"), r#"[package]
+    std::fs::write(
+        root.join("fret.toml"),
+        r#"[package]
 name = "@sample/widgets"
 version = "1.0.0"
 role = "library"
@@ -456,14 +576,20 @@ role = "library"
 "." = "src/index.fret"
 [dependencies]
 "@sample/palette" = { path = "../palette" }
-"#).unwrap();
-    std::fs::write(dependency.join("fret.toml"), r#"[package]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("fret.toml"),
+        r#"[package]
 name = "@sample/palette"
 version = "1.0.0"
 role = "library"
 [exports]
 "." = "src/index.fret"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     std::fs::write(
         dependency.join("src/index.fret"),
         "@fret(1)\nexport tokens Ink as ink { opacity: Number = 0.6 }\nexport theme dim for Ink { opacity = 0.5 }\n",
@@ -491,7 +617,11 @@ role = "library"
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("ink.missing"));
 
-    std::fs::write(&index, template.replace("@sample/palette", "@sample/palette/private.fret")).unwrap();
+    std::fs::write(
+        &index,
+        template.replace("@sample/palette", "@sample/palette/private.fret"),
+    )
+    .unwrap();
     let output = check();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("E603"));

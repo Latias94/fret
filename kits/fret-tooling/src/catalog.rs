@@ -2,10 +2,10 @@
 
 mod project;
 
-pub(crate) use project::{compiler_manifest, controller_key as runtime_controller_key};
 pub use project::{
     CONTROL_CATALOG_SUFFIX, ProjectCatalog, ProjectCatalogError, discover_project_manifest,
 };
+pub(crate) use project::{compiler_manifest, controller_key as runtime_controller_key};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

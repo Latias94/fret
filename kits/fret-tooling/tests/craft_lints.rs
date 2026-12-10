@@ -36,6 +36,32 @@ fn wrapped_controls_resolve_against_the_project_catalog() {
 }
 
 #[test]
+fn collection_part_key_diagnostic_defers_projected_result_rows() {
+    let catalog = ProjectCatalog::default();
+    for (content, expects_error) in [
+        (r#"text("Authored") as part option"#, true),
+        (r#"slot results { text("") as part option }"#, false),
+        (
+            r#"text("Authored", item_key: "first") as part option"#,
+            false,
+        ),
+    ] {
+        let source = format!(
+            "@fret(1)\nexport component Palette() wraps headless::CommandPalette {{\n    col {{\n        text_input as part input\n        col as part content {{ {content} }}\n    }}\n}}\n"
+        );
+        let index = DocumentIndex::new("palette.fret", &source);
+        let diagnostics = source_diagnostics(&index, catalog.descriptors(), &TagScope::default());
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|item| item.code.as_str() == "descriptor.missing-part-key"),
+            expects_error,
+            "{source}\n{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn projected_part_contract_is_admitted_by_the_same_bundle_runtime_as_the_hosts_tag() {
     const TAG: CustomTagSpec =
         CustomTagSpec::new("studio_knob", &[]).with_parts(&[PartSpec::required("dial")]);

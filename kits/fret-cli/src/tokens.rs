@@ -206,7 +206,12 @@ fn static_color(expression: &str) -> Option<Color> {
     let bundle = FretBundle::compile_single_module(&source).ok()?;
     let mut tree = UiTree::new();
     let mount = bundle
-        .mount("Probe", &mut tree, &mut DataStore::new(), Default::default())
+        .mount(
+            "Probe",
+            &mut tree,
+            &mut DataStore::new(),
+            Default::default(),
+        )
         .ok()?;
     let [node] = tree.children(mount.root()) else {
         return None;

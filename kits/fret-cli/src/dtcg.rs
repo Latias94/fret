@@ -109,7 +109,8 @@ pub fn fret_to_dtcg(source: &str, theme: Option<&str>) -> Result<String, Error> 
 }
 
 /// Loads the entry and its imports, then exports its base tokens and optional named theme.
-/// Import aliases become nested DTCG groups. Pending assets produce an error with their URIs.
+/// Import aliases become nested DTCG groups. Overlapping schemas use their token aliases or
+/// declaration names as additional groups. Pending assets produce an error with their URIs.
 pub fn fret_to_dtcg_with_provider(
     provider: &mut dyn AssetProvider,
     root: &AssetUri,

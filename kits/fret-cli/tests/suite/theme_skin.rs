@@ -212,15 +212,11 @@ export theme light for BrandTokens {
         false,
     );
     assert_eq!(report["status"], "failed");
-    let mut pairs = report["pairs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|pair| {
-            pair["theme"] == "light"
-                && token_is(&pair["foreground"], "text.primary")
-                && token_is(&pair["background"], "surface.base")
-        });
+    let mut pairs = report["pairs"].as_array().unwrap().iter().filter(|pair| {
+        pair["theme"] == "light"
+            && token_is(&pair["foreground"], "text.primary")
+            && token_is(&pair["background"], "surface.base")
+    });
     let pair = pairs.next().unwrap();
     assert!(pairs.next().is_none(), "{report}");
     assert_eq!(pair["status"], "failed", "{pair}");

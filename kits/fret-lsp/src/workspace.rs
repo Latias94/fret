@@ -210,7 +210,10 @@ impl Workspace {
         let catalog_changed = |path: &Path| {
             catalog_path(path)
                 || self.explicit_catalog.as_deref() == Some(path)
-                || self.projects.values().any(|project| project.catalog_input() == Some(path))
+                || self
+                    .projects
+                    .values()
+                    .any(|project| project.catalog_input() == Some(path))
         };
         let dirty: BTreeSet<_> = uris
             .iter()
@@ -230,7 +233,9 @@ impl Workspace {
         if dirty.is_empty() {
             return Vec::new();
         }
-        let reset = dirty.iter().any(|path| lock_path(path) || catalog_changed(path));
+        let reset = dirty
+            .iter()
+            .any(|path| lock_path(path) || catalog_changed(path));
         self.refresh(dirty, reset)
     }
 

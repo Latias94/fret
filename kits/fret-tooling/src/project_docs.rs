@@ -284,16 +284,26 @@ impl SourceModules {
 
     pub fn for_project(project: &ProjectCompilation) -> Self {
         let sources: BTreeMap<_, _> = project.source_file_ids().collect();
-        let by_uri: BTreeMap<_, _> = sources.iter().map(|(&id, &source)| (source.uri(), id)).collect();
-        let paths: BTreeMap<_, _> = project.sources.iter().map(|(path, source)| (source.uri(), path)).collect();
+        let by_uri: BTreeMap<_, _> = sources
+            .iter()
+            .map(|(&id, &source)| (source.uri(), id))
+            .collect();
+        let paths: BTreeMap<_, _> = project
+            .sources
+            .iter()
+            .map(|(path, source)| (source.uri(), path))
+            .collect();
         let mut modules = Self {
             files: sources
                 .into_iter()
                 .filter_map(|(id, source)| {
-                    Some((id, SourceModule {
-                        uri: AssetUri::new(source.uri()).ok(),
-                        syntax: parse_module(source.text()).ok()?,
-                    }))
+                    Some((
+                        id,
+                        SourceModule {
+                            uri: AssetUri::new(source.uri()).ok(),
+                            syntax: parse_module(source.text()).ok()?,
+                        },
+                    ))
                 })
                 .collect(),
             scopes: BTreeMap::new(),
@@ -302,7 +312,10 @@ impl SourceModules {
         modules.bind_all(|modules, file, node| {
             let from = modules.uri(file)?.as_str();
             let target = project.import_target(paths.get(from)?, &import_path(node)?)?;
-            by_uri.get(target.uri()).copied().filter(|id| modules.files.contains_key(id))
+            by_uri
+                .get(target.uri())
+                .copied()
+                .filter(|id| modules.files.contains_key(id))
         });
         modules
     }
@@ -453,7 +466,12 @@ impl SourceModules {
         self.scopes.insert(file, scope);
     }
 
-    fn blueprint_import(&self, file: u32, node: &SyntaxNode, blueprint: &UiBlueprint) -> Option<u32> {
+    fn blueprint_import(
+        &self,
+        file: u32,
+        node: &SyntaxNode,
+        blueprint: &UiBlueprint,
+    ) -> Option<u32> {
         if let Some(edge) = blueprint
             .dependencies
             .iter()

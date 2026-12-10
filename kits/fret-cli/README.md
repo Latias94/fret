@@ -199,7 +199,7 @@ canonical template and its reachable bindings. Omit it to describe the whole doc
 edition for identifier validation. For handle generation from `build.rs`, use
 the library. [fret-bindgen](../fret-bindgen/README.md)
 
-`fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and Native `@tokens` blocks. Use `--theme` to select a named layer.
+`fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` convert between W3C DTCG 2025.10 JSON and `@fret(1)` typed `tokens` blocks. Use `--theme` to select a named layer, including a theme re-exported by the entry. When imported schemas overlap, their declared aliases or names keep their token paths distinct. Asset references export as path strings. Fret-specific values without a portable DTCG equivalent, such as a partial `TextStyle`, export as authored source strings.
 
 File-writing options accept `-o`, `--output`, and `--out`. For `add`, the output path is the lockfile.
 

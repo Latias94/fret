@@ -9,13 +9,13 @@ use fret_data::{
 };
 use fret_tooling::{
     Applicability, DocumentIndex, Severity, Source, SourceOverlay, apply_fixes,
-    catalog::TagScope,
+    catalog::{ProjectCatalog, TagScope},
     check_blueprint, check_error,
     machine_fix::{
         FixConfidence, MACHINE_FIX_SCHEMA_VERSION, MachineFixDiagnostic, machine_fix_diagnostics,
     },
     semantic::Projection,
-    standard_descriptor_catalog, standard_tags,
+    standard_descriptor_catalog,
 };
 
 const URI: &str = "project/main.fret";
@@ -39,7 +39,8 @@ fn spec_lint_fixes_round_trip_through_the_shared_check() {
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
             panic!("source did not load");
         };
-        let mut diagnostics = check_blueprint(&blueprint, &mut provider, &standard_tags()).1;
+        let mut diagnostics =
+            check_blueprint(&blueprint, &mut provider, ProjectCatalog::default().tags()).1;
         let index = DocumentIndex::new(uri.as_str(), source.text());
         diagnostics.extend(
             source_diagnostics(&index, &standard_descriptor_catalog(), &TagScope::default())
@@ -73,17 +74,18 @@ fn spec_lint_fixes_round_trip_through_the_shared_check() {
 }
 
 fn compiler_errors(source: &str) -> Vec<String> {
-    let tags = standard_tags();
+    let catalog = ProjectCatalog::default();
+    let tags = catalog.tags();
     let diagnostics = match parse_blueprint(source) {
         Ok(blueprint) => {
             check_blueprint(
                 &blueprint,
                 &mut MemoryAssetProvider::new(Default::default()),
-                &tags,
+                tags,
             )
             .1
         }
-        Err(error) => check_error(&error, URI, &tags),
+        Err(error) => check_error(&error, URI, tags),
     };
     diagnostics
         .into_iter()
@@ -186,7 +188,7 @@ fn native_control_edit_adds_only_the_local_writer() {
     let inspect = |text| {
         let compiled = parse_blueprint(text)
             .unwrap()
-            .compile(&standard_tags())
+            .compile(ProjectCatalog::default().tags())
             .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -232,6 +234,7 @@ export component Widget(inout active: Bool = false) {
     event activate()
     toggle(value <=>? active) {
         on change(next) => emit self::change(next)
+        frame as part trigger
     }
 }
 "#;
@@ -248,7 +251,6 @@ export component Main() {
     ui::CALL(active: enabled) { on activate => emit beep() }
 }
 "#;
-    let catalog = standard_descriptor_catalog();
     let widget = DocumentIndex::new("project/widget.fret", COMPONENT);
     let barrel = DocumentIndex::new("project/index.fret", BARREL);
     let aliased = DocumentIndex::new("project/aliases.fret", ALIASED_BARREL);
@@ -266,7 +268,8 @@ export component Main() {
             imports: [("./index.fret".into(), barrel.uri().into())].into(),
         },
     ];
-    let tags = standard_tags();
+    let catalog = ProjectCatalog::default();
+    let tags = catalog.tags();
     let check = |source: &Source| {
         let mut provider = MemoryAssetProvider::new(Default::default());
         for (uri, text) in [
@@ -284,7 +287,7 @@ export component Main() {
             sources: &drafts,
         };
         match load_blueprint(&mut overlay, &AssetUri::new(URI).unwrap()) {
-            Ok(LoadOutcome::Ready(blueprint)) => check_blueprint(&blueprint, &mut overlay, &tags)
+            Ok(LoadOutcome::Ready(blueprint)) => check_blueprint(&blueprint, &mut overlay, tags)
                 .1
                 .iter()
                 .all(|issue| issue.severity != Severity::Error),
@@ -308,7 +311,7 @@ export component Main() {
             machine_fix_diagnostics(
                 &projection,
                 &documents,
-                &catalog,
+                catalog.descriptors(),
                 &TagScope::default(),
                 check,
             )
@@ -388,12 +391,12 @@ export component Main() {
     );
     let compiled = parse_blueprint(fixed.text())
         .unwrap()
-        .compile(&standard_tags())
+        .compile(ProjectCatalog::default().tags())
         .unwrap();
     assert!(compiled.manifest("Main").unwrap().read_paths.is_empty());
     let original = parse_blueprint(source)
         .unwrap()
-        .compile(&standard_tags())
+        .compile(ProjectCatalog::default().tags())
         .unwrap();
     let mut original_tree = UiTree::new();
     let mut original_store = DataStore::new();

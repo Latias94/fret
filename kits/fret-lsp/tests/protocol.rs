@@ -915,7 +915,9 @@ entry = "src/main.fret"
     .await;
     let diagnostics = lsp.diagnostics(&card, Some(3)).await;
     assert!(
-        diagnostics.iter().any(|issue| issue["code"] == "syntax.invalid-color"),
+        diagnostics
+            .iter()
+            .any(|issue| issue["code"] == "syntax.invalid-color"),
         "{diagnostics:?}"
     );
     for (entry, _) in &entries {

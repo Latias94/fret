@@ -476,7 +476,13 @@ fn verify_contract(
         ..Default::default()
     };
     let bindings = fret_bindgen::generate(&blueprint, &options)?;
-    if bindings.code.is_empty() || !bindings.manifest.templates.contains_key(&task.entry) {
+    let entry_value = format!(": &str = {:?};", task.entry);
+    let generated_entry = bindings
+        .code
+        .split_once("impl Entries {")
+        .and_then(|(_, body)| body.split_once('}'))
+        .is_some_and(|(body, _)| body.lines().any(|line| line.ends_with(&entry_value)));
+    if !generated_entry {
         return Err(format!("bindgen did not generate entry {}", task.entry).into());
     }
     let bindgen_actions: BTreeMap<_, _> = bindings
@@ -682,7 +688,11 @@ fn wire_actions(
         let button = mounted
             .named_node(key)
             .ok_or_else(|| format!("missing button {key:?}"))?;
-        if !tree.trigger(button, &EventKind::named("press"), ChangeSource::Programmatic) {
+        if !tree.trigger(
+            button,
+            &EventKind::named("press"),
+            ChangeSource::Programmatic,
+        ) {
             return Err(format!("{key:?} has no press route").into());
         }
         let actions: Vec<_> = store.publish_frame(&mut tree, [])?.into_actions().collect();
@@ -699,11 +709,17 @@ fn wire_actions(
             *action,
             payload.clone(),
             program,
-        )?;
-        let wire = envelope.to_json_with_schema(program)?;
+        )
+        .map_err(|error| {
+            format!("{key:?}: published payload {payload:?} failed schema validation: {error}")
+        })?;
+        let wire = envelope
+            .to_json_with_schema(program)
+            .map_err(|error| format!("{key:?}: could not encode wire envelope: {error}"))?;
         let actual: Value = serde_json::from_str(&wire)?;
         expect_equal(&format!("wire envelope from {key:?}"), &actual, expected)?;
-        let decoded = ActionWireEnvelope::from_json_with_schema(&wire, program)?;
+        let decoded = ActionWireEnvelope::from_json_with_schema(&wire, program)
+            .map_err(|error| format!("{key:?}: could not decode wire envelope: {error}"))?;
         expect_equal(
             &format!("wire round trip from {key:?}"),
             &decoded,

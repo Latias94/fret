@@ -20,7 +20,10 @@ pub fn preflight(
 ) -> Vec<Diagnostic> {
     let sources = blueprint.source_snapshots.iter().filter_map(|snapshot| {
         let text = std::str::from_utf8(snapshot.bytes()).ok()?;
-        Some(Source::new(snapshot.uri().map_or(uri, |uri| uri.as_str()), text))
+        Some(Source::new(
+            snapshot.uri().map_or(uri, |uri| uri.as_str()),
+            text,
+        ))
     });
     preflight_sources(sources, tags, policy)
 }

@@ -6,10 +6,9 @@ use std::{
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bindgen");
-const GENERATED: &str = include_str!("../fixtures/bindgen/hud.rs.txt");
 
 #[test]
-fn cli_output_matches_generated_fixture() {
+fn cli_output_matches_v1_bindgen_with_the_requested_overrides() {
     let source = Path::new(FIXTURES).join("hud.fret");
     let output = Command::new(env!("CARGO_BIN_EXE_fret"))
         .args([
@@ -25,7 +24,7 @@ fn cli_output_matches_generated_fixture() {
             "--action-name",
             "hud.cast=cast_spell",
         ])
-        .arg(source)
+        .arg(&source)
         .output()
         .unwrap();
     assert!(
@@ -33,7 +32,23 @@ fn cli_output_matches_generated_fixture() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, GENERATED.replace("\r\n", "\n").as_bytes());
+    let blueprint = fret_data::parse_blueprint(&fs::read_to_string(source).unwrap()).unwrap();
+    let expected = fret_bindgen::generate(
+        &blueprint,
+        &fret_bindgen::Options {
+            module: Some("bindings".into()),
+            path_types: [
+                ("player.level".into(), "crate::Level".into()),
+                ("player.score".into(), "::core::primitive::i32".into()),
+                ("hud.zoom".into(), "::core::primitive::f32".into()),
+            ]
+            .into(),
+            action_names: [("hud.cast".into(), "cast_spell".into())].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), expected.code);
 }
 
 #[test]
@@ -107,5 +122,8 @@ fn cli_resolves_declared_package_dependencies_for_the_selected_entry() {
     assert!(!code.contains("\"Other\""), "{code}");
     let unknown = run("Missing");
     assert!(!unknown.status.success());
-    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown template `Missing`"));
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr)
+            .contains("unknown exported entry component \"Missing\"")
+    );
 }

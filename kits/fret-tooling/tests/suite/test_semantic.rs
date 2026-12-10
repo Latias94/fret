@@ -789,7 +789,10 @@ fn part_typo_fixes_respect_control_cardinality_placement_and_duplicates() {
         ("Scrubber { box as part track; box as part trak }", 0),
         ("Scrubber { Scrubber as part trak {} }", 0),
         ("Scrubber { box as part trak as part marker }", 0),
-        ("Scrubber { box as part track; Scrubber { box as part trak } }", 1),
+        (
+            "Scrubber { box as part track; Scrubber { box as part trak } }",
+            1,
+        ),
     ] {
         let index = DocumentIndex::new(
             "parts.fret",

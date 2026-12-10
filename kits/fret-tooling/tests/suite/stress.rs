@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use fret_core::{UiTree, layout::Length};
 use fret_data::{
@@ -7,7 +7,12 @@ use fret_data::{
     parse_blueprint,
     patch::{CompiledModule, MountOptions},
 };
-use fret_tooling::stress::{StressVariant, parameter_fixture, synthesize};
+use fret_tooling::{
+    project::{MemoryPackageFs, compile_project},
+    stress::{
+        StressVariant, parameter_fixture, project_parameter_fixture, synthesize, synthesize_project,
+    },
+};
 
 const ENTRY: &[u8] = br#"@fret(1)
 import "./library.fret" as lib
@@ -374,6 +379,49 @@ export component Main(inout! caption: String, heading: String = "Authored headin
         "Sample fret stress fixture0 caption".into()
     );
     assert!(fixture.limits.iter().all(|limit| limit.name == "rows"));
+}
+
+#[test]
+fn package_parameter_fixture_uses_the_reexported_components_private_types() {
+    let mut fs = MemoryPackageFs::new();
+    let entry = "@fret(1)\nexport { Pane as Main } from \"../pane.fret\"\n";
+    let pane = r#"@fret(1)
+struct Row { id: String }
+export component Pane(rows: List<Row>, inout! caption: String) {
+    col {
+        text(caption)
+        for row in rows key row.id { text(row.id) }
+    }
+}
+"#;
+    for (path, text) in [
+        (
+            "app/fret.toml",
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nrole = \"app\"\nentry = \"src/views/main.fret\"\n",
+        ),
+        ("app/src/views/main.fret", entry),
+        ("app/src/pane.fret", pane),
+    ] {
+        fs.insert_text(path, text);
+    }
+    let project =
+        compile_project(&fs, Path::new("app"), |path| path.display().to_string()).unwrap();
+    let (caller, fixture) = project_parameter_fixture(&project, "Main").unwrap();
+    let compiled = fixture.blueprint().unwrap().unwrap().compile(&[]).unwrap();
+    let rows = |variant| {
+        let data = synthesize_project(&compiled, &fixture, &caller, variant).unwrap();
+        assert!(data.limits.is_empty(), "{:?}", data.limits);
+        let mut store = DataStore::new();
+        assert_eq!(data.install_host_data(&mut store).len(), 2);
+        let mut tree = UiTree::new();
+        let mounted = compiled
+            .mount(&mut tree, &mut store, &caller, Default::default())
+            .unwrap();
+        mounted.live_nodes().count()
+    };
+    assert!(rows(StressVariant::Empty) < rows(StressVariant::Dense));
+    assert_eq!(project.entry_source().unwrap().text(), entry);
+    assert_eq!(project.sources[Path::new("app/src/pane.fret")].text(), pane);
 }
 
 fn tracked() -> MountOptions {

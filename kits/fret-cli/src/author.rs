@@ -114,10 +114,8 @@ pub(super) fn docs(
         .packages
         .iter()
         .flat_map(|package| package.assets.iter().map(|asset| asset.uri.as_str()));
-    let stories = StoryCatalog::discover_symbol(
-        embedded_story_sources(&mut assets, paths.clone()),
-        symbol,
-    )?;
+    let stories =
+        StoryCatalog::discover_symbol(embedded_story_sources(&mut assets, paths.clone()), symbol)?;
     let mut examples = String::new();
     if stories.iter().next().is_some() {
         let packages = EmbeddedPackages::new(Path::new("registry"), &mut assets, paths)?;
