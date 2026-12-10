@@ -1,7 +1,9 @@
 //! Retained App mounting and frame-boundary Mod publication.
 
+mod anatomy;
 mod build;
 pub(crate) mod choreography;
+mod controls;
 pub(crate) mod events;
 mod inspection;
 mod keyboard;
@@ -14,6 +16,8 @@ mod pools;
 mod ports;
 mod reload;
 mod rom;
+#[cfg(feature = "source")]
+pub(crate) mod row_pool;
 mod style;
 mod typography;
 
@@ -35,15 +39,25 @@ use fret_loader::{
     ExternSlotDesc, LoadError, MaterialParamLayout, MountProfile, PoolRelocationBase,
     StaticAdmissionSummary, blake3_64, blake3_128_domain, check_mod_admission_and_semver,
 };
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::patch::{VirtualAdapterSnapshot, VirtualAdapters, VirtualRevision};
-use crate::{DataStore, PathId, PathPrivacy, SurfaceEnvironment, UiValue, store::StoreId};
+use crate::patch::{GpuAdmissionBudget, VirtualAdapterSnapshot, VirtualAdapters, VirtualRevision};
+use crate::sandbox::{
+    Sandbox, SandboxLimit, SandboxPolicy, ValidationKind, bundle_gpu_bounds, issue,
+};
+use crate::{
+    DataStore, PathId, PathPrivacy, SurfaceEnvironment, UiValue,
+    store::{DroppedMounts, MountToken, StoreId, next_id},
+};
+use crate::{MountId, PathOrigin, SourceSpan};
 
 use super::{BundleError, FretBundle, ModArchive, vm};
 pub use material::BundleMaterialBinding;
 use pools::Pools;
+#[cfg(feature = "source")]
+pub(crate) use reload::PreparedBundleUpdate;
 pub(crate) use reload::PreparedReload;
 use rom::{Binding, INVALID, QUOTA, Templates};
 
@@ -67,6 +81,9 @@ pub struct BundleMountOptions<'a> {
     pub package: Option<&'a str>,
     /// Exported token schema names, matched against the hashes in 0x04.
     pub schema_names: &'a [&'a str],
+    /// Hashes of inherited lexical themes, in ascending order of precedence.
+    #[doc(hidden)]
+    pub inherited_row_themes: &'a [u64],
     /// Optional host binding hash pin from generated host bindings.
     pub host_schema_hash: Option<[u8; 16]>,
     /// Surface inputs for `$view` and `$env`, supplied explicitly by the host.
@@ -83,6 +100,10 @@ pub struct BundleMountOptions<'a> {
     pub virtual_adapters: Option<&'a VirtualAdapters>,
     /// Host resource and signature policy for Mods attached to this App.
     pub profile: MountProfile,
+    /// Capability and resource policy for a restricted App mount.
+    pub sandbox: Option<&'a SandboxPolicy>,
+    /// Namespace admitted by the sandbox policy for this App mount.
+    pub namespace: Option<&'a MountId>,
     /// Retains published public property values for host inspection and change tracking.
     pub capture_properties: bool,
 }
@@ -176,6 +197,9 @@ impl ExternType {
                 )
             ),
             ValueKind::Object => self.bundle.nominal_kind(ty) == Some(NominalTypeKind::Struct),
+            ValueKind::Vec2 => vm::vector_width(&self.bundle, ty) == Some(2),
+            ValueKind::Vec3 => vm::vector_width(&self.bundle, ty) == Some(3),
+            ValueKind::Vec4 => vm::vector_width(&self.bundle, ty) == Some(4),
             _ => false,
         }
     }
@@ -194,12 +218,38 @@ impl ExternType {
 struct HostBus {
     externs: BTreeMap<u16, External>,
     actions: BTreeMap<u32, ActionId>,
+    action_keys: BTreeMap<SmolStr, ActionId>,
+    action_prompts: FxHashMap<ActionId, SmolStr>,
     marker_actions: BTreeMap<u64, ActionId>,
     ports: Vec<EntryPortDesc>,
     controls: Vec<ControlWrapDesc>,
     materials: Vec<MaterialParamLayout>,
     material_bindings: BTreeMap<SmolStr, BundleMaterialBinding>,
     outputs: BTreeMap<u16, u16>,
+}
+
+struct BundleGpuLease {
+    token: MountToken,
+    dropped: std::sync::Weak<DroppedMounts>,
+}
+
+impl BundleGpuLease {
+    fn new(store: &mut DataStore, tree: &UiTree) -> Result<Self, BundleError> {
+        let token = MountToken(next_id());
+        let namespace = MountId(smol_str::format_smolstr!("bundle-gpu.{}", token.0));
+        let dropped = store
+            .register_mount(tree.id(), token, &namespace)
+            .ok_or(INVALID)?;
+        Ok(Self { token, dropped })
+    }
+}
+
+impl Drop for BundleGpuLease {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.dropped.upgrade() {
+            dropped.push(self.token, std::iter::empty());
+        }
+    }
 }
 
 fn extern_types(bundle: &FretBundle, rom: &Templates) -> Result<BTreeMap<u16, u16>, LoadError> {
@@ -235,11 +285,12 @@ impl HostBus {
         entry: &str,
         owner: &rom::Owner,
         store: &mut DataStore,
-        opts: BundleMountOptions<'_>,
+        options: (BundleMountOptions<'_>, Option<&Sandbox>),
         record_fields: &Arc<BTreeMap<u16, Vec<SmolStr>>>,
         previous: Option<&Self>,
     ) -> Result<Self, BundleError> {
         let (bundle, rom) = image;
+        let (opts, sandbox) = options;
         let bus = bundle.host_bus().ok_or(INVALID)?;
         let entry_hash = blake3_64(entry.as_bytes());
         let mut bound = Self::default();
@@ -251,10 +302,27 @@ impl HostBus {
                 .iter()
                 .filter_map(|&path| Some((path, store.resolve_path(path)?)))
                 .find(|(_, name)| blake3_64(name.as_bytes()) == descriptor.key_hash);
-            if let Some((path, _)) = explicitly_bound {
+            if let Some((path, name)) = explicitly_bound {
                 let is_secret = descriptor.flags
                     & (EXTERN_FLAG_IS_OUTER_SECRET | EXTERN_FLAG_CONTAINS_SECRET)
                     != 0;
+                let read_only = descriptor.flags & EXTERN_FLAG_READONLY != 0;
+                if let Some(sandbox) = sandbox {
+                    let span = SourceSpan::default();
+                    sandbox
+                        .access(store, name, PathOrigin::Host, !read_only, span)
+                        .map_err(BundleError::Sandbox)?;
+                    if is_secret {
+                        return Err(BundleError::Sandbox(issue(
+                            ValidationKind::ReadPath,
+                            span,
+                            "restricted App cannot bind a secret extern",
+                        )));
+                    }
+                    if let Some(value) = store.public_value(path) {
+                        sandbox.check_value(value).map_err(BundleError::Sandbox)?;
+                    }
+                }
                 if is_secret != (store.privacy(path) == Some(PathPrivacy::Secret)) {
                     return Err(mount_error(
                         "E501",
@@ -265,7 +333,7 @@ impl HostBus {
                 let ty = extern_types.remove(&slot).ok_or(INVALID)?;
                 let contract = crate::store::Extern {
                     kind: crate::ValueKind::Null,
-                    read_only: descriptor.flags & EXTERN_FLAG_READONLY != 0,
+                    read_only,
                     secret: is_secret,
                     codec: None,
                     nullable: ty & fret_loader::NULLABLE_TYPE_BIT != 0,
@@ -300,12 +368,25 @@ impl HostBus {
             let desc = (0..bus.header.action_count as usize)
                 .find_map(|i| bus.action(i).filter(|desc| desc.key_hash == hash));
             if let Some(desc) = desc {
-                let id = store.action_interner_mut().intern(name);
+                let qualified = match sandbox {
+                    Some(sandbox) => sandbox
+                        .action(name, SourceSpan::default())
+                        .map_err(BundleError::Sandbox)?,
+                    None => SmolStr::new(*name),
+                };
+                let id = store.action_interner_mut().intern(&qualified);
                 bound.actions.insert(desc.action_id, id);
+                bound.action_keys.insert(SmolStr::new(*name), id);
+                if let Some(prompt) = sandbox.and_then(|sandbox| sandbox.confirmation(&qualified)) {
+                    bound.action_prompts.insert(id, prompt.into());
+                }
                 if desc.payload_byte_size == 0 {
                     bound.marker_actions.insert(hash, id);
                 }
             }
+        }
+        if !bound.action_prompts.is_empty() {
+            bound.check_direct_actions(bundle, rom)?;
         }
         for index in 0..bus.header.control_wrap_count as usize {
             bound.controls.push(bus.control_wrap(index).ok_or(INVALID)?);
@@ -354,6 +435,262 @@ impl HostBus {
             .get(&blake3_64(name.as_bytes()))
             .copied()
     }
+
+    fn check_direct_actions(
+        &self,
+        bundle: &FretBundle,
+        rom: &Templates,
+    ) -> Result<(), BundleError> {
+        let needs_confirmation = |key: &str| {
+            self.action_keys
+                .get(key)
+                .is_some_and(|id| self.action_prompts.contains_key(id))
+        };
+        let denied = || {
+            BundleError::Sandbox(issue(
+                ValidationKind::Action,
+                SourceSpan::default(),
+                "a shortcut or motion marker cannot emit an action requiring confirmation",
+            ))
+        };
+        for owner in rom.owners.values() {
+            for frame in &owner.frames {
+                for (_, record) in owner.children(frame.record) {
+                    if record.tag == rom::EMIT
+                        && bundle.string(record.symbol).is_some_and(needs_confirmation)
+                    {
+                        return Err(denied());
+                    }
+                }
+            }
+            if owner
+                .records
+                .first()
+                .is_some_and(|record| record.tag == rom::KEYMAP)
+            {
+                for binding in owner
+                    .bindings
+                    .iter()
+                    .filter(|binding| bundle.string(binding.name) == Some("action"))
+                {
+                    let key = rom::literal(bundle, binding.dag).and_then(|constant| {
+                        let super::bundle::ConstantValue::String(text) = constant.value else {
+                            return None;
+                        };
+                        let start = text.byte_offset();
+                        str::from_utf8(
+                            bundle
+                                .text_bytes()
+                                .get(start..start.checked_add(text.len as usize)?)?,
+                        )
+                        .ok()
+                    });
+                    if key.is_none_or(needs_confirmation) {
+                        return Err(denied());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_sandbox_image(
+    bundle: &FretBundle,
+    rom: &Templates,
+    options: BundleMountOptions<'_>,
+    sandbox: &Sandbox,
+) -> Result<(), BundleError> {
+    use fret_loader::SectionKind;
+
+    let check = |limit, count| {
+        sandbox
+            .check_limit(limit, count)
+            .map_err(BundleError::Sandbox)
+    };
+    let count = |kind| {
+        bundle
+            .section_entry(kind)
+            .map_or(0, |entry| entry.elem_count)
+    };
+    for index in 0..count(SectionKind::StringAndSymPool) {
+        let text = bundle.string(index).ok_or(INVALID)?;
+        check(SandboxLimit::StringBytes, text.len())?;
+    }
+    for id in 0..bundle.asset_count() {
+        let path = bundle
+            .string(bundle.asset(id).ok_or(INVALID)?.path_id)
+            .ok_or(INVALID)?;
+        sandbox
+            .policy
+            .check_asset(path, SourceSpan::default())
+            .map_err(BundleError::Sandbox)?;
+    }
+    for (_, value) in options.parameters {
+        sandbox.check_value(value).map_err(BundleError::Sandbox)?;
+    }
+    let bindings = count(SectionKind::FlatExprDag);
+    check(SandboxLimit::Bindings, bindings as usize)?;
+    for id in 0..bindings {
+        check(
+            SandboxLimit::ExprOps,
+            bundle.dag(id).ok_or(INVALID)?.reg_types.len(),
+        )?;
+    }
+    let mut nodes = 0;
+    let mut computed = 0;
+    let mut styles = 0;
+    let mut stops = 0;
+    for owner in rom.owners.values() {
+        for (index, record) in owner.records.iter().enumerate() {
+            match record.tag {
+                rom::NODE if record.flags & rom::NODE_COMPONENT == 0 => {
+                    nodes += 1;
+                    check(SandboxLimit::Nodes, nodes)?;
+                    let tag = bundle.string(record.symbol).ok_or(INVALID)?;
+                    sandbox
+                        .check_bundle_tag(options.tags, tag)
+                        .map_err(BundleError::Sandbox)?;
+                }
+                rom::COMPUTED => {
+                    computed += 1;
+                    check(SandboxLimit::Computed, computed)?;
+                }
+                rom::SKIN | rom::WHEN => {
+                    styles += 1;
+                    check(SandboxLimit::StyleRules, styles)?;
+                    check(SandboxLimit::RulesPerBucket, styles)?;
+                }
+                rom::FRAME => {
+                    stops += 1;
+                    check(SandboxLimit::Keyframes, stops)?;
+                }
+                rom::ON => {
+                    let body = owner.records.get(index + 1..record.end).ok_or(INVALID)?;
+                    check(
+                        SandboxLimit::EventOps,
+                        body.iter()
+                            .filter(|step| {
+                                matches!(
+                                    step.tag,
+                                    rom::SET | rom::EMIT | rom::IF_HANDLER | rom::MATCH_HANDLER
+                                )
+                            })
+                            .count(),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        if owner.records.iter().any(|record| {
+            record.tag == rom::DIRECTIVE_ATTACHMENT
+                && bundle.string(record.symbol) == Some("material")
+        }) || owner
+            .bindings
+            .iter()
+            .any(|binding| bundle.string(binding.name) == Some("material"))
+        {
+            sandbox
+                .policy
+                .allowed_tags
+                .require_material(SourceSpan::default())
+                .map_err(BundleError::Sandbox)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct BundleEffects {
+    isolation: bool,
+    fade: bool,
+    paint: bool,
+    polygon: bool,
+    rounded: bool,
+    overlay: bool,
+    drag: bool,
+    skin: bool,
+    motion: bool,
+    blur: f32,
+}
+
+impl BundleEffects {
+    fn consider(&mut self, bundle: &FretBundle, binding: Binding) -> Result<(), BundleError> {
+        use super::bundle::ConstantValue::Bits;
+        use fret_loader::*;
+
+        let constant = || {
+            let constant = rom::literal(bundle, binding.dag)?;
+            let Bits(bits) = constant.value else {
+                return None;
+            };
+            Some((constant.ty, bits))
+        };
+        let may_enable =
+            |off: &str| constant().is_none_or(|(_, bits)| bits != blake3_64(off.as_bytes()));
+        let name = bundle.string(binding.name).ok_or(INVALID)?;
+        match name {
+            "isolation" => self.isolation |= may_enable("auto"),
+            "blend_mode" => self.isolation |= may_enable("src_over"),
+            "opacity" => {
+                self.fade |= constant()
+                    .is_none_or(|(ty, bits)| ty != TY_NUMBER_ID || f64::from_bits(bits) < 1.0)
+            }
+            "bg" | "bg_image" | "outline" | "box_shadow" | "border_color" | "@material:" => {
+                self.paint = true
+            }
+            "clip_path" => self.polygon |= may_enable("none"),
+            "radius"
+            | "radius_top_start"
+            | "radius_top_end"
+            | "radius_bottom_end"
+            | "radius_bottom_start" => {
+                self.rounded |=
+                    constant().is_none_or(|(_, bits)| f32::from_bits(bits as u32) > 0.0);
+            }
+            "layer" | "@portal:to" => self.overlay = true,
+            "drag_preview" => self.drag = true,
+            "skin" => self.skin = true,
+            "@animation:track" | "@transition:prop" => self.motion = true,
+            "backdrop_blur" => {
+                let radius = match constant() {
+                    Some((TY_NULL_LITERAL, _)) => 0.0,
+                    Some((TY_LENGTH_ID, bits)) if (bits >> 32) as u32 == LEN_TAG_PX => {
+                        f32::from_bits(bits as u32)
+                    }
+                    _ => return Err(BundleError::Sandbox(bundle_gpu_bounds())),
+                };
+                self.blur = self.blur.max(radius);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn combine(&mut self, other: Self) {
+        let Self {
+            isolation,
+            fade,
+            paint,
+            polygon,
+            rounded,
+            overlay,
+            drag,
+            skin,
+            motion,
+            blur,
+        } = other;
+        self.isolation |= isolation;
+        self.fade |= fade;
+        self.paint |= paint;
+        self.polygon |= polygon;
+        self.rounded |= rounded;
+        self.overlay |= overlay;
+        self.drag |= drag;
+        self.skin |= skin;
+        self.motion |= motion;
+        self.blur = self.blur.max(blur);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,7 +712,6 @@ struct Property {
 struct Retained {
     node: NodeId,
     identity: u64,
-    #[cfg(feature = "source")]
     record: u32,
     tag: SmolStr,
     part_name: Option<SmolStr>,
@@ -384,6 +720,7 @@ struct Retained {
     host_container: bool,
     positional: bool,
     keyed_row: bool,
+    structural_branch: bool,
     defaults: std::sync::Arc<NodeDefaults>,
     writebacks: NodeWritebacks,
     instance: usize,
@@ -395,7 +732,7 @@ struct Retained {
     theme_scope: Option<ThemeScopeId>,
     themes: SmallVec<[u64; 4]>,
     theme_context: u16,
-    part: Option<(u64, u64)>,
+    parts: SmallVec<[(u64, u64); 1]>,
     portal_host: bool,
     secret: bool,
     visible: bool,
@@ -488,7 +825,7 @@ struct EntryInputs {
 pub struct MountedBundle {
     bundle: FretBundle,
     rom: Arc<Templates>,
-    pools: Pools,
+    pools: Arc<Pools>,
     root: NodeId,
     tree: TreeId,
     store: StoreId,
@@ -499,34 +836,53 @@ pub struct MountedBundle {
     row_exits: Vec<reload::RowExit>,
     capture_properties: bool,
     properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
+    computed_styles: style::ComputedStyles,
     control_properties: BTreeMap<NodeId, Vec<inspection::ControlProperty>>,
     preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
     preview_paint: Vec<fret_core::MotionSampleLease>,
     inspected_node: Option<fret_core::OccupantId>,
     pseudo_previews: BTreeMap<NodeId, (fret_core::OccupantId, fret_core::PseudoState)>,
-    #[cfg(feature = "source")]
+    control_changes: controls::ControlChanges,
     pub(crate) changed_properties: BTreeSet<NodeId>,
-    #[cfg(feature = "source")]
     pub(crate) reset_sessions: BTreeSet<NodeId>,
-    #[cfg(feature = "source")]
     pub(crate) changed_parts: BTreeSet<NodeId>,
     instances: Vec<Instance>,
     port_schedule: ports::Schedule,
     event_sites: Vec<events::Site>,
     event_scope: Option<events::Scope>,
-    structural_reads: BTreeMap<WriteTarget, bool>,
+    structural_reads: BTreeSet<WriteTarget>,
     structural_paths: BTreeSet<PathId>,
+    has_structure: bool,
+    branches: Vec<build::Branch>,
+    branch_probe: ports::BranchProbe,
+    loop_reads: BTreeSet<WriteTarget>,
     loop_revisions: BTreeMap<PathId, Option<u64>>,
+    has_structural_loops: bool,
+    structure_environment: Option<SurfaceEnvironment>,
+    structure_direction: fret_core::Direction,
+    #[cfg(feature = "source")]
+    row_projection: Option<row_pool::RowProjection>,
     virtual_adapters: VirtualAdapters,
+    virtual_sources: Arc<BTreeMap<u16, build::VirtualSource>>,
     virtual_revisions: BTreeMap<SmolStr, Option<VirtualRevision>>,
+    virtual_windows: BTreeMap<SmolStr, SmallVec<[build::VirtualWindow; 1]>>,
+    structural_virtual_rows: BTreeSet<usize>,
     #[cfg(feature = "source")]
     virtual_budgets: BTreeMap<usize, BTreeMap<SmolStr, crate::patch::WindowBudget>>,
+    #[cfg(feature = "source")]
+    virtual_row_roots: BTreeMap<usize, build::VirtualRowRoot>,
     structure_generation: u64,
     entry: EntryInputs,
+    inherited_row_themes: SmallVec<[u64; 4]>,
     globals: BTreeMap<u16, UiValue>,
     record_fields: Arc<BTreeMap<u16, Vec<SmolStr>>>,
     tags: Vec<crate::patch::TagSpec>,
     profile: MountProfile,
+    sandbox: Option<Sandbox>,
+    sandbox_surface: Option<NodeId>,
+    sandbox_gpu: GpuAdmissionBudget,
+    sandbox_retained_gpu: GpuAdmissionBudget,
+    sandbox_gpu_lease: Option<BundleGpuLease>,
     environment: Option<SurfaceEnvironment>,
     input_roles: Vec<(SmolStr, fret_core::SeatId)>,
     role_generations: BTreeMap<SmolStr, u64>,
@@ -534,6 +890,8 @@ pub struct MountedBundle {
     presentation_seat_generation: u64,
     seat_generations: BTreeMap<fret_core::SeatId, u64>,
     focus_observations: BTreeMap<NodeId, UiValue>,
+    decorator_sites: Vec<usize>,
+    decorators: Vec<crate::patch::DecoratorAttachment>,
     portal_sites: Vec<usize>,
     portal_seats: BTreeMap<NodeId, fret_core::SeatStamp>,
     retired_portals: std::collections::BTreeSet<NodeId>,
@@ -562,6 +920,10 @@ impl std::fmt::Debug for MountedBundle {
 
 impl FretBundle {
     #[cfg(feature = "source")]
+    pub(crate) fn source_entries(&self) -> Result<Vec<(SmolStr, u16)>, BundleError> {
+        Ok(Templates::read(self)?.entries.into_iter().collect())
+    }
+    #[cfg(feature = "source")]
     pub(crate) fn public_extern_types(&self) -> Result<Vec<(ExternSlotDesc, u16)>, BundleError> {
         let rom = Templates::read(self)?;
         let types = extern_types(self, &rom)?;
@@ -585,21 +947,56 @@ impl FretBundle {
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
     ) -> Result<MountedBundle, BundleError> {
+        self.mount_on_surface(entry, tree, store, options, None)
+    }
+
+    pub(crate) fn mount_on_surface(
+        &self,
+        entry: &str,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        options: BundleMountOptions<'_>,
+        surface: Option<NodeId>,
+    ) -> Result<MountedBundle, BundleError> {
+        if options.sandbox.is_some() {
+            return tree.defer_observer_invalidations(|tree| {
+                self.mount_on_surface_impl(entry, tree, store, options, surface)
+            });
+        }
+        self.mount_on_surface_impl(entry, tree, store, options, surface)
+    }
+
+    fn mount_on_surface_impl(
+        &self,
+        entry: &str,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        options: BundleMountOptions<'_>,
+        surface: Option<NodeId>,
+    ) -> Result<MountedBundle, BundleError> {
         store.reap_dropped_mounts();
+        let checkpoint = store.action_interner().checkpoint();
         let mut mount = self.mount_candidate(entry, tree, store, options, None)?;
-        let events = mount.prepare_events(tree, store).and_then(|events| {
-            mount.update_choreography(tree, store, false)?;
+        mount.sandbox_surface = surface;
+        let surface = mount.sandbox_presentation_surface(tree);
+        let events = (|| {
+            mount.prepare_sandbox_gpu(None, tree, store, surface, GpuAdmissionBudget::default())?;
+            let events = mount.prepare_events(tree, store)?;
+            mount.update_choreography(tree, store, None)?;
             Ok(events)
-        });
+        })();
         let events = match events {
             Ok(events) => events,
             Err(error) => {
                 mount.forget_choreography(store);
+                mount.remove_sandbox_gpu_lease(store);
                 let _ = tree.remove_subtree(mount.root);
+                store.action_interner_mut().rollback(checkpoint);
                 return Err(error);
             }
         };
         mount.activate_events(tree, store, events, None, false);
+        mount.publish_sandbox_gpu(None, store, surface);
         mount.bind_structure_reads(store);
         mount.observe_focus_requests(tree, store);
         mount.publish_motion_faults(store);
@@ -612,7 +1009,25 @@ impl FretBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
-        previous: Option<&MountedBundle>,
+        previous: Option<(&MountedBundle, bool)>,
+    ) -> Result<MountedBundle, BundleError> {
+        self.mount_candidate_with_state(
+            entry,
+            (tree, store),
+            options,
+            previous,
+            #[cfg(feature = "source")]
+            None,
+        )
+    }
+
+    fn mount_candidate_with_state(
+        &self,
+        entry: &str,
+        (tree, store): (&mut UiTree, &mut DataStore),
+        options: BundleMountOptions<'_>,
+        prior: Option<(&MountedBundle, bool)>,
+        #[cfg(feature = "source")] row_seed: Option<&mut row_pool::RowSeed<'_>>,
     ) -> Result<MountedBundle, BundleError> {
         if self.header().role != BundleRole::App
             || options
@@ -621,29 +1036,66 @@ impl FretBundle {
         {
             return Err(LoadError::BindingOrVersionMismatch.into());
         }
-        let rom = Templates::read(self)?;
+        let previous = prior.map(|(mount, _)| mount);
+        let sandbox = Sandbox::for_bundle(
+            previous.and_then(|mount| mount.sandbox.as_ref()),
+            options.sandbox,
+            options.namespace,
+        )
+        .map_err(BundleError::Sandbox)?;
+        let same_image = previous.filter(|mount| self.same_image(&mount.bundle));
+        let rom = if let Some(prior) = same_image {
+            Arc::clone(&prior.rom)
+        } else {
+            Arc::new(Templates::read(self)?)
+        };
         let id = rom
-            .owners
-            .values()
-            .find(|owner| {
-                owner
-                    .records
-                    .first()
-                    .is_some_and(|record| record.tag == rom::COMPONENT)
-                    && self.string(owner.name) == Some(entry)
+            .entries
+            .get(entry)
+            .copied()
+            .or_else(|| {
+                rom.owners
+                    .values()
+                    .find(|owner| {
+                        owner
+                            .records
+                            .first()
+                            .is_some_and(|record| record.tag == rom::COMPONENT)
+                            && self.string(owner.name) == Some(entry)
+                    })
+                    .map(|owner| owner.id)
             })
-            .map(|owner| owner.id)
             .ok_or_else(|| mount_error("E408", "entry component is missing"))?;
-        let pools = Pools::read(self, &rom, options.schema_names, true)?;
+        if let Some(sandbox) = &sandbox {
+            verify_sandbox_image(self, &rom, options, sandbox)?;
+        }
         let base = PoolRelocationBase::default();
+        let pools = if let Some(prior) = same_image.filter(|prior| {
+            prior
+                .entry
+                .schema_names
+                .iter()
+                .map(SmolStr::as_str)
+                .eq(options.schema_names.iter().copied())
+        }) {
+            Arc::clone(&prior.pools)
+        } else {
+            let pools = Pools::read(self, &rom, options.schema_names, true)?;
+            pools.verify_bindings(
+                rom.owners.values().flat_map(|owner| &owner.bindings),
+                base,
+                &BTreeMap::new(),
+            )?;
+            Arc::new(pools)
+        };
         let end = pools::advance(base, pools.counts)?;
-        pools.verify_bindings(
-            rom.owners.values().flat_map(|owner| &owner.bindings),
-            base,
-            &BTreeMap::new(),
-        )?;
         let schema_count = pools.schema_count;
         let owner = rom.owners.get(&id).ok_or(INVALID)?;
+        let virtual_sources = if let Some(prior) = same_image {
+            Arc::clone(&prior.virtual_sources)
+        } else {
+            Arc::new(build::virtual_sources(self, &rom)?)
+        };
         let checkpoint = store.action_interner().checkpoint();
         let record_fields = Arc::new(
             options
@@ -657,7 +1109,7 @@ impl FretBundle {
             entry,
             owner,
             store,
-            options,
+            (options, sandbox.as_ref()),
             &record_fields,
             previous.map(|mount| &mount.bus),
         ) {
@@ -676,7 +1128,7 @@ impl FretBundle {
         );
         let mut mounted = MountedBundle {
             bundle: self.clone(),
-            rom: Arc::new(rom),
+            rom,
             pools,
             root,
             tree: tree.id(),
@@ -688,28 +1140,50 @@ impl FretBundle {
             row_exits: Vec::new(),
             capture_properties: options.capture_properties,
             properties: BTreeMap::new(),
+            computed_styles: Default::default(),
             control_properties: BTreeMap::new(),
             preview_properties: BTreeMap::new(),
             preview_paint: Vec::new(),
             inspected_node: None,
             pseudo_previews: BTreeMap::new(),
-            #[cfg(feature = "source")]
+            control_changes: controls::ControlChanges::default(),
             changed_properties: BTreeSet::new(),
-            #[cfg(feature = "source")]
             reset_sessions: BTreeSet::new(),
-            #[cfg(feature = "source")]
             changed_parts: BTreeSet::new(),
             instances: Vec::new(),
             port_schedule: ports::Schedule::default(),
             event_sites: Vec::new(),
             event_scope: None,
-            structural_reads: BTreeMap::new(),
+            structural_reads: BTreeSet::new(),
             structural_paths: BTreeSet::new(),
+            has_structure: false,
+            branches: Vec::new(),
+            branch_probe: ports::BranchProbe::default(),
+            loop_reads: BTreeSet::new(),
             loop_revisions: BTreeMap::new(),
+            has_structural_loops: false,
+            structure_environment: options.environment,
+            structure_direction: tree.root_direction(),
+            #[cfg(feature = "source")]
+            row_projection: None,
             virtual_adapters: options.virtual_adapters.cloned().unwrap_or_default(),
-            virtual_revisions: BTreeMap::new(),
+            virtual_revisions: virtual_sources
+                .values()
+                .map(|source| {
+                    let revision = options
+                        .virtual_adapters
+                        .and_then(|adapters| adapters.get(&source.name))
+                        .map(adapter_revision);
+                    (source.name.clone(), revision)
+                })
+                .collect(),
+            virtual_sources,
+            virtual_windows: BTreeMap::new(),
+            structural_virtual_rows: BTreeSet::new(),
             #[cfg(feature = "source")]
             virtual_budgets: BTreeMap::new(),
+            #[cfg(feature = "source")]
+            virtual_row_roots: BTreeMap::new(),
             structure_generation: 0,
             entry: EntryInputs {
                 name: SmolStr::new(entry),
@@ -721,10 +1195,16 @@ impl FretBundle {
                 schema_names: options.schema_names.iter().map(SmolStr::new).collect(),
                 package_name: options.package.map(SmolStr::new),
             },
+            inherited_row_themes: SmallVec::from_slice(options.inherited_row_themes),
             globals: BTreeMap::new(),
             record_fields,
             tags: options.tags.to_vec(),
             profile: options.profile,
+            sandbox,
+            sandbox_surface: None,
+            sandbox_gpu: GpuAdmissionBudget::default(),
+            sandbox_retained_gpu: GpuAdmissionBudget::default(),
+            sandbox_gpu_lease: None,
             environment: options.environment,
             input_roles: options.input_roles.to_vec(),
             role_generations: options
@@ -739,6 +1219,8 @@ impl FretBundle {
                 .map(|seat| (seat, tree.input_seat_generation(seat)))
                 .collect(),
             focus_observations: BTreeMap::new(),
+            decorator_sites: Vec::new(),
+            decorators: Vec::new(),
             portal_sites: Vec::new(),
             portal_seats: BTreeMap::new(),
             retired_portals: std::collections::BTreeSet::new(),
@@ -756,17 +1238,25 @@ impl FretBundle {
             schema_count,
         };
         let result = (|| {
-            if let Some(parent) = options.parent {
+            if let Some(parent) = options.parent.filter(|_| mounted.sandbox.is_none()) {
                 tree.append_child(parent, root).map_err(tree_error)?;
             }
             mounted.instantiate(
-                tree,
-                store,
+                (tree, store),
                 id,
                 options.parameters,
                 options.input_roles,
-                previous,
+                prior.and_then(|(mount, reset)| (!reset).then_some(mount)),
+                #[cfg(feature = "source")]
+                row_seed,
             )?;
+            mounted.check_sandbox_expansion()?;
+            mounted.sandbox_gpu = mounted.preflight_sandbox_gpu()?;
+            mounted.check_sandbox_surface(tree, options.parent, options.environment)?;
+            if let Some(parent) = options.parent.filter(|_| mounted.sandbox.is_some()) {
+                tree.append_child(parent, root).map_err(tree_error)?;
+            }
+            mounted.install_sandbox_scope(tree)?;
             mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
             mounted.link_choreography(tree, store)?;
@@ -783,9 +1273,258 @@ impl FretBundle {
 }
 
 impl MountedBundle {
-    #[cfg(feature = "source")]
-    pub(crate) fn update_virtual_adapters(&mut self, adapters: &VirtualAdapters) {
-        self.virtual_adapters = adapters.clone();
+    pub(super) fn check_sandbox_limit(
+        &self,
+        limit: SandboxLimit,
+        count: usize,
+    ) -> Result<(), BundleError> {
+        self.sandbox.as_ref().map_or(Ok(()), |sandbox| {
+            sandbox
+                .check_limit(limit, count)
+                .map_err(BundleError::Sandbox)
+        })
+    }
+
+    fn check_sandbox_expansion(&self) -> Result<(), BundleError> {
+        let Some(sandbox) = &self.sandbox else {
+            return Ok(());
+        };
+        self.check_sandbox_limit(SandboxLimit::Nodes, self.nodes.len())?;
+        let mut subscribers = BTreeMap::<_, usize>::new();
+        let mut depths = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            sandbox
+                .check_bundle_tag(&self.tags, &node.tag)
+                .map_err(BundleError::Sandbox)?;
+            let depth = node
+                .parent
+                .and_then(|parent| depths.get(parent))
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            self.check_sandbox_limit(SandboxLimit::Depth, depth)?;
+            depths.push(depth);
+            if !node.visual_sources.is_empty() {
+                let mut directives = BTreeSet::new();
+                for prop in &node.props {
+                    if self.bundle.string(prop.binding.name) != Some("@visual_from:")
+                        || !directives.insert(prop.directive)
+                    {
+                        continue;
+                    }
+                    if let Some(super::bundle::Constant {
+                        value: super::bundle::ConstantValue::Bits(target),
+                        ..
+                    }) = rom::literal(&self.bundle, prop.binding.dag)
+                        && let Some(source) = self.scoped_handle(prop.instance, target)
+                    {
+                        let count = subscribers.entry(source).or_default();
+                        *count += 1;
+                        self.check_sandbox_limit(SandboxLimit::VisualSubscribers, *count)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_sandbox_gpu(&self) -> Result<GpuAdmissionBudget, BundleError> {
+        let Some(sandbox) = &self.sandbox else {
+            return Ok(GpuAdmissionBudget::default());
+        };
+        let mut skin = BundleEffects::default();
+        for entry in self.rom.skins.values() {
+            if let Some(owner) = self.rom.owners.get(&entry.owner) {
+                for &binding in &owner.bindings {
+                    skin.consider(&self.bundle, binding)?;
+                }
+            }
+        }
+        let animated_fade = self.rom.owners.values().any(|owner| {
+            owner.frames.iter().any(|frame| {
+                owner.children(frame.record).any(|(_, record)| {
+                    record.tag == rom::PROPERTY
+                        && self.bundle.string(record.symbol) == Some("opacity")
+                })
+            })
+        });
+        let mut budget = GpuAdmissionBudget::default();
+        let mut branches = vec![false; self.nodes.len()];
+        for node in &self.nodes {
+            if let Some(parent) = node.parent.and_then(|parent| branches.get_mut(parent)) {
+                *parent = true;
+            }
+        }
+        let mut drag = false;
+        let mut blur = 0.0_f32;
+        let mut overlays = 0;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let mut effects = BundleEffects::default();
+            for prop in &node.props {
+                effects.consider(&self.bundle, prop.binding)?;
+            }
+            for caller in self.caller_styles.get(&index).into_iter().flatten() {
+                let owner = self
+                    .instances
+                    .get(caller.instance)
+                    .and_then(|instance| self.rom.owners.get(&instance.owner))
+                    .ok_or(INVALID)?;
+                let end = owner.records.get(caller.record).ok_or(INVALID)?.end;
+                let records = owner.records.get(caller.record..end).ok_or(INVALID)?;
+                for binding in records.iter().flat_map(|record| owner.refs(record)) {
+                    effects.consider(&self.bundle, binding)?;
+                }
+            }
+            if effects.skin {
+                effects.combine(skin);
+            }
+            let faded = effects.fade || effects.motion && animated_fade;
+            let branch = branches[index];
+            let content = !matches!(node.defaults.kind, NodeKind::Box);
+            let overlapping = branch || content && effects.paint || effects.blur > 0.0;
+            budget.isolated_layers += u64::from(effects.isolation || faded && overlapping);
+            budget.clip_paths += u64::from(effects.polygon) + u64::from(effects.rounded);
+            budget.backdrop_blurs +=
+                u64::from(effects.blur > 0.0) * (1 + u64::from(effects.overlay));
+            blur = blur.max(effects.blur);
+            drag |= effects.drag;
+            overlays += usize::from(effects.overlay);
+        }
+        self.check_sandbox_limit(SandboxLimit::Overlays, overlays)?;
+        budget.nesting_depth = budget.isolated_layers;
+        sandbox
+            .bound_bundle_gpu(budget, blur, drag)
+            .map_err(BundleError::Sandbox)
+    }
+
+    pub(crate) fn sandbox_gpu_budget(&self) -> GpuAdmissionBudget {
+        self.sandbox_gpu
+            .combine(self.sandbox_retained_gpu, SourceSpan::default())
+            .expect("admitted GPU reservation")
+    }
+
+    pub(super) fn prepare_sandbox_gpu(
+        &mut self,
+        previous: Option<&Self>,
+        tree: &UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        retained: GpuAdmissionBudget,
+    ) -> Result<(), BundleError> {
+        let Some(sandbox) = &self.sandbox else {
+            return Ok(());
+        };
+        self.sandbox_retained_gpu = retained;
+        let span = SourceSpan::default();
+        let total = self
+            .sandbox_gpu
+            .combine(self.sandbox_retained_gpu, span)
+            .map_err(BundleError::Sandbox)?;
+        total
+            .check(sandbox.policy.limits.gpu, span)
+            .map_err(BundleError::Sandbox)?;
+        self.check_sandbox_surface(tree, Some(surface), self.environment)?;
+        let token = if let Some(lease) =
+            previous.and_then(|previous| previous.sandbox_gpu_lease.as_ref())
+        {
+            lease.token
+        } else {
+            let lease = BundleGpuLease::new(store, tree)?;
+            let token = lease.token;
+            self.sandbox_gpu_lease = Some(lease);
+            token
+        };
+        store
+            .admit_bundle_gpu(token, (tree.id(), tree.interaction_root(surface)), total)
+            .map_err(BundleError::Sandbox)
+    }
+
+    pub(crate) fn admit_sandbox_surface(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        environment: Option<SurfaceEnvironment>,
+    ) -> Result<(), BundleError> {
+        self.check_sandbox_surface(tree, Some(surface), environment)?;
+        if let Some(lease) = &self.sandbox_gpu_lease {
+            store
+                .admit_bundle_gpu(
+                    lease.token,
+                    (tree.id(), tree.interaction_root(surface)),
+                    self.sandbox_gpu_budget(),
+                )
+                .map_err(BundleError::Sandbox)?;
+        }
+        Ok(())
+    }
+
+    fn sandbox_presentation_surface(&self, tree: &UiTree) -> NodeId {
+        tree.interaction_root(self.sandbox_surface.unwrap_or(self.root))
+    }
+
+    pub(super) fn publish_sandbox_gpu(
+        &mut self,
+        previous: Option<&mut Self>,
+        store: &mut DataStore,
+        surface: NodeId,
+    ) {
+        if let Some(previous) = previous {
+            self.sandbox_gpu_lease = previous
+                .sandbox_gpu_lease
+                .take()
+                .or(self.sandbox_gpu_lease.take());
+        }
+        if let Some(lease) = &self.sandbox_gpu_lease {
+            store.publish_gpu_reservation(lease.token, surface, self.sandbox_gpu_budget());
+            store.retain_published_mount(lease.token);
+        }
+    }
+
+    fn remove_sandbox_gpu_lease(&mut self, store: &mut DataStore) {
+        if let Some(lease) = self.sandbox_gpu_lease.take() {
+            store.remove_mount(lease.token);
+        }
+    }
+
+    pub(in crate::runtime) fn check_sandbox_surface(
+        &self,
+        tree: &UiTree,
+        surface: Option<NodeId>,
+        environment: Option<SurfaceEnvironment>,
+    ) -> Result<(), BundleError> {
+        self.sandbox.as_ref().map_or(Ok(()), |sandbox| {
+            sandbox
+                .check_bundle_surface(self.sandbox_gpu_budget(), tree, surface, environment)
+                .map_err(BundleError::Sandbox)
+        })
+    }
+
+    pub(super) fn check_sandbox_scope(
+        &self,
+        tree: &UiTree,
+        root: NodeId,
+    ) -> Result<(), BundleError> {
+        if let Some(sandbox) = &self.sandbox {
+            let limits = sandbox.policy.limits;
+            tree.check_mount_interaction_limits(root, limits.max_overlays, limits.max_timers)
+                .map_err(sandbox_interaction_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_sandbox_scope(&self, tree: &mut UiTree) -> Result<(), BundleError> {
+        if let Some(sandbox) = &self.sandbox {
+            let limits = sandbox.policy.limits;
+            tree.set_mount_interaction_limits(
+                self.root,
+                Arc::downgrade(&self.lifetime),
+                limits.max_overlays,
+                limits.max_timers,
+            )
+            .map_err(sandbox_interaction_error)?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "source")]
@@ -903,6 +1642,97 @@ impl MountedBundle {
         ))
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn instance_id(
+        &self,
+        root: crate::InstanceId,
+        node: NodeId,
+    ) -> Option<crate::InstanceId> {
+        let scope = if node == self.root {
+            0
+        } else {
+            let node = self
+                .nodes
+                .iter()
+                .find(|entry| entry.node == node && !entry.exiting)?;
+            self.instances.get(node.instance)?.state_scope
+        };
+        self.scoped_instance_id(root, scope)
+    }
+
+    #[cfg(feature = "source")]
+    fn scoped_instance_id(
+        &self,
+        root: crate::InstanceId,
+        scope: usize,
+    ) -> Option<crate::InstanceId> {
+        if scope == 0 {
+            return Some(root);
+        }
+        let identity = self.instances.get(scope)?.identity;
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&root.0.to_le_bytes());
+        key[8..].copy_from_slice(&identity.to_le_bytes());
+        let id = crate::InstanceId(blake3_64(&key));
+        (id != root).then_some(id)
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn instance_state_path(
+        &self,
+        root: crate::InstanceId,
+        id: crate::InstanceId,
+        template: Option<&str>,
+        name: &str,
+    ) -> Option<PathId> {
+        let mut matches = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|&(index, instance)| {
+                index == instance.state_scope && self.scoped_instance_id(root, index) == Some(id)
+            });
+        let (scope, instance) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let owner = self.rom.owners.get(&instance.owner)?;
+        if template.is_some_and(|name| self.bundle.string(owner.name) != Some(name)) {
+            return None;
+        }
+        let slot = self.public_state_slot(owner, name)?;
+        self.diagnostic_target_path(WriteTarget::State {
+            instance: scope,
+            slot,
+        })
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn global_state_path(&self, name: &str) -> Option<PathId> {
+        let mut slots = self
+            .rom
+            .globals
+            .iter()
+            .filter_map(|id| self.public_state_slot(self.rom.owners.get(id)?, name));
+        let slot = slots.next()?;
+        slots.next().is_none().then_some(())?;
+        self.diagnostic_input_path(None, fret_loader::OP_LOAD_STATE, slot)
+    }
+
+    #[cfg(feature = "source")]
+    fn public_state_slot(&self, owner: &rom::Owner, name: &str) -> Option<u16> {
+        owner
+            .records
+            .iter()
+            .filter(|record| record.tag == rom::STATE)
+            .flat_map(|record| owner.refs(record))
+            .find(|binding| {
+                binding.taint == fret_loader::TAINT_PUBLIC
+                    && self.bundle.string(binding.name) == Some(name)
+            })?
+            .slot
+    }
+
     /// Returns the authored part name of a mounted node.
     pub fn part(&self, node: NodeId) -> Option<&str> {
         self.nodes
@@ -988,8 +1818,26 @@ impl MountedBundle {
     /// as doing so clears Mod quota diagnostics before `flush` runs.
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
+        let surface = self.sandbox_presentation_surface(tree);
         let prepared = self.prepare_structure(tree, store, None, self.environment, false)?;
-        self.flush_admitted(tree, store, prepared.map(|prepared| *prepared))
+        if prepared.is_none() {
+            self.admit_sandbox_surface(tree, store, surface, self.environment)?;
+        }
+        self.flush_admitted(tree, store, prepared.map(|prepared| *prepared))?;
+        self.publish_sandbox_surface(store, tree, surface);
+        Ok(())
+    }
+
+    pub(crate) fn publish_sandbox_surface(
+        &mut self,
+        store: &mut DataStore,
+        tree: &UiTree,
+        surface: NodeId,
+    ) {
+        if self.row_exits.is_empty() && self.retired_portals.is_empty() {
+            self.sandbox_retained_gpu = GpuAdmissionBudget::default();
+        }
+        self.publish_sandbox_gpu(None, store, tree.interaction_root(surface));
     }
 
     pub(crate) fn flush_admitted(
@@ -1019,9 +1867,9 @@ impl MountedBundle {
         }
         self.reap_row_exits(tree, store);
         self.refresh_values(tree, store)?;
-        self.update_choreography(tree, store, false)?;
+        self.update_choreography(tree, store, None)?;
         self.publish_nodes(tree, store)?;
-        self.refresh_portals(tree, store, false)?;
+        self.refresh_portals(tree, store)?;
         self.observe_focus_requests(tree, store);
         self.publish_motion_faults(store);
         Ok(())
@@ -1052,6 +1900,13 @@ impl MountedBundle {
         store: &mut DataStore,
     ) -> Result<ModMount, BundleError> {
         self.check_owner(tree, store)?;
+        if self.sandbox.is_some() {
+            return Err(BundleError::Sandbox(issue(
+                ValidationKind::GpuBoundsUnproved,
+                SourceSpan::default(),
+                "a Mod cannot replace restricted App paint without a combined admission proof",
+            )));
+        }
         let bundle = archive.bundle();
         if bundle.header().role != BundleRole::Mod
             || self.package != Some(bundle.header().binding_hash)
@@ -1177,6 +2032,7 @@ impl MountedBundle {
     pub fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         self.forget_choreography(store);
+        self.remove_sandbox_gpu_lease(store);
         self.deactivate_events(tree, store);
         for (node, config) in self.drag {
             crate::patch::configuration::DragConfig::default().apply(
@@ -1240,6 +2096,18 @@ fn adapter_revision(snapshot: &VirtualAdapterSnapshot) -> VirtualRevision {
     VirtualRevision {
         generation: snapshot.generation(),
         revision: snapshot.revision(),
+    }
+}
+
+fn sandbox_interaction_error(error: fret_core::TreeError) -> BundleError {
+    match error {
+        fret_core::TreeError::MountOverlayLimit(max) => {
+            BundleError::Sandbox(SandboxLimit::Overlays.issue(max, SourceSpan::default()))
+        }
+        fret_core::TreeError::MountTimerLimit(max) => {
+            BundleError::Sandbox(SandboxLimit::Timers.issue(max, SourceSpan::default()))
+        }
+        _ => tree_error(error),
     }
 }
 

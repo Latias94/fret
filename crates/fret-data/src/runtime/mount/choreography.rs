@@ -9,10 +9,11 @@ use std::{
 use fret_core::{
     ClockDomain, NodeId, OccupantId, PseudoState, TreeId, UiTree,
     behaviors::{MarkerEvent, MotionProperty},
-    input::{ActionInterner, CueSpec},
+    input::{ActionInterner, CueSpec, HapticKind},
 };
 use fret_loader::{
-    NominalTypeKind, TAINT_PUBLIC, TY_BOOL_ID, TY_DURATION_ID, resolve_choreography,
+    NominalTypeKind, TAINT_PUBLIC, TY_ASSET_CUE_ID, TY_BOOL_ID, TY_DURATION_ID, TY_INT_ID,
+    TY_NUMBER_ID, TY_U64_ID, resolve_choreography,
 };
 use slotmap::Key;
 use smol_str::SmolStr;
@@ -183,41 +184,37 @@ impl MountedBundle {
                                 };
                             }
                             rom::MOTION_CUE => {
-                                let &[cue, at] = owner.payload(item) else {
+                                let (0, &[cue, at, haptic, param]) =
+                                    (item.flags, owner.payload(item))
+                                else {
                                     return Err(rom::INVALID.into());
                                 };
-                                let value = vm::evaluate(&self.bundle, cue, &input, tree)
-                                    .map_err(|_| rom::INVALID)?;
-                                let cue = value
-                                    .value()
-                                    .as_asset()
-                                    .and_then(|id| self.bundle.cue_id(id))
-                                    .ok_or(rom::INVALID)?;
+                                let cue = self.choreography_cue(
+                                    [cue, haptic, param],
+                                    owner.id,
+                                    &input,
+                                    tree,
+                                )?;
                                 linked.markers.push(Marker::new(
                                     None,
                                     self.choreography_time(at, owner.id, &input, tree)?,
-                                    AuthoredMarkerEvent::Cue(CueSpec {
-                                        cue,
-                                        haptic: Default::default(),
-                                        param: None,
-                                    }),
+                                    AuthoredMarkerEvent::Cue(cue),
                                     false,
                                 ));
                             }
                             rom::MOTION_TARGET => {
                                 let name = self.bundle.string(item.handle).ok_or(rom::INVALID)?;
-                                let id = frame.handles.get(name).ok_or(rom::INVALID)?;
-                                let target = self
-                                    .nodes
-                                    .iter()
-                                    .position(|node| node.node == *id)
-                                    .ok_or(rom::INVALID)?;
-                                targets.insert(SmolStr::new(name), target);
+                                let target = frame.handles.get(name).and_then(|id| {
+                                    self.nodes.iter().position(|node| node.node == *id)
+                                });
+                                if let Some(target) = target {
+                                    targets.insert(SmolStr::new(name), target);
+                                }
                                 let input = Inputs::app(
                                     self,
                                     store,
                                     Some(instance),
-                                    Some(target),
+                                    target.or(frame.theme_parent),
                                     Some(tree),
                                 );
                                 for (track, _) in owner
@@ -261,7 +258,7 @@ impl MountedBundle {
                                         .copied()
                                         .chain(samples.iter().map(|(lane, _)| *lane))
                                     {
-                                        if !writers.insert((target, phase, lane)) {
+                                        if !writers.insert((name, phase, lane)) {
                                             return Err(rom::INVALID.into());
                                         }
                                     }
@@ -308,7 +305,9 @@ impl MountedBundle {
                 let matrix = resolve_choreography(count, coverage).ok_or(rom::INVALID)?;
                 let program = Arc::new(Program::from_verified_edges(count, matrix, edges));
                 for (name, property) in program.writers().collect::<BTreeSet<_>>() {
-                    if !channels.insert((targets[name], property)) {
+                    if let Some(&target) = targets.get(name)
+                        && !channels.insert((target, property))
+                    {
                         return Err(rom::INVALID.into());
                     }
                 }
@@ -325,6 +324,62 @@ impl MountedBundle {
         }
         self.choreography = declarations;
         Ok(())
+    }
+
+    fn choreography_cue(
+        &self,
+        [cue, haptic, param]: [u32; 3],
+        owner: u16,
+        input: &Inputs<'_>,
+        tree: &mut UiTree,
+    ) -> Result<CueSpec, BundleError> {
+        let verify = |id, accepted: &[u16]| {
+            self.bundle.dag(id).is_some_and(|dag| {
+                dag.owner == owner && dag.taint == TAINT_PUBLIC && accepted.contains(&dag.result_ty)
+            })
+        };
+        if !verify(cue, &[TY_ASSET_CUE_ID])
+            || (haptic != NO_REF && !verify(haptic, &[TY_U64_ID]))
+            || (param != NO_REF && !verify(param, &[TY_NUMBER_ID, TY_INT_ID]))
+        {
+            return Err(rom::INVALID.into());
+        }
+        let cue = vm::evaluate(&self.bundle, cue, input, tree)
+            .ok()
+            .and_then(|result| self.bundle.cue_id(result.value().as_asset()?))
+            .ok_or(rom::INVALID)?;
+        let haptic = if haptic == NO_REF {
+            HapticKind::None
+        } else {
+            use HapticKind as H;
+            let value =
+                vm::evaluate(&self.bundle, haptic, input, tree).map_err(|_| rom::INVALID)?;
+            style::enum_value(
+                value.value(),
+                &[
+                    ("none", H::None),
+                    ("light", H::Light),
+                    ("medium", H::Medium),
+                    ("heavy", H::Heavy),
+                    ("selection", H::Selection),
+                    ("success", H::Success),
+                    ("warning", H::Warning),
+                    ("error", H::Error),
+                ],
+            )
+            .ok_or(rom::INVALID)?
+        };
+        let param = if param == NO_REF {
+            None
+        } else {
+            Some(
+                vm::evaluate(&self.bundle, param, input, tree)
+                    .ok()
+                    .and_then(|result| style::number(result.value()))
+                    .ok_or(rom::INVALID)?,
+            )
+        };
+        Ok(CueSpec { cue, haptic, param })
     }
 
     fn choreography_time(
@@ -357,7 +412,7 @@ impl MountedBundle {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        reload: bool,
+        previous: Option<(&MountedBundle, bool)>,
     ) -> Result<(), BundleError> {
         let key = (tree.id(), self.root);
         if self.choreography.is_empty() && !store.bundle_choreography.0.contains_key(&key) {
@@ -365,7 +420,7 @@ impl MountedBundle {
         }
         let mut playback = store.bundle_choreography.0.remove(&key).unwrap_or_default();
         playback.lifetime = Arc::downgrade(&self.lifetime);
-        let result = playback.update(self, tree, store, reload);
+        let result = playback.update(self, tree, store, previous);
         if !playback.players.is_empty() {
             store.bundle_choreography.0.insert(key, playback);
         }
@@ -379,8 +434,23 @@ impl MountedBundle {
     pub(super) fn holds_choreography_exit(&self, store: &DataStore, node: NodeId) -> bool {
         store
             .bundle_choreography
-            .0
-            .get(&(self.tree, self.root))
+            .holds_exit(self.tree, self.root, node)
+    }
+
+    pub(super) fn choreography_targets(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.choreography.iter().flat_map(|declaration| {
+            declaration
+                .targets
+                .values()
+                .map(|&index| self.nodes[index].node)
+        })
+    }
+}
+
+impl Store {
+    pub(super) fn holds_exit(&self, tree: TreeId, mount: NodeId, node: NodeId) -> bool {
+        self.0
+            .get(&(tree, mount))
             .is_some_and(|playback| playback.exits.contains(&generation(node)))
     }
 }
@@ -395,7 +465,7 @@ impl Playback {
         mount: &mut MountedBundle,
         tree: &mut UiTree,
         store: &DataStore,
-        reload: bool,
+        previous: Option<(&MountedBundle, bool)>,
     ) -> Result<(), BundleError> {
         let now = tree.motion_time_in(ClockDomain::Real);
         let reduced = tree.reduced_motion();
@@ -420,7 +490,7 @@ impl Playback {
                 }
             }
         }
-        if reload {
+        if let Some((_, true)) = previous {
             let mut output = Output {
                 tree,
                 actions: store.action_interner(),
@@ -438,10 +508,9 @@ impl Playback {
                             && player
                                 .runtime
                                 .matches_reload(&player.program, &decl.program, None)
-                            && player
-                                .runtime
-                                .bound_generations()
-                                .all(|generation| targets.contains(&generation))
+                            && player.runtime.bound_generations().all(|generation| {
+                                targets.contains(&generation) || output.exits.contains(&generation)
+                            })
                     });
                 if !reuse {
                     player.runtime.cancel(|event| output.apply(event));
@@ -483,6 +552,23 @@ impl Playback {
                 nodes: &self.nodes,
                 sites: BTreeMap::new(),
             };
+            if let Some((previous, false)) = previous
+                && let Some(prior) = previous
+                    .choreography
+                    .iter()
+                    .find(|prior| prior.site == declaration.site)
+            {
+                for (name, &index) in &prior.targets {
+                    let node = &previous.nodes[index];
+                    if !declaration.targets.contains_key(name)
+                        && candidates.tree.kind(node.node).is_some()
+                    {
+                        candidates
+                            .sites
+                            .insert(name, (node.node, false, node.visible));
+                    }
+                }
+            }
             for (name, &index) in &declaration.targets {
                 let retained = &mount.nodes[index];
                 let id = retained.node;

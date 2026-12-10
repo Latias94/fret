@@ -1,7 +1,7 @@
 use fret_compiler::{CompileOptions, MemoryPackageFs, Severity};
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{AxisSizing, DisplayMode, LayoutPass, Length, ViewportMetrics};
-use fret_core::semantics::{SemanticsFlags, SemanticsRole};
+use fret_core::semantics::SemanticsRole;
 use fret_core::{
     ChangeSource, CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, NodeKind, PseudoState,
     UiAction, UiTree, ValueEdit,
@@ -470,22 +470,21 @@ export component Main() wraps headless::AlertDialog {
     let root = mount.root();
     let surface = mount.named_node("surface").unwrap();
     let trigger = mount.named_node("trigger").unwrap();
-    let popup = mount.named_node("popup").unwrap();
-    let accept = mount.named_node("accept").unwrap();
-    let label = mount.named_node("label").unwrap();
+    assert!(mount.named_node("popup").is_none());
     let layout =
         |tree: &mut UiTree| tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
     layout(&mut tree);
     tree.set_focus(Some(trigger));
     assert_eq!(tree.focused(), Some(trigger));
-    assert!(tree.semantic_flags(label).contains(SemanticsFlags::HIDDEN));
-    let before = tree.kind(label).cloned();
     assert!(store.set(message, "pending".into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.kind(label), before.as_ref());
+    assert!(mount.named_node("label").is_none());
     assert!(store.set(open, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
     layout(&mut tree);
+    let popup = mount.named_node("popup").unwrap();
+    let accept = mount.named_node("accept").unwrap();
+    let label = mount.named_node("label").unwrap();
     assert_eq!(tree.portal_host(popup).unwrap().panel(), surface);
     assert_eq!(tree.layer_surface(popup), Some(root));
     assert_eq!(tree.focused(), Some(accept));
@@ -526,7 +525,7 @@ export component Main() wraps headless::AlertDialog {
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(popup), None);
     assert_eq!(tree.focused(), Some(trigger));
-    assert!(tree.semantic_flags(label).contains(SemanticsFlags::HIDDEN));
+    assert!(tree.kind(label).is_none());
 }
 
 #[test]

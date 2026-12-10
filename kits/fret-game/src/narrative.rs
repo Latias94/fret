@@ -214,8 +214,8 @@ impl DialogBox {
         reduced_motion: bool,
     ) -> bool {
         let already_same = matches!(
-            tree.kind(text_node),
-            Some(fret_core::NodeKind::Text(current)) if current.as_str() == self.line.as_ref()
+            tree.text_content(text_node),
+            Some(fret_core::text::TextContent::Plain(current)) if current == self.line.as_ref()
         );
         if !already_same
             && tree

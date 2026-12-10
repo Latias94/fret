@@ -321,6 +321,8 @@ pub struct DrawList {
     revision_base: u64,
     font_scope: FontScope,
     capacity_window: crate::capacity::CapacityWindow<13>,
+    reserved_commands: usize,
+    reserved_glyphs: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -386,6 +388,8 @@ impl Clone for DrawList {
             revision_base: self.revision_base,
             font_scope: self.font_scope,
             capacity_window: Default::default(),
+            reserved_commands: self.reserved_commands,
+            reserved_glyphs: self.reserved_glyphs,
         }
     }
 }
@@ -417,7 +421,18 @@ impl DrawList {
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
             capacity_window: Default::default(),
+            reserved_commands: 0,
+            reserved_glyphs: 0,
         }
+    }
+
+    /// Creates a list whose reserved command and glyph capacities act as a permanent floor
+    /// that [`Self::recycle_frame`] will not reclaim below across quiet frames.
+    pub fn with_reserved_floor(commands: usize, glyphs: usize) -> Self {
+        let mut list = Self::with_capacity(commands, glyphs);
+        list.reserved_commands = commands;
+        list.reserved_glyphs = glyphs;
+        list
     }
 
     /// Returns the command stream in paint order.
@@ -884,33 +899,34 @@ impl DrawList {
     /// Oversized buffers are reclaimed after a full window of smaller extractions.
     pub fn recycle_frame(&mut self) {
         macro_rules! recycle {
-            ($($column:ident),+ $(,)?) => {{
+            ($($column:ident => $floor:expr),+ $(,)?) => {{
                 let peak = self.capacity_window.observe([$(self.$column.len()),+]);
                 self.clear();
                 if let Some(peak) = peak {
                     let mut peak = peak.into_iter();
                     $(if let Some(target) = crate::capacity::trim_target(
-                        self.$column.capacity(), peak.next().unwrap(),
+                        self.$column.capacity(),
+                        peak.next().unwrap().max($floor),
                     ) {
-                        self.$column.shrink_to(target);
+                        self.$column.shrink_to(target.max($floor));
                     })+
                 }
             }};
         }
         recycle!(
-            commands,
-            glyphs,
-            glyph_modulations,
-            icons,
-            decorations,
-            box_shadows,
-            gradient_stops,
-            color_matrices,
-            quad_paint,
-            texture_paint,
-            clip_polygons,
-            material_bytes,
-            transforms
+            commands => self.reserved_commands,
+            glyphs => self.reserved_glyphs,
+            glyph_modulations => 0,
+            icons => 0,
+            decorations => 0,
+            box_shadows => 0,
+            gradient_stops => 0,
+            color_matrices => 0,
+            quad_paint => 0,
+            texture_paint => 0,
+            clip_polygons => 0,
+            material_bytes => 0,
+            transforms => 0,
         );
     }
 
@@ -1823,5 +1839,29 @@ mod tests {
             *vertex_count = 6;
         }
         assert_ne!(list.fingerprint(), hash);
+    }
+
+    #[test]
+    fn recycle_frame_preserves_reserved_floor_across_quiet_windows() {
+        let mut list = DrawList::with_reserved_floor(1536, 1536);
+        let initial_commands = list.commands.capacity();
+        let initial_glyphs = list.glyphs.capacity();
+        assert!(initial_commands >= 1536);
+        assert!(initial_glyphs >= 1536);
+
+        for _ in 0..305 {
+            list.recycle_frame();
+        }
+        assert!(list.commands.capacity() >= 1536);
+        assert!(list.glyphs.capacity() >= 1536);
+
+        // Transient spikes far above the floor still reclaim, but never below the floor.
+        list.glyphs.reserve(12_000);
+        assert!(list.glyphs.capacity() >= 12_000);
+        for _ in 0..300 {
+            list.recycle_frame();
+        }
+        assert!(list.glyphs.capacity() >= 1536);
+        assert!(list.glyphs.capacity() < 12_000);
     }
 }

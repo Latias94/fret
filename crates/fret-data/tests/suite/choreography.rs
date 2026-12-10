@@ -241,10 +241,7 @@ fn wait_exit_with_only_an_infinite_animation_opens_at_commit() {
     ui.mode("Second");
     ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap();
     assert!(!ui.tree.is_exiting_snapshot(old));
-    assert_eq!(
-        ui.tree.style(old).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None,
-    );
+    assert!(ui.tree.kind(old).is_none());
     assert!(ui.tree.animation_running(steady));
     assert_eq!(
         ui.tree.drain_cues().next().unwrap().cue.0.as_str(),

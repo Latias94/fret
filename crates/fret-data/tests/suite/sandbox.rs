@@ -259,13 +259,13 @@ fn restricted_source_loader_enforces_path_boundaries_and_parse_limits() {
 }
 
 #[test]
-fn source_mount_requires_the_app_entry_and_rejects_restricted_profiles() {
+fn restricted_source_mount_admits_the_app_entry_and_rejects_unknown_entries() {
     let source = parse_blueprint("@fret(1)\nexport component Main() { row &panel }").unwrap();
     let draft = BlueprintDraft::new(source);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let parent = tree.spawn(fret_core::NodeKind::Box, Default::default());
-    let error = draft
+    let mut mount = draft
         .mount(
             &mut tree,
             &mut store,
@@ -273,11 +273,20 @@ fn source_mount_requires_the_app_entry_and_rejects_restricted_profiles() {
             Some(MountId("mod.editor".into())),
             &authoring_policy(),
         )
+        .unwrap();
+    assert!(mount.named_node("panel").is_some());
+    mount.unmount(&mut tree, &mut store);
+    let error = draft
+        .mount(
+            &mut tree,
+            &mut store,
+            "Missing",
+            Some(MountId("mod.editor".into())),
+            &authoring_policy(),
+        )
         .unwrap_err();
     assert!(
-        error
-            .iter()
-            .any(|issue| issue.message.contains("cannot enforce")),
+        error.iter().any(|issue| issue.message.contains("entry")),
         "{error:?}"
     );
     assert!(tree.children(parent).is_empty());

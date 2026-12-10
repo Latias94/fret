@@ -590,15 +590,10 @@ impl CompiledModule {
         #[cfg(feature = "source")]
         if self.bundle.is_some() {
             let mut manifest = self.document_manifest();
-            let root = self
-                .source
-                .compilation
-                .as_ref()
-                .and_then(|source| source.standalone_file)
-                .unwrap_or(0);
+            let span = self.bundle_entries[template];
             manifest
                 .templates
-                .retain(|entry| entry.span.file_id == root && entry.name == template);
+                .retain(|entry| entry.name == template && entry.span == span);
             return Ok(manifest);
         }
         let root = self
@@ -613,7 +608,24 @@ impl CompiledModule {
     #[cfg(feature = "source")]
     pub(super) fn document_manifest(&self) -> BlueprintManifest {
         if self.bundle.is_some() {
-            return crate::blueprint::source_compile::document_capabilities(&self.source);
+            let mut manifest =
+                crate::blueprint::source_compile::document_capabilities(&self.source);
+            for (name, &span) in &self.bundle_entries {
+                if !manifest
+                    .templates
+                    .iter()
+                    .any(|entry| entry.name == *name && entry.span == span)
+                {
+                    manifest.templates.push(crate::blueprint::ManifestEntry {
+                        name: name.clone(),
+                        span,
+                        channel: None,
+                        instance_local: false,
+                        local_declaration: None,
+                    });
+                }
+            }
+            return manifest;
         }
         let root = self.templates.get("Main").and_then(Template::index);
         self.describe(

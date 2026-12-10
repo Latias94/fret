@@ -1,16 +1,19 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
-use std::time::Duration;
 
 use fret_core::{
-    ActiveInputDevice, InputEvent, NodeKind, NodeStyle, SeatId, UiTree,
+    ActiveInputDevice, InputEvent, NodeId, NodeKind, NodeStyle, SeatId, UiTree,
     behaviors::{Layer, LayerKind},
     layout::{AlignItems, Length, Overflow, ViewportMetrics},
     observe::{CoreFrameStats, UiObserver},
     paint::PaintCache,
-    text::TextLayoutCache,
+    text::{TextLayoutCache, TextStyle, WhiteSpace},
 };
 use fret_data::{
     DataStore,
@@ -29,7 +32,7 @@ use fret_game::{
     spatial::{MarkerRayDepth, WorldMarker, WorldMarkerPlacement},
     stack::{ActivatableStack, CancelOutcome, InputRoutePolicy, PromptDevice},
 };
-use fret_render::{DrawList, Rect};
+use fret_render::{DrawCmd, DrawList, Rect};
 use fret_test::{FretTester, measure_allocations};
 
 #[derive(Default)]
@@ -41,17 +44,30 @@ impl UiObserver for LayoutCounter {
     }
 }
 
+fn node(ui: &FretTester, handle: &str) -> NodeId {
+    ui.mounted().unwrap().named_node(handle).unwrap()
+}
+
+fn text_content(ui: &FretTester, node: NodeId) -> &str {
+    ui.tree.text_content(node).unwrap().as_str()
+}
+
 #[test]
-fn damage_pool_128_slots_updates_real_amounts_with_zero_relayouts_and_zero_steady_allocs() {
+fn damage_pool_reserves_peak_draw_storage_and_updates_without_relayout_or_allocation() {
+    const PEAK: usize = 128;
+    const WARM_SLOTS: usize = 8;
+    const STEP: f32 = 1.0 / 120.0;
     let mut source = String::from(
-        "@fret(1)\ntemplate Main {\n  game_damage_numbers {\n    key: \"dmg\"\n    width: 400px\n    height: 300px\n    pointer-filter: \"ignore-tree\"\n",
+        "@fret(1)\nexport component Main() {\n  game_damage_numbers &dmg(w: 480px, h: 320px, hit: .none) {\n    stack(w: .fill, h: .fill) {\n",
     );
-    for idx in 0..128 {
-        source.push_str(&format!(
-            "    text(\"0\") @part(slot) {{ key: \"d{idx}\"; item-key: \"{idx}\"; position: \"absolute\"; inset-left: 0px; inset-top: 0px; width: 64px; height: 22px; clip-children: true; white-space: \"nowrap\" }}\n"
-        ));
+    for idx in 0..PEAK {
+        writeln!(
+            source,
+            "      host_slot &d{idx}(key: \"d{idx}\", item_key: {idx}u64, anchor: .top_left, w: 128px, h: 22px, opacity: 0, a11y: .decorative) as part slot",
+        )
+        .unwrap();
     }
-    source.push_str("  }\n}\n");
+    source.push_str("    }\n  }\n}\n");
 
     let blueprint = parse_blueprint(&source).unwrap();
     let mut ui = FretTester::mount_with_options(
@@ -66,162 +82,227 @@ fn damage_pool_128_slots_updates_real_amounts_with_zero_relayouts_and_zero_stead
         },
     )
     .unwrap();
+    let label_style = NodeStyle::default().with(|style| {
+        style.width = Length::Px(128.0);
+        style.height = Length::Px(22.0);
+        style.clip_children = true;
+    });
+    let typography = TextStyle::default().with(|style| {
+        style.white_space = WhiteSpace::NoWrap;
+        style.tabular_nums = true;
+    });
+    let labels: [NodeId; PEAK] = std::array::from_fn(|idx| {
+        let slot = node(&ui, &format!("d{idx}"));
+        assert!(ui.mounted().unwrap().is_host_container(slot));
+        let label = ui
+            .tree
+            .spawn_child(slot, NodeKind::Text("".into()), label_style.clone())
+            .unwrap();
+        ui.tree
+            .node_mut(label)
+            .unwrap()
+            .set_text_style(Some(typography.clone()))
+            .unwrap();
+        label
+    });
     ui.pump(Duration::ZERO).unwrap();
 
-    let dmg_node = ui.tree.find_by_key(ui.root(), "dmg").unwrap();
+    let dmg_node = node(&ui, "dmg");
     let mount = ui
         .with_mount(|tree, store, _, mounted| GameHudMount::attach(tree, store, mounted, dmg_node))
         .unwrap()
         .unwrap();
 
-    let mut pool = DamageNumberPool::new(128);
+    let mut pool = DamageNumberPool::new(PEAK);
     let motion = DamageNumberMotion {
         duration: 1.0,
         drift: [8.0, -24.0],
         arc_height: 10.0,
     };
-    for i in 0..128 {
-        let idx = pool
-            .spawn_at(
-                DamageNumberEvent {
-                    amount: (100 + i) as f32,
-                    critical: i % 5 == 0,
-                },
-                motion,
-                [(i % 8) as f32 * 40.0, (i / 8) as f32 * 16.0],
-            )
-            .unwrap();
-        assert_eq!(idx, i);
-    }
-    // Pool is full -> spawn_evicting deterministically evicts slot 0 (oldest sequence).
-    let evicted = pool
-        .spawn_at_evicting(
+    let longest_event = DamageNumberEvent {
+        amount: -1_000_000_000.0,
+        critical: true,
+    };
+    let longest = "-1000000000!";
+    let anchor = |idx| {
+        [
+            20.0 + (idx % 8) as f32 * 40.0,
+            24.0 + (idx / 8) as f32 * 16.0,
+        ]
+    };
+    let spawn = |pool: &mut DamageNumberPool, idx| {
+        let event = if idx == WARM_SLOTS - 1 || idx == PEAK - 1 {
+            longest_event
+        } else {
             DamageNumberEvent {
-                amount: 999.0,
-                critical: true,
-            },
-            motion,
-            [10.0, 20.0],
-        )
-        .unwrap();
-    assert_eq!(evicted, 0);
-
-    // Warm paint, DrawList glyph capacity, observer invalidations, and text cache with 2 frames (incl. tick motion).
+                amount: (100 + idx) as f32,
+                critical: idx % 5 == 0,
+            }
+        };
+        assert_eq!(pool.spawn_at(event, motion, anchor(idx)), Some(idx));
+    };
     let mut text = TextLayoutCache::new();
-    if let Some(glyph) = ui.draw_list().glyphs().first() {
-        text.register_font_blob(ui.glyph_font(glyph.key.font_id).unwrap().face.data.clone());
-    }
+    *text.font_collection_mut() = ui.text_cache().font_collection().clone();
     let mut cache = PaintCache::new();
-    let mut list = DrawList::new();
-    let input = SurfaceFrameInput::new(
-        ui.root(),
-        ViewportMetrics::new([640.0, 480.0]),
-        1.0,
-        1.0 / 60.0,
-    );
-    let observer = Arc::new(LayoutCounter::default());
-    ui.tree.set_observer(Some(observer.clone()));
-    for _ in 0..2 {
-        pool.tick(1.0 / 60.0);
-        assert!(mount.project_damage(&mut ui.tree, &pool));
+    let mut list = mount.damage_draw_list(&pool).unwrap();
+    let input = SurfaceFrameInput::new(ui.root(), ViewportMetrics::new([640.0, 480.0]), 1.0, STEP);
+    let finish = |ui: &mut FretTester,
+                  text: &mut TextLayoutCache,
+                  cache: &mut PaintCache,
+                  list: &mut DrawList| {
         SurfaceFrame {
             tree: &mut ui.tree,
             store: &mut ui.store,
-            text: &mut text,
-            paint_cache: &mut cache,
-            draw_list: &mut list,
+            text,
+            paint_cache: cache,
+            draw_list: list,
         }
         .finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
-        });
-    }
+        })
+    };
+    let glyph_runs = |list: &DrawList| {
+        list.commands()
+            .iter()
+            .filter(|command| matches!(command, DrawCmd::GlyphRun { .. }))
+            .count()
+    };
+    let observer = Arc::new(LayoutCounter::default());
+    ui.tree.set_observer(Some(observer.clone()));
 
-    // Verify real text & critical attribute updated on slot 0 ("999!", data-critical="true") and slot 1 ("101", None).
-    let d0 = ui.tree.find_by_key(ui.root(), "d0").unwrap();
-    let d1 = ui.tree.find_by_key(ui.root(), "d1").unwrap();
-    assert_eq!(ui.tree.kind(d0), Some(&NodeKind::Text("999!".into())));
+    // Prime the per-node paint and shaping caches with the longest signed critical label.
+    // Use a separate list so the measured list relies on its mount-time reservation.
+    for idx in 0..PEAK {
+        assert_eq!(pool.spawn_at(longest_event, motion, anchor(idx)), Some(idx));
+    }
+    pool.tick(STEP);
+    assert!(mount.project_damage(&mut ui.tree, &pool));
+    let mut warmup = DrawList::new();
+    assert!(finish(&mut ui, &mut text, &mut cache, &mut warmup).repainted);
+    assert_eq!(warmup.glyphs().len(), PEAK * longest.len());
+    assert!(list.capacities().1 >= warmup.glyphs().len());
+    assert!(list.capacities().0 >= warmup.commands().len());
+
+    pool.tick(motion.duration);
+    for idx in 0..WARM_SLOTS {
+        spawn(&mut pool, idx);
+    }
+    for _ in 0..2 {
+        pool.tick(STEP);
+        assert!(mount.project_damage(&mut ui.tree, &pool));
+        assert!(finish(&mut ui, &mut text, &mut cache, &mut list).repainted);
+    }
+    assert_eq!(glyph_runs(&list), WARM_SLOTS);
+    let warm_glyphs = (WARM_SLOTS - 1) * 3 + WARM_SLOTS.div_ceil(5) + longest.len();
+    assert_eq!(list.glyphs().len(), warm_glyphs);
+    observer.0.store(0, Ordering::Relaxed);
+
+    let capacities = list.capacities();
+    let (_, burst_project_allocs) = measure_allocations(|| {
+        for idx in WARM_SLOTS..PEAK {
+            spawn(&mut pool, idx);
+        }
+        assert_eq!(
+            pool.spawn_at_evicting(
+                DamageNumberEvent {
+                    amount: 999.0,
+                    critical: true,
+                },
+                motion,
+                [10.0, 20.0],
+            ),
+            Some(0)
+        );
+        pool.tick(STEP);
+        assert!(mount.project_damage(&mut ui.tree, &pool));
+    });
+    let (burst, burst_frame_allocs) =
+        measure_allocations(|| finish(&mut ui, &mut text, &mut cache, &mut list));
+    let burst_layouts = observer.0.swap(0, Ordering::Relaxed);
+    let burst_capacities = list.capacities();
+    assert!(burst.repainted);
+    assert_eq!(glyph_runs(&list), PEAK);
+    assert_eq!(
+        list.glyphs().len(),
+        (PEAK - 2) * 3 + PEAK.div_ceil(5) + 2 * longest.len()
+    );
+    assert_eq!(text_content(&ui, labels[PEAK - 1]), longest);
+    assert_eq!(burst_capacities, capacities);
+    let d0 = node(&ui, "d0");
+    let d1 = node(&ui, "d1");
+    assert_eq!(text_content(&ui, labels[0]), "999!");
     assert_eq!(ui.tree.state_attr(d0, "data-critical"), Some("true"));
-    assert_eq!(ui.tree.kind(d1), Some(&NodeKind::Text("101".into())));
+    assert_eq!(text_content(&ui, labels[1]), "101");
     assert_eq!(ui.tree.state_attr(d1, "data-critical"), None);
 
-    observer.0.store(0, Ordering::Relaxed);
-    // 1. Live unseen text mutation inside `project_damage` itself must allocate 0 bytes and trigger 0 relayouts.
-    let _ = pool.spawn_at_evicting(
-        DamageNumberEvent {
-            amount: 987.0,
-            critical: false,
-        },
-        motion,
-        [20.0, 30.0],
+    assert_eq!(
+        pool.spawn_at_evicting(
+            DamageNumberEvent {
+                amount: 987.0,
+                critical: false,
+            },
+            motion,
+            [20.0, 30.0],
+        ),
+        Some(1)
     );
     let (_, project_allocs) = measure_allocations(|| {
         assert!(mount.project_damage(&mut ui.tree, &pool));
     });
-    assert_eq!(
-        project_allocs, 0,
-        "project_damage must perform 0 heap allocations even when mutating unseen slot text"
-    );
-    assert_eq!(ui.tree.kind(d1), Some(&NodeKind::Text("987".into())));
-    // Warm the new string's shaped entry once in TextLayoutCache; verify 0 Taffy relayouts.
-    SurfaceFrame {
-        tree: &mut ui.tree,
-        store: &mut ui.store,
-        text: &mut text,
-        paint_cache: &mut cache,
-        draw_list: &mut list,
-    }
-    .finish(input, |input, tree, text| {
-        input.layout(tree, text);
-        None
-    });
+    assert_eq!(text_content(&ui, labels[1]), "987");
+    let (updated, updated_frame_allocs) =
+        measure_allocations(|| finish(&mut ui, &mut text, &mut cache, &mut list));
+    assert!(updated.repainted);
+    let updated_layouts = observer.0.swap(0, Ordering::Relaxed);
 
-    // 2. Full steady-state 128-slot motion across 30 frames: 0 relayouts and 0 heap allocations.
-    let (_, allocs) = measure_allocations(|| {
+    let (_, steady_allocs) = measure_allocations(|| {
         for _ in 0..30 {
-            pool.tick(1.0 / 60.0);
+            pool.tick(STEP);
             assert!(mount.project_damage(&mut ui.tree, &pool));
-            SurfaceFrame {
-                tree: &mut ui.tree,
-                store: &mut ui.store,
-                text: &mut text,
-                paint_cache: &mut cache,
-                draw_list: &mut list,
-            }
-            .finish(input, |input, tree, text| {
-                input.layout(tree, text);
-                None
-            });
+            assert!(finish(&mut ui, &mut text, &mut cache, &mut list).repainted);
         }
     });
+    assert_eq!(glyph_runs(&list), PEAK);
     assert_eq!(
-        observer.0.load(Ordering::Relaxed),
-        0,
-        "128 pooled damage slots must trigger 0 Taffy relayouts"
+        (
+            burst_project_allocs,
+            burst_frame_allocs,
+            project_allocs,
+            updated_frame_allocs,
+            steady_allocs,
+        ),
+        (0, 0, 0, 0, 0),
+        "120 Hz pooled damage allocations (burst projection, burst frame, new amount projection, new amount frame, steady motion); layout passes: {burst_layouts}, {updated_layouts}, {}; draw capacities: {capacities:?} -> {burst_capacities:?}",
+        observer.0.load(Ordering::Relaxed)
     );
     assert_eq!(
-        allocs, 0,
-        "steady-state 128-slot damage projection + paint must perform 0 heap allocations"
+        (
+            burst_layouts,
+            updated_layouts,
+            observer.0.load(Ordering::Relaxed)
+        ),
+        (0, 0, 0),
+        "128 pooled damage slots must trigger 0 relayouts"
     );
 }
 
 #[test]
 fn combat_feed_and_world_markers_project_without_relayout_and_honor_behind_camera() {
     let source = r#"@fret(1)
-    template Main {
-        col {
-            width: 640px; height: 480px
-            game_combat_feed {
-                key: "feed"
-                width: 300px; height: 60px
-                text("") @part(slot) { key: "f0"; item-key: "0"; width: 280px; height: 22px; clip-children: true; white-space: "nowrap" }
-                text("") @part(slot) { key: "f1"; item-key: "1"; width: 280px; height: 22px; clip-children: true; white-space: "nowrap" }
+    export component Main() {
+        col(w: 640px, h: 480px) {
+            game_combat_feed &feed(w: 300px, h: 60px) {
+                col(w: .fill, h: .fill) {
+                    text &f0("", item_key: 0u64, w: 280px, h: 22px, overflow: .clip, max_lines: 1) as part slot
+                    text &f1("", item_key: 1u64, w: 280px, h: 22px, overflow: .clip, max_lines: 1) as part slot
+                }
             }
-            game_world_markers {
-                key: "markers"
-                width: 640px; height: 400px
-                box @part(slot) { key: "m0"; item-key: "0"; position: "absolute"; width: 24px; height: 24px }
-                box @part(slot) { key: "m1"; item-key: "1"; position: "absolute"; width: 24px; height: 24px }
+            game_world_markers &markers(w: 640px, h: 400px) {
+                stack(w: .fill, h: .fill) {
+                    frame &m0(item_key: 0u64, w: 24px, h: 24px, anchor: .top_left) as part slot
+                    frame &m1(item_key: 1u64, w: 24px, h: 24px, anchor: .top_left) as part slot
+                }
             }
         }
     }
@@ -240,8 +321,8 @@ fn combat_feed_and_world_markers_project_without_relayout_and_honor_behind_camer
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
 
-    let feed_node = ui.tree.find_by_key(ui.root(), "feed").unwrap();
-    let markers_node = ui.tree.find_by_key(ui.root(), "markers").unwrap();
+    let feed_node = node(&ui, "feed");
+    let markers_node = node(&ui, "markers");
     let feed_mount = ui
         .with_mount(|tree, store, _, mounted| GameHudMount::attach(tree, store, mounted, feed_node))
         .unwrap()
@@ -263,9 +344,9 @@ fn combat_feed_and_world_markers_project_without_relayout_and_honor_behind_camer
             n
         })
     );
-    let f0 = ui.tree.find_by_key(ui.root(), "f0").unwrap();
-    let f1 = ui.tree.find_by_key(ui.root(), "f1").unwrap();
-    assert_eq!(ui.tree.kind(f0), Some(&NodeKind::Text("Loot +5".into())));
+    let f0 = node(&ui, "f0");
+    let f1 = node(&ui, "f1");
+    assert_eq!(text_content(&ui, f0), "Loot +5");
     assert_eq!(ui.tree.state_attr(f0, "data-state"), Some("active"));
     assert_eq!(ui.tree.state_attr(f1, "data-state"), Some("vacant"));
 
@@ -309,8 +390,8 @@ fn combat_feed_and_world_markers_project_without_relayout_and_honor_behind_camer
     ));
 
     assert!(marker_mount.project_world_markers(&mut ui.tree, &[Some(onscreen), Some(behind)]));
-    let m0 = ui.tree.find_by_key(ui.root(), "m0").unwrap();
-    let m1 = ui.tree.find_by_key(ui.root(), "m1").unwrap();
+    let m0 = node(&ui, "m0");
+    let m1 = node(&ui, "m1");
     assert_eq!(ui.tree.state_attr(m0, "data-occluded"), Some("true"));
     assert_eq!(ui.tree.state_attr(m0, "data-offscreen"), None);
     assert_eq!(ui.tree.state_attr(m1, "data-offscreen"), Some("true"));
@@ -525,8 +606,8 @@ fn dialog_box_apply_to_tree_uses_after_shaping_visible_chars_without_relayout() 
     let mut dialog = DialogBox::new("Welcome back, commander!", 20.0).unwrap();
     assert!(dialog.apply_to_tree(&mut tree, text_node, false));
     assert_eq!(
-        tree.kind(text_node),
-        Some(&NodeKind::Text("Welcome back, commander!".into()))
+        tree.text_content(text_node).unwrap().as_str(),
+        "Welcome back, commander!"
     );
     assert_eq!(
         tree.text_style(text_node).and_then(|s| s.visible_chars),
@@ -842,22 +923,20 @@ fn activatable_stack_detach_restores_seat_default_scope_and_cancel_only_resolves
 #[test]
 fn hud_mount_detach_clears_state_attrs_skips_nested_tags_and_handles_utf8_truncation() {
     let source = r#"@fret(1)
-    template Main {
-        col {
-            width: 640px; height: 480px
-            game_damage_numbers {
-                key: "dmg"
-                width: 200px; height: 60px
-                box @part(slot) {
-                    key: "d0"; item-key: "0"; width: 120px; height: 24px
-                    button { key: "nested"; text("KeepButton") { key: "btn_txt" } }
-                    text("0") { key: "val_txt" }
+    export component Main() {
+        col(w: 640px, h: 480px) {
+            game_damage_numbers &dmg(w: 200px, h: 60px) {
+                stack &d0(item_key: 0u64, w: 120px, h: 24px) as part slot {
+                    button {
+                        text &btn_txt("KeepButton")
+                    }
+                    flow(dir: .row, w: .fill, h: .fill) {
+                        text &val_txt("0", w: 48px, h: 24px, overflow: .clip, max_lines: 1)
+                    }
                 }
             }
-            game_combat_feed {
-                key: "feed"
-                width: 300px; height: 40px
-                text("old") @part(slot) { key: "f0"; item-key: "0"; width: 280px; height: 22px; clip-children: true; white-space: "nowrap" }
+            game_combat_feed &feed(w: 300px, h: 40px) {
+                text &f0("old", item_key: 0u64, w: 280px, h: 22px, overflow: .clip, max_lines: 1) as part slot
             }
         }
     }
@@ -878,8 +957,8 @@ fn hud_mount_detach_clears_state_attrs_skips_nested_tags_and_handles_utf8_trunca
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
 
-    let dmg_node = ui.tree.find_by_key(ui.root(), "dmg").unwrap();
-    let feed_node = ui.tree.find_by_key(ui.root(), "feed").unwrap();
+    let dmg_node = node(&ui, "dmg");
+    let feed_node = node(&ui, "feed");
     let mut dmg_mount = ui
         .with_mount(|tree, store, _, mounted| GameHudMount::attach(tree, store, mounted, dmg_node))
         .unwrap()
@@ -904,14 +983,11 @@ fn hud_mount_detach_clears_state_attrs_skips_nested_tags_and_handles_utf8_trunca
     .unwrap();
     assert!(dmg_mount.project_damage(&mut ui.tree, &pool));
 
-    let d0 = ui.tree.find_by_key(ui.root(), "d0").unwrap();
-    let btn_txt = ui.tree.find_by_key(ui.root(), "btn_txt").unwrap();
-    let val_txt = ui.tree.find_by_key(ui.root(), "val_txt").unwrap();
-    assert_eq!(
-        ui.tree.kind(btn_txt),
-        Some(&NodeKind::Text("KeepButton".into()))
-    );
-    assert_eq!(ui.tree.kind(val_txt), Some(&NodeKind::Text("555!".into())));
+    let d0 = node(&ui, "d0");
+    let btn_txt = node(&ui, "btn_txt");
+    let val_txt = node(&ui, "val_txt");
+    assert_eq!(text_content(&ui, btn_txt), "KeepButton");
+    assert_eq!(text_content(&ui, val_txt), "555!");
     assert_eq!(ui.tree.state_attr(d0, "data-critical"), Some("true"));
 
     // Detaching MUST clear controller-owned data-critical on reused node d0!
@@ -929,8 +1005,8 @@ fn hud_mount_detach_clears_state_attrs_skips_nested_tags_and_handles_utf8_trunca
             n
         })
     );
-    let f0 = ui.tree.find_by_key(ui.root(), "f0").unwrap();
+    let f0 = node(&ui, "f0");
     // 64 bytes of 3-byte "好" -> 21 complete chars (63 bytes), NOT stale "old"!
     let expected = "好".repeat(21);
-    assert_eq!(ui.tree.kind(f0), Some(&NodeKind::Text(expected.into())));
+    assert_eq!(text_content(&ui, f0), expected);
 }

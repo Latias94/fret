@@ -3,7 +3,7 @@ use fluent_bundle::{
     types::FluentNumberOptions,
 };
 use fluent_syntax::{ast, unicode::unescape_unicode_to_string};
-use fret_data::{UiValue, i18n::L10nRequest};
+use fret_data::UiValue;
 use intl_pluralrules::PluralCategory;
 
 use crate::{
@@ -97,26 +97,20 @@ impl<'a> Argument<'a> {
         }
     }
 
-    pub(crate) fn request_args(req: &L10nRequest<'a>) -> impl Iterator<Item = (&'a str, Self)> {
-        let context = req.context.map(|text| ("context", Self::Text(text)));
-        let count = req
-            .plural
-            .and_then(Self::from_ui)
-            .map(|value| ("count", value));
-        let named = req.args().filter_map(move |(name, value)| {
+    pub(crate) fn request_args(
+        context: Option<&'a str>,
+        plural: Option<&'a UiValue>,
+        named: impl Iterator<Item = (&'a str, &'a UiValue)>,
+    ) -> impl Iterator<Item = (&'a str, Self)> {
+        let context = context.map(|text| ("context", Self::Text(text)));
+        let count = plural.and_then(Self::from_ui).map(|value| ("count", value));
+        let named = named.filter_map(move |(name, value)| {
             if name == "count" && count.is_some() {
                 return None;
             }
             Self::from_ui(value).map(|value| (name, value))
         });
         context.into_iter().chain(count).chain(named)
-    }
-
-    fn get<'name>(req: &L10nRequest<'a>, name: &'name str) -> Result<Self, FormatError<'name>> {
-        Self::request_args(req)
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
-            .ok_or(FormatError::MissingArgument(name))
     }
 }
 
@@ -201,9 +195,9 @@ impl Pattern {
         Some(Self(elements))
     }
 
-    pub(crate) fn write<'a>(
+    pub(crate) fn write<'a, 'value>(
         &'a self,
-        req: &L10nRequest<'_>,
+        lookup: &impl Fn(&str) -> Option<Argument<'value>>,
         out: &mut String,
         options: &RenderOptions<'_>,
     ) -> Result<(), FormatError<'a>> {
@@ -218,7 +212,7 @@ impl Pattern {
                     if isolate {
                         out.push('\u{2068}');
                     }
-                    expression.write(req, out, options)?;
+                    expression.write(lookup, out, options)?;
                     if isolate {
                         out.push('\u{2069}');
                     }
@@ -268,9 +262,9 @@ impl Expression {
         }
     }
 
-    fn write<'a>(
+    fn write<'a, 'value>(
         &'a self,
-        req: &L10nRequest<'_>,
+        lookup: &impl Fn(&str) -> Option<Argument<'value>>,
         out: &mut String,
         options: &RenderOptions<'_>,
     ) -> Result<(), FormatError<'a>> {
@@ -280,7 +274,7 @@ impl Expression {
                     out.push_str(text);
                 } else {
                     inline
-                        .resolve(req, options.number_enabled)?
+                        .resolve(lookup, options.number_enabled)?
                         .write(out, options.formatter_bundle)?;
                 }
             }
@@ -289,7 +283,7 @@ impl Expression {
                 variants,
                 default,
             } => {
-                let matched = match selector.resolve(req, options.number_enabled)? {
+                let matched = match selector.resolve(lookup, options.number_enabled)? {
                     Resolved::Text(text) => variants.iter().find(|variant| {
                         matches!(&variant.key, VariantKey::Identifier(name, _) if name.as_ref() == text)
                     }),
@@ -310,7 +304,7 @@ impl Expression {
                 matched
                     .unwrap_or(&variants[*default])
                     .value
-                    .write(req, out, options)?;
+                    .write(lookup, out, options)?;
             }
         }
         Ok(())
@@ -367,15 +361,15 @@ impl Inline {
         }
     }
 
-    fn resolve<'value, 'pattern: 'value>(
+    fn resolve<'resolved, 'pattern: 'resolved, 'value: 'resolved>(
         &'pattern self,
-        req: &L10nRequest<'value>,
+        lookup: &impl Fn(&str) -> Option<Argument<'value>>,
         number_enabled: bool,
-    ) -> Result<Resolved<'value>, FormatError<'pattern>> {
+    ) -> Result<Resolved<'resolved>, FormatError<'pattern>> {
         match self {
             Self::Text(text) => Ok(Resolved::Text(text)),
             Self::Number(literal) => Ok(Resolved::Number(literal.number, &literal.options)),
-            Self::Variable(name) => match Argument::get(req, name)? {
+            Self::Variable(name) => match lookup(name).ok_or(FormatError::MissingArgument(name))? {
                 Argument::Text(text) => Ok(Resolved::Text(text)),
                 Argument::Number(number) => Ok(Resolved::Number(number, &DEFAULT_NUMBER_OPTIONS)),
             },
@@ -383,7 +377,7 @@ impl Inline {
                 if !number_enabled {
                     return Err(FormatError::MissingNumberFunction);
                 }
-                match call.input.resolve(req, number_enabled)? {
+                match call.input.resolve(lookup, number_enabled)? {
                     Resolved::Number(number, _) => Ok(Resolved::Number(number, &call.options)),
                     _ => Ok(Resolved::InvalidNumber),
                 }

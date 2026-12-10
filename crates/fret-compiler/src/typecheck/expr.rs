@@ -214,6 +214,40 @@ impl Checker<'_> {
         )
     }
 
+    pub(super) fn skin_choice_expr(
+        &mut self,
+        site: Site,
+        env: &Env,
+        expr: ast::Expr,
+    ) -> Option<Expr> {
+        let ast::Expr::Ternary(ternary) = expr else {
+            return match expr {
+                ast::Expr::Group(group) => self.skin_choice_expr(site, env, group.expression()?),
+                expr => self.expr(site, env, expr, None),
+            };
+        };
+        let mut operands = ternary.operands();
+        let test = operands.next()?;
+        let condition = self.condition(site, env, test.clone())?;
+        let yes = self.skin_choice_expr(site, &narrowed(env, &test, true), operands.next()?)?;
+        let no = self.skin_choice_expr(site, &narrowed(env, &test, false), operands.next()?)?;
+        if let Some(ty) = merge_branch_types(yes.ty, no.ty) {
+            return Some(branch(ty, condition, yes, no));
+        }
+        // Each alternative keeps its own argument layout. Only the selected
+        // arm is evaluated, and the unselected tuple field is null.
+        let syntax = ternary.syntax();
+        let ty = self
+            .checked
+            .types
+            .tuple([nullable(yes.ty), nullable(no.ty)]);
+        let ty = self.type_result(ty, site, syntax)?;
+        let null = || constant(TY_NULL_LITERAL, 0);
+        let yes = self.slotted(site, syntax, ty, vec![yes, null()])?;
+        let no = self.slotted(site, syntax, ty, vec![null(), no])?;
+        Some(branch(ty, condition, yes, no))
+    }
+
     fn contextual_expr(
         &mut self,
         site: Site,
@@ -777,17 +811,61 @@ impl Checker<'_> {
             return None;
         };
         let path = node.name()?;
+        let tag = name(&path);
         let target = self
             .program
-            .resolve(site.module, &name(&path))
+            .resolve(site.module, &tag)
             .and_then(|symbol| Some((symbol.module, ast::Component::cast(symbol.node.clone())?)));
-        let Some((module, callee, out)) = target.and_then(|(module, callee)| {
-            let out = callee
+        let start = node.syntax().range().start;
+        let ty = if let Some((module, callee)) = target {
+            let Some(out) = callee
                 .items()
                 .filter_map(|item| ast::Out::cast(item.syntax().clone()))
-                .find(|out| out.name().is_some_and(|n| name(&n) == member))?;
-            Some((module, callee, out))
-        }) else {
+                .find(|out| out.name().is_some_and(|n| name(&n) == member))
+            else {
+                self.error(
+                    site,
+                    field.syntax(),
+                    "E202",
+                    format!("unknown output `{member}` on `&{handle}`"),
+                );
+                return None;
+            };
+            let generics = callee
+                .type_params()
+                .map(|params| {
+                    params
+                        .names()
+                        .map(|id| id.text().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let subst = self
+                .checked
+                .component_calls
+                .get(&(site.owner, start))
+                .and_then(|id| {
+                    let (_, _, args, _, _) =
+                        self.components.iter().find(|(_, owner)| *owner == id)?.0;
+                    Some(generics.iter().cloned().zip(args.iter().copied()).collect())
+                })
+                .map_or_else(
+                    || self.explicit_type_arguments(site, env, &path, &generics),
+                    Some,
+                )?;
+            self.ty(
+                Site { module, ..site },
+                &out.type_expr()?,
+                &Env {
+                    subst,
+                    ..Env::default()
+                },
+            )?
+        } else if let Some(ty) =
+            nodes::Controller::for_tag(&tag).and_then(|controller| controller.output_type(member))
+        {
+            ty
+        } else {
             self.error(
                 site,
                 field.syntax(),
@@ -796,36 +874,6 @@ impl Checker<'_> {
             );
             return None;
         };
-        let start = node.syntax().range().start;
-        let generics = callee
-            .type_params()
-            .map(|params| {
-                params
-                    .names()
-                    .map(|id| id.text().to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let subst = self
-            .checked
-            .component_calls
-            .get(&(site.owner, start))
-            .and_then(|id| {
-                let (_, _, args, _, _) = self.components.iter().find(|(_, owner)| *owner == id)?.0;
-                Some(generics.iter().cloned().zip(args.iter().copied()).collect())
-            })
-            .map_or_else(
-                || self.explicit_type_arguments(site, env, &path, &generics),
-                Some,
-            )?;
-        let ty = self.ty(
-            Site { module, ..site },
-            &out.type_expr()?,
-            &Env {
-                subst,
-                ..Env::default()
-            },
-        )?;
         if !optional(ty)
             && std::iter::successors(node.syntax().parent(), |node| node.parent())
                 .filter(|node| matches!(node.kind(), K::Body | K::NodeArm | K::ElseNode))
@@ -1398,7 +1446,7 @@ impl Checker<'_> {
         self.slotted(site, node, ty, values)
     }
 
-    fn slotted(
+    pub(super) fn slotted(
         &mut self,
         site: Site,
         node: &SyntaxNode,
@@ -2067,10 +2115,21 @@ impl Checker<'_> {
                 // Keep the declaration indices so omitted defaults and reordered names
                 // select the same mixed-radix parameters in the skin LUT.
                 let mut values = vec![id];
-                for (index, _, value) in arguments {
+                let mut types = vec![TY_U64_ID];
+                for (index, _, ty, value) in arguments {
                     values.extend([constant(TY_U64_ID, u64::from(index)), value]);
+                    types.extend([TY_U64_ID, ty]);
                 }
-                return self.composite(site, syntax, NominalTypeKind::Tuple, values);
+                let ty = self.checked.types.anonymous(
+                    NominalTypeKind::Struct,
+                    types
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, ty)| (i.to_string(), ty))
+                        .collect(),
+                );
+                let ty = self.type_result(ty, site, syntax)?;
+                return self.slotted(site, syntax, ty, values);
             }
         }
         if let Some((owner, member)) = n.rsplit_once("::")
@@ -2096,7 +2155,7 @@ impl Checker<'_> {
         node: &SyntaxNode,
         (module, skin): (usize, &ast::Skin),
         args: impl IntoIterator<Item = ast::Arg>,
-    ) -> Option<Vec<(u16, ast::Arg, Expr)>> {
+    ) -> Option<Vec<(u16, ast::Arg, Ty, Expr)>> {
         let parameters: Vec<_> = skin.parameters().collect();
         let mut bound = BTreeMap::new();
         for (position, arg) in args.into_iter().enumerate() {
@@ -2130,7 +2189,7 @@ impl Checker<'_> {
                 return None;
             }
             let value = self.skin_argument(site, arg.syntax(), value, ty)?;
-            bound.insert(index, (arg, value));
+            bound.insert(index, (arg, ty, value));
         }
         for (index, parameter) in parameters.iter().enumerate() {
             if parameter.default_value().is_none()
@@ -2151,7 +2210,7 @@ impl Checker<'_> {
         Some(
             bound
                 .into_iter()
-                .map(|(index, (arg, value))| (index, arg, value))
+                .map(|(index, (arg, ty, value))| (index, arg, ty, value))
                 .collect(),
         )
     }

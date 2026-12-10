@@ -91,6 +91,29 @@ impl UiTree {
         Ok(())
     }
 
+    /// Read-only preflight verifying whether the mount owning `node` can admit `extra` new layers.
+    #[doc(hidden)]
+    pub fn check_mount_overlay_growth(&self, node: NodeId, extra: usize) -> Result<(), TreeError> {
+        self.kind(node).ok_or(TreeError::MissingNode)?;
+        let Some(root) = self.mount_scope(node) else {
+            return Ok(());
+        };
+        let Some(scope) = self.layers.mounts.get(&root) else {
+            return Ok(());
+        };
+        if scope.lifetime.strong_count() == 0 {
+            return Err(TreeError::MountRetired);
+        }
+        if scope
+            .overlays
+            .checked_add(extra)
+            .is_none_or(|total| total > scope.max_overlays)
+        {
+            return Err(TreeError::MountOverlayLimit(scope.max_overlays));
+        }
+        Ok(())
+    }
+
     fn unscoped_layers_in(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.layers.paint_order().filter_map(move |layer| {
             let owner = if layer.kind == LayerKind::Tooltip {

@@ -1,5 +1,5 @@
 use fret_core::{
-    layout::Direction,
+    Direction,
     text::{ResolvedTextStyle, TextLayoutCache, TextStyle},
 };
 use fret_dockspace::{

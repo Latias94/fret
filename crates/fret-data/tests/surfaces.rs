@@ -228,14 +228,13 @@ export component Surface() {
             .layout(&mut tree, &mut text);
         let relative = mount.named_node("relative").unwrap();
         let safe_inset = mount.named_node("safe_inset").unwrap();
-        assert_eq!(
-            tree.is_available(mount.named_node("compact").unwrap()),
-            !contrast
-        );
-        assert_eq!(
-            tree.is_available(mount.named_node("contrast").unwrap()),
-            contrast
-        );
+        let (visible, absent) = if contrast {
+            ("contrast", "compact")
+        } else {
+            ("compact", "contrast")
+        };
+        assert!(tree.is_available(mount.named_node(visible).unwrap()));
+        assert!(mount.named_node(absent).is_none());
         assert_eq!(tree.bounds(relative).unwrap().width, width);
         assert_eq!(tree.bounds(safe_inset).unwrap().width, width);
         assert_eq!(tree.bounds(safe_inset).unwrap().height, top);

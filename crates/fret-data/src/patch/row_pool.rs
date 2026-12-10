@@ -7,6 +7,7 @@ use std::{
 
 use fret_core::{
     NodeId, OccupantEpoch, OccupantId, TreeError, TreeId, UiAction, UiTree,
+    behaviors::ScopeKind,
     input::SurfaceOrigin,
     layout::{Display, FlexDirection, RootSizing},
 };
@@ -16,7 +17,9 @@ use smol_str::SmolStr;
 use thiserror::Error;
 
 use super::instances::{InstanceId, Instances};
-use super::reconcile::pool::{PreparedPoolSlot, RowTemplateCandidate, pool_reload_spans};
+use super::reconcile::pool::{
+    PreparedNewPoolSlot, PreparedPoolSlot, RowTemplateCandidate, pool_reload_spans,
+};
 use super::virtual_adapter::{
     VirtualAdapterError, VirtualItemKey, VirtualOccupancy, VirtualRowLease, VirtualWindowItem,
 };
@@ -398,13 +401,13 @@ struct Slot<K> {
 pub(super) type RowDefault = (PathId, UiValue);
 
 pub(super) struct InitialRowSeed<'values> {
-    names: &'values [SmolStr],
-    values: &'values [UiValue],
-    fields: Vec<PathId>,
+    pub(super) names: &'values [SmolStr],
+    pub(super) values: &'values [UiValue],
+    pub(super) fields: Vec<PathId>,
     pub(super) before: SmallVec<[RowDefault; 4]>,
     pub(super) error: Option<VirtualRowPoolError>,
-    fallback: Option<(usize, &'values UiValue)>,
-    used_fallback: bool,
+    pub(super) fallback: Option<(usize, &'values UiValue)>,
+    pub(super) used_fallback: bool,
 }
 
 impl<'values> InitialRowSeed<'values> {
@@ -506,7 +509,14 @@ struct WindowScratch {
     partitions: SmallVec<[WindowPartition; 1]>,
     retained: SmallVec<[bool; 32]>,
     seen: FxHashMap<u64, usize>,
-    assignments: SmallVec<[(usize, bool); 32]>,
+    assignments: SmallVec<[WindowAssignment; 32]>,
+}
+
+#[derive(Debug)]
+struct WindowAssignment {
+    slot: usize,
+    rebind: bool,
+    values_changed: bool,
 }
 
 struct WindowRow<'values, K> {
@@ -543,13 +553,17 @@ struct NewPoolSlot<K> {
     key: Option<K>,
     template: usize,
     mount: MountedBlueprint,
-    fields: Box<[PathId]>,
-    defaults: Box<[RowDefault]>,
+    plan: PreparedNewPoolSlot,
 }
 
 #[derive(Debug)]
 enum SlotChange<K> {
-    Existing { key: K, index: usize, rebind: bool },
+    Existing {
+        key: K,
+        index: usize,
+        rebind: bool,
+        plan: PreparedPoolSlot,
+    },
     New(Box<NewPoolSlot<K>>),
 }
 
@@ -560,7 +574,7 @@ pub struct PreparedRowWindow<K> {
     owner: Owner,
     batch: PublishBatchId,
     pool: u64,
-    changes: SmallVec<[(SlotChange<K>, PreparedPoolSlot); 8]>,
+    changes: SmallVec<[SlotChange<K>; 8]>,
     retiring: SmallVec<[usize; 32]>,
     parked: SmallVec<[usize; 32]>,
 }
@@ -569,16 +583,18 @@ impl<K> PreparedRowWindow<K> {
     pub fn closing_layers(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.changes
             .iter()
-            .flat_map(|(_, plan)| plan.closing_layers())
+            .flat_map(|change| match change {
+                SlotChange::Existing { plan, .. } => plan.closing_layers(),
+                SlotChange::New(slot) => slot.plan.closing_layers(),
+            })
+            .copied()
     }
 
     pub fn new_templates(&self) -> impl Iterator<Item = RowTemplateCandidate<'_>> {
-        self.changes
-            .iter()
-            .filter_map(|(change, plan)| match change {
-                SlotChange::New(_) => Some(plan.row_template()),
-                SlotChange::Existing { .. } => None,
-            })
+        self.changes.iter().filter_map(|change| match change {
+            SlotChange::New(slot) => Some(slot.plan.row_template()),
+            SlotChange::Existing { .. } => None,
+        })
     }
 }
 
@@ -590,7 +606,7 @@ pub struct PreparedRowPoolMount<K> {
     batch: PublishBatchId,
     pool: u64,
     themes: ThemeStack,
-    slots: Vec<(NewPoolSlot<K>, PreparedPoolSlot)>,
+    slots: Vec<NewPoolSlot<K>>,
     used_fallback: bool,
 }
 
@@ -627,6 +643,7 @@ impl PreparedRowPoolReload {
             .iter()
             .flatten()
             .flat_map(PreparedPoolSlot::closing_layers)
+            .copied()
     }
 }
 
@@ -788,8 +805,11 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         self.slots
             .iter()
             .find(|slot| slot.template == 0)
-            .and_then(|slot| slot.fields.get(index))
-            .is_none_or(|&path| store.can_set_value(path, value))
+            .and_then(|slot| Some((slot, *slot.fields.get(index)?)))
+            .is_none_or(|(slot, path)| {
+                slot.mount
+                    .accepts_pool_field(store, path, &self.templates[0].fields[index], value)
+            })
     }
 
     /// Returns a token for the active slot currently serving the key.
@@ -824,10 +844,10 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         path: PathId,
         value: UiValue,
     ) -> bool {
-        self.guarded_slot(tree, store, token)
-            .is_some_and(|slot| slot.owns_path(store.row_source_path(path)))
-            && store.is_writable(path)
-            && store.set(path, value)
+        self.guarded_slot(tree, store, token).is_some_and(|slot| {
+            slot.owns_path(store.row_source_path(path))
+                && slot.mount.accepts_pool_write(store, path, &value)
+        }) && store.set(path, value)
     }
 
     /// Refreshes only the configured model fields of a captured row. Other locals,
@@ -1060,7 +1080,10 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             }
         };
         store.start_atomic_publish(prepared.closing_layers());
-        self.publish_window(tree, &mut store, prepared);
+        if let Err(error) = self.publish_window_inner(tree, &mut store, prepared) {
+            store.reject_publication(tree);
+            return Err(error);
+        }
         store.settle_focus_requests(tree, Some(tree.interaction_root(container)));
         store.finish_publication(tree);
         drop(store);
@@ -1193,7 +1216,11 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                 self.validate_values(store, &self.slots[index], row.values)?;
                 scratch.retained[index] = true;
             }
-            scratch.assignments.push((index, row.survivor.is_none()));
+            scratch.assignments.push(WindowAssignment {
+                slot: index,
+                rebind: row.survivor.is_none(),
+                values_changed: false,
+            });
         }
         let parked: SmallVec<[usize; 32]> = scratch
             .retained
@@ -1203,13 +1230,13 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .collect();
         store
             .prepare_mount(MountToken::default(), |store| {
-                for (&(index, rebind), row) in scratch.assignments.iter().zip(&window) {
-                    if index < resident {
-                        let slot = &self.slots[index];
-                        if rebind {
+                for (assignment, row) in scratch.assignments.iter_mut().zip(&window) {
+                    if let Some(slot) = self.slots.get(assignment.slot) {
+                        if assignment.rebind {
                             slot.write(store, row.values);
                         } else if authoritative {
-                            write_fields(store, &slot.fields, row.values);
+                            assignment.values_changed =
+                                write_fields(store, &slot.fields, row.values);
                         }
                     }
                 }
@@ -1220,7 +1247,14 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             })
             .map_err(BlueprintError::from)?;
         let mut changes = SmallVec::with_capacity(window.len());
-        for (&(index, rebind), row) in scratch.assignments.iter().zip(window) {
+        let mut scopes = 0;
+        let mut overlays = 0usize;
+        for (assignment, row) in scratch.assignments.iter().zip(window) {
+            let WindowAssignment {
+                slot: index,
+                rebind,
+                values_changed,
+            } = *assignment;
             let WindowRow {
                 key,
                 template,
@@ -1229,10 +1263,19 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             } = row;
             let change = if index < resident {
                 let slot = &self.slots[index];
-                let plan =
-                    slot.mount
-                        .prepare_pool_update(tree, store, slot.current_key.is_none())?;
-                (SlotChange::Existing { key, index, rebind }, plan)
+                let plan = slot.mount.prepare_pool_update(
+                    tree,
+                    store,
+                    (slot.current_key.is_none(), rebind || values_changed),
+                )?;
+                overlays =
+                    overlays.saturating_add(plan.new_parent_overlays(&slot.mount, tree, rebind));
+                SlotChange::Existing {
+                    key,
+                    index,
+                    rebind,
+                    plan,
+                }
             } else {
                 let spec = &self.templates[template];
                 let surface = self
@@ -1247,21 +1290,27 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                     &self.themes,
                 )?;
                 let mut seed = InitialRowSeed::new(&spec.fields, values);
-                let (plan, defaults) =
-                    mount.prepare_pool_slot(tree, store, Some(container), None, &mut seed)?;
-                (
-                    SlotChange::New(Box::new(NewPoolSlot {
-                        key: Some(key),
-                        template,
-                        mount,
-                        fields: seed.fields.into_boxed_slice(),
-                        defaults,
-                    })),
+                let plan =
+                    mount.prepare_pool_slot(tree, store, (Some(container), None), &mut seed)?;
+                scopes += plan.new_theme_scopes();
+                overlays = overlays.saturating_add(plan.new_parent_overlays());
+                SlotChange::New(Box::new(NewPoolSlot {
+                    key: Some(key),
+                    template,
+                    mount,
                     plan,
-                )
+                }))
             };
             changes.push(change);
         }
+        preflight_row_overlays(
+            tree,
+            store,
+            container,
+            overlays,
+            retiring.iter().map(|&index| self.slots[index].mount.root()),
+        )?;
+        reserve_row_themes(tree, scopes)?;
         Ok(PreparedRowWindow {
             owner,
             batch,
@@ -1280,6 +1329,16 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         store: &mut DataStore,
         prepared: PreparedRowWindow<K>,
     ) {
+        self.publish_window_inner(tree, store, prepared)
+            .expect("admitted row window");
+    }
+
+    fn publish_window_inner(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        prepared: PreparedRowWindow<K>,
+    ) -> Result<(), VirtualRowPoolError> {
         let PreparedRowWindow {
             owner,
             batch,
@@ -1299,7 +1358,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         let container = owner.container;
         self.owner = Some(owner);
         for &index in &retiring {
-            self.slots[index].mount.unbind_visuals(tree);
+            self.slots[index].mount.suspend_pool_slot(tree, store);
         }
         tree.reset_interactive_subtrees(
             retiring.iter().map(|&index| self.slots[index].mount.root()),
@@ -1324,19 +1383,24 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         }
 
         let mut ordered = SmallVec::<[usize; 32]>::new();
-        for (change, plan) in changes {
+        for change in changes {
             match change {
                 SlotChange::New(slot) => {
-                    ordered.push(self.publish_new_slot(tree, store, *slot, plan))
+                    ordered.push(self.publish_new_slot(tree, store, container, *slot)?)
                 }
-                SlotChange::Existing { key, index, rebind } => {
+                SlotChange::Existing {
+                    key,
+                    index,
+                    rebind,
+                    plan,
+                } => {
                     let slot = &mut self.slots[index];
                     if rebind {
                         set_visible(tree, slot.mount.root(), true)
                             .expect("validated resident pool root");
-                        slot.mount.rebase_pool_effects(store);
+                        slot.mount.rebase_pool_effects(tree, store);
                     }
-                    slot.mount.publish_pool_slot(tree, store, plan);
+                    slot.mount.publish_pool_slot(tree, store, plan)?;
                     if rebind {
                         slot.mount.bind_visuals(tree);
                         self.live.insert(key.clone(), index);
@@ -1366,6 +1430,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .collect();
         tree.reorder_children(container, &order)
             .expect("pool order is a permutation of the live children");
+        Ok(())
     }
 
     /// Stages the initial slots for a new pool in the current parent publication.
@@ -1405,6 +1470,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             used_fallback: false,
         };
         let mut keys = FxHashSet::default();
+        let mut scopes = 0;
         let template = &self.templates[0];
         for (key, values, fallback) in rows {
             if prepared.slots.len() == template.capacity {
@@ -1426,21 +1492,18 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             )?;
             let mut seed = InitialRowSeed::new(&template.fields, values);
             seed.fallback = fallback;
-            let (plan, defaults) =
-                mount.prepare_pool_slot(tree, store, None, Some(rtl), &mut seed)?;
+            let plan = mount.prepare_pool_slot(tree, store, (None, Some(rtl)), &mut seed)?;
             validate(store, plan.row_template())?;
             prepared.used_fallback |= seed.used_fallback;
-            prepared.slots.push((
-                NewPoolSlot {
-                    key,
-                    template: 0,
-                    mount,
-                    fields: seed.fields.into_boxed_slice(),
-                    defaults,
-                },
+            scopes += plan.new_theme_scopes();
+            prepared.slots.push(NewPoolSlot {
+                key,
+                template: 0,
+                mount,
                 plan,
-            ));
+            });
         }
+        reserve_row_themes(tree, scopes)?;
         Ok(prepared)
     }
 
@@ -1473,9 +1536,9 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             container,
         });
         self.themes = prepared.themes;
-        for (slot, mut plan) in prepared.slots {
-            plan.attach_to(container);
-            self.publish_new_slot(tree, store, slot, plan);
+        for slot in prepared.slots {
+            self.publish_new_slot(tree, store, container, slot)
+                .expect("admitted initial row");
         }
     }
 
@@ -1483,17 +1546,17 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        container: NodeId,
         slot: NewPoolSlot<K>,
-        plan: PreparedPoolSlot,
-    ) -> usize {
+    ) -> Result<usize, VirtualRowPoolError> {
         let NewPoolSlot {
             key,
             template,
             mut mount,
-            fields,
-            defaults,
+            plan,
         } = slot;
-        mount.publish_pool_slot(tree, store, plan);
+        let (fields, defaults) =
+            mount.publish_new_pool_slot(tree, store, (container, key.is_some()), plan)?;
         let root = mount.root();
         tree.set_root_sizing(root, RootSizing::IntrinsicCrossFill { axis: self.axis })
             .expect("fresh pool root");
@@ -1503,7 +1566,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             mount.bind_visuals(tree);
             self.live.insert(key.clone(), index);
         } else {
-            mount.unbind_visuals(tree);
+            mount.suspend_pool_slot(tree, store);
             set_visible(tree, root, false).expect("fresh pool root");
         }
         self.slots.push(Slot {
@@ -1514,7 +1577,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             template,
             epoch: tree.occupant_epoch(root).expect("fresh pool occupant"),
         });
-        index
+        Ok(index)
     }
 
     /// Updates resident mounts for a compatible module without recycling any keys.
@@ -1558,7 +1621,10 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             }
         };
         store.start_atomic_publish(prepared.closing_layers());
-        self.publish_module_reload(tree, &mut store, prepared);
+        if let Err(error) = self.publish_module_reload_inner(tree, &mut store, prepared) {
+            store.reject_publication(tree);
+            return Err(error);
+        }
         store.finish_publication(tree);
         drop(store);
         tree.flush_observer_invalidations();
@@ -1639,12 +1705,8 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| {
-                (slot.current_key.is_some()
-                    && !slot
-                        .mount
-                        .pending_binding_nodes(tree, store, |_, _| true)
-                        .is_empty())
-                .then_some(index)
+                (slot.current_key.is_some() && slot.mount.pool_has_pending_projection(tree, store))
+                    .then_some(index)
             })
             .collect();
         if dirty.is_empty() {
@@ -1655,11 +1717,11 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         }
         let mut slots: Vec<_> = (0..self.slots.len()).map(|_| None).collect();
         for index in dirty {
-            slots[index] = Some(
-                self.slots[index]
-                    .mount
-                    .prepare_pool_update(tree, store, false)?,
-            );
+            slots[index] = Some(self.slots[index].mount.prepare_pool_update(
+                tree,
+                store,
+                (false, false),
+            )?);
         }
         Ok(Some(PreparedRowPoolReload {
             batch,
@@ -1679,6 +1741,16 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         store: &mut DataStore,
         prepared: PreparedRowPoolReload,
     ) {
+        self.publish_module_reload_inner(tree, store, prepared)
+            .expect("admitted row pool reload");
+    }
+
+    fn publish_module_reload_inner(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        prepared: PreparedRowPoolReload,
+    ) -> Result<(), VirtualRowPoolError> {
         assert_eq!(prepared.pool, self.id, "prepared row pool");
         assert_eq!(prepared.tree, tree.id(), "prepared row tree");
         assert_eq!(
@@ -1687,21 +1759,26 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             "prepared row pool publication"
         );
         for (slot, plan) in self.slots.iter_mut().zip(prepared.slots) {
-            slot.mount
-                .publish_pool_themes(tree, store, &prepared.themes, plan);
+            slot.mount.publish_pool_themes(
+                tree,
+                store,
+                (&prepared.module, &prepared.themes),
+                plan,
+            )?;
             if slot.current_key.is_none() {
-                slot.mount.unbind_visuals(tree);
+                slot.mount.suspend_pool_slot(tree, store);
             }
         }
         self.module = prepared.module;
         self.themes = prepared.themes;
+        Ok(())
     }
 
     /// Applies retained configuration changes produced by controllers during Phase B.
     #[doc(hidden)]
     pub fn flush_admitted_selectors(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         for slot in &mut self.slots {
-            if slot.current_key.is_some() {
+            if slot.current_key.is_some() && slot.mount.pool_has_pending_projection(tree, store) {
                 slot.mount.flush_pool_projections(tree, store);
             }
         }
@@ -1745,7 +1822,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         }
         let fields = &self.templates[slot.template].fields;
         for ((&path, value), name) in paths.iter().zip(values).zip(fields) {
-            if !store.is_writable(path) || !store.can_set_value(path, value) {
+            if !slot.mount.accepts_pool_field(store, path, name, value) {
                 return Err(VirtualRowPoolError::InvalidValue(name.clone()));
             }
         }
@@ -1772,7 +1849,12 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             .enumerate()
             .filter(|(_, slot)| slot.current_key.is_some())
             .try_for_each(|(index, slot)| {
-                let plan = slot.mount.prepare_pool_update(tree, &mut store, false)?;
+                if !slot.mount.pool_needs_frame_projection(tree, &store) {
+                    return Ok(());
+                }
+                let plan = slot
+                    .mount
+                    .prepare_pool_update(tree, &mut store, (false, false))?;
                 self.flush_plans.push((index, plan));
                 Ok::<_, VirtualRowPoolError>(())
             })
@@ -1791,12 +1873,17 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             plans
                 .as_slice()
                 .iter()
-                .flat_map(|(_, plan)| plan.closing_layers()),
+                .flat_map(|(_, plan)| plan.closing_layers())
+                .copied(),
         );
         for (index, plan) in plans {
-            self.slots[index]
+            if let Err(error) = self.slots[index]
                 .mount
-                .publish_pool_slot(tree, &mut store, plan);
+                .publish_pool_slot(tree, &mut store, plan)
+            {
+                store.reject_publication(tree);
+                return Err(error);
+            }
         }
         if let Some(owner) = self.owner {
             store.settle_focus_requests(tree, Some(tree.interaction_root(owner.container)));
@@ -1858,6 +1945,60 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         slot.mount.ensure_mounted(store).ok()?;
         Some(slot)
     }
+}
+
+fn reserve_row_themes(tree: &mut UiTree, count: usize) -> Result<(), VirtualRowPoolError> {
+    if count != 0 && !tree.reserve_theme_scope_replacement(count, |_| false) {
+        return Err(invalid(SourceSpan::default(), "row theme scope capacity exceeded").into());
+    }
+    Ok(())
+}
+
+fn preflight_row_overlays(
+    tree: &UiTree,
+    store: &mut DataStore,
+    container: NodeId,
+    demand: usize,
+    retiring: impl Iterator<Item = NodeId> + Clone,
+) -> Result<(), VirtualRowPoolError> {
+    if demand == 0 {
+        return Ok(());
+    }
+    let mut lineage = successors(Some(container), |&node| tree.parent(node));
+    let scopes = tree.scope_tree();
+    let mount = lineage
+        .clone()
+        .find(|&node| scopes.scope_for(node, ScopeKind::Mount).is_some())
+        .or_else(|| {
+            let routed_root = lineage.find(|&node| tree.layers().is_layer_root(node))?;
+            scopes.presentation_scope(routed_root)?.mount_scope
+        });
+    let Some(mount) = mount else {
+        return Ok(());
+    };
+    if !tree.interaction_mount_live(container) {
+        return Err(TreeError::MountRetired.into());
+    }
+    let released = tree
+        .layers()
+        .paint_order()
+        .filter(|layer| {
+            tree.scope_tree()
+                .presentation_scope(layer.root)
+                .and_then(|scope| scope.mount_scope)
+                == Some(mount)
+                && retiring.clone().any(|root| {
+                    successors(Some(layer.root), |&node| tree.parent(node)).any(|node| node == root)
+                })
+        })
+        .count();
+    let growth = demand.saturating_sub(released);
+    if growth != 0 {
+        store.admit_row_overlay_growth((tree.id(), mount), growth, |total| {
+            tree.check_mount_overlay_growth(container, total)
+        })?;
+    }
+    Ok(())
 }
 
 fn presenting_surface(tree: &UiTree, container: NodeId) -> NodeId {
@@ -1938,6 +2079,53 @@ mod tests {
         ) {
             self.0.lock().unwrap().extend_from_slice(records);
         }
+    }
+
+    #[cfg(feature = "source")]
+    #[test]
+    fn staged_windows_share_the_parent_overlay_quota() {
+        let module = crate::parse_blueprint(
+            r#"@fret(1)
+component Row() {
+    col {
+        frame &panel @portal_host(modal: .local, space: .local, clip: .panel)
+        text("layer") @portal(to: &panel)
+    }
+}
+"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let parent = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let [first, second] = std::array::from_fn(|_| {
+            tree.spawn_child(parent, NodeKind::Box, NodeStyle::default())
+                .unwrap()
+        });
+        let lifetime = Arc::new(());
+        tree.set_mount_interaction_limits(parent, Arc::downgrade(&lifetime), 1, 0)
+            .unwrap();
+        let first_pool = VirtualRowPool::new(Arc::clone(&module), "Row", 1, [] as [&str; 0]);
+        let mut second_pool = VirtualRowPool::new(module, "Row", 1, [] as [&str; 0]);
+        let mut publication = store.begin_publication();
+        let plan = first_pool
+            .prepare_window(&mut tree, &mut publication, first, [(1, &[][..])], false)
+            .unwrap();
+        assert!(matches!(
+            second_pool.prepare_window(&mut tree, &mut publication, second, [(2, &[][..])], false),
+            Err(VirtualRowPoolError::Tree(TreeError::MountOverlayLimit(1)))
+        ));
+        drop(plan);
+        publication.reject_publication(&mut tree);
+        drop(publication);
+        assert_eq!(tree.len(), 3);
+        assert!(tree.layers().paint_order().next().is_none());
+        second_pool
+            .reconcile(&mut tree, &mut store, second, [(2, &[][..])])
+            .unwrap();
+        assert_eq!(tree.layers().paint_order().count(), 1);
     }
 
     #[test]

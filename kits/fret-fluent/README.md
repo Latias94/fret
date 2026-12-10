@@ -10,9 +10,7 @@ use fret_fluent::{CatalogError, FluentCatalog, FluentLocalizer};
 
 fn install_localizer(store: &mut DataStore) -> Result<(), CatalogError> {
     let primary = FluentCatalog::new("fr", ["greeting = Bonjour, { $name } !"])?;
-    let fallback = FluentCatalog::new("en", [
-        "greeting = Hello, { $name }!\n    .short = Hi, { $name }!",
-    ])?;
+    let fallback = FluentCatalog::new("en", ["greeting = Hello, { $name }!"])?;
     let mut localizer = FluentLocalizer::new(primary);
     localizer.set_fallbacks([fallback]);
     store.set_localizer(Some(Box::new(localizer)));
@@ -20,21 +18,38 @@ fn install_localizer(store: &mut DataStore) -> Result<(), CatalogError> {
 }
 ```
 
-Use `t('greeting', name=user.name)` for the message value or
-`t('greeting', attr='short', name=user.name)` for the attribute. The primary
-catalog supplies the canonical Unicode language identifier and horizontal
-direction. `set_primary`, `set_fallbacks`, and successful
-`FluentLocalizer::add_resource_overriding` calls advance the revision. To switch
-an installed localizer, publish its replacement through `DataStore::set_localizer`.
+Declare the canonical FTL file and translated locales in `fret.toml`.
+For example, set `canonical = "locales/en.ftl"` and `locales = ["fr"]` in `[i18n]`.
+Use a named argument record in the `@fret(1)` module.
 
-Register a named catalog chain with `localizer.set_domain("inventory", primary, fallbacks)`.
-`t('items', domain='inventory', context='toolbar', plural=selected_count)` selects
-the `inventory` chain and makes `$context` and `$count` available to the Fluent
-pattern. A context can select a wording variant through a Fluent select expression.
-`plural` evaluates to an integer or finite float and takes precedence over an
-explicit `count` argument in Fluent. A missing or invalid plural count uses the
-binding's fallback. An explicit domain searches its own catalog chain. A request
-without a domain uses the default chain.
+```fret
+@fret(1)
+
+extern readonly name: String = "user.name"
+
+export component Greeting() {
+    text(t("greeting", args: { name: name }))
+}
+```
+
+The package compiler checks the argument record against the canonical message.
+Mounted v1 bindings format the verified package catalog and use the installed
+localizer's language tag to select a translation. The primary catalog supplies
+the canonical Unicode language identifier and `fret_core::Direction`.
+`set_primary`, `set_fallbacks`, and successful
+`FluentLocalizer::add_resource_overriding` calls advance the revision. To switch
+an installed localizer, replace it through `DataStore::set_localizer`. Flush the
+store to publish the new root language and the mount to update its bindings.
+
+## Host formatting
+
+The `Localizer::format` adapter also handles attributes, domains, and wording
+context in `L10nRequest`. These are host request fields, not named parameters to
+v1 `t(...)`. Register a named catalog chain with
+`localizer.set_domain("inventory", primary, fallbacks)`. A request with a domain
+searches that chain, and a request without one uses the default chain.
+The wording context is exposed as `$context`. A numeric `plural` field supplies
+`$count` and takes precedence over a named `count` argument.
 
 Lookups try the requested value or attribute in each catalog in order. An
 absent pattern or a reported resolver error advances to the next catalog. Each
@@ -52,7 +67,7 @@ entry replaces the old value and all its attributes; names not mentioned in
 the resource are untouched. If the update cannot be loaded, the old entries
 remain available.
 
-Named arguments accept borrowed `UiValue::Str`, `I64`, finite `F64`, and `Bool`.
+Named arguments accept borrowed `UiValue::Str`, `I64`, `U64`, finite `F64`, and `Bool`.
 Booleans become the strings `true` and `false`. Integer arguments render without
 rounding, and compiled numeric selectors preserve exact integer keys. Null,
 non-finite numbers, and other value types are treated as absent arguments.
@@ -94,11 +109,11 @@ The kit extends Fluent 0.16's `NUMBER` built-in to preserve wide integer argumen
 also on the resolver path. Register additional host functions via
 `FluentCatalog::add_function` on a full-resolver catalog.
 
-The allocation test sends changing strings, booleans, integers, and fractional
-counts through compiled Fret expressions. It uses `allocation-counter` around
-the formatting call and checks both the rendered results and zero allocation
-counts. Fret expression evaluation and ownership of the resulting UI string
-are outside that measurement.
+The formatting tests pass changing strings, booleans, integers, and fractional
+counts to the same formatter used by `Localizer::format`. They check the result
+and zero allocations with a reserved output buffer. Separate package tests mount
+localized text and check argument updates, locale switching, direction, and
+canonical fallback through the v1 runtime.
 
 ## Compact CLDR data
 

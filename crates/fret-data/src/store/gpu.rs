@@ -31,14 +31,47 @@ impl DataStore {
     }
 
     fn gpu_reservations(&self) -> impl Iterator<Item = (Surface, GpuAdmissionBudget)> + '_ {
+        self.gpu_reservations_except(None)
+    }
+
+    fn gpu_reservations_except(
+        &self,
+        except: Option<MountToken>,
+    ) -> impl Iterator<Item = (Surface, GpuAdmissionBudget)> + '_ {
         let staged = self.batch.as_ref().map(|batch| &batch.gpu);
-        self.mounts.iter().map(move |(token, mount)| {
+        self.mounts.iter().filter_map(move |(&token, mount)| {
+            if Some(token) == except {
+                return None;
+            }
             let (surface, budget) = staged
-                .and_then(|gpu| gpu.get(token))
+                .and_then(|gpu| gpu.get(&token))
                 .copied()
                 .unwrap_or(mount.gpu);
-            ((mount.tree, surface), budget)
+            Some(((mount.tree, surface), budget))
         })
+    }
+
+    pub(crate) fn admit_bundle_gpu(
+        &mut self,
+        token: MountToken,
+        surface: (TreeId, NodeId),
+        budget: GpuAdmissionBudget,
+    ) -> Checked<()> {
+        if self.gpu_device_limits.is_none() && self.gpu_surface_limits.is_empty() {
+            return Ok(());
+        }
+        if let Some(batch) = &mut self.batch
+            && batch.stage == PublicationStage::PhaseAStaging
+        {
+            batch.gpu.insert(token, (surface.1, budget));
+            return Ok(());
+        }
+        check_totals(
+            self.gpu_reservations_except(Some(token))
+                .chain(std::iter::once((surface, budget))),
+            self.gpu_device_limits,
+            &self.gpu_surface_limits,
+        )
     }
 
     fn gpu_total(&self, surface: Option<Surface>) -> Checked<GpuAdmissionBudget> {

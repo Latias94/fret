@@ -42,6 +42,8 @@ pub(super) enum VmFault {
     ZeroDivisor,
     #[error("expression scratch capacity is exhausted")]
     Scratch,
+    #[error("expression exceeds the active sandbox budget")]
+    Budget,
     #[error("expression localization failed")]
     Localization,
 }
@@ -82,6 +84,10 @@ pub(super) trait VmInputs {
         1.0
     }
 
+    fn sandbox_limits(&self) -> Option<&crate::SandboxLimits> {
+        None
+    }
+
     /// Reflects the active mount's HDR grant for Mod colors and built-in tokens.
     fn allow_mod_hdr_headroom(&self) -> bool {
         false
@@ -95,6 +101,14 @@ pub(super) trait VmInputs {
     ) -> Option<Localized> {
         None
     }
+}
+
+pub(super) fn vector_width(bundle: &FretBundle, ty: u16) -> Option<usize> {
+    let count = bundle.child_count(ty)?;
+    (bundle.nominal_kind(ty) == Some(NominalTypeKind::Struct)
+        && (2..=4).contains(&count)
+        && (0..count).all(|index| bundle.child_type(ty, index) == Some(TY_NUMBER_ID)))
+    .then_some(usize::from(count))
 }
 
 pub(super) fn accepts_ui<'a>(
@@ -382,6 +396,7 @@ fn run<'a>(
     let mut branches = [None::<Branch>; MAX_BRANCH_DEPTH];
     let mut depth = 0usize;
     let mut pc = 0usize;
+    let limits = scope.inputs.sandbox_limits();
     while pc < count {
         let branch = depth
             .checked_sub(1)
@@ -513,7 +528,20 @@ fn run<'a>(
                 }
             }
         };
-        *eval.slots.get_mut(pc).ok_or(VmFault::InvalidDag)? = ValSlot { ty, value };
+        let mut slot = ValSlot { ty, value };
+        if let Some(limits) = limits {
+            let over_budget = match value {
+                Ok(Payload::Text(text)) => text.len() > limits.max_string_bytes,
+                Ok(Payload::Collection(_)) if scope.is_kind(ty.inner, NominalTypeKind::List) => {
+                    eval.read().collection_len(slot).is_err()
+                }
+                _ => false,
+            };
+            if over_budget {
+                slot.value = Err(VmFault::Budget);
+            }
+        }
+        *eval.slots.get_mut(pc).ok_or(VmFault::InvalidDag)? = slot;
         live.insert(pc);
         pc += 1;
     }

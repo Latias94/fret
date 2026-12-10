@@ -598,12 +598,15 @@ impl DamageNumberPool {
     }
 }
 
+const MAX_DAMAGE_MAGNITUDE: u32 = 1_000_000_000;
+pub(crate) const MAX_DAMAGE_GLYPHS: usize = MAX_DAMAGE_MAGNITUDE.ilog10() as usize + 3;
+
 /// Formats a damage number into a caller-supplied stack buffer without heap allocation.
 pub fn format_damage_into(buffer: &mut [u8; 23], event: DamageNumberEvent) -> &str {
     let mut len = 0usize;
     let rounded = event.amount.round();
     let negative = rounded.is_sign_negative() && rounded != 0.0;
-    let magnitude = rounded.abs().min(999_999_999.0) as u64;
+    let magnitude = rounded.abs().min(MAX_DAMAGE_MAGNITUDE as f32) as u64;
     if negative {
         buffer[len] = b'-';
         len += 1;

@@ -382,10 +382,17 @@ export component Main() {
     for open in [false, true] {
         assert!(store.set(shown, UiValue::Bool(open)));
         step(&mut tree, &mut store, &mut mount, [200.0, 200.0]);
-        assert_eq!(
-            tree.style(panel).unwrap().display_mode == DisplayMode::Auto,
-            open
-        );
+        if open {
+            let reopened = mount.named_node("panel").unwrap();
+            assert_ne!(reopened, panel);
+            assert_eq!(
+                tree.style(reopened).unwrap().display_mode,
+                DisplayMode::Auto
+            );
+        } else {
+            assert!(mount.named_node("panel").is_none());
+            assert!(tree.kind(panel).is_none());
+        }
         let _ = tree.tick_animations(0.2);
         assert!(tree.pending_actions().is_empty());
     }

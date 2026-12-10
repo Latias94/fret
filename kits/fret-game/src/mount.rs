@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{
-    NodeId, NodeKind, OccupantId, PseudoState, UiTree, UiValue,
-    layout::{Direction, Length},
+    Direction, NodeId, OccupantId, PseudoState, UiTree, UiValue,
+    layout::Length,
     semantics::{ControlSemantics, SemanticsNumeric, SemanticsRole},
+    text::TextContent,
 };
 use fret_data::{
     DataStore, InstanceId, PathKey,
@@ -14,13 +15,15 @@ use fret_data::{
     schema::{ControlMetadata, PartId, PartSpec, ProjectionSpec},
     store::{StoreError, StoreId},
 };
-use fret_render::Affine2d;
+use fret_render::{Affine2d, DrawList};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use thiserror::Error;
 
 use crate::{
-    combat::{CombatFeed, DamageNumberPool, FeedEntry, FeedLane, format_damage_into},
+    combat::{
+        CombatFeed, DamageNumberPool, FeedEntry, FeedLane, MAX_DAMAGE_GLYPHS, format_damage_into,
+    },
     compass::CompassProjection,
     resource_bar::ResourceBarProjection,
     spatial::{WorldMarkerPlacement, WorldMarkerProjection},
@@ -30,7 +33,7 @@ use crate::{
 
 const FILL_PARTS: [PartId; 4] = [
     PartId("current"),
-    PartId("ghost-trail"),
+    PartId("ghost_trail"),
     PartId("preview"),
     PartId("shield"),
 ];
@@ -87,7 +90,7 @@ pub enum HudMountError {
     UnknownTag(NodeId),
     #[error("missing HUD part {0}")]
     MissingPart(&'static str),
-    #[error("HUD slot {0:?} needs a nonnegative integer item-key")]
+    #[error("HUD slot {0:?} needs a nonnegative integer item_key")]
     InvalidSlot(NodeId),
     #[error("HUD slot index {0} is used more than once")]
     DuplicateSlot(usize),
@@ -101,6 +104,10 @@ struct SlotText {
 }
 
 impl SlotText {
+    fn is_current(&self, tree: &UiTree, value: &str) -> bool {
+        matches!(tree.text_content(self.occupant.node), Some(TextContent::Plain(current)) if current == value)
+    }
+
     fn write(&self, tree: &mut UiTree, value: SmolStr) {
         if tree
             .set_text_decorative_fixed(self.occupant.node, value)
@@ -151,7 +158,7 @@ impl PaintParts {
         let projects_text = spec.tag == DAMAGE.tag || spec.tag == COMBAT_FEED.tag;
         let mut slots = Vec::new();
         for node in parts.nodes(SLOT) {
-            let index = match mounted.active_prop(store, node, "item-key") {
+            let index = match mounted.active_prop(store, node, "item_key") {
                 Some(UiValue::Str(value)) => value.parse::<usize>().ok(),
                 Some(UiValue::I64(value)) => usize::try_from(value).ok(),
                 Some(UiValue::U64(value)) => usize::try_from(value).ok(),
@@ -250,7 +257,7 @@ impl PaintParts {
 }
 
 fn find_slot_text(tree: &UiTree, mounted: &MountedBlueprint, root: NodeId) -> Option<NodeId> {
-    if matches!(tree.kind(root), Some(NodeKind::Text(_))) {
+    if matches!(tree.text_content(root), Some(TextContent::Plain(_))) {
         return Some(root);
     }
     let mut stack: SmallVec<[NodeId; 8]> = tree.children(root).iter().rev().copied().collect();
@@ -269,7 +276,7 @@ fn find_slot_text(tree: &UiTree, mounted: &MountedBlueprint, root: NodeId) -> Op
         {
             continue;
         }
-        if matches!(tree.kind(node), Some(NodeKind::Text(_))) {
+        if matches!(tree.text_content(node), Some(TextContent::Plain(_))) {
             return Some(node);
         }
         stack.extend(tree.children(node).iter().rev().copied());
@@ -280,7 +287,7 @@ fn find_slot_text(tree: &UiTree, mounted: &MountedBlueprint, root: NodeId) -> Op
 fn is_slot_layout_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "box" | "row" | "col" | "stack" | "text" | "spacer" | "grid"
+        "frame" | "row" | "col" | "flow" | "stack" | "text" | "grid"
     )
 }
 
@@ -301,9 +308,12 @@ fn is_descendant_of(tree: &UiTree, mut node: NodeId, ancestor: NodeId) -> bool {
 ///
 /// Parts are fixed-layout paint carriers within the tag's coordinate system. Give each resource
 /// fill the full track width, center compass slots on the tape, and put the threat artwork above
-/// its slot's rotation origin. A slot's `item-key` indexes the caller's markers or pool. The
+/// its slot's rotation origin. A slot's `item_key` indexes the caller's markers or pool. The
 /// carrier's transform and (for slots) opacity are driven by this binding. Place decorative
-/// styling and motion inside the carrier. Set `pointer-filter: "ignore-tree"` on passive tags.
+/// styling and motion inside the carrier. Set `hit: .none` on passive tags.
+///
+/// For paint-only damage updates, use a `host_slot` carrier with a host-owned decorative text
+/// child. Give that text child fixed pixel dimensions, clipping, and single-line typography.
 #[derive(Debug)]
 pub struct GameHudMount {
     instance: InstanceId,
@@ -545,10 +555,38 @@ impl GameHudMount {
         })
     }
 
-    /// Projects pooled damage numbers into fixed-box slots without Taffy relayout or steady allocations.
+    /// Creates a draw list with initial storage for a dedicated damage HUD at mount or rebind.
+    ///
+    /// Reserves for every bound slot addressed by `pool`, including the longest signed critical
+    /// label and its transform, clipping, fill, outline, and shadow commands. Reuse the list with
+    /// the host's paint and text caches, which warm their own storage separately.
+    pub fn damage_draw_list(&self, pool: &DamageNumberPool) -> Option<DrawList> {
+        if self.spec.tag != DAMAGE.tag {
+            return None;
+        }
+        let PaintParts::Slots(slots) = self.paint_parts.as_ref()? else {
+            return None;
+        };
+        let peak = slots.partition_point(|slot| slot.index < pool.capacity());
+        let labels = slots[..peak]
+            .iter()
+            .filter(|slot| slot.text.is_some())
+            .count();
+        const SLOT_COMMANDS: usize = 7;
+        let mut list =
+            DrawList::with_reserved_floor(peak * SLOT_COMMANDS, labels * MAX_DAMAGE_GLYPHS);
+        for _ in 0..peak {
+            list.push_transform(Affine2d::IDENTITY.matrix());
+        }
+        list.clear();
+        Some(list)
+    }
+
+    /// Projects pooled damage numbers into fixed-box slots using the core decorative text path.
     ///
     /// Updates transform, opacity, `data-critical`, and decorative fixed-box text (`amount` + `!`
-    /// on critical hits) using stack-formatted inline `SmolStr`.
+    /// on critical hits) using stack-formatted inline `SmolStr`. Layout and shaping behavior
+    /// follow the core's fixed-box eligibility and cache admission rules.
     pub fn project_damage(&self, tree: &mut UiTree, pool: &DamageNumberPool) -> bool {
         if DAMAGE.tag != self.spec.tag {
             return false;
@@ -581,11 +619,7 @@ impl GameHudMount {
                 {
                     let mut buf = [0u8; 23];
                     let formatted = format_damage_into(&mut buf, sample.event);
-                    let unchanged = matches!(
-                        tree.kind(text.occupant.node),
-                        Some(NodeKind::Text(current)) if current.as_str() == formatted
-                    );
-                    if !unchanged {
+                    if !text.is_current(tree, formatted) {
                         text.write(tree, SmolStr::new_inline(formatted));
                     }
                 }
@@ -647,11 +681,7 @@ impl GameHudMount {
                     Err(err) => err.valid_up_to(),
                 };
                 let formatted = std::str::from_utf8(&buf[..valid_len]).unwrap_or("");
-                let unchanged = matches!(
-                    tree.kind(text.occupant.node),
-                    Some(NodeKind::Text(current)) if current.as_str() == formatted
-                );
-                if !unchanged {
+                if !text.is_current(tree, formatted) {
                     let value = if formatted.len() <= 23 {
                         SmolStr::new_inline(formatted)
                     } else {

@@ -1,16 +1,14 @@
 use std::{collections::BTreeMap, fmt::Write};
 
-use fret_data::{
-    BlueprintNode, PropExpr, UiValue, ValueKind,
-    schema::{Members, Type, TypeGraph},
-};
+use fret_data::{ValueKind, patch::CompiledModule};
 
 use crate::{
-    Error, Name, RustEdition, SchemaHash, TargetLanguage, default_identifier,
+    EntryPort, Error, HostSchemaHash, Name, RustEdition, TargetLanguage, default_identifier,
+    host_bus::ExternLayout,
     paths::PathHandle,
     symbol_index::{Offsets, record},
     type_identifier,
-    types::scalar_rust,
+    types::{Codecs, scalar_rust},
     unique,
 };
 
@@ -31,63 +29,63 @@ struct Field {
 
 impl Block {
     pub fn for_extern(
-        node: &BlueprintNode,
-        graph: &TypeGraph,
+        compiled: &CompiledModule,
+        id: u16,
+        layout: &ExternLayout,
+        codecs: &Codecs<'_>,
         edition: RustEdition,
-        target: TargetLanguage,
-    ) -> Option<Self> {
-        if !node
-            .prop("read-only")
-            .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))))
-            || node.prop("@secret").is_some()
-            || node.prop("@codec").is_some()
-        {
-            return None;
+    ) -> Result<Option<Self>, Error> {
+        if !layout.readonly {
+            return Ok(None);
         }
-        let id = graph.declaration_type(node.span)?;
-        let (_, Members::Struct(members)) = graph.nominal_type(id)? else {
-            return None;
+        let Some(view) = compiled.bundle_host_type(id) else {
+            return Err(Error::InvalidHostMetadata("extern"));
         };
-        if members.is_empty()
-            || target == TargetLanguage::Rust && members.len() > u64::BITS as usize
-        {
-            return None;
+        let Some((members, false)) = view.fields().filter(|_| view.nonnull.is_none()) else {
+            return Ok(None);
+        };
+        if members.is_empty() || members.len() > u64::BITS as usize {
+            return Ok(None);
         }
         let mut fields = Vec::with_capacity(members.len());
         let mut end = 0_usize;
-        let mut alignment = 4;
-        for (name, id, required) in members {
-            // The standard host codec can omit defaulted fields. A block has no
-            // presence bits and therefore requires a value for every field.
-            if !required {
-                return None;
-            }
-            let Type::Scalar(scalar, kind) = graph.get_type(*id)? else {
-                return None;
+        let mut alignment = 1;
+        let mut names = BTreeMap::new();
+        for (name, id) in members {
+            let Some(id) = id else {
+                return Err(Error::InvalidHostMetadata("extern field"));
+            };
+            let Some(kind) = codecs.scalar_kind(*id) else {
+                return Ok(None);
             };
             let (size, align) = match kind {
-                ValueKind::Bool => (4, 4),
-                ValueKind::I64 if matches!(scalar.as_str(), "Int" | "I64") => (8, 8),
-                ValueKind::F64 | ValueKind::U64 | ValueKind::Vec2 => (8, 8),
-                ValueKind::Vec3 => (12, 16),
-                ValueKind::Vec4 | ValueKind::Color => (16, 16),
-                _ => return None,
+                ValueKind::Bool => (1, 1),
+                ValueKind::F64 | ValueKind::I64 => (8, 8),
+                ValueKind::U64 if *id == 2 => (8, 8),
+                ValueKind::Color => (16, 4),
+                _ => return Ok(None),
             };
             let offset = end.next_multiple_of(align);
+            let ident = default_identifier(name, edition);
+            unique(&mut names, "POD field", name, &ident)?;
             fields.push(Field {
-                ident: default_identifier(name, edition),
-                kind: *kind,
+                ident,
+                kind,
                 offset,
                 size,
             });
             end = offset + size;
             alignment = alignment.max(align);
         }
-        Some(Self {
+        let size = end.next_multiple_of(alignment);
+        if size != layout.size as usize || alignment != usize::from(layout.align) {
+            return Err(Error::InvalidHostMetadata("extern layout"));
+        }
+        Ok(Some(Self {
             fields,
-            size: end.next_multiple_of(alignment),
+            size,
             alignment,
-        })
+        }))
     }
 
     pub fn signature(&self, module: &str) -> String {
@@ -139,8 +137,8 @@ fn padding(out: &mut String, end: usize, next: usize) {
 impl Field {
     fn storage(&self) -> &'static str {
         match self.kind {
-            ValueKind::Bool => "::core::primitive::u32",
-            ValueKind::Color => scalar_rust(ValueKind::Vec4),
+            ValueKind::Bool => "::core::primitive::u8",
+            ValueKind::Color => "[::core::primitive::f32; 4]",
             kind => scalar_rust(kind),
         }
     }
@@ -152,18 +150,20 @@ impl Field {
         let get = match self.kind {
             ValueKind::Bool => format!("{stored} != 0"),
             ValueKind::Color => format!(
-                "let [red, green, blue, alpha] = {stored};\n                ::fret_render::Color::from_linear(red, green, blue, alpha)"
+                "let [red, green, blue, alpha] = {stored};\n                if alpha == 0.0 {{ ::fret_render::Color::TRANSPARENT }} else {{ ::fret_render::Color::from_linear(red / alpha, green / alpha, blue / alpha, alpha) }}"
             ),
             _ => stored.clone(),
         };
         let convert = match self.kind {
-            ValueKind::Bool => "                let value = ::core::primitive::u32::from(value);\n",
-            ValueKind::Color => "                let value = value.to_array();\n",
+            ValueKind::Bool => "                let value = ::core::primitive::u8::from(value);\n",
+            ValueKind::Color => {
+                "                let [red, green, blue, alpha] = value.to_array();\n                let value = [red * alpha, green * alpha, blue * alpha, alpha];\n"
+            }
             _ => "",
         };
         let changed = match self.kind {
             ValueKind::F64 => format!("{stored}.to_bits() != value.to_bits()"),
-            ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4 | ValueKind::Color => format!(
+            ValueKind::Color => format!(
                 "{stored}.map(::core::primitive::f32::to_bits) != value.map(::core::primitive::f32::to_bits)"
             ),
             _ => format!("{stored} != value"),
@@ -172,6 +172,8 @@ impl Field {
         let _ = writeln!(
             out,
             r#"
+            pub const OFFSET_{upper}: usize = ::core::mem::offset_of!(Self, {ident});
+
             pub fn get_{ident}(&self) -> {ty} {{
                 {get}
             }}
@@ -182,6 +184,7 @@ impl Field {
                     *dirty |= {mask:#x};
                 }}
             }}"#,
+            upper = ident.to_ascii_uppercase(),
         );
     }
 }
@@ -189,7 +192,8 @@ impl Field {
 pub(super) fn render_native(
     paths: &[PathHandle],
     module: Option<&str>,
-    hash: SchemaHash,
+    hash: HostSchemaHash,
+    ports: &[EntryPort],
     target: TargetLanguage,
 ) -> Result<String, Error> {
     use TargetLanguage::*;
@@ -198,44 +202,65 @@ pub(super) fn render_native(
         || "Fret".to_owned(),
         |name| format!("Fret{}", type_identifier(name)),
     );
+    let hex = hash.map(|byte| format!("{byte:02X}")).concat();
+    let bytes = hash.map(|byte| format!("0x{byte:02x}")).join(", ");
     let guard = format!(
-        "{}_SCHEMA_{hash:016X}",
+        "{}_SCHEMA_{hex}",
         module.map_or_else(
             || "FRET".to_owned(),
             |name| format!("FRET_{}", name.to_ascii_uppercase())
         )
     );
     let schema = format!("{prefix}BindingSchema");
-    let mut names = BTreeMap::from([(schema.clone(), "generated schema hash".to_owned())]);
+    let port_type = format!("{prefix}EntryPortDesc");
+    let port_array = format!("{prefix}EntryPorts");
+    let port_count = format!("{prefix}EntryPortCount");
+    let mut names = BTreeMap::from([
+        (schema.clone(), "generated schema hash".to_owned()),
+        (port_type.clone(), "generated entry port type".to_owned()),
+    ]);
     let mut out = String::from("// Generated by fret-bindgen.\n\n");
     match target {
         C99 => {
             let _ = write!(
                 out,
-                "#ifndef {guard}\n#define {guard}\n\n#include <stddef.h>\n#include <stdint.h>\n\n#define {guard}_HASH UINT64_C(0x{hash:016x})\n\n"
+                "#ifndef {guard}\n#define {guard}\n\n#include <stddef.h>\n#include <stdint.h>\n\nstatic const uint8_t {schema}[16] = {{ {bytes} }};\n\n"
             );
             out.push_str(C99_ALIGN);
         }
         Cpp20 => {
             let _ = write!(
                 out,
-                "#ifndef {guard}\n#define {guard}\n\n#include <cstddef>\n#include <cstdint>\n\ninline constexpr std::uint64_t {schema} = 0x{hash:016x}ULL;\n"
+                "#ifndef {guard}\n#define {guard}\n\n#include <cstddef>\n#include <cstdint>\n\ninline constexpr std::uint8_t {schema}[16] = {{ {bytes} }};\n"
             );
         }
         CSharp => {
             let _ = write!(
                 out,
-                "using System.Runtime.InteropServices;\n\npublic static class {schema}\n{{\n    public const ulong Hash = 0x{hash:016x}UL;\n}}\n"
+                "using System.Runtime.InteropServices;\n\npublic static class {schema}\n{{\n    private static readonly byte[] hash = {{ {bytes} }};\n    public static System.ReadOnlySpan<byte> Hash => hash;\n"
             );
+            render_csharp_ports(&mut out, &port_type, ports);
         }
         Rust => unreachable!("native POD target"),
+    }
+    if matches!(target, C99 | Cpp20) {
+        names.insert(port_array.clone(), "generated entry port table".to_owned());
+        names.insert(port_count.clone(), "generated entry port count".to_owned());
+        render_c_ports(
+            &mut out,
+            &port_type,
+            &port_array,
+            &port_count,
+            ports,
+            target == Cpp20,
+        );
     }
     for path in paths {
         let Some(block) = &path.push_constants else {
             continue;
         };
         let name = format!("{prefix}{}", type_identifier(&path.name.ident));
-        unique(&mut names, "POD type", &path.base, &name)?;
+        unique(&mut names, "POD type", &path.name.source, &name)?;
         match target {
             C99 | Cpp20 => block.render_c(&mut out, &name, target == Cpp20),
             CSharp => block.render_csharp(&mut out, &name),
@@ -249,6 +274,64 @@ pub(super) fn render_native(
         let _ = writeln!(out, "\n#endif /* {guard} */");
     }
     Ok(out)
+}
+
+fn render_c_ports(
+    out: &mut String,
+    ty: &str,
+    array: &str,
+    count: &str,
+    ports: &[EntryPort],
+    cpp: bool,
+) {
+    let ns = if cpp { "std::" } else { "" };
+    let _ = writeln!(
+        out,
+        "\ntypedef struct {ty} {{\n    {ns}uint64_t comp_name_hash;\n    {ns}uint64_t port_name_hash;\n    {ns}uint64_t type_layout_hash;\n    {ns}uint8_t port_kind;\n    {ns}uint8_t flags;\n    {ns}uint16_t port_id;\n    {ns}uint32_t reserved;\n}} {ty};\nenum {{ {count} = {} }};",
+        ports.len(),
+    );
+    if ports.is_empty() {
+        return;
+    }
+    let qualifier = if cpp {
+        "inline constexpr"
+    } else {
+        "static const"
+    };
+    let _ = writeln!(out, "{qualifier} {ty} {array}[{count}] = {{");
+    for port in ports {
+        let _ = writeln!(
+            out,
+            "    {{ 0x{:016x}ULL, 0x{:016x}ULL, 0x{:016x}ULL, {}, {}, {}, 0 }},",
+            port.entry_hash,
+            port.name_hash,
+            port.type_layout_hash,
+            port.kind as u8,
+            port.flags(),
+            port.id,
+        );
+    }
+    out.push_str("};\n");
+}
+
+fn render_csharp_ports(out: &mut String, ty: &str, ports: &[EntryPort]) {
+    let _ = writeln!(out, "    private static readonly {ty}[] ports = {{");
+    for port in ports {
+        let _ = writeln!(
+            out,
+            "        new {ty} {{ CompNameHash = 0x{:016x}UL, PortNameHash = 0x{:016x}UL, TypeLayoutHash = 0x{:016x}UL, PortKind = {}, Flags = {}, PortId = {} }},",
+            port.entry_hash,
+            port.name_hash,
+            port.type_layout_hash,
+            port.kind as u8,
+            port.flags(),
+            port.id,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    }};\n    public static System.ReadOnlySpan<{ty}> EntryPorts => ports;\n}}\n\n[StructLayout(LayoutKind.Explicit, Size = 32)]\npublic struct {ty}\n{{\n    [FieldOffset(0)] public ulong CompNameHash;\n    [FieldOffset(8)] public ulong PortNameHash;\n    [FieldOffset(16)] public ulong TypeLayoutHash;\n    [FieldOffset(24)] public byte PortKind;\n    [FieldOffset(25)] public byte Flags;\n    [FieldOffset(26)] public ushort PortId;\n    [FieldOffset(28)] public uint Reserved;\n}}"
+    );
 }
 
 const C99_ALIGN: &str = "\
@@ -278,11 +361,11 @@ impl Block {
             c_padding(out, namespace, end, field.offset);
             let ident = &field.ident;
             let ty = match field.kind {
-                ValueKind::Bool => "uint32_t",
+                ValueKind::Bool => "uint8_t",
                 ValueKind::I64 => "int64_t",
                 ValueKind::U64 => "uint64_t",
                 ValueKind::F64 => "double",
-                ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4 | ValueKind::Color => "float",
+                ValueKind::Color => "float",
                 _ => unreachable!("POD field"),
             };
             if let Some(channels) = field.channels() {
@@ -341,7 +424,7 @@ impl Block {
             let ident = &field.ident;
             let offset = field.offset;
             let ty = match field.kind {
-                ValueKind::Bool => "uint",
+                ValueKind::Bool => "byte",
                 ValueKind::I64 => "long",
                 ValueKind::U64 => "ulong",
                 ValueKind::F64 => "double",
@@ -379,9 +462,7 @@ fn c_padding(out: &mut String, namespace: &str, end: usize, next: usize) {
 impl Field {
     fn channels(&self) -> Option<usize> {
         match self.kind {
-            ValueKind::Vec2 => Some(2),
-            ValueKind::Vec3 => Some(3),
-            ValueKind::Vec4 | ValueKind::Color => Some(4),
+            ValueKind::Color => Some(4),
             _ => None,
         }
     }

@@ -5,7 +5,7 @@ use fret_core::{
     EditPhase, EventKind, FocusMode, InputEvent, NodeId, NodeKind, SeatId, TransactionId, UiAction,
     UiTree, WriterAuthority,
     behaviors::ControllerGlyphFamily,
-    layout::{Direction, DisplayMode, ViewportMetrics},
+    layout::{Direction, ViewportMetrics},
 };
 use fret_data::expr::VectorChannel;
 use fret_data::frame::SettlementOutcome;
@@ -1043,29 +1043,30 @@ export component Main() {
     let root = mount.root();
     let content = mount.named_node("content").unwrap();
     let device = mount.named_node("device").unwrap();
-    let &[retained_device, touch] = tree.children(content) else {
-        panic!("expected the device label and retained touch branch")
-    };
-    assert_eq!(retained_device, device);
+    assert_eq!(tree.children(content), [device]);
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([200.0, 100.0]), 96.0, 1.0);
     store.set_surface_environment(&tree, root, environment);
     environment.pointer_coarse = true;
     store.set_surface_environment(&tree, surface, environment);
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(text(&tree, device), "fine");
-    assert_eq!(tree.style(touch).unwrap().display_mode, DisplayMode::None);
-    for (surface, label, display) in [
-        (surface, "coarse", DisplayMode::Auto),
-        (root, "fine", DisplayMode::None),
-    ] {
+    assert_eq!(tree.children(content), [device]);
+    for (surface, label) in [(surface, "coarse"), (root, "fine")] {
         mount
             .set_presentation_surface(&mut tree, &mut store, surface)
             .unwrap();
         assert_eq!(mount.named_node("device"), Some(device));
         assert_eq!(mount.input_seat(&tree, &store, content), Some(SeatId(1)));
         assert_eq!(text(&tree, device), label);
-        assert_eq!(tree.children(content), [device, touch]);
-        assert_eq!(tree.style(touch).unwrap().display_mode, display);
+        if label == "coarse" {
+            let &[retained, touch] = tree.children(content) else {
+                panic!("expected the device label and touch branch");
+            };
+            assert_eq!(retained, device);
+            assert_eq!(text(&tree, touch), "touch");
+        } else {
+            assert_eq!(tree.children(content), [device]);
+        }
     }
     mount.unmount(&mut tree, &mut store);
     assert!(

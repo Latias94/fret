@@ -1192,8 +1192,8 @@ export component Main() {
         &mut tree,
         &mut store,
     );
-    let [meter, field, error] =
-        ["meter", "field", "error"].map(|name| mounted.named_node(name).unwrap());
+    let [meter, field] = ["meter", "field"].map(|name| mounted.named_node(name).unwrap());
+    assert!(mounted.named_node("error").is_none());
     editor(&mut tree, field);
     let set_value = |tree: &mut UiTree, value: &str| {
         semantics(
@@ -1210,7 +1210,6 @@ export component Main() {
         SemanticsNode::default().with(|sem| {
             let props = sem.properties_mut();
             props.required = Some(true);
-            props.error_message = Some(error);
         }),
     );
     set_value(&mut tree, "Low");
@@ -1228,6 +1227,10 @@ export component Main() {
     );
     assert!(store.set(show, true.into()));
     mounted.flush(&mut tree, &mut store).unwrap();
+    let error = mounted.named_node("error").unwrap();
+    let mut authored = tree.authored_semantics(field).cloned().unwrap();
+    authored.properties_mut().error_message = Some(error);
+    semantics(&mut tree, field, authored);
     set_value(&mut tree, "High");
     assert_eq!(
         observed(&tree, meter)
