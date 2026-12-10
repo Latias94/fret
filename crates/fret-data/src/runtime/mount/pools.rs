@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fret_core::{layout::Length, runtime::ModRuntimeUsage};
+use fret_core::{
+    layout::Length,
+    runtime::{ModRuntimeUsage, ThemeScopeDiff},
+};
 use fret_loader::{
     BundleRole, ImportedTokenSlotDesc, LEN_TAG_DP, LEN_TAG_PX, LEN_TAG_REM, LEN_TAG_VH,
     LEN_TAG_VMAX, LEN_TAG_VMIN, LEN_TAG_VW, LoadError, PoolRelocationBase, SafeBytes, SectionKind,
@@ -15,6 +18,11 @@ use super::rom::{self, Binding, INVALID, QUOTA, ReadRecord, Reader, Templates};
 
 const TOKEN_ABI: LoadError = LoadError::TokenAbiMismatch;
 const IMPORT_SCHEMA: u16 = 2;
+const THEME_PAINT: u8 = 1;
+const THEME_METRICS: u8 = 2;
+const THEME_LAYOUT: u8 = 4;
+const THEME_GEOMETRY: u8 = THEME_METRICS | THEME_LAYOUT;
+const THEME_ALL: u8 = THEME_PAINT | THEME_GEOMETRY;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Token {
@@ -26,15 +34,46 @@ impl Token {
     pub(super) fn bits(self) -> u64 {
         u64::from(self.words[0]) | u64::from(self.words[1]) << 32
     }
+
+    fn theme_diff(self, bundle: &FretBundle) -> u8 {
+        match self.tag {
+            1 | 5 => THEME_GEOMETRY,
+            2..=4 | 9 | 12 => THEME_ALL,
+            10 if bundle
+                .asset(self.words[0])
+                .is_some_and(|asset| asset.kind == 4) =>
+            {
+                THEME_GEOMETRY
+            }
+            _ => THEME_PAINT,
+        }
+    }
 }
 
 type Address = (u16, u16);
 
 #[derive(Debug)]
 pub(super) struct Theme {
+    #[cfg(feature = "source")]
+    pub(super) name: u32,
     pub(super) schema: u16,
     pub(super) values: BTreeMap<u16, Token>,
-    pub(super) diff: u8,
+    diff: u8,
+}
+
+impl Theme {
+    pub(super) fn include_diff(&self, diff: &mut ThemeScopeDiff) {
+        let schema = usize::from(self.schema);
+        let lane = schema / 64;
+        let bit = 1 << (schema % 64);
+        diff.paint |= self.diff & THEME_PAINT != 0;
+        if self.diff & THEME_METRICS != 0 {
+            diff.metrics[lane] |= bit;
+        }
+        if self.diff & THEME_LAYOUT != 0 {
+            diff.layout[lane] |= bit;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -104,9 +143,13 @@ impl Pools {
         }
         for _ in 0..header.count(4)? {
             let theme = r.record(12)?;
-            let name = bundle.string(theme.word(0)?).ok_or(INVALID)?;
+            let name_id = theme.word(0)?;
+            let name = bundle.string(name_id).ok_or(INVALID)?;
             let schema = theme.short(4)?;
-            if theme.byte(6)? & !7 != 0 || theme.byte(7)? > 1 || !(2..=255).contains(&schema) {
+            if theme.byte(6)? & !THEME_ALL != 0
+                || theme.byte(7)? > 1
+                || !(2..=255).contains(&schema)
+            {
                 return Err(TOKEN_ABI);
             }
             let mut values = BTreeMap::new();
@@ -121,17 +164,15 @@ impl Pools {
                 if tag != Some(token.tag) || values.insert(id, token).is_some() {
                     return Err(TOKEN_ABI);
                 }
-                diff |= match token.tag {
-                    12 => 3,
-                    1 => 4,
-                    _ => 1,
-                };
+                diff |= token.theme_diff(bundle);
             }
             if pools
                 .themes
                 .insert(
                     blake3_64(name.as_bytes()),
                     Theme {
+                        #[cfg(feature = "source")]
+                        name: name_id,
                         schema,
                         values,
                         diff,
@@ -470,4 +511,51 @@ fn static_scalar(bundle: &FretBundle, binding: Binding) -> Option<(u16, u64)> {
         return None;
     };
     Some((constant.ty, bits))
+}
+
+#[cfg(all(test, feature = "source"))]
+mod wave_r1a_tests {
+    use super::*;
+
+    #[test]
+    fn theme_color_and_length_use_distinct_invalidation_bits() {
+        let bundle = FretBundle::compile_single_module(
+            r##"@fret(1)
+tokens Palette { accent: Color = #f00; space: Length = 4dp }
+theme color_only for Palette { accent = #0f0 }
+theme length_only for Palette { space = 8dp }
+export component App() { frame }
+"##,
+        )
+        .unwrap();
+        let templates = Templates::read(&bundle).unwrap();
+        let pools = Pools::read(&bundle, &templates, &[], false).unwrap();
+        let mut bytes = Reader::new(bundle.section(SectionKind::RawTokenTables).unwrap());
+        assert_eq!(bytes.record(16).unwrap().count(0), Ok(1));
+        let schema = bytes.record(8).unwrap();
+        let schema_id = schema.short(0).unwrap();
+        bytes.take(schema.count(4).unwrap(), 20).unwrap();
+
+        for _ in 0..2 {
+            let header = bytes.record(12).unwrap();
+            let name = bundle.string(header.word(0).unwrap()).unwrap();
+            let (expected, diff) = match name {
+                "color_only" => (1, ThemeScopeDiff::PAINT),
+                "length_only" => {
+                    let mut diff = ThemeScopeDiff::default();
+                    let schema = usize::from(schema_id);
+                    diff.metrics[schema / 64] = 1 << (schema % 64);
+                    diff.layout = diff.metrics;
+                    (2 | 4, diff)
+                }
+                _ => panic!("unexpected theme {name}"),
+            };
+            assert_eq!(header.byte(6), Ok(expected));
+            let mut projected = ThemeScopeDiff::default();
+            pools.themes[&blake3_64(name.as_bytes())].include_diff(&mut projected);
+            assert_eq!(projected, diff, "{name}");
+            bytes.take(header.count(8).unwrap(), 20).unwrap();
+        }
+        bytes.done().unwrap();
+    }
 }

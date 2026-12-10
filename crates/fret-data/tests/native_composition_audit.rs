@@ -34,8 +34,410 @@ fn visible_children(tree: &UiTree, parent: fret_core::NodeId) -> Vec<fret_core::
         .collect()
 }
 
+#[test]
+fn forward_output_selects_the_initial_branch_and_tracks_later_changes() {
+    let bundle = bundle(
+        r#"@fret(1)
+extern readonly allowed: Bool
+component Provider(input: Bool) {
+    out ready: Bool = input
+    row
+}
+export component Main() {
+    col {
+        if &provider.ready { text &badge("Ready") } else { text &waiting("Waiting") }
+        Provider &provider(input: allowed)
+    }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let allowed = store.path("allowed");
+    assert!(store.set(allowed, true.into()));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[allowed],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let provider = mount.named_node("provider").unwrap();
+    assert!(mount.named_node("badge").is_some());
+    assert!(mount.named_node("waiting").is_none());
+    assert!(store.set(allowed, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("badge").is_none());
+    assert!(mount.named_node("waiting").is_some());
+    assert_eq!(mount.named_node("provider"), Some(provider));
+}
+
+#[test]
+fn stable_if_and_match_choices_do_not_allocate_a_structural_candidate() {
+    let bundle = bundle(
+        r#"@fret(1)
+extern readonly count: Int
+computed positive: Bool = count > 0
+component Provider(input: Int) {
+    out ready: Bool = input > 0
+    row
+}
+export component Main() {
+    col {
+        Provider &provider(input: count)
+        if &provider.ready { text &yes("Yes") }
+        match positive { true => { text &positive("Positive") }; _ => { text &other("Other") } }
+    }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let count = store.path("count");
+    assert!(store.set(count, 1_i64.into()));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[count],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let yes = mount.named_node("yes").unwrap();
+    let positive = mount.named_node("positive").unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    for value in [2, 3] {
+        assert!(store.set(count, UiValue::I64(value)));
+        let allocations =
+            allocation_counter::measure(|| mount.flush(&mut tree, &mut store).unwrap());
+        assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
+        assert_eq!(mount.named_node("yes"), Some(yes));
+        assert_eq!(mount.named_node("positive"), Some(positive));
+    }
+    assert!(store.set(count, 0_i64.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("yes").is_none());
+    assert!(mount.named_node("positive").is_none());
+    assert!(mount.named_node("other").is_some());
+}
+
+#[test]
+fn structural_rtl_and_a_faulting_match_use_the_actual_inputs() {
+    let bundle = bundle(
+        r#"@fret(1)
+extern readonly items: List<Int>
+export component Main() {
+    col {
+        if $view.is_rtl { text &rtl("Right to left") } else { text &ltr("Left to right") }
+        match items[0] { 7 => { text &seven("Seven") }; _ => { text &fallback("Other") } }
+    }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    tree.set_root_language(fret_core::Direction::Rtl, None);
+    let mut store = DataStore::new();
+    let items = store.path("items");
+    assert!(store.set(items, UiValue::from(vec![UiValue::I64(7)])));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[items],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(mount.named_node("rtl").is_some());
+    assert!(mount.named_node("seven").is_some());
+    assert!(store.set(items, UiValue::List(Default::default())));
+    tree.set_root_language(fret_core::Direction::Ltr, None);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("ltr").is_some());
+    assert!(mount.named_node("rtl").is_none());
+    assert!(mount.named_node("seven").is_none());
+    assert!(mount.named_node("fallback").is_none());
+    assert!(store.set(items, UiValue::from(vec![UiValue::I64(8)])));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("fallback").is_some());
+}
+
+#[test]
+fn caller_overrides_reach_each_keyed_export_through_forwarding() {
+    let bundle = bundle(
+        r#"@fret(1)
+component Items() {
+    col {
+        for name in ["first", "second"] key name {
+            row(key: name) as export part item: Skin<Paint>
+        }
+    }
+}
+component Forwarded() { Items() { export part surface = item } }
+export component Main() {
+    Forwarded() { override part surface { opacity: 0.25 } }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
+    for key in ["first", "second"] {
+        let row = tree.find_by_key(mount.root(), key).unwrap();
+        assert_eq!(tree.style(row).unwrap().opacity, 0.25);
+    }
+}
+
+#[test]
+fn forwarded_controller_root_is_a_part_only_when_selected_by_its_owner() {
+    use fret_data::{patch::TagSpec, schema::PartSpec};
+
+    const PARTS: &[PartSpec] = &[
+        PartSpec::required("trigger").with_max_count(1),
+        PartSpec::required("entry").with_max_count(1),
+    ];
+    let tags = [
+        TagSpec::new("audit_control", &[]).with_parts(PARTS),
+        TagSpec::new("audit_button", &[]).with_parts(&[]),
+    ];
+    let bundle = bundle(
+        r#"@fret(1)
+component Press(id: String) wraps headless::AuditButton {
+    row(key: id) as export part trigger: Skin<Paint>
+}
+component Confirmation() {
+    row { Press(id: "confirm") as export part trigger = trigger }
+}
+export component Main() {
+    audit_control {
+        row &trigger as part trigger
+        Confirmation() { override part trigger { opacity: 0.25 } }
+        Press &entry(id: "entry") as export part entry = trigger
+    }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    let mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut DataStore::new(),
+            BundleMountOptions {
+                tags: &tags,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let confirm = tree.find_by_key(mount.root(), "confirm").unwrap();
+    assert_eq!(mount.live_tag(confirm), Some("audit_button"));
+    assert_eq!(tree.style(confirm).unwrap().opacity, 0.25);
+    assert_eq!(mount.live_part(confirm), None);
+    assert_eq!(
+        mount.live_part(mount.named_node("trigger").unwrap()),
+        Some("trigger")
+    );
+    assert_eq!(
+        mount.live_part(mount.named_node("entry").unwrap()),
+        Some("entry")
+    );
+}
+
+#[test]
+fn component_call_projects_lexical_seat_and_decorator_owner() {
+    let bundle = bundle(
+        r#"@fret(1)
+component Primary() { button { text("Save") } }
+component Decorator() { audit_decorator }
+component Scope() { col { slot } }
+export component Main() {
+    Scope @input_seat(.player) {
+        Primary &save
+        Decorator &hint @attach_to(&save, route: .context)
+    }
+}
+"#,
+    );
+    let mut tree = UiTree::new();
+    let tags = [fret_data::patch::TagSpec::new("audit_decorator", &[])
+        .with_root_part(fret_data::schema::PartRole::Decorator, &["context"])];
+    let mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut DataStore::new(),
+            BundleMountOptions {
+                input_roles: &[("player".into(), SeatId::PRIMARY)],
+                tags: &tags,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let primary = mount.named_node("save").unwrap();
+    let decorator = mount.named_node("hint").unwrap();
+    assert_eq!(mount.input_role(primary), Some("player"));
+    assert_eq!(mount.input_role(decorator), Some("player"));
+    assert_eq!(
+        mount.decorator_attachments(),
+        &[fret_data::patch::DecoratorAttachment {
+            decorator,
+            primary,
+            route: Some("context".into()),
+        }],
+    );
+}
+
+#[test]
+fn attached_trigger_counts_once_in_the_decorator_anatomy() {
+    use fret_data::schema::{ControlAttachErrorKind, PartPlacement, PartRole, PartSpec};
+    use fret_data::{parse_blueprint, patch::TagSpec, runtime::BundleError};
+
+    const SOURCE: &str = r#"@fret(1)
+component Decorator() {
+    audit_decorator { text("Hint") as export part content }
+}
+export component Main() {
+    button &save
+    Decorator &hint @attach_to(&save, route: .context)
+}
+"#;
+    const PARTS: &[PartSpec] = &[
+        PartSpec::required("trigger")
+            .with_max_count(1)
+            .with_placement(PartPlacement::DirectChild)
+            .with_role(PartRole::Decorator)
+            .with_routes(&["context"]),
+        PartSpec::required("content"),
+    ];
+    let tags = [TagSpec::new("audit_decorator", &[]).with_parts(PARTS)];
+    parse_blueprint(SOURCE).unwrap().compile(&tags).unwrap();
+    let options = BundleMountOptions {
+        tags: &tags,
+        ..Default::default()
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = bundle(SOURCE)
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let primary = mount.named_node("save").unwrap();
+    let decorator = mount.named_node("hint").unwrap();
+    let before = mount.decorator_attachments().to_vec();
+    assert!(
+        matches!(&before[..], [edge] if edge.primary == primary && edge.decorator == decorator)
+    );
+    for (invalid, expected) in [
+        (
+            SOURCE.replace(" @attach_to(&save, route: .context)", ""),
+            ControlAttachErrorKind::Missing {
+                minimum: 1,
+                actual: 0,
+            },
+        ),
+        (
+            SOURCE.replace(
+                "text(\"Hint\") as export part content",
+                "text(\"Hint\") as export part content; box as export part trigger",
+            ),
+            ControlAttachErrorKind::Duplicate {
+                maximum: 1,
+                actual: 2,
+            },
+        ),
+    ] {
+        let error = mount
+            .reload(&bundle(&invalid), "Main", &mut tree, &mut store, options)
+            .unwrap_err();
+        assert!(
+            matches!(error, BundleError::ControlPart(part)
+            if part.part == "trigger" && part.kind == expected),
+            "{error:?}"
+        );
+        assert_eq!(mount.decorator_attachments(), before);
+    }
+}
+
 fn text(tree: &UiTree, node: fret_core::NodeId) -> &str {
     tree.text_content(node).unwrap().as_str()
+}
+
+#[test]
+fn registered_anatomy_checks_definite_source_and_active_bundle_parts() {
+    use fret_data::schema::{ControlAttachErrorKind, PartPlacement, PartSpec};
+    use fret_data::{parse_blueprint, patch::TagSpec, runtime::BundleError};
+
+    const PARTS: &[PartSpec] = &[PartSpec::required("trigger")
+        .with_max_count(1)
+        .with_placement(PartPlacement::DirectChild)];
+    let tags = [TagSpec::new("audit_control", &[]).with_parts(PARTS)];
+    for (body, kind) in [
+        (
+            "",
+            ControlAttachErrorKind::Missing {
+                minimum: 1,
+                actual: 0,
+            },
+        ),
+        (
+            "button as part trigger; button as part trigger",
+            ControlAttachErrorKind::Duplicate {
+                maximum: 1,
+                actual: 2,
+            },
+        ),
+        (
+            "col { button as part trigger }",
+            ControlAttachErrorKind::Misplaced(PartPlacement::DirectChild),
+        ),
+    ] {
+        let source = format!("@fret(1)\nexport component Main() {{ audit_control {{ {body} }} }}");
+        let error = parse_blueprint(&source)
+            .unwrap()
+            .compile(&tags)
+            .unwrap_err();
+        assert_eq!(error.control_attachment().unwrap().kind, kind);
+    }
+
+    let valid = bundle(
+        r#"@fret(1)
+export component Main() {
+    audit_control &control { button &trigger as part trigger }
+}
+"#,
+    );
+    let invalid = bundle(
+        r#"@fret(1)
+export component Main() {
+    audit_control &control { if false { button &trigger as part trigger } }
+}
+"#,
+    );
+    let options = BundleMountOptions {
+        tags: &tags,
+        ..Default::default()
+    };
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let mut mount = valid.mount("Main", &mut tree, &mut store, options).unwrap();
+    let trigger = mount.named_node("trigger").unwrap();
+    let error = mount
+        .reload(&invalid, "Main", &mut tree, &mut store, options)
+        .unwrap_err();
+    assert!(
+        matches!(error, BundleError::ControlPart(part) if matches!(part.kind, ControlAttachErrorKind::Missing { .. }))
+    );
+    assert_eq!(mount.named_node("trigger"), Some(trigger));
+    assert!(tree.kind(trigger).is_some());
 }
 
 #[test]

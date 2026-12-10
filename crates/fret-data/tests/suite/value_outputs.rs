@@ -80,16 +80,12 @@ export component Main() {
         .unwrap();
     let mirror = mount.named_node("mirror").unwrap();
     let other = mount.named_node("other").unwrap();
-    let multiple = mount.named_node("multiple_entries").unwrap();
+    assert!(mount.named_node("multiple_entries").is_none());
     let content = |tree: &UiTree, node| tree.text_content(node).unwrap().as_str().to_owned();
     let disabled = |tree: &UiTree, node| {
         tree.pseudo_state(node)
             .contains(fret_core::PseudoState::DISABLED)
     };
-    assert_eq!(
-        tree.style(multiple).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
     assert_eq!(content(&tree, mirror), "Before");
     assert!(!disabled(&tree, mirror));
 
@@ -100,10 +96,7 @@ export component Main() {
         UiValue::from(vec![UiValue::from("one"), UiValue::from("two")])
     ));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_ne!(
-        tree.style(multiple).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
+    assert!(tree.is_available(mount.named_node("multiple_entries").unwrap()));
     assert_eq!(content(&tree, mirror), "After");
     assert!(disabled(&tree, mirror));
     assert_eq!(content(&tree, other), "Other panel");

@@ -70,7 +70,7 @@ impl Checker<'_> {
         source: ast::Expr,
     ) -> Option<(Expr, u16)> {
         let node = source.syntax().clone();
-        let value = self.expr(site, env, source.clone(), None)?;
+        let value = self.skin_choice_expr(site, env, source.clone())?;
         if !self.public(site, &node, &value, "a skin selector", true) {
             return None;
         }

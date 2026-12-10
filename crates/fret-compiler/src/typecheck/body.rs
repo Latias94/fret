@@ -371,7 +371,17 @@ impl Checker<'_> {
             self.globals.insert(id_key, source.clone());
             // Keep the exact local type available even for an unused host slot.
             if let Some(owner) = self.add_owner(site, item.syntax(), key) {
-                self.emit_value(owner, item.syntax(), "extern", source, Some(id));
+                let name = if self
+                    .checked
+                    .types
+                    .get(ty)
+                    .is_some_and(|nominal| nominal.adapter)
+                {
+                    "virtual_adapter"
+                } else {
+                    "extern"
+                };
+                self.emit_value(owner, item.syntax(), name, source, Some(id));
             }
         }
     }
@@ -428,6 +438,9 @@ impl Checker<'_> {
             self.emit_value(site, node, &decl_name(node), init, Some(slot));
         }
         if node.kind() == K::State {
+            self.checked
+                .state_types
+                .insert((site.owner, node.range().start), ty);
             self.survivor(site, &decl_name(node), ty, slot);
         }
         Some(load(ty, opcode, slot, 0))
@@ -658,6 +671,15 @@ impl Checker<'_> {
         native_inputs: NativeInputs,
     ) {
         let base_instance = native_inputs.is_empty() && delegated.is_none();
+        let declaration = (site.module, component.syntax().range().start);
+        if base_instance
+            && component.type_params().is_none()
+            && let Some(names) = self.checked.structure.entries.get(&declaration)
+        {
+            self.checked.owners[usize::from(site.owner)]
+                .entry_names
+                .clone_from(names);
+        }
         let mut env = Env {
             subst,
             root_native_inputs: native_inputs,
@@ -722,7 +744,6 @@ impl Checker<'_> {
                 }
             }
         }
-        let declaration = (site.module, component.syntax().range().start);
         let verified_root = self
             .checked
             .structure
@@ -1302,6 +1323,9 @@ impl Checker<'_> {
             self.emit_value(site, node, &n, v, Some(id));
             env.bind(n.clone(), load(ty, OP_LOAD_STATE, id, 0));
             if node.kind() == K::State {
+                self.checked
+                    .state_types
+                    .insert((site.owner, node.range().start), ty);
                 if let Some(local) = env.locals.get_mut(&n) {
                     local.writable = true;
                 }
@@ -1464,12 +1488,14 @@ impl Checker<'_> {
         if !self.public(site, source.syntax(), &value, "iteration", false) {
             return None;
         }
-        let Some(ty) = self
-            .checked
-            .types
-            .list_elem(value.ty)
-            .filter(|_| !optional(value.ty))
-        else {
+        let Some(ty) = self.checked.types.list_elem(value.ty).filter(|_| {
+            !optional(value.ty)
+                && self
+                    .checked
+                    .types
+                    .get(value.ty)
+                    .is_some_and(|nominal| nominal.adapter == source.virtualization().is_some())
+        }) else {
             self.error(
                 site,
                 source.syntax(),
@@ -2127,7 +2153,15 @@ impl Checker<'_> {
                 values.push(value);
             }
             self.skin_variant_budget(site, &syntax, variants)?;
-            return self.composite(site, &syntax, NominalTypeKind::Tuple, values);
+            let ty = self.checked.types.tuple(values.iter().map(|choice| {
+                if choice.ty == TY_NULL_LITERAL {
+                    types::nullable(TY_U64_ID)
+                } else {
+                    choice.ty
+                }
+            }));
+            let ty = self.type_result(ty, site, &syntax)?;
+            return self.slotted(site, &syntax, ty, values);
         }
         self.skin_choice(site, env, e).map(|(value, _)| value)
     }
@@ -2665,7 +2699,7 @@ impl Checker<'_> {
             self.checked
                 .skin_spreads
                 .insert((site.owner, spread.syntax().range().start), id);
-            for (index, arg, value) in arguments {
+            for (index, arg, _, value) in arguments {
                 if value.preorder().any(|expr| matches!(expr.kind, ExprKind::Load { opcode, .. } if opcode != OP_LOAD_PARAM)) {
                     self.error(site, arg.syntax(), "E416", "skin spreads accept only parameters and discrete constant values");
                 } else {

@@ -127,16 +127,13 @@ export component Main() {
     )
     .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
-    let [literal, reactive]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
-    assert_eq!(
-        tree.style(reactive).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
+    assert!(tree.children(mount.root()).is_empty());
 
     assert!(store.set_typed(count, 30));
     store.flush(&mut tree);
     assert!(store.set_typed(material, 3));
     mount.flush(&mut tree, &mut store).unwrap();
+    let [literal, reactive]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     assert_eq!(tree.kind(literal), Some(&NodeKind::RenderSlot { id: 3 }));
     assert_eq!(tree.kind(reactive), Some(&NodeKind::RenderSlot { id: 30 }));
 }
@@ -303,12 +300,8 @@ export component Main() {
     assert_eq!(tree.text_content(b_label).unwrap().as_str(), "changed");
     let _ = store.set_typed(flag, false);
     mount.flush(&mut tree, &mut store).unwrap();
-    for id in [a, b] {
-        assert_eq!(
-            tree.style(id).unwrap().display_mode,
-            fret_core::layout::DisplayMode::None
-        );
-    }
+    assert!(tree.children(mount.root()).is_empty());
+    assert!([a, b].into_iter().all(|id| tree.kind(id).is_none()));
     assert_eq!(tree.focused(), None);
 }
 
@@ -342,11 +335,10 @@ export component Main() {
     assert_eq!(tree.text_content(label).unwrap().as_str(), "50%");
     let _ = store.set_typed(show, false);
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.style(label).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
-    let label = mount.named_node("narrow").unwrap();
+    assert!(tree.kind(label).is_none());
+    let narrow = mount.named_node("narrow").unwrap();
+    assert_ne!(label, narrow);
+    let label = narrow;
     assert_eq!(
         tree.style(label).unwrap().w,
         Some(fret_core::layout::AxisSizing::Percent(25.0))
@@ -3540,11 +3532,8 @@ export component Main() {
     .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
     .unwrap();
     let root = mount.root();
-    let [input, scroll, optional]: [_; 3] = tree.children(root).try_into().unwrap();
-    assert_eq!(
-        tree.style(optional).unwrap().display_mode,
-        fret_core::layout::DisplayMode::None
-    );
+    let [input, scroll]: [_; 2] = tree.children(root).try_into().unwrap();
+    assert!(mount.named_node("optional").is_none());
     tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 80.0])));
     let bounds = tree.bounds(scroll).unwrap();
     let _ = tree.dispatch(
@@ -3570,10 +3559,8 @@ export component Main() {
     mount.take_delta(&mut store);
     let _ = store.set_typed(show, true);
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.style(optional).unwrap().display_mode,
-        fret_core::layout::DisplayMode::Auto
-    );
+    let optional = mount.named_node("optional").unwrap();
+    assert_eq!(tree.children(root), [input, scroll, optional]);
     assert!(store.set_typed(use_dark, true));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(input).unwrap().background, Color::BLACK);
@@ -4061,11 +4048,8 @@ export component Main() { if enabled { frame &target } }
             mount.flush(&mut tree, &mut store).unwrap();
         })
         .bytes_total;
-        let target = mount.named_node("target").unwrap();
-        assert_eq!(
-            tree.style(target).unwrap().display_mode,
-            fret_core::layout::DisplayMode::None
-        );
+        assert!(mount.named_node("target").is_none());
+        assert!(tree.children(mount.root()).is_empty());
         (toggle_bytes, mount_bytes)
     };
     let (toggle, mount) = measure(0);

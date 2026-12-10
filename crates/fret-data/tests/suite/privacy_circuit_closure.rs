@@ -1,6 +1,6 @@
 use fret_core::{
     UiTree,
-    layout::{DisplayMode, LayoutPass, ViewportMetrics},
+    layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{
     DataStore, PathPrivacy, UiValue, parse_blueprint,
@@ -305,7 +305,8 @@ export component Main() {
     assert!(tree.tick_animations(0.25));
     store.publish_frame(&mut tree, [&mut mounted]).unwrap();
     assert!(!tree.is_exiting_snapshot(panel));
-    assert_eq!(tree.style(panel).unwrap().display_mode, DisplayMode::None);
+    assert!(tree.kind(panel).is_none());
+    assert!(mounted.named_node("panel").is_none());
 }
 
 #[test]

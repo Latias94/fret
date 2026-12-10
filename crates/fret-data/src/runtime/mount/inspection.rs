@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use fret_core::{NodeId, PathId, PseudoState, UiTree};
 use fret_loader::{
     OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N,
@@ -6,7 +8,9 @@ use fret_loader::{
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BundleError, DataStore, LiveBinding, MountedBundle, UiValue, WriteTarget, rom, style};
+use super::{
+    BundleError, DataStore, LiveBinding, MountedBundle, UiValue, WriteTarget, ports, rom, style,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StyleOrigin {
@@ -45,6 +49,7 @@ pub(super) struct PublishedValue {
 pub(super) struct ControlProperty {
     pub(super) key: SmolStr,
     pub(super) active: bool,
+    pub(super) previous: Option<Option<UiValue>>,
     pub(super) published: PublishedValue,
 }
 
@@ -52,6 +57,8 @@ pub(super) type PropertyReads = SmallVec<[(Option<usize>, u32); 4]>;
 
 pub(super) struct Origins {
     pub(super) targets: SmallVec<[WriteTarget; 4]>,
+    pub(super) native_outputs: SmallVec<[ports::PortSlot; 4]>,
+    pub(super) virtual_rows: SmallVec<[usize; 4]>,
     known: bool,
 }
 
@@ -73,6 +80,35 @@ impl PublishedValue {
 }
 
 impl MountedBundle {
+    #[cfg(feature = "source")]
+    pub(crate) fn virtual_row(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<(&str, u64, &crate::patch::VirtualItemKey)> {
+        let index = self.live_node_index(node)?;
+        let parent = self.nodes[index]
+            .parent
+            .map_or(self.root, |index| self.nodes[index].node);
+        (self.tree == tree.id() && tree.parent(node) == Some(parent)).then_some(())?;
+        let row = self.virtual_row_roots.get(&index)?;
+        Some((&row.adapter, row.generation, &row.key))
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn virtual_viewport_snapshot(
+        &self,
+        node: NodeId,
+    ) -> Option<&super::VirtualAdapterSnapshot> {
+        let index = self.live_node_index(node)?;
+        let mut adapters = self.virtual_budgets.get(&index)?.keys();
+        let adapter = adapters.next()?;
+        if adapters.next().is_some() {
+            return None;
+        }
+        self.virtual_adapters.get(adapter)
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn authored_row_key(&self, store: &DataStore, node: NodeId) -> Option<u64> {
         let mut instance = self
@@ -150,8 +186,8 @@ impl MountedBundle {
         published.public(store, known, &paths)
     }
 
-    #[cfg(feature = "source")]
-    pub(crate) fn has_active_property(&self, id: NodeId, name: &str) -> bool {
+    /// Reports whether the mount has an active declaration even when its value is unavailable.
+    pub fn has_active_property(&self, id: NodeId, name: &str) -> bool {
         let Some(tag) = self.tag(id) else {
             return false;
         };
@@ -226,6 +262,8 @@ impl MountedBundle {
     pub(super) fn walk_property_reads(&self, pending: &mut PropertyReads) -> Origins {
         let mut origins = Origins {
             targets: SmallVec::new(),
+            native_outputs: SmallVec::new(),
+            virtual_rows: SmallVec::new(),
             known: true,
         };
         let mut visited = SmallVec::<[_; 8]>::new();
@@ -240,16 +278,27 @@ impl MountedBundle {
             };
             origins.known &= dag.taint == TAINT_PUBLIC;
             for source in dag.sources() {
-                origins.known &= self.trace_source(
-                    instance,
-                    source.opcode,
-                    source.a,
-                    pending,
-                    &mut origins.targets,
-                );
+                let known =
+                    self.trace_source(instance, source.opcode, source.a, pending, &mut origins);
+                origins.known &= known;
             }
         }
         origins
+    }
+
+    pub(super) fn collect_structure_reads(
+        &mut self,
+        dags: impl IntoIterator<Item = (usize, u32)>,
+    ) -> BTreeSet<WriteTarget> {
+        let origins = self.walk_property_reads(
+            &mut dags
+                .into_iter()
+                .map(|(instance, dag)| (Some(instance), dag))
+                .collect(),
+        );
+        self.port_schedule.watch_native(origins.native_outputs);
+        self.structural_virtual_rows.extend(origins.virtual_rows);
+        origins.targets.into_iter().collect()
     }
 
     fn trace_source(
@@ -258,14 +307,14 @@ impl MountedBundle {
         opcode: u8,
         slot: u16,
         pending: &mut PropertyReads,
-        targets: &mut SmallVec<[WriteTarget; 4]>,
+        origins: &mut Origins,
     ) -> bool {
         match opcode {
             OP_LOAD_EXTERN => {
                 let Some(path) = self.extern_path(slot) else {
                     return false;
                 };
-                targets.push(WriteTarget::Extern(path));
+                origins.targets.push(WriteTarget::Extern(path));
                 return true;
             }
             OP_LOAD_TOKEN | OP_LOAD_PSEUDO_STATE | OP_LOAD_CONTAINER | OP_LOAD_I18N
@@ -279,7 +328,22 @@ impl MountedBundle {
             };
             if opcode == OP_LOAD_PARAM {
                 if let Some(read) = self.port_schedule.read(index, slot) {
-                    pending.push((Some(read.instance), read.output.dag));
+                    match &read.output {
+                        ports::Output::Component(binding) => {
+                            pending.push((Some(read.instance), binding.dag))
+                        }
+                        ports::Output::Native(output) => {
+                            origins.native_outputs.push((index, slot));
+                            origins
+                                .targets
+                                .extend(output.path().map(WriteTarget::Extern));
+                            pending.extend(
+                                output
+                                    .reads(self)
+                                    .map(|(instance, dag)| (Some(instance), dag)),
+                            );
+                        }
+                    }
                     pending.extend(
                         read.guards
                             .iter()
@@ -290,12 +354,11 @@ impl MountedBundle {
                 if let Some(loop_inputs) = &frame.loop_inputs
                     && [loop_inputs.item, loop_inputs.index].contains(&Some(slot))
                 {
-                    // Virtual items are supplied by the typed host adapter, like entry parameters.
-                    pending.extend(
-                        loop_inputs
-                            .source
-                            .map(|dag| (Some(loop_inputs.parent), dag)),
-                    );
+                    if let Some(dag) = loop_inputs.source {
+                        pending.push((Some(loop_inputs.parent), dag));
+                    } else {
+                        origins.virtual_rows.push(loop_inputs.frame);
+                    }
                     return true;
                 }
                 if let Some(&(caller, _, binding)) =
@@ -310,7 +373,7 @@ impl MountedBundle {
                         slot,
                     } = channel.target
                 {
-                    targets.push(channel.target);
+                    origins.targets.push(channel.target);
                     let owner = &self.rom.owners[&self.instances[backing].owner];
                     let Some((_, _, Some(default), _)) =
                         super::build::parameters(&self.bundle, owner)
@@ -354,6 +417,9 @@ impl MountedBundle {
                 instance = Some(inputs.parent);
                 continue;
             }
+            if opcode == OP_LOAD_PARAM && self.absent_output(index, slot).is_some() {
+                return true;
+            }
             if opcode == OP_LOAD_STATE {
                 let owner = &self.rom.owners[&frame.owner];
                 if let Some(binding) = owner
@@ -363,7 +429,7 @@ impl MountedBundle {
                     .flat_map(|record| owner.refs(record))
                     .find(|binding| binding.slot == Some(slot))
                 {
-                    targets.push(WriteTarget::State {
+                    origins.targets.push(WriteTarget::State {
                         instance: frame.state_scope,
                         slot,
                     });
@@ -383,7 +449,7 @@ impl MountedBundle {
                 {
                     if record.tag == rom::STATE {
                         // State targets fall back to the shared global slot.
-                        targets.push(WriteTarget::State {
+                        origins.targets.push(WriteTarget::State {
                             instance: usize::MAX,
                             slot,
                         });

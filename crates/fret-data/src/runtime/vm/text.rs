@@ -19,6 +19,13 @@ impl fmt::Debug for Text<'_> {
 }
 
 impl<'a> Text<'a> {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Borrowed(text) => text.len(),
+            Self::Ref(text) => text.len as usize,
+        }
+    }
+
     pub(in crate::runtime) fn resolve<'t>(self, tree: &'t UiTree, rom: &'t [u8]) -> Option<&'t str>
     where
         'a: 't,
@@ -70,6 +77,7 @@ pub(in crate::runtime) struct TextScratch<'a> {
     pieces: &'a mut [Piece],
     used: usize,
     inline: Option<Register>,
+    bytes_left: Option<usize>,
     failed: bool,
 }
 
@@ -82,17 +90,21 @@ impl fmt::Debug for TextScratch<'_> {
 impl<'a> TextScratch<'a> {
     fn new(
         tree: &'a mut UiTree,
-        rom: &'a [u8],
+        scope: Scope<'a>,
         pieces: &'a mut [Piece],
         inline: Option<Register>,
     ) -> Self {
         Self {
             tree,
-            rom,
+            rom: scope.bundle.text_bytes(),
             text: None,
             pieces,
             used: 0,
             inline,
+            bytes_left: scope
+                .inputs
+                .sandbox_limits()
+                .map(|limits| limits.max_string_bytes),
             failed: false,
         }
     }
@@ -115,6 +127,7 @@ impl<'a> TextScratch<'a> {
     }
 
     pub(in crate::runtime) fn push_text(&mut self, text: Text<'_>) -> fmt::Result {
+        self.spend(text.len())?;
         let result = match text {
             Text::Borrowed(text) => self.tree.push_scratch_str(text),
             Text::Ref(text) if !text.is_scratch() => {
@@ -128,6 +141,17 @@ impl<'a> TextScratch<'a> {
             Text::Ref(text) => self.copy_scratch(text),
         };
         self.append(result)
+    }
+
+    fn spend(&mut self, bytes: usize) -> fmt::Result {
+        if let Some(left) = &mut self.bytes_left {
+            let Some(remaining) = left.checked_sub(bytes) else {
+                self.failed = true;
+                return Err(fmt::Error);
+            };
+            *left = remaining;
+        }
+        Ok(())
     }
 
     pub(in crate::runtime) fn push_inline(&mut self, ordinal: u16) -> fmt::Result {
@@ -225,11 +249,15 @@ impl<'a> TextScratch<'a> {
 
 impl Write for TextScratch<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.spend(text.len())?;
         let next = self.tree.push_scratch_str(text);
         self.append(next)
     }
 
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        if self.bytes_left.is_some() {
+            return fmt::write(self, args);
+        }
         let next = self.tree.format_into_scratch(args);
         self.append(next)
     }
@@ -261,7 +289,7 @@ pub(super) fn format_part<'a>(x: Operands<'_, 'a>, tree: &mut UiTree) -> VmResul
         }
         Some(usize::from(precision))
     };
-    let mut writer = TextScratch::new(tree, x.read.scope.bundle.text_bytes(), &mut [], None);
+    let mut writer = TextScratch::new(tree, x.read.scope, &mut [], None);
     if let Some((_, prefix)) = x.optional(0) {
         writer
             .push_text(string(prefix)?)
@@ -297,7 +325,7 @@ pub(super) fn concat<'a>(
     b: ValSlot<'a>,
 ) -> VmResult<Payload<'a>> {
     let (a, b) = (string(a)?, string(b)?);
-    let mut writer = TextScratch::new(tree, scope.bundle.text_bytes(), &mut [], None);
+    let mut writer = TextScratch::new(tree, scope, &mut [], None);
     writer
         .push_text(a)
         .and_then(|()| writer.push_text(b))
@@ -378,7 +406,7 @@ pub(super) fn localize<'a>(
     };
     let mut writer = TextScratch::new(
         tree,
-        x.read.scope.bundle.text_bytes(),
+        x.read.scope,
         available,
         x.optional(2).map(|(reg, _)| reg),
     );

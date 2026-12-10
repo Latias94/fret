@@ -6,14 +6,15 @@ use fret_core::{
     layout::{
         ContainerTopology, Direction, DisplayMode, EdgeInsets, LayoutDirection, Length, Overflow,
     },
-    semantics::{SemanticsFlags, SemanticsRole},
+    semantics::{SemanticsFlags, SemanticsNumeric, SemanticsRole},
     text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
 };
 use fret_loader::{
     EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile, NULLABLE_TYPE_BIT,
-    OP_CONST_SCALAR, OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN,
-    OP_LOAD_I18N, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN,
-    TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET, TAINT_PUBLIC, TY_NULL_LITERAL, blake3_64,
+    NominalTypeKind, OP_CONST_SCALAR, OP_IS_PROVIDED, OP_LOAD_CONTAINER, OP_LOAD_CONTEXT,
+    OP_LOAD_EXTERN, OP_LOAD_I18N, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE,
+    OP_LOAD_TOKEN, TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET, TAINT_PUBLIC, TY_NULL_LITERAL,
+    TY_U64_ID, blake3_64,
 };
 
 use crate::{PathPrivacy, UiValue, motion::Effects, patch::configuration::DragConfig};
@@ -34,7 +35,9 @@ pub(super) struct Inputs<'a> {
     pub(super) layer: Option<&'a ModLayer>,
     pseudo: u16,
     rtl: bool,
+    environment: Option<crate::SurfaceEnvironment>,
     reduced_motion: bool,
+    probe: Option<&'a super::ports::ProbeValues>,
     skin_params: Option<&'a [(u16, UiValue)]>,
     skin_guards: Option<&'a std::collections::BTreeMap<u32, bool>>,
 }
@@ -52,10 +55,7 @@ impl<'a> Inputs<'a> {
         let pseudo = tree.zip(retained).map_or(0, |(tree, retained)| {
             projected_pseudo(mount, tree, retained, false)
         });
-        let reduced_motion = mount
-            .environment
-            .and_then(|env| env.reduced_motion)
-            .unwrap_or_else(|| tree.is_some_and(UiTree::reduced_motion));
+        let reduced_motion = tree.is_some_and(UiTree::reduced_motion);
         Self {
             mount,
             store,
@@ -64,10 +64,22 @@ impl<'a> Inputs<'a> {
             layer: None,
             pseudo,
             rtl,
+            environment: mount.environment,
             reduced_motion,
+            probe: None,
             skin_params: None,
             skin_guards: None,
         }
+    }
+
+    pub(super) fn with_structure_inputs(
+        mut self,
+        environment: Option<crate::SurfaceEnvironment>,
+        probe: Option<&'a super::ports::ProbeValues>,
+    ) -> Self {
+        self.environment = environment;
+        self.probe = probe;
+        self
     }
 
     fn with_preview(mut self, tree: &UiTree, preview: bool) -> Self {
@@ -156,6 +168,18 @@ impl<'a> Inputs<'a> {
             }
             index = node.theme_parent;
         }
+        for name in self.mount.inherited_row_themes.iter().rev() {
+            if let Some(value) = self
+                .mount
+                .pools
+                .themes
+                .get(name)
+                .filter(|theme| theme.schema == schema)
+                .and_then(|theme| theme.values.get(&slot))
+            {
+                return Some((*value, &self.mount.bundle, &self.mount.pools));
+            }
+        }
         Some((
             self.mount.pools.value(schema, slot, None)?,
             &self.mount.bundle,
@@ -164,7 +188,7 @@ impl<'a> Inputs<'a> {
     }
 
     fn builtin(&self, schema: u16, slot: u16) -> Option<vm::Input<'a>> {
-        let env = self.mount.environment;
+        let env = self.environment;
         let safe = env.map(|env| env.viewport.safe_area).unwrap_or_default();
         let number = |n: f32| vm::Input::Bits(f64::from(n).to_bits());
         let boolean = |value| vm::Input::Bits(u64::from(value));
@@ -183,7 +207,10 @@ impl<'a> Inputs<'a> {
             (0, 8) => boolean(self.rtl),
             (1, 0) => number(env.map_or(1.0, |env| env.hdr_headroom)),
             (1, 1) => number(1.0),
-            (1, 2) => boolean(self.reduced_motion),
+            (1, 2) => boolean(
+                env.and_then(|env| env.reduced_motion)
+                    .unwrap_or(self.reduced_motion),
+            ),
             (1, 3) => boolean(env.is_some_and(|env| env.high_contrast)),
             (1, 4) => boolean(env.is_some_and(|env| env.pointer_coarse)),
             (1, 5) => length(env.map_or(0.0, |env| env.keyboard_inset())),
@@ -200,8 +227,35 @@ impl vm::VmInputs for Inputs<'_> {
         let instance = self
             .instance
             .and_then(|index| self.mount.instances.get(index));
+        if let Some(probe) = self.probe {
+            let value = probe.get(&(self.instance, opcode, a)).or_else(|| {
+                (opcode == OP_LOAD_STATE
+                    && instance.is_none_or(|frame| !frame.values.contains_key(&a)))
+                .then(|| probe.get(&(None, opcode, a)))
+                .flatten()
+            });
+            if let Some(value) = value {
+                return Some(vm::InputValue {
+                    ty,
+                    value: vm::Input::Stored(value),
+                });
+            }
+        }
         let value = match opcode {
             OP_LOAD_EXTERN => {
+                if let Some(adapter) = self.mount.virtual_sources.get(&a) {
+                    let value = if self.mount.virtual_adapters.get(&adapter.name).is_none()
+                        && ty & fret_loader::NULLABLE_TYPE_BIT != 0
+                    {
+                        &UiValue::Null
+                    } else {
+                        &adapter.handle
+                    };
+                    return Some(vm::InputValue {
+                        ty,
+                        value: vm::Input::Stored(value),
+                    });
+                }
                 let external = self.mount.bus.externs.get(&a)?;
                 let privacy = self.store.privacy(external.path)?;
                 let taint = self.mount.bundle.taint(ty)?;
@@ -232,7 +286,8 @@ impl vm::VmInputs for Inputs<'_> {
                     let value = self
                         .instance
                         .and_then(|index| self.mount.backing_value(self.store, index, a))
-                        .or_else(|| instance.parameters.get(&a))?;
+                        .or_else(|| instance.parameters.get(&a))
+                        .or_else(|| self.mount.absent_output(self.instance?, a))?;
                     if instance.host_parameters.contains(&a) {
                         vm::Input::Ui(value)
                     } else {
@@ -288,7 +343,7 @@ impl vm::VmInputs for Inputs<'_> {
     }
 
     fn viewport(&self) -> Option<fret_core::layout::ViewportMetrics> {
-        self.mount.environment.map(|env| env.viewport)
+        self.environment.map(|env| env.viewport)
     }
 
     fn localize(
@@ -307,7 +362,7 @@ impl vm::VmInputs for Inputs<'_> {
     }
 
     fn density(&self) -> f32 {
-        self.mount.environment.map_or(1.0, |env| env.scale)
+        self.environment.map_or(1.0, |env| env.scale)
     }
 
     fn allow_mod_hdr_headroom(&self) -> bool {
@@ -639,7 +694,7 @@ impl MountedBundle {
                 if let Some(slot) = binding.slot
                     && (declaration.tag != rom::STATE || !self.globals.contains_key(&slot))
                 {
-                    let inputs = Inputs::app(self, store, None, None, None);
+                    let inputs = Inputs::app(self, store, None, None, Some(tree));
                     let value = owned(&self.bundle, binding, &inputs, tree).unwrap_or_default();
                     self.globals.insert(slot, value);
                 }
@@ -678,8 +733,10 @@ impl MountedBundle {
         store: &DataStore,
     ) -> Result<(), BundleError> {
         let mut usage = std::mem::take(&mut self.mod_frame_usage);
-        let result = self.refresh_nodes(tree, store, &mut usage);
+        let mut computed = std::mem::take(&mut self.computed_styles);
+        let result = self.refresh_nodes(tree, store, &mut usage, &mut computed);
         self.mod_frame_usage = usage;
+        self.computed_styles = computed;
         self.refresh_event_inputs();
         result?;
         if !self.pseudo_previews.is_empty() {
@@ -693,6 +750,7 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
         usage: &mut [ModFrameUsage],
+        computed: &mut ComputedStyles,
     ) -> Result<(), BundleError> {
         for (layer, sample) in self.mods.iter().zip(usage.iter_mut()) {
             *sample = ModFrameUsage::default();
@@ -705,6 +763,7 @@ impl MountedBundle {
             if tree.kind(node).is_none()
                 || !self.nodes[index].exiting && tree.is_exiting_snapshot(node)
             {
+                self.record_control_node(node, index, false);
                 continue;
             }
             if self.nodes[index]
@@ -712,6 +771,7 @@ impl MountedBundle {
                 .is_some_and(|parent| !self.nodes[parent].visible)
             {
                 self.nodes[index].visible = false;
+                self.record_control_node(node, index, true);
                 continue;
             }
             let present = gates_pass(self, &self.nodes[index].gates, store, tree, index);
@@ -722,6 +782,7 @@ impl MountedBundle {
                     tree.cancel_exit(node);
                     retained.visible = true;
                 } else if tree.animation_running(node) {
+                    self.record_control_node(node, index, false);
                     continue;
                 } else {
                     tree.clear_completed_exit(node);
@@ -729,6 +790,7 @@ impl MountedBundle {
                 retained.exiting = false;
             }
             if tree.is_exiting_snapshot(node) {
+                self.record_control_node(node, index, false);
                 continue;
             }
             if !present
@@ -739,12 +801,16 @@ impl MountedBundle {
                 retained.visible = false;
                 if tree.start_branch_exit(node) {
                     retained.exiting = true;
+                    self.record_control_node(node, index, false);
                     continue;
                 }
                 tree.clear_completed_exit(node);
             }
+            self.record_control_node(node, index, true);
             self.refresh_theme(index, store, tree)?;
-            let control = self.nodes[index].host_container && self.nodes[index].host_slot.is_none();
+            let retained = &self.nodes[index];
+            let control = (retained.host_container && retained.host_slot.is_none())
+                || retained.part_name.is_some();
             let mut controller_properties =
                 control.then(|| std::mem::take(self.control_properties.entry(node).or_default()));
             let result = self.refresh_node(
@@ -755,8 +821,15 @@ impl MountedBundle {
                 present,
                 controller_properties.as_mut(),
                 &mut reads,
+                computed,
             );
             if let Some(properties) = controller_properties {
+                if properties.iter().any(|property| {
+                    property.previous.as_ref()
+                        != property.active.then_some(&property.published.value)
+                }) {
+                    self.changed_properties.insert(node);
+                }
                 *self
                     .control_properties
                     .get_mut(&node)
@@ -773,12 +846,9 @@ impl MountedBundle {
             } = result?;
             if !properties.is_empty() || self.properties.contains_key(&node) {
                 let previous = self.properties.remove(&node).unwrap_or_default();
-                #[cfg(feature = "source")]
                 if self.capture_properties && previous != properties {
                     self.changed_properties.insert(node);
                 }
-                #[cfg(not(feature = "source"))]
-                drop(previous);
                 if !properties.is_empty() {
                     self.properties.insert(node, properties);
                 }
@@ -916,20 +986,10 @@ impl MountedBundle {
         if themes == node.themes {
             return Ok(());
         }
-        let mut diff = super::ThemeScopeDiff {
-            paint: true,
-            ..Default::default()
-        };
+        let mut diff = super::ThemeScopeDiff::default();
         for name in themes.iter().chain(&node.themes) {
             if let Some(theme) = self.pools.themes.get(name) {
-                let schema = usize::from(theme.schema);
-                let bit = 1 << (schema % 64);
-                if theme.diff & 1 != 0 {
-                    diff.layout[schema / 64] |= bit;
-                }
-                if theme.diff & 2 != 0 {
-                    diff.metrics[schema / 64] |= bit;
-                }
+                theme.include_diff(&mut diff);
             }
         }
         let node = self.nodes.get_mut(index).ok_or(rom::INVALID)?;
@@ -950,6 +1010,7 @@ impl MountedBundle {
         present: bool,
         control: Option<&mut Vec<ControlProperty>>,
         reads: &mut PropertyReads,
+        computed: &mut ComputedStyles,
     ) -> Result<Published, BundleError> {
         let node = self.nodes.get(index).ok_or(rom::INVALID)?;
         if let Some(property) = node.props.iter().rev().find(|prop| {
@@ -1010,7 +1071,7 @@ impl MountedBundle {
                     .props
                     .iter()
                     .any(|prop| self.bundle.string(prop.binding.name) == Some("@portal:to")));
-        projection.publish(node, visible, deferred, tree)
+        projection.publish(node, visible, deferred, tree, computed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1088,7 +1149,7 @@ impl MountedBundle {
             projection.apply_body(owner, caller.record, &input, node, tree, 0)?;
         }
         projection.property_origin = StyleOrigin::Mod;
-        if let Some(part) = node.part.filter(|_| visible || projection.inspect_only) {
+        if !node.parts.is_empty() && (visible || projection.inspect_only) {
             for (layer_index, layer) in self.mods.iter().enumerate() {
                 if !layer.active
                     || tree.mod_runtime_state(layer.id) != Some(super::ModRuntimeState::Active)
@@ -1099,8 +1160,10 @@ impl MountedBundle {
                     .with_preview(tree, preview)
                     .with_mod(layer);
                 projection.mod_usage = ModFrameUsage::default();
-                for entry in layer.overrides.iter().filter(|entry| entry.part == part) {
-                    projection.apply_body(&entry.owner, 0, &inputs, node, tree, 0)?;
+                for part in &node.parts {
+                    for entry in layer.overrides.iter().filter(|entry| &entry.part == part) {
+                        projection.apply_body(&entry.owner, 0, &inputs, node, tree, 0)?;
+                    }
                 }
                 projection.mod_usage.resources.total_anim_tracks =
                     projection.motion.take_mod_claims();
@@ -1241,6 +1304,8 @@ fn charge(target: &mut ModFrameUsage, sample: ModFrameUsage) {
 
 struct Projection<'a> {
     style: NodeStyle,
+    computed: ComputedLengths,
+    key: Option<smol_str::SmolStr>,
     typography: typography::Typography,
     typography_reset: bool,
     density: f32,
@@ -1252,10 +1317,13 @@ struct Projection<'a> {
     selectable: bool,
     hit: Option<fret_core::PointerFilter>,
     sprite_fit: fret_render::TextureFit,
+    viewport: Option<(NodeKind, f32)>,
     material: Option<material::Projection>,
     transform: Option<Transform2d>,
     semantic_role: Option<SemanticsRole>,
     semantic_label: Option<Option<smol_str::SmolStr>>,
+    semantic_value: Option<Option<smol_str::SmolStr>>,
+    semantic_range: [Option<Option<f64>>; 3],
     labelled_by: Option<Option<NodeId>>,
     described_by: Option<Option<NodeId>>,
     semantic_hidden: bool,
@@ -1311,6 +1379,7 @@ impl<'a> Projection<'a> {
     ) -> Self {
         if let Some(properties) = &mut control {
             for property in properties.iter_mut() {
+                property.previous = property.active.then(|| property.published.value.clone());
                 property.active = false;
             }
         }
@@ -1368,6 +1437,8 @@ impl<'a> Projection<'a> {
         }
         Self {
             style,
+            computed: ComputedLengths::default(),
+            key: None,
             typography: Default::default(),
             typography_reset: tree.portal_host(node.node).is_some(),
             density: mount.environment.map_or(1.0, |env| env.scale),
@@ -1381,10 +1452,14 @@ impl<'a> Projection<'a> {
             selectable: false,
             hit: None,
             sprite_fit: fret_render::TextureFit::Fill,
+            viewport: matches!(node.defaults.kind, NodeKind::Viewport { .. })
+                .then(|| (node.defaults.kind.clone(), 1.0)),
             material: None,
             transform: None,
             semantic_role: None,
             semantic_label: None,
+            semantic_value: None,
+            semantic_range: [None; 3],
             labelled_by: None,
             described_by: None,
             semantic_hidden: false,
@@ -1493,6 +1568,16 @@ impl<'a> Projection<'a> {
             return paint::set_text(tree, node.node, bundle, value);
         }
         match name {
+            "key" if node.parent.is_some() => {
+                let key = value
+                    .as_text()
+                    .and_then(|text| text.resolve(tree, bundle.text_bytes()));
+                // The tree's key setter represents an empty selector with an empty string.
+                if key.is_some() || tree.key(node.node).is_some() {
+                    let key = key.unwrap_or_default();
+                    self.key = (tree.key(node.node) != Some(key)).then(|| key.into());
+                }
+            }
             "drag_preview" => self.drag_preview = input.handle(value),
             "draggable"
             | "drag_kind"
@@ -1560,9 +1645,34 @@ impl<'a> Projection<'a> {
                         .map(smol_str::SmolStr::new),
                 );
             }
+            "aria_valuetext" => {
+                self.semantic_value = Some(
+                    value
+                        .as_text()
+                        .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        .map(smol_str::SmolStr::new),
+                );
+            }
+            "aria_valuenow" | "aria_valuemin" | "aria_valuemax" => {
+                let index = match name {
+                    "aria_valuenow" => 0,
+                    "aria_valuemin" => 1,
+                    _ => 2,
+                };
+                self.semantic_range[index] = Some(
+                    value
+                        .as_f64()
+                        .or_else(|| value.as_i64().map(|value| value as f64))
+                        .filter(|value| value.is_finite()),
+                );
+            }
             "a11y" => self.semantic_hidden = variant(value, "decorative"),
-            "labelled_by" | "aria_labelled_by" => self.labelled_by = Some(input.handle(value)),
-            "described_by" | "aria_described_by" => self.described_by = Some(input.handle(value)),
+            "labelled_by" | "aria_labelled_by" | "aria_labelledby" => {
+                self.labelled_by = Some(input.handle(value))
+            }
+            "described_by" | "aria_described_by" | "aria_describedby" => {
+                self.described_by = Some(input.handle(value))
+            }
             "aria_hidden" => self.semantic_hidden = value.as_bool().unwrap_or(false),
             "aria_invalid" => self.semantic_invalid = value.as_bool(),
             "color" => {
@@ -1654,24 +1764,57 @@ impl<'a> Projection<'a> {
             }
             "fit" => {
                 use fret_render::TextureFit as Fit;
-                self.sprite_fit =
-                    enum_value(value, &[("contain", Fit::Contain), ("cover", Fit::Cover)])
-                        .unwrap_or_default();
-                if matches!(tree.kind(node.node), Some(NodeKind::Viewport { .. }))
-                    && let Some(fit) = authored_name(value, &["contain", "cover", "stretch"])
-                {
-                    let _ = tree
-                        .node_mut(node.node)
-                        .map_err(tree_error)?
-                        .apply_property("fit", &fit.into());
+                let fit = enum_value(
+                    value,
+                    &[
+                        ("contain", Fit::Contain),
+                        ("cover", Fit::Cover),
+                        ("fill", Fit::Fill),
+                        ("stretch", Fit::Fill),
+                    ],
+                );
+                if let Some((NodeKind::Viewport { fit: current, .. }, _)) = &mut self.viewport {
+                    if let Some(fit) = fit {
+                        *current = fit;
+                    }
+                } else {
+                    self.sprite_fit = fit.unwrap_or_default();
                 }
             }
-            "interactive" if matches!(tree.kind(node.node), Some(NodeKind::Viewport { .. })) => {
-                if let Some(interactive) = value.as_bool() {
-                    let _ = tree
-                        .node_mut(node.node)
-                        .map_err(tree_error)?
-                        .apply_property(name, &interactive.into());
+            "texture" | "uv" | "interactive" | "stretch_shrink" => {
+                if let Some((
+                    NodeKind::Viewport {
+                        texture,
+                        uv,
+                        interactive,
+                        ..
+                    },
+                    shrink,
+                )) = &mut self.viewport
+                {
+                    match name {
+                        "texture" => {
+                            *texture = value
+                                .as_asset()
+                                .and_then(|id| bundle.asset(id))
+                                .filter(|asset| asset.kind == 2)
+                                .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
+                                .filter(|texture| texture.0 != 0);
+                        }
+                        "uv" => {
+                            let rect = || {
+                                Some(fret_render::UvRect {
+                                    u0: number(value.field(0)?)?,
+                                    v0: number(value.field(1)?)?,
+                                    u1: number(value.field(2)?)?,
+                                    v1: number(value.field(3)?)?,
+                                })
+                            };
+                            *uv = rect().unwrap_or(fret_render::UvRect::FULL);
+                        }
+                        "interactive" => *interactive = value.as_bool().unwrap_or_default(),
+                        _ => *shrink = number(value).unwrap_or(1.0),
+                    }
                 }
             }
             "id" if node.tag == "render_slot" => {
@@ -1689,13 +1832,18 @@ impl<'a> Projection<'a> {
                 if binding.pool != 5 {
                     self.typography.evaluated(name, value, bundle, input, tree);
                 }
-                project_layout_and_paint(
-                    &mut self.style,
-                    name,
-                    value,
-                    self.density,
-                    self.root_font,
-                );
+                if !self
+                    .computed
+                    .project(&mut self.style, name, value, self.density)
+                {
+                    project_layout_and_paint(
+                        &mut self.style,
+                        name,
+                        value,
+                        self.density,
+                        self.root_font,
+                    );
+                }
                 if let Some(config) = &mut self.editor {
                     project_editor_config(config, name, value);
                 }
@@ -1767,6 +1915,7 @@ impl<'a> Projection<'a> {
                 properties.push(ControlProperty {
                     key: property_key(&node.tag, name),
                     active: true,
+                    previous: None,
                     published: PublishedValue {
                         value,
                         reads: reads.collect(),
@@ -1796,56 +1945,66 @@ impl<'a> Projection<'a> {
         node: &Retained,
         tree: &mut UiTree,
     ) -> Result<(), BundleError> {
-        if let Some(id) = value.as_u64().and_then(|id| u32::try_from(id).ok()) {
-            return self.skin(id, &[], input, node, tree, 0);
-        }
-        let Some(count) = value.len().filter(|n| *n <= 129) else {
+        if value.is_null().ok() == Some(true) {
             return Ok(());
+        }
+        let ty = value.ty() & !NULLABLE_TYPE_BIT;
+        if input.mount.bundle.nominal_kind(ty) == Some(NominalTypeKind::Tuple) {
+            for i in 0..value.len().ok_or(rom::INVALID)? {
+                self.skin_value(value.field(i).ok_or(rom::INVALID)?, input, node, tree)?;
+            }
+            return Ok(());
+        }
+        self.skin_choice(value, input, node, tree)
+    }
+
+    fn skin_choice(
+        &mut self,
+        value: vm::ValueRef<'_>,
+        input: &Inputs<'_>,
+        node: &Retained,
+        tree: &mut UiTree,
+    ) -> Result<(), BundleError> {
+        if value.is_null().ok() == Some(true) {
+            return Ok(());
+        }
+        let ty = value.ty() & !NULLABLE_TYPE_BIT;
+        let index = |value: vm::ValueRef<'_>| -> Option<u32> {
+            (value.ty() & !NULLABLE_TYPE_BIT == TY_U64_ID)
+                .then(|| u32::try_from(value.as_u64()?).ok())?
         };
-        if count % 2 == 1
-            && let Some(id) = value
-                .field(0)
-                .and_then(|v| v.as_u64())
-                .and_then(|id| u32::try_from(id).ok())
-            && input.mount.rom.skins.get(&id).is_some_and(|skin| {
-                // Skin applications carry typed index/argument pairs. A list may also start with a skin ID.
-                (1..count).step_by(2).all(|i| {
-                    value
-                        .field(i)
-                        .and_then(|index| index.as_u64())
-                        .and_then(|index| skin.parameters.get(index as usize))
-                        .zip(value.field(i + 1))
-                        .is_some_and(|(parameter, value)| {
-                            let actual = value.ty();
-                            actual == parameter.ty
-                                || ((parameter.ty & NULLABLE_TYPE_BIT) != 0
-                                    && (actual == TY_NULL_LITERAL
-                                        || actual == (parameter.ty & !NULLABLE_TYPE_BIT)))
-                        })
-                })
-            })
-        {
-            let mut params = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
-            for i in (1..count).step_by(2) {
-                let index = value
-                    .field(i)
-                    .and_then(|v| v.as_u64())
-                    .and_then(|id| usize::try_from(id).ok())
-                    .ok_or(rom::INVALID)?;
-                let value = value
-                    .field(i + 1)
-                    .and_then(|v| v.to_owned_value(tree, false).ok())
-                    .ok_or(rom::INVALID)?;
-                params.push((index, value));
-            }
-            return self.skin(id, &params, input, node, tree, 0);
+        if ty == TY_U64_ID {
+            return self.skin(index(value).ok_or(rom::INVALID)?, &[], input, node, tree, 0);
         }
-        for i in 0..count {
-            if let Some(choice) = value.field(i) {
-                self.skin_value(choice, input, node, tree)?;
-            }
+        if input.mount.bundle.nominal_kind(ty) != Some(NominalTypeKind::Struct) {
+            return Err(rom::INVALID.into());
         }
-        Ok(())
+        let count = value
+            .len()
+            .filter(|&count| (3..=129).contains(&count) && count % 2 == 1)
+            .ok_or(rom::INVALID)?;
+        let id = value.field(0).and_then(index).ok_or(rom::INVALID)?;
+        let skin = input.mount.rom.skins.get(&id).ok_or(rom::INVALID)?;
+        let mut params = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
+        for i in (1..count).step_by(2) {
+            let slot = value.field(i).and_then(index).ok_or(rom::INVALID)? as usize;
+            let parameter = skin.parameters.get(slot).ok_or(rom::INVALID)?;
+            let argument = value.field(i + 1).ok_or(rom::INVALID)?;
+            let expected = parameter.ty;
+            let actual = argument.ty();
+            if (actual != expected
+                && !(expected & NULLABLE_TYPE_BIT != 0
+                    && (actual == TY_NULL_LITERAL || actual == expected & !NULLABLE_TYPE_BIT)))
+                || params.last().is_some_and(|&(previous, _)| previous >= slot)
+            {
+                return Err(rom::INVALID.into());
+            }
+            let argument = argument
+                .to_owned_value(tree, false)
+                .map_err(|_| rom::INVALID)?;
+            params.push((slot, argument));
+        }
+        self.skin(id, &params, input, node, tree, 0)
     }
 
     fn skin(
@@ -2054,6 +2213,7 @@ impl<'a> Projection<'a> {
         visible: bool,
         deferred: bool,
         tree: &mut UiTree,
+        computed: &mut ComputedStyles,
     ) -> Result<Published, BundleError> {
         use fret_core::behaviors::{Curve, MotionProperty, TransitionSpec};
 
@@ -2113,8 +2273,22 @@ impl<'a> Projection<'a> {
             empty.set_transitions(tree, node, old);
         }
         let split_lead = self.style.w == Some(fret_core::layout::AxisSizing::SplitLead);
+        if let Some((kind, shrink)) = self.viewport {
+            if tree.kind(node) != Some(&kind) {
+                tree.node_mut(node)
+                    .map_err(tree_error)?
+                    .set_kind(kind)
+                    .map_err(tree_error)?;
+            }
+            tree.set_viewport_stretch_shrink(node, shrink)
+                .map_err(tree_error)?;
+        }
         let mut target = tree.node_mut(node).map_err(tree_error)?;
-        target.set_style(self.style).map_err(tree_error)?;
+        self.computed
+            .publish(self.style, self.density, &mut target, computed)?;
+        if let Some(key) = self.key {
+            target.set_key(key).map_err(tree_error)?;
+        }
         if retained.transform || self.transform.is_some() {
             target
                 .set_transform(self.transform.unwrap_or_default())
@@ -2135,6 +2309,8 @@ impl<'a> Projection<'a> {
         tree.set_aria_hidden(node, self.semantic_hidden);
         if self.semantic_role.is_some()
             || self.semantic_label.is_some()
+            || self.semantic_value.is_some()
+            || self.semantic_range.iter().any(Option::is_some)
             || self.semantic_invalid.is_some()
             || self.labelled_by.is_some()
             || self.described_by.is_some()
@@ -2145,6 +2321,32 @@ impl<'a> Projection<'a> {
             }
             if let Some(label) = self.semantic_label {
                 semantics.label = label;
+            }
+            if let Some(value) = self.semantic_value {
+                semantics.properties_mut().valuetext = value;
+            }
+            let [value, min, max] = self.semantic_range;
+            if value.is_some() || min.is_some() || max.is_some() {
+                let baseline = retained
+                    .defaults
+                    .semantics
+                    .as_ref()
+                    .and_then(|node| node.numeric);
+                let value = value.unwrap_or_else(|| baseline.map(|range| range.value));
+                let min = min
+                    .flatten()
+                    .or_else(|| baseline.map(|range| range.min))
+                    .unwrap_or(0.0);
+                let max = max
+                    .flatten()
+                    .or_else(|| baseline.map(|range| range.max))
+                    .unwrap_or(100.0);
+                semantics.numeric = value.filter(|_| min <= max).map(|value| SemanticsNumeric {
+                    value: value.clamp(min, max),
+                    min,
+                    max,
+                    step: baseline.map_or(0.0, |range| range.step),
+                });
             }
             if let Some(invalid) = self.semantic_invalid {
                 semantics.flags.set(SemanticsFlags::INVALID, invalid);
@@ -2289,12 +2491,14 @@ pub(super) fn number(value: vm::ValueRef<'_>) -> Option<f32> {
 }
 
 fn computed_length(style: &mut NodeStyle, value: vm::LengthValue, density: f32) -> Option<Length> {
-    use std::fmt::Write as _;
+    use std::io::Write as _;
     use vm::LengthUnit as U;
     if let Some(length) = value.to_core(density) {
         return Some(length);
     }
-    let mut text = String::from("calc(0px");
+    let mut buffer = [0; 512];
+    let mut text = std::io::Cursor::new(&mut buffer[..]);
+    text.write_all(b"calc(0px").ok()?;
     for (unit, n) in value.terms() {
         let (suffix, n) = match unit {
             U::Px => ("px", n),
@@ -2317,8 +2521,157 @@ fn computed_length(style: &mut NodeStyle, value: vm::LengthValue, density: f32) 
         )
         .ok()?;
     }
-    text.push(')');
-    style.calc_length(&text)
+    text.write_all(b")").ok()?;
+    let len = text.position() as usize;
+    style.calc_length(std::str::from_utf8(&buffer[..len]).ok()?)
+}
+
+#[derive(Default, PartialEq)]
+struct ComputedLengths {
+    axes: [Option<vm::SizeValue>; 2],
+    offsets: [Option<vm::LengthValue>; 2],
+}
+
+pub(super) type ComputedStyles = rustc_hash::FxHashMap<NodeId, ComputedStyle>;
+
+pub(super) struct ComputedStyle {
+    lengths: ComputedLengths,
+    style: NodeStyle,
+    density: f32,
+}
+
+impl ComputedLengths {
+    fn project(
+        &mut self,
+        style: &mut NodeStyle,
+        name: &str,
+        value: vm::ValueRef<'_>,
+        density: f32,
+    ) -> bool {
+        match name {
+            "w" | "h" | "size" => {
+                let input = axis_input(value);
+                let mut mixed = false;
+                let axis = input.and_then(|input| {
+                    sizing(input, |value| {
+                        let length = value.to_core(density);
+                        mixed |= length.is_none();
+                        length
+                    })
+                });
+                let deferred = if mixed { input } else { None };
+                let axis = if mixed { None } else { axis };
+                if name != "h" {
+                    self.axes[0] = deferred;
+                    style.w = axis;
+                }
+                if name != "w" {
+                    self.axes[1] = deferred;
+                    style.h = axis;
+                }
+            }
+            "offset_x" | "offset_y" => {
+                let input = value.as_length();
+                let length = input.and_then(|value| value.to_core(density));
+                let index = usize::from(name == "offset_y");
+                self.offsets[index] = input.filter(|_| length.is_none());
+                if index == 0 {
+                    style.offset_x = length;
+                } else {
+                    style.offset_y = length;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn publish(
+        self,
+        style: NodeStyle,
+        density: f32,
+        node: &mut fret_core::NodeMut<'_>,
+        cache: &mut ComputedStyles,
+    ) -> Result<(), BundleError> {
+        if self == Self::default() {
+            cache.remove(&node.id());
+            return node.set_style(style).map_err(tree_error);
+        }
+        if let Some(old) = cache.get_mut(&node.id())
+            && old.lengths == self
+            && old.density == density
+            && update_computed_paint(&mut old.style, &style, node)?
+        {
+            return Ok(());
+        }
+
+        // The core style owns its calc table. Keep the evaluated operands so that
+        // paint-only updates never need to reconstruct that table.
+        let mut resolved = style.clone();
+        for (index, size) in self.axes.into_iter().enumerate() {
+            if let Some(size) = size {
+                let axis = sizing(size, |length| {
+                    computed_length(&mut resolved, length, density)
+                });
+                if index == 0 {
+                    resolved.w = axis;
+                } else {
+                    resolved.h = axis;
+                }
+            }
+        }
+        for (index, length) in self.offsets.into_iter().enumerate() {
+            if let Some(length) = length {
+                let offset = computed_length(&mut resolved, length, density);
+                if index == 0 {
+                    resolved.offset_x = offset;
+                } else {
+                    resolved.offset_y = offset;
+                }
+            }
+        }
+        node.set_style(resolved).map_err(tree_error)?;
+        cache.insert(
+            node.id(),
+            ComputedStyle {
+                lengths: self,
+                style,
+                density,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn update_computed_paint(
+    old: &mut NodeStyle,
+    next: &NodeStyle,
+    node: &mut fret_core::NodeMut<'_>,
+) -> Result<bool, BundleError> {
+    let opacity = std::mem::replace(&mut old.opacity, next.opacity);
+    let background = std::mem::replace(&mut old.background, next.background);
+    let text_color = std::mem::replace(&mut old.text_color, next.text_color);
+    let border_color = std::mem::replace(&mut old.border_color, next.border_color);
+    if *old != *next {
+        old.opacity = opacity;
+        old.background = background;
+        old.text_color = text_color;
+        old.border_color = border_color;
+        return Ok(false);
+    }
+    if opacity != next.opacity {
+        node.set_opacity(next.opacity).map_err(tree_error)?;
+    }
+    if background != next.background {
+        node.set_background(next.background).map_err(tree_error)?;
+    }
+    if text_color != next.text_color {
+        node.set_text_color(next.text_color).map_err(tree_error)?;
+    }
+    if border_color != next.border_color {
+        let _ = node.apply_property("border-color", &UiValue::Color(next.border_color));
+    }
+    Ok(true)
 }
 
 pub(super) fn project_layout_and_paint(
@@ -2326,9 +2679,17 @@ pub(super) fn project_layout_and_paint(
     name: &str,
     value: vm::ValueRef<'_>,
     density: f32,
-    _root_font: f32,
+    root_font: f32,
 ) {
     let length = |value: vm::ValueRef<'_>| value.as_length()?.to_core(density);
+    let border_width = |value: vm::ValueRef<'_>| {
+        let width = match length(value)? {
+            Length::Px(width) => width,
+            Length::Rem(width) => width * root_font,
+            _ => return None,
+        };
+        width.is_finite().then_some(width.max(0.0))
+    };
     match name {
         "w" | "h" | "size" => {
             let next = axis(style, value, density);
@@ -2527,6 +2888,29 @@ pub(super) fn project_layout_and_paint(
             }
         }
         "visible" if value.as_bool() == Some(false) => style.display_mode = DisplayMode::None,
+        "tab_index" => style.tab_index = value.as_i64().and_then(|n| i32::try_from(n).ok()),
+        "focusable" | "focus_mode" => {
+            use fret_core::FocusMode;
+            if let Some(mode) = value.as_bool().map(FocusMode::from).or_else(|| {
+                enum_value(
+                    value,
+                    &[
+                        ("none", FocusMode::None),
+                        ("click", FocusMode::Click),
+                        ("all", FocusMode::All),
+                        ("accessibility", FocusMode::Accessibility),
+                    ],
+                )
+            }) {
+                style.focus_mode = mode;
+            }
+        }
+        "autofocus" => style.autofocus = value.as_bool().unwrap_or_default(),
+        "z_index" => {
+            if let Some(index) = value.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                style.z_index = index;
+            }
+        }
         "stop_propagation" => style.stop_propagation = value.as_bool().unwrap_or_default(),
         "bg" => paint::background(style, value),
         "color" => {
@@ -2537,6 +2921,21 @@ pub(super) fn project_layout_and_paint(
         "tint" => {
             if let Some(color) = value.as_color() {
                 style.tint = color;
+            }
+        }
+        "border" | "border_start" | "border_end" | "border_top" | "border_bottom" => {
+            if let Some(count) = value.len() {
+                for ordinal in 0..count {
+                    if let Some(field) = value.field(ordinal) {
+                        if let Some(width) = border_width(field) {
+                            project_border_width(style, name, width);
+                        } else if name == "border"
+                            && let Some(color) = field.as_color()
+                        {
+                            style.border_color = color;
+                        }
+                    }
+                }
             }
         }
         "border_color" => {
@@ -2554,26 +2953,17 @@ pub(super) fn project_layout_and_paint(
                 };
             }
         }
-        "border_width" => {
-            if let Some(Length::Px(n)) = length(value) {
-                style.border_width = n.max(0.0);
-            }
-        }
-        "border_left_width" | "border_right_width" | "border_top_width" | "border_bottom_width" => {
-            let index = match name {
-                "border_left_width" => 0,
-                "border_right_width" => 1,
-                "border_top_width" => 2,
-                _ => 3,
-            };
-            if let Some(Length::Px(n)) = length(value) {
-                style.border_width_overrides[index] = Some(n.max(0.0));
-            }
-        }
-        "border_start_width" | "border_end_width" => {
-            if let Some(Length::Px(n)) = length(value) {
-                style.border_inline_widths[usize::from(name == "border_end_width")] =
-                    Some(n.max(0.0));
+        "border_width"
+        | "border_x_width"
+        | "border_y_width"
+        | "border_left_width"
+        | "border_right_width"
+        | "border_top_width"
+        | "border_bottom_width"
+        | "border_start_width"
+        | "border_end_width" => {
+            if let Some(width) = border_width(value) {
+                project_border_width(style, name, width);
             }
         }
         "opacity" => {
@@ -2625,6 +3015,21 @@ pub(super) fn project_layout_and_paint(
                 style.backdrop_blur = n.max(0.0);
             }
         }
+        _ => {}
+    }
+}
+
+fn project_border_width(style: &mut NodeStyle, name: &str, width: f32) {
+    match name {
+        "border" | "border_width" => style.border_width = width,
+        "border_x_width" => style.border_width_overrides[..2].fill(Some(width)),
+        "border_y_width" => style.border_width_overrides[2..].fill(Some(width)),
+        "border_left_width" => style.border_width_overrides[0] = Some(width),
+        "border_right_width" => style.border_width_overrides[1] = Some(width),
+        "border_top" | "border_top_width" => style.border_width_overrides[2] = Some(width),
+        "border_bottom" | "border_bottom_width" => style.border_width_overrides[3] = Some(width),
+        "border_start" | "border_start_width" => style.border_inline_widths[0] = Some(width),
+        "border_end" | "border_end_width" => style.border_inline_widths[1] = Some(width),
         _ => {}
     }
 }
@@ -2716,7 +3121,7 @@ fn apply_anchor(style: &mut NodeStyle, value: vm::ValueRef<'_>) {
     style.align_self = Some(block);
 }
 
-fn enum_value<T: Copy>(value: vm::ValueRef<'_>, variants: &[(&str, T)]) -> Option<T> {
+pub(super) fn enum_value<T: Copy>(value: vm::ValueRef<'_>, variants: &[(&str, T)]) -> Option<T> {
     let hash = value.as_u64()?;
     variants
         .iter()
@@ -2728,17 +3133,30 @@ fn axis(
     value: vm::ValueRef<'_>,
     density: f32,
 ) -> Option<fret_core::layout::AxisSizing> {
+    sizing(axis_input(value)?, |length| {
+        computed_length(style, length, density)
+    })
+}
+
+fn axis_input(value: vm::ValueRef<'_>) -> Option<vm::SizeValue> {
+    value
+        .as_length()
+        .map(|value| vm::SizeValue::Simple(vm::SizeAtom::Length(value)))
+        .or_else(|| value.as_size())
+}
+
+fn sizing(
+    value: vm::SizeValue,
+    mut resolve: impl FnMut(vm::LengthValue) -> Option<Length>,
+) -> Option<fret_core::layout::AxisSizing> {
     use fret_core::layout::AxisSizing as A;
     use vm::{SizeAtom as S, SizeValue};
-    let mut size = |length| match computed_length(style, length, density)? {
+    let mut size = |length| match resolve(length)? {
         Length::Percent(n) => Some(A::Percent(n)),
         calc @ Length::Calc(_) => Some(A::Calc(calc)),
         length => Some(A::Fixed(length)),
     };
-    if let Some(length) = value.as_length() {
-        return size(length);
-    }
-    match value.as_size()? {
+    match value {
         SizeValue::Simple(atom) => match atom {
             S::Auto => Some(A::Auto),
             S::Fit => Some(A::Fit),
@@ -2754,7 +3172,7 @@ fn axis(
             max,
         } => {
             let mut length = |v| match v {
-                S::Length(length) => computed_length(style, length, density),
+                S::Length(length) => resolve(length),
                 _ => None,
             };
             let min = length(min)?;

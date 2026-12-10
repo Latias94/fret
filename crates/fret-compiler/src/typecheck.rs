@@ -210,6 +210,7 @@ pub(crate) struct Owner {
     pub(crate) kind: DagOwnerKind,
     pub(crate) name: String,
     pub(crate) node: SyntaxNode,
+    pub(crate) entry_names: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -240,6 +241,7 @@ pub(crate) struct Checked {
     pub(crate) component_calls: BTreeMap<(u16, u32), u16>,
     pub(crate) output_reads: BTreeMap<(u16, u32), BTreeMap<String, OutputRead>>,
     pub(crate) component_parameters: BTreeMap<(u16, u32), u16>,
+    pub(crate) state_types: BTreeMap<(u16, u32), Ty>,
     pub(crate) loop_slots: BTreeMap<(u16, u32), [Option<u16>; 2]>,
     pub(crate) fill_arguments: BTreeMap<(u16, u32), (u16, u16)>,
     pub(crate) context_records: BTreeMap<(u16, u32), (u16, Option<u16>)>,
@@ -360,6 +362,7 @@ pub(crate) fn check(
             component_calls: BTreeMap::new(),
             output_reads: BTreeMap::new(),
             component_parameters: BTreeMap::new(),
+            state_types: BTreeMap::new(),
             loop_slots: BTreeMap::new(),
             fill_arguments: BTreeMap::new(),
             context_records: BTreeMap::new(),
@@ -592,6 +595,7 @@ impl Checker<'_> {
             kind,
             name: n,
             node: syntax.clone(),
+            entry_names: Vec::new(),
         });
         Some(Site { owner, ..site })
     }

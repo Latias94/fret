@@ -177,7 +177,8 @@ fn common_property(name: &str) -> bool {
         // Accessibility, interaction and controller part metadata.
         | "a11y" | "a11y_label" | "a11y_role" | "a11y_live" | "a11y_invalid" | "a11y_description"
         | "a11y_keyshortcuts" | "role" | "tab_index" | "labelled_by" | "described_by" | "description"
-        | "aria_label" | "aria_labelled_by" | "aria_described_by" | "aria_hidden" | "aria_invalid"
+        | "aria_label" | "aria_labelled_by" | "aria_described_by" | "aria_labelledby" | "aria_describedby"
+        | "aria_hidden" | "aria_invalid"
         | "aria_busy" | "aria_expanded" | "aria_required" | "aria_errormessage" | "aria_keyshortcuts"
         | "aria_valuetext" | "aria_valuenow" | "aria_valuemin" | "aria_valuemax" | "aria_live" | "aria_orientation" | "aria_sort"
         | "aria_current" | "aria_roledescription"
@@ -288,6 +289,18 @@ impl Controller {
             "Typewriter" | "typewriter" => Typewriter,
             "SlotTransfer" | "slot_transfer" => SlotTransfer,
             "InputCapture" | "input_capture" => InputCapture,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn output_type(self, name: &str) -> Option<Ty> {
+        use Controller::*;
+        Some(match (self, name) {
+            (Toggle | Switch | MenuItemCheckbox | MenuItemRadio, "value")
+            | (Collapsible | Menu | Overlay, "open")
+            | (ToastViewport, "expanded") => TY_BOOL_ID,
+            (Field | PinInput | InputCapture | RadialMenu, "value") => nullable(TY_STRING_ID),
+            (Meter | ScrollBar | SplitPane, "value") => TY_NUMBER_ID,
             _ => return None,
         })
     }

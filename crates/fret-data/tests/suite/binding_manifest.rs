@@ -244,7 +244,7 @@ export component Main() {
 }
 
 #[test]
-fn caller_slots_keep_the_explicit_host_write_even_in_a_hidden_branch() {
+fn caller_slots_keep_the_explicit_host_write_when_the_branch_mounts() {
     let bundle = bundle(
         r#"@fret(1)
 context field: String = ""
@@ -284,11 +284,10 @@ export component Main() {
         .mount("Main", &mut tree, &mut store, options)
         .unwrap();
     assert_eq!(mount.writeback_channel(name_slot), Some(name));
-    let shell = mount.named_node("shell").unwrap();
-    assert!(!tree.eligibility(shell).is_painted());
+    assert!(mount.named_node("shell").is_none());
     assert!(store.set(visible, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(mount.named_node("shell"), Some(shell));
+    let shell = mount.named_node("shell").unwrap();
     let [editor]: [_; 1] = tree.children(shell).try_into().unwrap();
     assert_eq!(
         mount.node_write_binding(editor, "value").unwrap().path,

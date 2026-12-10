@@ -548,10 +548,8 @@ component Editor(caption: String) {
     assert_eq!(tree.text_content(draft).unwrap().as_str(), "initial");
     assert!(store.set(show, false.into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.style(replacement).unwrap().display_mode,
-        DisplayMode::None
-    );
+    assert!(tree.kind(replacement).is_none());
+    assert!(mount.named_node("alias_call").is_none());
     assert!(!tree.is_available(input_after));
 }
 
@@ -765,18 +763,17 @@ export component Main() {
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
     let content = mount.named_node("content").unwrap();
-    let &[probe, fallback] = tree.children(content) else {
-        panic!("expected the probe and retained fallback")
+    let &[probe] = tree.children(content) else {
+        panic!("expected only the probe")
     };
     assert_eq!(tree.text_content(probe).unwrap().as_str(), "absent");
-    assert_eq!(
-        tree.style(fallback).unwrap().display_mode,
-        DisplayMode::None
-    );
     assert!(store.set(ready, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.text_content(probe).unwrap().as_str(), "present");
-    assert_eq!(tree.children(content), [probe, fallback]);
+    let &[retained, fallback] = tree.children(content) else {
+        panic!("expected the retained probe and the new fallback")
+    };
+    assert_eq!(retained, probe);
     assert_eq!(
         tree.style(fallback).unwrap().display_mode,
         DisplayMode::Auto
@@ -856,16 +853,21 @@ export component Main() {
     assert_ne!(first, second);
     let b = store.find_path("b").unwrap();
     assert!([first, second].into_iter().all(|id| tree.is_available(id)));
-    for visible in [false, true] {
-        assert!(store.set(b, visible.into()));
-        mount.flush(&mut tree, &mut store).unwrap();
-        assert_eq!(tree.children(owner), [first, second]);
-        assert!(
-            [first, second]
-                .into_iter()
-                .all(|id| tree.is_available(id) == visible)
-        );
-    }
+    assert!(store.set(b, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.children(owner).is_empty());
+    assert!(
+        [first, second]
+            .into_iter()
+            .all(|id| tree.kind(id).is_none())
+    );
+    assert!(store.set(b, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let &[left, right] = tree.children(owner) else {
+        panic!("expected both matches to remount their rows");
+    };
+    assert_ne!(left, right);
+    assert!([left, right].into_iter().all(|id| tree.is_available(id)));
 }
 
 #[test]

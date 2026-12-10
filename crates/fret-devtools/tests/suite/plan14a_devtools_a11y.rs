@@ -234,14 +234,14 @@ fn conditionally_mounted_disabled_details_rebind_and_project() {
     let mut scene = Scene::new();
     scene.open(&skin);
     assert_eq!(scene.accessibility(), &UiValue::Null);
-    let mut retained = None;
+    let mut retired = None;
     for _ in 0..2 {
         let query = scene.tools.panel_state_path("element_query").unwrap();
         assert!(scene.store.set(query, "box".into()));
         scene.sync();
         let details = scene.tools.panel_node("details").unwrap();
-        if let Some(previous) = retained {
-            assert_eq!(details, previous);
+        if let Some(previous) = retired {
+            assert_ne!(details, previous);
         }
         assert!(!scene.tree.is_available(details));
         assert_eq!(field(scene.accessibility(), "role").as_str(), Some("Box"));
@@ -249,8 +249,10 @@ fn conditionally_mounted_disabled_details_rebind_and_project() {
         assert!(scene.store.set(query, "".into()));
         scene.sync();
         assert!(!scene.tree.eligibility(details).is_painted());
+        assert!(scene.tree.kind(details).is_none());
+        assert!(scene.tools.panel_node("details").is_none());
         assert_eq!(scene.accessibility(), &UiValue::Null);
-        retained = Some(details);
+        retired = Some(details);
     }
 }
 

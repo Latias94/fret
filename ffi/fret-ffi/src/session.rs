@@ -16,7 +16,7 @@ use fret_data::{
     DataStore, PathId, SurfaceEnvironment,
     frame::{PublishedAction, PublishedBatch, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     patch::VirtualAdapters,
-    runtime::{BundleMountOptions, FretBundle, MountedBundle},
+    runtime::{BundleError, BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_loader::{
     DOMAIN_HOSTABI, EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, MountProfile,
@@ -193,14 +193,8 @@ impl Ui {
         }
     }
 
-    fn publish(
-        &mut self,
-        size: SurfaceSize,
-        clock: FrameClockSample,
-        paint: bool,
-    ) -> FretResult<PublishedBatch> {
-        let metrics = size.metrics(self.root, clock);
-        let mut runtime = UiSurfaceRuntime::new(
+    fn surface_runtime(&mut self) -> UiSurfaceRuntime<'_> {
+        UiSurfaceRuntime::new(
             SurfaceFrame {
                 tree: &mut self.tree,
                 store: &mut self.store,
@@ -209,24 +203,44 @@ impl Ui {
                 draw_list: &mut self.list,
             },
             &mut self.controls,
-        );
-        runtime.set_frame_metrics(metrics);
-        if paint {
-            runtime.frame.tree.admit_anim_frame_requests(self.root);
-            runtime.advance(
-                Duration::try_from_secs_f32(clock.dt_seconds)
-                    .map_err(|_| FRET_ERR_INVALID_ARGUMENT)?,
-            );
-        }
-        let published = runtime
-            .publish([], |_, _, _, _| {})
-            .map_err(|_| FRET_ERR_REJECTED)?;
+        )
+    }
+
+    fn publish(
+        &mut self,
+        size: SurfaceSize,
+        clock: FrameClockSample,
+        paint: bool,
+    ) -> FretResult<PublishedBatch> {
+        let root = self.root;
+        let metrics = size.metrics(root, clock);
+        let published = {
+            let mut runtime = self.surface_runtime();
+            runtime.set_frame_metrics(metrics);
+            if paint {
+                runtime.frame.tree.admit_anim_frame_requests(root);
+                runtime.advance(
+                    Duration::try_from_secs_f32(clock.dt_seconds)
+                        .map_err(|_| FRET_ERR_INVALID_ARGUMENT)?,
+                );
+            }
+            runtime
+                .publish([], |_, _, _, _| {})
+                .map_err(|_| FRET_ERR_REJECTED)?
+        };
         if let Some(app) = &mut self.app {
+            self.controls.settle_bundle_edits(
+                &mut self.tree,
+                &mut self.store,
+                &app.mount,
+                &published.settlements,
+            );
             app.mount.set_surface_environment(size.environment());
-            app.mount
-                .flush(runtime.frame.tree, runtime.frame.store)
+            self.controls
+                .flush_bundle(&mut self.tree, &mut self.store, &mut app.mount)
                 .map_err(|_| FRET_ERR_REJECTED)?;
         }
+        let mut runtime = self.surface_runtime();
         if paint {
             let _ = runtime.finish_with_context(
                 metrics,
@@ -332,10 +346,6 @@ impl Session {
             return Err(FRET_ERR_ASSET);
         }
         let bus = bundle.host_bus().ok_or(FRET_ERR_ASSET)?;
-        if bus.header.control_wrap_count != 0 {
-            // BaseRuntime attaches controllers through a source mount today.
-            return Err(FRET_ERR_UNSUPPORTED);
-        }
         let public_externs: BTreeSet<_> = (0..bus.header.extern_count as usize)
             .filter_map(|index| bus.extern_slot(index))
             .filter(|desc| {
@@ -367,6 +377,15 @@ impl Session {
                 },
             )
             .map_err(|_| FRET_ERR_ASSET)?;
+        if self
+            .ui
+            .controls
+            .attach_bundle(&mut self.ui.tree, &mut self.ui.store, &mount)
+            .is_err()
+        {
+            let _ = mount.unmount(&mut self.ui.tree, &mut self.ui.store);
+            return Err(FRET_ERR_ASSET);
+        }
         let root = mount.root();
         self.ui.announcements = self.ui.tree.subscribe_a11y_announcements(root);
         let _ = self.ui.tree.remove_subtree(self.ui.root);
@@ -385,8 +404,9 @@ impl Session {
         }
         self.cancel(FRET_CANCEL_HOST)?;
         let app = self.ui.app.take().ok_or(FRET_ERR_NOT_FOUND)?;
-        app.mount
-            .unmount(&mut self.ui.tree, &mut self.ui.store)
+        self.ui
+            .controls
+            .unmount_bundle(&mut self.ui.tree, &mut self.ui.store, app.mount)
             .map_err(|_| FRET_ERR_REJECTED)?;
         self.ui.root = self.ui.tree.spawn(NodeKind::Box, NodeStyle::default());
         self.ui.announcements = self.ui.tree.subscribe_a11y_announcements(self.ui.root);
@@ -577,8 +597,15 @@ impl Session {
             .as_ref()?
             .mount
             .named_node(key)
-            .filter(|&node| self.ui.tree.kind(node).is_some())
-            .or_else(|| self.ui.tree.find_by_key(self.ui.root, key))
+            .filter(|&node| {
+                self.ui.tree.kind(node).is_some() && !self.ui.tree.is_exiting_snapshot(node)
+            })
+            .or_else(|| {
+                self.ui
+                    .tree
+                    .find_by_key(self.ui.root, key)
+                    .filter(|&node| !self.ui.tree.is_exiting_snapshot(node))
+            })
     }
 
     pub(crate) fn hit(&mut self, point: [f32; 2]) -> Option<NodeId> {
@@ -591,6 +618,9 @@ impl Session {
         node: NodeId,
         issue: impl FnOnce() -> FretResult<u32>,
     ) -> FretResult<FretNodeHandle> {
+        if self.ui.tree.is_exiting_snapshot(node) {
+            return Err(FRET_ERR_STALE_HANDLE);
+        }
         let occupant = self
             .ui
             .tree
@@ -633,7 +663,9 @@ impl Session {
         self.exposures
             .get(index)
             .filter(|entry| {
-                generation == entry.generation && entry.occupant.is_live_in(&self.ui.tree)
+                generation == entry.generation
+                    && entry.occupant.is_live_in(&self.ui.tree)
+                    && !self.ui.tree.is_exiting_snapshot(entry.occupant.node)
             })
             .map(|entry| entry.occupant)
             .ok_or(FRET_ERR_STALE_HANDLE)
@@ -703,17 +735,25 @@ impl Session {
         if desc.adapter_id.len > self.max_asset {
             return Err(FRET_ERR_CAPACITY);
         }
-        if self.ui.app.is_some() {
-            // MountedBundle accepts a snapshot at admission. In-place window updates need
-            // the runtime's incremental virtual adapter publication seam.
-            return Err(FRET_ERR_UNSUPPORTED);
-        }
         // SAFETY: The ABI caller supplies readable descriptor bytes and provider callbacks
         // and state that remain live throughout the session and its retained snapshots.
         let (id, snapshot) = unsafe { build_virtual_window(self.rows, desc, self.max_rows)? };
-        self.staged_rows
-            .insert(id, snapshot)
-            .map_err(virtual_adapter_status)
+        let Some(app) = &mut self.ui.app else {
+            return self
+                .staged_rows
+                .insert(id, snapshot)
+                .map_err(virtual_adapter_status);
+        };
+        app.mount
+            .set_virtual_adapter(&mut self.ui.tree, &mut self.ui.store, &id, snapshot)
+            .map_err(|error| match error {
+                BundleError::VirtualAdapter(error) => virtual_adapter_status(error),
+                _ => FRET_ERR_ASSET,
+            })?;
+        self.ui
+            .controls
+            .reconcile_bundle(&mut self.ui.tree, &mut self.ui.store, &mut app.mount);
+        Ok(())
     }
 
     fn record(&mut self, batch: PublishedBatch) -> FretResult<()> {

@@ -129,13 +129,9 @@ export component Main() {
     )
     .unwrap();
     let count_node = mount.named_node("count_label").unwrap();
-    let conditional = mount.named_node("conditional").unwrap();
+    assert!(mount.named_node("conditional").is_none());
     let content = |tree: &UiTree, node| tree.text_content(node).unwrap().as_str().to_owned();
     assert_eq!(content(&tree, count_node), "0");
-    assert_eq!(
-        tree.style(conditional).unwrap().display_mode,
-        DisplayMode::None
-    );
 
     let snapshot = saved.snapshot();
     assert_eq!(store.hydrate(&snapshot), 3);
@@ -146,6 +142,7 @@ export component Main() {
     assert_eq!(store.origin(ownership), Some(PathOrigin::Local));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(content(&tree, count_node), "6");
+    let conditional = mount.named_node("conditional").unwrap();
     assert_eq!(content(&tree, conditional), "new label");
     assert_eq!(
         tree.style(conditional).unwrap().display_mode,

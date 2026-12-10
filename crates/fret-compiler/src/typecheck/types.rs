@@ -409,10 +409,12 @@ impl Types {
 
     pub(crate) fn field(&self, ty: Ty, member: &str) -> Option<(u16, Ty)> {
         let nominal = self.get(ty)?;
-        if !matches!(
-            nominal.kind,
-            NominalTypeKind::Struct | NominalTypeKind::Tuple
-        ) {
+        if nominal.adapter
+            || !matches!(
+                nominal.kind,
+                NominalTypeKind::Struct | NominalTypeKind::Tuple
+            )
+        {
             return None;
         }
         let (i, (_, ty)) = nominal
@@ -520,7 +522,7 @@ impl Types {
                         kind: NominalTypeKind::Struct,
                         name: n.to_owned(),
                         origin: None,
-                        members: vec![("items".to_owned(), list)],
+                        members: vec![(String::new(), list), (String::new(), TY_U64_ID)],
                         units: BTreeSet::new(),
                         adapter: true,
                         arguments: Vec::new(),

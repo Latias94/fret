@@ -105,14 +105,10 @@ export component Main() { Outer &outer() { override part title { opacity: 0.25 }
     )
     .unwrap();
     let outer = mount.named_node("outer").unwrap();
-    let endpoint = tree.children(outer)[0];
-    assert_eq!(
-        tree.style(endpoint).unwrap().display_mode,
-        DisplayMode::None
-    );
+    assert!(tree.children(outer).is_empty());
     assert!(store.set(shown, true.into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(tree.children(outer), [endpoint]);
+    let [endpoint]: [_; 1] = tree.children(outer).try_into().unwrap();
     assert_eq!(
         tree.style(endpoint).unwrap().display_mode,
         DisplayMode::Auto
@@ -120,10 +116,7 @@ export component Main() { Outer &outer() { override part title { opacity: 0.25 }
     assert_eq!(tree.style(endpoint).unwrap().opacity, 0.25);
     assert!(store.set(shown, false.into()));
     mount.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(
-        tree.style(endpoint).unwrap().display_mode,
-        DisplayMode::None
-    );
+    assert!(tree.kind(endpoint).is_none());
 }
 
 #[test]

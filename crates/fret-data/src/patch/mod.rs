@@ -128,12 +128,7 @@ impl DataStore {
             return ReadOnly;
         }
         let origin = self.origin(path);
-        let base = self.vector_projection(path).map_or(path, |(base, _)| base);
-        if let Some(host) = self
-            .row_projection(base)
-            .map(|_| self.row_source_path(base))
-            && (origin == Some(PathOrigin::Host) || self.registered_row_writer(base, host))
-        {
+        if let Some(host) = self.projected_host_source(path) {
             return ProjectedHostPath { local: path, host };
         }
         match origin {
@@ -225,6 +220,8 @@ data_records! {
         has_compositing: bool,
         #[cfg(feature = "source")]
         bundle: Option<crate::runtime::FretBundle>,
+        #[cfg(feature = "source")]
+        bundle_entries: std::collections::BTreeMap<SmolStr, Span>,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }

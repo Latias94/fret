@@ -70,17 +70,16 @@ fn deep_blocks_compile_expand_and_revalidate_live_parts_on_a_debug_stack() {
                 .mount(&mut tree, &mut store, "Main", Default::default())
                 .unwrap();
             let track = mount.named_node("track").unwrap();
-            let thumb = mount.named_node("thumb").unwrap();
+            assert!(mount.named_node("thumb").is_none());
             let grip = mount.named_node("grip").unwrap();
             assert_eq!(mount.part(track), Some("track"));
-            assert_eq!(mount.part(thumb), Some("thumb"));
             assert_eq!(mount.part(grip), Some("grip"));
-            assert_eq!(tree.style(thumb).unwrap().display_mode, DisplayMode::None);
             assert_eq!(tree.style(grip).unwrap().display_mode, DisplayMode::Auto);
             assert!(store.set(selected, true.into()));
             mount.flush(&mut tree, &mut store).unwrap();
+            let thumb = mount.named_node("thumb").unwrap();
             assert_eq!(tree.style(thumb).unwrap().display_mode, DisplayMode::Auto);
-            assert_eq!(tree.style(grip).unwrap().display_mode, DisplayMode::None);
+            assert!(tree.kind(grip).is_none());
             let edited = source.replace("before", "after");
             patch_blueprint(
                 &mut tree,
@@ -89,13 +88,11 @@ fn deep_blocks_compile_expand_and_revalidate_live_parts_on_a_debug_stack() {
                 parse_blueprint(&edited).unwrap(),
             )
             .unwrap();
-            for (handle, node) in [("thumb", thumb), ("grip", grip)] {
-                assert_eq!(mount.named_node(handle), Some(node));
-                assert_eq!(mount.part(node), Some(handle));
-                assert_eq!(tree.text_content(node).unwrap().as_str(), "after");
-            }
+            assert_eq!(mount.named_node("thumb"), Some(thumb));
+            assert_eq!(mount.part(thumb), Some("thumb"));
+            assert_eq!(tree.text_content(thumb).unwrap().as_str(), "after");
             assert_eq!(tree.style(thumb).unwrap().display_mode, DisplayMode::Auto);
-            assert_eq!(tree.style(grip).unwrap().display_mode, DisplayMode::None);
+            assert!(mount.named_node("grip").is_none());
         })
         .unwrap()
         .join()

@@ -398,6 +398,14 @@ impl<'a> Scope<'a> {
             UiValue::Object(_) if self.is_record(inner) => {
                 Ok(Payload::Collection(Collection::Ui(value)))
             }
+            UiValue::Vec2(_) | UiValue::Vec3(_) | UiValue::Vec4(_)
+                if value.as_vector().is_some_and(|lanes| {
+                    super::vector_width(self.bundle, inner) == Some(lanes.len())
+                        && lanes.iter().all(|lane| lane.is_finite())
+                }) =>
+            {
+                Ok(Payload::Collection(Collection::Ui(value)))
+            }
             _ => Err(VmFault::Type),
         }
     }
@@ -426,12 +434,21 @@ impl<'a> Read<'_, 'a> {
         if self.scope.is_record(slot.ty.inner) {
             return self.scope.count(slot.ty.inner);
         }
-        match collection {
+        let len = match collection {
             Collection::Written { len, .. } => Ok(len),
             Collection::Stored(values) => Ok(values.len()),
             Collection::Ui(UiValue::List(values)) => Ok(values.len()),
             Collection::Ui(_) => Err(VmFault::Type),
+        }?;
+        if self
+            .scope
+            .inputs
+            .sandbox_limits()
+            .is_some_and(|limits| len > limits.max_for_items)
+        {
+            return Err(VmFault::Budget);
         }
+        Ok(len)
     }
 
     pub(super) fn field(self, value: ValSlot<'a>, ordinal: usize) -> VmResult<ValSlot<'a>> {
@@ -462,6 +479,10 @@ impl<'a> Read<'_, 'a> {
                     ));
                 }
                 Collection::Ui(object) => {
+                    if let Some(lanes) = object.as_vector() {
+                        let lane = *lanes.get(ordinal).ok_or(VmFault::Bounds)?;
+                        return Ok(ValSlot::new(expected, Payload::Float(f64::from(lane))));
+                    }
                     let field = if let UiValue::List(list) = object {
                         list.get(ordinal)
                     } else {

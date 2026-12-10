@@ -1,6 +1,9 @@
 //! Checked views of the compiler's ABI v1 template and override records.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use fret_loader::{
     BundleRole, DagOwnerKind, LoadError, OP_CONST_SCALAR, SafeBytes, SectionKind, TAINT_PUBLIC,
@@ -122,14 +125,21 @@ pub(super) struct Record {
     payload: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OutputSite {
+    pub(super) ty: u16,
+}
+
 #[derive(Debug)]
 pub(super) struct Owner {
     pub(super) id: u16,
     pub(super) name: u32,
     pub(super) records: Vec<Record>,
     pub(super) bindings: Vec<Binding>,
+    pub(super) outputs: BTreeMap<u16, OutputSite>,
     pub(super) motion: BTreeMap<usize, MotionTrack>,
     pub(super) frames: Vec<KeyframePoint>,
+    pub(super) repeated_loop_headers: BTreeSet<u64>,
     words: Vec<u32>,
 }
 
@@ -149,6 +159,7 @@ impl Owner {
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(|_| QUOTA)?;
         let mut words = Vec::new();
+        let mut outputs = BTreeMap::new();
         let mut ends = [0; 128];
         let mut depth = 0usize;
         for index in 0..count {
@@ -179,6 +190,7 @@ impl Owner {
             }
             let n_refs = usize::from(header.short(2)?);
             let n_payload = usize::from(header.short(18)?);
+            let flags = header.short(16)?;
             let start = words.len();
             for (i, raw) in reader
                 .take(n_refs + n_payload, 4)?
@@ -194,14 +206,35 @@ impl Owner {
                 }
                 words.push(word);
             }
+            let payload = start + n_refs..words.len();
+            if tag == NODE && flags & NODE_TEXT == 0 {
+                let port_start = payload.start + usize::from(flags & NODE_COMPONENT != 0);
+                let (ports, tail) = words
+                    .get(port_start..payload.end)
+                    .ok_or(INVALID)?
+                    .as_chunks::<3>();
+                if !tail.is_empty() {
+                    return Err(INVALID);
+                }
+                for &[name, slot, ty] in ports {
+                    let slot = u16::try_from(slot).map_err(|_| INVALID)?;
+                    let ty = u16::try_from(ty).map_err(|_| INVALID)?;
+                    if bundle.string(name).is_none()
+                        || bundle.taint(ty) != Some(TAINT_PUBLIC)
+                        || outputs.insert(slot, OutputSite { ty }).is_some()
+                    {
+                        return Err(INVALID);
+                    }
+                }
+            }
             records.push(Record {
                 tag,
                 end,
                 symbol,
                 handle,
-                flags: header.short(16)?,
+                flags,
                 refs: start..start + n_refs,
-                payload: start + n_refs..words.len(),
+                payload,
             });
         }
         let bindings: Vec<Binding> = reader
@@ -241,15 +274,38 @@ impl Owner {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self {
+        let mut owner = Self {
             id,
             name,
             records,
             bindings,
+            outputs,
             motion: BTreeMap::new(),
             frames: Vec::new(),
+            repeated_loop_headers: BTreeSet::new(),
             words,
-        })
+        };
+        let mut loop_headers = BTreeSet::new();
+        for record in &owner.records {
+            match record.tag {
+                STATE => {
+                    for binding in owner.refs(record) {
+                        owner.state_type(bundle, record, binding).ok_or(INVALID)?;
+                    }
+                }
+                FOR => {
+                    let &[_, _, _, _, _, lo, hi] = owner.payload(record) else {
+                        return Err(INVALID);
+                    };
+                    let header = u64::from(lo) | u64::from(hi) << 32;
+                    if !loop_headers.insert(header) {
+                        owner.repeated_loop_headers.insert(header);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(owner)
     }
 
     fn named(
@@ -302,6 +358,22 @@ impl Owner {
 
     pub(super) fn payload(&self, record: &Record) -> &[u32] {
         self.words.get(record.payload.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn state_type(
+        &self,
+        bundle: &FretBundle,
+        record: &Record,
+        binding: Binding,
+    ) -> Option<u16> {
+        let initializer = bundle.dag(binding.dag)?.result_ty;
+        let ty = match self.payload(record) {
+            [] => initializer,
+            &[ty] => u16::try_from(ty).ok()?,
+            _ => return None,
+        };
+        (bundle.taint(ty).is_some() && fret_loader::type_assignable_to_slot(initializer, ty))
+            .then_some(ty)
     }
 
     pub(super) fn directive_bindings(&self, index: usize) -> impl Iterator<Item = Binding> + '_ {
@@ -502,6 +574,7 @@ impl Skin {
 #[derive(Debug)]
 pub(super) struct Templates {
     pub(super) owners: BTreeMap<u16, Owner>,
+    pub(super) entries: BTreeMap<SmolStr, u16>,
     pub(super) caps: BTreeMap<(u64, u64), u8>,
     pub(super) survivors: BTreeMap<(u16, u64, u64), u16>,
     pub(super) globals: Vec<u16>,
@@ -515,6 +588,7 @@ impl Templates {
     pub(super) fn read(bundle: &FretBundle) -> Result<Self, LoadError> {
         let mut rom = Self {
             owners: BTreeMap::new(),
+            entries: BTreeMap::new(),
             caps: BTreeMap::new(),
             survivors: BTreeMap::new(),
             globals: Vec::new(),
@@ -530,6 +604,15 @@ impl Templates {
                 let owner = Owner::named(bundle, &mut reader, BundleRole::App, false)?;
                 if owner.records.first().is_none_or(|r| r.tag != COMPONENT) {
                     return Err(INVALID);
+                }
+                for &id in owner.payload(&owner.records[0]) {
+                    let name = bundle
+                        .string(id)
+                        .filter(|name| !name.is_empty())
+                        .ok_or(INVALID)?;
+                    if rom.entries.insert(name.into(), owner.id).is_some() {
+                        return Err(INVALID);
+                    }
                 }
                 rom.insert(owner)?;
             }

@@ -128,18 +128,19 @@ impl Scene {
             .unwrap_or_else(|| panic!("missing &{handle}"))
     }
 
-    fn part(&self, owner: NodeId, part: &str) -> NodeId {
-        fn find(scene: &Scene, owner: NodeId, part: &str) -> Option<NodeId> {
-            if scene.mounted.part(owner) == Some(part) {
-                return Some(owner);
-            }
-            scene
-                .tree
-                .children(owner)
-                .iter()
-                .find_map(|&child| find(scene, child, part))
+    fn find_part(&self, owner: NodeId, part: &str) -> Option<NodeId> {
+        if self.mounted.part(owner) == Some(part) {
+            return Some(owner);
         }
-        find(self, owner, part).unwrap_or_else(|| panic!("missing part {part} under {owner:?}"))
+        self.tree
+            .children(owner)
+            .iter()
+            .find_map(|&child| self.find_part(child, part))
+    }
+
+    fn part(&self, owner: NodeId, part: &str) -> NodeId {
+        self.find_part(owner, part)
+            .unwrap_or_else(|| panic!("missing part {part} under {owner:?}"))
     }
 
     fn text(&self, node: NodeId) -> &str {
@@ -379,11 +380,17 @@ export component Proof() {
     assert_eq!(scene.tree.portal_host(panel).unwrap().panel(), root);
     scene.set("proof.opened", false.into());
     scene.flush();
-    assert_eq!(scene.style(panel).display_mode, DisplayMode::None);
+    assert!(scene.tree.kind(panel).is_none());
+    assert!(scene.tree.kind(cancel).is_none());
     scene.set("proof.opened", true.into());
     scene.flush();
-    assert_eq!(scene.part(root, "safe_action"), cancel);
-    assert_eq!(scene.style(panel).display_mode, DisplayMode::Auto);
+    let reopened = scene.part(root, "content");
+    assert_ne!(reopened, panel);
+    assert_eq!(
+        scene.text(scene.tree.children(scene.part(reopened, "safe_action"))[0]),
+        "Cancel"
+    );
+    assert_eq!(scene.style(reopened).display_mode, DisplayMode::Auto);
 }
 
 #[test]
@@ -476,7 +483,7 @@ export { HoverCard } from "./tooltip.fret"
     );
     scene.set("proof.help", "".into());
     scene.flush();
-    assert_eq!(scene.style(content).display_mode, DisplayMode::None);
+    assert!(scene.tree.kind(content).is_none());
     assert_eq!(scene.part(tooltip, "trigger"), trigger);
 }
 
@@ -578,10 +585,10 @@ export component Proof() {
     assert_eq!(scene.text(scene.part(rows[1], "cell")), "South");
     assert_eq!(scene.style(rows[0]).background, color("#37242b"));
     assert_eq!(scene.style(rows[1]).background, color("#c28275"));
-    for (row, display) in [(rows[0], DisplayMode::Auto), (rows[1], DisplayMode::None)] {
-        let divider = scene.tree.children(row)[1];
-        assert_eq!(scene.style(divider).display_mode, display);
-    }
+    assert_eq!(scene.tree.children(rows[0]).len(), 2);
+    let divider = scene.tree.children(rows[0])[1];
+    assert_eq!(scene.style(divider).display_mode, DisplayMode::Auto);
+    assert_eq!(scene.tree.children(rows[1]).len(), 1);
 }
 
 #[test]
@@ -607,7 +614,7 @@ export component Proof() {{
     let supplied = scene.node("supplied");
     assert_eq!(scene.tree.children(viewport), &[supplied]);
     assert_eq!(scene.text(supplied), "Supplied");
-    for (bundle, children) in [(&empty, 0), (&eager, 2)] {
+    for (bundle, children) in [(&empty, 0), (&eager, 1)] {
         scene
             .mounted
             .reload(
@@ -710,7 +717,7 @@ export component Proof() {{
             .find(|&node| {
                 scene.mounted.part(node) == Some("property")
                     && scene.style(node).display_mode == DisplayMode::Auto
-                    && scene.style(scene.part(node, "input")).display_mode == DisplayMode::Auto
+                    && scene.find_part(node, "input").is_some()
             })
             .expect("visible edited row")
     };
@@ -773,7 +780,7 @@ export component Proof() {{
     assert_eq!(scene.part(root, "filter"), filter);
     assert_eq!(visible_row(&scene, "section"), section);
     assert_eq!(scene.part(edited_row(&scene), "input"), editor);
-    assert_eq!(scene.style(hint).display_mode, DisplayMode::None);
+    assert!(scene.tree.kind(hint).is_none());
     assert_eq!(scene.style(swatch).background, color("#00ff00"));
     assert_eq!(
         scene.mounted.node_write_binding(editor, "value"),
@@ -815,20 +822,17 @@ export component Proof() {
     let &[logs, fixed, clean] = scene.tree.children(strip) else {
         panic!("expected three tabs")
     };
-    for (tab, label, opacity, close_display) in [
-        (logs, "Log", 1.0, DisplayMode::Auto),
-        (fixed, "Scene", 1.0, DisplayMode::None),
-        (clean, "Assets", 0.0, DisplayMode::Auto),
+    for (tab, label, opacity, closable) in [
+        (logs, "Log", 1.0, true),
+        (fixed, "Scene", 1.0, false),
+        (clean, "Assets", 0.0, true),
     ] {
         assert_eq!(scene.text(scene.part(tab, "label")), label);
         assert_eq!(
             scene.style(scene.part(tab, "dirty_indicator")).opacity,
             opacity
         );
-        assert_eq!(
-            scene.style(scene.part(tab, "close")).display_mode,
-            close_display
-        );
+        assert_eq!(scene.find_part(tab, "close").is_some(), closable);
     }
     assert_eq!(scene.style(logs).background, color("#583734"));
     assert_eq!(scene.style(fixed).background, color("#2a171e"));
@@ -854,7 +858,7 @@ export component Proof() {
 }
 
 #[test]
-fn coexistence_switches_lexical_palettes_without_remounting_settings() {
+fn coexistence_mounts_open_settings_with_the_selected_lexical_palette() {
     let bundle = bundle(COEXISTENCE, None);
     let mut scene = Scene::mount(
         &bundle,
@@ -873,10 +877,7 @@ fn coexistence_switches_lexical_palettes_without_remounting_settings() {
     );
     let window = scene.node("studio_window");
     let gallery = scene.node("gallery");
-    let settings = scene.node("settings");
-    let name = scene.part(scene.node("settings_name"), "input");
-    let samples = scene.part(scene.node("settings_samples"), "input");
-    assert_eq!(scene.style(settings).display_mode, DisplayMode::None);
+    assert!(scene.mounted.named_node("settings").is_none());
     assert_eq!(scene.style(window).background, color("#131821"));
     assert_eq!(scene.style(gallery).background, color("#131821"));
     let trigger = scene.node("settings_trigger");
@@ -885,7 +886,9 @@ fn coexistence_switches_lexical_palettes_without_remounting_settings() {
     scene.set("preview.settings.opened", true.into());
     scene.flush();
     assert_eq!(scene.node("gallery"), gallery);
-    assert_eq!(scene.node("settings"), settings);
+    let settings = scene.node("settings");
+    let name = scene.part(scene.node("settings_name"), "input");
+    let samples = scene.part(scene.node("settings_samples"), "input");
     assert_eq!(scene.style(window).background, color("#e2ecff"));
     assert_eq!(scene.style(gallery).background, color("#e2ecff"));
     assert_eq!(scene.style(trigger).background, color("#fff1f5"));
@@ -991,8 +994,8 @@ fn phantom_hud_projects_host_branches_meters_skill_wheel_and_render_slot() {
     scene.set("hud.gamepad", true.into());
     scene.flush();
     assert_eq!(scene.node("arena"), arena);
-    assert_eq!(scene.style(pause).display_mode, DisplayMode::None);
-    assert_eq!(scene.style(wheel).display_mode, DisplayMode::None);
+    assert!(scene.tree.kind(pause).is_none());
+    assert!(scene.tree.kind(wheel).is_none());
     assert_eq!(
         scene.style(scene.node("health_meter")).w,
         Some(AxisSizing::Percent(50.0))
