@@ -26,16 +26,13 @@ pub struct LspIncrementalReport {
 
 const INITIAL_DOC: &str = "@fret(1)\r\n\
 // BiDi שלום + emoji 🚀👩🏽‍💻 + CJK 中文\r\n\
-@tokens {\r\n\
-    accent: #3b82f6;\r\n\
+tokens Palette {\r\n\
+    accent: Color = #3b82f6\r\n\
 }\r\n\
-state count: Int = 1\n\
-template Panel {\n\
-    box &root {\n\
-        width: 100%;\n\
-        text {\n\
-            value: f\"Hi 🚀 {count}\";\n\
-        }\n\
+export component Panel() {\n\
+    state count: Int = 1\n\
+    frame &root(w: 100%) {\n\
+        text(f\"Hi 🚀 {count}\")\n\
     }\n\
 }\n";
 
@@ -49,11 +46,11 @@ fn snippet_for(tag: u8) -> &'static str {
         5 => "👩🏽‍💻",
         6 => "שלום",
         7 => "中文",
-        8 => "padding: 8px;\n",
-        9 => "button &cta { value: \"Go\"; }\n",
+        8 => "pad: 8px,\n",
+        9 => "button &cta { text(\"Go\") }\n",
         10 => "/* unclosed",
         11 => "state x: Int = ",
-        12 => "@tokens { gap: 4px; }\n",
+        12 => "tokens Gap { sm: Length = 4px }\n",
         _ => "})];",
     }
 }

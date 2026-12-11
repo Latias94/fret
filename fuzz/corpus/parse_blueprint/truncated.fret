@@ -1,4 +1,4 @@
 @fret(1)
 
-template Main {
+export component Main() {
     text("Ready")

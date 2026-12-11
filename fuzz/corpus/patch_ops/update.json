@@ -1,4 +1,16 @@
 [
-  {"SetLocalState": {"path": "count", "value": {"I64": 2}}},
-  {"SetComputed": {"path": "total", "expression": "count * 2"}}
+  {
+    "op": "UpdateState",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "count",
+    "expect": {"presence": "present", "declaration": "state count: Int = 1"},
+    "replacement": "state count: Int = 2"
+  },
+  {
+    "op": "UpdateComputed",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "total",
+    "expect": {"presence": "present", "declaration": "computed total: Int = count"},
+    "replacement": "computed total: Int = count * 2"
+  }
 ]
