@@ -434,3 +434,122 @@ export component App() {
     assert_eq!(second.param, None);
     assert!((second.subframe_offset_s - 0.01).abs() < 1e-6);
 }
+
+#[test]
+fn nine_slice_bg_image_and_flow_nowrap_project_cleanly() {
+    use fret_render::{AxisStretchMode, DrawCmd, NineSliceInsets};
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    let bundle = package(
+        r#"@fret(1)
+extern readonly insets: (Length, Length, Length, Length) = "frame.insets"
+
+export component App() {
+    col(w: 200px, h: 120px) {
+        nine_slice &frame_sprite(
+            w: 120px,
+            h: 40px,
+            texture: asset("assets/frame.png"),
+            nine_slice: insets,
+            nine_slice_x: .tile,
+            nine_slice_y: .tile,
+            omit_center: true,
+        )
+        frame &decorated(
+            w: 120px,
+            h: 40px,
+            bg_image: {
+                src: asset("assets/frame.png"),
+                slice: { top: 4px, bottom: 4px, start: 6px, end: 6px },
+                repeat: .both,
+                tint: #ffffff,
+            },
+        )
+        flow &line(w: 100px, h: 40px, dir: .row, wrap: false) {
+            frame &left(w: 80px, h: 20px)
+            frame &right(w: 80px, h: 20px)
+        }
+    }
+}
+"#,
+        &[("assets/frame.png", png)],
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let insets = store.path("frame.insets");
+    assert!(store.set(
+        insets,
+        UiValue::List(vec![UiValue::Length(Length::Px(7.0)); 4].into()),
+    ));
+    let texture = TextureId(29);
+    let textures = [(bundle.asset(0).unwrap().digest, texture)];
+    let mount = bundle
+        .mount(
+            "App",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[insets],
+                textures: &textures,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sprite = mount.named_node("frame_sprite").unwrap();
+    assert_eq!(
+        tree.kind(sprite),
+        Some(&NodeKind::Sprite {
+            texture,
+            uv: UvRect::FULL,
+            nine_slice: Some(NineSliceInsets::all(7.0)),
+        })
+    );
+    let style = tree.nine_slice_style(sprite);
+    assert!(style.omit_center);
+    assert_eq!(style.horizontal_stretch, AxisStretchMode::Tile);
+    assert_eq!(style.vertical_stretch, AxisStretchMode::Tile);
+
+    let mut list = DrawList::new();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let input =
+        SurfaceFrameInput::new(mount.root(), ViewportMetrics::new([200.0, 120.0]), 1.0, 0.0);
+    SurfaceFrame {
+        tree: &mut tree,
+        store: &mut store,
+        text: &mut text,
+        paint_cache: &mut cache,
+        draw_list: &mut list,
+    }
+    .finish(input, |input, tree, text| {
+        input.layout(tree, text);
+        None
+    });
+
+    assert!(list.commands().iter().any(|cmd| match cmd {
+        DrawCmd::Sprite {
+            texture: id,
+            paint: Some(paint_id),
+            ..
+        } if *id == texture => list.texture_paint(*paint_id).is_some_and(|paint| {
+            paint.nine_slice == Some(NineSliceInsets::all(7.0))
+                && paint.nine_slice_style.omit_center
+                && paint.nine_slice_style.horizontal_stretch == AxisStretchMode::Tile
+                && paint.nine_slice_style.vertical_stretch == AxisStretchMode::Tile
+        }),
+        _ => false,
+    }));
+    assert!(list.commands().iter().any(|cmd| match cmd {
+        DrawCmd::Sprite {
+            texture: id,
+            paint: Some(paint_id),
+            ..
+        } if *id == texture => list.texture_bg_image(*paint_id).is_some(),
+        _ => false,
+    }));
+    let left = tree.bounds(mount.named_node("left").unwrap()).unwrap();
+    let right = tree.bounds(mount.named_node("right").unwrap()).unwrap();
+    assert_eq!(left.y, right.y, "flow(wrap: false) must not wrap children");
+}

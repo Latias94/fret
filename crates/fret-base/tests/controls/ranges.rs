@@ -968,6 +968,72 @@ export component Orrery() wraps headless::SplitPane {
 }
 
 #[test]
+fn split_pane_on_flow_never_wraps_panes() {
+    let source = r#"@fret(1)
+extern readonly vertical: Bool
+export component FlowSplit() wraps headless::SplitPane {
+    flow &split(
+        w: 100vw,
+        h: 100vh,
+        dir: vertical ? .col : .row,
+        wrap: false,
+        orientation: vertical ? .vertical : .horizontal,
+        default_value: 0.4,
+        min_first: 40,
+        min_second: 50,
+    ) {
+        col(key: "first", w: 1fr, h: 1fr, overflow: .clip) as part first {}
+        frame(key: "handle", w: vertical ? 1fr : 10px, h: vertical ? 10px : 1fr) as part handle {}
+        col(key: "second", w: 1fr, h: 1fr, overflow: .clip) as part second {}
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let vertical = store.path("vertical");
+    assert!(store.set(vertical, false.into()));
+    let (mut base, mut tree, mut store, mut mount) =
+        crate::common::mount(source, "FlowSplit", store);
+    let root = mount.root();
+    let first = tree.find_by_key(root, "first").unwrap();
+    let handle = tree.find_by_key(root, "handle").unwrap();
+    let second = tree.find_by_key(root, "second").unwrap();
+    let viewport = ViewportMetrics::new([310.0, 240.0]);
+    for _ in 0..2 {
+        tree.layout(LayoutPass::new(viewport));
+        base.sync_layout(&mut tree);
+    }
+    let b1 = tree.bounds(first).unwrap();
+    let bh = tree.bounds(handle).unwrap();
+    let b2 = tree.bounds(second).unwrap();
+    near(f64::from(b1.y), 0.0);
+    near(f64::from(b2.y), 0.0);
+    near(f64::from(b1.height), 240.0);
+    near(f64::from(bh.height), 240.0);
+    near(f64::from(b2.height), 240.0);
+    near(f64::from(b1.width), 120.0);
+    near(f64::from(bh.width), 10.0);
+    near(f64::from(b2.width), 180.0);
+    assert!(b1.x < bh.x && bh.x < b2.x);
+
+    assert!(store.set(vertical, true.into()));
+    base.flush(&mut tree, &mut store, &mut mount).unwrap();
+    for _ in 0..2 {
+        tree.layout(LayoutPass::new(viewport));
+        base.sync_layout(&mut tree);
+    }
+    let b1 = tree.bounds(first).unwrap();
+    let bh = tree.bounds(handle).unwrap();
+    let b2 = tree.bounds(second).unwrap();
+    near(f64::from(b1.width), 310.0);
+    near(f64::from(bh.width), 310.0);
+    near(f64::from(b2.width), 310.0);
+    near(f64::from(b1.height), 92.0);
+    near(f64::from(bh.height), 10.0);
+    near(f64::from(b2.height), 138.0);
+    assert!(b1.y < bh.y && bh.y < b2.y);
+}
+
+#[test]
 fn split_pane_handle_publishes_the_physical_resize_cursor() {
     for (source, cursor) in [
         (SPLIT.to_owned(), CursorIcon::EwResize),

@@ -456,6 +456,58 @@ impl FretBundle {
         self.0.verified.calcs.flags(id)
     }
 
+    pub(super) fn solid_ink(&self, id: u32) -> Option<[f32; 4]> {
+        let mut bytes = self.section(SectionKind::InkAndGradient)?;
+        let header = SafeBytes(take(&mut bytes, 1, 16)?);
+        let inks = header.u32_le(0)?;
+        if id >= inks {
+            return None;
+        }
+        let table = take(&mut bytes, inks as usize, 16)?;
+        let offset = usize::try_from(id).ok()?.checked_mul(16)?;
+        let row = SafeBytes(table.get(offset..offset + 16)?);
+        Some([
+            row.f32_le(0)?,
+            row.f32_le(4)?,
+            row.f32_le(8)?,
+            row.f32_le(12)?,
+        ])
+    }
+
+    pub(super) fn bg_image_template(&self, id: u32) -> Option<fret_loader::BgImageTemplateDesc> {
+        let mut bytes = self.section(SectionKind::InkAndGradient)?;
+        let header = SafeBytes(take(&mut bytes, 1, 16)?);
+        let inks = header.u32_le(0)?;
+        let gradients = header.u32_le(4)?;
+        let images = header.u32_le(8)?;
+        if id >= images {
+            return None;
+        }
+        take(&mut bytes, inks as usize, 16)?;
+        take(
+            &mut bytes,
+            gradients as usize,
+            fret_loader::GRADIENT_TEMPLATE_LEN,
+        )?;
+        let table = take(
+            &mut bytes,
+            images as usize,
+            fret_loader::BG_IMAGE_TEMPLATE_LEN,
+        )?;
+        let offset = usize::try_from(id)
+            .ok()?
+            .checked_mul(fret_loader::BG_IMAGE_TEMPLATE_LEN)?;
+        let raw = table.get(offset..offset + fret_loader::BG_IMAGE_TEMPLATE_LEN)?;
+        fret_loader::BgImageTemplateDesc::decode_verify_and_relocate(
+            raw,
+            self.asset_count(),
+            inks,
+            &fret_loader::PoolRelocationBase::default(),
+            |schema, slot| Some((schema, slot)),
+        )
+        .ok()
+    }
+
     fn symbols(&self) -> &[u8] {
         self.section(SectionKind::StringAndSymPool)
             .unwrap_or_default()

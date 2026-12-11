@@ -640,6 +640,12 @@ pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
         NodeKind::Text(Default::default())
     } else if matches!(symbol, "canvas" | "render_slot") {
         NodeKind::RenderSlot { id: 0 }
+    } else if matches!(symbol, "sprite" | "nine_slice") {
+        NodeKind::Sprite {
+            texture: fret_render::TextureId(0),
+            uv: fret_render::UvRect::FULL,
+            nine_slice: None,
+        }
     } else if symbol == "viewport" {
         NodeKind::viewport(None, fret_render::UvRect::FULL, false)
     } else {
@@ -879,6 +885,8 @@ impl MountedBundle {
             max_lines: projection.max_lines,
             truncate: projection.truncate,
             text_reveal: projection.text_reveal,
+            sprite: projection.sprite,
+            bg_image: projection.bg_image,
         })
     }
 
@@ -903,6 +911,8 @@ impl MountedBundle {
             max_lines,
             truncate,
             text_reveal,
+            sprite,
+            bg_image,
         } in nodes
         {
             let node = &mut self.nodes[index];
@@ -955,6 +965,8 @@ impl MountedBundle {
             }
             node.text_reveal_mask = text_reveal
                 .publish(tree, id, node.text_reveal_mask)
+                .expect("admitted presentation node");
+            node.media_mask = publish_media(tree, id, sprite, bg_image, node.media_mask)
                 .expect("admitted presentation node");
             if motion.effects.exit != old.exit {
                 tree.set_exit_animation(id, motion.effects.exit.clone());
@@ -1260,6 +1272,7 @@ impl MountedBundle {
             gradient,
             material,
             text_reveal_mask,
+            media_mask,
             motion,
             drag,
             properties,
@@ -1301,6 +1314,7 @@ impl MountedBundle {
         node.gradient = gradient;
         node.material = material;
         node.text_reveal_mask = text_reveal_mask;
+        node.media_mask = media_mask;
         settle_motion(node, motion, &mut self.motion_faults);
         Ok(())
     }
@@ -1876,18 +1890,25 @@ struct Projection<'a> {
     text_reveal: TextReveal,
     selectable: bool,
     hit: Option<fret_core::PointerFilter>,
+    wrap_false: bool,
     sprite_fit: fret_render::TextureFit,
+    sprite: Option<SpriteProjection>,
+    bg_image: Option<Option<BgImageProjection>>,
     viewport: Option<(NodeKind, f32)>,
     material: Option<material::Projection>,
     transform: Option<Transform2d>,
     semantic_role: Option<SemanticsRole>,
     semantic_label: Option<Option<smol_str::SmolStr>>,
+    semantic_description: Option<Option<smol_str::SmolStr>>,
     semantic_value: Option<Option<smol_str::SmolStr>>,
     semantic_range: [Option<Option<f64>>; 3],
     labelled_by: Option<Option<NodeId>>,
     described_by: Option<Option<NodeId>>,
     semantic_hidden: bool,
     semantic_invalid: Option<bool>,
+    semantic_busy: Option<bool>,
+    semantic_live: Option<Option<fret_core::semantics::LiveRegion>>,
+    semantic_keyshortcuts: Option<Option<smol_str::SmolStr>>,
     drag_properties: smallvec::SmallVec<[(smol_str::SmolStr, UiValue); 4]>,
     drag_preview: Option<NodeId>,
     properties: Option<Vec<PropertySample>>,
@@ -1916,6 +1937,143 @@ pub(super) struct PreparedNode {
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
     text_reveal: TextReveal,
+    sprite: Option<SpriteProjection>,
+    bg_image: Option<Option<BgImageProjection>>,
+}
+
+#[derive(Clone, Copy)]
+struct SpriteProjection {
+    texture: fret_render::TextureId,
+    uv: fret_render::UvRect,
+    nine_slice: Option<fret_render::NineSliceInsets>,
+    inset_scale: Option<f32>,
+    nine_slice_style: Option<fret_render::NineSliceStyle>,
+    radial_fill: Option<Option<f32>>,
+    radial_start_angle: f32,
+    radial_clockwise: bool,
+}
+
+impl Default for SpriteProjection {
+    fn default() -> Self {
+        Self {
+            texture: fret_render::TextureId(0),
+            uv: fret_render::UvRect::FULL,
+            nine_slice: None,
+            inset_scale: None,
+            nine_slice_style: None,
+            radial_fill: None,
+            radial_start_angle: 0.0,
+            radial_clockwise: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BgImageProjection {
+    texture: fret_render::TextureId,
+    tint: fret_render::Color,
+    fit: u8,
+    repeat: u8,
+    sampling: u8,
+    slice_insets: [f32; 4],
+}
+
+const MEDIA_NINE_SLICE_STYLE: u8 = 1 << 0;
+const MEDIA_RADIAL_FILL: u8 = 1 << 1;
+const MEDIA_BG_IMAGE: u8 = 1 << 2;
+
+fn publish_media(
+    tree: &mut UiTree,
+    id: NodeId,
+    sprite: Option<SpriteProjection>,
+    bg_image: Option<Option<BgImageProjection>>,
+    previous_mask: u8,
+) -> Result<u8, BundleError> {
+    use slotmap::Key as _;
+
+    let mut mask = 0u8;
+    if let Some(sprite) = sprite {
+        let mut nine_slice = sprite.nine_slice;
+        if let Some(scale) = sprite.inset_scale {
+            nine_slice.get_or_insert_default().inset_scale = scale;
+        }
+        let kind = NodeKind::Sprite {
+            texture: sprite.texture,
+            uv: sprite.uv,
+            nine_slice,
+        };
+        if tree.kind(id) != Some(&kind) {
+            tree.node_mut(id)
+                .map_err(tree_error)?
+                .set_kind(kind)
+                .map_err(tree_error)?;
+        }
+        if let Some(style) = sprite.nine_slice_style {
+            mask |= MEDIA_NINE_SLICE_STYLE;
+            if tree.nine_slice_style(id) != style {
+                tree.set_nine_slice_style(id, style).map_err(tree_error)?;
+            }
+        } else if previous_mask & MEDIA_NINE_SLICE_STYLE != 0 {
+            let default = fret_render::NineSliceStyle::default();
+            if tree.nine_slice_style(id) != default {
+                tree.set_nine_slice_style(id, default).map_err(tree_error)?;
+            }
+        }
+        if let Some(amount) = sprite.radial_fill {
+            mask |= MEDIA_RADIAL_FILL;
+            let fill = amount
+                .filter(|amount| amount.is_finite() && *amount < 1.0)
+                .map(|amount| {
+                    fret_render::SpriteRadialFill {
+                        amount,
+                        start_angle: sprite.radial_start_angle,
+                        clockwise: sprite.radial_clockwise,
+                    }
+                    .sanitized()
+                });
+            if tree.sprite_radial_fill(id) != fill {
+                tree.set_sprite_radial_fill(id, fill).map_err(tree_error)?;
+            }
+        } else if previous_mask & MEDIA_RADIAL_FILL != 0 && tree.sprite_radial_fill(id).is_some() {
+            tree.set_sprite_radial_fill(id, None).map_err(tree_error)?;
+        }
+    }
+    if let Some(bg_image) = bg_image {
+        match bg_image {
+            Some(bg) => {
+                mask |= MEDIA_BG_IMAGE;
+                let slot = (id.data().as_ffi() as u32) & 0x3fff_ffff;
+                let template_id = fret_render::PaintTemplateId(0x8000_0000 | slot);
+                let ink_ref = fret_render::PaintInkRef(slot);
+                tree.set_themed_paint_ink(None, ink_ref, bg.tint);
+                tree.set_bg_image_template(
+                    template_id,
+                    fret_render::BgImageRomTemplate {
+                        asset_id: bg.texture.0,
+                        tint: ink_ref,
+                        fit: bg.fit,
+                        repeat: bg.repeat,
+                        sampling: bg.sampling,
+                        flags: 0,
+                        slice_insets: bg.slice_insets,
+                    },
+                );
+                let themed = fret_core::ThemedBackground {
+                    image: Some(template_id),
+                    ..Default::default()
+                };
+                tree.set_node_themed_background(id, themed);
+            }
+            None => {
+                if previous_mask & MEDIA_BG_IMAGE != 0 {
+                    tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+                }
+            }
+        }
+    } else if previous_mask & MEDIA_BG_IMAGE != 0 {
+        tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+    }
+    Ok(mask)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1983,6 +2141,7 @@ struct Published {
     gradient: bool,
     material: bool,
     text_reveal_mask: u8,
+    media_mask: u8,
     motion: motion::Projection,
     drag: DragConfig,
     properties: Vec<PropertySample>,
@@ -2106,19 +2265,27 @@ impl<'a> Projection<'a> {
             text_reveal: TextReveal::default(),
             selectable: false,
             hit: None,
+            wrap_false: false,
             sprite_fit: fret_render::TextureFit::Fill,
+            sprite: matches!(node.defaults.kind, NodeKind::Sprite { .. })
+                .then(SpriteProjection::default),
+            bg_image: None,
             viewport: matches!(node.defaults.kind, NodeKind::Viewport { .. })
                 .then(|| (node.defaults.kind.clone(), 1.0)),
             material: None,
             transform: None,
             semantic_role: None,
             semantic_label: None,
+            semantic_description: None,
             semantic_value: None,
             semantic_range: [None; 3],
             labelled_by: None,
             described_by: None,
             semantic_hidden: false,
             semantic_invalid: None,
+            semantic_busy: None,
+            semantic_live: None,
+            semantic_keyshortcuts: None,
             drag_properties: Default::default(),
             drag_preview: None,
             properties,
@@ -2239,13 +2406,15 @@ impl<'a> Projection<'a> {
             });
             let public_value = (!node.secret)
                 .then(|| {
-                    super::events::host_value_reusing(
-                        value,
-                        &input.mount.record_fields,
-                        tree,
-                        0,
-                        previous,
-                    )
+                    control_keyword_value(name, value).or_else(|| {
+                        super::events::host_value_reusing(
+                            value,
+                            &input.mount.record_fields,
+                            tree,
+                            0,
+                            previous,
+                        )
+                    })
                 })
                 .flatten();
             self.sample_property(name, binding, input, node, public_value);
@@ -2352,9 +2521,30 @@ impl<'a> Projection<'a> {
                 }
             }
             "split_scope" | "@split_scope:apply" => self.split = self.split_config(value),
-            "role" => {
+            "role" | "a11y_role" => {
                 self.semantic_role = authored_name(value, SemanticsRole::AUTHORED_NAMES)
-                    .and_then(SemanticsRole::from_name);
+                    .and_then(SemanticsRole::from_name)
+                    .or_else(|| {
+                        enum_value(
+                            value,
+                            &[
+                                ("column_header", SemanticsRole::ColumnHeader),
+                                ("list_item", SemanticsRole::ListItem),
+                                ("tree_item", SemanticsRole::TreeItem),
+                                ("grid_cell", SemanticsRole::GridCell),
+                                ("menu_bar", SemanticsRole::MenuBar),
+                                ("menu_item", SemanticsRole::MenuItem),
+                                ("menu_item_checkbox", SemanticsRole::MenuItemCheckBox),
+                                ("menu_item_radio", SemanticsRole::MenuItemRadio),
+                                ("radio_group", SemanticsRole::RadioGroup),
+                                ("tab_list", SemanticsRole::Tabs),
+                                ("tab_panel", SemanticsRole::TabPanel),
+                                ("spin_button", SemanticsRole::SpinButton),
+                                ("alert_dialog", SemanticsRole::AlertDialog),
+                                ("progress_bar", SemanticsRole::ProgressIndicator),
+                            ],
+                        )
+                    });
             }
             "a11y_label" | "aria_label" => {
                 self.semantic_label = Some(
@@ -2364,6 +2554,34 @@ impl<'a> Projection<'a> {
                         .map(smol_str::SmolStr::new),
                 );
             }
+            "a11y_description" | "aria_description" | "description" => {
+                self.semantic_description = Some(
+                    value
+                        .as_text()
+                        .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        .map(smol_str::SmolStr::new),
+                );
+            }
+            "a11y_keyshortcuts" | "aria_keyshortcuts" => {
+                self.semantic_keyshortcuts = Some(
+                    value
+                        .as_text()
+                        .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        .map(smol_str::SmolStr::new),
+                );
+            }
+            "a11y_live" | "aria_live" => {
+                use fret_core::semantics::LiveRegion as L;
+                self.semantic_live = enum_value(
+                    value,
+                    &[
+                        ("off", None),
+                        ("polite", Some(L::Polite)),
+                        ("assertive", Some(L::Assertive)),
+                    ],
+                );
+            }
+            "aria_busy" => self.semantic_busy = value.as_bool(),
             "aria_valuetext" => {
                 self.semantic_value = Some(
                     value
@@ -2393,7 +2611,7 @@ impl<'a> Projection<'a> {
                 self.described_by = Some(input.handle(value))
             }
             "aria_hidden" => self.semantic_hidden = value.as_bool().unwrap_or(false),
-            "aria_invalid" => self.semantic_invalid = value.as_bool(),
+            "aria_invalid" | "a11y_invalid" => self.semantic_invalid = value.as_bool(),
             "color" => {
                 if let Some(color) = value.as_color() {
                     self.style.text_color = color;
@@ -2546,6 +2764,22 @@ impl<'a> Projection<'a> {
                 }
             }
             "texture" | "uv" | "interactive" | "stretch_shrink" => {
+                let resolved_texture = |value: vm::ValueRef<'_>| {
+                    value
+                        .as_asset()
+                        .and_then(|id| bundle.asset(id))
+                        .filter(|asset| asset.kind == 2)
+                        .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
+                        .filter(|texture| texture.0 != 0)
+                };
+                let resolved_uv = |value: vm::ValueRef<'_>| {
+                    Some(fret_render::UvRect {
+                        u0: number(value.field(0)?)?,
+                        v0: number(value.field(1)?)?,
+                        u1: number(value.field(2)?)?,
+                        v1: number(value.field(3)?)?,
+                    })
+                };
                 if let Some((
                     NodeKind::Viewport {
                         texture,
@@ -2557,29 +2791,227 @@ impl<'a> Projection<'a> {
                 )) = &mut self.viewport
                 {
                     match name {
-                        "texture" => {
-                            *texture = value
-                                .as_asset()
-                                .and_then(|id| bundle.asset(id))
-                                .filter(|asset| asset.kind == 2)
-                                .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
-                                .filter(|texture| texture.0 != 0);
-                        }
-                        "uv" => {
-                            let rect = || {
-                                Some(fret_render::UvRect {
-                                    u0: number(value.field(0)?)?,
-                                    v0: number(value.field(1)?)?,
-                                    u1: number(value.field(2)?)?,
-                                    v1: number(value.field(3)?)?,
-                                })
-                            };
-                            *uv = rect().unwrap_or(fret_render::UvRect::FULL);
-                        }
+                        "texture" => *texture = resolved_texture(value),
+                        "uv" => *uv = resolved_uv(value).unwrap_or(fret_render::UvRect::FULL),
                         "interactive" => *interactive = value.as_bool().unwrap_or_default(),
                         _ => *shrink = number(value).unwrap_or(1.0),
                     }
+                } else if let Some(sprite) = &mut self.sprite {
+                    match name {
+                        "texture" => {
+                            sprite.texture =
+                                resolved_texture(value).unwrap_or(fret_render::TextureId(0));
+                        }
+                        "uv" => {
+                            sprite.uv = resolved_uv(value).unwrap_or(fret_render::UvRect::FULL);
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            "nine_slice" | "inset_scale" | "nine_slice_x" | "nine_slice_y" | "omit_center"
+            | "radial_fill" | "radial_start_angle" | "radial_clockwise" => {
+                let density = self.density;
+                let root_font = self.root_font;
+                let inset_value = |v: vm::ValueRef<'_>| {
+                    v.as_length()
+                        .and_then(|len| match len.to_core(density)? {
+                            Length::Px(n) => Some(n),
+                            Length::Rem(n) => Some(n * root_font),
+                            _ => None,
+                        })
+                        .or_else(|| number(v))
+                };
+                if let Some(sprite) = &mut self.sprite {
+                    match name {
+                        "nine_slice" => {
+                            if value.is_null() == Ok(true) {
+                                sprite.nine_slice = None;
+                            } else if let Some(all) = inset_value(value) {
+                                sprite.nine_slice = Some(fret_render::NineSliceInsets::all(all));
+                            } else if value.len() == Some(4)
+                                && let (Some(left), Some(top), Some(right), Some(bottom)) = (
+                                    value.field(0).and_then(inset_value),
+                                    value.field(1).and_then(inset_value),
+                                    value.field(2).and_then(inset_value),
+                                    value.field(3).and_then(inset_value),
+                                )
+                            {
+                                sprite.nine_slice = Some(fret_render::NineSliceInsets {
+                                    left,
+                                    top,
+                                    right,
+                                    bottom,
+                                    inset_scale: sprite.inset_scale.unwrap_or(1.0),
+                                });
+                            }
+                        }
+                        "inset_scale" => {
+                            sprite.inset_scale =
+                                number(value).filter(|n| n.is_finite() && *n > 0.0);
+                        }
+                        "nine_slice_x" | "nine_slice_y" => {
+                            use fret_render::AxisStretchMode as M;
+                            let mode = enum_value(
+                                value,
+                                &[
+                                    ("stretch", M::Stretch),
+                                    ("tile", M::Tile),
+                                    ("tile_fit", M::TileFit),
+                                    ("tile-fit", M::TileFit),
+                                ],
+                            )
+                            .or_else(|| {
+                                let text = value
+                                    .as_text()
+                                    .and_then(|t| t.resolve(tree, bundle.text_bytes()))?;
+                                match text {
+                                    "stretch" => Some(M::Stretch),
+                                    "tile" => Some(M::Tile),
+                                    "tile-fit" | "tile_fit" => Some(M::TileFit),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(mode) = mode {
+                                let style = sprite.nine_slice_style.get_or_insert_default();
+                                if name == "nine_slice_x" {
+                                    style.horizontal_stretch = mode;
+                                } else {
+                                    style.vertical_stretch = mode;
+                                }
+                            }
+                        }
+                        "omit_center" => {
+                            if let Some(omit) = value.as_bool() {
+                                sprite.nine_slice_style.get_or_insert_default().omit_center = omit;
+                            }
+                        }
+                        "radial_fill" => {
+                            if value.is_null() == Ok(true) {
+                                sprite.radial_fill = Some(None);
+                            } else if let Some(amount) = number(value) {
+                                sprite.radial_fill = Some(Some(amount));
+                            }
+                        }
+                        "radial_start_angle" => {
+                            if let Some(angle) = number(value) {
+                                sprite.radial_start_angle = angle;
+                            }
+                        }
+                        "radial_clockwise" => {
+                            if let Some(clockwise) = value.as_bool() {
+                                sprite.radial_clockwise = clockwise;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "bg_image" => {
+                if binding.pool == 4
+                    && let Some(desc) = bundle.bg_image_template(binding.handle)
+                {
+                    let texture = bundle
+                        .asset(desc.asset_id)
+                        .filter(|asset| asset.kind == 2)
+                        .and_then(|asset| input.mount.textures.get(&asset.digest).copied());
+                    if let Some(texture) = texture {
+                        let tint = if let Some((schema, slot)) = desc.tint.as_token() {
+                            input
+                                .token(u16::from(schema), slot)
+                                .filter(|(token, _, _)| token.tag == 0)
+                                .map(|(token, _, _)| {
+                                    let [r, g, b, a] = token.words.map(f32::from_bits);
+                                    fret_render::Color::from_linear(r, g, b, a)
+                                })
+                                .unwrap_or(fret_render::Color::WHITE)
+                        } else if (desc.tint.0 & 0xC000_0000) == 0 {
+                            bundle
+                                .solid_ink(desc.tint.0)
+                                .map(|[r, g, b, a]| fret_render::Color::from_linear(r, g, b, a))
+                                .unwrap_or(fret_render::Color::WHITE)
+                        } else {
+                            fret_render::Color::WHITE
+                        };
+                        self.bg_image = Some(Some(BgImageProjection {
+                            texture,
+                            tint,
+                            fit: desc.fit,
+                            repeat: desc.repeat,
+                            sampling: desc.sampling,
+                            slice_insets: [
+                                desc.slice_top,
+                                desc.slice_bottom,
+                                desc.slice_start,
+                                desc.slice_end,
+                            ],
+                        }));
+                    } else {
+                        self.bg_image = Some(None);
+                    }
+                } else if value.is_null() == Ok(true) {
+                    self.bg_image = Some(None);
+                } else if let Some(count) = value.len() {
+                    let mut texture = None;
+                    let mut tint = fret_render::Color::WHITE;
+                    let mut fit = 0u8;
+                    let mut repeat = 0u8;
+                    let mut sampling = 0u8;
+                    let mut slice_insets = [0.0f32; 4];
+                    for index in 0..count {
+                        let Some(field) = value.field(index) else {
+                            continue;
+                        };
+                        if let Some(asset_id) = field.as_asset() {
+                            texture = bundle
+                                .asset(asset_id)
+                                .filter(|asset| asset.kind == 2)
+                                .and_then(|asset| input.mount.textures.get(&asset.digest).copied());
+                        } else if let Some(color) = field.as_color() {
+                            tint = color;
+                        } else if let Some(mode) = enum_value(
+                            field,
+                            &[("fill", 0), ("contain", 1), ("cover", 2), ("scale_down", 3)],
+                        ) {
+                            fit = mode;
+                        } else if let Some(mode) =
+                            enum_value(field, &[("none", 0), ("x", 1), ("y", 2), ("both", 3)])
+                        {
+                            repeat = mode;
+                        } else if let Some(mode) =
+                            enum_value(field, &[("linear", 0), ("nearest", 1)])
+                        {
+                            sampling = mode;
+                        } else if field.len() == Some(4) {
+                            // Lexical key order for { top, bottom, start, end } is [bottom, end, start, top].
+                            let edge = |i| {
+                                field
+                                    .field(i)
+                                    .and_then(|v| self.pixels(v).or_else(|| number(v)))
+                                    .unwrap_or(0.0)
+                                    .max(0.0)
+                            };
+                            slice_insets = [edge(3), edge(0), edge(2), edge(1)];
+                        }
+                    }
+                    self.bg_image = Some(texture.map(|texture| BgImageProjection {
+                        texture,
+                        tint,
+                        fit,
+                        repeat,
+                        sampling,
+                        slice_insets,
+                    }));
+                }
+            }
+            "wrap" => {
+                let wraps = value.as_bool() == Some(true);
+                self.wrap_false = value.as_bool() == Some(false);
+                self.style.flex_wrap = if wraps {
+                    fret_core::layout::FlexWrap::Wrap
+                } else {
+                    fret_core::layout::FlexWrap::NoWrap
+                };
             }
             "id" if node.tag == "render_slot" => {
                 if let Some(id) = value.as_i64().and_then(|id| u32::try_from(id).ok()) {
@@ -2922,11 +3354,18 @@ impl<'a> Projection<'a> {
 
     fn complete_style(&mut self) {
         use fret_core::PointerFilter;
+        if self.wrap_false && self.style.topology == Some(ContainerTopology::Flow) {
+            self.style.topology = Some(match self.style.flow_axis {
+                fret_core::layout::LayoutAxis::Y => ContainerTopology::Col,
+                fret_core::layout::LayoutAxis::X => ContainerTopology::Row,
+            });
+        }
         if let Some(hit) = self.hit {
             self.style.pointer_filter = hit;
         } else if self.style.pointer_filter == PointerFilter::IgnoreSelf
             && (self.selectable
                 || self.material.is_some()
+                || matches!(self.bg_image, Some(Some(_)))
                 || self.style.background.a > 0.0
                 || self
                     .style
@@ -3035,9 +3474,13 @@ impl<'a> Projection<'a> {
         tree.set_aria_hidden(node, self.semantic_hidden);
         if self.semantic_role.is_some()
             || self.semantic_label.is_some()
+            || self.semantic_description.is_some()
             || self.semantic_value.is_some()
             || self.semantic_range.iter().any(Option::is_some)
             || self.semantic_invalid.is_some()
+            || self.semantic_busy.is_some()
+            || self.semantic_live.is_some()
+            || self.semantic_keyshortcuts.is_some()
             || self.labelled_by.is_some()
             || self.described_by.is_some()
         {
@@ -3048,8 +3491,23 @@ impl<'a> Projection<'a> {
             if let Some(label) = self.semantic_label {
                 semantics.label = label;
             }
+            if let Some(description) = self.semantic_description {
+                semantics.description = description;
+            }
             if let Some(value) = self.semantic_value {
                 semantics.properties_mut().valuetext = value;
+            }
+            if let Some(busy) = self.semantic_busy {
+                semantics.properties_mut().busy = Some(busy);
+            }
+            if let Some(shortcuts) = self.semantic_keyshortcuts {
+                semantics.properties_mut().keyshortcuts = shortcuts;
+            }
+            if let Some(live) = self.semantic_live {
+                semantics.live = live;
+                semantics
+                    .flags
+                    .set(SemanticsFlags::LIVE_OFF, live.is_none());
             }
             let [value, min, max] = self.semantic_range;
             if value.is_some() || min.is_some() || max.is_some() {
@@ -3100,6 +3558,8 @@ impl<'a> Projection<'a> {
         let text_reveal_mask = self
             .text_reveal
             .publish(tree, node, retained.text_reveal_mask)?;
+        let media_mask =
+            publish_media(tree, node, self.sprite, self.bg_image, retained.media_mask)?;
         if !retained.visible {
             motion.set_transitions(tree, node, &empty);
         }
@@ -3124,6 +3584,7 @@ impl<'a> Projection<'a> {
             gradient,
             material,
             text_reveal_mask,
+            media_mask,
             motion: self.motion,
             drag: if visible {
                 DragConfig::from_properties(&self.drag_properties, |_| self.drag_preview)
@@ -3196,6 +3657,35 @@ pub(super) fn validate_override(
 
 pub(super) fn variant(value: vm::ValueRef<'_>, name: &str) -> bool {
     value.as_u64() == Some(blake3_64(name.as_bytes()))
+}
+
+fn control_keyword_value(name: &str, value: vm::ValueRef<'_>) -> Option<UiValue> {
+    let names: &'static [&'static str] = match name {
+        "orientation" => &["horizontal", "vertical"],
+        "collision" => &["none", "push", "swap"],
+        "activation" => &["automatic", "manual"],
+        "visibility" => &["always", "hover", "scrolling"],
+        "pattern" => &["numeric", "alphanumeric", "any"],
+        "selection_fallback" => &["adjacent", "recent"],
+        "keep_lifecycle" => &["keep", "release", "destroy"],
+        "indicator_space" => &["layout", "transformed"],
+        "cue_haptic" => &[
+            "none",
+            "light",
+            "medium",
+            "heavy",
+            "selection",
+            "success",
+            "warning",
+            "error",
+        ],
+        "side" => &["top", "right", "bottom", "left"],
+        "align" => &["start", "center", "end"],
+        "swipe_direction" => &["left", "right", "up", "down"],
+        "selection_mode" => &["single", "multiple"],
+        _ => return None,
+    };
+    authored_name(value, names).map(UiValue::from)
 }
 
 fn authored_name(value: vm::ValueRef<'_>, names: &'static [&'static str]) -> Option<&'static str> {
