@@ -128,10 +128,14 @@ fn seed_gallery_store() -> DataStore {
             menu_item(1, "Duplicate", [("shortcut", text("D"))]),
             menu_item(2, "", [("separator", true.into())]),
             menu_item(3, "Include grid", [("kind", text("checkbox"))]),
-            menu_item(4, "Export", [("items", UiValue::List([
-                menu_item(5, "PNG", []),
-                menu_item(6, "JPEG", []),
-            ].into()))]),
+            menu_item(
+                4,
+                "Export",
+                [(
+                    "items",
+                    UiValue::List([menu_item(5, "PNG", []), menu_item(6, "JPEG", [])].into()),
+                )],
+            ),
             menu_item(7, "Archive", [("disabled", true.into())]),
         ],
     );
@@ -143,21 +147,25 @@ fn menu_item(
     label: &str,
     overrides: impl IntoIterator<Item = (&'static str, UiValue)>,
 ) -> UiValue {
-    record([
-        ("id", id.into()),
-        ("label", text(label)),
-        ("shortcut", UiValue::Null),
-        ("icon", UiValue::Null),
-        ("variant", text("default")),
-        ("disabled", false.into()),
-        ("checked", UiValue::Null),
-        ("default_checked", false.into()),
-        ("group", UiValue::Null),
-        ("kind", text("item")),
-        ("separator", false.into()),
-        ("close_on_select", UiValue::Null),
-        ("items", UiValue::List(Default::default())),
-    ].into_iter().chain(overrides))
+    record(
+        [
+            ("id", id.into()),
+            ("label", text(label)),
+            ("shortcut", UiValue::Null),
+            ("icon", UiValue::Null),
+            ("variant", text("default")),
+            ("disabled", false.into()),
+            ("checked", UiValue::Null),
+            ("default_checked", false.into()),
+            ("group", UiValue::Null),
+            ("kind", text("item")),
+            ("separator", false.into()),
+            ("close_on_select", UiValue::Null),
+            ("items", UiValue::List(Default::default())),
+        ]
+        .into_iter()
+        .chain(overrides),
+    )
 }
 
 fn custom_tags() -> Vec<CustomTagSpec> {
@@ -948,7 +956,10 @@ impl HostApp for GalleryApp {
 fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
     let app_blueprint = package::compile(
         "app_showcase.fret",
-        &[("app_showcase.fret", APP_SHOWCASE), ("chrome.fret", GALLERY_CHROME)],
+        &[
+            ("app_showcase.fret", APP_SHOWCASE),
+            ("chrome.fret", GALLERY_CHROME),
+        ],
         &[("app", "fret-ui-app")],
     )?;
     let blueprint = package::compile(
@@ -1835,8 +1846,7 @@ mod tests {
     use super::*;
     use fret_core::{
         KeyChord, KeyCode, KeyStroke, PseudoState, observe::SnapshotMode,
-        semantics::SemanticsFlags,
-        text::TextContent,
+        semantics::SemanticsFlags, text::TextContent,
     };
 
     const SCREEN: UiSurface = UiSurface::Offscreen {
@@ -2288,9 +2298,15 @@ mod tests {
         let _ = ui.tree.scroll_into_view(ui.root, next);
         click_node(&mut gallery, id, &mut ui, next, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        assert!(ui.tree.snapshot(SnapshotMode::Public).nodes.iter().any(|node| {
-            ui.tree.text_content(node.id).map(TextContent::as_str) == Some("Cover.png")
-        }));
+        assert!(
+            ui.tree
+                .snapshot(SnapshotMode::Public)
+                .nodes
+                .iter()
+                .any(|node| {
+                    ui.tree.text_content(node.id).map(TextContent::as_str) == Some("Cover.png")
+                })
+        );
         let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
         let paginated = ui
             .tree
@@ -2510,9 +2526,15 @@ mod tests {
             .live_nodes()
             .find(|&node| mount.part(node) == Some("input") && ui.tree.text_edit(node).is_some())
             .ok_or("missing password input part")?;
-        let submit = mount.live_nodes().find(|&node| {
-            ui.tree.authored_semantics(node).and_then(|semantics| semantics.label.as_deref()) == Some("Submit")
-        }).ok_or("missing password submit trigger")?;
+        let submit = mount
+            .live_nodes()
+            .find(|&node| {
+                ui.tree
+                    .authored_semantics(node)
+                    .and_then(|semantics| semantics.label.as_deref())
+                    == Some("Submit")
+            })
+            .ok_or("missing password submit trigger")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
         let response = ui.controls.dispatch(
             &mut ui.tree,
@@ -2691,7 +2713,10 @@ mod tests {
         step_headless(&mut gallery, id, &mut ui, screen)?;
         let shortcut = find_node_by_key(&ui.tree, root, "showcase_palette_shortcut")
             .ok_or("missing shortcut label")?;
-        assert_eq!(ui.tree.text_content(shortcut).map(TextContent::as_str), Some("F2"));
+        assert_eq!(
+            ui.tree.text_content(shortcut).map(TextContent::as_str),
+            Some("F2")
+        );
 
         let rename = ui.store.action_interner_mut().intern(RENAME_ROW);
         assert!(ui.tree.commands_mut().remap(
@@ -2702,7 +2727,10 @@ mod tests {
             )))
         ));
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        assert_eq!(ui.tree.text_content(shortcut).map(TextContent::as_str), Some("F4"));
+        assert_eq!(
+            ui.tree.text_content(shortcut).map(TextContent::as_str),
+            Some("F4")
+        );
         let result = find_node_by_key(&ui.tree, root, "showcase_palette_result")
             .ok_or("missing Rename result")?;
         let previous = gallery.app.status.clone();

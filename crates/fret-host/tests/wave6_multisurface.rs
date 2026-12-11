@@ -95,13 +95,16 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     let mut wide = MountedSurface::new(&program, &mut store, "Hud", screen(WIDE));
     let mut studio = MountedSurface::new(&program, &mut store, "Studio", studio_surface());
     let viewport = studio.node("scene");
-    studio.tree.set_texture_resource(
-        viewport,
-        fret_core::TextureResource {
-            resolution: Some(fret_core::TextureResolution::Ready(SCENE_TEXTURE)),
-            ..Default::default()
-        },
-    ).unwrap();
+    studio
+        .tree
+        .set_texture_resource(
+            viewport,
+            fret_core::TextureResource {
+                resolution: Some(fret_core::TextureResolution::Ready(SCENE_TEXTURE)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let mut app = MountedSurface::new(&program, &mut store, "App", screen(APP));
     let mut lists: [DrawList; 4] = Default::default();
     for (surface, list) in [&mut narrow, &mut wide, &mut studio, &mut app]

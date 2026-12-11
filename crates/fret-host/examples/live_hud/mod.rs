@@ -8,15 +8,52 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fret_data::asset::{
-    AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
 };
 use fret_data::{BlueprintError, UiBlueprint};
 use fret_host::hot_reload::FsAssetProvider;
 
 use gpu::{Gpu, ShaderChange};
-use hud::{BLUEPRINT, FONT_FILES, Hud, RESOURCE_DIR, SHADER};
+use hud::{FONT_FILES, Hud, RESOURCE_DIR, SHADER};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const THEMED_HUD: &str = "themed_hud.fret";
+
+struct HudAssets<'a>(&'a mut dyn AssetProvider);
+
+impl AssetProvider for HudAssets<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.0.package_roots()
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.0.supports_scheme(scheme)
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if uri == THEMED_HUD {
+            return AssetStatus::Ready {
+                bytes: AssetBytes::Static(include_bytes!("themed_hud.fret")),
+                rev: 1,
+            };
+        }
+        self.0.fetch(uri)
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        if uri == THEMED_HUD {
+            return Some(1);
+        }
+        self.0.revision(uri)
+    }
+
+    fn release(&mut self, uri: &AssetUri) {
+        if uri.as_str() != THEMED_HUD {
+            self.0.release(uri);
+        }
+    }
+}
 
 fn examples_dir() -> PathBuf {
     std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
@@ -130,7 +167,7 @@ impl Live {
     fn new(mut gpu: Gpu, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
         let mut assets = FsAssetProvider::with_wakeup(root, wake)?;
         let blueprint = hud::blueprint(&mut assets)?;
-        let sources = BlueprintSources::new(AssetUri::new(BLUEPRINT)?, &blueprint);
+        let sources = BlueprintSources::new(AssetUri::new(THEMED_HUD)?, &blueprint);
         let text = hud::fonts(&mut assets)?;
         let (sprite, page) = hud::atlas(&mut assets)?;
         let shader = gpu.prepare_shader(&mut assets)?;
@@ -177,7 +214,7 @@ impl Live {
         }
 
         let blueprint = if self.pending.blueprint {
-            match self.sources.load(&mut self.assets)? {
+            match self.sources.load(&mut HudAssets(&mut self.assets))? {
                 LoadOutcome::Ready(blueprint) => {
                     hud::validate_blueprint(&blueprint)?;
                     Some(blueprint)
@@ -221,7 +258,7 @@ impl Live {
         }
         if let Some((sprite, view)) = atlas {
             self.gpu.install_page(sprite.texture, view)?;
-            self.hud.set_sprite(sprite);
+            self.hud.set_sprite(sprite)?;
         }
         self.pending = Changes::default();
         Ok(Some(Reload {

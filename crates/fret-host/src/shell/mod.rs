@@ -369,13 +369,15 @@ impl HostedSurface {
             request.numeric = None;
         }
         let dispatch = |ui: &mut Self| {
-            ui.controls.dispatch_semantic_detailed(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                SeatId::PRIMARY,
-                request,
-            )
+            ui.tree.with_input_origin(ui.root, SeatId::PRIMARY, |tree| {
+                ui.controls.dispatch_semantic_detailed(
+                    tree,
+                    &mut ui.store,
+                    ui.root,
+                    SeatId::PRIMARY,
+                    request,
+                )
+            })
         };
         match action {
             SemanticsActions::ACTIVATE => {

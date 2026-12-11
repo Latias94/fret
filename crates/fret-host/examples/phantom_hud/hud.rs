@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 use fret_core::{
-    ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId,
+    PointerButton, PointerId, SeatId, UiAction, UiTree,
     input::{CueTrigger, DispatchOptions, GamepadAxis},
     layout::{Length, ViewportMetrics},
     paint::PaintCache,
@@ -52,9 +52,15 @@ pub struct Hud {
     crest: NodeId,
     ultimate: NodeId,
     cooldown: NodeId,
+    input_prompt: NodeId,
+    charge_prompt: NodeId,
     crest_mask: AlphaHitMask,
     paths: Paths,
     frame: u64,
+    environment: Option<SurfaceEnvironment>,
+    published_revision: u64,
+    published_input: u64,
+    published_motion_preference: u64,
     charge: f32,
     hp: u32,
     dialogue_chars: Option<f32>,
@@ -183,6 +189,11 @@ impl Hud {
         let cooldown = find("cooldown").ok_or("HUD cooldown missing")?;
         let arena = find("arena").ok_or("HUD arena slot missing")?;
         let ultimate = find("ult-trigger").ok_or("HUD hold trigger missing")?;
+        let input_prompt = find("input-prompt").ok_or("HUD input prompt missing")?;
+        let charge_prompt = find("charge-prompt").ok_or("HUD charge prompt missing")?;
+        let published_revision = store.value_revision();
+        let published_input = tree.input_activity();
+        let published_motion_preference = tree.motion_preference_revision();
         Ok(Self {
             tree,
             text,
@@ -194,6 +205,8 @@ impl Hud {
             ultimate,
             arena,
             cooldown,
+            input_prompt,
+            charge_prompt,
             crest_mask,
             paths,
             list: DrawList::with_capacity(160, 1024),
@@ -203,6 +216,10 @@ impl Hud {
             ultimates: 0,
             last_skill: None,
             frame: 0,
+            environment: None,
+            published_revision,
+            published_input,
+            published_motion_preference,
             charge: 0.72,
             hp: 87,
             dialogue_chars: None,
@@ -249,11 +266,16 @@ impl Hud {
 
     pub fn advance(&mut self, surface: UiSurface, dt: Duration) -> Result<()> {
         self.frame += 1;
-        self.mount.set_surface_environment(SurfaceEnvironment::new(
+        let environment = SurfaceEnvironment::new(
             ViewportMetrics::new(surface.logical_size().into()),
             surface.scale_factor(),
             1.0,
-        ));
+        );
+        let resized = self.environment != Some(environment);
+        if resized {
+            self.environment = Some(environment);
+            self.mount.set_surface_environment(environment);
+        }
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, dt);
         let seconds = dt.as_secs_f32();
@@ -261,23 +283,17 @@ impl Hud {
         let _ = self.tree.tick_animations_for_frame(self.frame, seconds);
         self.drain_actions()?;
         let reduced = self.tree.reduced_motion();
+        let mut update_charge = false;
         if !self.paused {
             if !reduced {
                 self.yaw = (self.yaw + 0.35 * seconds).rem_euclid(std::f32::consts::TAU);
             }
             if self.charge < 1.0 {
                 self.charge = (self.charge + seconds / COOLDOWN).min(1.0);
+                update_charge = true;
                 if self.charge == 1.0 {
                     let _ = self.store.set(self.paths.cooldown_label, "Ready".into());
                 }
-                self.tree.set_sprite_radial_fill(
-                    self.cooldown,
-                    Some(SpriteRadialFill {
-                        amount: self.charge,
-                        start_angle: 0.0,
-                        clockwise: true,
-                    }),
-                )?;
             }
         }
         let reveal = self.dialogue_chars.as_mut().map(|visible| {
@@ -304,7 +320,26 @@ impl Hud {
         let _ = self
             .store
             .set(self.paths.hold_bar, UiValue::F64(232.0 * hold_progress));
-        self.flush()?;
+        // Cooldown and typewriter updates affect paint only. Re-evaluate the
+        // authored bindings when their host inputs or projected UI state change.
+        if resized
+            || self.store.value_revision() != self.published_revision
+            || self.tree.input_activity() != self.published_input
+            || self.tree.motion_preference_revision() != self.published_motion_preference
+            || self.tree.has_dirty_visuals()
+        {
+            self.flush()?;
+        }
+        if update_charge {
+            self.tree.set_sprite_radial_fill(
+                self.cooldown,
+                Some(SpriteRadialFill {
+                    amount: self.charge,
+                    start_angle: 0.0,
+                    clockwise: true,
+                }),
+            )?;
+        }
         if let Some(count) = reveal {
             // The authored mode keeps shaping intact. Advance this paint-only value directly
             // on the retained text node, using the frame clock rather than a store transaction.
@@ -513,6 +548,32 @@ impl Hud {
     }
 
     fn drain_actions(&mut self) -> Result<()> {
+        if self.store.has_pending_publication(&self.tree) {
+            self.publish_actions()?;
+        }
+        // The radial control can accept an unbound selection without publishing a store write.
+        if self.wheel
+            && let Some(choice) = self
+                .node("wheel")
+                .and_then(|node| self.base.control(node))
+                .and_then(|id| self.base.state(id))
+                .map(|control| control.accepted_value())
+                .filter(|value| value.as_str().is_some())
+        {
+            let _ = self.store.set(
+                self.paths.skill_label,
+                format!("RIFT / {}", choice.as_str().unwrap_or_default())
+                    .as_str()
+                    .into(),
+            );
+            self.last_skill = Some(choice.clone());
+            self.set_wheel(false);
+            self.reset_cooldown();
+        }
+        Ok(())
+    }
+
+    fn publish_actions(&mut self) -> Result<()> {
         let batch = self.store.publish_frame(&mut self.tree, [])?;
         self.base.settle_bundle_edits(
             &mut self.tree,
@@ -577,30 +638,34 @@ impl Hud {
                 _ => {}
             }
         }
-        if self.wheel
-            && let Some(choice) = self
-                .node("wheel")
-                .and_then(|node| self.base.control(node))
-                .and_then(|id| self.base.state(id))
-                .map(|control| control.accepted_value())
-                .filter(|value| value.as_str().is_some())
-        {
-            let _ = self.store.set(
-                self.paths.skill_label,
-                format!("RIFT / {}", choice.as_str().unwrap_or_default())
-                    .as_str()
-                    .into(),
-            );
-            self.last_skill = Some(choice.clone());
-            self.set_wheel(false);
-            self.reset_cooldown();
-        }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
         self.base
             .flush_bundle(&mut self.tree, &mut self.store, &mut self.mount)?;
+        let (input, charge) = match self.tree.active_input_device() {
+            ActiveInputDevice::Gamepad => (
+                "LS MOVE   /   RS AIM   /   A SELECT",
+                "HOLD  A  /  ULTIMATE",
+            ),
+            _ => (
+                "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
+                "HOLD  SPACE  /  ULTIMATE",
+            ),
+        };
+        for (node, text) in [(self.input_prompt, input), (self.charge_prompt, charge)] {
+            if self
+                .tree
+                .text_content(node)
+                .is_none_or(|value| value.as_str() != text)
+            {
+                self.tree.set_text_authoritative(node, text)?;
+            }
+        }
+        self.published_revision = self.store.value_revision();
+        self.published_input = self.tree.input_activity();
+        self.published_motion_preference = self.tree.motion_preference_revision();
         Ok(())
     }
 

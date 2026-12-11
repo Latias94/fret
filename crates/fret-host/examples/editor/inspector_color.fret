@@ -230,11 +230,16 @@ export component InspectorColor(
                 }
             }
             flow(dir: .row, wrap: true, gap: $StudioTokens.space.xs) {
-                button(value: "Save swatch", skin: PickerButton) as part save_swatch {
+                button(key: "save-swatch", value: "Save swatch", skin: PickerButton)
+                    as part save_swatch {
                     on click => emit picker_command()
                 }
-                button(value: "Eyedropper", skin: PickerButton, disabled: picker_view.sampling)
-                    as part eyedropper {
+                button(
+                    key: "eyedropper",
+                    value: "Eyedropper",
+                    skin: PickerButton,
+                    disabled: picker_view.sampling,
+                ) as part eyedropper {
                     on click => emit picker_command()
                 }
                 button(value: "Cancel sample", skin: PickerButton, disabled: !picker_view.sampling)

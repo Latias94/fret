@@ -77,7 +77,11 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
         .material_registry_mut()
         .register(CHART, binding.layout().clone())
         .unwrap();
-    assert!(store.set_registered_material(material, CHART, generation).unwrap());
+    assert!(
+        store
+            .set_registered_material(material, CHART, generation)
+            .unwrap()
+    );
     let mount = source
         .mount_with_admission(
             &mut tree,

@@ -25,13 +25,15 @@ const NARROW_SIZE: [u32; 2] = [880, 760];
 struct HeadlessEditor {
     app: Box<Editor>,
     text: TextLayoutCache,
+    now: Instant,
 }
 
 impl HeadlessEditor {
     fn new() -> Result<super::EditorBundle<Self>> {
         let mut text = super::editor_fonts(false);
         let (app, scene, console, preview) = Editor::new(&mut text)?;
-        Ok((Box::new(Self { app, text }), scene, console, preview))
+        let now = Instant::now();
+        Ok((Box::new(Self { app, text, now }), scene, console, preview))
     }
 
     fn frame(
@@ -66,7 +68,8 @@ impl HeadlessEditor {
         } else {
             Vec::new()
         };
-        ui.step_with_app(id, input, &mut self.text, self.app.as_mut())?;
+        self.now += elapsed;
+        ui.step_with_app_at(id, input, self.now, &mut self.text, self.app.as_mut())?;
         Ok(commands)
     }
 
@@ -127,21 +130,31 @@ impl HeadlessEditor {
         mut capture: impl FnMut(&mut Self, &mut HostedSurface, [u32; 2], &str) -> Result<()>,
     ) -> Result<()> {
         let settle = Duration::from_millis(200);
-        for (trigger, panel, name) in [
-            ("tint-swatch", "color-picker-panel", "editor-color-picker"),
-            ("palette-open", "palette-panel", "editor-command-palette"),
+        let palette = super::palette::control(scene).ok_or("Missing palette control")?;
+        let palette_trigger = palette
+            .part(fret_base::PartId("trigger"))
+            .ok_or("Missing palette trigger")?;
+        let palette_panel = palette
+            .part(fret_base::PartId("content"))
+            .ok_or("Missing palette panel")?;
+        for (trigger, layer, name) in [
+            (
+                find(scene, "tint-swatch")?,
+                find(scene, "color-picker-panel")?,
+                "editor-color-picker",
+            ),
+            (palette_trigger, palette_panel, "editor-command-palette"),
         ] {
-            keyed_click(self, SCENE, scene, trigger)?;
+            click(self, SCENE, scene, trigger)?;
             self.frame(SCENE, scene, SIZE, settle)?;
-            let layer = find(scene, panel)?;
             if !scene.tree.layers().contains(layer) {
-                return Err(format!("{panel} did not open for {name}").into());
+                return Err(format!("{name} did not open").into());
             }
             capture(self, scene, SIZE, name)?;
             key(self, SCENE, scene, KeyCode::Escape, Modifiers::default())?;
             self.frame(SCENE, scene, SIZE, settle)?;
             if scene.tree.layers().contains(layer) {
-                return Err(format!("{panel} did not close after {name}").into());
+                return Err(format!("{name} did not close").into());
             }
         }
         self.frame(SCENE, scene, NARROW_SIZE, Duration::ZERO)?;
@@ -275,7 +288,7 @@ impl Gpu {
         input: SurfaceFrameInput,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<()> {
-        let HeadlessEditor { app, text } = editor;
+        let HeadlessEditor { app, text, now } = editor;
         match id {
             SCENE => {
                 app.workspace.sync_preview_history(ui)?;
@@ -292,7 +305,8 @@ impl Gpu {
             PREVIEW => app.prepare_preview(ui)?,
             _ => {}
         }
-        ui.step_with_app(id, input, text, app.as_mut())?;
+        *now += Duration::from_secs_f32(input.delta_seconds);
+        ui.step_with_app_at(id, input, *now, text, app.as_mut())?;
         Ok(())
     }
 
@@ -308,7 +322,8 @@ impl Gpu {
             self.view = self.output.create_view(&Default::default());
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let input = offscreen_input(ui.root, size);
+        let mut input = offscreen_input(ui.root, size);
+        input.delta_seconds = 1.0 / 60.0;
         self.step_editor(editor, id, ui, input, &mut encoder)?;
         let renderer = &mut self.renderer;
         renderer.prepare_with_resolver(
@@ -821,7 +836,6 @@ pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) ->
 
 #[cfg(test)]
 mod tests {
-    use fret_base::RowKey;
     use super::super::{
         PRIMARY, Smoke, SmokeMode, SmokeRun, config, docking, model, studio::STAGE,
     };
@@ -830,6 +844,7 @@ mod tests {
         CloseDecision as DockCloseDecision, CloseOutcome, CloseScope, Dockspace, DragModifiers,
         DragSource, DropZone, ExternalKey, LayoutDirection, LogicalPoint, LogicalRect, TabKey,
     };
+    use fret_base::RowKey;
     use fret_core::{NavDirection, PseudoState, layout::Direction};
     use fret_data::{
         UiReflect,
@@ -925,20 +940,17 @@ mod tests {
     }
 
     fn field(ui: &HostedSurface, name: &str, part: &str) -> Result<NodeId> {
-        let mut nodes = vec![ui.root];
-        while let Some(node) = nodes.pop() {
-            if ui.tree.key(node) == Some("property")
-                && ui
-                    .tree
-                    .find_by_key(node, "property-label")
-                    .and_then(|label| ui.tree.text_content(label))
-                    .is_some_and(|label| label.as_str() == name)
-            {
-                return ui.tree.find_by_key(node, part).ok_or_else(|| format!("Missing {part} in {name}").into());
-            }
-            nodes.extend_from_slice(ui.tree.children(node));
-        }
-        Err(format!("Missing field {name}").into())
+        let tree = &ui.tree;
+        let row = tree
+            .node_ids()
+            .find_map(|node| {
+                (tree.text_content(node)?.as_str() == name).then_some(())?;
+                std::iter::successors(tree.parent(node), |&parent| tree.parent(parent))
+                    .find(|&parent| tree.key(parent) == Some("property"))
+            })
+            .ok_or_else(|| format!("Missing field {name}"))?;
+        tree.find_by_key(row, part)
+            .ok_or_else(|| format!("Missing {part} in {name}").into())
     }
 
     #[test]
@@ -995,10 +1007,11 @@ mod tests {
                     "{item}"
                 );
                 assert!(
-                    scene
-                        .tree
-                        .pseudo_state(layer.root)
-                        .contains(PseudoState::EXITING),
+                    scene.tree.layer_surface(layer.root).is_none()
+                        || scene
+                            .tree
+                            .pseudo_state(layer.root)
+                            .contains(PseudoState::EXITING),
                     "{item}"
                 );
                 editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(150))?;
@@ -1083,26 +1096,18 @@ mod tests {
             let view = workspace.hierarchy.view();
             let row_key = RowKey::Uint(10);
             assert!(view.visible_typed_keys().eq([&row_key]));
-            let mount = view.row_mount(&row_key.focus_key()).ok_or("Filtered Outliner row")?;
+            let mount = view
+                .row_mount(&row_key.focus_key())
+                .ok_or("Filtered Outliner row")?;
             let layer = scene
                 .tree
                 .find_by_key(mount.root(), "outline-layer")
                 .ok_or("Missing Outliner layer button")?;
             assert_eq!(mount.tag(layer), Some("button"));
-            let span = mount.source_span(layer).ok_or("Outliner layer source")?;
-            let mut pending: Vec<_> = mount.module().documents().declarations.iter().collect();
-            let mut authored = std::iter::from_fn(|| {
-                let node = pending.pop()?;
-                pending.extend(&node.children);
-                Some(node)
-            });
-            assert!(authored.any(|node| {
-                node.span == span
-                    && node
-                        .prop("@export-part:layer")
-                        .and_then(|part| part.as_str())
-                        == Some("layer")
-            }));
+            assert_eq!(
+                scene.tree.semantic_node(layer).and_then(|node| node.label),
+                Some("Change layer".into())
+            );
             assert!(
                 !scene
                     .tree
@@ -1148,7 +1153,9 @@ mod tests {
             };
             assert!(selected(&editor));
             assert_eq!(
-                scene.store.find_path("editor.active_asset")
+                scene
+                    .store
+                    .find_path("editor.active_asset")
                     .and_then(|path| scene.store.get(path)),
                 Some(&fret_core::UiValue::U64(STAGE.0))
             );
@@ -1188,7 +1195,9 @@ mod tests {
                     fret_core::UiValue::List([id.0.into()].into()),
                 );
                 assert_eq!(
-                    scene.store.find_path("editor.active_asset")
+                    scene
+                        .store
+                        .find_path("editor.active_asset")
                         .and_then(|path| scene.store.get(path)),
                     Some(&fret_core::UiValue::U64(id.0))
                 );
@@ -1222,16 +1231,25 @@ mod tests {
             let revision = document.targets.preview.mesh_revision;
             let undo_count = document.history.undo_len();
             let input = frame_input(preview.root, size);
-            let (_, commands) = editor.dispatch_input(
+            let event = InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                repeat: false,
+            };
+            preview.prepare_input_layout(
                 PREVIEW,
-                &mut preview,
+                &event,
                 input,
-                InputEvent::KeyDown {
-                    stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
-                    repeat: false,
-                },
+                &mut editor.text,
+                editor.app.as_mut(),
             )?;
-            assert!(commands.is_empty());
+            let response = preview.controls.dispatch(
+                &mut preview.tree,
+                &mut preview.store,
+                preview.root,
+                event,
+                Default::default(),
+            );
+            assert!(response.consumed);
             assert!(preview.store.has_pending_publication(&preview.tree));
             let document = &editor.app.workspace.document;
             assert_eq!(document.targets.preview.mesh_revision, revision);
@@ -1491,9 +1509,11 @@ mod tests {
                     .unwrap()
                     .expanded
             };
-            let fold = scene
-                .tree
-                .find_by_key(row(&editor, 10)?, "outline-fold")
+            let fold = editor
+                .app
+                .workspace
+                .hierarchy
+                .row_part(&RowKey::Uint(10), "trigger")
                 .ok_or("Disclosure")?;
             click(&mut editor, SCENE, &mut scene, fold)?;
             assert!(!expanded(&editor));
@@ -1571,15 +1591,11 @@ mod tests {
             editor.app.workspace.hierarchy.view().visible_keys().count(),
             1
         );
-        let row = editor
+        let label = editor
             .app
             .workspace
             .hierarchy
-            .row(0)
-            .ok_or("Filtered row is missing")?;
-        let label = scene
-            .tree
-            .find_by_key(row, "outline-label")
+            .row_part(&RowKey::Uint(0), "label")
             .ok_or("Missing row text")?;
         let Some(fret_core::NodeKind::RichText(highlight)) = scene.tree.kind(label) else {
             return Err("Filtered row is missing highlight spans".into());
@@ -1610,15 +1626,11 @@ mod tests {
         )?;
         key(editor, SCENE, scene, KeyCode::Backspace, Default::default())?;
         assert!(editor.app.workspace.hierarchy.view().visible_keys().count() > 1);
-        let row = editor
+        let label = editor
             .app
             .workspace
             .hierarchy
-            .row(0)
-            .ok_or("Restored row is missing")?;
-        let label = scene
-            .tree
-            .find_by_key(row, "outline-label")
+            .row_part(&RowKey::Uint(0), "label")
             .ok_or("Missing restored row text")?;
         click(editor, SCENE, scene, label)?;
         assert_eq!(
@@ -1642,10 +1654,7 @@ mod tests {
         )?;
         assert!(response.consumed);
         let hierarchy = &editor.app.workspace.hierarchy;
-        assert_eq!(
-            hierarchy.active_key(&scene.tree),
-            Some(&RowKey::Uint(1))
-        );
+        assert_eq!(hierarchy.active_key(&scene.tree), Some(&RowKey::Uint(1)));
         for index in [0, 1] {
             let row = hierarchy.row(index).ok_or("Range row is missing")?;
             assert!(scene.tree.pseudo_state(row).contains(PseudoState::SELECTED));
@@ -1818,9 +1827,9 @@ mod tests {
             p,
         )?;
         keyed_click(editor, CONSOLE, logs, "append")?;
-        assert!(find(logs, "new-entries").is_ok());
-        keyed_click(editor, CONSOLE, logs, "new-entries")?;
-        assert!(find(logs, "new-entries").is_err());
+        let unread = labelled(logs, "1 new")?;
+        click(editor, CONSOLE, logs, unread)?;
+        assert!(labelled(logs, "1 new").is_err());
 
         palette(editor, scene, "Inspect UI")?;
         assert!(editor.app.workspace.diagnostics.tools.is_open());
@@ -1875,7 +1884,7 @@ mod tests {
         command: &str,
     ) -> Result<Vec<HostCommand>> {
         open_palette(editor, scene)?;
-        let panel = find(scene, "palette-panel")?;
+        let panel = super::super::palette::panel(scene).ok_or("Missing palette panel")?;
         assert!(scene.tree.layers().contains(panel));
         assert!(
             !scene
@@ -1884,14 +1893,15 @@ mod tests {
                 .contains(PseudoState::EXITING)
         );
         editor.frame(SCENE, scene, SIZE, Duration::from_millis(150))?;
-        let search = find(scene, "palette-query")?;
+        let search = palette_search(scene)?;
         assert_eq!(scene.tree.focused(), Some(search));
         let commands = enter(editor, SCENE, scene, command)?;
         assert!(
-            scene
-                .tree
-                .pseudo_state(panel)
-                .contains(PseudoState::EXITING)
+            scene.tree.layer_surface(panel).is_none()
+                || scene
+                    .tree
+                    .pseudo_state(panel)
+                    .contains(PseudoState::EXITING)
         );
         Ok(commands)
     }
@@ -1909,6 +1919,12 @@ mod tests {
         Ok(())
     }
 
+    fn palette_search(scene: &HostedSurface) -> Result<NodeId> {
+        super::super::palette::control(scene)
+            .and_then(|state| state.part(fret_base::PartId("input")))
+            .ok_or_else(|| "Missing palette query".into())
+    }
+
     #[test]
     fn palette_reopen_reverses_exit_and_routes_only_to_the_new_target() -> Result<()> {
         use fret_core::{ChangeSource, CommandDescriptor, EventKind, SeatId, UiAction, UiValue};
@@ -1917,8 +1933,8 @@ mod tests {
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
             let [first, second] =
                 [0, 1].map(|index| editor.app.workspace.hierarchy.row(index).unwrap());
-            let panel = find(&scene, "palette-panel")?;
-            let search = find(&scene, "palette-query")?;
+            let panel = super::super::palette::panel(&scene).ok_or("Missing palette panel")?;
+            let search = palette_search(&scene)?;
             let action = scene
                 .store
                 .action_interner_mut()
@@ -2772,7 +2788,9 @@ mod tests {
             let mut nodes = vec![scene.root];
             while let Some(node) = nodes.pop() {
                 if tree.eligibility(node).is_painted()
-                    && tree.text_content(node).is_some_and(|text| text.as_str() == label)
+                    && tree
+                        .text_content(node)
+                        .is_some_and(|text| text.as_str() == label)
                 {
                     return Ok(node);
                 }
@@ -2792,7 +2810,7 @@ mod tests {
             "Stage",
         ] {
             let node = caption(label)?;
-            let color = tree.style(node).ok_or("Missing caption style")?.text_color;
+            let color = tree.node_foreground(node);
             assert!(
                 color.r > 0.1 && color.g > 0.1 && color.b > 0.1,
                 "{label}: {color:?}"

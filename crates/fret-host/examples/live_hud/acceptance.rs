@@ -24,7 +24,7 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::gpu::{Gpu, ShaderChange, adapter};
 use super::hud::{self, ATLAS, BLUEPRINT, FONT_FILES, Hud, Pad, SHADER, THEME};
-use super::{Live, Reload, Result};
+use super::{Live, Reload, Result, THEMED_HUD};
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     width: 768,
@@ -58,7 +58,8 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
         hud::atlas(&mut assets)?.0,
     )?;
     let now = Instant::now();
-    navigate(&mut hud, now)?;
+    let focus = navigate(&mut hud, now)?;
+    verify_amber_theme(&mut hud, focus, now)?;
     verify_inspector(&mut hud, now, |hud| hud.extract(SURFACE, now))?;
     println!("HUD gamepad navigation and DevTools acceptance passed without a window or GPU.");
     Ok(())
@@ -118,6 +119,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         .dependencies
         .iter()
         .map(|dep| dep.uri.as_str())
+        .filter(|&uri| uri != THEMED_HUD)
         .chain([SHADER, ATLAS, atlas_page.image.as_str()])
     {
         let destination = root.join(asset);
@@ -300,12 +302,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         .into());
     }
 
-    press_named(&mut live.hud, NamedKey::F2, now)?;
-    if live.hud.mounted_value("$accent")
-        != Some(&UiValue::Color(Color::from_srgb8(255, 223, 144, 255)))
-    {
-        return Err("F2 did not activate the amber theme".into());
-    }
+    verify_amber_theme(&mut live.hud, focus, now)?;
     output.draw(&mut live, now)?;
     let log = live.hud.node("log").ok_or("no HUD log")?;
     let note = live.hud.node("note").ok_or("no HUD note")?;
@@ -384,7 +381,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
             != Some(("Unsent crew note", 16))
         || live
             .hud
-            .mounted_value("crew_note")
+            .mounted_value(note, "crew_note")
             .and_then(UiValue::as_str)
             != Some("Crew note")
         || value(&live.hud, "hud.status").and_then(UiValue::as_str) != Some("Repair engaged")
@@ -434,6 +431,16 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     Ok(())
 }
 
+fn verify_amber_theme(hud: &mut Hud, focus: NodeId, now: Instant) -> Result<()> {
+    press_named(hud, NamedKey::F2, now)?;
+    if hud.tree.style(focus).map(|style| style.border_color)
+        != Some(Color::from_srgb8(255, 223, 144, 255))
+    {
+        return Err("F2 did not activate the amber theme".into());
+    }
+    Ok(())
+}
+
 fn verify_inspector(
     hud: &mut Hud,
     now: Instant,
@@ -462,9 +469,18 @@ fn verify_inspector(
 
     click_inspector(hud, "pick", now)?;
     let target = hud.node("pulse").ok_or("no Pulse skill to inspect")?;
-    click_at(hud, center(hud, target)?, None, now)?;
-    if hud.inspector().and_then(fret_devtools::DevTools::selected) != Some(target) {
-        return Err("DevTools did not pick Pulse".into());
+    let bounds = hud
+        .tree
+        .visual_bounds(target)
+        .ok_or("Pulse has no layout")?;
+    // The label is independently inspectable. Pick inside the button's top border.
+    let point = [bounds.x + bounds.width * 0.5, bounds.y + 1.0];
+    click_at(hud, point, None, now)?;
+    let picked = hud.inspector().and_then(fret_devtools::DevTools::selected);
+    if picked != Some(target) {
+        return Err(
+            format!("DevTools picked {picked:?} instead of Pulse {target:?} at {point:?}").into(),
+        );
     }
     frame(hud)?;
     let marks = hud

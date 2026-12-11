@@ -2,10 +2,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fret_base::BaseRuntime;
+use fret_base::{BaseRuntime, CONTROL_TAGS};
 use fret_core::input::KeyCode;
-use fret_core::layout::{LayoutPass, ViewportMetrics};
+use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list, extract_draw_list_with_overlay};
+use fret_core::semantics::SemanticsRole;
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, NodeKind, UiAction, UiTree,
@@ -14,7 +15,8 @@ use fret_data::asset::{
     AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
 };
 use fret_data::atlas::{AtlasPage, ResourceMap};
-use fret_data::patch::MountedBlueprint;
+use fret_data::patch::{MountOptions, MountedBlueprint};
+use fret_data::runtime::BundleMaterialBinding;
 use fret_data::{DataStore, UiBlueprint, UiValue};
 use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
 use fret_host::session::NativeKey;
@@ -23,7 +25,7 @@ use fret_render::{DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UiSurf
 #[path = "../../src/shell/devtools_skin.rs"]
 mod devtools_skin;
 
-use super::Result;
+use super::{HudAssets, Result, THEMED_HUD};
 
 pub(super) const BLUEPRINT: &str = "hud.fret";
 pub(super) const THEME: &str = "hud_theme.fret";
@@ -33,6 +35,7 @@ pub(super) const ATLAS: &str = "hud_assets/hud_atlas.json";
 pub(super) const FONT_FILES: [&str; 2] = ["hud_assets/hud.ttf", "hud_assets/hud.otf"];
 const COOLDOWN: Duration = Duration::from_secs(3);
 const PANEL_TEXTURE: NonZeroU32 = NonZeroU32::MIN;
+const AMBER_THEME: &str = "hud.amber_theme";
 
 #[derive(Clone, Copy)]
 pub(super) struct PanelSprite {
@@ -54,11 +57,11 @@ pub(super) struct Hud {
     paint_cache: PaintCache,
     pub list: DrawList,
     mounted: MountedBlueprint,
+    panel_sprite: PanelSprite,
     cooldown: Option<NodeId>,
     glow: Option<[f32; 3]>,
     fired_at: Option<Instant>,
     motion_time: Option<Instant>,
-    amber_theme: bool,
     controls: BaseRuntime,
     tools: DevTools,
     batches: Vec<BatchTrace>,
@@ -74,18 +77,27 @@ impl Hud {
     ) -> Result<Self> {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
+        set(&mut store, AMBER_THEME, false.into());
         write_sprite(&mut store, sprite);
-        let shader = store.path(&format!("$asset::{SHADER}"));
-        let _ = store.set(shader, UiValue::I64(i64::from(material.0)));
+        let shader = store.path("hud.cooldown_material");
+        let binding = BundleMaterialBinding::new(SHADER, shader, &[])?;
+        if material.0 != 0 {
+            let generation = store
+                .material_registry_mut()
+                .register(material, binding.layout().clone())?;
+            store.set_registered_material(shader, material, generation)?;
+        }
         set(&mut store, "hud.status", UiValue::Str("Ready".into()));
         let mut controls = BaseRuntime::default();
-        let mounted = controls.mount(
-            &mut tree,
-            &mut store,
-            blueprint,
-            "PlayerHud",
-            Default::default(),
-        )?;
+        let module = blueprint.compile(CONTROL_TAGS)?;
+        let mut mounted = MountOptions {
+            track_changes: true,
+            ..Default::default()
+        }
+        .with_materials(vec![binding])
+        .mount(&module, &mut tree, &mut store, "PlayerHud")?;
+        controls.attach(&mut tree, &mut store, &mounted)?;
+        controls.flush(&mut tree, &mut store, &mut mounted)?;
         let mut hud = Self {
             tree,
             store,
@@ -93,17 +105,18 @@ impl Hud {
             paint_cache: PaintCache::new(),
             list: DrawList::with_capacity(64, 256),
             mounted,
+            panel_sprite: sprite,
             cooldown: None,
             glow: None,
             fired_at: None,
             motion_time: None,
-            amber_theme: false,
             controls,
             tools: DevTools::default(),
             batches: Vec::new(),
             batches_changed: false,
         };
         hud.cooldown = hud.node("cooldown");
+        hud.project_panel_sprite()?;
         Ok(hud)
     }
 
@@ -119,12 +132,42 @@ impl Hud {
             blueprint,
         )?;
         self.cooldown = self.node("cooldown");
-        Ok(())
+        self.project_panel_sprite()
     }
 
-    pub fn set_sprite(&mut self, sprite: PanelSprite) {
+    pub fn set_sprite(&mut self, sprite: PanelSprite) -> Result<()> {
+        self.panel_sprite = sprite;
         write_sprite(&mut self.store, sprite);
         self.store.flush(&mut self.tree);
+        self.project_panel_sprite()
+    }
+
+    fn project_panel_sprite(&mut self) -> Result<()> {
+        if let Some(panel) = self.node("panel")
+            && matches!(
+                self.tree.kind(panel),
+                Some(NodeKind::Box | NodeKind::Sprite { .. })
+            )
+        {
+            // The atlas region is supplied by the live image provider.
+            let sprite = self.panel_sprite;
+            let mut semantics = self
+                .tree
+                .authored_semantics(panel)
+                .cloned()
+                .unwrap_or_default();
+            let mut node = self.tree.node_mut(panel)?;
+            node.set_kind(NodeKind::Sprite {
+                texture: TextureId(sprite.texture.get()),
+                uv: sprite.uv,
+                nine_slice: sprite.nine_slice,
+            })?;
+            if semantics.role == SemanticsRole::Auto {
+                semantics.role = SemanticsRole::Box;
+                node.set_semantics(Some(semantics))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_glow(&mut self, glow: Option<[f32; 3]>) {
@@ -188,7 +231,7 @@ impl Hud {
                 }
                 KeyCode::Function(2) => {
                     if !repeat {
-                        self.set_amber_theme(!self.amber_theme)?;
+                        self.toggle_theme()?;
                     }
                     return Ok((consumed, None));
                 }
@@ -266,11 +309,12 @@ impl Hud {
         Ok(forwarded)
     }
 
-    fn set_amber_theme(&mut self, enabled: bool) -> Result<()> {
-        let names = enabled.then(|| "amber".into());
-        self.mounted
-            .set_themes(&mut self.tree, &mut self.store, names)?;
-        self.amber_theme = enabled;
+    fn toggle_theme(&mut self) -> Result<()> {
+        let path = self.store.path(AMBER_THEME);
+        let enabled = self.store.get(path).and_then(UiValue::as_bool) == Some(true);
+        let _ = self.store.set(path, (!enabled).into());
+        self.controls
+            .flush(&mut self.tree, &mut self.store, &mut self.mounted)?;
         Ok(())
     }
 
@@ -417,11 +461,9 @@ impl Hud {
         self.tree.ime_query(self.mounted.root(), &mut self.text)
     }
 
-    pub fn mounted_value(&self, name: &str) -> Option<&UiValue> {
-        self.store.get(
-            self.mounted
-                .local_path(self.mounted.root_instance(), name)?,
-        )
+    pub fn mounted_value(&self, node: NodeId, name: &str) -> Option<&UiValue> {
+        self.mounted
+            .get_local(&self.store, self.mounted.instance(node)?, name)
     }
 
     fn layout(&mut self, surface: UiSurface) {
@@ -445,15 +487,19 @@ fn write_sprite(store: &mut DataStore, sprite: PanelSprite) {
     let insets = sprite.nine_slice.unwrap_or_default();
     set(
         store,
-        "hud.atlas",
-        UiValue::Texture(TextureId(sprite.texture.get())),
+        "hud.panel_uv",
+        UiValue::List([uv.u0, uv.v0, uv.u1, uv.v1].map(UiValue::from).into()),
     );
     set(
         store,
-        "hud.panel_uv",
-        UiValue::Vec4([uv.u0, uv.v0, uv.u1, uv.v1]),
+        "hud.panel_insets",
+        UiValue::List(
+            insets
+                .to_array()
+                .map(|px| UiValue::Length(Length::Px(px)))
+                .into(),
+        ),
     );
-    set(store, "hud.panel_insets", UiValue::Vec4(insets.to_array()));
 }
 
 #[cfg(test)]
@@ -476,8 +522,12 @@ fn panel_insets_keep_left_right_top_bottom_order() {
     );
     let path = store.find_path("hud.panel_insets").unwrap();
     assert_eq!(
-        store.get(path).and_then(UiValue::as_vec4),
-        Some([1.0, 2.0, 3.0, 4.0])
+        store.get(path).and_then(UiValue::as_list),
+        Some(
+            [1.0, 2.0, 3.0, 4.0]
+                .map(|px| UiValue::Length(Length::Px(px)))
+                .as_slice()
+        )
     );
 }
 
@@ -536,7 +586,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     hud.extract(surface, now)?;
     let status = hud.store.find_path("hud.status").unwrap();
     assert_eq!(hud.tree.style(panel).unwrap().opacity, 0.0);
-    assert_eq!(hud.mounted_value("finished"), Some(&false.into()));
+    assert_eq!(hud.mounted_value(panel, "finished"), Some(&false.into()));
     assert!(hud.needs_redraw());
     hud.extract(surface, now + Duration::from_millis(60))?;
     assert!((hud.tree.style(panel).unwrap().opacity - 0.5).abs() < 1e-6);
@@ -548,7 +598,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     let end = now + Duration::from_millis(120);
     hud.extract(surface, end)?;
     assert_eq!(hud.tree.style(panel).unwrap().opacity, 1.0);
-    assert_eq!(hud.mounted_value("finished"), Some(&true.into()));
+    assert_eq!(hud.mounted_value(panel, "finished"), Some(&true.into()));
     assert_eq!(
         hud.store.get(status).and_then(UiValue::as_str),
         Some("Repair engaged")
@@ -565,8 +615,8 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
 }
 
 pub(super) fn blueprint(assets: &mut impl AssetProvider) -> Result<UiBlueprint> {
-    let uri = AssetUri::new(BLUEPRINT)?;
-    let blueprint = match load_blueprint(assets, &uri)? {
+    let uri = AssetUri::new(THEMED_HUD)?;
+    let blueprint = match load_blueprint(&mut HudAssets(assets), &uri)? {
         LoadOutcome::Ready(blueprint) => blueprint,
         LoadOutcome::Pending { uris, .. } => {
             return Err(format!("pending HUD imports {uris:?}").into());

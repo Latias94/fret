@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
-use fret_base::{ReadingAnchor, SizeModel, VirtualAxis};
+use fret_base::{BaseRuntime, CollectionItem, ReadingAnchor, SizeModel, VirtualAxis};
 use fret_core::{
     DirtyFlags, InputEvent, InputResponse, Modifiers, NodeId, PointerButton, PointerId, UiTree,
     UiValue,
     input::PointerCapture,
-    layout::LayoutDirection,
+    layout::{LayoutDirection, Length, OverflowAnchor, Position, RootSizing},
     paint::{PaintOverlay, PaintOverlayContext},
 };
-use fret_data::DataStore;
+use fret_data::{
+    DataStore,
+    patch::{MountedBlueprint, VirtualRowPool},
+};
 use fret_grid::{Cell, Grid, GridItem, GridLayout, GridSection, GridSlot, RowKey};
 use fret_host::session::HostedSurface;
 use fret_render::{BorderWidths, Color, DrawList, QuadPaint, Rect};
 
-use super::{Result, set_value};
+use super::{Result, STUDIO_REGISTRY, package, set_value};
 
 const MIN_TILE: u32 = 64;
 const MAX_TILE: u32 = 160;
@@ -27,6 +30,10 @@ pub(super) struct AssetBrowser {
     inventory: Option<Arc<[UiValue]>>,
     scroll_request: Option<[f64; 2]>,
     marquee: Option<Marquee>,
+    listbox: NodeId,
+    pool: VirtualRowPool<RowKey>,
+    window_keys: Vec<RowKey>,
+    window_offset: Option<[f64; 2]>,
 }
 
 struct Marquee {
@@ -38,8 +45,15 @@ struct Marquee {
 }
 
 impl AssetBrowser {
-    pub fn new(view: NodeId) -> Result<Self> {
+    pub fn new(view: NodeId, listbox: NodeId, surface: NodeId) -> Result<Self> {
         let zoom = 96;
+        let source = include_str!("asset_tile.fret");
+        let module = package::compile(
+            "asset_tile.fret",
+            &[("asset_tile.fret", source)],
+            STUDIO_REGISTRY,
+        )?
+        .compile(fret_base::CONTROL_TAGS)?;
         Ok(Self {
             view,
             grid: Grid::new(layout(zoom))?,
@@ -48,6 +62,16 @@ impl AssetBrowser {
             inventory: None,
             scroll_request: None,
             marquee: None,
+            listbox,
+            pool: VirtualRowPool::new(
+                module,
+                "EditorAssetTile",
+                usize::MAX,
+                ["asset_key", "label", "kind"],
+            )
+            .with_presenting_surface(surface),
+            window_keys: Vec::new(),
+            window_offset: None,
         })
     }
 
@@ -127,6 +151,7 @@ impl AssetBrowser {
             self.grid.set_layout(layout(zoom))?;
             self.zoom = zoom;
             self.restore_anchor(anchor, &[]);
+            self.window_offset = None;
         }
         Ok(())
     }
@@ -135,40 +160,33 @@ impl AssetBrowser {
         self.grid.select_item(key, modifiers);
     }
 
-    pub fn merge_visible_selection(&mut self, store: &DataStore, keys: &[UiValue]) {
-        let Some(tiles) = store
-            .find_path("editor.grid_tiles")
-            .and_then(|path| store.get(path))
-            .and_then(UiValue::as_list)
-        else {
-            return;
-        };
+    pub fn merge_visible_selection(&mut self, keys: &[UiValue]) {
         let toggle = Modifiers {
             ctrl: true,
             ..Default::default()
         };
         // The listbox proposes selection only for its mounted window.
-        for key in tiles.iter().filter_map(asset_key) {
-            let requested = keys.iter().any(|value| value.as_u64() == Some(key));
-            let key = RowKey::Uint(key);
-            if self.grid.selected().contains(&key) != requested {
-                self.grid.select_item(&key, toggle);
+        for key in &self.window_keys {
+            let requested = keys.contains(&key.to_value());
+            if self.grid.selected().contains(key) != requested {
+                self.grid.select_item(key, toggle);
             }
         }
     }
 
     pub fn selection_value(&self) -> UiValue {
-        let mut keys: Vec<_> = self
-            .grid
-            .selected()
-            .iter()
-            .map(RowKey::to_value)
-            .collect();
+        let mut keys: Vec<_> = self.grid.selected().iter().map(RowKey::to_value).collect();
         keys.sort_unstable_by_key(UiValue::as_u64);
         UiValue::List(keys.into())
     }
 
-    pub fn sync(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
+    pub fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        controls: &mut BaseRuntime,
+        mount: &MountedBlueprint,
+    ) -> Result<()> {
         let Some(bounds) = tree.scroll_viewport_rect(self.view) else {
             return Ok(());
         };
@@ -193,6 +211,7 @@ impl AssetBrowser {
         let viewport = [bounds.width, bounds.height].map(f64::from);
         if replacement.is_some() || viewport != self.viewport {
             let anchor = self.scroll_anchor();
+            self.window_offset = None;
             if viewport != self.viewport {
                 self.grid.set_viewport(viewport)?;
                 self.viewport = viewport;
@@ -211,6 +230,10 @@ impl AssetBrowser {
                 tree.request_anim_frame(self.view);
             }
         }
+        self.pool.inherit_themes(tree, store, mount, self.view)?;
+        if self.window_offset == Some(self.grid.scroll_offset()) {
+            return Ok(());
+        }
         let plan = self.grid.plan(&[]);
         set_value(
             store,
@@ -218,38 +241,61 @@ impl AssetBrowser {
             UiValue::F64(plan.content_size[1]),
         );
         set_value(store, "editor.grid_zoom", i64::from(self.zoom).into());
-        let tiles = plan
-            .tiles
-            .into_iter()
-            .filter_map(|tile| {
-                let GridSlot::Item(key) = tile.slot else {
-                    return None;
-                };
-                let mut props = self.grid.item(&key)?.value.as_object()?.clone();
-                props.extend([
-                    (
-                        "x".into(),
-                        UiValue::F64(tile.rect.x + plan.scroll_offset[0] + GAP * 0.5),
-                    ),
-                    (
-                        "y".into(),
-                        UiValue::F64(tile.rect.y + plan.scroll_offset[1] + GAP * 0.5),
-                    ),
-                    (
-                        "width".into(),
-                        UiValue::F64((tile.rect.width - GAP).min(self.viewport[0] - GAP).max(0.0)),
-                    ),
-                    ("height".into(), UiValue::F64(tile.rect.height - GAP)),
-                    (
-                        "selected".into(),
-                        self.grid.selected().contains(&key).into(),
-                    ),
-                ]);
-                Some(UiValue::Object(Arc::new(props)))
-            })
-            .collect();
-        set_value(store, "editor.grid_selection", self.selection_value());
-        set_value(store, "editor.grid_tiles", UiValue::List(tiles));
+        let id = controls
+            .control(self.listbox)
+            .ok_or("Missing asset Listbox")?;
+        let mut items = Vec::new();
+        let mut fields = Vec::new();
+        let mut keys = Vec::new();
+        let mut rects = Vec::new();
+        for tile in plan.tiles {
+            let GridSlot::Item(key) = tile.slot else {
+                continue;
+            };
+            let Some(asset) = self.grid.item(&key).and_then(|item| item.value.as_object()) else {
+                continue;
+            };
+            let label = asset
+                .get("label")
+                .and_then(UiValue::as_str)
+                .unwrap_or("Untitled");
+            let kind = asset
+                .get("kind")
+                .and_then(UiValue::as_str)
+                .unwrap_or("Asset");
+            items.push(CollectionItem::new_typed(key.clone(), label));
+            fields.push([key.to_value(), label.into(), kind.into()]);
+            keys.push(key);
+            rects.push(tile.rect);
+        }
+        if !controls.set_collection_items_by_key(tree, id, items)
+            || !controls.reconcile_collection_window_by_key(
+                tree,
+                store,
+                id,
+                &mut self.pool,
+                fields.iter().map(<[_; 3]>::as_slice).enumerate(),
+            )?
+        {
+            return Err("Asset Listbox rejected its collection window".into());
+        }
+        let px = |value: f64| Length::Px(value as f32);
+        for (key, rect) in keys.iter().zip(rects) {
+            let row = self.pool.row_mount(key).ok_or("Missing asset tile")?.root();
+            tree.set_root_sizing(row, RootSizing::Intrinsic { max: None })?;
+            tree.node_mut(row)?.edit_style(|style| {
+                style.position = Position::Absolute;
+                style.inset.start = px(rect.x + plan.scroll_offset[0] + GAP * 0.5);
+                style.inset.top = px(rect.y + plan.scroll_offset[1] + GAP * 0.5);
+                style.w = None;
+                style.h = None;
+                style.width = px((rect.width - GAP).min(self.viewport[0] - GAP).max(0.0));
+                style.height = px(rect.height - GAP);
+                style.overflow_anchor = OverflowAnchor::None;
+            })?;
+        }
+        self.window_keys = keys;
+        self.window_offset = Some(plan.scroll_offset);
         Ok(())
     }
 
@@ -327,6 +373,11 @@ impl AssetBrowser {
                 let end = self.content_point(&ui.tree, bounds, point);
                 self.grid
                     .select_marquee(drag.content_start, end, drag.additive);
+                set_value(
+                    &mut ui.store,
+                    "editor.grid_selection",
+                    self.selection_value(),
+                );
                 ui.tree.mark_dirty(self.view, DirtyFlags::PAINT);
                 response.consumed = true;
             }
@@ -419,7 +470,8 @@ mod tests {
 
     #[test]
     fn asset_inventory_keeps_the_reading_key_or_its_nearest_old_neighbor() -> Result<()> {
-        let mut browser = AssetBrowser::new(NodeId::default())?;
+        let mut browser =
+            AssetBrowser::new(NodeId::default(), NodeId::default(), NodeId::default())?;
         browser.viewport = [99.0, 100.0];
         browser.grid.set_viewport(browser.viewport)?;
         browser.replace_inventory(&inventory(0..20), None)?;

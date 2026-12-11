@@ -322,7 +322,10 @@ impl WorkbenchInspector {
             && control.accepted_value() == &UiValue::Null
             && control.draft_phase() == Some(DraftPhase::Editing)
             && let Some(input) = control.part(NUMBER_INPUT)
-            && ui.tree.text_content(input).is_some_and(|text| !text.as_str().is_empty())
+            && ui
+                .tree
+                .text_content(input)
+                .is_some_and(|text| !text.as_str().is_empty())
         {
             ui.tree.node_mut(input)?.set_text("")?;
         }
@@ -549,8 +552,22 @@ impl WorkbenchInspector {
     }
 
     fn flush(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        ui.controls
-            .flush(&mut ui.tree, &mut ui.store, &mut self.mount)?;
+        ui.controls.flush_with_mount_deltas(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut self.mount,
+            |tree, store, mount, delta| {
+                for &node in delta.spawned.iter().chain(&delta.props_changed) {
+                    if mount.tag(node) == Some("text_input") {
+                        let hint = mount.active_prop(store, node, "placeholder");
+                        let _ = tree.set_text_placeholder(
+                            node,
+                            hint.as_ref().and_then(UiValue::as_str).map(Into::into),
+                        );
+                    }
+                }
+            },
+        )?;
         self.retire_closed_color(&mut ui.tree, &mut ui.store);
         Ok(())
     }
@@ -1130,27 +1147,49 @@ mod tests {
                 );
                 let commit = ui.tree.pending_actions().iter()
                     .find(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, path: candidate, .. } if *candidate == path))
-                    .expect("an admitted projected write").clone();
+                    .cloned();
                 if invalid_publication {
-                    let mut rows = ui
-                        .store
-                        .get(inspector.parts.rows)
-                        .and_then(UiValue::as_list)
-                        .unwrap()
-                        .to_vec();
-                    rows.push(rows[0].clone());
-                    assert!(
-                        ui.store
-                            .set(inspector.parts.rows, UiValue::List(rows.into()))
-                    );
-                    assert!(inspector.drain_actions(&mut ui, &mut document).is_err());
+                    assert!(commit.is_some());
+                    let module = fret_data::parse_blueprint(
+                        r#"
+@fret(1)
+extern readonly items: List<Int>
+export component Bounded() {
+    col {
+        for group in [0] key group {
+            for item in items key item @bounded(max: 1) {
+                text(f"{item}")
+            }
+        }
+    }
+}
+"#,
+                    )?
+                    .compile(fret_base::CONTROL_TAGS)?;
+                    let items = ui.store.path("items");
+                    assert!(ui.store.set(items, UiValue::List([1.into()].into())));
+                    let mut bounded =
+                        module.mount(&mut ui.tree, &mut ui.store, "Bounded", Default::default())?;
+                    ui.store
+                        .enable_ingress()
+                        .submit(items, UiValue::List([1.into(), 2.into()].into()));
+                    let error = ui
+                        .publish_with_mount_deltas(
+                            &mut text,
+                            [&mut inspector.mount, &mut bounded],
+                            |_, _, _, _| {},
+                        )
+                        .unwrap_err();
+                    assert!(error.to_string().contains("loop exceeds"), "{error}");
                     assert_eq!(values(&document), [10.0, 30.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else if external_change {
+                    assert!(commit.is_none(), "A superseded scrub emitted a commit");
                     assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
                     assert_eq!(values(&document), [10.0, 40.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else {
+                    let commit = commit.expect("admitted projected write");
                     assert!(settle_scrub(
                         &mut inspector,
                         &mut ui,

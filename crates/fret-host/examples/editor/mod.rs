@@ -147,7 +147,6 @@ impl Workspace {
         if let Some(event) = event {
             self.inspector.route_input(ui, event, response)?;
         }
-        self.sync_outliner_selection(ui)?;
         let published = ui.take_published_actions();
         for item in &published {
             self.diagnostics.record_action(&ui.store, &item.action);
@@ -159,6 +158,7 @@ impl Workspace {
         for action in actions {
             self.scene_action(ui, action, clipboard, &mut commands)?;
         }
+        self.sync_outliner_selection(ui)?;
         self.update_history_label(ui);
         if self.scene_dirty
             && !commands
@@ -209,7 +209,9 @@ impl Workspace {
         }
         let action = match action {
             action @ UiAction::SetPath { .. } => {
-                if let Some(path) = route_editor_binding(ui, action) {
+                if let Some(path) =
+                    route_editor_binding(ui, action, Some(self.hierarchy.controls()))
+                {
                     self.hierarchy.set_query(ui, path)?;
                     if Some(path) == ui.store.find_path("editor.palette_query") {
                         palette::refresh(ui);
@@ -237,6 +239,7 @@ impl Workspace {
         else {
             return Ok(());
         };
+        let outliner_key = || RowKey::from_focus_key(payload.as_ref()?.as_str()?);
         match ui.store.action_interner().resolve(action) {
             Some("editor.outliner_commit") => {
                 if let Some(fields) = payload.as_ref().and_then(UiValue::as_object)
@@ -264,7 +267,7 @@ impl Workspace {
                     .unwrap_or_default(),
             )?,
             Some("editor.outliner_eye") => {
-                if let Some(index) = payload.as_ref().and_then(UiValue::as_u64).and_then(|id| usize::try_from(id).ok())
+                if let Some(index) = outliner_key().as_ref().and_then(lists::object_index)
                     && self.document.toggle_visibility(index)?
                 {
                     self.refresh_inspector(ui)?;
@@ -272,12 +275,12 @@ impl Workspace {
                 }
             }
             Some("editor.outliner_lock") => {
-                if let Some(key) = payload.as_ref().and_then(RowKey::from_value) {
+                if let Some(key) = outliner_key() {
                     self.hierarchy.toggle_lock(&key);
                 }
             }
             Some("editor.outliner_layer") => {
-                if let Some(key) = payload.as_ref().and_then(RowKey::from_value) {
+                if let Some(key) = outliner_key() {
                     let layer = self.hierarchy.next_layer(key);
                     set_label(
                         &mut ui.store,
@@ -335,8 +338,9 @@ impl Workspace {
                         .and_then(fret_base::Collection::highlighted_row_key)
                     {
                         self.assets.select(key, ui.tree.input_modifiers());
+                        set_value(&mut ui.store, "editor.active_asset", key.to_value());
                     } else {
-                        self.assets.merge_visible_selection(&ui.store, keys);
+                        self.assets.merge_visible_selection(keys);
                     }
                     let canonical = self.assets.selection_value();
                     let path = ui.store.path("editor.grid_selection");
@@ -653,13 +657,8 @@ impl Editor {
             &document.targets.objects,
         )?;
         let fields = find(&primary, "inspector_fields")?;
-        let inspector = WorkbenchInspector::new(
-            &mut primary,
-            fields,
-            inspector,
-            &document,
-            &selected,
-        )?;
+        let inspector =
+            WorkbenchInspector::new(&mut primary, fields, inspector, &document, &selected)?;
         let studio = Studio::new(&mut primary, &document, command_icons)?;
         palette::register(&mut primary);
         let diagnostics = Diagnostics::new(find(&primary, "devtools_mount")?)?;
@@ -667,7 +666,11 @@ impl Editor {
             find(&primary, "curve-plot")?,
             find(&primary, "gradient-ramp")?,
         );
-        let assets = AssetBrowser::new(find(&primary, "assets-scroll")?)?;
+        let assets = AssetBrowser::new(
+            find(&primary, "assets-scroll")?,
+            find(&primary, "assets-listbox")?,
+            primary.root,
+        )?;
         primary.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
         primary.layout(screen(SIZE), text);
         let workspace = Workspace {
@@ -692,12 +695,17 @@ impl Editor {
         };
 
         let mut store = DataStore::new();
+        Console::seed(&mut store);
         set_label(&mut store, "editor.log_count", "100000 entries");
         set_label(&mut store, "editor.row_mode", "Uniform rows");
         set_label(&mut store, "editor.window_action", "Float Pane");
         let (mut console_ui, console_mount) =
             mount_surface(blueprint.clone(), "EditorConsole", store, text)?;
-        let console = Console::new(&console_ui, &console_mount, find(&console_ui, "console_list")?)?;
+        let console = Console::new(
+            &console_ui,
+            &console_mount,
+            find(&console_ui, "console_list")?,
+        )?;
         console_ui.layout(screen(SIZE), text);
         let (preview, mut preview_ui) = Preview::new(
             blueprint,
@@ -761,7 +769,7 @@ impl Editor {
                 Some("editor.row_mode") => self.console.toggle_mode(ui),
                 Some("editor.clear_log") => self.console.clear(ui),
                 _ => {
-                    route_editor_binding(ui, action);
+                    route_editor_binding(ui, action, None);
                 }
             }
         }
@@ -783,9 +791,7 @@ impl Editor {
             ui.layout_with_app(SCENE, input, text, self);
         }
         let elapsed = Duration::from_secs_f32(input.delta_seconds.max(0.0));
-        self.workspace
-            .hierarchy
-            .prepare(ui, &self.workspace.document.targets.objects, elapsed)?;
+        self.workspace.hierarchy.prepare(ui, elapsed)?;
         Ok(())
     }
 
@@ -970,14 +976,21 @@ impl HostApp for Editor {
                     inspector,
                     diagnostics,
                     assets,
+                    document,
                     ..
                 } = &mut self.workspace;
-                report(assets.sync(runtime.frame.tree, runtime.frame.store));
+                report(assets.sync(
+                    runtime.frame.tree,
+                    runtime.frame.store,
+                    runtime.controls,
+                    mount,
+                ));
                 inspector.capture_color_text_commits(runtime.frame.tree, runtime.frame.store);
                 runtime.flush_with_controller_mount(
                     [&mut *mount, inspector.skin_mount()],
                     hierarchy.controller_mount(),
                 )?;
+                report(hierarchy.project(runtime.frame.tree, &document.targets.objects));
                 inspector.retire_closed_color(runtime.frame.tree, runtime.frame.store);
                 report(diagnostics.sync(
                     runtime.frame.tree,
@@ -1395,7 +1408,11 @@ fn report<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Option<
     result.map_err(|error| eprintln!("editor: {error}")).ok()
 }
 
-fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret_data::PathId> {
+fn route_editor_binding(
+    ui: &mut HostedSurface,
+    action: UiAction,
+    extra_controls: Option<&mut fret_base::BaseRuntime>,
+) -> Option<fret_data::PathId> {
     let UiAction::SetPath {
         path,
         phase: EditPhase::Commit,
@@ -1413,19 +1430,23 @@ fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret
         }
     };
     let _ = ui.store.set(path, value.clone());
-    if let Some(key) = ui.controls.edit_key_for_action(&action)
-        && let Some(revision) = ui.store.revision(path)
+    if let Some(revision) = ui.store.revision(path)
         && ui.store.public_value(path) == Some(&value)
     {
-        ui.controls.acknowledge_write(
-            &mut ui.tree,
-            &mut ui.store,
-            key,
-            fret_base::WriteOutcome::Accepted {
-                canonical: value,
-                revision,
-            },
-        );
+        for controls in std::iter::once(&mut ui.controls).chain(extra_controls) {
+            if let Some(key) = controls.edit_key_for_action(&action) {
+                controls.acknowledge_write(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    key,
+                    fret_base::WriteOutcome::Accepted {
+                        canonical: value,
+                        revision,
+                    },
+                );
+                break;
+            }
+        }
     }
     Some(path)
 }
@@ -1474,7 +1495,10 @@ fn load_editor_sources() -> Result<EditorSources> {
         )?,
         preview: package::compile(
             "preview_inspector.fret",
-            &[("preview_inspector.fret", include_str!("preview_inspector.fret"))],
+            &[(
+                "preview_inspector.fret",
+                include_str!("preview_inspector.fret"),
+            )],
             EDITOR_REGISTRIES,
         )?,
     })
@@ -1560,7 +1584,12 @@ fn output_color(mount: &MountedBlueprint, name: &str) -> Result<Color> {
     if alpha == 0.0 {
         Ok(Color::TRANSPARENT)
     } else {
-        Ok(Color::from_linear(red / alpha, green / alpha, blue / alpha, alpha))
+        Ok(Color::from_linear(
+            red / alpha,
+            green / alpha,
+            blue / alpha,
+            alpha,
+        ))
     }
 }
 

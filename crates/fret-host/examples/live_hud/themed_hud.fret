@@ -1,0 +1,12 @@
+@fret(1)
+import { PlayerHud as HudContent } from "./hud.fret"
+
+import { HudTokens, amber } from "./hud_theme.fret"
+
+extern readonly use_amber: Bool = "hud.amber_theme"
+
+export component PlayerHud() {
+    stack(w: 100vw, h: 100vh) @theme(apply: use_amber ? amber : HudTokens) {
+        HudContent &hud()
+    }
+}

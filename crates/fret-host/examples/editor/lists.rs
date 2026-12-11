@@ -104,7 +104,8 @@ impl Hierarchy {
         let model = TreeModel::new(objects.iter().map(|object| {
             let slot = object.id % GROUP_SIZE;
             let mut row = TreeRow::new_typed(RowKey::Uint(object.id as u64), object.name.as_str());
-            row.parent = PARENTS[slot].map(|parent| RowKey::Uint((object.id - slot + parent) as u64));
+            row.parent =
+                PARENTS[slot].map(|parent| RowKey::Uint((object.id - slot + parent) as u64));
             row.expanded = PARENTS.contains(&Some(slot));
             row
         }));
@@ -144,6 +145,13 @@ impl Hierarchy {
     #[cfg(test)]
     pub fn row(&self, key: usize) -> Option<NodeId> {
         self.view().row_node_by_key(&RowKey::Uint(key as u64))
+    }
+
+    pub fn row_part(&self, key: &RowKey, name: &str) -> Option<NodeId> {
+        let mount = self.view().row_mount(&key.focus_key())?;
+        mount
+            .live_nodes()
+            .find(|&node| mount.part(node) == Some(name))
     }
 
     fn replace_rows(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
@@ -188,29 +196,31 @@ impl Hierarchy {
         (&mut self.mount, &mut self.base)
     }
 
-    pub fn prepare(
-        &mut self,
-        ui: &mut HostedSurface,
-        objects: &[SceneObject],
-        elapsed: Duration,
-    ) -> Result<()> {
+    pub fn controls(&mut self) -> &mut BaseRuntime {
+        &mut self.base
+    }
+
+    pub fn prepare(&mut self, ui: &mut HostedSurface, elapsed: Duration) -> Result<()> {
         self.tick += 1;
         self.base
             .advance(&mut ui.tree, &mut ui.store, self.tick, elapsed);
-        self.sync(ui, objects)
+        self.sync(ui)
     }
 
-    pub fn sync(&mut self, ui: &mut HostedSurface, objects: &[SceneObject]) -> Result<()> {
+    fn sync(&mut self, ui: &mut HostedSurface) -> Result<()> {
         let geometry = (
             ui.tree.scroll_viewport_rect(self.panel),
             ui.tree.scroll_offset(self.panel),
         );
-        if self.view_geometry != Some(geometry) {
+        let revealing = ui.tree.focused_seats().any(|(seat, node)| {
+            node == self.outline && self.view().pending_focus_row_key(seat).is_some()
+        });
+        if self.view_geometry != Some(geometry) || revealing {
             self.base
                 .refresh_tree_view(&mut ui.tree, &mut ui.store, self.control)?;
             self.view_geometry = Some(geometry);
         }
-        self.project(&mut ui.tree, objects)
+        Ok(())
     }
 
     pub fn before_input(&mut self, ui: &mut HostedSurface, event: &InputEvent) {
@@ -242,11 +252,15 @@ impl Hierarchy {
         let InputEvent::KeyDown { stroke, .. } = event else {
             return;
         };
-        // TreeView submits Shift+Up/Down selection when its focus request resolves.
+        // TreeView submits range selection when its focus request resolves.
         let extends_range = stroke.modifiers.shift
             && matches!(
                 stroke.key,
                 KeyCode::Arrow(NavDirection::Up | NavDirection::Down)
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
             );
         if !stroke.modifiers.alt
             && !stroke.modifiers.shortcut()
@@ -495,22 +509,16 @@ impl Hierarchy {
         *layer + 1
     }
 
-    fn project(
-        &mut self,
-        tree: &mut UiTree,
-        objects: &[SceneObject],
-    ) -> Result<()> {
+    pub fn project(&mut self, tree: &mut UiTree, objects: &[SceneObject]) -> Result<()> {
         let ink = output_color(&self.mount, "match_color")?;
         self.paint.color = output_color(&self.mount, "guide_color")?;
         self.paint.rtl = tree
             .style(self.outline)
             .is_some_and(|style| style.direction == LayoutDirection::Rtl);
         self.paint.rows.clear();
-        let _ = self.base.set_tree_view_locked_rows(
-            tree,
-            self.control,
-            self.locks.iter().cloned(),
-        );
+        let _ = self
+            .base
+            .set_tree_view_locked_rows(tree, self.control, self.locks.iter().cloned());
         let view = self.base.tree_view(self.control).expect("mounted Outliner");
         for (address, item) in view.mounted_rows() {
             let Some(key) = view.row_typed_key(item) else {
@@ -541,7 +549,7 @@ impl Hierarchy {
                     tree.set_pseudo_state(button, PseudoState::CHECKED, checked);
                 }
             }
-            if let Some(node) = tree.find_by_key(item, "outline-label") {
+            if let Some(node) = self.row_part(key, "label") {
                 let editing = tree.state_attr(item, "data-editing") == Some("true");
                 tree.set_control_hidden(node, editing);
                 if let Some(matched) = info.matched {
@@ -564,8 +572,6 @@ impl Hierarchy {
                         tree.node_mut(node)?
                             .set_kind(NodeKind::RichText(Arc::new(rich)))?;
                     }
-                } else if matches!(tree.kind(node), Some(NodeKind::RichText(_))) {
-                    tree.node_mut(node)?.set_text(info.row.label.as_str())?;
                 }
             }
         }
@@ -686,9 +692,7 @@ impl TreeModel {
     }
 
     fn children(&self, parent: Option<&RowKey>) -> Option<&[RowKey]> {
-        self.children
-            .get(&parent.cloned())
-            .map(Vec::as_slice)
+        self.children.get(&parent.cloned()).map(Vec::as_slice)
     }
 
     fn set_label(&mut self, key: &RowKey, label: &str) -> bool {
@@ -914,7 +918,10 @@ mod tests {
             model.children(Some(&"destination".into())),
             Some(["existing".into(), "a".into(), "b".into()].as_slice())
         );
-        assert_eq!(model.row(&"a-child".into()).unwrap().parent, Some("a".into()));
+        assert_eq!(
+            model.row(&"a-child".into()).unwrap().parent,
+            Some("a".into())
+        );
         assert!(
             model
                 .plan_reparent(&sources, &"existing".into(), DropZone::After, &locks)

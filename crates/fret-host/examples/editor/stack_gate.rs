@@ -95,7 +95,12 @@ fn check_max_depth() -> Result<()> {
     };
     let mut text = editor_fonts(false);
     let mut admitted = |depth| {
-        mount_surface(parse_blueprint(&source(depth))?, "Main", DataStore::new(), &mut text)
+        mount_surface(
+            parse_blueprint(&source(depth))?,
+            "Main",
+            DataStore::new(),
+            &mut text,
+        )
     };
     let (mut low, mut high) = (1, 128);
     while high - low > 1 {

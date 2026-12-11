@@ -12,8 +12,8 @@ use fret_core::input::{DropTarget, DropZone, ShortcutPlatform};
 use fret_core::semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    ActionId, CommandAvailability, CommandContext, CommandDescriptor, InputResponse, NodeId, SeatId,
-    UiAction, UiTree, UiValue,
+    ActionId, CommandAvailability, CommandContext, CommandDescriptor, InputResponse, NodeId,
+    SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
     DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
@@ -66,55 +66,32 @@ const FLOAT: Command = Command::new(
     "",
     "panel_right.svg",
 );
-const UNDO: Command = Command::new(
-    "editor.undo",
-    "Undo",
-    "Primary+Z",
-    "undo.svg",
-);
-const REDO: Command = Command::new(
-    "editor.redo",
-    "Redo",
-    "Primary+Shift+Z",
-    "redo.svg",
-);
-const CONSOLE: Command = Command::new(
-    "editor.show_console",
-    "Log Console",
-    "",
-    "terminal.svg",
-);
-const RESET_CAMERA: Command = Command::new(
-    "editor.reset_camera",
-    "Reset camera",
-    "",
-    "rotate_ccw.svg",
-);
+const UNDO: Command = Command::new("editor.undo", "Undo", "Primary+Z", "undo.svg");
+const REDO: Command = Command::new("editor.redo", "Redo", "Primary+Shift+Z", "redo.svg");
+const CONSOLE: Command = Command::new("editor.show_console", "Log Console", "", "terminal.svg");
+const RESET_CAMERA: Command =
+    Command::new("editor.reset_camera", "Reset camera", "", "rotate_ccw.svg");
 const INSPECT: Command = Command::new("editor.visual_inspector", "Inspect UI", "", "inspect.svg");
 const HELP: Command = Command::new("editor.help", "Editor controls", "", "");
 const RENAME: Command = Command::new("editor.rename", "Rename", "F2", "edit.svg");
-const DELETE: Command = Command::new(
-    "editor.delete",
-    "Delete",
-    "Delete",
-    "trash.svg",
-);
-const COPY_ASSET: Command = Command::new(
-    "editor.copy_asset",
-    "Copy asset name",
-    "",
-    "copy.svg",
-);
-const COPY_FIELD: Command = Command::new(
-    "editor.copy_field",
-    "Copy property name",
-    "",
-    "copy.svg",
-);
+const DELETE: Command = Command::new("editor.delete", "Delete", "Delete", "trash.svg");
+const COPY_ASSET: Command = Command::new("editor.copy_asset", "Copy asset name", "", "copy.svg");
+const COPY_FIELD: Command = Command::new("editor.copy_field", "Copy property name", "", "copy.svg");
 const SNAP: Command = Command::new("editor.toggle_snap", "Snap orbit to 15°", "", "");
 const COMMANDS: [Command; 13] = [
-    SAVE, FLOAT, UNDO, REDO, CONSOLE, RESET_CAMERA, INSPECT, HELP, RENAME, DELETE, COPY_ASSET,
-    COPY_FIELD, SNAP,
+    SAVE,
+    FLOAT,
+    UNDO,
+    REDO,
+    CONSOLE,
+    RESET_CAMERA,
+    INSPECT,
+    HELP,
+    RENAME,
+    DELETE,
+    COPY_ASSET,
+    COPY_FIELD,
+    SNAP,
 ];
 const TOOLBAR_COMMANDS: [(Command, &str); 4] = [
     (UNDO, "editor.undo_disabled"),
@@ -138,7 +115,14 @@ impl Command {
         }
     }
 
-    fn fields(self, id: ActionId, disabled: bool, checked: Option<bool>, primary: &str, icons: &CommandIcons) -> [(&'static str, UiValue); 6] {
+    fn fields(
+        self,
+        id: ActionId,
+        disabled: bool,
+        checked: Option<bool>,
+        primary: &str,
+        icons: &CommandIcons,
+    ) -> [(&'static str, UiValue); 6] {
         [
             ("id", u64::from(id.0).into()),
             ("label", self.label.into()),
@@ -148,7 +132,13 @@ impl Command {
             ),
             ("disabled", UiValue::Bool(disabled)),
             ("checked", checked.map_or(UiValue::Null, UiValue::Bool)),
-            ("icon", icons.get(self.icon).copied().map_or(UiValue::Null, UiValue::U64)),
+            (
+                "icon",
+                icons
+                    .get(self.icon)
+                    .copied()
+                    .map_or(UiValue::Null, UiValue::U64),
+            ),
         ]
     }
 }
@@ -167,7 +157,9 @@ impl Studio {
             .filter_map(|id| {
                 let path = bundle.string(bundle.asset(id)?.path_id)?;
                 let filename = path.rsplit('/').next()?;
-                COMMANDS.iter().find(|command| command.icon == filename)
+                COMMANDS
+                    .iter()
+                    .find(|command| command.icon == filename)
                     .map(|command| (command.icon, u64::from(id)))
             })
             .collect();
@@ -298,20 +290,26 @@ impl Studio {
                     .capture_command_context(ui.root, SeatId::PRIMARY, None)
                     .map(Arc::new)
             });
-        let menus = menu_bar(&ui.store, &self.icons, snap, ui.tree.shortcut_platform(), |command| {
-            let Some(action) = action_id(ui, command.name) else {
-                return CommandAvailability::Hidden;
-            };
-            let Some(context) = opening.as_deref() else {
-                return CommandAvailability::Disabled { reason: None };
-            };
-            if let Some(panel) = panel {
-                ui.tree
-                    .evaluate_overlay_command(panel, action, context, None)
-            } else {
-                ui.tree.evaluate_command(action, context, None)
-            }
-        });
+        let menus = menu_bar(
+            &ui.store,
+            &self.icons,
+            snap,
+            ui.tree.shortcut_platform(),
+            |command| {
+                let Some(action) = action_id(ui, command.name) else {
+                    return CommandAvailability::Hidden;
+                };
+                let Some(context) = opening.as_deref() else {
+                    return CommandAvailability::Disabled { reason: None };
+                };
+                if let Some(panel) = panel {
+                    ui.tree
+                        .evaluate_overlay_command(panel, action, context, None)
+                } else {
+                    ui.tree.evaluate_command(action, context, None)
+                }
+            },
+        );
         set_value(&mut ui.store, "editor.menus", menus);
     }
 
@@ -359,17 +357,23 @@ impl Studio {
                         continue;
                     }
                     if !items.is_empty() {
-                        items.push(menu_entry([
-                            ("id", (u64::MAX - items.len() as u64).into()),
-                            ("label", "".into()),
-                            ("shortcut", UiValue::Null),
-                            ("disabled", false.into()),
-                            ("checked", UiValue::Null),
-                            ("icon", UiValue::Null),
-                        ], true));
+                        items.push(menu_entry(
+                            [
+                                ("id", (u64::MAX - items.len() as u64).into()),
+                                ("label", "".into()),
+                                ("shortcut", UiValue::Null),
+                                ("disabled", false.into()),
+                                ("checked", UiValue::Null),
+                                ("icon", UiValue::Null),
+                            ],
+                            true,
+                        ));
                     }
                     let enabled = availability == CommandAvailability::Enabled;
-                    items.push(menu_entry(command.fields(action, !enabled, None, primary, &self.icons), false));
+                    items.push(menu_entry(
+                        command.fields(action, !enabled, None, primary, &self.icons),
+                        false,
+                    ));
                 }
                 if !ui
                     .tree
@@ -510,7 +514,10 @@ fn menu_bar(
                         (available != CommandAvailability::Hidden).then(|| {
                             menu_entry(
                                 command.fields(
-                                    store.action_interner().lookup(command.name).expect("registered command"),
+                                    store
+                                        .action_interner()
+                                        .lookup(command.name)
+                                        .expect("registered command"),
                                     available != CommandAvailability::Enabled,
                                     (command.name == SNAP.name).then_some(snap),
                                     primary,
@@ -526,10 +533,18 @@ fn menu_bar(
     )
 }
 
-fn toolbar_rows(store: &DataStore, icons: &CommandIcons, platform: ShortcutPlatform, mut disabled: impl FnMut(Command) -> bool) -> UiValue {
+fn toolbar_rows(
+    store: &DataStore,
+    icons: &CommandIcons,
+    platform: ShortcutPlatform,
+    mut disabled: impl FnMut(Command) -> bool,
+) -> UiValue {
     let primary = primary_shortcut_label(platform);
     list(TOOLBAR_COMMANDS.map(|(command, _)| {
-        let id = store.action_interner().lookup(command.name).expect("registered command");
+        let id = store
+            .action_interner()
+            .lookup(command.name)
+            .expect("registered command");
         record(command.fields(id, disabled(command), None, primary, icons))
     }))
 }
@@ -554,13 +569,20 @@ const ASSET_FOLDERS: [&str; 6] = ["all", "Mesh", "Texture", "Material", "Layout"
 
 fn set_asset_folder(store: &mut DataStore, name: &str) {
     let mut path = vec![record([("id", 0_u64.into()), ("label", "Project".into())])];
-    if let Some(index) = ASSET_FOLDERS.iter().position(|folder| *folder == name).filter(|index| *index != 0) {
-        path.push(record([("id", (index as u64).into()), ("label", name.into())]));
+    if let Some(index) = ASSET_FOLDERS
+        .iter()
+        .position(|folder| *folder == name)
+        .filter(|index| *index != 0)
+    {
+        path.push(record([
+            ("id", (index as u64).into()),
+            ("label", name.into()),
+        ]));
     }
     set_value(store, "editor.asset_path", list(path));
     set_value(
         store,
-            "editor.asset_inventory",
+        "editor.asset_inventory",
         list(
             project_assets()
                 .filter(|asset| name == "all" || name == asset.asset_type)

@@ -184,8 +184,14 @@ component InspectorNumber<T>(
     }
 }
 
-component ToggleField(inout! value: Bool?, label: String, read_only: Bool, mixed: Bool) {
-    checkbox(key: "boolean-field", value <=> value, disabled: read_only) {
+component ToggleField(
+    inout! value: Bool?,
+    row_id: String,
+    label: String,
+    read_only: Bool,
+    mixed: Bool,
+) {
+    checkbox(key: "boolean-field", inspector_row: row_id, value <=> value, disabled: read_only) {
         row(
             w: $Density.density.input,
             h: $Density.density.input,
@@ -212,7 +218,13 @@ component VectorRow(path: String, label: String, size: Int, caps: NumericCaps, s
                     target <=> rows[index].number_value,
                     row_id: axis.id,
                     title: f"{label} {axis.label}",
-                    axis: match axis.label { "X" => .X, "Y" => .Y, "Z" => .Z, "W" => .W, _ => .None },
+                    axis: match axis.label {
+                        "X" => .X,
+                        "Y" => .Y,
+                        "Z" => .Z,
+                        "W" => .W,
+                        _ => .None,
+                    },
                     caps: caps,
                     mixed: axis.state == "mixed",
                     read_only: axis.read_only ?? false,
@@ -349,6 +361,7 @@ export component PropertyInspector() {
                                         } else if item.kind == "bool" {
                                             ToggleField(
                                                 value <=> rows[index].bool_value,
+                                                row_id: item.id,
                                                 label: item.label,
                                                 read_only: locked || absent,
                                                 mixed: mixed,

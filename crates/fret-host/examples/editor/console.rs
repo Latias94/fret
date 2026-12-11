@@ -33,11 +33,11 @@ pub(super) struct Console {
 }
 
 impl Console {
-    pub fn new(
-        ui: &HostedSurface,
-        mount: &MountedBlueprint,
-        content: NodeId,
-    ) -> Result<Self> {
+    pub fn seed(store: &mut DataStore) {
+        set_value(store, NEW_COUNT_PATH, 0_i64.into());
+    }
+
+    pub fn new(ui: &HostedSurface, mount: &MountedBlueprint, content: NodeId) -> Result<Self> {
         let Some(panel) = successors(ui.tree.parent(content), |&node| ui.tree.parent(node))
             .find(|&parent| mount.is_host_container(content) && ui.tree.scroll_axes(parent)[1])
         else {
@@ -55,8 +55,12 @@ impl Console {
             offset: axis.total_size(),
             axis,
             pool: VirtualRowPool::new(
-                package::compile("console_row.fret", &[("console_row.fret", ROW_SOURCE)], STUDIO_REGISTRY)?
-                    .compile(fret_base::CONTROL_TAGS)?,
+                package::compile(
+                    "console_row.fret",
+                    &[("console_row.fret", ROW_SOURCE)],
+                    STUDIO_REGISTRY,
+                )?
+                .compile(fret_base::CONTROL_TAGS)?,
                 "ConsolePoolRow",
                 ROW_CAPACITY,
                 ROW_FIELDS,
@@ -65,6 +69,7 @@ impl Console {
             pinned: Vec::new(),
             canvas: None,
             native_offset: 0.0,
+            scrolled_by_input: false,
             viewport_height: 0.0,
             row_height,
             dirty: true,
@@ -154,10 +159,13 @@ impl Console {
     }
 
     pub fn sync(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        if self.rows.pinned.is_empty() {
+        if !std::mem::take(&mut self.rows.scrolled_by_input) && self.rows.pinned.is_empty() {
             self.rows.read_native_offset(&ui.tree);
         }
-        let row_height = self.rows.projected_row_height(&ui.tree).unwrap_or(self.rows.row_height);
+        let row_height = self
+            .rows
+            .projected_row_height(&ui.tree)
+            .unwrap_or(self.rows.row_height);
         let filter = self.paths.filter(&ui.store);
         if filter != self.filter {
             self.rebuild(filter, row_height);
@@ -216,6 +224,7 @@ pub(super) struct ConsoleRows {
     pinned: Vec<usize>,
     canvas: Option<NodeId>,
     native_offset: f32,
+    scrolled_by_input: bool,
     viewport_height: f64,
     row_height: f64,
     dirty: bool,
@@ -293,9 +302,8 @@ impl ConsoleRows {
             self.offset = (self.offset + f64::from(dy)).clamp(0.0, self.limit());
             // The input has already reached the native viewport. Count the wheel delta once.
             self.native_offset = tree.scroll_offset(self.panel)[1];
+            self.scrolled_by_input = true;
             response.consumed = true;
-        } else {
-            self.read_native_offset(tree);
         }
     }
 
@@ -486,17 +494,24 @@ struct FilterPaths {
 impl FilterPaths {
     fn new(tree: &UiTree, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
         let console = tree.parent(panel).ok_or("LogConsole root")?;
-        let filters = tree.children(console).iter().copied()
+        let filters = tree
+            .children(console)
+            .iter()
+            .copied()
             .find(|&node| mount.part(node) == Some("filters"))
             .ok_or("LogConsole filters")?;
         let path = |label: &str| {
-            tree.children(filters).iter().copied().find_map(|node| {
-                if tree.authored_semantics(node)?.label.as_deref() == Some(label) {
-                    Some(mount.write_binding(node, "value")?.path)
-                } else {
-                    None
-                }
-            }).ok_or_else(|| format!("LogConsole control `{label}`"))
+            tree.children(filters)
+                .iter()
+                .copied()
+                .find_map(|node| {
+                    if tree.authored_semantics(node)?.label.as_deref() == Some(label) {
+                        Some(mount.write_binding(node, "value")?.path)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| format!("LogConsole control `{label}`"))
         };
         let [info, warning, error, success] = ["Info", "Warnings", "Errors", "Success"].map(path);
         Ok(Self {
@@ -743,13 +758,11 @@ mod tests {
 
     impl Fixture {
         fn new(count: usize) -> Result<Self> {
-            let blueprint = package::compile(
-                "console.fret",
-                &[("console.fret", SOURCE)],
-                STUDIO_REGISTRY,
-            )?;
+            let blueprint =
+                package::compile("console.fret", &[("console.fret", SOURCE)], STUDIO_REGISTRY)?;
             let mut text = editor_fonts(false);
             let mut store = DataStore::new();
+            Console::seed(&mut store);
             set_label(&mut store, "editor.log_title", "Log Console");
             set_label(&mut store, "fixture.console.query", "");
             set_value(&mut store, "fixture.console.warning", true.into());
@@ -904,7 +917,10 @@ mod tests {
         fixture.sync()?;
         fixture.console.toggle_mode(&mut fixture.ui);
         fixture.sync()?;
-        let anchor = fixture.console.rows.anchor(&fixture.console.view.entries)
+        let anchor = fixture
+            .console
+            .rows
+            .anchor(&fixture.console.view.entries)
             .ok_or("missing reading anchor")?;
         assert_eq!(anchor.key, 7);
         assert!((anchor.within_row_offset - 3.5).abs() < 0.001);
@@ -1043,7 +1059,10 @@ mod tests {
             node
         );
         let badge = fixture.ui.tree.find_by_key(node, "repeats").unwrap();
-        assert_eq!(fixture.ui.tree.text_content(badge).unwrap().as_str(), format!("×{}", repeats + 1));
+        assert_eq!(
+            fixture.ui.tree.text_content(badge).unwrap().as_str(),
+            format!("×{}", repeats + 1)
+        );
         assert_eq!(fixture.ui.tree.copy_selection(fixture.ui.root), Some("Ren"));
         Ok(())
     }

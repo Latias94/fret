@@ -33,15 +33,20 @@ impl SpriteBundle {
             }
             files.push((name, bytes));
         }
-        let module = UiBlueprint::from_package_files("", files)?.compile(fret_base::CONTROL_TAGS)?;
+        let module =
+            UiBlueprint::from_package_files("", files)?.compile(fret_base::CONTROL_TAGS)?;
         let bundle = FretBundle::from_fretb(
-            module.fretb_bytes().ok_or("missing compiled sprite bundle")?,
+            module
+                .fretb_bytes()
+                .ok_or("missing compiled sprite bundle")?,
             &Default::default(),
         )?;
         let mut assets = BTreeMap::new();
         let mut textures = Vec::with_capacity(names.len());
         for id in 0..bundle.asset_count() {
-            let descriptor = bundle.asset(id).ok_or("missing compiled asset descriptor")?;
+            let descriptor = bundle
+                .asset(id)
+                .ok_or("missing compiled asset descriptor")?;
             let name = bundle
                 .string(descriptor.path_id)
                 .ok_or("missing compiled asset path")?;

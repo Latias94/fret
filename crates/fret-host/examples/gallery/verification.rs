@@ -1,6 +1,9 @@
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId,
-    PseudoState, UiValue, behaviors::LayerKind, observe::SnapshotMode, semantics::SemanticsRole,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
+    UiValue,
+    behaviors::LayerKind,
+    observe::SnapshotMode,
+    semantics::SemanticsRole,
     text::{TextContent, TextLayoutCache},
 };
 use fret_host::session::HostedSurface;
@@ -281,7 +284,9 @@ pub(super) fn verify_settings(
     step_headless(gallery, surface, ui, screen)?;
     let warning = required(ui, "settings_conflict")?;
     assert!(
-        ui.tree.text_content(warning).is_some_and(|message| message.as_str().contains("changed elsewhere"))
+        ui.tree
+            .text_content(warning)
+            .is_some_and(|message| message.as_str().contains("changed elsewhere"))
     );
     let revision = ui.store.revision(path);
     click_node(gallery, surface, ui, save, screen)?;

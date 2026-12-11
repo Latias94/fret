@@ -755,7 +755,7 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
 #[test]
 fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     let mut surface = HostedAccessibility::with_actions(
-        "action pick_command(key: RowKey)",
+        "action pick_command(RowKey)",
         r#"
         command_palette &palette(authored_results: true) {
             button &trigger(key: "trigger", a11y_label: "Commands", w: 100dp, h: 24dp) as part trigger
@@ -777,12 +777,19 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     let snapshot = surface.publish();
     assert!(node(&snapshot, access_id(&surface.bridge, option)).supports_action(Action::Click));
     surface.send(option, Action::Click, None);
-    let actions = surface.ui.store.drain_actions(&mut surface.ui.tree);
-    assert!(matches!(
-        actions.as_slice(),
-        [UiAction::Trigger { source, action, payload: Some(UiValue::U64(1)), .. }]
-            if *source == option && surface.ui.store.action_interner().resolve(*action) == Some("pick_command")
-    ), "{actions:?}");
+    let batch = surface
+        .ui
+        .publish_with_mount_deltas(&mut surface.text, [&mut surface.mount], |_, _, _, _| {})
+        .unwrap();
+    let actions: Vec<_> = batch.into_actions().collect();
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [UiAction::Trigger { source, action, payload: Some(UiValue::U64(1)), .. }]
+                if *source == option && surface.ui.store.action_interner().resolve(*action) == Some("pick_command")
+        ),
+        "{actions:?}"
+    );
 }
 
 #[test]
@@ -1164,7 +1171,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
     @fret(1)
 
     component SignedScrollBar() wraps headless::ScrollBar {
-        col(orientation: .horizontal, w: 100dp, h: 140dp, step: 40, visibility: .always) {
+        col(orientation: "horizontal", w: 100dp, h: 140dp, step: 40, visibility: "always") {
             scroll_view &viewport(key: "viewport", w: 100dp, h: 120dp, axis: .x, direction: .rtl) as part viewport {
                 frame(w: 200dp, h: 100%)
             }
@@ -1227,7 +1234,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
         assert_eq!(app.requests.pop().unwrap().numeric, Some(proposed));
         assert_eq!(ui.tree.scroll_offset(viewport), [offset, 0.0]);
     }
-    app.scroll_before_fallback = Some((viewport, [0.0, -60.0]));
+    app.scroll_before_fallback = Some((viewport, [-60.0, 0.0]));
     assert!(ui.accessibility_action(
         SurfaceId(1),
         &mut app,
@@ -1235,7 +1242,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
         request(&bridge, bar, Action::Increment, None),
     ));
     assert_eq!(app.requests.pop().unwrap().numeric, Some(-40.0));
-    assert_eq!(ui.tree.scroll_offset(viewport), [0.0, -20.0]);
+    assert_eq!(ui.tree.scroll_offset(viewport), [-20.0, 0.0]);
 }
 
 #[test]

@@ -690,11 +690,7 @@ impl Showcase {
             callout_quote: set(&mut store, "tk.callout_quote", "一枪破阵，常山赵子龙。"),
             slowmo_badge: set(&mut store, "tk.slowmo_badge", ""),
 
-            hero_texture: set(
-                &mut store,
-                "tk.hero_texture",
-                assets.image(art::TEX_ZY_F4)?,
-            ),
+            hero_texture: set(&mut store, "tk.hero_texture", assets.image(art::TEX_ZY_F4)?),
             hero_inspect_texture: set(
                 &mut store,
                 "tk.hero_inspect_texture",
@@ -794,16 +790,8 @@ impl Showcase {
                     "tk.row1_icon",
                     assets.image(art::TEX_FX_THUNDER)?,
                 ),
-                set(
-                    &mut store,
-                    "tk.row2_icon",
-                    assets.image(art::TEX_FX_SWIFT)?,
-                ),
-                set(
-                    &mut store,
-                    "tk.row3_icon",
-                    assets.image(art::TEX_FX_GUARD)?,
-                ),
+                set(&mut store, "tk.row2_icon", assets.image(art::TEX_FX_SWIFT)?),
+                set(&mut store, "tk.row3_icon", assets.image(art::TEX_FX_GUARD)?),
             ],
             row_selected: [
                 set(&mut store, "tk.row0_selected", UiValue::Bool(true)),
@@ -1172,14 +1160,9 @@ impl Showcase {
         self.drain_actions()?;
         self.flush()?;
 
-        let input = SurfaceFrameInput::new(
-            self.root(),
-            viewport,
-            surface.scale_factor(),
-            raw_dt,
-        )
-        .for_surface(surface)
-        .with_frame_epoch(self.frame);
+        let input = SurfaceFrameInput::new(self.root(), viewport, surface.scale_factor(), raw_dt)
+            .for_surface(surface)
+            .with_frame_epoch(self.frame);
         self.surface_runtime().finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
@@ -1440,9 +1423,7 @@ impl Showcase {
             let _ = self
                 .store
                 .set(self.paths.stat_val[i], format!("{v}").as_str().into());
-            let _ = self
-                .store
-                .set(self.paths.stat_bar[i], percent(v as f32));
+            let _ = self.store.set(self.paths.stat_bar[i], percent(v as f32));
         }
 
         // Sub-screen rows & labels
@@ -1663,8 +1644,12 @@ impl Showcase {
 
     fn drain_actions(&mut self) -> Result<()> {
         let batch = self.store.publish_frame(&mut self.tree, [])?;
-        self.base
-            .settle_bundle_edits(&mut self.tree, &mut self.store, &self.mount, &batch.settlements);
+        self.base.settle_bundle_edits(
+            &mut self.tree,
+            &mut self.store,
+            &self.mount,
+            &batch.settlements,
+        );
         for request in batch.confirmations {
             self.store.resolve_confirmation(&self.tree, request, false);
         }
@@ -1755,9 +1740,13 @@ mod tests {
         let mut showcase = Showcase::new()?;
         showcase.enter_main_menu_settled();
         showcase.advance(surface, Duration::ZERO)?;
-        assert!(showcase.list.commands().iter().any(
-            |command| matches!(command, DrawCmd::RenderSlot { id: STAGE_SLOT, .. })
-        ));
+        assert!(
+            showcase
+                .list
+                .commands()
+                .iter()
+                .any(|command| matches!(command, DrawCmd::RenderSlot { id: STAGE_SLOT, .. }))
+        );
         assert!(showcase.list.commands().iter().any(
             |command| matches!(command, DrawCmd::Sprite { texture, .. } if *texture == art::TEX_AVATAR_ZY)
         ));
@@ -1770,7 +1759,9 @@ mod tests {
         ));
         assert_eq!(
             showcase.store.get(showcase.paths.hero_hp_bar),
-            Some(&percent(100.0 * showcase.roster[1].hp as f32 / showcase.roster[1].max_hp as f32)),
+            Some(&percent(
+                100.0 * showcase.roster[1].hp as f32 / showcase.roster[1].max_hp as f32
+            )),
         );
         Ok(())
     }
