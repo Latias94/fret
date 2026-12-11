@@ -73,7 +73,7 @@ export component VitalBar(
         aria_valuetext: readout,
         ...root,
     ) as export part root: Skin<Paint, Typography, Motion> {
-        row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_sm) {
+        row(w: .fill, align_x: .space_between, align_y: .baseline, gap: $GameTokens.space_sm) {
             text(
                 label,
                 w: 1fr,

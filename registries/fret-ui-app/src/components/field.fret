@@ -45,11 +45,11 @@ export component Field(
         required: required,
         required_message: required_message,
         error: error,
-        labelled_by: label == "" ? null : "#field_label",
+        labelled_by: label == "" ? null : &field_label,
         aria_invalid: error != "",
     ) as export part root: Skin<Layout, Paint, Typography> {
         if label != "" {
-            text(
+            text &field_label(
                 label,
                 key: "field_label",
                 font_weight: 500,

@@ -627,7 +627,7 @@ export component Gallery(
             w: 100%,
             dir: .row,
             wrap: true,
-            distribute: .between,
+            distribute: .space_between,
             align_y: .center,
             gap: $AppTokens.space.sm,
             pad_y: $AppTokens.space.sm,

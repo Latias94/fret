@@ -63,7 +63,7 @@ export component InspectorCard() {
         font_size: 0.875rem,
         line_height: 1.4x,
     ) {
-        row(w: 1fr, pad_bottom: 6dp, gap: 8dp, align_y: .center, align_x: .between) {
+        row(w: 1fr, pad_bottom: 6dp, gap: 8dp, align_y: .center, align_x: .space_between) {
             text("Transform", w: 1fr, truncate: true, selectable: false)
             frame(
                 h: clamp(20dp, .fit, 36dp),

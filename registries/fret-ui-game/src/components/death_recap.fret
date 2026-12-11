@@ -44,7 +44,7 @@ export component DeathRecap(
                     col(w: .fill, gap: $GameTokens.space_xs, role: .listitem) {
                         row(
                             w: .fill,
-                            align_x: .between,
+                            align_x: .space_between,
                             align_y: .baseline,
                             gap: $GameTokens.space_sm,
                         ) {

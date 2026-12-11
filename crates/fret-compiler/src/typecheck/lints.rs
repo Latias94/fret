@@ -8,9 +8,11 @@ use fret_syntax::{BuiltinDirective, SyntaxKind as K, SyntaxNode};
 
 use crate::{CompilerDiagnostic, PackageManifest, linker::LinkedProgram};
 
+use super::super::nodes::{Controller, RootController, controller_stale_config_alias};
 use super::{
-    CAP_LAYOUT, CAP_TYPOGRAPHY, Source, actual, actual_value, directives, dot, has_directive, key,
-    literal, measure, milliseconds, name, named_argument, property_caps, ungroup,
+    CAP_LAYOUT, CAP_TYPOGRAPHY, Source, actual, actual_value, branches, directives, dot,
+    has_directive, key, literal, measure, milliseconds, name, named_argument, property_caps,
+    ungroup,
 };
 
 struct Lints<'a, 'd> {
@@ -237,11 +239,62 @@ fn classify(source: Source<'_>, expression: Expr) -> Size {
     Size::plain(Sizing::Unknown)
 }
 
-fn node_size(source: Source<'_>, node: &ast::Node, axis: Axis) -> Size {
+fn skin_axis_size(source: Source<'_>, node: &ast::Node, axis: Axis) -> Option<Size> {
+    let skin_expr = actual(node, "skin")?;
+    let expr = ungroup(skin_expr)?;
+    let skin_name = match &expr {
+        Expr::Name(n) => name(n.name()?),
+        Expr::Call(call) => name(call.name()?),
+        _ => return None,
+    };
+    let (_, definition) = source.resolve(&skin_name)?;
+    if definition.kind() != K::Skin {
+        return None;
+    }
+    let mut resolved = None;
+    for child in definition.children() {
+        if child.kind() == K::Body || child.kind() == K::SkinBody {
+            for item in child.children() {
+                if let Some(prop) = ast::Property::cast(item)
+                    && let (Some(prop_key), Some(prop_val)) = (prop.key(), prop.value())
+                {
+                    let prop_name = key(Some(prop_key));
+                    if prop_name.as_deref() == Some(axis.key())
+                        || prop_name.as_deref() == Some("size")
+                    {
+                        resolved = Some(classify(source, prop_val));
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn spacer_size(source: Source<'_>, node: &ast::Node) -> Size {
+    let len = actual(node, "len").or_else(|| {
+        node.actuals()
+            .iter()
+            .flat_map(ast::Actuals::arguments)
+            .find(|arg| arg.key().is_none())
+            .and_then(|arg| actual_value(&arg))
+    });
+    match len {
+        Some(value) => classify(source, value),
+        None => Size::plain(Sizing::Stretch),
+    }
+}
+
+fn node_size(source: Source<'_>, node: &ast::Node, axis: Axis, parent_main: Option<Axis>) -> Size {
+    if node.name().map(name).as_deref() == Some("spacer") && parent_main == Some(axis) {
+        return spacer_size(source, node);
+    }
     if let Some(value) = actual(node, axis.key()).or_else(|| actual(node, "size")) {
         classify(source, value)
     } else if actual(node, "anchor").as_ref().and_then(dot).as_deref() == Some("fill") {
         Size::plain(Sizing::Stretch)
+    } else if let Some(skin_size) = skin_axis_size(source, node, axis) {
+        skin_size
     } else {
         Size::plain(Sizing::Auto)
     }
@@ -270,6 +323,9 @@ struct Parent<'a> {
     node: &'a ast::Node,
     definite: [bool; 2],
     sizing: [Size; 2],
+    cross_stretch: [bool; 2],
+    has_spread: bool,
+    has_grandparent: bool,
 }
 
 impl Parent<'_> {
@@ -278,6 +334,10 @@ impl Parent<'_> {
             && !(main_axis(self.node).is_some_and(|main| main != axis)
                 && is_true(actual(self.node, "wrap")))
     }
+
+    fn cross_stretches(self, axis: Axis) -> bool {
+        self.cross_stretch[axis as usize]
+    }
 }
 
 fn is_true(expression: Option<Expr>) -> bool {
@@ -285,6 +345,169 @@ fn is_true(expression: Option<Expr>) -> bool {
         .as_ref()
         .and_then(literal)
         .is_some_and(|value| value.text() == "true")
+}
+
+fn is_false(expression: Option<Expr>) -> bool {
+    expression
+        .as_ref()
+        .and_then(literal)
+        .is_some_and(|value| value.text() == "false")
+}
+
+fn is_a11y_relation_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "labelled_by"
+            | "described_by"
+            | "aria_labelled_by"
+            | "aria_described_by"
+            | "aria_labelledby"
+            | "aria_describedby"
+            | "aria_errormessage"
+    )
+}
+
+fn expr_produces_string_literal(expression: &Expr) -> bool {
+    let Some(expression) = ungroup(expression.clone()) else {
+        return false;
+    };
+    match expression {
+        Expr::Literal(lit) => lit
+            .value()
+            .is_some_and(|token| matches!(token.kind(), K::String | K::Raw)),
+        Expr::Format(_) => true,
+        Expr::Ternary(ternary) => ternary
+            .operands()
+            .skip(1)
+            .any(|branch| expr_produces_string_literal(&branch)),
+        Expr::Match(matched) => matched
+            .arms()
+            .filter_map(|arm| arm.value())
+            .any(|branch| expr_produces_string_literal(&branch)),
+        _ => false,
+    }
+}
+
+fn container_cross_stretch(node: &ast::Node) -> [bool; 2] {
+    let tag = node.name().map(name).unwrap_or_default();
+    let stretch_prop = is_true(actual(node, "cross_stretch"))
+        || actual(node, "align").as_ref().and_then(dot).as_deref() == Some("stretch");
+    let align_x_stretch =
+        actual(node, "align_x").as_ref().and_then(dot).as_deref() == Some("stretch");
+    let align_y_stretch =
+        actual(node, "align_y").as_ref().and_then(dot).as_deref() == Some("stretch");
+    match tag.as_str() {
+        "row" => [false, stretch_prop || align_y_stretch],
+        "col" | "scroll_view" | "scroll" => [stretch_prop || align_x_stretch, false],
+        "flow" => match main_axis(node) {
+            Some(Axis::Block) => [stretch_prop || align_x_stretch, false],
+            _ => [false, stretch_prop || align_y_stretch],
+        },
+        "grid" => [align_x_stretch, align_y_stretch],
+        _ => [false, false],
+    }
+}
+
+fn has_overlay_dismiss_event(syntax: &SyntaxNode) -> bool {
+    syntax.children().filter_map(ast::On::cast).any(|on| {
+        on.event()
+            .and_then(|event| event.identifier())
+            .is_some_and(|id| matches!(id.text(), "dismiss" | "open_change" | "close"))
+    })
+}
+
+fn subtree_has_close_route(syntax: &SyntaxNode) -> bool {
+    for desc in syntax.descendants() {
+        if let Some(part) = ast::PartSpec::cast(desc.clone())
+            && key(part.name()).as_deref() == Some("close")
+        {
+            return true;
+        }
+        if let Some(on) = ast::On::cast(desc)
+            && on
+                .event()
+                .and_then(|event| event.identifier())
+                .is_some_and(|id| {
+                    matches!(
+                        id.text(),
+                        "dismiss" | "open_change" | "close" | "press" | "activate" | "click"
+                    )
+                })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_exclusive_parts(syntax: &SyntaxNode, target: &str) -> (usize, Option<SyntaxNode>) {
+    match syntax.kind() {
+        K::IfNode | K::MatchNode => branches(syntax)
+            .map(|branch| branch.map_or((0, None), |body| count_exclusive_parts(&body, target)))
+            .max_by_key(|(count, _)| *count)
+            .unwrap_or((0, None)),
+        K::Node => {
+            let Some(node) = ast::Node::cast(syntax.clone()) else {
+                return (0, None);
+            };
+            let mut total = 0usize;
+            let mut duplicate = None;
+            for part in node.parts() {
+                if key(part.name()).as_deref() == Some(target) {
+                    total += 1;
+                    if total == 2 && duplicate.is_none() {
+                        duplicate = Some(part.syntax().clone());
+                    }
+                }
+            }
+            if let Some(body) = node.body() {
+                let (child_count, child_dup) = count_exclusive_parts(body.syntax(), target);
+                if total == 1 && child_count >= 1 && duplicate.is_none() {
+                    duplicate = child_dup.or_else(|| Some(body.syntax().clone()));
+                } else if duplicate.is_none() {
+                    duplicate = child_dup;
+                }
+                total += child_count;
+            }
+            (total, duplicate)
+        }
+        K::ComponentBody | K::Body | K::NodeBody | K::FillSlot | K::Slot => {
+            let mut total = 0usize;
+            let mut duplicate = None;
+            for child in syntax.children() {
+                let (count, child_dup) = count_exclusive_parts(&child, target);
+                if total == 1 && count >= 1 && duplicate.is_none() {
+                    duplicate = child_dup.or(Some(child));
+                } else if duplicate.is_none() {
+                    duplicate = child_dup;
+                }
+                total += count;
+            }
+            (total, duplicate)
+        }
+        _ => (0, None),
+    }
+}
+
+fn split_pane_root_violation(syntax: &SyntaxNode) -> Option<SyntaxNode> {
+    match syntax.kind() {
+        K::Node => {
+            let node = ast::Node::cast(syntax.clone())?;
+            let tag = node.name().map(name).unwrap_or_default();
+            if (tag == "flow" && !is_false(actual(&node, "wrap"))) || is_true(actual(&node, "wrap"))
+            {
+                return Some(node.syntax().clone());
+            }
+            None
+        }
+        K::IfNode | K::MatchNode => branches(syntax)
+            .flatten()
+            .find_map(|body| split_pane_root_violation(&body)),
+        K::ComponentBody | K::Body => syntax
+            .children()
+            .find_map(|child| split_pane_root_violation(&child)),
+        _ => None,
+    }
 }
 
 fn inline_margin(source: Source<'_>, node: &ast::Node) -> bool {
@@ -309,7 +532,7 @@ fn sibling_supports(source: Source<'_>, child: &ast::Node, parent: &ast::Node, a
             {
                 return false;
             }
-            let size = node_size(source, &sibling, axis);
+            let size = node_size(source, &sibling, axis, main_axis(parent));
             if size.kind == Sizing::Fixed || size.min.is_some_and(|(value, _)| value > 0.0) {
                 return true;
             }
@@ -434,6 +657,7 @@ struct Layout<'a> {
     parent: Option<Parent<'a>>,
     rtl: bool,
     split: bool,
+    component_has_open_dismiss: bool,
 }
 
 impl Lints<'_, '_> {
@@ -461,20 +685,109 @@ impl Lints<'_, '_> {
     }
 
     fn node<'a>(&mut self, node: &'a ast::Node, mut layout: Layout<'a>) {
-        if has_directive(node, BuiltinDirective::Portal) {
+        let is_portal = has_directive(node, BuiltinDirective::Portal);
+        if is_portal {
             layout.parent = None;
             layout.split = false;
         }
         let source = self.source;
         let tag = node.name().map(name).unwrap_or_default();
         let parent = layout.parent;
-        let sizes = Axis::BOTH.map(|axis| node_size(source, node, axis));
+        let parent_main = parent.and_then(|parent| main_axis(parent.node));
+        let sizes = Axis::BOTH.map(|axis| node_size(source, node, axis, parent_main));
         let mut definite = Axis::BOTH.map(|axis| match sizes[axis as usize].kind {
             Sizing::Fixed => true,
             Sizing::Stretch | Sizing::Relative => parent.is_none_or(|parent| parent.definite(axis)),
+            Sizing::Auto => {
+                parent.is_some_and(|parent| parent.definite(axis) && parent.cross_stretches(axis))
+            }
             _ => false,
         });
         let site = node.syntax();
+        if Controller::for_tag(&tag) == Some(Controller::SplitPane) && is_true(actual(node, "wrap"))
+        {
+            self.emit(
+                "incompatible_controller_topology",
+                site,
+                "SplitPane requires a non-wrapping linear layout instead of wrap: true",
+            );
+        }
+        for arg in node.actuals().iter().flat_map(ast::Actuals::arguments) {
+            if let (Some(prop_key), Some(expr)) = (key(arg.key()), actual_value(&arg))
+                && is_a11y_relation_prop(&prop_key)
+                && expr_produces_string_literal(&expr)
+            {
+                self.emit(
+                    "invalid_a11y_relation_ref",
+                    arg.syntax(),
+                    "accessibility relation properties expect a scoped &handle reference rather than a string literal",
+                );
+            }
+        }
+        for item in node
+            .items()
+            .filter(|item| item.syntax().kind() == K::WhenBlock)
+        {
+            for property in item.syntax().descendants().filter_map(ast::Property::cast) {
+                if let (Some(prop_key), Some(expr)) = (key(property.key()), property.value())
+                    && is_a11y_relation_prop(&prop_key)
+                    && expr_produces_string_literal(&expr)
+                {
+                    self.emit(
+                        "invalid_a11y_relation_ref",
+                        property.syntax(),
+                        "accessibility relation properties expect a scoped &handle reference rather than a string literal",
+                    );
+                }
+            }
+        }
+        if is_portal && !layout.component_has_open_dismiss {
+            let open_arg = node
+                .actuals()
+                .iter()
+                .flat_map(ast::Actuals::arguments)
+                .find(|arg| key(arg.key()).as_deref() == Some("open"));
+            let portal_open = directives(node)
+                .filter(|d| d.builtin() == Some(BuiltinDirective::Portal))
+                .find_map(|d| named_argument(&d, "open"));
+            let readonly_dynamic_open = open_arg
+                .as_ref()
+                .and_then(|arg| {
+                    let writable = arg.binding().is_some_and(|b| {
+                        matches!(
+                            b.mode(),
+                            Some(ast::BindingMode::Write | ast::BindingMode::Forward)
+                        )
+                    });
+                    if writable {
+                        return None;
+                    }
+                    let expr = actual_value(arg)?;
+                    let static_bool =
+                        literal(&expr).is_some_and(|tok| matches!(tok.text(), "true" | "false"));
+                    (!static_bool).then_some(arg.syntax().clone())
+                })
+                .or_else(|| {
+                    let expr = portal_open?;
+                    let static_bool =
+                        literal(&expr).is_some_and(|tok| matches!(tok.text(), "true" | "false"));
+                    (!static_bool).then_some(expr.syntax().clone())
+                });
+            if let Some(open_site) = readonly_dynamic_open
+                && !is_true(actual(node, "delegate_dismiss"))
+                && !is_true(actual(node, "delegate_close"))
+                && !node.body().is_some_and(|body| {
+                    has_overlay_dismiss_event(body.syntax())
+                        || subtree_has_close_route(body.syntax())
+                })
+            {
+                self.emit(
+                    "overlay_dismiss_deadlock",
+                    &open_site,
+                    "portal binds read-only open without a dismiss handler or close action",
+                );
+            }
+        }
         if let Some(ratio) = actual(node, "aspect_ratio")
             && !literal(&ratio).is_some_and(|value| value.text() == "null")
         {
@@ -492,11 +805,22 @@ impl Lints<'_, '_> {
             }
         }
         if let Some(parent) = parent {
-            if Axis::BOTH.into_iter().any(|axis| {
-                sizes[axis as usize].empty_stretch()
-                    && parent.sizing[axis as usize].kind == Sizing::Fit
-                    && !sibling_supports(source, node, parent.node, axis)
-            }) {
+            let spacer_collapse = tag == "spacer"
+                && parent_main.is_some_and(|axis| {
+                    sizes[axis as usize].empty_stretch()
+                        && !parent.has_spread
+                        && (parent.sizing[axis as usize].kind == Sizing::Fit
+                            || (parent.sizing[axis as usize].kind == Sizing::Auto
+                                && !parent.definite(axis)
+                                && parent.has_grandparent))
+                });
+            if spacer_collapse
+                || Axis::BOTH.into_iter().any(|axis| {
+                    sizes[axis as usize].empty_stretch()
+                        && parent.sizing[axis as usize].kind == Sizing::Fit
+                        && !sibling_supports(source, node, parent.node, axis)
+                })
+            {
                 self.emit("empty_stretch_in_fit", site, "a stretch child has no minimum or intrinsic sibling size inside this .fit parent");
             }
             if main_axis(parent.node) != Some(Axis::Inline)
@@ -589,10 +913,16 @@ impl Lints<'_, '_> {
             );
         }
         if actual(node, "display").as_ref().and_then(dot).as_deref() != Some("contents") {
+            let has_spread = node
+                .actuals()
+                .is_some_and(|actuals| actuals.spreads().next().is_some());
             layout.parent = Some(Parent {
                 node,
                 definite,
                 sizing: sizes,
+                cross_stretch: container_cross_stretch(node),
+                has_spread,
+                has_grandparent: parent.is_some(),
             });
         }
         if let Some(body) = node.body() {
@@ -868,13 +1198,79 @@ pub(super) fn check_source_lints(
         };
         for item in linked.ast.items() {
             if let Some(component) = ast::Component::cast(item.syntax().clone()) {
+                let mut component_has_open_dismiss = component.parameters().is_some_and(|params| {
+                    params.parameters().any(|param| {
+                        matches!(
+                            param.mode(),
+                            ast::ParamMode::Inout | ast::ParamMode::RequiredInout
+                        ) && param.name().map(name).as_deref() == Some("open")
+                    })
+                });
+                if let Some(wraps) = component.wraps()
+                    && let Some(controller_name) = wraps.controller().map(name)
+                {
+                    let bare = controller_name
+                        .strip_prefix("headless::")
+                        .unwrap_or(&controller_name);
+                    if matches!(bare, "Tooltip" | "tooltip" | "HoverCard" | "hover_card") {
+                        component_has_open_dismiss = true;
+                    }
+                }
+                if let Some(RootController::Native(controller)) =
+                    RootController::declared(&component)
+                {
+                    for item in component.items() {
+                        if let Some(out) = ast::Out::cast(item.syntax().clone())
+                            && let Some(out_name) = out.name().map(name)
+                            && ((controller.property(&out_name).is_some()
+                                && controller.output_type(&out_name).is_none())
+                                || controller_stale_config_alias(controller, &out_name).is_some())
+                        {
+                            lints.emit(
+                                "misplaced_controller_config",
+                                out.syntax(),
+                                "pass controller configuration properties on the wrapped root node instead of declaring an out port",
+                            );
+                        }
+                    }
+                    if controller == Controller::SplitPane
+                        && let Some(body) = component.body()
+                        && let Some(bad_root) = split_pane_root_violation(body.syntax())
+                    {
+                        lints.emit(
+                            "incompatible_controller_topology",
+                            &bad_root,
+                            "SplitPane requires a non-wrapping linear root layout (row, col, or flow(wrap: false))",
+                        );
+                    }
+                    if controller == Controller::Overlay
+                        && let Some(body) = component.body()
+                    {
+                        for part in ["close", "trigger"] {
+                            let (count, dup) = count_exclusive_parts(body.syntax(), part);
+                            if count >= 2
+                                && let Some(site) = dup
+                            {
+                                lints.emit(
+                                    "overlay_dismiss_deadlock",
+                                    &site,
+                                    "overlay component declares multiple simultaneous exclusive trigger/close parts",
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Some(body) = component.body() {
+                    if has_overlay_dismiss_event(body.syntax()) {
+                        component_has_open_dismiss = true;
+                    }
                     lints.walk_layout(
                         body.syntax(),
                         Layout {
                             parent: None,
                             rtl,
                             split: false,
+                            component_has_open_dismiss,
                         },
                     );
                 }

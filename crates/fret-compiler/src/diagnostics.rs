@@ -173,6 +173,18 @@ pub const BUILTIN_LINT_RULES: &[LintRuleSpec] = &[
         default_level: LintLevel::Allow,
         summary: "physical left/right edge authored in a package declaring RTL locales",
     },
+    LintRuleSpec {
+        name: "misplaced_controller_config",
+        group: LintGroup::Layout,
+        default_level: LintLevel::Warn,
+        summary: "controller configuration property declared as an out port or placed off the wrapped controller root",
+    },
+    LintRuleSpec {
+        name: "incompatible_controller_topology",
+        group: LintGroup::Layout,
+        default_level: LintLevel::Warn,
+        summary: "controller requires a non-wrapping linear layout topology instead of a wrapping flow container",
+    },
     // Perf group (120Hz HUD, multi-@theme & Mod quotas)
     LintRuleSpec {
         name: "theme_geom_invalidation_hotspot",
@@ -235,6 +247,18 @@ pub const BUILTIN_LINT_RULES: &[LintRuleSpec] = &[
         group: LintGroup::A11y,
         default_level: LintLevel::Allow,
         summary: "interactive control hit target is smaller than 44dp for coarse pointer input",
+    },
+    LintRuleSpec {
+        name: "invalid_a11y_relation_ref",
+        group: LintGroup::A11y,
+        default_level: LintLevel::Warn,
+        summary: "accessibility relation property expects a scoped &handle reference rather than a string literal",
+    },
+    LintRuleSpec {
+        name: "overlay_dismiss_deadlock",
+        group: LintGroup::A11y,
+        default_level: LintLevel::Warn,
+        summary: "overlay binds read-only open without a dismiss route or duplicates an exclusive trigger/close part",
     },
     // Mod ABI evolution group (fret semver-check)
     LintRuleSpec {
