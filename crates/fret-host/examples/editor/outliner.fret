@@ -141,7 +141,7 @@ export component EditorOutlinerRow() {
                 rich([span(label)]),
                 key: "outline-label",
                 w: .fill,
-                anchor: .center_start,
+                anchor: .start,
                 truncate: true,
                 selectable: false,
             ) as export part label: Skin<Paint, Typography>

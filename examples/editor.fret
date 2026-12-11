@@ -135,6 +135,7 @@ skin WorkbenchScreen {
 }
 
 skin WorkbenchToolbar {
+    w: .fill
     h: clamp($Density.density.chrome, .fit, 64px)
     align_y: .center
     gap: $Studio.space.sm
@@ -197,6 +198,8 @@ export component EditorWorkspace() {
                 }
             }
             studio::SplitPanel &workspace_split(
+                w: .fill,
+                h: 1fr,
                 value <=> editor_left_ratio,
                 reset_ratio: 0.2,
                 min_first: 152,
@@ -210,6 +213,8 @@ export component EditorWorkspace() {
                 }
                 fill second {
                     studio::SplitPanel &detail_split(
+                        w: .fill,
+                        h: .fill,
                         value <=> editor_center_ratio,
                         reset_ratio: 0.64,
                         min_first: 240,

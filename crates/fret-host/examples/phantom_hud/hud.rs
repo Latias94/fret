@@ -52,10 +52,9 @@ pub struct Hud {
     crest: NodeId,
     ultimate: NodeId,
     cooldown: NodeId,
-    input_prompt: NodeId,
-    charge_prompt: NodeId,
     crest_mask: AlphaHitMask,
     paths: Paths,
+    prompt_device: Option<ActiveInputDevice>,
     frame: u64,
     environment: Option<SurfaceEnvironment>,
     published_revision: u64,
@@ -84,6 +83,8 @@ struct Paths {
     cutin: PathId,
     paused: PathId,
     wheel: PathId,
+    input_prompt: PathId,
+    charge_prompt: PathId,
 }
 
 fn set(store: &mut DataStore, path: &str, value: impl Into<UiValue>) -> PathId {
@@ -106,7 +107,12 @@ impl Hud {
             .iter()
             .map(|sprite| Ok((sprite.id, encode_png(sprite.size, &sprite.rgba)?)))
             .collect::<Result<Vec<_>>>()?;
-        let assets = SpriteBundle::compile("phantom_hud", SOURCE, pngs)?;
+        let assets = SpriteBundle::compile_with_cues(
+            "phantom_hud",
+            SOURCE,
+            pngs,
+            [("assets/phantom/ultimate.wav", sprite_bundle::minimal_wav())],
+        )?;
         let mut extern_paths = Vec::new();
         for (path, texture) in [
             ("hud.crest", art::CREST),
@@ -117,6 +123,11 @@ impl Hud {
         ] {
             extern_paths.push(set(&mut store, path, assets.image(texture)?));
         }
+        extern_paths.push(set(
+            &mut store,
+            "hud.ultimate_cue",
+            assets.cue("assets/phantom/ultimate.wav")?,
+        ));
         extern_paths.push(set(
             &mut store,
             "hud.frame_insets",
@@ -143,6 +154,12 @@ impl Hud {
             cutin: set(&mut store, "hud.cutin", UiValue::Bool(false)),
             paused: set(&mut store, "hud.paused", UiValue::Bool(false)),
             wheel: set(&mut store, "hud.wheel", UiValue::Bool(false)),
+            input_prompt: set(
+                &mut store,
+                "hud.input_prompt",
+                "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
+            ),
+            charge_prompt: set(&mut store, "hud.charge_prompt", "HOLD  SPACE  /  ULTIMATE"),
         };
         extern_paths.extend([
             paths.hp_bar,
@@ -156,6 +173,8 @@ impl Hud {
             paths.cutin,
             paths.paused,
             paths.wheel,
+            paths.input_prompt,
+            paths.charge_prompt,
         ]);
         let mount = assets.bundle.mount(
             "PhantomHud",
@@ -189,8 +208,6 @@ impl Hud {
         let cooldown = find("cooldown").ok_or("HUD cooldown missing")?;
         let arena = find("arena").ok_or("HUD arena slot missing")?;
         let ultimate = find("ult-trigger").ok_or("HUD hold trigger missing")?;
-        let input_prompt = find("input-prompt").ok_or("HUD input prompt missing")?;
-        let charge_prompt = find("charge-prompt").ok_or("HUD charge prompt missing")?;
         let published_revision = store.value_revision();
         let published_input = tree.input_activity();
         let published_motion_preference = tree.motion_preference_revision();
@@ -205,10 +222,9 @@ impl Hud {
             ultimate,
             arena,
             cooldown,
-            input_prompt,
-            charge_prompt,
             crest_mask,
             paths,
+            prompt_device: None,
             list: DrawList::with_capacity(160, 1024),
             paint: PaintCache::new(),
             yaw: -0.18,
@@ -320,13 +336,29 @@ impl Hud {
         let _ = self
             .store
             .set(self.paths.hold_bar, UiValue::F64(232.0 * hold_progress));
+        let device = self.tree.active_input_device();
+        if self.prompt_device != Some(device) {
+            let (input, charge) = match device {
+                ActiveInputDevice::Gamepad => (
+                    "LS MOVE   /   RS AIM   /   A SELECT",
+                    "HOLD  A  /  ULTIMATE",
+                ),
+                _ => (
+                    "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
+                    "HOLD  SPACE  /  ULTIMATE",
+                ),
+            };
+            let _ = self.store.set(self.paths.input_prompt, input.into());
+            let _ = self.store.set(self.paths.charge_prompt, charge.into());
+            self.prompt_device = Some(device);
+        }
         // Cooldown and typewriter updates affect paint only. Re-evaluate the
         // authored bindings when their host inputs or projected UI state change.
         if resized
             || self.store.value_revision() != self.published_revision
             || self.tree.input_activity() != self.published_input
             || self.tree.motion_preference_revision() != self.published_motion_preference
-            || self.tree.has_dirty_visuals()
+            || self.tree.has_pending_selector_changes(|_| true)
         {
             self.flush()?;
         }
@@ -644,25 +676,6 @@ impl Hud {
     fn flush(&mut self) -> Result<()> {
         self.base
             .flush_bundle(&mut self.tree, &mut self.store, &mut self.mount)?;
-        let (input, charge) = match self.tree.active_input_device() {
-            ActiveInputDevice::Gamepad => (
-                "LS MOVE   /   RS AIM   /   A SELECT",
-                "HOLD  A  /  ULTIMATE",
-            ),
-            _ => (
-                "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
-                "HOLD  SPACE  /  ULTIMATE",
-            ),
-        };
-        for (node, text) in [(self.input_prompt, input), (self.charge_prompt, charge)] {
-            if self
-                .tree
-                .text_content(node)
-                .is_none_or(|value| value.as_str() != text)
-            {
-                self.tree.set_text_authoritative(node, text)?;
-            }
-        }
         self.published_revision = self.store.value_revision();
         self.published_input = self.tree.input_activity();
         self.published_motion_preference = self.tree.motion_preference_revision();
