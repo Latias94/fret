@@ -3,12 +3,19 @@ import { AppTokens } from "../themes/light.fret"
 
 import { FocusSkin } from "./button.fret"
 
+skin ScrollTrackSkin(high_contrast: Bool = false) {
+    radius: $AppTokens.radius.pill
+    when .hover {
+        bg: high_contrast ? mix_color($AppTokens.surface.base, $AppTokens.text.muted, 0.57) : $AppTokens.border.subtle
+    }
+}
+
 skin ScrollThumbSkin {
     ...FocusSkin
-    bg: $AppTokens.border.strong
+    bg: $AppTokens.text.muted
     radius: $AppTokens.radius.pill
-    when .hover { bg: $AppTokens.text.muted }
-    when .dragging { bg: $AppTokens.text.primary }
+    when .hover { bg: $AppTokens.text.secondary }
+    when .active || .dragging { bg: $AppTokens.text.primary }
 }
 
 export component ScrollArea(
@@ -21,6 +28,7 @@ export component ScrollArea(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::ScrollArea {
     let padding = content_padding == "xs" ? $AppTokens.space.xs : content_padding == "sm" ? $AppTokens.space.sm : content_padding == "md" ? $AppTokens.space.md : content_padding == "lg" ? $AppTokens.space.lg : 0px
+    let high_contrast = $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
     stack(
         key: "scroll_area",
         w: 100%,
@@ -48,14 +56,8 @@ export component ScrollArea(
             }
         }
         if orientation != "horizontal" {
-            frame(
-                key: "scroll_area_track",
-                w: 8px,
-                h: 100%,
-                anchor: .end,
-                radius: $AppTokens.radius.pill,
-                a11y: .decorative,
-            ) as export part vertical_track: Skin<Paint> {
+            frame(key: "scroll_area_track", w: 8px, h: 100%, anchor: .end, skin: ScrollTrackSkin)
+                as export part vertical_track: Skin<Paint> {
                 frame(
                     key: "scroll_area_thumb",
                     w: 6px,
@@ -71,8 +73,7 @@ export component ScrollArea(
                 w: 100%,
                 h: 8px,
                 anchor: .bottom,
-                radius: $AppTokens.radius.pill,
-                a11y: .decorative,
+                skin: ScrollTrackSkin(high_contrast: high_contrast),
             ) as export part horizontal_track: Skin<Paint> {
                 frame(
                     key: "scroll_area_horizontal_thumb",

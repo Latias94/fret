@@ -747,6 +747,7 @@ struct Retained {
     text_reveal_mask: u8,
     media_mask: u8,
     authored_pseudo_mask: fret_core::PseudoState,
+    projected_text_hash: Option<u64>,
     motion: Option<Box<motion::Projection>>,
     host_slot_style: Option<Box<NodeStyle>>,
 }

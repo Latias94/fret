@@ -155,7 +155,6 @@ export component DataTable(
                                     cursor: .col_resize,
                                     hit: .opaque,
                                     item_key: column.id,
-                                    a11y: .decorative,
                                 ) as export part resize_divider: Skin<Paint> {
                                     when .hover || .pressed { bg: $AppTokens.border.strong }
                                 }

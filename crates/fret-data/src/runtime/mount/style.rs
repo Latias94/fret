@@ -1371,6 +1371,7 @@ impl MountedBundle {
             text_reveal_mask,
             media_mask,
             authored_pseudo_mask,
+            projected_text_hash,
             motion,
             drag,
             properties,
@@ -1415,6 +1416,7 @@ impl MountedBundle {
         node.text_reveal_mask = text_reveal_mask;
         node.media_mask = media_mask;
         node.authored_pseudo_mask = authored_pseudo_mask;
+        node.projected_text_hash = projected_text_hash;
         if let Some(style) = host_slot_style {
             node.host_slot_style = Some(style);
         }
@@ -2057,6 +2059,7 @@ struct Projection<'a> {
     editor: Option<TextEditConfig>,
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
+    projected_text_hash: Option<u64>,
     text_reveal: TextReveal,
     selectable: bool,
     hit: Option<fret_core::PointerFilter>,
@@ -2439,6 +2442,7 @@ struct Published {
     text_reveal_mask: u8,
     media_mask: u8,
     authored_pseudo_mask: PseudoState,
+    projected_text_hash: Option<u64>,
     motion: motion::Projection,
     drag: DragConfig,
     properties: Vec<PropertySample>,
@@ -2560,6 +2564,7 @@ impl<'a> Projection<'a> {
             editor: node.defaults.editor,
             max_lines: None,
             truncate: false,
+            projected_text_hash: node.projected_text_hash,
             text_reveal: TextReveal::default(),
             selectable: false,
             hit: None,
@@ -2628,20 +2633,29 @@ impl<'a> Projection<'a> {
                     && node.defaults.editor.is_some()
                     && matches!(name, "text" | "value")
                 {
+                    let mut next_hash = self.projected_text_hash;
                     vm::evaluate_in_with(bundle, binding.dag, input, tree, |result, tree| {
-                        let Some(text) = result
+                        let Some(resolved) = result
                             .value()
                             .as_secret_text()
                             .and_then(|text| text.resolve(tree, bundle.text_bytes()))
-                            .and_then(|text| {
-                                paint::changed_editor_text(tree.tree(), node.node, text)
-                            })
                         else {
+                            return Ok(());
+                        };
+                        let (hash, next) = paint::changed_editor_text(
+                            tree.tree(),
+                            node.node,
+                            resolved,
+                            node.projected_text_hash,
+                        );
+                        next_hash = Some(hash);
+                        let Some(text) = next else {
                             return Ok(());
                         };
                         paint::set_editor_text(tree.live().ok_or(rom::INVALID)?, node.node, text)
                     })
                     .unwrap_or(Ok(()))?;
+                    self.projected_text_hash = next_hash;
                 }
             }
             return Ok(());
@@ -2770,7 +2784,14 @@ impl<'a> Projection<'a> {
                 }
                 return Ok(());
             }
-            return paint::set_text(tree.live().ok_or(rom::INVALID)?, node.node, bundle, value);
+            return paint::set_text(
+                tree.live().ok_or(rom::INVALID)?,
+                node.node,
+                bundle,
+                value,
+                node.projected_text_hash,
+                &mut self.projected_text_hash,
+            );
         }
         match name {
             "key" if node.parent.is_some() => {
@@ -4197,6 +4218,7 @@ impl<'a> Projection<'a> {
             text_reveal_mask,
             media_mask,
             authored_pseudo_mask: self.local_pseudo_mask,
+            projected_text_hash: self.projected_text_hash,
             motion: self.motion,
             drag: if visible {
                 DragConfig::from_properties(&self.drag_properties, |_| self.drag_preview)

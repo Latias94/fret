@@ -72,7 +72,7 @@ export component Main() {
     state secret_val: Secret<String> = "TopSecret42!"
     state notes: String = "line1"
     col(w: 420px, h: 300px, pad: 12px, gap: 10px) {
-        text_input(key: "rich", value <=> bio using .blur, a11y_label: "Bio", w: 320px, h: 32px)
+        text_input(key: "rich", value <=> bio, a11y_label: "Bio", w: 320px, h: 32px)
         text_input(key: "password", value <=> secret_val, secret: true, a11y_label: "Password", w: 320px, h: 32px)
         text_area(key: "multiline", value <=> notes, a11y_label: "Notes", w: 320px, h: 80px)
     }

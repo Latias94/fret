@@ -139,14 +139,17 @@ pub(super) fn set_text(
     node: NodeId,
     bundle: &FretBundle,
     value: vm::ValueRef<'_>,
+    previous_hash: Option<u64>,
+    projected_hash: &mut Option<u64>,
 ) -> Result<(), BundleError> {
     if let Some(text) = value.as_text() {
         if tree.text_edit(node).is_some() {
-            if let Some(text) = text
-                .resolve(tree, bundle.text_bytes())
-                .and_then(|text| changed_editor_text(tree, node, text))
-            {
-                return set_editor_text(tree, node, text);
+            if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
+                let (hash, next) = changed_editor_text(tree, node, resolved, previous_hash);
+                *projected_hash = Some(hash);
+                if let Some(text) = next {
+                    return set_editor_text(tree, node, text);
+                }
             }
             return Ok(());
         }
@@ -248,10 +251,17 @@ pub(super) fn changed_editor_text(
     tree: &UiTree,
     node: NodeId,
     text: &str,
-) -> Option<smol_str::SmolStr> {
-    tree.text_content(node)
+    previous_hash: Option<u64>,
+) -> (u64, Option<smol_str::SmolStr>) {
+    let hash = fret_loader::blake3_64(text.as_bytes());
+    if tree.is_text_editing(node) && previous_hash == Some(hash) {
+        return (hash, None);
+    }
+    let next = tree
+        .text_content(node)
         .is_none_or(|current| current.as_str() != text)
-        .then(|| text.into())
+        .then(|| text.into());
+    (hash, next)
 }
 
 pub(super) fn set_editor_text(

@@ -361,6 +361,7 @@ impl MountedBundle {
             node.text_reveal_mask = 0;
             node.media_mask = 0;
             node.authored_pseudo_mask = fret_core::PseudoState::empty();
+            node.projected_text_hash = None;
             node.motion = None;
             ids.insert(staged, node.node);
         }

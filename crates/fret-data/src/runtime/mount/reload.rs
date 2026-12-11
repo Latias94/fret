@@ -1840,6 +1840,11 @@ impl MountedBundle {
             node.material = matches!(node.defaults.kind, super::NodeKind::Box)
                 && matches!(tree.kind(node.node), Some(super::NodeKind::Custom { .. }));
             let reset_node = plan.reset || reset_sessions.contains(&node.node);
+            node.projected_text_hash = if !reset_node {
+                old.as_ref().and_then(|old| old.projected_text_hash)
+            } else {
+                None
+            };
             node.host_slot_style = if !reset_node && node.host_slot.is_some() {
                 old.as_mut().and_then(|old| old.host_slot_style.take())
             } else {
