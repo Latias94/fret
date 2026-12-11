@@ -15,8 +15,8 @@ use fret_core::{
     text::{Blob, GenericFamily},
 };
 use fret_data::{
-    BlueprintDraft, DataStore, MountId, PathOrigin, PathPrivacy, SandboxPolicy, UiBlueprint,
-    UiValue,
+    BlueprintDraft, DataStore, MountId, PathPrivacy, SandboxPolicy, SurfaceEnvironment,
+    UiBlueprint, UiValue,
     asset::{AssetBytes, AssetProvider, AssetStatus, PackageRoots},
     patch::{CustomTagSpec, MountOptions},
 };
@@ -35,8 +35,6 @@ use fret_test::{Finder, FretTester, check_a11y_invariants};
 mod accessibility;
 #[path = "registries/app_gallery.rs"]
 mod app_gallery;
-#[path = "fixtures/app_live.rs"]
-mod app_live;
 #[path = "registries/component_behavior.rs"]
 mod component_behavior;
 #[path = "fixtures/cpu_preview.rs"]
@@ -79,6 +77,7 @@ fn tags() -> Vec<CustomTagSpec> {
         .collect()
 }
 
+#[track_caller]
 fn mount_registry_fixture(
     registry: &'static str,
     entry: &str,
@@ -91,6 +90,7 @@ fn mount_registry_fixture(
     mount_registry_blueprint(registry, entry, pack.load("fixture.fret"), size, store)
 }
 
+#[track_caller]
 fn mount_registry_blueprint(
     registry: &str,
     entry: &str,
@@ -164,6 +164,15 @@ fn accept_write(
     );
     assert_eq!(acknowledged, expects_receipt);
     ui.pump(Duration::ZERO).unwrap();
+}
+
+#[track_caller]
+fn controller_part(ui: &FretTester, root: NodeId, part: &'static str) -> NodeId {
+    let control = ui.base.control(root).expect("mounted controller");
+    ui.base
+        .state(control)
+        .and_then(|state| state.part(fret_base::PartId(part)))
+        .unwrap_or_else(|| panic!("controller {root:?} has no {part} part"))
 }
 
 fn attach_outliner(ui: &mut FretTester) {
@@ -252,7 +261,7 @@ export component TreeOutlinerRow() {
         (
             "DefaultRow",
             "First scene",
-            "studio::TreeOutlinerRow",
+            "studio::TreeOutlinerPoolRow",
             "row",
         ),
         (
@@ -468,6 +477,32 @@ fn set_list(store: &mut DataStore, name: &str, items: impl IntoIterator<Item = U
     let _ = store.set(path, UiValue::List(items.into_iter().collect()));
 }
 
+fn app_menu_item(
+    id: u64,
+    label: &str,
+    overrides: impl IntoIterator<Item = (&'static str, UiValue)>,
+) -> UiValue {
+    record(
+        [
+            ("id", id.into()),
+            ("label", text(label)),
+            ("shortcut", UiValue::Null),
+            ("icon", UiValue::Null),
+            ("variant", text("default")),
+            ("disabled", false.into()),
+            ("checked", UiValue::Null),
+            ("default_checked", UiValue::Null),
+            ("group", UiValue::Null),
+            ("kind", text("item")),
+            ("separator", false.into()),
+            ("close_on_select", UiValue::Null),
+            ("items", UiValue::List([].into())),
+        ]
+        .into_iter()
+        .chain(overrides),
+    )
+}
+
 const SCENE_KEY: u64 = 1;
 const CAMERA_KEY: u64 = 2;
 
@@ -515,21 +550,11 @@ fn gallery_data() -> DataStore {
             (3u64, "Archive", "A", true),
         ]
         .map(|(id, label, shortcut, disabled)| {
-            record([
-                ("id", id.into()),
-                ("label", text(label)),
-                ("shortcut", text(shortcut)),
-                ("icon", UiValue::Null),
-                ("variant", text("default")),
-                ("disabled", UiValue::Bool(disabled)),
-                ("checked", UiValue::Null),
-                ("default_checked", UiValue::Null),
-                ("group", UiValue::Null),
-                ("kind", text("item")),
-                ("separator", false.into()),
-                ("close_on_select", UiValue::Null),
-                ("items", UiValue::List(Vec::new().into())),
-            ])
+            app_menu_item(
+                id,
+                label,
+                [("shortcut", text(shortcut)), ("disabled", disabled.into())],
+            )
         }),
     );
     set_list(
@@ -603,23 +628,34 @@ fn gallery_data() -> DataStore {
         &mut store,
         "gallery.dock_tabs",
         [
-            ("scene", "Scene", true, "Close Scene"),
-            ("timeline", "Timeline", false, ""),
+            (1u64, "Scene", true, Some("Close Scene")),
+            (2u64, "Timeline", false, None),
         ]
         .map(|(id, label, closable, close_label)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("label", text(label)),
+                ("dirty", false.into()),
                 ("closable", UiValue::Bool(closable)),
-                ("close_label", text(close_label)),
+                ("close_label", close_label.map_or(UiValue::Null, text)),
+                ("disabled", false.into()),
+                ("reorder_target", UiValue::Null),
             ])
         }),
     );
     set_list(
         &mut store,
         "gallery.tools",
-        [("move", "Move"), ("rotate", "Rotate"), ("scale", "Scale")]
-            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+        [(1u64, "Move"), (2u64, "Rotate"), (3u64, "Scale")].map(|(id, label)| {
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("icon", UiValue::Null),
+                ("shortcut", UiValue::Null),
+                ("checked", UiValue::Null),
+                ("disabled", false.into()),
+            ])
+        }),
     );
     set_list(
         &mut store,
@@ -703,10 +739,8 @@ impl RegistryFixture {
     }
 
     fn relative<'a>(&self, uri: &'a str) -> Option<&'a str> {
-        if uri.starts_with('@') {
-            uri.strip_prefix("@fret_ui/")?
-                .strip_prefix(self.kind)?
-                .strip_prefix("/src/")
+        if let Some((_, package)) = uri.rsplit_once("@fret_ui/") {
+            package.strip_prefix(self.kind)?.strip_prefix("/src/")
         } else {
             Some(uri)
         }
@@ -780,24 +814,57 @@ impl AssetProvider for RegistryFixture {
 const DUAL_SIZE: [u32; 2] = [888, 648];
 
 fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
-    let source = package_fixtures::load("@fret_ui/stories/src/coexistence.fret");
+    let source = package_fixtures::fixture(
+        r#"@fret(1)
+import { Dialog, Input, NumberField, dark, light } from "@fret_ui/app"
+import { StudioTokens, studio_dark, studio_light } from "@fret_ui/studio"
+import { Gallery } from "@fret_ui/stories/studio/workspace.fret"
+
+extern readonly dark_scheme: Bool
+
+action open_settings() = "preview.settings.open"
+action close_settings() = "preview.settings.close"
+action save_settings() = "preview.settings.save"
+
+export component Story() {
+    state settings_open: Bool = false
+    state project_name: String = "Atlas"
+    state sample_count: Number? = 8.0
+    col(w: 888px, h: 648px, bg: $StudioTokens.surface.base, pad: $StudioTokens.space.xl,
+        gap: $StudioTokens.space.md) @theme(apply: [dark_scheme ? dark : light,
+                                                  dark_scheme ? studio_dark : studio_light]) {
+        Dialog(open <=> settings_open, title: "Project settings", trigger_label: "Project settings",
+            request_open: true, request_dismiss: true, show_cancel: true, show_confirm: true) {
+            on open => emit open_settings()
+            on close => emit close_settings()
+            on dismiss => emit close_settings()
+            on confirm => emit save_settings()
+            fill body {
+                Input(label: "Project name", description: "Used for the project and export folder.",
+                    value <=> project_name)
+                NumberField(label: "Samples", value: sample_count, min: 1, max: 64)
+            }
+        }
+        Gallery()
+    }
+}
+"#,
+    );
+    let mut store = gallery_data();
+    let scheme = store.path("dark_scheme");
+    assert!(store.set(scheme, true.into()));
     let mut tester = FretTester::mount_with_options(
         source,
         "Story",
         (DUAL_SIZE[0] as f32, DUAL_SIZE[1] as f32),
         &tags(),
-        gallery_data(),
+        store,
         MountOptions {
             track_changes: true,
             ..Default::default()
         },
     )
     .unwrap();
-    let scheme = tester
-        .store
-        .surface_environment_path(tester.tree.id(), tester.root(), "$env.color-scheme")
-        .unwrap();
-    assert!(tester.store.set(scheme, text("dark")));
     attach_outliner(&mut tester);
     register_mono(&mut tester);
     tester.pump(Duration::ZERO).unwrap();
@@ -820,10 +887,7 @@ fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
 #[test]
 fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
     let (mut tester, scheme, dialog) = dual_registry();
-    let [studio] = tester.tree.children(tester.root()) else {
-        panic!("expected one window under the surface root");
-    };
-    let studio = *studio;
+    let studio = keyed(&tester, "studio_gallery");
     let [project] = Finder::Key("input")
         .within(Finder::Key("dialog_panel"))
         .find(&tester.snapshot())
@@ -836,7 +900,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
         .unwrap();
     let studio_row =
         std::iter::successors(tester.tree.parent(exposure), |&id| tester.tree.parent(id))
-            .find(|&id| tester.tree.key(id) == Some("property"))
+            .find(|&id| tester.mounted().unwrap().part(id) == Some("property"))
             .unwrap();
     let studio_row_height = tester.tree.bounds(studio_row).unwrap().height;
     assert!(
@@ -844,12 +908,12 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
         "the status line needs room below the editor"
     );
     let frame = tester.tree.parent(project).unwrap();
-    for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [34, 34, 34], [27, 27, 27]),
-        ("light", [255, 255, 255], [223, 223, 227]),
-        ("dark", [34, 34, 34], [27, 27, 27]),
+    for (dark, app_rgb, studio_rgb) in [
+        (true, [34, 34, 34], [27, 27, 27]),
+        (false, [255, 255, 255], [223, 223, 227]),
+        (true, [34, 34, 34], [27, 27, 27]),
     ] {
-        let _ = tester.store.set(scheme, text(color_scheme));
+        let _ = tester.store.set(scheme, dark.into());
         tester.tree.set_focus(Some(project));
         tester.pump(Duration::ZERO).unwrap();
         let color = |[red, green, blue]: [u8; 3]| Color::from_srgb8(red, green, blue, 255);
@@ -885,6 +949,15 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             })
             .consumed
     );
+    let [attempt] = tester.tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+        panic!("expected one Escape dismissal request");
+    };
+    assert_eq!(attempt.root, dialog);
+    assert!(
+        tester
+            .with_mount(|tree, store, base, _| base.dismiss_attempt(tree, store, attempt))
+            .unwrap()
+    );
     let output = tester.take_output();
     assert_trigger(&tester, &output.actions, dialog, "preview.settings.close");
     assert!(tester.tree.layers().contains(dialog));
@@ -908,8 +981,8 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
 fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
     let (mut tester, scheme, _) = dual_registry();
     let mut renderer = GoldenRenderer::new().unwrap();
-    for color_scheme in ["dark", "light"] {
-        let _ = tester.store.set(scheme, text(color_scheme));
+    for (color_scheme, dark) in [("dark", true), ("light", false)] {
+        let _ = tester.store.set(scheme, dark.into());
         tester.pump_until_settled().unwrap();
         assert!(
             tester
@@ -939,25 +1012,34 @@ fn token_key(key: ast::TokenKey) -> String {
     fret_syntax::decode_string_literal(token.text()).unwrap_or_else(|| token.text().to_owned())
 }
 
-fn schema_keys(tokens: &ast::Tokens) -> BTreeSet<String> {
-    fn collect(group: ast::TokenGroup, prefix: &str, keys: &mut BTreeSet<String>) {
+fn schema_fields(tokens: &ast::Tokens) -> BTreeMap<String, ast::TokenField> {
+    fn collect(
+        group: ast::TokenGroup,
+        prefix: &str,
+        fields: &mut BTreeMap<String, ast::TokenField>,
+    ) {
         let prefix = format!("{prefix}{}.", token_key(group.key().unwrap()));
         for field in group.fields() {
-            assert!(keys.insert(format!("{prefix}{}", token_key(field.key().unwrap()))));
+            let name = format!("{prefix}{}", token_key(field.key().unwrap()));
+            assert!(fields.insert(name, field).is_none());
         }
         for child in group.groups() {
-            collect(child, &prefix, keys);
+            collect(child, &prefix, fields);
         }
     }
 
-    let mut keys = BTreeSet::new();
+    let mut fields = BTreeMap::new();
     for field in tokens.fields() {
-        assert!(keys.insert(token_key(field.key().unwrap())));
+        assert!(
+            fields
+                .insert(token_key(field.key().unwrap()), field)
+                .is_none()
+        );
     }
     for group in tokens.groups() {
-        collect(group, "", &mut keys);
+        collect(group, "", &mut fields);
     }
-    keys
+    fields
 }
 
 #[test]
@@ -975,12 +1057,12 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
             if *file == format!("themes/{base}.fret") {
                 let tokens = module.tokens().next().unwrap();
                 assert_eq!(tokens.name().unwrap().syntax().text(), schema);
-                let names = schema_keys(&tokens);
+                let fields = schema_fields(&tokens);
                 for token in TOKENS
                     .into_iter()
                     .chain(["status.info_tint", "shadow.overlay"])
                 {
-                    assert!(names.contains(token), "{kind}/{file}: missing {token}");
+                    assert!(fields.contains_key(token), "{kind}/{file}: missing {token}");
                 }
             }
             if file == "themes/density.fret" {
@@ -1116,12 +1198,10 @@ fn studio_gallery_monospace_label_paints_fira_mono_for_both_generics() {
         .unwrap()
         .to_owned();
     for family in ["ui-monospace", "monospace"] {
-        pack.replace(palette, source.replace("ui-monospace, monospace", family));
-        let tester = mount_gallery(
-            revision(&mut pack, "dark", STUDIO_SIZE, "", false),
-            STUDIO_SIZE,
-            false,
-        );
+        let fallback = "JetBrains Mono, ui-monospace, monospace";
+        assert!(source.contains(fallback));
+        pack.replace(palette, source.replace(fallback, family));
+        let tester = mount_gallery(studio_workspace(&mut pack, "dark"), STUDIO_SIZE, false);
         let kicker = keyed(&tester, "gallery_kicker");
         let bounds = tester.tree.visual_bounds(kicker).unwrap();
         let glyphs = visual_qa::text_glyphs(&tester)
@@ -1138,12 +1218,13 @@ fn studio_gallery_monospace_label_paints_fira_mono_for_both_generics() {
     }
 }
 
+#[track_caller]
 fn keyed(tester: &FretTester, key: &str) -> NodeId {
-    let [node] = Finder::Key(key)
-        .find(&tester.snapshot())
-        .try_into()
-        .unwrap_or_else(|found: Vec<_>| panic!("expected one {key}, found {found:?}"));
-    node
+    let found = Finder::Key(key).find(&tester.snapshot());
+    let [node] = found.as_slice() else {
+        panic!("expected one {key}, found {found:?}");
+    };
+    *node
 }
 
 #[track_caller]
@@ -1169,6 +1250,37 @@ fn revision(
     aliased: bool,
 ) -> UiBlueprint {
     revision_with_content(pack, theme, size, prefix, aliased, "")
+}
+
+fn studio_workspace(pack: &mut RegistryFixture, theme: &str) -> UiBlueprint {
+    let [width, height] = STUDIO_SIZE;
+    let initial = match theme {
+        "light" => "Light",
+        "dark" => "Dark",
+        "high-contrast" => "HighContrast",
+        _ => panic!("unknown Studio palette {theme}"),
+    };
+    pack.replace(
+        "workspace.fret",
+        format!(
+            r#"@fret(1)
+import {{ Gallery }} from "@fret_ui/stories/studio/workspace.fret"
+import {{ StudioTokens, studio_dark, studio_light, studio_high_contrast }} from "@fret_ui/studio"
+
+enum Palette {{ Dark, Light, HighContrast }}
+
+export component Fixture() {{
+    state palette: Palette = .{initial}
+    stack(key: "viewport", w: {width}px, h: {height}px, bg: $StudioTokens.surface.base)
+        @theme(apply: palette == .Light ? studio_light :
+                     palette == .HighContrast ? studio_high_contrast : studio_dark) {{
+        Gallery()
+    }}
+}}
+"#,
+        ),
+    );
+    pack.load("workspace.fret")
 }
 
 fn revision_with_content(
@@ -1258,8 +1370,8 @@ fn live_component_sources<'a>(
         .live_nodes()
         .filter_map(|node| {
             let span = mounted.source_span(node)?;
-            let asset = blueprint.dependencies.get(span.file_id as usize)?;
-            pack.relative(asset.uri.as_str())
+            let source = blueprint.source_snapshot(span.file_id)?;
+            pack.relative(source.uri()?.as_str())
         })
         .collect()
 }
@@ -1281,9 +1393,10 @@ fn all_components_are_live<'a>(
 
 #[test]
 fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
+    let size = [APP_SIZE[0], 1280];
     let mut pack = RegistryFixture::read("app");
-    let gallery = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
-    let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
+    let gallery = revision(&mut pack, "light", size, "@fret_ui/app/", false);
+    let mut ui = mount_gallery(gallery.clone(), size, false);
     let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
     let section = gallery_section(&ui);
     let mut sources = BTreeSet::new();
@@ -1291,32 +1404,60 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
         assert!(ui.store.commit_local_value(section, page.into()).is_some());
         ui.pump(Duration::ZERO).unwrap();
         if page == 2 {
-            ui.click(
-                &Finder::Label("Show transfer activity").and(Finder::Role(SemanticsRole::Switch)),
-                true,
-            )
-            .unwrap();
+            let switch =
+                Finder::Label("Show transfer activity").and(Finder::Role(SemanticsRole::Switch));
+            let [node] = switch.find(&ui.snapshot()).try_into().unwrap();
+            let _ = ui.tree.scroll_into_view(ui.root(), node);
+            ui.pump(Duration::ZERO).unwrap();
+            ui.click(&switch, true).unwrap();
             ui.pump(Duration::ZERO).unwrap();
         }
         sources.extend(live_component_sources(&pack, &ui, &gallery));
     }
-    for token in TOKENS {
-        let key = mounted_path(&ui, &format!("${token}"));
-        assert_eq!(ui.store.origin(key), Some(PathOrigin::Token));
-        assert!(!matches!(ui.store.get(key), None | Some(UiValue::Null)));
-    }
+    assert_registry_token_values("app");
     pack.replace(
         "app-live.fret",
         include_str!("fixtures/app_live.fret").into(),
     );
     let fixture = pack.load("app-live.fret");
-    let mut ui = mount_registry_blueprint(
-        "app",
-        "Fixture",
-        fixture.clone(),
-        (720.0, 640.0),
-        app_live::store(),
+    let mut store = DataStore::new();
+    let entries = [(1u64, "Draft"), (2u64, "Final")];
+    set_list(&mut store, "initial_range", [20.0.into(), 80.0.into()]);
+    set_list(&mut store, "initial_exports", []);
+    set_list(
+        &mut store,
+        "choices",
+        entries.map(|(id, label)| {
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("disabled", false.into()),
+            ])
+        }),
     );
+    set_list(
+        &mut store,
+        "slides",
+        entries.map(|(id, label)| record([("id", id.into()), ("label", text(label))])),
+    );
+    set_list(
+        &mut store,
+        "steps",
+        entries.map(|(id, label)| {
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("disabled", false.into()),
+                ("completed", false.into()),
+            ])
+        }),
+    );
+    set_list(
+        &mut store,
+        "menu_items",
+        entries.map(|(id, label)| app_menu_item(id, label, [])),
+    );
+    let mut ui = mount_registry_blueprint("app", "Fixture", fixture.clone(), (720.0, 640.0), store);
     ui.pump(Duration::ZERO).unwrap();
     sources.extend(live_component_sources(&pack, &ui, &fixture));
     let stories = [
@@ -1339,6 +1480,24 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
         (
             pack.load("@fret_ui/stories/app/overlays.fret"),
             (720.0, 760.0),
+        ),
+        (
+            package_fixtures::fixture(
+                r#"@fret(1)
+import { RadioGroup, ScrollArea, light } from "@fret_ui/app"
+
+export component Story() {
+    state selected: RowKey? = 1u64
+    col @theme(apply: light) {
+        RadioGroup(label: "Quality", selected <=> selected, items: [{ id: 1u64, label: "Draft" }])
+        ScrollArea(w: 120px, h: 80px) {
+            fill { text("Scrollable content", h: 160px) }
+        }
+    }
+}
+"#,
+            ),
+            (720.0, 640.0),
         ),
     ];
     let story_manifests: Vec<_> = stories
@@ -1377,12 +1536,11 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
                 .unwrap_or(entry.name.as_str())
         })
         .collect();
-    for component in fixture.declarations("template").filter(|node| {
+    for component in fixture.declarations("component").filter(|node| {
         node.exported
             && fixture
-                .dependencies
-                .get(node.span.file_id as usize)
-                .and_then(|asset| pack.relative(asset.uri.as_str()))
+                .source_snapshot(node.span.file_id)
+                .and_then(|source| pack.relative(source.uri()?.as_str()))
                 .is_some_and(|uri| uri.starts_with("components/"))
     }) {
         let name = component.arg(0).and_then(|entry| entry.as_str()).unwrap();
@@ -1415,14 +1573,6 @@ fn prepare_gallery(
     rtl: bool,
     options: MountOptions,
 ) -> FretTester {
-    let app = blueprint.dependencies.iter().any(|asset| {
-        asset.uri.as_str().contains("fret-ui/app/") || asset.uri.as_str().contains("fret-ui-app/")
-    }) || blueprint.dependencies.iter().any(|asset| {
-        asset
-            .uri
-            .as_str()
-            .ends_with("components/segmented_control.fret")
-    });
     let mut tester = FretTester::mount_with_options(
         blueprint,
         "Fixture",
@@ -1438,6 +1588,15 @@ fn prepare_gallery(
     if tester.tree.find_by_key(tester.root(), "outline").is_some() {
         attach_outliner(&mut tester);
     }
+    let mount = tester.mounted().unwrap();
+    let documents = mount.module().documents();
+    let app = mount.live_nodes().any(|node| {
+        mount
+            .source_span(node)
+            .and_then(|span| documents.source_snapshot(span.file_id))
+            .and_then(|source| source.uri())
+            .is_some_and(|uri| uri.as_str().contains("@fret_ui/app/"))
+    });
     register_mono(&mut tester);
     if app {
         register_app_fonts(&mut tester);
@@ -1480,13 +1639,15 @@ import { Select } from "@fret_ui/app/components/select.fret"
 
 extern level: Number
 
-extern mode: RowKey?
+extern mode: String?
 
 extern readonly modes: List<String>
 
 export component Main() {
-    Slider(label: "Level", value <=> level)
-    Select(label: "Mode", items: modes, value <=> mode)
+    col @theme(apply: light) {
+        Slider(label: "Level", value <=> level)
+        Select(label: "Mode", items: modes, value <=> mode)
+    }
 }
 "#
         .into(),
@@ -1558,8 +1719,8 @@ export component Main() {
     }
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let level = store.key::<i64>("level");
-    let _ = store.set_typed(level, 2);
+    let level = store.key::<f64>("level");
+    assert!(store.set_typed(level, 2.0));
     let mode = store.path("mode");
     let _ = store.set(mode, text("B"));
     set_list(&mut store, "modes", ["A", "B"].map(text));
@@ -1627,18 +1788,23 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
             .unwrap();
         check_registry_semantics(&tester);
         if kind == "studio" {
+            let gallery = std::str::from_utf8(&pack.assets["gallery.fret"].0).unwrap();
+            let gallery = ast::Module::cast(fret_syntax::parse(gallery).root()).unwrap();
+            let imports: Vec<_> = gallery
+                .imports()
+                .filter_map(|import| import.source())
+                .map(|path| {
+                    path.text()
+                        .trim_matches('"')
+                        .trim_start_matches("./")
+                        .to_owned()
+                })
+                .collect();
             all_components_are_live(
-                blueprint
-                    .dependencies
-                    .iter()
-                    .filter_map(|asset| pack.relative(asset.uri.as_str())),
+                imports.iter().map(String::as_str),
                 &live_component_sources(&pack, &tester, &blueprint),
             );
-            for token in TOKENS {
-                let key = mounted_path(&tester, &format!("${token}"));
-                assert_eq!(tester.store.origin(key), Some(PathOrigin::Token));
-                assert!(!matches!(tester.store.get(key), None | Some(UiValue::Null)));
-            }
+            assert_registry_token_values("studio");
         }
         let root = keyed(&tester, "viewport");
         let scroll_port = (kind == "app").then(|| {
@@ -1671,8 +1837,8 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
             .into_iter()
             .filter_map(|node| {
                 let span = tester.mounted()?.source_span(node.id)?;
-                let asset = blueprint.dependencies.get(span.file_id as usize)?;
-                pack.relative(asset.uri.as_str())?
+                let source = blueprint.source_snapshot(span.file_id)?;
+                pack.relative(source.uri()?.as_str())?
                     .starts_with("components/")
                     .then_some((node.id, span))
             })
@@ -1692,23 +1858,15 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
             pack.replace(&file, updated);
         }
         let old_background = tester.tree.style(root).unwrap().background;
-        for theme_file in ["themes/light.fret", "themes/dark.fret"] {
-            let theme_source = std::str::from_utf8(&pack.assets[theme_file].0).unwrap();
-            pack.replace(
-                theme_file,
-                theme_source
-                    .lines()
-                    .map(|line| {
-                        if line.trim_start().starts_with("export surface.base:") {
-                            "    export surface.base: Color = #010203"
-                        } else {
-                            line
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
+        let theme_file = "themes/light.fret";
+        let theme_source = std::str::from_utf8(&pack.assets[theme_file].0).unwrap();
+        let (before, after) = if kind == "app" {
+            ("base: Color = #FAFAFA", "base: Color = #010203")
+        } else {
+            ("frame = #DFDFE3", "frame = #010203")
+        };
+        assert!(theme_source.contains(before), "{kind} light palette");
+        pack.replace(theme_file, theme_source.replace(before, after));
         let updated = revision_with_content(&mut pack, "light", size, &prefix, false, extra);
         tester
             .reload(updated)
@@ -1787,12 +1945,126 @@ fn mounted_path(tester: &FretTester, name: &str) -> fret_data::PathId {
         .unwrap_or_else(|| panic!("missing mounted path {name}"))
 }
 
-fn token(tester: &FretTester, name: &str) -> Color {
-    let path = mounted_path(tester, name);
-    let Some(UiValue::Color(color)) = tester.store.get(path) else {
-        panic!("missing color token {name}")
+fn assert_registry_token_values(registry: &'static str) {
+    use std::fmt::Write;
+
+    let (schema, base) = match registry {
+        "app" => ("AppTokens", "light"),
+        "studio" => ("StudioTokens", "dark"),
+        _ => panic!("unknown registry {registry}"),
     };
-    *color
+    let probes: Vec<_> = TOKENS
+        .iter()
+        .map(|name| {
+            let property = match name.split('.').next().unwrap() {
+                "space" | "radius" => "w",
+                "font" if name.starts_with("font.size_") => "font_size",
+                "font" => "font_family",
+                _ => "bg",
+            };
+            (name, property)
+        })
+        .collect();
+    let mut body = String::new();
+    for (name, property) in &probes {
+        writeln!(
+            body,
+            "text(\"Probe\", key: \"{name}\", {property}: ${schema}.{name})"
+        )
+        .unwrap();
+    }
+    let tester = mount_registry_fixture(
+        registry,
+        "Fixture",
+        format!(
+            r#"@fret(1)
+import {{ {schema} }} from "@fret_ui/{registry}/themes/{base}.fret"
+export component Fixture() {{
+    col {{
+        {body}
+    }}
+}}
+"#
+        ),
+        (320.0, 480.0),
+        DataStore::new(),
+    );
+    let mount = tester.mounted().unwrap();
+    for (name, property) in probes {
+        assert!(
+            !matches!(
+                mount.active_prop(&tester.store, keyed(&tester, name), property),
+                None | Some(UiValue::Null)
+            ),
+            "{schema}.{name}"
+        );
+        assert!(tester.store.find_path(name).is_none(), "{schema}.{name}");
+    }
+}
+
+fn registry_palette(registry: &'static str, theme: &str) -> impl Fn(&str) -> Color {
+    use std::fmt::Write;
+
+    let (schema, base, theme_name) = match (registry, theme) {
+        ("app", "light") => ("AppTokens", "light", "light"),
+        ("app", "dark") => ("AppTokens", "light", "dark"),
+        ("app", "high-contrast") => ("AppTokens", "light", "high_contrast"),
+        ("studio", "light") => ("StudioTokens", "dark", "studio_light"),
+        ("studio", "dark") => ("StudioTokens", "dark", "studio_dark"),
+        ("studio", "high-contrast") => ("StudioTokens", "dark", "studio_high_contrast"),
+        _ => panic!("unknown palette {registry}/{theme}"),
+    };
+    let source = package_fixtures::source(&format!("@fret_ui/{registry}/src/themes/{base}.fret"));
+    let module = ast::Module::cast(fret_syntax::parse(source).root()).unwrap();
+    let colors: Vec<_> = schema_fields(&module.tokens().next().unwrap())
+        .into_iter()
+        .filter_map(|(name, field)| {
+            (field.type_expr().unwrap().syntax().text() == "Color").then_some(name)
+        })
+        .collect();
+    let mut probes = String::new();
+    for name in &colors {
+        writeln!(
+            probes,
+            "frame(key: \"{name}\", w: 1px, h: 1px, bg: ${schema}.{name}) {{}}"
+        )
+        .unwrap();
+    }
+    let theme_file = theme.replace('-', "_");
+    let imports = if base == theme_file {
+        format!(
+            "import {{ {schema}, {theme_name} }} from \"@fret_ui/{registry}/themes/{base}.fret\""
+        )
+    } else {
+        format!(
+            "import {{ {schema} }} from \"@fret_ui/{registry}/themes/{base}.fret\"\n\
+             import {{ {theme_name} }} from \"@fret_ui/{registry}/themes/{theme_file}.fret\""
+        )
+    };
+    let tester = mount_registry_fixture(
+        registry,
+        "Fixture",
+        format!(
+            r#"@fret(1)
+{imports}
+export component Fixture() {{
+    stack @theme(apply: {theme_name}) {{
+        {probes}
+    }}
+}}
+"#,
+        ),
+        (16.0, 16.0),
+        DataStore::new(),
+    );
+    let colors: BTreeMap<_, _> = colors
+        .into_iter()
+        .map(|name| {
+            let paint = tester.tree.style(keyed(&tester, &name)).unwrap().background;
+            (name, paint)
+        })
+        .collect();
+    move |name: &str| colors[name.trim_start_matches('$').replace('-', "_").as_str()]
 }
 
 fn luminance(color: Color) -> f32 {
@@ -1819,24 +2091,7 @@ fn contrast_over(foreground: Color, background: Color) -> f32 {
 fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
     for registry in ["app", "studio"] {
         for theme in ["light", "dark", "high-contrast"] {
-            let tester = mount_registry_fixture(
-                registry,
-                "Fixture",
-                format!(
-                    r#"@fret(1)
-
-import "@fret_ui/{registry}/themes/{theme_module}.fret"
-
-export component Fixture() {{
-    frame(bg: $surface.base)
-}}
-"#,
-                    theme_module = theme.replace('-', "_"),
-                ),
-                (160.0, 32.0),
-                DataStore::new(),
-            );
-            let paint = |name: &str| token(&tester, name);
+            let paint = registry_palette(registry, theme);
             let check = |name: &str, ground, surface: &str, minimum| {
                 let ratio = contrast_over(paint(name), ground);
                 assert!(
@@ -2023,13 +2278,13 @@ export component Fixture() {{
 fn studio_high_contrast_keeps_number_text_legible_over_full_fills() {
     let mut store = DataStore::new();
     let value = store.path("value");
-    assert!(store.set(value, 100.into()));
+    assert!(store.set(value, 100.0.into()));
     let mut tester = mount_registry_fixture(
         "studio",
         "Fixture",
         r#"@fret(1)
 
-import "@fret_ui/studio/themes/high_contrast.fret"
+import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
 
 import { ScrubNumber } from "@fret_ui/studio/components/scrub_number.fret"
 
@@ -2038,10 +2293,10 @@ import "@fret_ui/studio/components/property_row.fret"
 extern value: Number?
 
 export component Fixture() {
-    col(gap: 8px) {
-        ScrubNumber(label: "", value <=> value, min: 0, max: 100)
+    col(gap: 8px) @theme(apply: studio_high_contrast) {
+        ScrubNumber(key: "scrub", label: "", value <=> value, min: 0, max: 100)
         drag_number &inspector(value <=> value, min: 0, max: 100, focusable: false) {
-            row &inspector_frame(key: "inspector_frame", w: 100%) as part frame {
+            row &inspector_frame(key: "inspector_frame", w: 100%) {
                 frame &inspector_fill(key: "inspector_fill") as part fill
                 text &inspector_input(key: "inspector_input") as part input
             }
@@ -2054,16 +2309,29 @@ export component Fixture() {
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
-    let bounds = |name| tester.tree.visual_bounds(keyed(&tester, name)).unwrap();
-    for (frame, fill, input) in [
-        ("frame", "fill", "input"),
-        ("inspector_frame", "inspector_fill", "inspector_input"),
+    let scrub = keyed(&tester, "scrub");
+    let scrub_input = controller_part(&tester, scrub, "input");
+    let bounds = |node| tester.tree.visual_bounds(node).unwrap();
+    let paint = registry_palette("studio", "high-contrast");
+    for (frame, fill, input, label) in [
+        (
+            tester.tree.parent(scrub_input).unwrap(),
+            controller_part(&tester, scrub, "fill"),
+            scrub_input,
+            "ScrubNumber",
+        ),
+        (
+            keyed(&tester, "inspector_frame"),
+            keyed(&tester, "inspector_fill"),
+            keyed(&tester, "inspector_input"),
+            "Inspector",
+        ),
     ] {
         let fill_bounds = bounds(fill);
         let input_bounds = bounds(input);
         assert!(
             fill_bounds.width >= input_bounds.width,
-            "{input} is not fully filled"
+            "{label} is not fully filled"
         );
         let background = visual_qa::quad(&tester, bounds(frame)).0;
         let painted_fill = visual_qa::quad(&tester, fill_bounds).0;
@@ -2071,10 +2339,10 @@ export component Fixture() {
             .find(|(_, glyph)| input_bounds.contains(glyph.x, glyph.y))
             .expect("visible number");
         assert_eq!(ink, Color::WHITE);
-        assert_eq!(painted_fill, token(&tester, "$scrub.fill"));
+        assert_eq!(painted_fill, paint("$scrub.fill"));
         let painted_background = composite_over(painted_fill, background);
         let contrast = contrast_over(ink, painted_background);
-        assert!(contrast >= 7.0, "{input}: {contrast:.2}:1 at full fill");
+        assert!(contrast >= 7.0, "{label}: {contrast:.2}:1 at full fill");
     }
 }
 
@@ -2082,7 +2350,7 @@ export component Fixture() {
 fn app_high_contrast_separates_slider_fill_track_and_card() {
     let mut store = DataStore::new();
     let value = store.path("value");
-    assert!(store.set(value, 50.into()));
+    assert!(store.set(value, 50.0.into()));
     let mut tester = mount_registry_fixture(
         "app",
         "Fixture",
@@ -2097,8 +2365,8 @@ import { Slider } from "@fret_ui/app/components/slider.fret"
 extern value: Number
 
 export component Fixture() {
-    Card(w: 240px) {
-        Slider(value <=> value)
+    Card(w: 240px) @theme(apply: high_contrast) {
+        fill { Slider(value <=> value) }
     }
 }
 "#
@@ -2107,11 +2375,17 @@ export component Fixture() {
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
-    let bounds = |name| tester.tree.visual_bounds(keyed(&tester, name)).unwrap();
-    let track = bounds("slider_track");
-    let fill = bounds("slider_fill");
+    let bounds = |node| tester.tree.visual_bounds(node).unwrap();
+    let slider_track = package_fixtures::part(&tester, "track");
+    let track = bounds(
+        tester
+            .tree
+            .find_by_key(slider_track, "slider_track")
+            .unwrap(),
+    );
+    let fill = bounds(package_fixtures::part(&tester, "fill"));
     assert!(fill.width > 0.0 && fill.width < track.width);
-    let card = visual_qa::quad(&tester, bounds("card")).0;
+    let card = visual_qa::quad(&tester, bounds(package_fixtures::part(&tester, "root"))).0;
     let painted_track = visual_qa::quad(&tester, track).0;
     let (painted_fill, _, fill_paint) = visual_qa::quad(&tester, fill);
     assert_eq!(painted_fill, Color::WHITE);
@@ -2153,7 +2427,7 @@ extern winner: Bool?
 export component Fixture() {
     col(w: 240px, h: 200px) {
         Checkbox &check(checked <=> winner)
-        Switch &sw(checked: winner ?? false)
+        Switch &sw(checked <=> winner)
     }
 }
 "#
@@ -2178,19 +2452,19 @@ export component Fixture() {
     tester.pump(Duration::ZERO).unwrap();
     let checkbox = keyed(&tester, "checkbox");
     let switch = keyed(&tester, "switch");
-    let switch_control = keyed(&tester, "switch_control");
     let indicator = keyed(&tester, "checkbox_mark");
     let thumb = keyed(&tester, "switch_thumb");
+    let paint = registry_palette("app", "light");
     let rest_x = tester.tree.bounds(thumb).unwrap().x;
     let checked_x = tester.tree.visual_bounds(thumb).unwrap().x;
     assert!(checked_x > rest_x);
     assert_eq!(
         tester.tree.style(indicator).unwrap().background,
-        token(&tester, "$accent.selection")
+        paint("$accent.selection")
     );
     assert_eq!(
         tester.tree.style(thumb).unwrap().background,
-        token(&tester, "$text.on-selection")
+        paint("$text.on-selection")
     );
     assert!(tester.tree.kind(keyed(&tester, "checkbox_glyph")).is_some());
     for control in [checkbox, switch] {
@@ -2204,7 +2478,7 @@ export component Fixture() {
             tester
                 .mounted()
                 .unwrap()
-                .write_binding(tester.tree.parent(control).unwrap(), "value")
+                .write_binding(control, "value")
                 .unwrap()
                 .path,
             b
@@ -2214,7 +2488,7 @@ export component Fixture() {
     tester.click(&Finder::Key("switch"), true).unwrap();
     accept_write(
         &mut tester,
-        switch_control,
+        switch,
         b,
         false,
         ExpectedWrite::Base(true.into()),
@@ -2232,11 +2506,11 @@ export component Fixture() {
     assert_eq!(tester.tree.visual_bounds(thumb).unwrap().x, rest_x);
     assert_ne!(
         tester.tree.style(indicator).unwrap().background,
-        token(&tester, "$accent.primary")
+        paint("$accent.primary")
     );
     assert_eq!(
         tester.tree.style(thumb).unwrap().background,
-        token(&tester, "$text.muted")
+        paint("$text.muted")
     );
     for control in [checkbox, switch] {
         assert!(
@@ -2260,7 +2534,7 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
 
 import "@fret_ui/stories/app/_command_palette.fret" as app
 
-import "@fret_ui/studio/gallery.fret" as studio
+import "@fret_ui/stories/studio/workspace.fret" as studio
 
 export import "@fret_ui/studio/components/tree_outliner.fret" as outline_rows
 
@@ -2311,7 +2585,11 @@ export component Fixture() {
     ui.pump(Duration::ZERO).unwrap();
     let root = ui.root();
     let row = outliner(&ui).row_node_by_key(&CAMERA_KEY.into()).unwrap();
-    let clear = keyed(&ui, "clear");
+    let [clear] = Finder::Role(SemanticsRole::Button)
+        .and(Finder::Label("Clear"))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
     let panel = ui.tree.find_by_key(root, "command_palette_panel").unwrap();
     ui.tree.set_command_entity(row, Some(text("camera")));
 
@@ -2359,18 +2637,24 @@ export component Fixture() {
             .evaluate_overlay_command(panel, rename, opening, None)
             != fret_core::CommandAvailability::Enabled;
         let result = record([
-            ("id", UiValue::I64(i64::from(command.action.0))),
+            ("id", UiValue::U64(u64::from(command.action.0))),
             ("label", text(&command.label)),
             ("shortcut", text(&shortcut)),
             ("disabled", UiValue::Bool(disabled)),
+            ("detail", UiValue::Null),
         ]);
         set_list(&mut ui.store, "showcase.palette_results", [result]);
         ui.pump(Duration::ZERO).unwrap();
-        let key = keyed(ui, "showcase_palette_shortcut");
-        assert!(
-            matches!(ui.tree.text_content(key), Some(fret_core::text::TextContent::Plain(label)) if label == expected_shortcut)
-        );
-        keyed(ui, "showcase_palette_result")
+        let result = package_fixtures::part(ui, "option");
+        let shortcut = package_fixtures::parts(ui, "shortcut")
+            .find(|&node| {
+                std::iter::successors(ui.tree.parent(node), |&node| ui.tree.parent(node))
+                    .any(|node| node == result)
+            })
+            .and_then(|node| ui.tree.text_content(node))
+            .expect("command result shortcut");
+        assert_eq!(shortcut.as_str(), expected_shortcut);
+        result
     };
 
     let log = open_from(&mut ui, SeatId::PRIMARY, clear);
@@ -2381,8 +2665,8 @@ export component Fixture() {
             .semantic_flags(disabled)
             .contains(SemanticsFlags::DISABLED)
     );
-    ui.click(&Finder::Key("showcase_palette_result"), false)
-        .unwrap();
+    let result = Finder::Role(SemanticsRole::Option).and(Finder::Label("Rename"));
+    ui.click(&result, false).unwrap();
     assert!(ui.take_output().actions.is_empty());
     assert!(ui.store.set(open, UiValue::Bool(false)));
     ui.pump(Duration::ZERO).unwrap();
@@ -2409,13 +2693,12 @@ export component Fixture() {
         )))
     ));
     assert_eq!(render_result(&mut ui, &captured, "F4"), pick);
-    ui.click(&Finder::Key("showcase_palette_result"), true)
-        .unwrap();
+    ui.click(&result, true).unwrap();
     let output = ui.take_output();
     assert_trigger(&ui, &output.actions, pick, "showcase.palette.pick");
     let [
         UiAction::Trigger {
-            payload: Some(UiValue::I64(id)),
+            payload: Some(UiValue::U64(id)),
             command_context: Some(opening),
             ..
         },
@@ -2423,7 +2706,7 @@ export component Fixture() {
     else {
         panic!("expected a palette pick with its opening context");
     };
-    assert_eq!(*id, i64::from(rename.0));
+    assert_eq!(*id, u64::from(rename.0));
     assert_eq!(opening.seat(), seat);
     assert!(
         ui.tree
@@ -2473,8 +2756,9 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
     };
     let ink = tester.tree.style(*caption).unwrap().text_color;
     assert!(contrast_over(ink, fill) >= 3.0);
-    let secondary = token(&tester, "$text.secondary");
-    let disabled = token(&tester, "$text.disabled");
+    let paint = registry_palette("app", "light");
+    let secondary = paint("$text.secondary");
+    let disabled = paint("$text.disabled");
     assert!(
         luminance(ink) > luminance(secondary) && luminance(ink) < luminance(disabled),
         "caption {ink:?}, secondary {secondary:?}, disabled {disabled:?}"
@@ -2482,7 +2766,7 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
     let root = tester.root();
     assert!(!tester.tree.activate_semantic(root, publish));
 
-    let field = Finder::Key("workspace_name").and(Finder::Role(SemanticsRole::TextInput));
+    let field = Finder::Label("Project name").and(Finder::Role(SemanticsRole::TextInput));
     tester.click(&field, true).unwrap();
     let path = mounted_path(&tester, "project_name");
     let input = tester.tree.focused().unwrap();
@@ -2585,7 +2869,7 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         )
         .unwrap();
     tester.pump_until_settled().unwrap();
-    assert_eq!(tester.store.get(quality), Some(&text("High")));
+    assert_eq!(tester.store.get(quality).and_then(UiValue::as_u64), Some(3));
     assert!(
         !tester
             .tree
@@ -2682,7 +2966,10 @@ export component Fixture() {
             .contains(PseudoState::INVALID)
     );
     let style = tester.tree.style(frame).unwrap();
-    assert_eq!(style.border_color, token(&tester, "$status.danger"));
+    assert_eq!(
+        style.border_color,
+        registry_palette("app", "light")("$status.danger")
+    );
     let decoration = style.decoration.unwrap();
     assert_eq!(decoration.ring_width, 3.0);
     assert_eq!(decoration.ring_offset, 0.0);
@@ -2693,7 +2980,7 @@ export component Fixture() {
 #[test]
 fn studio_scrub_routes_edits_through_the_real_numeric_control() {
     let mut pack = RegistryFixture::read("studio");
-    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret_ui/studio/", false);
+    let source = studio_workspace(&mut pack, "light");
     let mut tester = mount_gallery(source, STUDIO_SIZE, false);
     let finder = Finder::Role(SemanticsRole::SpinButton).and(Finder::Label("Exposure"));
     let [field] = finder.find(&tester.snapshot()).try_into().unwrap();
@@ -2721,7 +3008,11 @@ fn studio_scrub_routes_edits_through_the_real_numeric_control() {
     assert!(tester.tree.set_text_selection_utf16(field, [0, len]));
     assert!(tester.dispatch(InputEvent::TextCommit("7".into())).consumed);
     key(&mut tester, KeyCode::Enter);
-    let exposure = mounted_path(&tester, "studio_exposure");
+    let exposure = tester
+        .mounted()
+        .unwrap()
+        .state_path(Some(keyed(&tester, "studio_gallery")), "studio_exposure")
+        .unwrap();
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(
         tester.store.get(exposure).and_then(UiValue::as_f64),
@@ -2734,10 +3025,10 @@ fn studio_scrub_routes_edits_through_the_real_numeric_control() {
 #[test]
 fn studio_label_divider_drags_from_hit_slop_and_resizes_every_property() {
     let mut pack = RegistryFixture::read("studio");
-    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret_ui/studio/", false);
+    let source = studio_workspace(&mut pack, "light");
     let mut tester = mount_gallery(source, STUDIO_SIZE, false);
-    let divider = keyed(&tester, "label_divider");
-    let columns = Finder::Key("label-column").find(&tester.snapshot());
+    let divider = controller_part(&tester, keyed(&tester, "label_split"), "handle");
+    let columns: Vec<_> = package_fixtures::parts(&tester, "label_column").collect();
     assert!(columns.len() >= 5);
     let widths = |tester: &FretTester| {
         columns
@@ -2769,7 +3060,14 @@ fn studio_label_divider_drags_from_hit_slop_and_resizes_every_property() {
     tester.dispatch(drag(PointerPhase::Up(PointerButton::Primary), end));
     tester.pump(Duration::ZERO).unwrap();
     let after = widths(&tester);
-    let fraction = mounted_path(&tester, "inspector_label_fraction");
+    let fraction = tester
+        .mounted()
+        .unwrap()
+        .state_path(
+            Some(keyed(&tester, "studio_gallery")),
+            "inspector_label_fraction",
+        )
+        .unwrap();
     assert!(
         tester
             .store
@@ -2829,8 +3127,12 @@ export component Main() {
         .unwrap();
     let viewport = keyed(&tester, "data_grid_viewport");
     assert!(grids.get(viewport).is_some());
-    set_list(&mut tester.store, "rows", [12, 18].map(UiValue::I64));
-    set_list(&mut tester.store, "columns", [24, 32, 40].map(UiValue::I64));
+    set_list(&mut tester.store, "rows", [12.0, 18.0].map(UiValue::F64));
+    set_list(
+        &mut tester.store,
+        "columns",
+        [24.0, 32.0, 40.0].map(UiValue::F64),
+    );
     tester.pump(Duration::ZERO).unwrap();
     tester
         .sync_mount(|tree, store, mount, delta| {
@@ -2892,13 +3194,13 @@ export component Fixture() {
     );
     let mut store = DataStore::new();
     let chosen = store.path("chosen");
-    assert!(store.set(chosen, text("p0")));
+    assert!(store.set(chosen, 0u64.into()));
     set_list(
         &mut store,
         "presets",
-        (0..20).map(|index| {
+        (0u64..20).map(|index| {
             record([
-                ("id", text(&format!("p{index}"))),
+                ("id", index.into()),
                 ("label", text(&format!("Preset {index}"))),
                 ("disabled", (index == 1).into()),
             ])
@@ -2969,8 +3271,8 @@ export component Fixture() {
         &mut ui,
         control,
         chosen,
-        "p2",
-        ExpectedWrite::Base("p0".into()),
+        2u64,
+        ExpectedWrite::Base(0u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
     assert!(!ui.tree.pseudo_state(trigger).contains(PseudoState::OPEN));
@@ -3003,12 +3305,12 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
         "indentation.fret",
         r#"@fret(1)
 
-import "@fret_ui/studio/themes/dark.fret"
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
 
 import { TreeOutliner } from "@fret_ui/studio/components/tree_outliner.fret"
 
 export component Fixture() {
-    TreeOutliner(label: "Scene objects", view_height: 96px)
+    TreeOutliner(label: "Scene objects", view_height: 96px) @theme(apply: studio_dark)
 }
 "#
         .into(),
@@ -3025,14 +3327,9 @@ export component Fixture() {
     assert_eq!(indent(&tester), 16.0);
     let theme = "themes/dark.fret";
     let source = std::str::from_utf8(&pack.assets[theme].0).unwrap();
-    assert!(source.contains("export space.xl: Number = 12"));
-    pack.replace(
-        theme,
-        source.replace(
-            "export space.xl: Number = 12",
-            "export space.xl: Number = 19",
-        ),
-    );
+    let spacing = "xl: Length = 12px";
+    assert!(source.contains(spacing));
+    pack.replace(theme, source.replace(spacing, "xl: Length = 19px"));
     tester.reload(pack.load("indentation.fret")).unwrap();
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(indent(&tester), 23.0);
@@ -3041,11 +3338,8 @@ export component Fixture() {
 #[test]
 fn studio_outliner_applies_hover_styles_to_resident_rows() {
     let mut pack = RegistryFixture::read("studio");
-    let mut tester = mount_gallery(
-        revision(&mut pack, "dark", STUDIO_SIZE, "", false),
-        STUDIO_SIZE,
-        false,
-    );
+    let mut tester = mount_gallery(studio_workspace(&mut pack, "dark"), STUDIO_SIZE, false);
+    let paint = registry_palette("studio", "dark");
     let [normal, selected] =
         [SCENE_KEY, CAMERA_KEY].map(|key| outliner(&tester).row_node_by_key(&key.into()).unwrap());
     let motion = |tester: &mut FretTester, point| {
@@ -3071,27 +3365,27 @@ fn studio_outliner_applies_hover_styles_to_resident_rows() {
     let unselected_fill = fill_of(&tester, normal);
     assert_eq!(
         fill_of(&tester, selected),
-        token(&tester, "$surface.selected-secondary")
+        paint("$surface.selected-secondary")
     );
     assert!(tester.tree.set_accessibility_focus(tester.root(), selected));
     tester.pump(Duration::ZERO).unwrap();
-    let selected_fill = token(&tester, "$accent.subtle");
+    let selected_fill = paint("$accent.subtle");
     assert_eq!(fill_of(&tester, selected), selected_fill);
 
     cursor_at(&mut tester, normal);
     assert_eq!(
         fill_of(&tester, normal),
-        token(&tester, "$surface.hover"),
+        paint("$surface.hover"),
         "normal row state {:?}, bounds {:?}",
         tester.tree.pseudo_state(normal),
         tester.tree.visual_bounds(normal)
     );
     cursor_at(&mut tester, selected);
     assert_eq!(fill_of(&tester, normal), unselected_fill);
-    let (fill, _, paint) = visual_qa::quad(&tester, tester.tree.visual_bounds(selected).unwrap());
+    let (fill, _, quad) = visual_qa::quad(&tester, tester.tree.visual_bounds(selected).unwrap());
     assert_ne!(fill, selected_fill);
-    assert_ne!(fill, token(&tester, "$surface.hover"));
-    assert_eq!(paint.unwrap().border_color, token(&tester, "$accent.text"));
+    assert_ne!(fill, paint("$surface.hover"));
+    assert_eq!(quad.unwrap().border_color, paint("$accent.text"));
     let state = tester.tree.pseudo_state(selected);
     assert!(state.contains(PseudoState::SELECTED));
 
@@ -3117,7 +3411,16 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     let outline = keyed(&ui, "outline");
     let row = outliner(&ui).row_node_by_key(&CAMERA_KEY.into()).unwrap();
     let label = ui.tree.find_by_key(row, "label").unwrap();
-    let editor = ui.tree.find_by_key(row, "rename").unwrap();
+    let editor = outliner(&ui)
+        .row_slots()
+        .map(|(_, mount)| mount)
+        .find(|mount| mount.is_live_node(row))
+        .and_then(|mount| {
+            mount
+                .live_nodes()
+                .find(|&node| mount.part(node) == Some("input"))
+        })
+        .expect("resident outliner row's inline editor");
     let row_bounds = ui.tree.bounds(row).unwrap();
     let label_bounds = ui.tree.bounds(label).unwrap();
     assert!(
@@ -3195,13 +3498,13 @@ fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
             extern snap_enabled: Bool
             extern split_ratio: Number
             extern inspector_expanded: Bool = "inspector.expanded"
-            extern outliner_selection: List<RowKey>? = "gallery.outliner_selection"
+            extern outliner_selection: List<RowKey> = "gallery.outliner_selection"
             extern picker_open: Bool
             extern asset_query: String
             extern results_empty: Bool = "results_empty"
             extern context_open: Bool = "menu_open"
             extern position: Vec3
-            extern position_x: Number = "position.x"
+            extern position_x: Number? = "explicit_x"
 
             export component Fixture() {{
                 col &component_fixture(key: "component_fixture", w: 560px, h: 280px) {{
@@ -3254,7 +3557,7 @@ export component Fixture() {
             autoplay: autoplay,
             wrap: true,
             show_autoplay_toggle: show_toggle,
-            slides: [{ id: "a", label: "First" }, { id: "b", label: "Second" }],
+            slides: [{ id: 1u64, label: "First" }, { id: 2u64, label: "Second" }],
         )
         button(key: "outside", a11y_label: "Outside")
     }
@@ -3266,7 +3569,7 @@ export component Fixture() {
     );
     ui.dispatch(InputEvent::WindowFocus(true));
     ui.pump(Duration::ZERO).unwrap();
-    let toggle = keyed(&ui, "carousel_autoplay_toggle");
+    let toggle = package_fixtures::part(&ui, "autoplay_toggle");
     let outside = keyed(&ui, "outside");
     let carousel = ui.tree.parent(toggle).unwrap();
     let rotation = |ui: &FretTester, paused| {
@@ -3295,8 +3598,7 @@ export component Fixture() {
     key(&mut ui, KeyCode::Enter);
     ui.pump(Duration::ZERO).unwrap();
     rotation(&ui, true);
-    ui.hover(&Finder::Key("carousel_autoplay_toggle"), true)
-        .unwrap();
+    ui.hover(&Finder::Id(toggle), true).unwrap();
     ui.dispatch(InputEvent::WindowFocus(false));
     ui.pump(Duration::from_millis(250)).unwrap();
     rotation(&ui, true);
@@ -3309,8 +3611,7 @@ export component Fixture() {
     let page = |ui: &FretTester| ui.base.state(carousel).unwrap().accepted_value().as_i64();
     assert_eq!(page(&ui), Some(1));
 
-    ui.click(&Finder::Key("carousel_autoplay_toggle"), true)
-        .unwrap();
+    ui.click(&Finder::Id(toggle), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     rotation(&ui, false);
     assert!(ui.tree.set_focus_in(ui.root(), outside));
@@ -3318,16 +3619,16 @@ export component Fixture() {
     ui.pump(Duration::from_millis(100)).unwrap();
     assert_eq!(page(&ui), Some(2));
 
-    assert!(ui.store.set(autoplay, 0.into()));
+    assert!(ui.store.set(autoplay, 0.0.into()));
     ui.pump(Duration::ZERO).unwrap();
     assert!(
-        Finder::Key("carousel_autoplay_toggle")
-            .find(&ui.snapshot())
-            .is_empty()
+        package_fixtures::parts(&ui, "autoplay_toggle")
+            .next()
+            .is_none()
     );
     assert!(ui.store.set(show_toggle, true.into()));
     ui.pump(Duration::ZERO).unwrap();
-    let shown = keyed(&ui, "carousel_autoplay_toggle");
+    let shown = package_fixtures::part(&ui, "autoplay_toggle");
     assert!(ui.tree.pseudo_state(shown).contains(PseudoState::DISABLED));
     assert_eq!(
         ui.tree.semantic_node(shown).unwrap().label.as_deref(),
@@ -3453,7 +3754,7 @@ import {{ dark }} from "@fret_ui/app/themes/dark.fret"
 import {{ Select }} from "@fret_ui/app/components/select.fret"
 
 export component Fixture() {{
-    state choice: RowKey? = "Pine"
+    state choice: String? = "Pine"
     state open: Bool? = false
     col(w: 280px, h: 280px) @theme(apply: dark) {{
         Select(value <=> choice, open <=> open, items: ["Pine", "Oak", "Birch"]{policy})
@@ -3501,15 +3802,28 @@ export component Fixture() {{
 
 #[test]
 fn checkable_menu_entries_can_override_the_enclosing_close_policy() {
-    for (registry, module, template, label_param, radio, trigger_slot) in [
-        ("app", "menu", "Menu", "trigger_label", r#""radio""#, ""),
+    for (registry, module, template, theme, label_param, checkbox, radio, trigger_slot) in [
+        (
+            "app",
+            "menu",
+            "Menu",
+            "dark",
+            "trigger_label",
+            r#""checkbox""#,
+            r#""radio""#,
+            "",
+        ),
         (
             "studio",
             "context_menu",
             "ContextMenu",
+            "studio_dark",
             "label",
-            "Radio",
-            r#"slot trigger { text("Options") }"#,
+            ".Checkbox",
+            ".Radio",
+            r#"fill target {
+                button(key: "context_target", w: 80px, h: 24px, a11y_label: "Options")
+            }"#,
         ),
     ] {
         let mut ui = mount_registry_fixture(
@@ -3518,15 +3832,15 @@ fn checkable_menu_entries_can_override_the_enclosing_close_policy() {
             format!(
                 r#"@fret(1)
 
-import "./themes/dark.fret"
+import {{ {theme} }} from "@fret_ui/{registry}/themes/dark.fret"
 
-import "./components/{module}.fret"
+import {{ {template} }} from "@fret_ui/{registry}/components/{module}.fret"
 
 export component Fixture() {{
-    col(w: 320px, h: 240px, bg: $surface.base) {{
+    col(w: 320px, h: 240px) @theme(apply: {theme}) {{
         {template}({label_param}: "Options", close_on_select: false, items: [
-                            {{ id: "check", label: "Show guides", default_checked: false }},
-                            {{ id: "radio", label: "Snap to grid", kind: {radio}, close_on_select: true }},
+                            {{ id: 1u64, label: "Show guides", kind: {checkbox}, default_checked: false }},
+                            {{ id: 2u64, label: "Snap to grid", kind: {radio}, close_on_select: true }},
                         ]) {{ {trigger_slot} }}
     }}
 }}
@@ -3536,7 +3850,7 @@ export component Fixture() {{
             DataStore::new(),
         );
         ui.pump(Duration::ZERO).unwrap();
-        ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+        open_test_menu(&mut ui, registry);
         ui.pump(Duration::from_millis(160)).unwrap();
         let [checkbox] = Finder::Role(SemanticsRole::MenuItemCheckBox)
             .find(&ui.snapshot())
@@ -3557,6 +3871,25 @@ export component Fixture() {{
             .unwrap();
         ui.pump(Duration::from_millis(160)).unwrap();
         assert!(menu.find(&ui.snapshot()).is_empty());
+    }
+}
+
+fn open_test_menu(ui: &mut FretTester, registry: &str) {
+    if registry == "app" {
+        ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+    } else {
+        let target = keyed(ui, "context_target");
+        assert!(ui.tree.set_focus_in(ui.root(), target));
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Function(10),
+                fret_core::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
     }
 }
 
@@ -3592,8 +3925,9 @@ export component Fixture() {
     key(&mut ui, KeyCode::Backspace);
     key(&mut ui, KeyCode::Enter);
     ui.pump(Duration::ZERO).unwrap();
-    let number = ui.tree.parent(keyed(&ui, "number_frame")).unwrap();
-    let control = ui.base.control(number).unwrap();
+    let control = std::iter::successors(Some(editor), |&node| ui.tree.parent(node))
+        .find_map(|node| ui.base.control(node))
+        .expect("NumberField drag_number controller");
     assert_eq!(
         ui.base.state(control).unwrap().accepted_value(),
         &UiValue::Null
@@ -3726,7 +4060,7 @@ export component Fixture() {
         .find(&ui.snapshot())
         .try_into()
         .unwrap();
-    let track = ui.tree.children(health)[1];
+    let track = package_fixtures::part(&ui, "segment");
     let ghost = ui.tree.children(track)[0];
     let trail_fraction = |ui: &FretTester| {
         let width = ui.tree.bounds(ghost).unwrap().width;
@@ -3751,7 +4085,11 @@ export component Fixture() {
     for label in ["Downed", "Position, muted", "Rotation, locked"] {
         assert_eq!(Finder::Label(label).find(&snapshot).len(), 1, "{label}");
     }
-    assert_ne!(keyed(&ui, "timeline_mute"), keyed(&ui, "timeline_lock"));
+    let marker = |label| {
+        let [node] = Finder::Label(label).find(&snapshot).try_into().unwrap();
+        node
+    };
+    assert_ne!(marker("Muted"), marker("Locked"));
 }
 
 #[test]
@@ -3768,72 +4106,126 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
         Finder::Role(role).and(Finder::Label(name))
     }
 
-    let items = |radio_kind: &str, host_check: bool, host_radio: bool, local_default: bool| {
+    let items = |registry, host_check, host_radio: bool, local_default| {
+        let item = |id: u64, label, radio, group: &str, checked, default_checked: UiValue| {
+            if registry == "app" {
+                app_menu_item(
+                    id,
+                    label,
+                    [
+                        ("kind", text(if radio { "radio" } else { "checkbox" })),
+                        (
+                            "group",
+                            (!group.is_empty())
+                                .then(|| text(group))
+                                .unwrap_or(UiValue::Null),
+                        ),
+                        ("checked", checked),
+                        ("default_checked", default_checked),
+                    ],
+                )
+            } else {
+                record([
+                    // MenuEntryKind::Checkbox and MenuEntryKind::Radio.
+                    ("kind", (if radio { 2u64 } else { 1u64 }).into()),
+                    ("id", id.into()),
+                    ("label", text(label)),
+                    ("shortcut", UiValue::Null),
+                    ("icon", UiValue::Null),
+                    ("disabled", false.into()),
+                    ("separator", false.into()),
+                    ("checked", checked),
+                    ("close_on_select", UiValue::Null),
+                    ("items", UiValue::List([].into())),
+                    ("group", text(group)),
+                    (
+                        "default_checked",
+                        default_checked.as_bool().unwrap_or(false).into(),
+                    ),
+                    ("destructive", false.into()),
+                ])
+            }
+        };
         [
-            record([
-                ("id", 10.into()),
-                ("label", "Host check".into()),
-                ("checked", UiValue::Bool(host_check)),
-                ("default_checked", true.into()),
-            ]),
-            record([
-                ("id", 11.into()),
-                ("label", "Host radio A".into()),
-                ("kind", radio_kind.into()),
-                ("group", "host".into()),
-                ("checked", UiValue::Bool(!host_radio)),
-            ]),
-            record([
-                ("id", 12.into()),
-                ("label", "Host radio B".into()),
-                ("kind", radio_kind.into()),
-                ("group", "host".into()),
-                ("checked", UiValue::Bool(host_radio)),
-            ]),
-            record([
-                ("id", "check".into()),
-                ("label", "Local check".into()),
-                ("default_checked", UiValue::Bool(local_default)),
-            ]),
-            record([
-                ("id", "radio-a".into()),
-                ("label", "Local radio A".into()),
-                ("kind", radio_kind.into()),
-                ("group", "local".into()),
-                ("default_checked", true.into()),
-            ]),
-            record([
-                ("id", "radio-b".into()),
-                ("label", "Local radio B".into()),
-                ("kind", radio_kind.into()),
-                ("group", "local".into()),
-            ]),
+            item(
+                10,
+                "Host check",
+                false,
+                "",
+                UiValue::Bool(host_check),
+                true.into(),
+            ),
+            item(
+                11,
+                "Host radio A",
+                true,
+                "host",
+                (!host_radio).into(),
+                UiValue::Null,
+            ),
+            item(
+                12,
+                "Host radio B",
+                true,
+                "host",
+                host_radio.into(),
+                UiValue::Null,
+            ),
+            item(
+                13,
+                "Local check",
+                false,
+                "",
+                UiValue::Null,
+                UiValue::Bool(local_default),
+            ),
+            item(
+                14,
+                "Local radio A",
+                true,
+                "local",
+                UiValue::Null,
+                true.into(),
+            ),
+            item(
+                15,
+                "Local radio B",
+                true,
+                "local",
+                UiValue::Null,
+                UiValue::Null,
+            ),
         ]
     };
-    for (registry, module, item_type, radio_kind, menu) in [
+    for (registry, module, item_type, component, theme, menu) in [
         (
             "app",
             "menu",
             "MenuItem",
-            "radio",
-            r#"Menu(trigger_label: "Options", items: entries, check_request: check)"#,
+            "Menu",
+            "dark",
+            r#"Menu(trigger_label: "Options", items: entries) {
+                on check_request(request) => emit check(request)
+            }"#,
         ),
         (
             "studio",
             "context_menu",
             "MenuEntry",
-            "Radio",
+            "ContextMenu",
+            "studio_dark",
             r#"
-ContextMenu(label: "Options", items: entries, check_request: check) {
-    fill trigger {
-        text("Options")
+ContextMenu(label: "Options", items: entries) {
+    on check(request) => emit check(request)
+    fill target {
+        button(key: "context_target", w: 80px, h: 24px, a11y_label: "Options")
     }
 }
 "#,
         ),
     ] {
         let items = |host_check, host_radio, local_default| {
-            items(radio_kind, host_check, host_radio, local_default)
+            items(registry, host_check, host_radio, local_default)
         };
         let mut store = DataStore::new();
         set_list(&mut store, "entries", items(false, false, true));
@@ -3844,16 +4236,16 @@ ContextMenu(label: "Options", items: entries, check_request: check) {
             format!(
                 r#"@fret(1)
 
-import "./components/{module}.fret"
+import {{ {component}, {item_type}, MenuCheckRequest }} from "@fret_ui/{registry}/components/{module}.fret"
 
-import "./themes/dark.fret"
+import {{ {theme} }} from "@fret_ui/{registry}/themes/dark.fret"
 
-extern entries: List<{item_type}>
+extern readonly entries: List<{item_type}>
 
 action check(MenuCheckRequest) = "test.menu.check"
 
 export component Fixture() {{
-    col(w: 100%, h: 100%, align_x: .start) {{
+    col(w: 100%, h: 100%, align_x: .start) @theme(apply: {theme}) {{
         {menu}
     }}
 }}
@@ -3863,7 +4255,7 @@ export component Fixture() {{
             store,
         );
         let open = |ui: &mut FretTester| {
-            ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+            open_test_menu(ui, registry);
             ui.pump_until_settled().unwrap();
             assert!(ui.take_output().actions.is_empty());
         };
@@ -3886,7 +4278,7 @@ export component Fixture() {{
                     [UiAction::Trigger { action, source: actual, payload: Some(payload), .. }]
                         if *actual == source
                             && ui.store.action_interner().resolve(*action) == Some("test.menu.check")
-                            && *payload == record([("key", UiValue::I64(id)), ("checked", UiValue::Bool(next))])
+                            && *payload == record([("key", UiValue::U64(id)), ("checked", UiValue::Bool(next))])
                 ),
                 "{registry}: {actions:?}"
             );
@@ -3961,9 +4353,9 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
         assert!(store.set(query, text("")));
         assert!(store.set(empty, false.into()));
         let body = if bind_empty {
-            "AssetPickerPopover(open: picker_open, query: asset_query, empty: results_empty)"
+            "AssetPickerPopover(open <=> picker_open, query <=> asset_query, empty: results_empty)"
         } else {
-            "AssetPickerPopover(open: picker_open, query: asset_query)"
+            "AssetPickerPopover(open <=> picker_open, query <=> asset_query)"
         };
         let mut ui = mount_studio_component(body, store);
         let results = keyed(&ui, "asset_picker_results");
@@ -3993,7 +4385,7 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
             ui.tree.semantic_node(row).unwrap().label.as_deref(),
             Some("Mesh")
         );
-        let message = Finder::Key("asset_picker_empty");
+        let message = Finder::Role(SemanticsRole::Status).and(Finder::Label("No matching assets"));
         assert!(message.find(&ui.snapshot()).is_empty());
         if bind_empty {
             ui.base
@@ -4061,10 +4453,10 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
     let mut tester = mount_studio_component(
         r#"
 InspectorSection(label: "Local", expanded: false) {
-    text("Local body")
+    fill { text("Local body") }
 }
 InspectorSection(label: "Controlled", expanded <=> inspector_expanded) {
-    text("Controlled body")
+    fill { text("Controlled body") }
 }
 "#,
         store,
@@ -4092,8 +4484,12 @@ InspectorSection(label: "Controlled", expanded <=> inspector_expanded) {
         )
         .unwrap();
     tester.pump(Duration::from_millis(30)).unwrap();
-    let expanded_chevron = tester.tree.find_by_key(local, "expanded_chevron").unwrap();
-    let collapsed_chevron = tester.tree.find_by_key(local, "collapsed_chevron").unwrap();
+    let [chevrons, _label] = tester.tree.children(local) else {
+        panic!("expected the inspector disclosure icons and label");
+    };
+    let &[collapsed_chevron, expanded_chevron] = tester.tree.children(*chevrons) else {
+        panic!("expected collapsed and expanded disclosure icons");
+    };
     assert_eq!(tester.tree.style(expanded_chevron).unwrap().opacity, 1.0);
     assert_eq!(tester.tree.style(collapsed_chevron).unwrap().opacity, 0.0);
     assert!(
@@ -4140,21 +4536,18 @@ InspectorSection(label: "Controlled", expanded <=> inspector_expanded) {
 fn studio_dock_hover_survives_widget_reconciliation() {
     let mut pack = RegistryFixture::read("studio");
     for palette in ["dark", "light", "high-contrast"] {
-        let mut tester = mount_gallery(
-            revision(&mut pack, palette, STUDIO_SIZE, "", false),
-            STUDIO_SIZE,
-            false,
-        );
+        let mut tester = mount_gallery(studio_workspace(&mut pack, palette), STUDIO_SIZE, false);
         let finder = Finder::Label("Timeline").and(Finder::Role(SemanticsRole::Tab));
         let [tab] = finder.find(&tester.snapshot()).try_into().unwrap();
         let idle = tester.tree.style(tab).unwrap().background;
         tester.hover(&finder, true).unwrap();
         tester.pump(Duration::from_millis(30)).unwrap();
-        let hovered = token(&tester, "$surface.hover");
+        let hovered = registry_palette("studio", palette)("$surface.hover");
         let intermediate = tester.tree.style(tab).unwrap().background;
         assert_ne!(intermediate, idle, "{palette}");
         assert_ne!(intermediate, hovered, "{palette}");
-        tester.pump(Duration::from_millis(50)).unwrap();
+        // DockTabSkin's hover transition runs for 90 ms.
+        tester.pump(Duration::from_millis(60)).unwrap();
         assert_eq!(
             tester.tree.style(tab).unwrap().background,
             hovered,
@@ -4170,12 +4563,15 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
 
     let mut store = DataStore::new();
     let position = store.path("position");
-    assert!(store.set(position, UiValue::Vec3([1.0, 2.0, 3.0])));
-    let explicit_x = store.path("position.x");
+    assert!(store.set(
+        position,
+        record([("x", 1.0.into()), ("y", 2.0.into()), ("z", 3.0.into())])
+    ));
+    let explicit_x = store.path("explicit_x");
     assert!(store.set(explicit_x, 99.0.into()));
     let mut tester = mount_studio_component(
         r#"
-        Vec3Row &bound(value <=> position, label: "Translation", step: 1, overridden: true, keyframed: true, mixed: true, can_reset: true, can_keyframe: true) {
+        Vec3Row &bound(value <=> position, label: "Translation", step: 1, overridden: true, keyframe_state: .Keyed, mixed: true, can_reset: true, can_keyframe: true) {
             on reset => emit position_reset("translation")
             on keyframe => emit position_keyframe("translation")
         }
@@ -4294,18 +4690,28 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
         .children(keyed(&tester, "component_fixture"))
         .try_into()
         .unwrap();
-    let authored_search = tester.tree.find_by_key(authored, "search").unwrap();
+    let search_of = |tester: &FretTester, console| {
+        package_fixtures::parts(tester, "search")
+            .find(|&node| {
+                std::iter::successors(tester.tree.parent(node), |&node| tester.tree.parent(node))
+                    .any(|node| node == console)
+            })
+            .expect("LogConsole search input")
+    };
+    let authored_search = search_of(&tester, authored);
     assert!(tester.tree.set_focus_in(tester.root(), authored_search));
     tester.dispatch(InputEvent::TextCommit("  TEXTURE PACK  ".into()));
     tester.pump(Duration::ZERO).unwrap();
-    let [message] = Finder::Key("message")
-        .find(&tester.snapshot())
+    let [message] = package_fixtures::parts(&tester, "message")
+        .collect::<Vec<_>>()
         .try_into()
-        .unwrap();
+        .expect("one console message after filtering");
     assert!(
         matches!(tester.tree.text_content(message), Some(fret_core::text::TextContent::Plain(message)) if message == "Texture pack offline")
     );
-    let warnings = Finder::Label("Show Warnings").find(&tester.snapshot());
+    let warnings = Finder::Role(SemanticsRole::CheckBox)
+        .and(Finder::Label("Show Warnings"))
+        .find(&tester.snapshot());
     assert!(tester.tree.set_focus_in(tester.root(), warnings[0]));
     key(&mut tester, KeyCode::Space);
     tester.dispatch(InputEvent::KeyUp {
@@ -4316,7 +4722,7 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
         },
     });
     tester.pump(Duration::ZERO).unwrap();
-    assert!(Finder::Key("message").find(&tester.snapshot()).is_empty());
+    assert!(package_fixtures::parts(&tester, "message").next().is_none());
     assert!(
         tester.snapshot().nodes.iter().any(|node| matches!(
             tester.tree.text_content(node.id),
@@ -4325,7 +4731,7 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
         "the authored console should show its empty state after filtering out the last row"
     );
 
-    let search = tester.tree.find_by_key(external, "search").unwrap();
+    let search = search_of(&tester, external);
     assert!(tester.tree.set_focus_in(tester.root(), search));
     tester.dispatch(InputEvent::TextCommit("Active".into()));
     assert!(tester.tree.set_focus_in(tester.root(), warnings[1]));
@@ -4466,8 +4872,8 @@ ContextMenu(key: "context", open <=> context_open, items: [
     assert!(tester.mounted().unwrap().live_nodes().any(|node| {
         std::iter::successors(Some(node), |&node| tester.tree.parent(node))
             .any(|node| node == rename_item)
-            && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Icon(_)))
-    }));
+            && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Sprite { texture, .. }) if texture.0 != 0)
+    }), "the Rename command must render its registered icon");
     assert!(
         matches!(tester.tree.text_content(package_fixtures::part(&tester, "shortcut")), Some(fret_core::text::TextContent::Plain(shortcut)) if shortcut == "F2")
     );
@@ -4573,7 +4979,7 @@ fn studio_split_panel_forwards_a_direct_value_binding() {
     assert!(store.set(ratio, 0.25.into()));
     let mut tester = mount_studio_component(
         r#"
-SplitPanel(ratio <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
+SplitPanel(key: "split", value <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
     fill first {
         text("Left")
     }
@@ -4584,9 +4990,10 @@ SplitPanel(ratio <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
 "#,
         store,
     );
-    let first = keyed(&tester, "first");
+    let split = keyed(&tester, "split");
+    let first = controller_part(&tester, split, "first");
     assert!((tester.tree.bounds(first).unwrap().width - 140.0).abs() < 1.0);
-    let divider = keyed(&tester, "divider");
+    let divider = controller_part(&tester, split, "handle");
     assert_eq!(tester.tree.bounds(divider).unwrap().width, 1.0);
     assert_eq!(
         tester.tree.semantic_node(divider).unwrap().role,
@@ -4603,69 +5010,66 @@ SplitPanel(ratio <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
 #[test]
 fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     use fret_core::NodeKind;
-    use fret_render::{IconStyle, StrokeLineCap, StrokeLineJoin};
+    use fret_data::runtime::FretBundle;
 
     let mut store = DataStore::new();
     set_list(
         &mut store,
         "path",
         [
-            record([("id", text("root")), ("label", text("Assets"))]),
-            record([("id", text("meshes")), ("label", text("Meshes"))]),
+            record([("id", 1u64.into()), ("label", text("Assets"))]),
+            record([("id", 2u64.into()), ("label", text("Meshes"))]),
         ],
     );
     let checked = store.path("snap_enabled");
     assert!(store.set(checked, false.into()));
     let mut tester = mount_studio_component(
         r#"
-Breadcrumb(items: path, navigable: true) {
+Breadcrumb(items: path) {
     on select(id) => emit asset_folder(id)
 }
-IconButton(label: "Reset camera", icon: $Icons.reset) {
+IconButton(key: "icon_button", label: "Reset camera", icon: $Icons.reset) {
     on activate => emit camera_reset()
 }
-ToggleButton(label: "Snap orbit", icon: $Icons.pin, checked <=> snap_enabled)
+ToggleButton(key: "toggle_button", label: "Snap orbit", icon: $Icons.pin, checked <=> snap_enabled)
 "#,
         store,
     );
-    let icon_path = |tester: &FretTester, node, token, width| {
-        let Some(NodeKind::Icon(icon)) = tester.tree.kind(node) else {
-            panic!("expected an icon");
-        };
-        let [path] = icon.paths() else {
-            panic!("expected one stroke path");
-        };
-        let expected = tester
-            .store
-            .get(mounted_path(tester, token))
+    let bundle = FretBundle::from_fretb(
+        tester.mounted().unwrap().module().fretb_bytes().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let icon_path = |tester: &FretTester, node, name, width| {
+        let asset = tester
+            .mounted()
             .unwrap()
-            .as_str()
-            .unwrap();
-        assert_eq!(path.data, expected);
-        assert_eq!(path.style, IconStyle::Stroke { width });
-        assert_eq!(path.line_cap, StrokeLineCap::Round);
-        assert_eq!(path.line_join, StrokeLineJoin::Round);
+            .active_prop(&tester.store, node, "icon")
+            .and_then(|value| value.as_u64())
+            .and_then(|id| bundle.asset(u32::try_from(id).unwrap()))
+            .expect("registered icon binding");
+        let path = format!("assets/icons/{name}.svg");
+        assert_eq!(bundle.string(asset.path_id), Some(path.as_str()));
+        assert!(
+            matches!(tester.tree.kind(node), Some(NodeKind::Sprite { texture, .. }) if texture.0 != 0),
+            "expected {name} to render its registered icon"
+        );
+        let source = package_fixtures::source(&format!("@fret_ui/icons/{path}"));
+        assert_eq!(source.matches("<path d=\"").count(), 1);
+        assert!(source.contains(&format!("stroke-width=\"{width}\"")));
+        assert!(source.contains("stroke-linecap=\"round\""));
+        assert!(source.contains("stroke-linejoin=\"round\""));
     };
     icon_path(
         &tester,
-        keyed(&tester, "separator"),
-        "$icons::icon.chevron-right",
+        package_fixtures::part(&tester, "separator"),
+        "chevron_right",
         3.0,
     );
     let reset = keyed(&tester, "icon_button");
-    icon_path(
-        &tester,
-        tester.tree.children(reset)[0],
-        "$icons::icon.reset",
-        2.25,
-    );
+    icon_path(&tester, tester.tree.children(reset)[0], "reset", 2.25);
     let snap = keyed(&tester, "toggle_button");
-    icon_path(
-        &tester,
-        tester.tree.children(snap)[0],
-        "$icons::icon.pin",
-        2.25,
-    );
+    icon_path(&tester, tester.tree.children(snap)[0], "pin", 2.25);
     for node in [reset, snap] {
         let bounds = tester.tree.bounds(node).unwrap();
         assert_eq!([bounds.width, bounds.height], [24.0, 24.0]);
@@ -4673,29 +5077,29 @@ ToggleButton(label: "Snap orbit", icon: $Icons.pin, checked <=> snap_enabled)
     tester.click(&Finder::Label("Reset camera"), true).unwrap();
     let output = tester.take_output();
     assert_trigger(&tester, &output.actions, reset, "camera.reset");
-    let segment = keyed(&tester, "segment");
-    tester.click(&Finder::Key("segment"), true).unwrap();
+    let segment = package_fixtures::part(&tester, "segment");
+    let segment_target = Finder::Label("Assets").and(Finder::Role(SemanticsRole::Button));
+    tester.click(&segment_target, true).unwrap();
     let output = tester.take_output();
     assert!(matches!(output.actions.as_slice(),
         [UiAction::Trigger { source, action, payload: Some(id), .. }]
             if *source == segment && tester.store.action_interner().resolve(*action) == Some("asset.folder")
-                && id.as_str() == Some("root")
+                && id.as_u64() == Some(1)
     ));
     tester.click(&Finder::Label("Snap orbit"), true).unwrap();
-    let control = keyed(&tester, "toggle_button_control");
     accept_write(
         &mut tester,
-        control,
+        snap,
         checked,
         true,
         ExpectedWrite::Base(false.into()),
         (ChangeSource::Mouse, ChangeReason::TriggerToggle),
     );
-    tester.hover(&Finder::Key("segment"), true).unwrap();
+    tester.hover(&segment_target, true).unwrap();
     tester.pump_until_settled().unwrap();
     assert_eq!(
         tester.tree.style(snap).unwrap().background,
-        token(&tester, "$accent.subtle")
+        registry_palette("studio", "dark")("$accent.subtle")
     );
 }
 
@@ -4711,15 +5115,15 @@ fn studio_toggle_button_click_action_accompanies_each_activation() {
         let checked = store.path("checked");
         assert!(store.set(checked, false.into()));
         let mut ui = mount_studio_component(
-            r#"ToggleButton(label: "Snap orbit", icon: $Icons.pin, checked <=> checked) {
+            r#"ToggleButton(key: "snap_toggle", label: "Snap orbit", icon: $Icons.pin, checked <=> checked) {
     on activate => emit camera_snap("orbit")
 }"#,
             store,
         );
-        let control = keyed(&ui, "toggle_button_control");
-        let trigger = keyed(&ui, "toggle_button");
+        let control = keyed(&ui, "snap_toggle");
+        let trigger = controller_part(&ui, control, "trigger");
         match activation {
-            "pointer" => ui.click(&Finder::Key("toggle_button"), true).unwrap(),
+            "pointer" => ui.click(&Finder::Key("snap_toggle"), true).unwrap(),
             "keyboard" => {
                 assert!(ui.tree.set_focus_in(ui.root(), trigger));
                 key(&mut ui, KeyCode::Enter);
@@ -4763,44 +5167,34 @@ fn studio_toggle_button_click_action_accompanies_each_activation() {
 
 #[test]
 fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_targets() {
+    use fret_core::layout::ViewportMetrics;
+
+    let size = [160, 32];
     let mut pack = RegistryFixture::read("studio");
     pack.replace(
         "contrast.fret",
         r#"@fret(1)
 
-import "./themes/dark.fret"
-
-import "./themes/high_contrast.fret"
+import { StudioTokens, studio_dark, studio_high_contrast } from "@fret_ui/studio"
 
 export component Fixture() {
-    frame &panel(key: "panel", w: 160px, h: 32px, bg: $surface.raised)
+    frame(key: "panel", w: 160px, h: 32px, bg: $StudioTokens.surface.raised)
+        @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : studio_dark) {}
 }
 "#
         .to_owned(),
     );
-    let mut tester = mount_gallery(pack.load("contrast.fret"), [160, 32], false);
+    let mut tester = mount_gallery(pack.load("contrast.fret"), size, false);
     let panel = keyed(&tester, "panel");
-    let scheme = tester
-        .store
-        .surface_environment_path(tester.tree.id(), tester.root(), "$env.color-scheme")
-        .unwrap();
-    assert!(tester.store.set(scheme, text("dark")));
-    tester.pump(Duration::ZERO).unwrap();
     let dark = tester.tree.style(panel).unwrap().background;
-    let preference = tester
+    let mut environment =
+        SurfaceEnvironment::new(ViewportMetrics::new(size.map(|p| p as f32)), 1.0, 1.0);
+    environment.high_contrast = true;
+    tester
         .store
-        .surface_environment_path(tester.tree.id(), tester.root(), "$env.high-contrast")
-        .unwrap();
-    assert!(tester.store.set(preference, true.into()));
+        .set_surface_environment(&tester.tree, tester.root(), environment);
     tester.pump(Duration::ZERO).unwrap();
-    let paint = |name: &str| {
-        tester
-            .store
-            .get(mounted_path(&tester, name))
-            .unwrap()
-            .as_color()
-            .unwrap()
-    };
+    let paint = registry_palette("studio", "high-contrast");
     assert_ne!(tester.tree.style(panel).unwrap().background, dark);
     assert_eq!(
         tester.tree.style(panel).unwrap().background,
@@ -4859,16 +5253,20 @@ export component Fixture() {
     }
 }
 
-fn set_gallery_palette(tester: &mut FretTester, palette: &str) {
-    let name = if palette == "high-contrast" {
-        "high_contrast"
-    } else {
-        palette
+fn set_workspace_palette(tester: &mut FretTester, palette: &str) {
+    let variant = match palette {
+        "dark" => 0u64,
+        "light" => 1u64,
+        "high-contrast" => 2u64,
+        _ => panic!("unknown Studio palette {palette}"),
     };
-    tester
-        .with_mount(|tree, store, _, mount| mount.set_themes(tree, store, [name.into()]))
-        .unwrap()
-        .unwrap();
+    let path = mounted_path(tester, "palette");
+    assert!(
+        tester
+            .store
+            .commit_local_value(path, variant.into())
+            .is_some()
+    );
     tester.pump_until_settled().unwrap();
 }
 
@@ -4876,41 +5274,38 @@ fn set_gallery_palette(tester: &mut FretTester, palette: &str) {
 fn app_gallery_keeps_checked_styles_in_rtl() {
     let mut pack = RegistryFixture::read("app");
     let source = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
-    let mut ltr = mount_gallery(source.clone(), APP_SIZE, false);
-    let mut rtl = mount_gallery(source, APP_SIZE, true);
-    set_gallery_palette(&mut ltr, "light");
-    set_gallery_palette(&mut rtl, "light");
+    let ltr = mount_gallery(source.clone(), APP_SIZE, false);
+    let rtl = mount_gallery(source, APP_SIZE, true);
 
     let parts = |tester: &FretTester| {
-        let find_parent = |key, label| {
-            let caption = tester
-                .mounted()
-                .unwrap()
-                .live_nodes()
-                .find(|&node| {
-                    tester.tree.key(node) == Some(key)
-                        && matches!(tester.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == label)
-                })
-                .unwrap_or_else(|| panic!("missing {label} {key}"));
-            tester.tree.parent(caption).unwrap()
+        let radio = |group, label| {
+            let [node] = Finder::Label(label)
+                .and(Finder::Role(SemanticsRole::RadioButton))
+                .within(Finder::Label(group).and(Finder::Role(SemanticsRole::RadioGroup)))
+                .find(&tester.snapshot())
+                .try_into()
+                .unwrap();
+            node
         };
-        let track = keyed(tester, "switch_track");
-        let thumb = keyed(tester, "switch_thumb");
-        let balanced = find_parent("radio_caption", "Balanced");
-        let dot = tester.tree.find_by_key(balanced, "radio_dot").unwrap();
+        let [autosave] = Finder::Label("Auto-save")
+            .and(Finder::Role(SemanticsRole::Switch))
+            .find(&tester.snapshot())
+            .try_into()
+            .unwrap();
+        let track = tester.tree.find_by_key(autosave, "switch_track").unwrap();
+        let thumb = tester.tree.find_by_key(track, "switch_thumb").unwrap();
+        let balanced = radio("Render quality", "Balanced");
+        let dot = tester
+            .tree
+            .find_by_key(balanced, "radio_dot")
+            .expect("Balanced radio indicator");
         [
             ("Auto-save track", track),
             ("Auto-save thumb", thumb),
             ("Balanced marker", tester.tree.parent(dot).unwrap()),
             ("Balanced dot", dot),
-            (
-                "Workspace & Settings segment",
-                find_parent("segment_caption", "Workspace & Settings"),
-            ),
-            (
-                "Overview segment",
-                find_parent("segment_caption", "Overview"),
-            ),
+            ("Workspace segment", radio("Gallery section", "Workspace")),
+            ("Overview segment", radio("Preview view", "Overview")),
         ]
     };
     for ((name, ltr_id), (_, rtl_id)) in parts(&ltr).into_iter().zip(parts(&rtl)) {
@@ -4939,9 +5334,8 @@ fn app_gallery_keeps_checked_styles_in_rtl() {
 fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
     let mut pack = RegistryFixture::read("studio");
     for theme in ["light", "dark", "high-contrast"] {
-        let blueprint = revision(&mut pack, theme, STUDIO_SIZE, "@fret_ui/studio/", false);
-        let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
-        set_gallery_palette(&mut tester, theme);
+        let blueprint = studio_workspace(&mut pack, theme);
+        let tester = mount_gallery(blueprint, STUDIO_SIZE, false);
         let background = |key| tester.tree.style(keyed(&tester, key)).unwrap().background;
         assert_eq!(
             background("studio_gallery"),
@@ -4950,14 +5344,15 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
         );
     }
 
-    let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret_ui/studio/", false);
+    let blueprint = studio_workspace(&mut pack, "dark");
     let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
     let row = outliner(&tester)
         .row_node_by_key(&CAMERA_KEY.into())
         .unwrap();
     let label = tester.tree.find_by_key(row, "label").unwrap();
     for theme in ["light", "dark", "high-contrast", "light"] {
-        set_gallery_palette(&mut tester, theme);
+        set_workspace_palette(&mut tester, theme);
+        let paint = registry_palette("studio", theme);
         assert_eq!(
             outliner(&tester).row_node_by_key(&CAMERA_KEY.into()),
             Some(row)
@@ -4965,19 +5360,19 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
         assert_eq!(tester.tree.find_by_key(row, "label"), Some(label));
         assert_eq!(
             tester.tree.style(row).unwrap().background,
-            token(&tester, "$surface.selected-secondary")
+            paint("$surface.selected-secondary")
         );
         assert!(tester.tree.set_accessibility_focus(tester.root(), row));
         tester.pump(Duration::ZERO).unwrap();
         assert_eq!(
             tester.tree.style(row).unwrap().background,
-            token(&tester, "$accent.subtle")
+            paint("$accent.subtle")
         );
         tester.tree.clear_focus_for_seat(fret_core::SeatId::PRIMARY);
         tester.pump(Duration::ZERO).unwrap();
         assert_eq!(
             tester.tree.style(label).unwrap().text_color,
-            token(&tester, "$text.primary")
+            paint("$text.primary")
         );
     }
 }
@@ -4989,8 +5384,7 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
     let prefix = format!("@fret_ui/{kind}/");
     for &(case, theme, rtl) in cases {
         let source = revision(&mut pack, theme, size, &prefix, false);
-        let mut tester = mount_gallery(source, size, rtl);
-        set_gallery_palette(&mut tester, theme);
+        let tester = mount_gallery(source, size, rtl);
         let glyphs = tester.draw_list().glyphs();
         assert!(!glyphs.is_empty());
         assert!(

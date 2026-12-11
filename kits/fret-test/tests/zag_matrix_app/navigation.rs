@@ -15,7 +15,7 @@ use super::{
 
 const TABS: &str = r#"@fret(1)
 
-import { light } from "@fret_ui/app/themes/light.fret"
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
 
 import { Tabs } from "@fret_ui/app/components/tabs.fret"
 
@@ -23,10 +23,10 @@ extern picked: RowKey?
 
 extern activation: String
 
-extern direction: String
+extern rtl: Bool
 
 export component Main() {
-    col(w: 100%, h: 100%, pad: 8px, direction: direction) {
+    col(w: 100%, h: 100%, pad: 8px, direction: rtl ? .rtl : .ltr) @theme(apply: high_contrast) {
         Tabs(
             selected <=> picked,
             activation: activation,
@@ -37,7 +37,7 @@ export component Main() {
             { id: 3u64, label: "Internationalization and accessibility preferences", content: "Preferences" },
             { id: 4u64, label: "Saved configurations and permissions", content: "Configurations" },
         ],
-            w: clamp(0px, 280px, .unbounded),
+            w: 280px,
         )
     }
 }
@@ -76,7 +76,7 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
             &[
                 ("picked", 1_u64.into()),
                 ("activation", activation.into()),
-                ("direction", direction.into()),
+                ("rtl", (direction == "rtl").into()),
             ],
             (320.0, 320.0),
             |env| {
@@ -313,12 +313,13 @@ export component Main() {
 }
 "#;
 
-fn assert_page(ui: &FretTester, current: i64) {
+fn assert_page(ui: &FretTester, current: i64, reading_role: SemanticsRole) {
     assert_eq!(
         control(ui, "carousel").accepted_value().as_i64(),
         Some(current)
     );
-    let status = one(ui, Finder::Role(SemanticsRole::Status));
+    let status = part(ui, "carousel", "status");
+    assert_eq!(ui.tree.semantic_node(status).unwrap().role, reading_role);
     assert_eq!(
         ui.tree.text_content(status).unwrap().as_str(),
         format!("{current} / 2"),
@@ -371,7 +372,7 @@ fn carousel_user_pause_stays_parked_through_hover_focus_and_window_blur() {
     assert_eq!(ui.base.carousel_autoplay_paused(carousel), Some(true));
     assert_eq!(timer_wake(&ui), WakeDemand::Parked);
     assert!(ui.motion_settlement().settled);
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Status);
 
     assert!(
         ui.base
@@ -384,12 +385,12 @@ fn carousel_user_pause_stays_parked_through_hover_focus_and_window_blur() {
     assert_eq!(deadline_ns - ui.tree.frame_monotonic_ns(), 120_000_000);
     advance(&mut ui, 119);
     assert!(ui.take_output().actions.is_empty());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Text);
     advance(&mut ui, 1);
     let write = commit(&mut ui, "page", 2_i64.into());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Text);
     accept(&mut ui, &write, 2_i64.into());
-    assert_page(&ui, 2);
+    assert_page(&ui, 2, SemanticsRole::Text);
 }
 
 const CAROUSEL_SCROLL: &str = r#"@fret(1)
@@ -409,7 +410,7 @@ export component Main() {
                 Carousel(page <=> page, slides: [{ id: 14u64, label: "Intro" }, { id: 15u64, label: "Details" }]) {
                     fill content(slide) {
                         frame(w: 100%, h: 112px) {
-                            text(slide.label, hit: .ignore_tree)
+                            text(slide.label, hit: .none)
                         }
                     }
                 }
@@ -441,7 +442,7 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
     frame(&mut ui);
     assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
     assert!(ui.take_output().actions.is_empty());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Status);
 
     assert!(ui.tree.set_scroll_offset(viewport, [0.0, 0.0]));
     frame(&mut ui);
@@ -453,7 +454,7 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
     frame(&mut ui);
     let write = commit(&mut ui, "page", 2_i64.into());
     accept(&mut ui, &write, 2_i64.into());
-    assert_page(&ui, 2);
+    assert_page(&ui, 2, SemanticsRole::Status);
     assert_eq!(ui.tree.scroll_offset(viewport), [0.0, 0.0]);
     assert!(ui.tree.pointer_capture(id).is_none());
 }

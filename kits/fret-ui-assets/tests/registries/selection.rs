@@ -612,13 +612,16 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         })
         .unwrap();
     assert!(ui.store.set(chosen, 2u64.into()));
+    let revision = ui.store.revision(chosen).unwrap();
     assert!(ui.acknowledge_base_write(
         commit,
         WriteOutcome::Accepted {
             canonical: 2u64.into(),
-            revision: 7
+            revision,
         }
     ));
+    // Publish the local open-channel write at the receipt's timestamp.
+    ui.pump(Duration::ZERO).unwrap();
     assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
     ui.pump(Duration::from_millis(120)).unwrap();
     assert!(!ui.tree.layers().contains(popup));
@@ -639,9 +642,10 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     )
     .unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
-    let [viewport] = *ui.tree.children(popup) else {
-        panic!("select content must contain its viewport");
+    let [popup_input, viewport] = *ui.tree.children(popup) else {
+        panic!("combobox content must contain its search input and results viewport");
     };
+    assert_eq!(popup_input, search);
     assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
     key(
         &mut ui,

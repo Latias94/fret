@@ -4,7 +4,7 @@ use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{Role, TreeId},
 };
-use fret_base::TreeRow;
+use fret_base::{PartId, RowKey, TreeRow};
 use fret_core::{InputEvent, KeyCode, KeyStroke, NodeId, layout::Direction, text::TextLayoutCache};
 use fret_data::{
     DataStore, UiValue,
@@ -100,29 +100,35 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
     let root = ui.root();
     let outline = ui.tree.find_by_key(root, "outline").unwrap();
     let control = ui.base.control(outline).unwrap();
-    let mut child = TreeRow::new("camera", "Camera");
-    child.parent = Some("scene".into());
+    let scene = RowKey::Uint(1);
+    let mut child = TreeRow::new_typed(2_u64, "Camera");
+    child.parent = Some(scene.clone());
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
-            [TreeRow::new("scene", "Scene"), child],
+            [TreeRow::new_typed(scene.clone(), "Scene"), child],
         )
         .unwrap();
     ui.pump(Duration::ZERO).unwrap();
 
-    let row = ui
-        .base
-        .tree_view(control)
-        .unwrap()
-        .row_node("scene")
-        .unwrap();
-    let fold = ui.tree.find_by_key(row, "fold").unwrap();
-    let [toggle] = ui.tree.children(fold) else {
-        panic!("expected a disclosure trigger");
+    let view = ui.base.tree_view(control).unwrap();
+    assert!(view.row_node_by_key(&scene).is_some());
+    let row_part = |part| {
+        ui.tree
+            .node_ids()
+            .find(|&node| {
+                view.row_typed_key(node) == Some(&scene)
+                    && ui
+                        .base
+                        .part_owner(node)
+                        .is_some_and(|owner| owner.part == PartId(part))
+            })
+            .unwrap_or_else(|| panic!("missing Scene row part {part}"))
     };
-    let editor = ui.tree.find_by_key(row, "rename").unwrap();
+    let toggle = row_part("trigger");
+    let editor = row_part("input");
     let targets = [
         (
             ui.tree.find_by_key(root, "number_decrease").unwrap(),
@@ -132,7 +138,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
             ui.tree.find_by_key(root, "number_increase").unwrap(),
             Role::Button,
         ),
-        (*toggle, Role::Button),
+        (toggle, Role::Button),
         (editor, Role::TextInput),
     ];
 
@@ -181,7 +187,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
         &[
             "Decrease value",
             "Increase value",
-            "Expand or collapse",
+            "Expand Scene",
             "Object name",
         ],
     );

@@ -173,7 +173,7 @@ export component Scene() {
             })
         })
         .unwrap();
-    let thumb = ui.tree.children(stick_node)[0];
+    let thumb = crate::package_fixtures::part(&ui, "thumb");
     let start = point(&ui, stick_node);
     let jump = point(&ui, trigger);
     let neutral = point(&ui, thumb);
@@ -217,6 +217,11 @@ export component Scene() {
     assert_eq!(stick.movement(), [1.0, 0.0]);
     assert!(stick.sprinting());
     publish_stick(&mut ui, &stick);
+    eprintln!(
+        "diagnostic touch neutral={neutral:?} thumb={:?} translation={:?}",
+        point(&ui, thumb),
+        ui.tree.transform(thumb)
+    );
     assert!(point(&ui, thumb)[0] > neutral[0] + 16.0);
 
     touch(&mut ui, DOWN.at(SECOND_BUTTON_TOUCH, jump), None);
@@ -298,22 +303,22 @@ state choices: List<String> = ["Audio", "Video", "Controls", "Network", "Accessi
 action peer_pressed()
 
 export component Scene() {
-    row(w: 100%, h: 100%) {
-        SeatModalHost(open: shown, title: "Player one paused", w: 50%) @input_seat(.player_one) {
+    row(w: 100vw, h: 100vh) {
+        SeatModalHost(open: shown, title: "Player one paused", w: 50%, h: .fill) @input_seat(.player_one) {
             fill content {
                 button(key: "opener", a11y_label: "Pause", h: 40px, w: 100px)
             }
             fill modal {
                 for choice in (choices) key (choice) {
-                    button(key: choice, a11y_label: choice, font_size: 1rem, h: clamp(2rem, .fit, .unbounded))
+                    button(key: choice, a11y_label: choice, w: .fill, font_size: 1rem, h: clamp(2rem, .fit, .unbounded))
                 }
             }
         }
-        col(w: 50%) @input_seat(.player_two) {
-            button(key: "peer_a", a11y_label: "Move", h: 40px)
-            base_button() {
+        col(w: 50%, h: .fill) @input_seat(.player_two) {
+            button(key: "peer_a", a11y_label: "Move", w: .fill, h: 40px)
+            base_button(w: .fill) {
                 on press => emit peer_pressed()
-                button(key: "peer_b", a11y_label: "Jump", h: 40px) as part trigger
+                button(key: "peer_b", a11y_label: "Jump", w: .fill, h: 40px) as part trigger
             }
         }
     }
@@ -405,6 +410,7 @@ export component Scene() {
     assert_eq!(ui.tree.layer_open_generation(modal), None);
     assert_eq!(ui.tree.focused_for_seat(P1), Some(opener));
     assert_eq!(ui.tree.focused_for_seat(P2), Some(peer));
+    ui.pump_until_settled().unwrap();
     let verdict = inspect_stale_modal_backdrop(
         &ui.tree,
         root,

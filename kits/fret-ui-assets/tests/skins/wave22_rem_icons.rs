@@ -1,7 +1,11 @@
 use std::{fmt::Write, time::Duration};
 
-use fret_core::layout::ViewportMetrics;
-use fret_render::{Icon, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
+use fret_core::{NodeKind, UiTree, layout::ViewportMetrics};
+use fret_data::{
+    DataStore,
+    runtime::{BundleMountOptions, FretBundle},
+};
+use fret_render::{Icon, IconPath, IconStyle, Rect, StrokeLineCap, StrokeLineJoin, TextureId};
 use fret_test::{FretTester, golden::CpuGoldenRenderer};
 use swash::zeno::{Fill, bounds, validate_svg};
 
@@ -17,16 +21,16 @@ const APP_FONT_SIZES: &[(&str, u16)] = &[
 ];
 const STUDIO_FONT_SIZES: &[(&str, u16)] = &[("sm", 11), ("md", 12), ("lg", 16)];
 const KEYCAPS: [&str; 10] = [
-    "key-command",
-    "key-option",
-    "key-shift",
-    "key-control",
-    "key-enter",
-    "key-backspace",
-    "key-escape",
-    "key-tab",
-    "key-caps-lock",
-    "key-space",
+    "key_command",
+    "key_option",
+    "key_shift",
+    "key_control",
+    "key_enter",
+    "key_backspace",
+    "key_escape",
+    "key_tab",
+    "key_caps_lock",
+    "key_space",
 ];
 
 fn mount(source: String, size: [f32; 2]) -> FretTester {
@@ -48,7 +52,7 @@ import {{ InspectorSection, StatusBar, StudioTokens, studio_{palette} }} from "@
 export component Fixture() {{
     col() @theme(apply: [{palette}, studio_{palette}]) {{
         Button(label: "H")
-        InspectorSection(label: "H", default_expanded: false)
+        InspectorSection(label: "H", expanded: false)
 "#
         );
         for (suffix, _) in APP_FONT_SIZES {
@@ -95,6 +99,36 @@ export component Fixture() {{
     }
 }
 
+fn keycap_svg(svg: &'static str) -> Icon {
+    let (header, paths) = svg.split_once('>').unwrap();
+    let attribute = |source: &'static str, name| {
+        source
+            .split_once(&format!(" {name}=\""))
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+    };
+    let view_box: Vec<f32> = attribute(header, "viewBox")
+        .split_ascii_whitespace()
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let [x, y, width, height] = view_box.try_into().unwrap();
+    assert_eq!(attribute(header, "fill"), "none");
+    assert_eq!(attribute(header, "stroke-linecap"), "round");
+    assert_eq!(attribute(header, "stroke-linejoin"), "round");
+    let stroke = attribute(header, "stroke-width").parse().unwrap();
+    let (path, end) = paths.trim().split_once("/>").unwrap();
+    assert!(path.starts_with("<path "));
+    assert_eq!(end.trim(), "</svg>");
+    Icon::new([IconPath::new(
+        attribute(path, "d"),
+        IconStyle::Stroke { width: stroke },
+    )])
+    .with_view_box(Rect::new(x, y, width, height))
+}
+
 #[test]
 fn keycap_paths_fit_the_icon_viewbox_and_paint_at_16px() {
     let mut source = String::from(
@@ -109,14 +143,59 @@ export component Fixture() {
     for name in KEYCAPS {
         writeln!(
             source,
-            "        icon($Icons.{}, size: 16px, color: #fff)",
-            name.replace('-', "_")
+            "        icon &{name}($Icons.{name}, size: 16px, color: #fff)"
         )
         .unwrap();
     }
     source.push_str("    }\n}\n");
 
-    let mut ui = mount(source, [200.0, 20.0]);
+    let module = crate::package_fixtures::fixture(&source)
+        .compile(fret_base::CONTROL_TAGS)
+        .unwrap();
+    let bundle =
+        FretBundle::from_fretb(module.fretb_bytes().unwrap(), &Default::default()).unwrap();
+    let textures = KEYCAPS.map(|name| {
+        let suffix = format!("/icons/{name}.svg");
+        let (id, asset) = (0..bundle.asset_count())
+            .find_map(|id| {
+                let asset = bundle.asset(id)?;
+                bundle
+                    .string(asset.path_id)?
+                    .ends_with(&suffix)
+                    .then_some((id, asset))
+            })
+            .unwrap_or_else(|| panic!("missing bundle asset for {name}"));
+        (asset.digest, TextureId(id + 1))
+    });
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = bundle
+        .mount(
+            "Fixture",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                textures: &textures,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (name, (_, texture)) in KEYCAPS.into_iter().zip(textures) {
+        let node = mounted.named_node(name).unwrap();
+        assert!(
+            matches!(tree.kind(node), Some(NodeKind::Sprite { texture: actual, .. }) if *actual == texture),
+            "{name}"
+        );
+        // Resolve the verified asset into a vector icon for CPU capture.
+        let svg =
+            crate::package_fixtures::source(&format!("@fret_ui/icons/assets/icons/{name}.svg"));
+        tree.node_mut(node)
+            .unwrap()
+            .set_kind(NodeKind::Icon(keycap_svg(svg)))
+            .unwrap();
+    }
+
+    let mut ui = FretTester::new(tree, store, mounted.root(), (200.0, 20.0));
     ui.set_screen_overlay(true);
     ui.pump(Duration::ZERO).unwrap();
     let icons = ui.draw_list().icons();

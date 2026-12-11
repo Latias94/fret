@@ -111,9 +111,13 @@ extern with_description: Bool
 
 extern hide_description: Bool
 
+keyframes panel_exit {
+    from { opacity: 1.0; }
+    to { opacity: 0.0; }
+}
+
 skin PanelSkin {
-    opacity: 1.0
-    @transition(prop: .opacity, duration: 200ms, curve: .linear)
+    @animation(track: "exit", frames: panel_exit, duration: 200ms, curve: .linear, phase: .exit)
     border_width: 1px
 }
 
@@ -127,7 +131,6 @@ export component Scene() {
             col(
                 key: "panel",
                 a11y_label: "Settings",
-                described_by: "#description #absent #fallback #description",
                 w: 240px,
                 h: 154px,
                 pad: 12px,
@@ -233,10 +236,12 @@ fn published(frame: &TreeUpdate, id: Option<AccessId>) -> Option<&Node> {
 
 #[test]
 fn dialog_receipts_survive_focus_data_and_preferences_then_reopen_during_exit() {
-    let local = OVERLAY.replace(
-        "        dialog(key: \"control\", open <=> shown) {",
-        "        frame &pane(w: 100%, h: 280px) @portal_host(space: .local, clip: .surface, modal: .surface) {\n        dialog(key: \"control\", open <=> shown) @portal(to: &pane) {",
-    ).replace("    }\n}\n", "        }\n    }\n}\n");
+    let local = OVERLAY
+        .replace(
+            "        dialog(key: \"control\", open <=> shown) {",
+            "        dialog &pane(key: \"control\", open <=> shown, w: .fill, h: 280px) @portal_host(space: .local, clip: .panel, modal: .local) {",
+        )
+        .replace(") as part content {", ") @portal(to: &pane) as part content {");
     let mut ui = mount(&local, overlay_store());
     let root = ui.root();
     let shown = ui.store.path("shown");
@@ -376,6 +381,16 @@ fn dialog_and_popover_publish_only_live_description_targets_after_opener_removal
         OpenRequest::take(&mut ui, control, shown, SeatId::PRIMARY, true).accept(&mut ui);
         frame(&mut ui);
         let fallback = node(&ui, "fallback");
+        let link_descriptions = |ui: &mut FretTester, targets: &[NodeId]| {
+            // v1 DSL references a single handle. Use the semantics API for the multi-target case.
+            let mut semantics = ui.tree.authored_semantics(panel).unwrap().clone();
+            semantics.set_described_by_targets(targets.iter().copied());
+            ui.tree
+                .node_mut(panel)
+                .unwrap()
+                .set_semantics(Some(semantics))
+                .unwrap();
+        };
         let assert_links = |ui: &mut FretTester, expected: &[NodeId]| {
             let (bridge, projection) = accesskit_frame(ui);
             let panel =
@@ -386,10 +401,12 @@ fn dialog_and_popover_publish_only_live_description_targets_after_opener_removal
                 .collect();
             assert_eq!(panel.described_by(), expected);
         };
+        link_descriptions(&mut ui, &[fallback]);
         assert_links(&mut ui, &[fallback]);
         assert!(ui.store.set(description, true.into()));
         frame(&mut ui);
         let details = node(&ui, "description");
+        link_descriptions(&mut ui, &[details, fallback, details]);
         assert_links(&mut ui, &[details, fallback]);
         assert!(ui.store.set(hidden, true.into()));
         frame(&mut ui);
@@ -445,9 +462,9 @@ export component Scene() {
         drawer(key: "control", open <=> shown, side: .bottom, swipe: true) {
             col(key: "panel", w: 240px, a11y_label: "Filters", h: clamp(0px, 220px, 100vh)) as part content {
                 frame(key: "grip", h: 28px) as part handle
-        scroll_view(key: "scroll", axis: .y, w: 100%, h: clamp(0px, 100%, .unbounded)) {
+                scroll_view(key: "scroll", axis: .y, w: .fill, h: 1fr) {
                     for i in ([0, 1, 2, 3, 4, 5, 6, 7]) key (i) {
-                        button(key: f"item-{i}", a11y_label: f"Filter {i}", h: 40px)
+                        button(key: f"item-{i}", a11y_label: f"Filter {i}", w: .fill, h: 40px)
                     }
                 }
             }

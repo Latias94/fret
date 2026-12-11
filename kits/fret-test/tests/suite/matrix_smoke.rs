@@ -317,6 +317,14 @@ fn amount_store() -> DataStore {
     store
 }
 
+fn scrubber_without_caret_blink() -> String {
+    let source =
+        crate::package_fixtures::source("@fret_ui/studio/src/components/scrub_number.fret");
+    let editor = "text_input(";
+    assert_eq!(source.matches(editor).count(), 1);
+    source.replace(editor, "text_input(caret_blink_ms: 0,")
+}
+
 fn with_revision_check(
     session: &mut MatrixSession<'_>,
     contract: impl FnOnce(&mut MatrixSession<'_>) -> Result<(), StepError>,
@@ -335,7 +343,24 @@ fn with_revision_check(
         Some(original),
         "initial fixture background"
     );
-    contract(session)?;
+    contract(session).inspect_err(|error| {
+        let message = error.to_string();
+        if message.contains("could not reach") {
+            let ui = session.tester();
+            for id in ui.tree.node_ids().filter(|id| message.contains(&format!("{id:?}"))) {
+                eprintln!("diagnostic focus {id:?} {:?} {:?} {:?} {:?} focused {:?} visible {:?}", ui.tree.key(id), ui.tree.kind(id), ui.tree.focus_mode(id), ui.tree.visual_bounds(id), ui.tree.focused(), ui.tree.is_painted(id));
+            }
+        }
+        if let StepError::Test(fret_test::TestError::Missed { node, hit, .. }) = error {
+            let ui = session.tester();
+            let mount = ui.mounted().unwrap();
+            for id in std::iter::once(*node).chain(hit.iter().copied()) {
+                eprintln!("diagnostic matrix {id:?}: key={:?}, part={:?}, kind={:?}, parent={:?}, bounds={:?}, label={:?}",
+                    ui.tree.key(id), mount.part(id), ui.tree.kind(id), ui.tree.parent(id),
+                    ui.tree.visual_bounds(id), ui.tree.semantic_node(id).map(|node| node.label));
+            }
+        }
+    })?;
     let expected = if session.perturbation() == Perturbation::MidGestureHotReload {
         Color::from_srgb8(0x55, 0x22, 0x88, 0xff)
     } else {
@@ -410,9 +435,7 @@ fn app_contracts_run_on_both_skins() {
 #[test]
 fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
     // The fixture parks the caret timer so this test can require a fully parked surface.
-    let official =
-        include_str!("../../../../registries/fret-ui-studio/src/components/scrub_number.fret")
-            .replace("key: \"input\"", "key: \"input\", caret_blink_ms: 0");
+    let official = scrubber_without_caret_blink();
     let files = [
         ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_STUDIO),
@@ -664,8 +687,8 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
             item_key: "\0u2",
         },
     ),
-    ("carousel.previous", Locator::Key("carousel_previous")),
-    ("carousel.next", Locator::Key("carousel_next")),
+    ("carousel.previous", part("carousel", "previous")),
+    ("carousel.next", part("carousel", "next")),
     (
         "carousel.slide_first",
         Locator::NthPart {
@@ -708,25 +731,27 @@ export component VendorMenu() {
 export component VendorTabs() {
     state tab: String? = "general"
     tabs(value <=> tab, indicator_duration: 0) {
-        row(gap: 6px) as part strip {
-            vendor_frame(item_key: "general", key: "v-tab-first", a11y_label: "General", w: 90px, h: 30px) as part tab {
-                text("General")
+        col() {
+            row(gap: 6px) as part strip {
+                vendor_frame(item_key: "general", key: "v-tab-first", a11y_label: "General", w: 90px, h: 30px) as part tab {
+                    text("General", selectable: false)
+                }
+                vendor_frame(
+                    item_key: "advanced",
+                    key: "v-tab-second",
+                    a11y_label: "Advanced",
+                    w: 90px,
+                    h: 30px,
+                ) as part tab {
+                    text("Advanced", selectable: false)
+                }
             }
-            vendor_frame(
-                item_key: "advanced",
-                key: "v-tab-second",
-                a11y_label: "Advanced",
-                w: 90px,
-                h: 30px,
-            ) as part tab {
-                text("Advanced")
+            vendor_frame(item_key: "general", key: "v-panel-first") as part panel {
+                text("General pane")
             }
-        }
-        vendor_frame(item_key: "general", key: "v-panel-first") as part panel {
-            text("General pane")
-        }
-        vendor_frame(item_key: "advanced", key: "v-panel-second") as part panel {
-            text("Advanced pane")
+            vendor_frame(item_key: "advanced", key: "v-panel-second") as part panel {
+                text("Advanced pane")
+            }
         }
     }
 }
@@ -882,7 +907,7 @@ export component VendorTreeRow() {
     state row_key: String = ""
     state label: String = ""
     vendor_frame(w: 240px, h: 24px, focus_mode: .accessibility) as part item {
-        text(label, hit: .ignore_tree)
+        text(label, hit: .none)
     }
 }
 
@@ -982,9 +1007,7 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(passed, tree_fixtures.len() * 3 * PREFERENCES.len());
 
-    let official =
-        include_str!("../../../../registries/fret-ui-studio/src/components/scrub_number.fret")
-            .replace("key: \"input\"", "key: \"input\", caret_blink_ms: 0");
+    let official = scrubber_without_caret_blink();
     let scrub_files = [
         ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_STUDIO),
@@ -994,6 +1017,11 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
             official.as_str(),
         ),
     ];
+    let scrub_locators = [
+        SURFACE_LOCATOR,
+        ("scrubber.handle", part("drag_number", "handle")),
+        ("scrubber.input", part("drag_number", "input")),
+    ];
     let scrub_fixtures = [
         SkinFixture::new(
             SkinVariant::Official,
@@ -1001,11 +1029,7 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
             "Main",
             SIZE,
             MemoryFixtureAssets::new(&scrub_files).with_packages(packages()),
-            &[
-                SURFACE_LOCATOR,
-                ("scrubber.handle", Locator::Key("scrub-handle")),
-                ("scrubber.input", Locator::Key("input")),
-            ],
+            &scrub_locators,
         ),
         SkinFixture::new(
             SkinVariant::RenamedThirdParty,
@@ -1130,13 +1154,15 @@ export component MainTransfer() {
         align_x: .start,
         skin: MatrixSurfaceSkin,
     ) {
-        slot_transfer(key: "v-transfer", gap: 8px) {
+        slot_transfer(key: "v-transfer") {
             on transfer(from: source, to: destination) => emit transferred({ from: source, to: destination })
-            vendor_frame(item_key: 1u64, key: "v-slot-sword", w: 68px, h: 68px) as part slot {
-                text("Sword", hit: .ignore_tree)
-            }
-            vendor_frame(item_key: 2u64, key: "v-slot-shield", w: 68px, h: 68px) as part slot {
-                text("Shield", hit: .ignore_tree)
+            row(gap: 8px) {
+                vendor_frame(item_key: 1u64, key: "v-slot-sword", w: 68px, h: 68px) as part slot {
+                    text("Sword", hit: .none)
+                }
+                vendor_frame(item_key: 2u64, key: "v-slot-shield", w: 68px, h: 68px) as part slot {
+                    text("Shield", hit: .none)
+                }
             }
         }
     }
@@ -1155,7 +1181,7 @@ export component MainCapture() {
         input_capture(key: "v-capture", value: "Key(E)") {
             on change(next) => emit rebound(next)
             vendor_frame(key: "v-capture-trigger", a11y_label: "Interact: Key(E)", w: 110px, h: 34px) as part trigger {
-                text("Key(E)", hit: .ignore_tree)
+                text("Key(E)", hit: .none)
             }
         }
     }
@@ -1503,7 +1529,8 @@ official::Slider(value <=> level, label: "Brightness", step: 5, w: 240px)
 "#,
         ),
         r#"
-slider(w: 200px, value: 40, min: 0, max: 100, step: 5) {
+state level: Number = 40
+slider(w: 200px, value <=> level, min: 0, max: 100, step: 5) {
     frame(w: 200px, h: 24px) as part track {
         frame(w: 20px, h: 24px, a11y_label: "Brightness") as part thumb
     }
@@ -1583,7 +1610,7 @@ scroll_area(w: 210px, h: 116px, visibility: "always") {
 }
 "#,
         &[
-            ("range.handle", part("scroll_area", "vertical-thumb")),
+            ("range.handle", part("scroll_area", "vertical_thumb")),
             ("range.viewport", part("scroll_area", "viewport")),
         ],
         expanded_axes(STANDARD_INPUTS),
@@ -1608,11 +1635,17 @@ state fruit: RowKey? = null
 official::Combobox(value <=> fruit, w: 240px, items: [{ id: 1u64, label: "Apple" }, { id: 2u64, label: "Pear" }])
 "#).park_editor("text_input(\n                w: 100%,\n                skin: FieldSkin,"), r#"
 combobox() {
-    frame(w: 180px, h: 34px, a11y_label: "Choose fruit") as part trigger
-    col(w: 180px) as part content {
-        text_input(h: 32px, a11y_label: "Filter fruit", caret_blink_ms: 0) as part input
-        text("Apple", item_key: 1u64, h: 32px) as part option
-        text("Pear", item_key: 2u64, h: 32px) as part option
+    col() {
+        frame(w: 180px, h: 34px, a11y_label: "Choose fruit") as part trigger
+        col(w: 180px) as part content {
+            text_input(h: 32px, a11y_label: "Filter fruit", caret_blink_ms: 0) as part input
+            frame(item_key: 1u64, a11y_label: "Apple", w: .fill, h: 32px) as part option {
+                text("Apple", hit: .none)
+            }
+            frame(item_key: 2u64, a11y_label: "Pear", w: .fill, h: 32px) as part option {
+                text("Pear", hit: .none)
+            }
+        }
     }
 }
 "#, &filter_locators("combobox"), expanded_axes(STANDARD_INPUTS), app::run_combobox_contract);
@@ -1628,17 +1661,19 @@ official::CommandPalette(open <=> open, items: [{ id: 1u64, label: "Apple" }, { 
 "#).park_editor("key: \"command_palette_search\","), r#"
 state open: Bool = false
 command_palette(open <=> open, authored_results: true) {
-            button(w: 140px, h: 34px, a11y_label: "Commands") as part trigger
-            col(w: 220px, a11y_label: "Commands") as part content {
-                text_input(h: 32px, a11y_label: "Filter commands", caret_blink_ms: 0) as part input
-                col() as part results {
-                    button(item_key: 1u64, a11y_label: "Apple", h: 32px) as part option
-                    button(item_key: 2u64, a11y_label: "Pear", h: 32px) as part option {
-                        on click => { set open = false; emit selected(2u64) }
-                    }
+    col() {
+        button(w: 140px, h: 34px, a11y_label: "Commands") as part trigger
+        col(w: 220px, a11y_label: "Commands") as part content {
+            text_input(h: 32px, a11y_label: "Filter commands", caret_blink_ms: 0) as part input
+            col(w: .fill) as part results {
+                button(item_key: 1u64, a11y_label: "Apple", w: .fill, h: 32px) as part option
+                button(item_key: 2u64, a11y_label: "Pear", w: .fill, h: 32px) as part option {
+                    on click => { set open = false; emit selected(2u64) }
                 }
             }
         }
+    }
+}
 "#, &filter_locators("command_palette"), expanded_axes(STANDARD_INPUTS), app::run_command_palette_contract);
 }
 
@@ -1652,7 +1687,7 @@ official::Form(label: "Registration", show_submit: true) {
             on submit => emit submitted()
             fields::Field(label: "Name", required: true, required_message: "Enter your name") {
                 fill(invalid) {
-                    text_input(key: "name", h: 32px, value <=> name using .change, caret_blink_ms: 0)
+                    text_input(key: "name", w: 164px, h: 32px, value <=> name using .change, caret_blink_ms: 0)
                 }
             }
         }
@@ -1665,14 +1700,18 @@ official::Form(label: "Registration", show_submit: true) {
         r#"
 state name: String = ""
 form(a11y_label: "Registration") {
-            on submit => emit submitted()
-            field(required: true, required_message: "Enter your name") {
-                text("Name") as part label
+    on submit => emit submitted()
+    col(gap: 8px, align_x: .start) {
+        field(required: true, required_message: "Enter your name") {
+            col(align_x: .start) {
+                text("Name", selectable: false) as part label
                 text_input(key: "name", w: 164px, h: 32px, value <=> name using .change, caret_blink_ms: 0) as part input
                 text("") as part error
             }
-            button(a11y_label: "Submit", w: 120px, h: 32px) as part trigger
         }
+        button(a11y_label: "Submit", w: 120px, h: 32px) as part trigger
+    }
+}
 "#,
         &[
             ("form.root", Locator::Control("form")),
@@ -1700,17 +1739,19 @@ official::Accordion(expanded <=> expanded, w: 260px, items: [
         ),
         r#"
 accordion(w: 220px) {
-    frame() as part heading {
-        frame(item_key: 1u64, a11y_label: "Overview", w: 220px, h: 32px) as part trigger
-    }
-    col(item_key: 1u64) as part content {
-        text("Project details")
-    }
-    frame() as part heading {
-        frame(item_key: 2u64, a11y_label: "Notes", w: 220px, h: 32px) as part trigger
-    }
-    col(item_key: 2u64) as part content {
-        text("Project notes")
+    col() {
+        frame() as part heading {
+            frame(item_key: 1u64, a11y_label: "Overview", w: 220px, h: 32px) as part trigger
+        }
+        col(item_key: 1u64) as part content {
+            text("Project details")
+        }
+        frame() as part heading {
+            frame(item_key: 2u64, a11y_label: "Notes", w: 220px, h: 32px) as part trigger
+        }
+        col(item_key: 2u64) as part content {
+            text("Project notes")
+        }
     }
 }
 "#,
@@ -1747,11 +1788,11 @@ official::PinInput(value <=> code, length: 4) { on complete(next) => emit comple
 pin_input(length: 4, pattern: "numeric") {
     on complete(next) => emit complete(next)
     text_input(a11y_label: "PIN", w: 144px, h: 32px, caret_blink_ms: 0) as part input
-    row(gap: 4px) {
-        text("", w: 24px, h: 24px) as part slot
-        text("", w: 24px, h: 24px) as part slot
-        text("", w: 24px, h: 24px) as part slot
-        text("", w: 24px, h: 24px) as part slot
+    row(gap: 4px, hit: .none) {
+        text("", w: 24px, h: 24px, selectable: false) as part slot
+        text("", w: 24px, h: 24px, selectable: false) as part slot
+        text("", w: 24px, h: 24px, selectable: false) as part slot
+        text("", w: 24px, h: 24px, selectable: false) as part slot
     }
 }
 "#,
@@ -1770,19 +1811,19 @@ fn hold_button_contract_on_official_and_minimal_skins() {
         OfficialSkin::app(
             "@fret_ui/app/components/button.fret",
             r#"
-official::Button(label: "Confirm", hold_ms: 64) {
+official::Button(label: "Confirm", hold_ms: 64, test_id: "hold-trigger") {
     on activate => emit held()
 }
 "#,
         ),
         r#"
 hold_button(hold_ms: 64) {
-    frame(key: "hold_button", w: 108px, h: 42px, a11y_label: "Confirm") as part trigger {
+    frame(test_id: "hold-trigger", w: 108px, h: 42px, a11y_label: "Confirm") as part trigger {
         on press => emit held()
     }
 }
 "#,
-        &[("hold.trigger", Locator::Key("hold_button"))],
+        &[("hold.trigger", Locator::TestId("hold-trigger"))],
         config,
         app::run_hold_button_contract,
     );
@@ -1809,8 +1850,8 @@ menu_bar(a11y_label: "Main menu") {
     menu() as part entry {
         frame(a11y_label: "File", w: 100px, h: 36px) as part trigger
         col(w: 144px) as part content {
-            menu_item(item_key: 1u64, a11y_label: "Open", h: 30px) as part entry
-            menu_item(item_key: 2u64, a11y_label: "Save", h: 30px) as part entry
+            menu_item(item_key: 1u64, a11y_label: "Open", w: .fill, h: 30px) as part entry
+            menu_item(item_key: 2u64, a11y_label: "Save", w: .fill, h: 30px) as part entry
         }
     }
 }
@@ -1842,7 +1883,7 @@ official::ContextMenu(items: [{ id: 2u64, label: "Rename" }]) {
 context_menu() {
     button(a11y_label: "Actions", w: 112px, h: 34px) as part trigger
     col(w: 132px) as part content {
-        menu_item(item_key: 2u64, a11y_label: "Rename", h: 34px) as part entry {
+        menu_item(item_key: 2u64, a11y_label: "Rename", w: .fill, h: 34px) as part entry {
             on select => emit selected(2u64)
         }
     }
@@ -1996,7 +2037,7 @@ fn toast_viewport_contract_on_official_and_minimal_skins() {
             "official::ToastViewport",
         ),
         r#"
-toast_viewport(w: 240px, visible_count: 1, hit: .ignore_self) {
+toast_viewport(w: 240px, visible_count: 1, hit: .passthrough) {
     row(h: 44px, gap: 8px) as part item {
         text("") as part message
         button(a11y_label: "Dismiss", w: 96px, h: 36px) as part toast_dismiss
@@ -2008,7 +2049,7 @@ toast_viewport(w: 240px, visible_count: 1, hit: .ignore_self) {
             ("toast.item", first_part("toast_viewport", "item")),
             (
                 "toast.dismiss",
-                first_part("toast_viewport", "toast-dismiss"),
+                first_part("toast_viewport", "toast_dismiss"),
             ),
         ],
         expanded_axes(STANDARD_INPUTS),
@@ -2033,10 +2074,10 @@ official::RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label
             extra_import: None,
         },
         r#"
-radial_menu(w: 190px, h: 190px, a11y_label: "Action wheel", deadzone: 20, hit: .stop, value: null) {
+radial_menu(w: 190px, h: 190px, a11y_label: "Action wheel", deadzone: 20, hit: .opaque, value: null) {
     on change(id) => { if (id != null) { emit radial_selected(id ?? "") } }
-    text("East", item_key: "east", hit: .ignore_tree, offset_x: 8px, offset_y: 80px, anchor: .top_end) as part item
-    text("West", item_key: "west", hit: .ignore_tree, offset_x: 8px, offset_y: 80px, anchor: .top_start) as part item
+    text("East", item_key: "east", hit: .none, offset_x: 8px, offset_y: 80px, anchor: .top_end) as part item
+    text("West", item_key: "west", hit: .none, offset_x: 8px, offset_y: 80px, anchor: .top_start) as part item
 }
 "#,
         &[

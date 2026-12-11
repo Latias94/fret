@@ -630,7 +630,8 @@ export component Main() {
     let token = ui.tree.capture_ime_commit(editor).unwrap();
     let focus_rev = ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png🌿葉");
-    ui.click(&Finder::Label("Clear search"), true).unwrap();
+    let clear = Finder::Label("Clear search");
+    ui.click(&clear, true).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(
         ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY),
@@ -650,8 +651,7 @@ export component Main() {
     assert_eq!(ui.tree.marked_range_utf16(editor), None);
     assert_eq!(ui.tree.capture_ime_commit(editor), None);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png葉");
-    ui.click(&fret_test::Finder::Key("search_clear_hit"), true)
-        .unwrap();
+    ui.click(&clear, true).unwrap();
     super::commit(&mut ui, "query", "".into());
     assert_eq!(ui.tree.focused(), Some(editor));
 }

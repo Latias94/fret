@@ -7,7 +7,10 @@ use fret_core::{
 };
 use fret_data::DataStore;
 use fret_render::Color;
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
+
+use super::common::unique;
+use crate::package_fixtures::part;
 
 fn mount(imports: &str, body: &str) -> FretTester {
     let source = format!(
@@ -79,9 +82,9 @@ fn high_contrast_grid_drop_target_wins_over_hover_and_selected_hover() {
     let mut ui = mount(
         HC_APP,
         r#"
-DataGrid() {
+DataGrid() @theme(apply: high_contrast) {
     fill tile {
-        frame(key: "drop-target", w: 70px, h: 42px)
+        frame(key: "drop-target", skin: GridTileSkin, w: 70px, h: 42px)
     }
 }
 "#,
@@ -108,22 +111,30 @@ fn hovered_scroll_track_keeps_three_to_one_contrast_with_idle_thumb() {
     let mut ui = mount(
         HC_APP,
         r#"
-ScrollArea(orientation: "both", visibility: "always", w: 180px, h: 96px) {
+ScrollArea(orientation: "both", visibility: "always", w: 180px, h: 96px) @theme(apply: high_contrast) {
     override part viewport { bg: #000000 }
     frame(w: 540px, h: 320px)
 }
 "#,
     );
-    for part in ["vertical_track", "horizontal_track"] {
-        let track = crate::package_fixtures::part(&ui, part);
-        let thumb = ui.tree.children(track)[0];
+    for (axis, track, thumb) in [
+        (1, "vertical_track", "vertical_thumb"),
+        (0, "horizontal_track", "horizontal_thumb"),
+    ] {
+        let track = part(&ui, track);
+        let thumb = part(&ui, thumb);
         let rect = ui.tree.bounds(track).unwrap();
         let thumb_rect = ui.tree.bounds(thumb).unwrap();
-        let point = [rect.x + rect.width - 2.0, rect.y + rect.height - 2.0];
-        assert!(
-            point[0] > thumb_rect.x + thumb_rect.width
-                || point[1] > thumb_rect.y + thumb_rect.height
-        );
+        let mut point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let track_end = [rect.x + rect.width, rect.y + rect.height][axis];
+        let thumb_end = [
+            thumb_rect.x + thumb_rect.width,
+            thumb_rect.y + thumb_rect.height,
+        ][axis];
+        // Avoid the corner where both tracks overlap.
+        point[axis] = (thumb_end + track_end) * 0.5;
+        assert!(point[axis] > thumb_end && point[axis] < track_end);
+        assert_eq!(ui.tree.hit_test(ui.root(), point), Some(track));
         ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
         settle(&mut ui);
         assert!(ui.tree.pseudo_state(track).contains(PseudoState::HOVERED));
@@ -141,10 +152,10 @@ fn combobox_option_keeps_its_active_indicator_during_pointer_press() {
         import "@fret_ui/app/themes/light.fret"
         import "@fret_ui/app/components/combobox.fret"
         "#,
-        r#"Combobox(value: null, open: true, items: [{ id: "a", label: "Scene" }])"#,
+        r#"Combobox(value: null, open: true, items: [{ id: 1u64, label: "Scene" }])"#,
     );
     press_key(&mut ui, KeyCode::Arrow(NavDirection::Down));
-    let option = keyed(&ui, "combobox_option");
+    let option = part(&ui, "option");
     let edge = |ui: &FretTester| {
         ui.tree
             .style(option)
@@ -179,18 +190,15 @@ fn table_selection_stays_visible_when_hovered_without_keyboard_focus() {
                 import "@fret_ui/app/components/data_table.fret"
                 "#
             ),
-            r#"
-DataTable(viewport_height: 120) {
-    fill row {
-        frame(key: "row", h: 30px) {
-            text("Readme", key: "cell")
-        }
-    }
-}
-"#,
+            &format!(
+                r#"
+DataTable(viewport_height: 120, rows: [{{ id: 1u64, cells: [{{ id: 1u64, label: "Readme" }}] }}])
+    @theme(apply: {theme})
+"#
+            ),
         );
         for key in ["row", "cell"] {
-            let node = keyed(&ui, key);
+            let node = part(&ui, key);
             ui.tree.set_pseudo_state(node, PseudoState::HOVERED, true);
             settle(&mut ui);
             let hovered = ui.tree.style(node).unwrap().background;
@@ -227,8 +235,8 @@ fn studio_property_exposes_state_and_a_copyable_reason() {
         import "@fret_ui/studio/components/property_row.fret"
         "#,
         r#"
-PropertyRow(label: "Exposure", mixed: true, keyframe_state: Driven, reason: "Driven by lighting rig")
-PropertyRow(label: "Gain", keyframed: true)
+PropertyRow(label: "Exposure", mixed: true, keyframe_state: .Driven, reason: "Driven by lighting rig")
+PropertyRow(label: "Gain", keyframe_state: .Animated)
 "#,
     );
     let assert_status = |label: &str| {
@@ -270,14 +278,14 @@ fn studio_dock_tab_announces_unsaved_changes_and_centers_the_dot() {
         "#,
         r#"
 DockTabBar(
-    active: "scene",
+    active: 1u64,
     group_focused: false,
-    tabs: [{ id: "scene", label: "Scene", dirty: true, closable: true }],
+    tabs: [{ id: 1u64, label: "Scene", dirty: true, closable: true }],
 )
 "#,
     );
-    let tab = keyed(&ui, "tab");
-    let dirty = keyed(&ui, "dirty");
+    let tab = part(&ui, "tab");
+    let dirty = part(&ui, "dirty_indicator");
     let sem = ui.tree.semantic_node(tab).unwrap();
     assert_eq!(sem.role, SemanticsRole::Tab);
     assert!(sem.label.unwrap().contains("unsaved changes"));
@@ -318,10 +326,10 @@ fn studio_virtual_asset_grid_keeps_one_tab_stop_and_moves_its_active_option() {
         import "@fret_ui/studio/components/asset_grid.fret"
         "#,
         r#"
-AssetGrid(virtualized: true, content_height: 112) {
+AssetGrid(virtualized: true, content_height: 112px) {
     row() {
-        AssetTile(asset_key: "a", label: "Scene", w: 90px, h: 54px)
-        AssetTile(asset_key: "b", label: "Texture", w: 90px, h: 54px)
+        AssetTile(asset_key: 1u64, label: "Scene", w: 90px, h: 54px)
+        AssetTile(asset_key: 2u64, label: "Texture", w: 90px, h: 54px)
     }
 }
 button(a11y_label: "Next", key: "after-grid", h: 24px)
@@ -355,21 +363,24 @@ fn studio_devtools_tabs_use_roving_keyboard_focus() {
         "#,
         "DevTools()",
     );
-    for (key, tab) in [
-        (KeyCode::Tab, "elements"),
-        (KeyCode::Arrow(NavDirection::Right), "cascade"),
-        (KeyCode::End, "perf"),
-        (KeyCode::Arrow(NavDirection::Left), "events"),
-        (KeyCode::Home, "elements"),
+    for (key, tab, panel) in [
+        (KeyCode::Tab, "Elements", "elements"),
+        (KeyCode::Arrow(NavDirection::Right), "Cascade", "cascade"),
+        (KeyCode::End, "Performance", "performance"),
+        (KeyCode::Arrow(NavDirection::Left), "Events", "events"),
+        (KeyCode::Home, "Elements", "elements"),
     ] {
         press_key(&mut ui, key);
-        let node = keyed(&ui, &format!("devtools-tab-{tab}"));
+        let node = unique(
+            &ui,
+            Finder::Role(SemanticsRole::Tab).and(Finder::Label(tab)),
+        );
         assert_eq!(ui.tree.focused(), Some(node), "{tab}");
         assert!(
             ui.tree.pseudo_state(node).contains(PseudoState::SELECTED),
             "{tab}"
         );
-        let panel = keyed(&ui, &format!("devtools-panel-{tab}"));
+        let panel = part(&ui, panel);
         assert!(
             !ui.tree
                 .semantic_flags(panel)
@@ -378,5 +389,11 @@ fn studio_devtools_tabs_use_roving_keyboard_focus() {
         );
     }
     press_key(&mut ui, KeyCode::Tab);
-    assert_eq!(ui.tree.focused(), Some(keyed(&ui, "devtools_pick")));
+    assert_eq!(
+        ui.tree.focused(),
+        Some(unique(
+            &ui,
+            Finder::Role(SemanticsRole::Button).and(Finder::Label("Pick an element"))
+        ))
+    );
 }

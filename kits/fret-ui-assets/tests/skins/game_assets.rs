@@ -38,7 +38,7 @@ action resume() = "game.resume"
 
 export component Surface() {
     col(w: 100vw, h: 100vh, bg: #FFFFFF)
-        @theme(apply: match viewport { .Desktop => desktop, .Handheld => handheld, .Tv => tv }) {
+        @theme(apply: match viewport { .Handheld => handheld, .Tv => tv, _ => desktop }) {
         slot content {}
     }
 }
@@ -681,10 +681,10 @@ extern tv_viewport: Bool = "tv_viewport"
 
 export component PIE() {
     col(w: 100vw, h: 100vh) {
-        col() @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : (dark_palette ? studio_dark : studio_light)) {
+        col(w: 100%) @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : (dark_palette ? studio_dark : studio_light)) {
             studio::StatusBar(label: "Scene ready", metric: "60 fps")
         }
-        col() @theme(apply: [tv_viewport ? tv : null, $env.prefers_high_contrast ? hud_high_contrast : null]) {
+        col(w: 100%) @theme(apply: [tv_viewport ? tv : null, $env.prefers_high_contrast ? hud_high_contrast : null]) {
             hud::ObjectiveBanner(title: "Secure relay", progress: 0.4)
             frame(key: "game-token-sample", h: 8px, bg: $GameTokens.panel)
         }
@@ -758,7 +758,7 @@ extern viewport: HudViewport = "viewport"
 
 export component SplitHud() {
     row(w: 960px, h: 540px) {
-        row(key: "p1-pane", w: 480px, h: 540px) {
+        stack(key: "p1-pane", w: 480px, h: 540px) {
             game::HudSafeFrame(band: .Title, viewport: viewport, label: "P1 Safe") {
                 fill content {
                     col(gap: 8px) {

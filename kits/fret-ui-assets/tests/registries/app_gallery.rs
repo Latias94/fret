@@ -295,7 +295,17 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
             .surface_layers(root)
             .any(|layer| layer.root == panel)
     );
-    assert!(ui.tree.resolve_dismiss_attempt(attempt, true));
+    assert!(
+        ui.with_mount(|tree, store, base, _| base.dismiss_attempt(tree, store, attempt))
+            .unwrap()
+    );
+    assert!(ui.take_output().actions.iter().any(
+        |action| matches!(action, fret_core::UiAction::Trigger { action, .. }
+        if ui.store.action_interner().resolve(*action) == Some("gallery.export.cancel"))
+    ));
+    assert_eq!(ui.store.get(open), Some(&true.into()));
+    assert!(ui.store.set(open, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(200)).unwrap();
     assert_eq!(ui.tree.focused(), Some(trigger));
     assert_eq!(ui.tree.surface_layers(root).count(), 0);

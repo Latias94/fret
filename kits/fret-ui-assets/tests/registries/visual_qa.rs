@@ -8,6 +8,7 @@ use fret_core::{
     layout::{Direction, OverscrollBehavior},
     observe::SnapshotMode,
     semantics::{SemanticsFlags, SemanticsRole},
+    text::TextContent,
 };
 use fret_data::{DataStore, FieldKind, PathPrivacy, UiReflect, UiSchema, UiValue, fret_schema};
 use fret_inspector::{
@@ -26,8 +27,8 @@ use swash::{
 };
 
 use super::{
-    RegistryFixture, cpu_preview, keyed, mount_registry_fixture, record, set_list, tags, text,
-    token,
+    RegistryFixture, cpu_preview, keyed, mount_registry_fixture, record, registry_palette,
+    set_list, tags, text,
 };
 
 const SIZE: [u32; 2] = [512, 384];
@@ -35,6 +36,16 @@ const SCALE: f32 = 2.0;
 const TICK: Duration = Duration::from_millis(16);
 
 fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> FretTester {
+    mount_with_declarations(registry, theme, "", body, store)
+}
+
+fn mount_with_declarations(
+    registry: &'static str,
+    theme: &str,
+    declarations: &str,
+    body: &str,
+    store: DataStore,
+) -> FretTester {
     let [width, height] = SIZE;
     let theme = theme.replace('-', "_");
     let (theme_name, tokens) = match registry {
@@ -56,13 +67,7 @@ fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> F
         import "@fret_ui/{registry}"
         import {{ {theme_name} }} from "@fret_ui/{registry}/themes/{theme}.fret"
         import {{ {tokens} }} from "@fret_ui/{registry}/themes/{base_theme}.fret"
-        action open_overlay() = "open.overlay"
-        action login_submit() = "login.submit"
-        extern overlay_open: Bool = "open"
-        extern overlay_point: Vec2?
-        extern checked: Bool
-        extern number: Number
-        extern chosen: RowKey?
+        {declarations}
         export component Fixture() {{
             col &canvas(key: "canvas", w: {width}px, h: {height}px, pad: 20px, gap: 12px, align_x: .start,
                 bg: ${tokens}.surface.base) @theme(apply: {theme_name}) {{
@@ -103,10 +108,28 @@ fn settle(ui: &mut FretTester) {
     ui.settle(TICK, 120).unwrap();
 }
 
+#[track_caller]
 fn only(ui: &FretTester, finder: Finder<'_>) -> NodeId {
     let found = finder.find(&ui.snapshot());
     assert_eq!(found.len(), 1, "{finder:?} matched {found:?}");
     found[0]
+}
+
+#[track_caller]
+fn part_in(ui: &FretTester, root: NodeId, name: &str) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    let mut pending = vec![root];
+    let mut found = Vec::new();
+    while let Some(node) = pending.pop() {
+        if mount.part(node) == Some(name) {
+            found.push(node);
+        }
+        pending.extend(ui.tree.children(node));
+    }
+    let [part] = found.as_slice() else {
+        panic!("expected one {name} part under {root:?}, found {found:?}");
+    };
+    *part
 }
 
 fn visual(ui: &FretTester, node: NodeId) -> Rect {
@@ -145,14 +168,6 @@ fn key(ui: &mut FretTester, code: KeyCode, modifiers: Modifiers) {
 
 fn click(ui: &mut FretTester, key: &str) {
     ui.click(&Finder::Key(key), true).unwrap();
-}
-
-fn named_records(rows: impl IntoIterator<Item = (&'static str, &'static str)>) -> UiValue {
-    UiValue::List(
-        rows.into_iter()
-            .map(|(id, label)| record([("id", text(id)), ("label", text(label))]))
-            .collect(),
-    )
 }
 
 fn paint_commands(ui: &FretTester) -> impl Iterator<Item = (&DrawCmd, Affine2d)> {
@@ -251,24 +266,27 @@ fn set_text_ink(ui: &mut FretTester, node: NodeId, color: Color) {
         .unwrap();
 }
 
+#[track_caller]
 pub(super) fn quad(ui: &FretTester, rect: Rect) -> (Color, BorderWidths, Option<&QuadPaint>) {
     let list = ui.draw_list();
-    paint_commands(ui)
-        .find_map(|(cmd, world)| match cmd {
-            DrawCmd::SdfQuad {
-                bounds,
-                fill,
-                border_width,
-                paint,
-                ..
-            } if world.bounds(*bounds) == rect => Some((
-                *fill,
-                *border_width,
-                paint.and_then(|id| list.quad_paint(id)),
-            )),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing DrawList quad at {rect:?}"))
+    let quad = paint_commands(ui).find_map(|(cmd, world)| match cmd {
+        DrawCmd::SdfQuad {
+            bounds,
+            fill,
+            border_width,
+            paint,
+            ..
+        } if world.bounds(*bounds) == rect => Some((
+            *fill,
+            *border_width,
+            paint.and_then(|id| list.quad_paint(id)),
+        )),
+        _ => None,
+    });
+    let Some(quad) = quad else {
+        panic!("missing DrawList quad at {rect:?}");
+    };
+    quad
 }
 
 fn glyph_outline(ui: &FretTester, context: &mut ScaleContext, glyph: PositionedGlyph) -> Rect {
@@ -328,18 +346,23 @@ fn contains_ink(cell: Rect, ink: Rect) -> bool {
 #[test]
 fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
     const BODY: &str = r#"
-DataTable(viewport_height: 30, columns: columns, rows: rows, w: 264px) {
+DataTable(
+    viewport_height: 30,
+    columns: [{ id: 1u64, label: "File" }],
+    rows: [{ id: 1u64, cells: [{ id: 1u64, label: "AtlasPreview" }] }],
+    w: 264px,
+) {
     fill header {
-        text &table_title("Exports", key: "table_title", color: $text.primary, font_size: $font.size_md)
+        text &table_title("Exports", key: "table_title", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
     }
 }
-DataGrid(viewport_height: 56, tile_width: 106, w: 264px) {
+DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
     fill tile {
         frame &tile_a(key: "tile_a", w: 106px, h: 54px) {
-            text &atlas("Atlas", key: "atlas", color: $text.primary, font_size: $font.size_md)
+            text &atlas("Atlas", key: "atlas", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
         }
         frame &tile_b(key: "tile_b", w: 106px, h: 54px) {
-            text &meshes("Meshes", key: "meshes", color: $text.primary, font_size: $font.size_md)
+            text &meshes("Meshes", key: "meshes", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
         }
     }
 }
@@ -347,18 +370,7 @@ DataGrid(viewport_height: 56, tile_width: 106, w: 264px) {
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for theme in ["light", "dark"] {
-        let mut store = DataStore::new();
-        let columns = store.path("columns");
-        assert!(store.set(columns, named_records([("file", "File")])));
-        set_list(
-            &mut store,
-            "rows",
-            [record([
-                ("id", text("one")),
-                ("cells", named_records([("file", "AtlasPreview")])),
-            ])],
-        );
-        let mut ui = mount("app", theme, BODY, store);
+        let mut ui = mount("app", theme, BODY, DataStore::new());
         settle(&mut ui);
         let table = bounds(&ui, "data_table");
         let grid = bounds(&ui, "data_grid");
@@ -375,7 +387,10 @@ DataGrid(viewport_height: 56, tile_width: 106, w: 264px) {
                 Color::from_srgb8(16, 114, 236, 255),
             ),
             (
-                keyed(&ui, "file"),
+                only(
+                    &ui,
+                    Finder::Role(SemanticsRole::ColumnHeader).within(Finder::Key("data_table")),
+                ),
                 "File",
                 Color::from_srgb8(216, 70, 32, 255),
             ),
@@ -512,13 +527,13 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         ("studio", "dark"),
         ("studio", "high-contrast"),
     ] {
-        let mut store = DataStore::new();
-        let number = store.path("number");
-        assert!(store.set(number, 12.0.into()));
-        let control = if registry == "app" {
-            r#"Button(label: "Apply", variant: .Outline, w: 136px)"#
+        let (declarations, control) = if registry == "app" {
+            ("", r#"Button(label: "Apply", variant: .Outline, w: 136px)"#)
         } else {
-            r#"ScrubNumber(value <=> number, w: 136px)"#
+            (
+                "state number: Number? = 12.0",
+                r#"ScrubNumber(value <=> number, w: 136px)"#,
+            )
         };
         let tokens = if registry == "app" {
             "AppTokens"
@@ -532,21 +547,20 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
                 )
             })
             .join("\n");
-        let mut ui = mount(registry, theme, &body, store);
+        let mut ui =
+            mount_with_declarations(registry, theme, declarations, &body, DataStore::new());
         settle(&mut ui);
-        let border = token(
-            &ui,
-            if registry == "studio" {
-                "$border.control"
-            } else {
-                "$border.default"
-            },
-        );
-        let strong = token(&ui, "$border.strong");
-        let focus = token(&ui, "$border.focus");
-        let input = token(&ui, "$surface.input");
-        let raised = token(&ui, "$surface.raised");
-        let base = token(&ui, "$surface.base");
+        let palette = registry_palette(registry, theme);
+        let border = palette(if registry == "studio" {
+            "$border.control"
+        } else {
+            "$border.default"
+        });
+        let strong = palette("$border.strong");
+        let focus = palette("$border.focus");
+        let input = palette("$surface.input");
+        let raised = palette("$surface.raised");
+        let base = palette("$surface.base");
         let high_contrast = theme == "high-contrast";
         let app = registry == "app";
         let check_surrounding_contrast = registry == "studio" || high_contrast;
@@ -576,12 +590,15 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             );
         }
         let control = |ui: &FretTester, surface| {
-            ui.tree
-                .find_by_key(
-                    keyed(ui, surface),
-                    if registry == "app" { "button" } else { "frame" },
+            let root = keyed(ui, surface);
+            if app {
+                only(
+                    ui,
+                    Finder::Role(SemanticsRole::Button).within(Finder::Id(root)),
                 )
-                .unwrap()
+            } else {
+                part_in(ui, root, "input")
+            }
         };
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
@@ -590,7 +607,7 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
             Color::WHITE,
             Color::from_srgb8(245, 245, 245, 255),
         ]) {
-            let ground = token(&ui, &format!("$surface.{surface}"));
+            let ground = palette(&format!("$surface.{surface}"));
             let surrounding_minimum = match (registry, theme, surface) {
                 ("studio", "light", "base") | ("studio", "dark", "elevated") => 2.7,
                 _ => resting_minimum,
@@ -755,7 +772,7 @@ fn visual_qa_disabled_button_contrast() {
     let body = VARIANTS
         .map(|variant| {
             format!(
-                r#"Button(label: "MMMM {variant}", variant: {variant}, disabled: true, w: 172px)"#,
+                r#"Button(label: "MMMM {variant}", variant: .{variant}, disabled: true, w: 172px)"#,
             )
         })
         .join("\n");
@@ -770,7 +787,7 @@ fn visual_qa_disabled_button_contrast() {
                 .iter()
                 .any(|command| matches!(command, DrawCmd::PushLayer { .. }))
         );
-        let surface = token(&ui, "$surface.base");
+        let surface = registry_palette("app", theme)("$surface.base");
         #[cfg(feature = "registry-goldens")]
         let image = pixels::capture(&mut gpu, &ui);
         let mut outlines = ScaleContext::new();
@@ -788,7 +805,7 @@ fn visual_qa_disabled_button_contrast() {
             let rect = visual(&ui, button);
             let style = ui.tree.style(button).unwrap();
             let fill = composite_over(style.background, surface);
-            let caption = ui.tree.find_by_key(button, "caption").unwrap();
+            let caption = part_in(&ui, button, "caption");
             let caption_bounds = visual(&ui, caption);
             let ink = ui.tree.style(caption).unwrap().text_color;
             if variant == "Ghost" {
@@ -849,7 +866,7 @@ row(gap: 24px) {
         )
     };
     let buttons = [find(&ui, "First"), find(&ui, "Second")];
-    let focus_color = token(&ui, "$border.focus");
+    let focus_color = registry_palette("app", "high-contrast")("$border.focus");
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for (focus, ring) in [(0, None), (1, Some(1)), (0, Some(0))] {
@@ -926,27 +943,31 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
     let checked = store.path("checked");
     assert!(store.set(open, false.into()));
     assert!(store.set(checked, false.into()));
-    let mut ui = mount(
+    let mut ui = mount_with_declarations(
         "app",
         "dark",
         r#"
+extern overlay_open: Bool = "open"
+extern checked: Bool
+"#,
+        r#"
 Switch(checked <=> checked)
 Dialog(open <=> overlay_open, title: "Build settings")
-text_input &edited(key: "edited", value: "A", w: 150px, h: 32px, color: $text.primary, bg: $surface.raised)
+text_input &edited(key: "edited", value: "A", w: 150px, h: 32px, color: $AppTokens.text.primary, bg: $AppTokens.surface.raised)
 text_input &sibling(
     key: "sibling",
     value: "Neighbor",
     w: 150px,
     h: 32px,
-    color: $text.primary,
-    bg: $surface.raised,
+    color: $AppTokens.text.primary,
+    bg: $AppTokens.surface.raised,
 )
 "#,
         store,
     );
     settle(&mut ui);
     let panel = ui.tree.find_by_key(ui.root(), "dialog_panel").unwrap();
-    let thumb = |ui: &FretTester| bounds(ui, "switch_thumb");
+    let thumb = |ui: &FretTester| visual(ui, super::package_fixtures::part(ui, "thumb"));
     let opacity = |ui: &FretTester| ui.tree.style(panel).unwrap().opacity;
     let start = thumb(&ui).x;
     let initial_nodes = ui.tree.len();
@@ -1013,7 +1034,7 @@ text_input &sibling(
                 pixels::srgb(composite_over(fading_fill, backdrop)),
             );
         }
-        let track = bounds(&ui, "switch_track");
+        let track = visual(&ui, super::package_fixtures::part(&ui, "track"));
         assert!(!pixels::region(&mid_image, track).eq(pixels::region(&terminal_image, track)));
     }
 
@@ -1106,19 +1127,15 @@ fn visual_qa_rtl_presentation_and_mirroring() {
     let checked = store.path("checked");
     let chosen = store.path("chosen");
     assert!(store.set(checked, true.into()));
-    assert!(store.set(chosen, "mesh".into()));
-    set_list(
-        &mut store,
-        "options",
-        [record([("id", text("mesh")), ("label", text("Mesh"))])],
-    );
-    let mut app = mount(
+    assert!(store.set(chosen, 1u64.into()));
+    let mut app = mount_with_declarations(
         "app",
         "light",
+        "extern checked: Bool\nextern chosen: RowKey?",
         r#"
 Switch(checked <=> checked, w: 148px)
 frame(w: 220px) {
-    Select(options: options, value <=> chosen)
+    Select(options: [{ id: 1u64, label: "Mesh" }], value <=> chosen)
 }
 "#,
         store,
@@ -1126,8 +1143,9 @@ frame(w: 220px) {
     app.tree
         .set_root_language(Direction::Rtl, Some("ar".into()));
     settle(&mut app);
-    let track = bounds(&app, "switch_track");
-    let thumb = bounds(&app, "switch_thumb");
+    let switch = keyed(&app, "switch");
+    let track = visual(&app, part_in(&app, switch, "track"));
+    let thumb = visual(&app, part_in(&app, switch, "thumb"));
     assert!(thumb.x > track.x && thumb.x + thumb.width < center(track)[0] + 1.0);
     assert_eq!(track.intersection(thumb), Some(thumb));
     assert_eq!(center(thumb)[1], center(track)[1]);
@@ -1146,27 +1164,24 @@ frame(w: 220px) {
     assert_eq!(center(arrow)[1], center(trigger_bounds)[1]);
     assert!(glyphs_in(&app, label).count() > 0);
 
-    let mut store = super::gallery_data();
-    let path = store.path("breadcrumbs");
-    assert!(store.set(
-        path,
-        named_records([("home", "Assets"), ("meshes", "Meshes")])
-    ));
-    let mut studio = mount(
+    let mut studio = mount_with_declarations(
         "studio",
         "light",
+        r#"extern outliner_selection: List<RowKey> = "gallery.outliner_selection""#,
         r#"
-TreeOutliner(selection: gallery.outliner_selection, w: 240px)
-Breadcrumb(items: breadcrumbs)
+TreeOutliner(selection <=> outliner_selection, w: 240px)
+Breadcrumb(key: "breadcrumb", items: [{ id: 1u64, label: "Assets" }, { id: 2u64, label: "Meshes" }])
 "#,
-        store,
+        super::gallery_data(),
     );
     studio
         .tree
         .set_root_language(Direction::Rtl, Some("ar".into()));
     super::attach_outliner(&mut studio);
     settle(&mut studio);
-    let row = super::outliner(&studio).row_node("camera").unwrap();
+    let row = super::outliner(&studio)
+        .row_node_by_key(&super::CAMERA_KEY.into())
+        .unwrap();
     assert!(
         studio
             .tree
@@ -1176,18 +1191,20 @@ Breadcrumb(items: breadcrumbs)
     let row_bounds = visual(&studio, row);
     let (_, border, paint) = quad(&studio, row_bounds);
     assert_eq!(border, BorderWidths([0.0, 2.0, 0.0, 0.0]));
-    assert_eq!(paint.unwrap().border_color, token(&studio, "$override.bar"));
+    let palette = registry_palette("studio", "light");
+    assert_eq!(paint.unwrap().border_color, palette("$override.bar"));
     assert!(studio.tree.set_accessibility_focus(studio.root(), row));
     settle(&mut studio);
     let (_, border, paint) = quad(&studio, row_bounds);
     assert_eq!(border, BorderWidths([0.0, 2.0, 0.0, 0.0]));
-    let accent = token(&studio, "$accent.text");
+    let accent = palette("$accent.text");
     assert_eq!(paint.unwrap().border_color, accent);
-    let separator = keyed(&studio, "separator");
+    let breadcrumb_root = keyed(&studio, "breadcrumb");
+    let separator = part_in(&studio, breadcrumb_root, "separator");
     assert!(studio.tree.world_affine(separator).unwrap().to_cols_array()[0] < -0.99);
     let breadcrumb = visual(&studio, separator);
-    let segments = Finder::Key("current").find(&studio.snapshot());
-    let [first, last]: [_; 2] = segments.try_into().unwrap();
+    let first = part_in(&studio, breadcrumb_root, "segment");
+    let last = part_in(&studio, breadcrumb_root, "current");
     assert!(center(visual(&studio, last))[0] < center(breadcrumb)[0]);
     assert!(center(breadcrumb)[0] < center(visual(&studio, first))[0]);
 
@@ -1206,7 +1223,7 @@ Breadcrumb(items: breadcrumbs)
         assert!(thumb_ink.width >= 10.0 && thumb_ink.x + thumb_ink.width <= center(track)[0] + 0.5);
         pixels::assert_color(
             pixels::at(&image, center(thumb)),
-            pixels::srgb(token(&app, "$text.on-selection")),
+            pixels::srgb(registry_palette("app", "light")("$text.on_selection")),
         );
         let ground = pixels::at(&image, [trigger_bounds.x + 4.0, center(trigger_bounds)[1]]);
         let arrow_ink = pixels::ink(&image, arrow, ground).expect("Select chevron ink");
@@ -1239,7 +1256,7 @@ fn breadcrumb_chevron_ink_points_toward_the_next_segment() {
         let mut ui = mount(
             registry,
             "light",
-            r#"Breadcrumb(items: [{ id: "assets", label: "Assets" }, { id: "meshes", label: "Meshes" }])"#,
+            r#"Breadcrumb(items: [{ id: 1u64, label: "Assets" }, { id: 2u64, label: "Meshes" }])"#,
             DataStore::new(),
         );
         let mut cpu = CpuGoldenRenderer::default();
@@ -1290,8 +1307,8 @@ fn app_static_tab_panel_has_a_visible_keyboard_focus_stroke() {
             theme,
             r#"
 Tabs(
-    items: [{ id: "summary", label: "Summary", content: "Static tab content" }],
-    selected: "summary",
+    items: [{ id: 1u64, label: "Summary", content: "Static tab content" }],
+    selected: 1u64,
     w: 280px,
 )
 "#,
@@ -1329,7 +1346,7 @@ fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
         "light",
         r#"
 InputGroup(prefix_text: "Ågj", suffix_text: "Hg", w: 340px) {
-    text_input &editor(key: "editor", value: "Name")
+    text_input &editor(key: "editor", value: "Name", w: 1fr, self_align_y: .stretch)
 }
 "#,
         DataStore::new(),
@@ -1349,7 +1366,7 @@ InputGroup(prefix_text: "Ågj", suffix_text: "Hg", w: 340px) {
     );
     let editor = visual(&ui, keyed(&ui, "editor"));
     assert_eq!(editor.height, content(&ui, group).height);
-    let affix_color = token(&ui, "$text.secondary");
+    let affix_color = registry_palette("app", "light")("$text.secondary");
     let glyphs: Vec<_> = text_glyphs_with_clip(&ui)
         .filter(|(color, _, _)| *color == affix_color)
         .collect();
@@ -1380,7 +1397,10 @@ fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scal
         DataStore::new(),
     );
     settle(&mut app_ui);
-    let avatar = keyed(&app_ui, "avatar");
+    let avatar = only(
+        &app_ui,
+        Finder::Label("Ada Lovelace").and(Finder::Role(SemanticsRole::Image)),
+    );
     assert_eq!(visual(&app_ui, avatar).width, 32.0);
     assert_eq!(visual(&app_ui, avatar).height, 32.0);
 
@@ -1413,27 +1433,14 @@ fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scal
     let mut store = DataStore::new();
     let exposure = store.path("exposure");
     assert!(store.set(exposure, 0.8_f64.into()));
-    let log_entry = store.path("log_entry");
-    assert!(store.set(
-        log_entry,
-        record([
-            ("id", text("row-1")),
-            ("time", text("09:41:02")),
-            ("level", text("info")),
-            ("message", text("Scene loaded")),
-            ("detail", text("First line\nSecond line")),
-        ]),
-    ));
     let mut studio_ui = mount_fixture(
         "studio",
         format!(
             r#"@fret(1)
 
-import {{ LogEntry, LogRow, ScrubNumber, StudioTokens }} from "@fret_ui/studio/index.fret"
+import {{ LogRow, ScrubNumber, StudioTokens }} from "@fret_ui/studio/index.fret"
 
 extern exposure: Number?
-
-extern log_entry: LogEntry?
 
 export component Fixture() {{
     col &canvas(
@@ -1445,8 +1452,14 @@ export component Fixture() {{
         align_x: .start,
         bg: $StudioTokens.surface.base,
     ) {{
-        ScrubNumber(target <=> exposure, label: "EV", accessible_name: "Exposure", w: 220px)
-        LogRow(entry: log_entry, w: 420px)
+        ScrubNumber(value <=> exposure, label: "EV", accessible_name: "Exposure", w: 220px)
+        LogRow(entry: {{
+            id: 1u64,
+            time: "09:41:02",
+            level: .Info,
+            message: "Scene loaded",
+            detail: "First line\nSecond line",
+        }}, w: 420px)
     }}
 }}
 "#,
@@ -1455,15 +1468,17 @@ export component Fixture() {{
         store,
     );
     settle(&mut studio_ui);
-    let handle_1x = visual(&studio_ui, keyed(&studio_ui, "scrub-handle"));
-    let detail_1x = visual(&studio_ui, keyed(&studio_ui, "detail"));
+    let handle = part_in(&studio_ui, studio_ui.root(), "handle");
+    let detail = part_in(&studio_ui, studio_ui.root(), "detail");
+    let handle_1x = visual(&studio_ui, handle);
+    let detail_1x = visual(&studio_ui, detail);
     assert_eq!(handle_1x.width, 24.0);
     assert_eq!(detail_1x.height, 32.0);
 
     studio_ui.set_viewport(viewport);
     settle(&mut studio_ui);
-    let handle_2x = visual(&studio_ui, keyed(&studio_ui, "scrub-handle"));
-    let detail_2x = visual(&studio_ui, keyed(&studio_ui, "detail"));
+    let handle_2x = visual(&studio_ui, handle);
+    let detail_2x = visual(&studio_ui, detail);
     assert!(
         handle_2x.width >= 48.0,
         "scrub handle should scale with rem at 2x text scale: {handle_2x:?}"
@@ -1510,7 +1525,13 @@ fn registered_disabled_commands_keep_disabled_ink_and_cursor_while_hovered() {
         let open = store.path("open");
         assert!(store.set(open, false.into()));
         let command = store.action_interner_mut().intern("test.unavailable");
-        let mut ui = mount(registry, "light", body, store);
+        let mut ui = mount_with_declarations(
+            registry,
+            "light",
+            r#"extern overlay_open: Bool = "open""#,
+            body,
+            store,
+        );
         ui.tree.commands_mut().register(
             CommandDescriptor::new(command, "Unavailable command").with_enablement(|_, _, _| false),
         );
@@ -1518,7 +1539,7 @@ fn registered_disabled_commands_keep_disabled_ink_and_cursor_while_hovered() {
         settle(&mut ui);
         let finder = Finder::Role(SemanticsRole::Option).and(Finder::Label("Unavailable command"));
         let row = only(&ui, finder);
-        let ink = token(&ui, "$text.disabled");
+        let ink = registry_palette(registry, "light")("$text.disabled");
         assert!(
             ui.tree
                 .semantic_flags(row)
@@ -1573,7 +1594,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "menu_panel",
             "menu_option_label",
             LayerKind::Menu,
-            r#"Menu(items: commands)"#,
+            r#"Menu(items: [{ id: 1u64, label: "Rename scene" }])"#,
         ),
         (
             "app",
@@ -1592,7 +1613,7 @@ frame(w: 220px) {
             "label",
             LayerKind::Menu,
             r#"
-ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
+ContextMenu(open: overlay_open, items: [{ id: 1u64, label: "Rename scene" }]) {
     on open => emit open_overlay()
     fill target {
         button &context_source(key: "context_source", a11y_label: "Scene", w: 80px, h: 28px)
@@ -1612,7 +1633,7 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
             "color-picker-panel",
             "hex_label",
             LayerKind::Popover,
-            r#"ColorPickerPopover(open <=> overlay_open, sv_material: sv_material, delegate_open: true) {
+            r#"ColorPickerPopover(open <=> overlay_open, hex <=> hex) {
     on open => emit open_overlay()
 }"#,
         ),
@@ -1632,24 +1653,40 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
     for (registry, panel_key, label_key, kind, body) in cases {
         let mut store = DataStore::new();
         let open = store.path("open");
-        let commands = store.path("commands");
-        let chosen = store.path("chosen");
-        let sv_material = store.path("sv_material");
         assert!(store.set(open, false.into()));
-        assert!(store.set(commands, named_records([("rename", "Rename scene")])));
-        assert!(store.set(chosen, "p0".into()));
-        assert!(store.set(sv_material, UiValue::I64(i64::from(material))));
-        set_list(
-            &mut store,
-            "options",
-            (0..16).map(|index| {
-                record([
-                    ("id", text(&format!("p{index}"))),
-                    ("label", text(&format!("Profile {index}"))),
-                ])
-            }),
-        );
-        let mut ui = mount(registry, "dark", body, store);
+        let declarations = match panel_key {
+            "dialog_panel" | "context_panel" => {
+                r#"
+action open_overlay() = "open.overlay"
+extern overlay_open: Bool = "open"
+"#
+            }
+            "color-picker-panel" => {
+                r#"
+action open_overlay() = "open.overlay"
+extern overlay_open: Bool = "open"
+state hex: String = ""
+"#
+            }
+            "select_options" => {
+                let chosen = store.path("chosen");
+                assert!(store.set(chosen, 1u64.into()));
+                set_list(
+                    &mut store,
+                    "options",
+                    (0u64..16).map(|index| {
+                        record([
+                            ("id", (index + 1).into()),
+                            ("label", text(&format!("Profile {index}"))),
+                            ("disabled", false.into()),
+                        ])
+                    }),
+                );
+                "extern readonly options: List<ChoiceItem>\nextern chosen: RowKey?"
+            }
+            _ => "",
+        };
+        let mut ui = mount_with_declarations(registry, "dark", declarations, body, store);
         settle(&mut ui);
         assert_eq!(ui.tree.surface_layers(ui.root()).count(), 0);
         #[cfg(feature = "registry-goldens")]
@@ -1696,9 +1733,7 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
                 Some("open.overlay")
             );
             if panel_key == "context_panel" {
-                let point = point.expect("keyboard context menu placement");
-                let path = ui.store.path("overlay_point");
-                assert!(ui.store.set(path, UiValue::Vec2(point)));
+                point.expect("keyboard context menu placement");
             }
             assert!(ui.store.set(open, true.into()));
             *point
@@ -1713,15 +1748,20 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
             .try_into()
             .unwrap();
         assert_eq!(layer.kind, kind, "{panel_key}");
-        if panel_key == "menu_panel" {
+        if matches!(panel_key, "menu_panel" | "context_panel") {
             assert_eq!(ui.mounted().unwrap().part(layer.root), Some("content"));
         } else if !panel_key.is_empty() {
             assert_eq!(layer.root, keyed(&ui, panel_key));
         }
         let label = match panel_key {
-            "menu_panel" => {
+            "menu_panel" | "context_panel" | "color-picker-panel" => {
+                let expected = if panel_key == "color-picker-panel" {
+                    "Hex"
+                } else {
+                    "Rename scene"
+                };
                 let [label] = ui.mounted().unwrap().live_nodes().filter(|&node| {
-                    matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == "Rename scene")
+                    matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == expected)
                 }).collect::<Vec<_>>().try_into().unwrap();
                 label
             }
@@ -1730,11 +1770,7 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
                     &ui,
                     Finder::Label("Profile 0").and(Finder::Role(SemanticsRole::Option)),
                 );
-                *ui.tree
-                    .children(option)
-                    .iter()
-                    .find(|&&node| ui.mounted().unwrap().part(node) == Some("option-label"))
-                    .expect("Select option label part")
+                part_in(&ui, option, "option_label")
             }
             "" => layer.root,
             _ => keyed(&ui, label_key),
@@ -1762,7 +1798,7 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
             matches!(command, DrawCmd::SdfQuad { bounds, fill, .. } if world.bounds(*bounds) == rect && *fill == color)
         }).expect("visible overlay quad")
         };
-        let backdrop = command_index(canvas, token(&ui, "$surface.base"));
+        let backdrop = command_index(canvas, registry_palette(registry, "dark")("$surface.base"));
         let overlay = command_index(panel, fill);
         assert!(backdrop < overlay);
         match panel_key {
@@ -1788,8 +1824,6 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
                 context_point.map(PlacementTarget::Point)
             ),
             "color-picker-panel" => {
-                let [sv, hue] =
-                    ["color-picker-sv", "color_picker_hue_material"].map(|name| bounds(&ui, name));
                 let payload = |region| {
                     commands()
                         .skip(overlay + 1)
@@ -1809,7 +1843,9 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
                         .unwrap_or_else(|| panic!("missing Studio color material at {region:?}"))
                 };
                 // The renderer zero-pads the SV payload's first vec4. Hue sets its second lane.
+                let sv = bounds(&ui, "color-picker-sv");
                 assert_eq!(payload(sv), 0.0_f32.to_le_bytes());
+                let hue = bounds(&ui, "color_picker_hue_material");
                 assert_eq!(payload(hue)[4..8], 1.0_f32.to_le_bytes());
             }
             _ => {}
@@ -1874,9 +1910,10 @@ fn gpu_app_modal_scrim_composites_in_linear_light() {
         let mut store = DataStore::new();
         let open = store.path("open");
         assert!(store.set(open, false.into()));
-        let mut ui = mount(
+        let mut ui = mount_with_declarations(
             "app",
             theme,
+            r#"extern overlay_open: Bool = "open""#,
             r#"
 frame(w: 128px, h: 128px, bg: #A0A0A0)
 Dialog(open <=> overlay_open, title: "Export settings")
@@ -1892,7 +1929,10 @@ Dialog(open <=> overlay_open, title: "Export settings")
         settle(&mut ui);
         let layer = ui.tree.surface_layers(ui.root()).next().unwrap();
         assert_eq!(layer.kind, LayerKind::Modal);
-        assert_eq!(layer.scrim_color, token(&ui, "$scrim.modal"));
+        assert_eq!(
+            layer.scrim_color,
+            registry_palette("app", theme)("$scrim.modal")
+        );
         let after = pixels::at(&pixels::capture(&mut gpu, &ui), point);
         assert!(after[0] < before[0], "{theme}: {before:?} -> {after:?}");
         pixels::assert_color(
@@ -1912,9 +1952,10 @@ fn gpu_app_empty_input_placeholder_glyphs_meet_contrast_targets() {
         let placeholder = store.path("hint");
         assert!(store.set(value, text("")));
         assert!(store.set(placeholder, text("")));
-        let mut ui = mount(
+        let mut ui = mount_with_declarations(
             "app",
             theme,
+            "extern readonly empty_value: String\nextern readonly hint: String",
             r#"
 Input(value: empty_value, placeholder: hint, w: 260px)
 SearchInput(query: empty_value, placeholder: hint, w: 260px)
@@ -1948,12 +1989,12 @@ fn visual_qa_nested_scroll_area_isolated() {
         "app",
         "light",
         r#"
-scroll_view &outer(key: "outer", w: 240px, h: 192px, axis: .y, overscroll_behavior: "auto") {
+scroll_view &outer(key: "outer", w: 240px, h: 192px, axis: .y, overscroll: .propagate) {
     col() {
         frame(h: 112px)
         frame(w: 200px, h: 80px) {
-            ScrollArea(overscroll: .contain) {
-                frame(w: 100%, h: 240px, bg: $surface.elevated)
+            ScrollArea(w: 200px, h: 80px, overscroll: "contain") {
+                fill { frame(w: 100%, h: 240px, bg: $AppTokens.surface.elevated) }
             }
         }
         frame(h: 208px)
@@ -1974,7 +2015,10 @@ scroll_view &outer(key: "outer", w: 240px, h: 192px, axis: .y, overscroll_behavi
     let midpoint = outer_end * 0.5;
     let baseline = [0.0, midpoint];
     let step = 24.0;
-    assert!(midpoint > step && inner_end > step);
+    assert!(
+        midpoint > step && inner_end > step,
+        "scroll limits: {outer_end}, {inner_end}"
+    );
     assert!(ui.tree.set_scroll_offset(outer, baseline));
     let wheel = |ui: &mut FretTester, point, delta| {
         assert!(
@@ -2017,21 +2061,25 @@ fn visual_qa_password_input_symmetric_inset() {
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for theme in ["light", "dark", "high-contrast"] {
-        let mut ui = mount(
+        let mut ui = mount_with_declarations(
             "app",
             theme,
-            r#"PasswordInput(show_submit: true, w: 260px) {
+            PASSWORD_DECLARATIONS,
+            r#"PasswordInput(value <=> password, show_submit: true, w: 260px) {
     on submit => emit login_submit()
 }"#,
             DataStore::new(),
         );
         settle(&mut ui);
-        let frame = ui
-            .tree
-            .box_model(keyed(&ui, "password_frame"))
-            .unwrap()
-            .padding;
-        let submit = keyed(&ui, "password_submit");
+        let password_frame = keyed(&ui, "password_frame");
+        let frame = ui.tree.box_model(password_frame).unwrap().padding;
+        let submit = only(
+            &ui,
+            Finder::Label("Submit")
+                .and(Finder::Role(SemanticsRole::Button))
+                .within(Finder::Id(password_frame)),
+        );
+        let caption = part_in(&ui, submit, "caption");
         let button = visual(&ui, submit);
         let insets = [
             button.y - frame.y,
@@ -2049,7 +2097,7 @@ fn visual_qa_password_input_symmetric_inset() {
         #[cfg(feature = "registry-goldens")]
         let painted = pixels::capture(&mut gpu, &ui);
         let marker = Color::from_srgb8(23, 161, 219, 255);
-        set_text_ink(&mut ui, submit, marker);
+        set_text_ink(&mut ui, caption, marker);
         settle(&mut ui);
         let glyphs = text_glyphs(&ui)
             .filter_map(|(ink, glyph)| (ink == marker).then_some(glyph))
@@ -2072,7 +2120,7 @@ fn visual_qa_password_input_symmetric_inset() {
 
         #[cfg(feature = "registry-goldens")]
         {
-            set_text_ink(&mut ui, submit, Color::TRANSPARENT);
+            set_text_ink(&mut ui, caption, Color::TRANSPARENT);
             settle(&mut ui);
             let blank = pixels::capture(&mut gpu, &ui);
             let (top, bottom) = changed_points(&painted.image, &blank.image).fold(
@@ -2133,43 +2181,61 @@ impl InspectorTargets for InspectorScene {
 
 #[test]
 fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
+    const MODEL_TYPES: &str =
+        include_str!("../../../../crates/fret-inspector/tests/fixtures/inspector_model.fret");
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     let mut cpu = fret_test::golden::CpuGoldenRenderer::default();
     for theme in ["dark", "light"] {
-        let mut pack = RegistryFixture::read("studio");
-        pack.replace(
-            "fixture.fret",
+        let mut store = DataStore::new();
+        let selection = store.path("selection");
+        let projection = store.path("projection");
+        let targets = UiValue::from(vec![1u64.into()]);
+        assert!(store.set(
+            selection,
+            record([("document", 1u64.into()), ("targets", targets.clone())]),
+        ));
+        assert!(store.set(
+            projection,
+            record([
+                ("document", 1u64.into()),
+                ("targets", targets),
+                ("groups", UiValue::from(Vec::<UiValue>::new())),
+            ]),
+        ));
+        set_list(&mut store, "rows", []);
+        let mut ui = mount_fixture(
+            "studio",
             format!(
                 r#"@fret(1)
 
-import {{ PropertyInspector }} from "@fret_ui/studio/components/workbench_inspector.fret"
+import {{ InspectorModel as StudioModel, PropertyInspector, StudioTokens }} from "@fret_ui/studio"
+import {{ studio_{theme} }} from "@fret_ui/studio/themes/{theme}.fret"
 
-import "@fret_ui/studio/themes/{theme}.fret"
+{model_types}
+
+extern readonly selection: InspectorModel
+extern readonly rows: List<InspectorRow>
+extern readonly projection: StudioModel
 
 export component Fixture() {{
-    frame(w: 100%, h: 100%, pad: 20px, align_y: .start, bg: $StudioTokens.surface.base) {{
-        col(w: 368px, h: 344px) {{
-            PropertyInspector(model: {{ document: 1u64, targets: [1u64] }})
+    frame(w: 100%, h: 100%, pad: 20px, align_y: .start, bg: $StudioTokens.surface.base)
+        @theme(apply: studio_{theme}) {{
+        reflection_inspector &inspector_host(model: selection, rows: rows, studio_model: projection) {{
+            PropertyInspector(model: projection, w: 368px, h: 344px, key: "property-inspector")
         }}
     }}
 }}
-"#
+"#,
+                model_types = MODEL_TYPES.strip_prefix("@fret(1)").unwrap(),
             ),
-        );
-        let mut ui = configure(
-            FretTester::mount(
-                pack.load("fixture.fret"),
-                "Fixture",
-                logical_size(),
-                &tags(),
-            )
-            .unwrap(),
+            store,
         );
         let inspector = keyed(&ui, "property-inspector");
+        let host = ui.mounted().unwrap().named_node("inspector_host").unwrap();
         let mut controller = InspectorController::default();
         ui.with_mount(|tree, store, _, mount| {
-            ModelInspectorParts::attach(tree, store, mount, inspector)
+            ModelInspectorParts::attach(tree, store, mount, host)
                 .unwrap()
                 .publish(&mut controller, &InspectorScene, tree, store, mount)
                 .unwrap();
@@ -2186,7 +2252,7 @@ export component Fixture() {{
         let mut pending = vec![inspector];
         while let Some(node) = pending.pop() {
             pending.extend(ui.tree.children(node).iter().copied());
-            let Some(NodeKind::Text(value)) = ui.tree.kind(node) else {
+            let Some(TextContent::Plain(value)) = ui.tree.text_content(node) else {
                 continue;
             };
             if value.is_empty()
@@ -2211,7 +2277,7 @@ export component Fixture() {{
             );
             let mut ancestor = ui.tree.parent(node);
             while let Some(parent) = ancestor {
-                if ui.tree.key(parent) == Some("property") {
+                if ui.mounted().unwrap().part(parent) == Some("property") {
                     let row = visual(&ui, parent);
                     assert!(
                         contains_ink(row, cell),
@@ -2222,7 +2288,7 @@ export component Fixture() {{
                 ancestor = ui.tree.parent(parent);
             }
             let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
-            cells.push((node, value.clone(), cell, marker));
+            cells.push((node, value.to_owned(), cell, marker));
         }
         for value in ["-1.25", "0.20", "2.75", "0.18", "0.37", "0.69", "1.00"] {
             assert!(
@@ -2352,6 +2418,8 @@ impl InspectorTargets for LegacyInspectorScene {
 
 #[test]
 fn legacy_inspector_projects_text_numeric_controls_and_a_checked_mark() {
+    const ROW_TYPE: &str =
+        include_str!("../../../../crates/fret-inspector/tests/fixtures/inspector_rows.fret");
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for theme in ["dark", "light"] {
@@ -2361,53 +2429,62 @@ fn legacy_inspector_projects_text_numeric_controls_and_a_checked_mark() {
             format!(
                 r#"@fret(1)
 
-import {{ ScrubNumber }} from "@fret_ui/studio/components/scrub_number.fret"
+import {{ ScrubNumber, StudioTokens }} from "@fret_ui/studio"
+import {{ studio_{theme} }} from "@fret_ui/studio/themes/{theme}.fret"
 
-import "@fret_ui/studio/themes/{theme}.fret"
+{row_type}
+
+extern rows: List<InspectorFieldRow>
 
 export component Fixture() {{
-    LegacyInspector()
-}}
-
-export component LegacyInspector() {{
     state query: String = ""
-    state rows: List<Value> = []
-    reflection_inspector(key: "legacy-inspector", w: 368px, bg: $StudioTokens.surface.panel, pad: 16px) {{
-        text_input(value <=> query, a11y_label: "Filter properties") as part filter
-        col(gap: 4px) as part sections {{
-            for property in (rows) key (property.id) {{
-                                if (property.kind == "string") {{
-                                    text(property.editor, key: "property_text")
-                                }}                                if (property.kind == "float") {{
-                                    ScrubNumber(target: property.value, accessible_name: property.label, feedback: false)                                }}                                if (property.kind == "bool") {{
-                                    checkbox(value: property.value) {{
-                        frame(a11y_label: property.label, w: 24px, h: 24px) as part trigger {{
-                            icon(
-                                key: "legacy-checked-mark",
-                                path: "M5 13l4 4L19 7",
-                                w: 20px,
-                                h: 20px,
-                                stroke_width: 2,
-                                color: $StudioTokens.text.primary,
-                            )
+    reflection_inspector(rows: rows, key: "legacy-inspector", w: 368px, bg: $StudioTokens.surface.panel)
+        @theme(apply: studio_{theme}) {{
+        col(w: 100%, pad: 16px) {{
+            text_input(value <=> query, a11y_label: "Filter properties") as part filter
+            col(gap: 4px) as part sections {{
+                for property in rows key property.id {{
+                    if property.kind == "string" {{
+                        text(property.editor, key: "property_text")
+                    }}
+                    if property.kind == "float" {{
+                        ScrubNumber(value: property.number_value, accessible_name: property.label)
+                    }}
+                    if property.kind == "bool" {{
+                        checkbox(value: property.bool_value) {{
+                            frame(a11y_label: property.label, w: 24px, h: 24px) as part trigger {{
+                                icon(
+                                    key: "legacy-checked-mark",
+                                    path: "M5 13l4 4L19 7",
+                                    w: 20px,
+                                    h: 20px,
+                                    stroke_width: 2px,
+                                    color: $StudioTokens.text.primary,
+                                )
+                            }}
                         }}
                     }}
-                                }}                            }}
+                }}
+            }}
         }}
     }}
 }}
 "#,
+                row_type = ROW_TYPE.strip_prefix("@fret(1)").unwrap(),
             ),
         );
         let mut tags = tags();
         tags.retain(|tag| tag.tag != InspectorParts::TAG_SPEC.tag);
         tags.push(InspectorParts::TAG_SPEC);
+        let mut store = DataStore::new();
+        set_list(&mut store, "rows", []);
         let mut ui = configure(
-            FretTester::mount(
+            FretTester::mount_with_store(
                 pack.load("legacy-inspector.fret"),
                 "Fixture",
                 logical_size(),
                 &tags,
+                store,
             )
             .unwrap(),
         );
@@ -2434,7 +2511,7 @@ export component LegacyInspector() {{
         for (index, value) in ["-1.25", "0.20", "2.75", "1.40"].into_iter().enumerate() {
             let node = *values
                 .iter()
-                .find(|&&node| ui.tree.kind(node) == Some(&NodeKind::Text(value.into())))
+                .find(|&&node| ui.tree.text_content(node).map(|text| text.as_str()) == Some(value))
                 .unwrap_or_else(|| panic!("{theme}: missing numeric value {value}"));
             let marker = Color::from_srgb8(index as u8 + 1, 71, 237, 255);
             set_text_ink(&mut ui, node, marker);
@@ -2564,11 +2641,17 @@ fn visual_qa_password_input_zero_plaintext_audit() {
     }));
 }
 
+const PASSWORD_DECLARATIONS: &str = r#"
+state password: Secret<String> = ""
+action login_submit() = "login.submit"
+"#;
+
 fn typed_password(password: &str) -> (FretTester, NodeId) {
-    let mut ui = mount(
+    let mut ui = mount_with_declarations(
         "app",
         "light",
-        r#"PasswordInput(label: "Account password", description: "Required to unlock", show_submit: true) {
+        PASSWORD_DECLARATIONS,
+        r#"PasswordInput(value <=> password, label: "Account password", description: "Required to unlock", show_submit: true) {
     on submit => emit login_submit()
 }"#,
         DataStore::new(),

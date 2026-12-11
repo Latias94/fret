@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use fret_base::CONTROL_TAGS;
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, PointerId,
+    InputEvent, KeyCode, KeyStroke, PointerId, SeatId,
     layout::{Direction, ViewportMetrics},
     semantics::SemanticsRole,
 };
-use fret_data::{DataStore, SurfaceEnvironment};
+use fret_data::{DataStore, SurfaceEnvironment, patch::MountOptions};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_tooling::{
     DocumentIndex, catalog::TagScope, source_diagnostics, standard_descriptor_catalog,
@@ -15,6 +15,26 @@ use fret_tooling::{
 
 fn load_story(uri: &str) -> fret_data::UiBlueprint {
     crate::package_fixtures::load(uri)
+}
+
+fn mount_game_story(story: &str, size: (f32, f32)) -> FretTester {
+    let input_roles = if story == "hud_kit_suite" {
+        vec![("player_two".into(), SeatId(1))]
+    } else {
+        Vec::new()
+    };
+    FretTester::mount_with_options(
+        load_story(&format!("@fret_ui/stories/src/game/{story}.fret")),
+        "Story",
+        size,
+        &standard_tags(),
+        DataStore::new(),
+        MountOptions {
+            input_roles,
+            ..MountOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{story}: {error}"))
 }
 
 #[test]
@@ -171,23 +191,15 @@ fn combat_and_rpg_story_mounts_without_optional_kits_and_passes_a11y() {
 
 #[test]
 fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
-    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
-    let mut ui = FretTester::mount_with_store(
-        blueprint,
-        "Story",
-        (1024.0, 816.0),
-        &standard_tags(),
-        DataStore::new(),
-    )
-    .expect("@fret_ui/hud_recipes kit suite story must mount with standard_tags()");
+    let mut ui = mount_game_story("hud_kit_suite", (1024.0, 816.0));
     ui.pump(Duration::from_millis(16)).unwrap();
     check_a11y_invariants(&ui.snapshot()).unwrap();
 
     // Send a chat message through ChatOverlay's text_input -> Enter submission.
-    let composer = ui
-        .tree
-        .find_by_key(ui.root(), "hud-chat-input")
-        .expect("hud-chat-input");
+    let composer = super::common::unique(
+        &ui,
+        Finder::Label("Chat message").and(Finder::Role(SemanticsRole::TextInput)),
+    );
     assert!(ui.tree.set_focus_in(ui.root(), composer));
     assert!(
         ui.dispatch(InputEvent::TextCommit("Ready for boss phase".into()))
@@ -218,14 +230,7 @@ fn game_stories_keep_party_members_and_touch_controls_reachable_at_double_text_s
         ("combat_and_rpg", "combat-and-rpg-scroll", ["Iris", "Moss"]),
     ] {
         let viewport = ViewportMetrics::new([720.0, 480.0]);
-        let mut ui = FretTester::mount_with_store(
-            load_story(&format!("@fret_ui/stories/src/game/{story}.fret")),
-            "Story",
-            viewport.size.into(),
-            &standard_tags(),
-            DataStore::new(),
-        )
-        .unwrap();
+        let mut ui = mount_game_story(story, viewport.size.into());
         let environment = SurfaceEnvironment::new(viewport, 1.0, 1.0).with_font_scale(2.0);
         ui.set_viewport(environment.viewport);
         ui.store
@@ -289,15 +294,7 @@ fn game_stories_keep_party_members_and_touch_controls_reachable_at_double_text_s
 
 #[test]
 fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse() {
-    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
-    let mut ui = FretTester::mount_with_store(
-        blueprint,
-        "Story",
-        (960.0, 640.0),
-        &standard_tags(),
-        DataStore::new(),
-    )
-    .expect("@fret_ui/hud_recipes kit suite story must mount on compact 960x640 viewport");
+    let mut ui = mount_game_story("hud_kit_suite", (960.0, 640.0));
     ui.pump(Duration::from_millis(16)).unwrap();
 
     // Compact viewports must not flex-shrink the 316px HUD field down to 2px.
@@ -335,15 +332,7 @@ fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse
 
 #[test]
 fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
-    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
-    let mut ui = FretTester::mount_with_store(
-        blueprint,
-        "Story",
-        (1024.0, 816.0),
-        &standard_tags(),
-        DataStore::new(),
-    )
-    .expect("@fret_ui/hud_recipes kit suite story must mount");
+    let mut ui = mount_game_story("hud_kit_suite", (1024.0, 816.0));
     ui.tree.set_root_language(Direction::Rtl, None);
     ui.pump(Duration::from_millis(16)).unwrap();
 
@@ -407,7 +396,7 @@ fn inventory_slot_card_stacks_label_quantity_and_cooldown_vertically() {
     };
 
     let label = text_bounds("Medkit");
-    let qty = text_bounds("x3");
+    let qty = text_bounds("×3");
     assert!(
         qty.y >= label.y + label.height,
         "InventorySlotCard must stack quantity below label vertically instead of squishing horizontally (label={label:?}, qty={qty:?})"

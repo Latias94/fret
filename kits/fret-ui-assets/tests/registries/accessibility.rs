@@ -45,6 +45,7 @@ fn settle(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(250)).unwrap();
 }
 
+#[track_caller]
 fn one(ui: &FretTester, finder: Finder<'_>) -> NodeId {
     let nodes = finder.find(&ui.snapshot());
     let [id] = nodes.as_slice() else {
@@ -144,7 +145,7 @@ col() {
 }
 "#,
     );
-    let group = part(&ui, "root");
+    let group = one(&ui, Finder::Key("radio_options"));
     let label = part(&ui, "label");
     let [draft, disabled, high] = *Finder::Role(SemanticsRole::RadioButton)
         .find(&ui.snapshot())
@@ -253,7 +254,10 @@ PasswordInput(value <=> password, label: "Preview password", error: "Password is
 }"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
-    let button = part(&ui, "submit");
+    let button = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Submit")),
+    );
     let label = one(&ui, Finder::Key("field_label"));
     let error = one(&ui, Finder::Key("field_hint"));
     let error_message = part(&ui, "error");
@@ -315,7 +319,10 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert!(store.set(query, "png".into()));
     let mut ui = mount(store, r#"SearchInput(query <=> query, match_count: 2)"#);
     let input = part(&ui, "input");
-    let clear = part(&ui, "clear");
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
     let count = part(&ui, "count");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
@@ -392,7 +399,10 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         ExpectedWrite::Native,
         (ChangeSource::Keyboard, ChangeReason::Typing),
     );
-    let clear = part(&ui, "clear");
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(clear));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
@@ -415,7 +425,10 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let mut ui = mount(store, r#"SearchInput(query <=> query, w: 240px)"#);
     let input = part(&ui, "input");
     assert!(ui.tree.set_focus_in(ui.root(), input));
-    let clear = part(&ui, "clear");
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
     let bounds = ui.tree.visual_bounds(clear).unwrap();
     let point = [
         bounds.x + bounds.width / 2.0,
@@ -478,7 +491,7 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     );
     settle(&mut ui);
     let panel = part(&ui, "content");
-    let controller = part(&ui, "root");
+    let controller = one(&ui, Finder::Key("confirm_dialog"));
     let cancel = part(&ui, "safe_action");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
@@ -533,9 +546,7 @@ fn alert_dialog_omits_redundant_description_and_keeps_distinct_copy() {
         assert_eq!(dialog.labelled_by().len(), 1);
         assert_eq!(dialog.described_by().len(), usize::from(expected));
         assert_eq!(
-            Finder::Key("alert_dialog_description")
-                .find(&ui.snapshot())
-                .len(),
+            Finder::Key("dialog_description").find(&ui.snapshot()).len(),
             usize::from(expected)
         );
     }
@@ -636,7 +647,7 @@ col() {
 }
 "#,
     );
-    let editor = part(&ui, "input");
+    let editor = one(&ui, Finder::Key("text_area"));
     let frame = part(&ui, "frame");
     let after = one(&ui, Finder::Key("after"));
     ui.click(&Finder::Id(editor), true).unwrap();

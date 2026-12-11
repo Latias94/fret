@@ -13,7 +13,9 @@ use super::{
 
 const RANGE_SLIDER: &str = r#"@fret(1)
 
-import { light } from "@fret_ui/app/themes/light.fret"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
 
 import { RangeSlider } from "@fret_ui/app/components/slider.fret"
 
@@ -25,10 +27,11 @@ extern axis: String
 
 extern collision: String
 
-extern direction: String
+extern rtl: Bool
 
 export component Main() {
-    col(w: 100%, h: 100%, pad: 16px, direction: direction) {
+    col(w: 100%, h: 100%, pad: 16px, direction: rtl ? .rtl : .ltr)
+        @theme(apply: $env.prefers_high_contrast ? high_contrast : AppTokens) {
         ScrollArea(label: "Player settings", visibility: "always", w: 280px, h: 230px) {
             col(h: 520px, pad: 22px) {
                 RangeSlider(
@@ -68,7 +71,7 @@ fn track_drag_across_range_thumbs_keeps_active_paint_on_the_captured_thumb() {
                     ("values", baseline.clone()),
                     ("axis", axis.into()),
                     ("collision", collision.into()),
-                    ("direction", direction.into()),
+                    ("rtl", (direction == "rtl").into()),
                 ],
                 SIZE,
                 |env| env.high_contrast = true,
@@ -143,7 +146,9 @@ fn track_drag_across_range_thumbs_keeps_active_paint_on_the_captured_thumb() {
 
 const METERS: &str = r#"@fret(1)
 
-import { light } from "@fret_ui/app/themes/light.fret"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
 
 import { Progress, SparkBar, CapacityMeter } from "@fret_ui/app/components/progress.fret"
 
@@ -152,7 +157,8 @@ extern reading: Number?
 extern ceiling: Number
 
 export component Main() {
-    col(w: 100%, h: 100%, pad: 12px, gap: 10px, direction: .rtl) {
+    col(w: 100%, h: 100%, pad: 12px, gap: 10px, direction: .rtl)
+        @theme(apply: $env.prefers_high_contrast ? high_contrast : AppTokens) {
         Progress(
             value: reading == null ? null : (reading ?? 0) * 100 / ceiling,
             label: "Download",
@@ -164,8 +170,8 @@ export component Main() {
 }
 "#;
 
-fn fill_fraction(ui: &FretTester, fill: NodeId) -> f64 {
-    let width = ui.tree.local_bounds(fill).unwrap().width;
+fn fill_fraction(ui: &FretTester, track: NodeId, fill: NodeId) -> f64 {
+    let width = ui.tree.local_bounds(track).unwrap().width;
     assert!(width > 0.0);
     f64::from(ui.tree.visual_bounds(fill).map_or(0.0, |rect| rect.width) / width)
 }
@@ -199,9 +205,18 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
         );
         advance(&mut ui, 200);
         let native = Projection::new(&ui);
-        let progress = one(&ui, Finder::Label("Download"));
-        let spark = one(&ui, Finder::Label("Throughput"));
-        let capacity = one(&ui, Finder::Label("Storage"));
+        let progress = one(
+            &ui,
+            Finder::Role(SemanticsRole::ProgressIndicator).and(Finder::Label("Download")),
+        );
+        let spark = one(
+            &ui,
+            Finder::Role(SemanticsRole::Meter).and(Finder::Label("Throughput")),
+        );
+        let capacity = one(
+            &ui,
+            Finder::Role(SemanticsRole::Meter).and(Finder::Label("Storage")),
+        );
         let [progress_header, progress_track] = ui.tree.children(progress) else {
             panic!("progress header and track")
         };
@@ -224,13 +239,13 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
             (
                 progress,
                 Role::ProgressIndicator,
-                fill_fraction(&ui, progress_fill),
+                fill_fraction(&ui, *progress_track, progress_fill),
                 painted_percent(&ui, *progress_header),
             ),
             (
                 spark,
                 Role::Meter,
-                fill_fraction(&ui, spark_fill),
+                fill_fraction(&ui, *spark_track, spark_fill),
                 painted_percent(&ui, spark),
             ),
             (
@@ -259,9 +274,9 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
         }
         if percent == 25.0 {
             let filled = ui.tree.visual_bounds(spark_fill).unwrap();
-            let unscaled = ui.tree.bounds(spark_fill).unwrap();
+            let track = ui.tree.bounds(*spark_track).unwrap();
             assert!(
-                (filled.x + filled.width - unscaled.x - unscaled.width).abs() < 0.5,
+                (filled.x + filled.width - track.x - track.width).abs() < 0.5,
                 "RTL fill starts at the right edge"
             );
         }
@@ -284,7 +299,7 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
     check_range_ratio_parity(
         Projection::new(&ui).node(progress),
         VisualRange::Determinate {
-            fill_fraction: fill_fraction(&ui, fill),
+            fill_fraction: fill_fraction(&ui, *track, fill),
             displayed_percent: Some(painted_percent(&ui, header)),
         },
         0.01,
@@ -303,7 +318,8 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
     )));
     let native = Projection::new(&ui);
     let progress = native.node(progress);
-    assert_eq!(progress.label(), Some("Download: Calculating"));
+    assert_eq!(progress.label(), Some("Download"));
+    assert_eq!(progress.value(), Some("Calculating"));
     check_range_ratio_parity(progress, VisualRange::Indeterminate, 0.0).unwrap();
 }
 
@@ -327,10 +343,10 @@ extern locked: Bool
 
 extern axis: String
 
-extern direction: String
+extern rtl: Bool
 
 export component Main() {
-    col(w: 100%, h: 100%, pad: 24px, direction: direction, disabled: locked) {
+    col(w: 100%, h: 100%, pad: 24px, direction: rtl ? .rtl : .ltr, disabled: locked) {
         Slider(value <=> reading, step: 5, orientation: axis, w: 280px)
     }
 }
@@ -339,7 +355,7 @@ export component Main() {
                 ("reading", 25.0.into()),
                 ("locked", false.into()),
                 ("axis", axis.into()),
-                ("direction", direction.into()),
+                ("rtl", (direction == "rtl").into()),
             ],
         );
         let thumb = part(&ui, "slider", "thumb");

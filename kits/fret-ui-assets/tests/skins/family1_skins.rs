@@ -33,6 +33,8 @@ extern issue: String = "issue"
 
 state title: String = "Origin"
 
+state split_ratio: Number = 0.65
+
 action save() = "save"
 
 export component Main() {
@@ -53,7 +55,7 @@ export component Main() {
         ScrollArea(orientation: "both", visibility: "always", w: 220px, h: 95px) {
             frame(w: 460px, h: 280px)
         }
-        studio::SplitPanel(value: 0.65, reset_ratio: 0, w: 220px, h: 50px) {
+        studio::SplitPanel(key: "split_panel", label: "Primary pane", value <=> split_ratio, reset_ratio: 0, w: 220px, h: 50px) {
             fill first {
                 text("Primary")
             }
@@ -154,12 +156,12 @@ state notes: String = "Notes"
 
 export component Main() {
     Form(label: "Settings") {
-        Fieldset() {
+        Fieldset(key: "fieldset") {
             NumberField(value: quantity, step: 1)
             Slider(value <=> ratio, max: 10)
             PasswordInput(label: "Password", value <=> password)
             Field(label: "", required: true) {
-                TextArea(value: notes, label: "Notes", h: 48px)
+                TextArea(value: notes, label: "Notes", height: 48)
             }
         }
     }
@@ -224,13 +226,17 @@ impl Replay {
     }
 
     fn node<'a>(&'a self, ui: &FretTester, key: &str) -> NodeRef<'a> {
-        let id = self.bridge.published_id(node(ui, key)).unwrap();
+        self.published(node(ui, key))
+    }
+
+    fn published(&self, node: fret_core::NodeId) -> NodeRef<'_> {
+        let id = self.bridge.published_id(node).unwrap();
         self.consumer
             .as_ref()
             .unwrap()
             .state()
             .node_by_tree_local_id(id, TreeId::ROOT)
-            .unwrap_or_else(|| panic!("no AccessKit node for {key}"))
+            .unwrap_or_else(|| panic!("no AccessKit node for {node:?}"))
     }
 }
 
@@ -425,13 +431,23 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
         }
 
         let split = ui.base.control(node(&ui, "split_panel")).unwrap();
-        assert_eq!(ui.base.state(split).unwrap().port().mode(), PortMode::Local);
-        let divider = node(&ui, "divider");
+        let expected_mode = if source == OFFICIAL {
+            PortMode::TwoWay
+        } else {
+            PortMode::Local
+        };
+        assert_eq!(ui.base.state(split).unwrap().port().mode(), expected_mode);
+        let divider = ui
+            .base
+            .state(split)
+            .unwrap()
+            .part(PartId("handle"))
+            .unwrap();
         let root = ui.root();
         assert!(ui.tree.set_focus_in(root, divider));
         let mut replay = Replay::default();
         replay.update(&ui);
-        let id = replay.node(&ui, "divider").id();
+        let id = replay.published(divider).id();
         for accepted in [0.0, 0.65] {
             key(&mut ui, KeyCode::Enter);
             ui.pump(Duration::ZERO).unwrap();
@@ -440,11 +456,12 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
                 &UiValue::F64(accepted)
             );
             replay.update(&ui);
-            let node = replay.node(&ui, "divider");
+            let node = replay.published(divider);
             assert_eq!(node.id(), id);
             assert_eq!(node.data().role(), Role::Splitter);
             assert_eq!(node.data().label(), Some("Primary pane"));
             assert_eq!(node.data().numeric_value(), Some(accepted));
+            assert!(ui.take_output().actions.is_empty());
         }
     }
 }

@@ -77,19 +77,19 @@ skin CardAnimSkin {
 }
 
 export component Main() {
-    row(w: 360px, h: 240px) {
+    row &host(w: 360px, h: 240px) @portal_host(space: .local, clip: .panel, modal: .local) {
         button &anchor(key: "anchor", a11y_label: "Target", w: 96px, h: 32px)
-        frame(key: "popover_layer", layer: "popover", anchor: &anchor, w: 120px, h: 48px, skin: CardAnimSkin) {
+        frame(key: "popover_layer", layer: .popover, w: 120px, h: 48px, skin: CardAnimSkin)
+            @portal(to: &host) @anchor_to(&anchor, placement: .bottom_start) {
             text("Popover")
         }
         frame(
             key: "hover_card_layer",
-            layer: "hover-card",
-            anchor: &anchor,
+            layer: .hover_card,
             w: 120px,
             h: 48px,
             skin: CardAnimSkin,
-        ) {
+        ) @portal(to: &host) @anchor_to(&anchor, placement: .bottom_start) {
             text("HoverCard")
         }
     }

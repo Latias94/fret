@@ -322,6 +322,14 @@ LogConsole(rows: rows, empty_label: "No matching log entries") {
     let search = part(&ui, "search");
     let query_logs = |ui: &mut FretTester, query| {
         replace_text(ui, search, query);
+        let editor = ui.tree.text_edit(search).unwrap();
+        eprintln!(
+            "diagnostic log query={query:?}, draft={:?}, prop={:?}",
+            editor.draft(),
+            ui.mounted()
+                .unwrap()
+                .active_prop(&ui.store, search, "value")
+        );
         let output = ui.take_output();
         assert!(
             matches!(
@@ -514,6 +522,8 @@ ToolStrip(active_key: active, tools: [
     assert_eq!(baseline.node(toggle).toggled(), Some(Toggled::False));
     ui.pump_until_settled().unwrap();
     let active_color = ui.tree.style(move_tool).unwrap().background;
+    let idle_color = ui.tree.style(rotate).unwrap().background;
+    assert_ne!(active_color, idle_color);
     let actions = |ui: &mut FretTester, key| {
         let actions = ui.take_output().actions;
         assert!(
@@ -530,9 +540,11 @@ ToolStrip(active_key: active, tools: [
     );
     click(&mut ui, rotate);
     actions(&mut ui, 2);
+    let point = center(&ui, rotate);
+    move_to(&mut ui, point, [0.0, 0.0]);
     ui.pump_until_settled().unwrap();
     assert_eq!(ui.tree.style(move_tool).unwrap().background, active_color);
-    assert!(!ui.tree.pseudo_state(rotate).contains(PseudoState::SELECTED));
+    assert_eq!(ui.tree.style(rotate).unwrap().background, idle_color);
     let active = ui.store.path("active");
     let enabled = ui.store.path("enabled");
     assert!(ui.store.set(active, 2_u64.into()));
@@ -542,7 +554,8 @@ ToolStrip(active_key: active, tools: [
         AccessFrame::read(&ui).node(toggle).toggled(),
         Some(Toggled::True)
     );
-    assert!(ui.tree.pseudo_state(rotate).contains(PseudoState::SELECTED));
+    assert_eq!(ui.tree.style(rotate).unwrap().background, active_color);
+    assert_eq!(ui.tree.style(move_tool).unwrap().background, idle_color);
     assert!(ui.take_output().actions.is_empty());
 }
 

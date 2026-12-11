@@ -1,14 +1,29 @@
-use std::time::Duration;
+use std::{fmt::Write, time::Duration};
 
 use fret_core::layout::{Length, ViewportMetrics};
-use fret_data::UiValue;
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
+
+use super::common::unique;
 
 const PALETTES: [&str; 4] = ["dark", "slate_dark", "light", "high_contrast"];
 const SURFACES: [&str; 10] = [
     "viewport", "track", "frame", "input", "panel", "section", "control", "hover", "pressed",
     "overlay",
+];
+const FONT_SIZES: [(&str, f32); 4] = [("2xs", 0.6875), ("sm", 0.6875), ("md", 0.75), ("lg", 1.0)];
+const DENSITIES: [&str; 5] = ["row", "input", "section", "chrome", "status"];
+const AXES: [&str; 4] = ["x", "y", "z", "w"];
+const STATUSES: [&str; 4] = ["danger", "warning", "success", "info"];
+const KEYFRAMES: [&str; 4] = ["none", "keyed", "animated", "driven"];
+const BORDERS: [&str; 7] = [
+    "hairline",
+    "subtle",
+    "separator",
+    "default",
+    "control",
+    "strong",
+    "focus",
 ];
 const SURFACE_COLORS: [[&str; 10]; 4] = [
     [
@@ -29,39 +44,124 @@ const SURFACE_COLORS: [[&str; 10]; 4] = [
     ],
 ];
 
-fn mount_palette(theme: &str) -> FretTester {
-    mount(format!(
-        r#"@fret(1)
-
-import "@fret_ui/studio/themes/{theme}.fret"
-
-export component Fixture() {{
-    frame(bg: $StudioTokens.surface.panel)
-}}
-"#
-    ))
+fn palette_export(file: &str) -> &str {
+    match file {
+        "dark" => "studio_dark",
+        "light" => "studio_light",
+        "high_contrast" => "studio_high_contrast",
+        _ => file,
+    }
 }
 
-fn mount(source: String) -> FretTester {
+fn mount_palette(file: &str, density_theme: Option<&str>) -> FretTester {
+    let theme = palette_export(file);
+    let layers = density_theme.map_or_else(
+        || theme.to_owned(),
+        |density| format!("[{theme}, {density}]"),
+    );
+    let mut source = format!(
+        r#"@fret(1)
+
+import {{ StudioTokens }} from "@fret_ui/studio/themes/dark.fret"
+import {{ {theme} }} from "@fret_ui/studio/themes/{file}.fret"
+import {{ StudioDensityTokens, touch }} from "@fret_ui/studio/themes/density.fret"
+
+export component Fixture() {{
+    col(w: 100%) @theme(apply: {layers}) {{
+"#
+    );
+    let colors = SURFACES
+        .into_iter()
+        .chain(["base", "raised", "elevated"])
+        .map(|name| format!("surface.{name}"))
+        .chain(BORDERS.map(|name| format!("border.{name}")))
+        .chain(KEYFRAMES.map(|name| format!("keyframe.{name}")))
+        .chain(
+            AXES.into_iter()
+                .flat_map(|axis| [format!("axis.{axis}.base"), format!("axis.{axis}.ink")]),
+        )
+        .chain(
+            STATUSES
+                .into_iter()
+                .flat_map(|name| [format!("status.{name}"), format!("status.{name}_tint")]),
+        )
+        .chain(
+            [
+                "text.primary",
+                "text.secondary",
+                "text.muted",
+                "text.disabled",
+                "text.on_accent",
+                "rim.highlight",
+                "signal.hdr.accent",
+                "signal.hdr.warning",
+                "signal.hdr.clip",
+                "accent.primary",
+                "accent.text",
+                "accent.subtle",
+                "accent.hover",
+                "accent.active",
+            ]
+            .map(str::to_owned),
+        );
+    for name in colors {
+        writeln!(
+            source,
+            r#"        frame(key: "{name}", w: 1px, h: 1px, bg: $StudioTokens.{name})"#
+        )
+        .unwrap();
+    }
+    for (name, _) in FONT_SIZES {
+        writeln!(
+            source,
+            r#"        text("H", key: "size_{name}", font_size: $StudioTokens.font.size_{name})"#
+        )
+        .unwrap();
+    }
+    for name in ["sans", "ui", "mono"] {
+        writeln!(
+            source,
+            r#"        text("H", key: "{name}", font_family: $StudioTokens.font.{name})"#
+        )
+        .unwrap();
+    }
+    for name in DENSITIES {
+        writeln!(
+            source,
+            r#"        frame(key: "{name}", w: 1px, h: $StudioDensityTokens.density.{name})"#
+        )
+        .unwrap();
+    }
+    source.push_str("    }\n}\n");
+    mount(source, (160.0, 480.0))
+}
+
+fn mount(source: String, size: (f32, f32)) -> FretTester {
     let blueprint = crate::package_fixtures::fixture(&source);
-    FretTester::mount(blueprint, "Fixture", (160.0, 40.0), fret_base::CONTROL_TAGS).unwrap()
+    FretTester::mount(blueprint, "Fixture", size, fret_base::CONTROL_TAGS).unwrap()
 }
 
 #[test]
 fn studio_component_text_scales_from_the_new_rem_baseline() {
-    for theme in PALETTES {
-        let mut ui = mount(format!(
-            r#"@fret(1)
+    for file in PALETTES {
+        let theme = palette_export(file);
+        let mut ui = mount(
+            format!(
+                r#"@fret(1)
 
-import "@fret_ui/studio/themes/{theme}.fret"
+import {{ {theme} }} from "@fret_ui/studio/themes/{file}.fret"
 
 import {{ StatusBar }} from "@fret_ui/studio/components/status_bar.fret"
 
 export component Fixture() {{
-    StatusBar(label: "H", w: 160px, h: 40px)
+    frame(w: 100%) @theme(apply: {theme}) {{
+        StatusBar(label: "H", w: 160px, h: 40px)
+    }}
 }}
 "#
-        ));
+            ),
+            (160.0, 40.0),
+        );
         for (root_font_size, expected) in [(16.0, 11.0), (32.0, 22.0)] {
             ui.set_viewport(ViewportMetrics {
                 root_font_size,
@@ -77,13 +177,25 @@ export component Fixture() {{
     }
 }
 
-fn token<'a>(ui: &'a FretTester, name: &str) -> &'a UiValue {
-    let namespace = ui.mounted().unwrap().namespace();
-    let path = ui
-        .store
-        .find_path(&namespace.qualify(&format!("${name}")))
-        .unwrap_or_else(|| panic!("missing Studio token {name}"));
-    ui.store.get(path).unwrap()
+fn paint(ui: &FretTester, name: &str) -> Color {
+    ui.tree
+        .style(unique(ui, Finder::Key(name)))
+        .unwrap()
+        .background
+}
+
+fn font(ui: &FretTester, name: &str) -> fret_core::text::TextStyle {
+    ui.tree
+        .text_style(unique(ui, Finder::Key(name)))
+        .unwrap()
+        .clone()
+}
+
+fn density(ui: &FretTester, name: &str) -> f32 {
+    ui.tree
+        .bounds(unique(ui, Finder::Key(name)))
+        .unwrap()
+        .height
 }
 
 fn luminance(color: Color) -> f32 {
@@ -115,8 +227,9 @@ fn mix(start: Color, end: Color, amount: f64) -> Color {
 #[test]
 fn studio_palette_keeps_the_calibrated_surfaces_typography_and_density() {
     for (theme, surfaces) in PALETTES.into_iter().zip(SURFACE_COLORS) {
-        let ui = mount_palette(theme);
-        let paint = |name: &str| token(&ui, name).as_color().unwrap();
+        let mut ui = mount_palette(theme, None);
+        ui.pump_until_settled().unwrap();
+        let paint = |name: &str| paint(&ui, name);
         for (surface, hex) in SURFACES.into_iter().zip(surfaces) {
             let color = paint(&format!("surface.{surface}"));
             assert_eq!(color, Color::from_hex(hex).unwrap(), "{theme}/{surface}");
@@ -163,35 +276,26 @@ fn studio_palette_keeps_the_calibrated_surfaces_typography_and_density() {
             luminance(paint("surface.pressed")) < luminance(paint("surface.hover")),
             "{theme}"
         );
-        for (name, value) in [("2xs", 0.6875), ("sm", 0.6875), ("md", 0.75), ("lg", 1.0)] {
+        for (name, value) in FONT_SIZES {
             assert_eq!(
-                token(&ui, &format!("font.size-{name}")),
-                &UiValue::Length(Length::Rem(value)),
+                ui.tree
+                    .effective_font_size(unique(&ui, Finder::Key(&format!("size_{name}")))),
+                Some(Length::Rem(value)),
                 "{theme}"
             );
         }
-        let sans = token(&ui, "font.sans");
+        let sans = font(&ui, "sans").font_family;
         assert_eq!(
             sans.as_str(),
-            Some("Inter Variable, Inter, Noto Sans, system-ui, sans-serif")
+            "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
         );
-        assert_eq!(token(&ui, "font.ui"), sans);
+        assert_eq!(font(&ui, "ui").font_family, sans);
         assert_eq!(
-            token(&ui, "font.mono").as_str(),
-            Some("JetBrains Mono, ui-monospace, monospace")
+            font(&ui, "mono").font_family.as_str(),
+            "JetBrains Mono, ui-monospace, monospace"
         );
-        for (name, size) in [
-            ("row", 24),
-            ("input", 22),
-            ("section", 26),
-            ("chrome", 28),
-            ("status", 22),
-        ] {
-            assert_eq!(
-                token(&ui, &format!("density.{name}")).as_i64(),
-                Some(size),
-                "{theme}"
-            );
+        for (name, size) in DENSITIES.into_iter().zip([24.0, 22.0, 26.0, 28.0, 22.0]) {
+            assert_eq!(density(&ui, name), size, "{theme}/density.{name}");
         }
     }
 }
@@ -200,8 +304,9 @@ fn studio_palette_keeps_the_calibrated_surfaces_typography_and_density() {
 fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
     let mut axis_identity = None;
     for theme in PALETTES {
-        let ui = mount_palette(theme);
-        let paint = |name: &str| token(&ui, name).as_color().unwrap();
+        let mut ui = mount_palette(theme, None);
+        ui.pump_until_settled().unwrap();
+        let paint = |name: &str| paint(&ui, name);
         let high_contrast = theme == "high_contrast";
         let check = |ink: &str, ground: &str, floor| {
             let ratio = contrast(paint(ink), paint(ground));
@@ -234,15 +339,7 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
         for surface in SURFACES {
             check("text.secondary", &format!("surface.{surface}"), 4.5);
         }
-        for border in [
-            "hairline",
-            "subtle",
-            "separator",
-            "default",
-            "control",
-            "strong",
-            "focus",
-        ] {
+        for border in BORDERS {
             assert_eq!(
                 paint(&format!("border.{border}")).a,
                 1.0,
@@ -289,7 +386,7 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
                 4.5
             },
         );
-        let on_accent = paint("text.on-accent");
+        let on_accent = paint("text.on_accent");
         let accent = paint("accent.primary");
         for fill in [
             accent,
@@ -304,10 +401,9 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
             );
         }
 
-        let axes = ["x", "y", "z", "w"];
-        let bases = axes.map(|axis| paint(&format!("axis.{axis}.base")));
+        let bases = AXES.map(|axis| paint(&format!("axis.{axis}.base")));
         assert_eq!(bases, *axis_identity.get_or_insert(bases));
-        for axis in axes {
+        for axis in AXES {
             let ink = format!("axis.{axis}.ink");
             for role in [format!("axis.{axis}.base"), ink.clone()] {
                 let [_, a, b] = oklab(paint(&role));
@@ -322,18 +418,18 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
                 check(&ink, surface, 4.5);
             }
         }
-        for role in ["danger", "warning", "success", "info"] {
+        for role in STATUSES {
             let ink = format!("status.{role}");
             check(&ink, "surface.overlay", 4.5);
-            check(&ink, &format!("status.{role}-tint"), 4.5);
+            check(&ink, &format!("status.{role}_tint"), 4.5);
         }
         let danger = paint("status.danger");
-        let destructive_press = mix(paint("status.danger-tint"), danger, 0.08);
+        let destructive_press = mix(paint("status.danger_tint"), danger, 0.08);
         assert!(
             contrast(danger, destructive_press) >= 4.5,
             "{theme}: destructive press"
         );
-        for role in ["none", "keyed", "animated", "driven"] {
+        for role in KEYFRAMES {
             for surface in ["surface.panel", "surface.hover", "surface.pressed"] {
                 check(&format!("keyframe.{role}"), surface, 4.5);
             }
@@ -343,33 +439,9 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
 
 #[test]
 fn studio_touch_density_layer_scales_all_workbench_rows_to_touch_targets() {
-    let mut ui = mount(
-        r#"@fret(1)
-
-import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
-
-import "@fret_ui/studio/themes/density.fret"
-
-export component Fixture() {
-    frame(bg: $StudioTokens.surface.panel)
-}
-"#
-        .into(),
-    );
-    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["touch".into()]))
-        .unwrap()
-        .unwrap();
-    for (name, size) in [
-        ("row", 32),
-        ("input", 30),
-        ("section", 34),
-        ("chrome", 36),
-        ("status", 28),
-    ] {
-        assert_eq!(
-            token(&ui, &format!("density.{name}")).as_i64(),
-            Some(size),
-            "touch/density.{name}"
-        );
+    let mut ui = mount_palette("dark", Some("touch"));
+    ui.pump_until_settled().unwrap();
+    for (name, size) in DENSITIES.into_iter().zip([32.0, 30.0, 34.0, 36.0, 28.0]) {
+        assert_eq!(density(&ui, name), size, "touch/density.{name}");
     }
 }

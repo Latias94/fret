@@ -152,7 +152,7 @@ action chosen(String)
 action dismissed()
 
 export component Scene() {
-    col(w: 100%, h: 100%, pad: 16px, align_x: .start) {
+    col(w: 100%, h: 100%, pad: 16px, align_x: .start) @theme(apply: hud_high_contrast) {
         RadialWheel(
             value: selection,
             size: 220,
@@ -213,7 +213,7 @@ fn assert_aim(ui: &FretTester, active: Option<&str>) {
 #[test]
 fn radial_stick_deadzones_recoil_dpad_skip_and_cancel_before_host_settlement() {
     let mut ui = radial(true);
-    let wheel = part(&ui, "wheel");
+    let wheel = labelled(&ui, "Action wheel");
     let south = labelled(&ui, "South");
     let west = labelled(&ui, "West");
     focus(&mut ui, P1, wheel);
@@ -371,7 +371,8 @@ action zoom()
 action toggle_lock()
 
 export component Scene() {
-    col(w: 100%, h: 100%, pad: 10px, gap: 8px) {
+    col(w: 100%, h: 100%, pad: 10px, gap: 8px)
+        @theme(apply: [hud_high_contrast, studio_high_contrast]) {
         MinimapFrame(can_zoom_in: !blocked, can_zoom_out: !blocked) {
             on zoom_in => emit zoom()
             on zoom_out => emit zoom()
@@ -389,8 +390,7 @@ export component Scene() {
             ..Default::default()
         },
     );
-    let targets =
-        ["Zoom in", "Zoom out", "Lock proportional Position"].map(|name| labelled(&ui, name));
+    let targets = ["Zoom in", "Zoom out", "Link Position axes"].map(|name| labelled(&ui, name));
     let enabled = targets.map(|node| ui.tree.style(node).unwrap().opacity);
     let assert_disabled = |ui: &FretTester, index: usize| {
         let node = targets[index];
@@ -577,13 +577,18 @@ import { TypewriterDialog } from "@fret_ui/hud_recipes/typewriter_dialog.fret"
 
 extern line: String
 
+state completed_line: String? = null
+
 action completed()
 
 action advanced()
 
 export component Scene() {
-    TypewriterDialog(speaker: "Pilot", line: line, speed: 10, w: 260px) {
-        on complete => emit completed()
+    TypewriterDialog(speaker: "Pilot", line: line, revealing: line != completed_line, speed: 10, w: 260px) {
+        on complete => {
+            set completed_line = line
+            emit completed()
+        }
         on advance => emit advanced()
     }
 }
@@ -645,8 +650,8 @@ fn typewriter_live_reduced_motion_finishes_once_discards_wakes_and_does_not_rewi
     advance_ms(&mut ui, 100);
     assert_eq!(ui.tree.text_style(text).unwrap().visible_chars, Some(1));
     assert!(matches!(
-        ui.tree
-            .surface_wake_demand(ui.root(), ui.tree.frame_monotonic_ns())
+        ui.base
+            .surface_timer_wake_demand(&ui.tree, ui.root(), ui.tree.frame_monotonic_ns())
             .demand,
         fret_core::WakeDemand::OneShotDeadline { .. }
     ));
@@ -697,11 +702,13 @@ import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
 action chosen(RowKey)
 
 export component Scene() {
-    DialogBox(line: "Choose a route", choices: [
-        { id: 1u64, label: "Dock" },
-        { id: 2u64, label: "Bridge", disabled: true },
-    ]) {
-        on choose(id) => emit chosen(id)
+    col(w: .fill) @theme(apply: hud_high_contrast) {
+        DialogBox(line: "Choose a route", choices: [
+            { id: 1u64, label: "Dock" },
+            { id: 2u64, label: "Bridge", disabled: true },
+        ]) {
+            on choose(id) => emit chosen(id)
+        }
     }
 }
 "#,

@@ -102,6 +102,11 @@ extern readonly options: List<ChoiceItem>"#
             } else {
                 "dark"
             };
+            let handlers = if matches!(self, Self::StudioPalette) {
+                "{ on close => set open = false }"
+            } else {
+                ""
+            };
             return format!(
                 r#"@fret(1)
 import {{ {component} }} from "@fret_ui/{package}/components/{module}.fret"
@@ -112,7 +117,7 @@ export component Main() {{
     state query: String = ""
     state open: Bool = false
     col(w: 100%, h: 100%) @theme(apply: {theme}) {{
-        {component}({params})
+        {component}({params}) {handlers}
         button(key: "after", a11y_label: "After", h: 24px)
     }}
 }}

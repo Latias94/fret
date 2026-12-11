@@ -174,6 +174,19 @@ export component Scene() {
     ui.pump_until_settled().unwrap();
     assert!(ui.tree.scroll_offset(log)[1] > initial);
     super::key(&mut ui, KeyCode::Tab);
+    for id in ui
+        .tree
+        .focused()
+        .into_iter()
+        .chain(Some(crate::package_fixtures::part(&ui, "input")))
+    {
+        eprintln!(
+            "diagnostic chat {id:?} {:?} {:?} {:?}",
+            ui.tree.key(id),
+            ui.tree.focus_mode(id),
+            ui.tree.visual_bounds(id)
+        );
+    }
     assert_eq!(
         ui.tree.focused(),
         Some(crate::package_fixtures::part(&ui, "input"))
@@ -208,22 +221,22 @@ const SEAT_REPLAY: &str = r#"@fret(1)
 action selected(String)
 
 export component Scene() {
-    row(w: 100%, h: 100%) {
-        col(key: "left", w: 50%, h: 100%) @input_seat(.left_player) {
-            button(a11y_label: "Pilot", key: "pilot", h: 32px)
+    row(w: 100vw, h: 100vh) {
+        col(key: "left", w: 50%, h: .fill) @input_seat(.left_player) {
+            button(a11y_label: "Pilot", key: "pilot", w: .fill, h: 32px)
             col(key: "left-modal", w: 160px, h: 60px) {
-                base_button() {
+                base_button(w: .fill) {
                     on press => emit selected("Pilot")
-                    button(key: "pilot-action", h: 30px) as part trigger
+                    button(key: "pilot-action", w: .fill, h: 30px) as part trigger
                 }
             }
         }
-        col(key: "right", w: 50%, h: 100%) @input_seat(.right_player) {
-            button(a11y_label: "Navigator", key: "navigator", h: 32px)
+        col(key: "right", w: 50%, h: .fill) @input_seat(.right_player) {
+            button(a11y_label: "Navigator", key: "navigator", w: .fill, h: 32px)
             col(key: "right-modal", w: 160px, h: 60px) {
-                base_button() {
+                base_button(w: .fill) {
                     on press => emit selected("Navigator")
-                    button(key: "navigator-action", h: 30px) as part trigger
+                    button(key: "navigator-action", w: .fill, h: 30px) as part trigger
                 }
             }
         }
@@ -354,6 +367,8 @@ import { PauseMenuShell } from "@fret_ui/game/components/pause_menu_shell.fret"
 
 import { SeatModalHost } from "@fret_ui/hud_recipes/seat_modal_host.fret"
 
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
 import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
 
 extern left_open: Bool
@@ -365,28 +380,29 @@ state pages: List<String> = ["Audio", "Video", "Controls", "Network", "Accessibi
 action selected(String)
 
 export component Scene() {
-    row(w: 100vw, h: 100vh) {
-        col(w: 50%, h: 100%) @input_seat(.left_player) {
-            PauseMenuShell(open: left_open, title: "Pilot paused", status: "Connection stable") {
+    row(w: 100vw, h: 100vh)
+        @theme(apply: $env.prefers_high_contrast ? hud_high_contrast : GameTokens) {
+        col(w: 50%, h: .fill) @input_seat(.left_player) {
+            PauseMenuShell(open: left_open, title: "Pilot paused", status: "Connection stable", w: .fill, h: .fill) {
                 fill content {
-                    button(a11y_label: "Pause pilot", key: "pilot", h: 40px)
+                    button(a11y_label: "Pause pilot", key: "pilot", w: .fill, h: 40px)
                 }
                 fill actions {
                     for page in (pages) key (page) {
-                        base_button() {
+                        base_button(w: .fill) {
                             on press => emit selected(page)
-                            button(key: page, a11y_label: page, font_size: 1rem, h: clamp(2rem, .fit, .unbounded)) as part trigger
+                            button(key: page, a11y_label: page, w: .fill, font_size: 1rem, h: clamp(2rem, .fit, .unbounded)) as part trigger
                         }
                     }
                 }
             }
         }
-        col(w: 50%, h: 100%) @input_seat(.right_player) {
-            SeatModalHost(open: right_open, title: "Navigator paused") {
+        col(w: 50%, h: .fill) @input_seat(.right_player) {
+            SeatModalHost(open: right_open, title: "Navigator paused", w: .fill, h: .fill) {
                 fill content {
-                    base_button() {
+                    base_button(w: .fill) {
                         on press => emit selected("Map")
-                        button(key: "navigator", a11y_label: "Map", h: 40px) as part trigger
+                        button(key: "navigator", a11y_label: "Map", w: .fill, h: 40px) as part trigger
                     }
                 }
                 fill modal {
@@ -420,30 +436,13 @@ fn pause_and_seat_modal_keep_local_focus_during_live_preferences_and_tail_scroll
     ui.set_viewport(preferences.viewport);
     present(&mut ui);
     let root = ui.root();
-    let [
-        pilot,
-        navigator,
-        pause,
-        peer_modal,
-        scroller,
-        last,
-        radio,
-        peer_last,
-    ] = [
-        "pilot",
-        "navigator",
-        "game-pause",
-        "hud-seat-modal",
-        "game-pause-panel",
-        "Resume",
-        "radio",
-        "resume-right",
-    ]
-    .map(|key| node(&ui, key));
+    let [pilot, navigator] = ["pilot", "navigator"].map(|key| node(&ui, key));
     focus(&mut ui, P1, pilot);
     focus(&mut ui, P2, navigator);
     set(&mut ui, "left_open", true);
     present(&mut ui);
+    let [pause, scroller, last] =
+        ["game-pause", "game-pause-panel", "Resume"].map(|key| node(&ui, key));
     let generation = ui.tree.layer_open_generation(pause).unwrap();
     assert!(
         !ui.tree
@@ -460,6 +459,8 @@ fn pause_and_seat_modal_keep_local_focus_during_live_preferences_and_tail_scroll
 
     set(&mut ui, "right_open", true);
     present(&mut ui);
+    let peer_modal = crate::package_fixtures::part(&ui, "modal");
+    let [radio, peer_last] = ["radio", "resume-right"].map(|key| node(&ui, key));
     focus(&mut ui, P2, radio);
     let peer_generation = ui.tree.layer_open_generation(peer_modal).unwrap();
     let native = AccessKitFrame::new(&ui);
@@ -496,6 +497,9 @@ fn pause_and_seat_modal_keep_local_focus_during_live_preferences_and_tail_scroll
 
     let viewport = fret_render::Rect::new(0.0, 0.0, SIZE.0, SIZE.1);
     assert!(ui.tree.scroll_limit(scroller)[1] > 0.0);
+    ui.tree.set_scroll_offset(scroller, [0.0; 2]);
+    present(&mut ui);
+    assert_eq!(ui.tree.scroll_offset(scroller)[1], 0.0);
     assert_eq!(
         inspect_overlay_tail_reachability(&ui.tree, viewport, scroller, last).verdict,
         OracleVerdict::Fail

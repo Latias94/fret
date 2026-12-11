@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget, accesskit};
@@ -11,7 +11,7 @@ use fret_core::{
 use fret_data::UiValue;
 use fret_test::{FretTester, ddmin};
 
-use super::common::key;
+use super::common::{key, record};
 
 const APP: &str = r#"@fret(1)
 
@@ -113,7 +113,7 @@ export component Main() {
 
 const INDEPENDENT: &str = r#"@fret(1)
 
-action choose(String) = "choose"
+action choose(RowKey) = "choose"
 
 extern orientation: String
 
@@ -127,25 +127,25 @@ export component Main() {
                 col(a11y_label: "Actions", w: 135px) as part content {
                     col() {
                         menu_item(a11y_label: "Copy", h: 28px) as part entry {
-                            on select => emit choose("copy")
+                            on select => emit choose(1u64)
                         }
                         menu_item_checkbox(a11y_label: "Snap", h: 28px) as part entry {
-                            on click => emit choose("snap")
+                            on click => emit choose(2u64)
                             frame(w: 10px, h: 10px) as part indicator
                         }
                         menu_item_radio(group: "scale", a11y_label: "Linear", h: 28px, default_value: true) as part entry {
-                            on click => emit choose("linear")
+                            on click => emit choose(3u64)
                             frame(w: 10px, h: 10px) as part indicator
                         }
                         menu_item_radio(group: "scale", a11y_label: "Log", h: 28px) as part entry {
-                            on click => emit choose("log")
+                            on click => emit choose(4u64)
                             frame(w: 10px, h: 10px) as part indicator
                         }
                         menu() as part entry {
                             text("More", a11y_label: "More", h: 28px) as part trigger
                             frame(a11y_label: "More", w: 100px) as part content {
                                 frame(a11y_label: "Nested", w: 100px, h: 28px) as part item {
-                                    on select => emit choose("nested")
+                                    on select => emit choose(6u64)
                                 }
                             }
                         }
@@ -192,61 +192,47 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
-    let (command, checkbox, radio) = if source == STUDIO {
-        ("Command", "Checkbox", "Radio")
-    } else {
-        ("item", "checkbox", "radio")
-    };
-    let record = |id: &str, label: &str, kind: &str, checked: bool| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), id.into()),
-                ("label".into(), label.into()),
-                ("kind".into(), kind.into()),
-                (
-                    "default_checked".into(),
-                    if kind == command {
-                        UiValue::Null
-                    } else {
-                        checked.into()
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        ))
-    };
-    let submenu = UiValue::Object(Arc::new(
+    let items = if source == STUDIO {
         [
-            ("id".into(), "more".into()),
-            ("label".into(), "More".into()),
-            (
-                "items".into(),
-                UiValue::List(vec![record("nested", "Nested", command, false)].into()),
+            studio_entry(1, "Copy", 0, false, false, vec![]),
+            studio_entry(2, "Snap", 1, false, false, vec![]),
+            studio_entry(3, "Linear", 2, true, false, vec![]),
+            studio_entry(4, "Log", 2, false, false, vec![]),
+            studio_entry(
+                5,
+                "More",
+                0,
+                false,
+                false,
+                vec![studio_option(6, "Nested", 0, false, false)],
             ),
         ]
-        .into_iter()
-        .collect(),
-    ));
-    let items = UiValue::List(
-        vec![
-            record("copy", "Copy", command, false),
-            record("snap", "Snap", checkbox, false),
-            record("linear", "Linear", radio, true),
-            record("log", "Log", radio, false),
-            submenu,
-        ]
-        .into(),
-    );
-    let menu = UiValue::Object(Arc::new(
+    } else {
         [
-            ("id".into(), "actions".into()),
-            ("label".into(), "Actions".into()),
-            ("items".into(), items.clone()),
+            app_entry(1, "Copy", "item", None, "default", vec![]),
+            app_entry(2, "Snap", "checkbox", Some(false), "default", vec![]),
+            app_entry(3, "Linear", "radio", Some(true), "default", vec![]),
+            app_entry(4, "Log", "radio", Some(false), "default", vec![]),
+            app_entry(
+                5,
+                "More",
+                "item",
+                None,
+                "default",
+                vec![app_entry(6, "Nested", "item", None, "default", vec![])],
+            ),
         ]
-        .into_iter()
-        .collect(),
-    ));
+    };
+    let items = UiValue::List(items.to_vec().into());
+    let menu = record([
+        ("id", 1_u64.into()),
+        ("label", "Actions".into()),
+        ("icon", UiValue::Null),
+        ("shortcut", UiValue::Null),
+        ("disabled", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", items.clone()),
+    ]);
     for (key, value) in [
         ("items", items),
         ("menus", UiValue::List(vec![menu].into())),
@@ -269,20 +255,82 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     ui
 }
 
+fn app_entry(
+    id: u64,
+    label: &str,
+    kind: &str,
+    checked: Option<bool>,
+    variant: &str,
+    items: Vec<UiValue>,
+) -> UiValue {
+    record([
+        ("id", id.into()),
+        ("label", label.into()),
+        ("shortcut", UiValue::Null),
+        ("icon", UiValue::Null),
+        ("variant", variant.into()),
+        ("disabled", false.into()),
+        ("checked", UiValue::Null),
+        (
+            "default_checked",
+            checked.map_or(UiValue::Null, UiValue::from),
+        ),
+        ("group", UiValue::Null),
+        ("kind", kind.into()),
+        ("separator", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", UiValue::List(items.into())),
+    ])
+}
+
+fn studio_option(id: u64, label: &str, kind: u64, checked: bool, destructive: bool) -> UiValue {
+    record([
+        ("id", id.into()),
+        ("label", label.into()),
+        ("icon", UiValue::Null),
+        ("shortcut", UiValue::Null),
+        ("disabled", false.into()),
+        ("separator", false.into()),
+        ("destructive", destructive.into()),
+        ("kind", kind.into()),
+        ("group", if kind == 2 { "scale" } else { "" }.into()),
+        ("checked", UiValue::Null),
+        ("default_checked", checked.into()),
+        ("close_on_select", UiValue::Null),
+    ])
+}
+
+fn studio_entry(
+    id: u64,
+    label: &str,
+    kind: u64,
+    checked: bool,
+    destructive: bool,
+    items: Vec<UiValue>,
+) -> UiValue {
+    let UiValue::Object(mut fields) = studio_option(id, label, kind, checked, destructive) else {
+        unreachable!()
+    };
+    std::sync::Arc::make_mut(&mut fields).insert("items".into(), UiValue::List(items.into()));
+    UiValue::Object(fields)
+}
+
 fn tools(show_move: bool) -> UiValue {
     UiValue::List(
-        [("move", "Move"), ("zoom", "Zoom")]
+        [(1_u64, "Move"), (2_u64, "Zoom")]
             .into_iter()
-            .filter(|(id, _)| show_move || *id != "move")
+            .filter(|(id, _)| show_move || *id != 1)
             .map(|(id, label)| {
-                UiValue::Object(Arc::new(
-                    [("id".into(), id.into()), ("label".into(), label.into())]
-                        .into_iter()
-                        .collect(),
-                ))
+                record([
+                    ("id", id.into()),
+                    ("label", label.into()),
+                    ("icon", UiValue::Null),
+                    ("shortcut", UiValue::Null),
+                    ("checked", UiValue::Null),
+                    ("disabled", false.into()),
+                ])
             })
-            .collect::<Vec<_>>()
-            .into(),
+            .collect(),
     )
 }
 
@@ -386,8 +434,8 @@ fn center(ui: &FretTester, node: NodeId) -> [f32; 2] {
 fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
     for source in [APP, STUDIO] {
         for (role, label, argument) in [
-            (SemanticsRole::MenuItemCheckBox, "Snap", "snap"),
-            (SemanticsRole::MenuItemRadio, "Log", "log"),
+            (SemanticsRole::MenuItemCheckBox, "Snap", 2),
+            (SemanticsRole::MenuItemRadio, "Log", 4),
         ] {
             let mut ui = mount(source, "horizontal");
             let launcher = find(&ui, SemanticsRole::MenuItem, "Actions").unwrap();
@@ -416,7 +464,7 @@ fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
             let actions = ui.take_output().actions;
             assert_eq!(actions.iter().filter(|action| matches!(action,
                 fret_core::UiAction::Trigger { action, payload: Some(payload), .. }
-                if ui.store.action_interner().resolve(*action) == Some("choose") && payload.as_str() == Some(argument))).count(), 1);
+                if ui.store.action_interner().resolve(*action) == Some("choose") && *payload == UiValue::U64(argument))).count(), 1);
         }
     }
 }
@@ -884,101 +932,39 @@ export component Main() {
 "#;
     let blueprint = crate::package_fixtures::fixture(LONG_APP_AND_STUDIO);
     let mut store = fret_data::DataStore::new();
-    let app_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "sec".into()),
-            ("label".into(), "Section".into()),
-            ("kind".into(), "heading".into()),
-        ]
-        .into_iter()
-        .collect(),
-    )))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "l1".into()),
-            ("label".into(), "Level 1".into()),
-            (
-                "items".into(),
-                UiValue::List(
-                    vec![UiValue::Object(Arc::new(
-                        [
-                            ("id".into(), "l2".into()),
-                            ("label".into(), "Level 2".into()),
-                            (
-                                "items".into(),
-                                UiValue::List(
-                                    vec![UiValue::Object(Arc::new(
-                                        [
-                                            ("id".into(), "l3".into()),
-                                            ("label".into(), "Level 3 Leaf".into()),
-                                            ("variant".into(), "destructive".into()),
-                                        ]
-                                        .into_iter()
-                                        .collect(),
-                                    ))]
-                                    .into(),
-                                ),
-                            ),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    ))]
-                    .into(),
-                ),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
+    let level3 = app_entry(4, "Level 3 Leaf", "item", None, "destructive", vec![]);
+    let level2 = app_entry(3, "Level 2", "item", None, "default", vec![level3]);
+    let app_items: Vec<UiValue> = [
+        app_entry(1, "Section", "heading", None, "default", vec![]),
+        app_entry(2, "Level 1", "item", None, "default", vec![level2]),
+    ]
+    .into_iter()
     .chain((0..28).map(|i| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), format!("a-{i}").into()),
-                ("label".into(), format!("App Row {i}").into()),
-            ]
-            .into_iter()
-            .collect(),
-        ))
+        app_entry(
+            10 + i,
+            &format!("App Row {i}"),
+            "item",
+            None,
+            "default",
+            vec![],
+        )
     }))
     .collect();
-    let studio_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "h0".into()),
-            ("label".into(), "Group".into()),
-            ("kind".into(), "Heading".into()),
-        ]
-        .into_iter()
-        .collect(),
-    )))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "r0".into()),
-            ("label".into(), "Wireframe".into()),
-            ("kind".into(), "Radio".into()),
-            ("group".into(), "shade".into()),
-            ("checked".into(), true.into()),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "d0".into()),
-            ("label".into(), "Delete Asset".into()),
-            ("variant".into(), "destructive".into()),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
+    let studio_items: Vec<UiValue> = [
+        studio_entry(1, "Group", 3, false, false, vec![]),
+        studio_entry(2, "Wireframe", 2, true, false, vec![]),
+        studio_entry(3, "Delete Asset", 0, false, true, vec![]),
+    ]
+    .into_iter()
     .chain((0..65).map(|i| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), format!("s-{i}").into()),
-                ("label".into(), format!("Studio Entry {i}").into()),
-            ]
-            .into_iter()
-            .collect(),
-        ))
+        studio_entry(
+            10 + i,
+            &format!("Studio Entry {i}"),
+            0,
+            false,
+            false,
+            vec![],
+        )
     }))
     .collect();
     let p1 = store.path("app_items");

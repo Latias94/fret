@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree, common_filter};
 use fret_a11y::{
@@ -8,7 +8,9 @@ use fret_a11y::{
 use fret_base::{CONTROL_TAGS, RowKey, TreeRow};
 use fret_core::{
     FocusMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId,
-    SeatId, UiAction, UiValue, input::PointerPhase, semantics::SemanticsFlags,
+    SeatId, UiAction, UiValue,
+    input::PointerPhase,
+    semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, patch::MountOptions};
@@ -16,12 +18,12 @@ use fret_grid::{
     Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridSection, GridSlot,
 };
 use fret_table::{
-    CellKey, ColumnDef, DATA_TABLE_TAG, Row, SelectionMode, SortColumn, SortDirection,
+    CellKey, ColumnDef, ColumnKey, DATA_TABLE_TAG, Row, SelectionMode, SortColumn, SortDirection,
     TableNodeChange, TableRowKey, Tables, WindowRequest,
 };
 use fret_test::{FretTester, ddmin};
 
-use super::common::IgnoreChanges;
+use super::common::{IgnoreChanges, record};
 
 fn mount(source: &'static str) -> FretTester {
     mount_with_store(source, DataStore::new())
@@ -156,7 +158,7 @@ export component Main() {
     TreeOutliner(view_height: 120px, row_capacity: 20, selection <=> selection, w: 300px)
 }
 "#,
-        "TreeOutlinerRow",
+        "TreeOutlinerPoolRow",
         "row",
     ),
     (
@@ -172,8 +174,8 @@ export component Main() {
     WorkbenchOutliner(query <=> search, w: 300px, h: 208px)
 }
 "#,
-        "WorkbenchOutlinerRow",
-        "outline_row",
+        "WorkbenchOutlinerPoolRow",
+        "row",
     ),
 ];
 
@@ -303,12 +305,12 @@ export component Main() {
         text("File inventory", h: 24px)
         row &fixed_header(key: "fixed_header", role: .row, h: 26px) as part columns {
             frame(role: .box) {
-                frame &name(key: "name", role: .columnheader, a11y_label: "Name", w: 100px) {
+                frame &name(key: 1u64, role: .columnheader, a11y_label: "Name", w: 100px) {
                     text("N")
                 }
             }
             frame(role: .box) {
-                frame &rank(key: "rank", role: .columnheader, a11y_label: "Rank", w: 100px) {
+                frame &rank(key: 2u64, role: .columnheader, a11y_label: "Rank", w: 100px) {
                     text("R")
                 }
             }
@@ -330,13 +332,9 @@ fn mount_table(source: &'static str) -> FretTester {
         store.set(
             headings,
             UiValue::List(
-                [("name", "Name"), ("rank", "Rank")]
+                [(1_u64, "Name"), (2_u64, "Rank")]
                     .into_iter()
-                    .map(|(key, label)| {
-                        UiValue::Object(Arc::new(
-                            [("id".into(), key.into()), ("label".into(), label.into())].into(),
-                        ))
-                    })
+                    .map(|(key, label)| { record([("id", key.into()), ("label", label.into())]) })
                     .collect()
             )
         )
@@ -347,7 +345,7 @@ fn mount_table(source: &'static str) -> FretTester {
 fn bind_table_cell(tree: &mut fret_core::UiTree, change: TableNodeChange<'_>) {
     if let TableNodeChange::Cell(fret_table::PoolChange::Bind { key, node, .. }) = change {
         let row = key.row.as_str();
-        let label = if key.column == "name" {
+        let label = if key.column == RowKey::from(1_u64).focus_key() {
             row
         } else {
             match row {
@@ -359,6 +357,10 @@ fn bind_table_cell(tree: &mut fret_core::UiTree, change: TableNodeChange<'_>) {
         };
         tree.node_mut(node).unwrap().set_text(label).unwrap();
     }
+}
+
+fn column_keys() -> [ColumnKey; 2] {
+    [1_u64, 2].map(|id| RowKey::from(id).focus_key())
 }
 
 fn assert_row_order(consumer: &Consumer, table: AccessId, rows: &[(AccessId, usize)]) {
@@ -373,6 +375,7 @@ fn assert_row_order(consumer: &Consumer, table: AccessId, rows: &[(AccessId, usi
 
 #[test]
 fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
+    let [name_key, rank_key] = column_keys();
     for (source, table_key, header_key, viewport_key) in TABLE_SKINS {
         let mut ui = mount_table(source);
         let mut tables = Tables::default();
@@ -389,8 +392,8 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         table
             .table
             .set_columns(
-                ["name", "rank"]
-                    .map(|key| ColumnDef::new(key, 100.0))
+                [&name_key, &rank_key]
+                    .map(|key| ColumnDef::new(key.clone(), 100.0))
                     .into(),
             )
             .unwrap();
@@ -400,7 +403,7 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
                 [("alpha", 1), ("beta", 3), ("gamma", 2), ("delta", 4)]
                     .map(|(key, rank)| {
                         let mut row = Row::new(key);
-                        row.cells.insert("rank".into(), UiValue::I64(rank));
+                        row.cells.insert(rank_key.clone(), UiValue::I64(rank));
                         row
                     })
                     .into(),
@@ -425,7 +428,7 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         let [alpha_id, beta_id, gamma_id] = [alpha, beta, gamma].map(|node| consumer.id(node));
         let rank_cell = CellKey {
             row: "beta".into(),
-            column: "rank".into(),
+            column: rank_key.clone(),
         };
         let rank_id = consumer.id(table.cell_node(&rank_cell).unwrap());
         let data = consumer.node(table_id);
@@ -454,9 +457,9 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
 
         assert!(ui.tree.set_focus_in(root, beta));
         assert!(table.handle_row_key(&mut ui.tree, &window, &key(KeyCode::Enter)));
-        assert!(table.table.select_cell("beta", "rank", false, false));
+        assert!(table.table.select_cell("beta", &rank_key, false, false));
         table.table.set_sort(vec![SortColumn {
-            column: "rank".into(),
+            column: rank_key.clone(),
             direction: SortDirection::Ascending,
         }]);
         let window = table.table.window(request);
@@ -475,8 +478,8 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         assert_eq!(rank.role(), Role::Cell);
         assert_eq!(rank.data().column_index(), Some(1));
         assert_eq!(rank.data().is_selected(), Some(true));
-        let name_header = consumer.id(keyed(&ui, "name"));
-        let rank_header = consumer.id(keyed(&ui, "rank"));
+        let name_header = consumer.id(keyed(&ui, &name_key));
+        let rank_header = consumer.id(keyed(&ui, &rank_key));
         #[cfg(feature = "registry-goldens")]
         capture_skin(&ui, table_key);
 
@@ -497,7 +500,7 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
             &[(header_id, 0), (gamma_id, 2), (beta_id, 3), (delta_id, 4)],
         );
         assert!(consumer.get(alpha_id).is_none());
-        assert!(table.table.move_column("rank", 0));
+        assert!(table.table.move_column(&rank_key, 0));
         let request = WindowRequest {
             scroll: [0.0, 30.0],
             ..request
@@ -521,7 +524,7 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         );
         #[cfg(feature = "registry-goldens")]
         capture_skin(&ui, &format!("{table_key}-moved-header"));
-        assert!(table.table.set_column_visible("rank", false));
+        assert!(table.table.set_column_visible(&rank_key, false));
         let hidden = table.table.window(request);
         table
             .reconcile_nodes(&mut ui.tree, &hidden, bind_table_cell)
@@ -593,35 +596,58 @@ fn mount_grid(source: &'static str, key: &str) -> (FretTester, NodeId, GridMount
     (ui, viewport, grids)
 }
 
-fn item(key: &'static str) -> GridItem {
+fn item(key: u64, label: &str) -> GridItem {
     GridItem {
         key: key.into(),
-        value: key.into(),
+        value: label.into(),
     }
 }
 
 fn sync_grid(ui: &mut FretTester, grid: &mut Grid, viewport: NodeId) {
-    grid.sync_nodes(&mut ui.tree, viewport, &[], |tree, change| {
+    let mut bindings = Vec::new();
+    grid.sync_nodes(&mut ui.tree, viewport, &[], |_, change| {
         if let fret_grid::PoolChange::Bind {
             key: GridSlot::Item(key),
             node,
             ..
         } = change
         {
-            tree.node_mut(node)
-                .unwrap()
-                .set_text(key.as_str().unwrap())
-                .unwrap();
+            bindings.push((key.clone(), node));
         }
     })
     .unwrap();
+    for (key, node) in bindings {
+        let label = grid.item(&key).unwrap().value.as_str().unwrap();
+        ui.tree.node_mut(node).unwrap().set_text(label).unwrap();
+    }
     ui.pump(Duration::ZERO).unwrap();
 }
 
-fn grid_item(consumer: &Consumer, grid: &Grid, key: &str) -> AccessId {
-    consumer.id(grid
+fn sync_grid_selection(ui: &mut FretTester, grids: &mut GridMounts, viewport: NodeId) {
+    ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
+        let errors = grids.apply_delta(tree, store, Some(mount), delta, |_, _| {});
+        assert!(errors.is_empty(), "{errors:?}");
+    })
+    .unwrap();
+    sync_grid(ui, grids.get_mut(viewport).unwrap(), viewport);
+}
+
+fn activate_grid_item(ui: &mut FretTester, grids: &mut GridMounts, viewport: NodeId, key: u64) {
+    let surface = ui.root();
+    let node = grids
+        .get(viewport)
+        .unwrap()
         .node(&GridSlot::Item(key.into()))
-        .unwrap_or_else(|| panic!("{key} is not mounted at {:?}", grid.scroll_offset())))
+        .unwrap();
+    let request = SemanticActionRequest::new(&ui.tree, node, SemanticsActions::ACTIVATE, None);
+    assert!(grids.handle_selection_action(&mut ui.tree, &mut ui.store, surface, viewport, request));
+    sync_grid_selection(ui, grids, viewport);
+}
+
+fn grid_item(consumer: &Consumer, grid: &Grid, key: &RowKey) -> AccessId {
+    consumer.id(grid
+        .node(&GridSlot::Item(key.clone()))
+        .unwrap_or_else(|| panic!("{key:?} is not mounted at {:?}", grid.scroll_offset())))
 }
 
 #[test]
@@ -631,17 +657,16 @@ fn responsive_grid_skins_keep_listbox_options_after_selection() {
         let grid = grids.get_mut(viewport).unwrap();
         grid.set_sections(vec![GridSection {
             category: None,
-            items: vec![item("atlas"), item("river")],
+            items: vec![item(1, "atlas"), item(2, "river")],
         }])
         .unwrap();
         sync_grid(&mut ui, grid, viewport);
         let mut consumer = Consumer::new(&ui);
         let root_id = consumer.id(viewport);
-        let [atlas, river] = ["atlas", "river"].map(|key| grid_item(&consumer, grid, key));
+        let [atlas, river] = [1_u64, 2].map(|key| grid_item(&consumer, grid, &key.into()));
         assert_eq!(consumer.node(root_id).role(), Role::ListBox);
         assert_eq!(consumer.node(atlas).data().is_selected(), Some(false));
-        assert!(grid.select_item(&"atlas".into(), Default::default()));
-        sync_grid(&mut ui, grid, viewport);
+        activate_grid_item(&mut ui, &mut grids, viewport, 1);
         #[cfg(feature = "registry-goldens")]
         capture_skin(&ui, key);
         consumer.replay(&ui);
@@ -662,9 +687,10 @@ fn responsive_grid_skins_keep_listbox_options_after_selection() {
 
 #[test]
 fn studio_asset_grid_branches_forward_the_same_typed_selection_request() {
+    const SECOND_KEY: u64 = (1 << 63) | 7;
     let mut store = DataStore::new();
     let picked = store.path("picked");
-    assert!(store.set(picked, UiValue::I64(7)));
+    assert!(store.set(picked, UiValue::U64(7)));
     let mut ui = mount_with_store(
         r#"@fret(1)
 
@@ -685,8 +711,8 @@ export component Main() {
             on select(key) => emit choice(key)
             fill {
                 row() {
-                    AssetTile(asset_key: 7, label: "Signed", w: 60px, h: 48px)
-                    AssetTile(asset_key: 7u64, label: "Unsigned", w: 60px, h: 48px)
+                    AssetTile(asset_key: 7u64, label: "First asset", w: 60px, h: 48px)
+                    AssetTile(asset_key: 9223372036854775815u64, label: "Second asset", w: 60px, h: 48px)
                 }
             }
         }
@@ -712,7 +738,7 @@ export component Main() {
         .unwrap();
     grid.set_sections(vec![GridSection {
         category: None,
-        items: [RowKey::Int(7), RowKey::Uint(7)]
+        items: [RowKey::Uint(7), RowKey::Uint(SECOND_KEY)]
             .map(|key| GridItem {
                 value: key.to_value(),
                 key,
@@ -722,8 +748,8 @@ export component Main() {
     .unwrap();
     grid.sync_nodes(&mut ui.tree, normal, &[], |_, _| {})
         .unwrap();
-    let [normal_signed, normal_unsigned] =
-        [RowKey::Int(7), RowKey::Uint(7)].map(|key| grid.node(&GridSlot::Item(key)).unwrap());
+    let [normal_first, normal_second] = [RowKey::Uint(7), RowKey::Uint(SECOND_KEY)]
+        .map(|key| grid.node(&GridSlot::Item(key)).unwrap());
     pump(&mut ui, &mut grids);
 
     let mount = ui.mounted().unwrap();
@@ -739,8 +765,8 @@ export component Main() {
             })
             .unwrap()
     };
-    let virtual_signed = virtual_option("Signed");
-    let virtual_unsigned = virtual_option("Unsigned");
+    let virtual_first = virtual_option("First asset");
+    let virtual_second = virtual_option("Second asset");
     let selected = |ui: &FretTester, node| {
         ui.tree
             .semantic_flags(node)
@@ -749,18 +775,18 @@ export component Main() {
     for node in [normal, virtual_grid] {
         assert!(!ui.tree.semantic_node(node).unwrap().multiselectable);
     }
-    for (branch, signed, unsigned) in [
-        ("default", normal_signed, normal_unsigned),
-        ("virtual", virtual_signed, virtual_unsigned),
+    for (branch, first, second) in [
+        ("default", normal_first, normal_second),
+        ("virtual", virtual_first, virtual_second),
     ] {
-        assert!(selected(&ui, signed));
-        assert!(!selected(&ui, unsigned));
-        let rect = ui.tree.visual_bounds(unsigned).unwrap();
+        assert!(selected(&ui, first));
+        assert!(!selected(&ui, second));
+        let rect = ui.tree.visual_bounds(second).unwrap();
         let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
         let hit = ui.tree.hit_test(ui.root(), point);
         assert!(
             hit.is_some_and(|mut target| loop {
-                if target == unsigned {
+                if target == second {
                     break true;
                 }
                 let Some(parent) = ui.tree.parent(target) else {
@@ -768,7 +794,7 @@ export component Main() {
                 };
                 target = parent;
             }),
-            "{branch} branch: {unsigned:?} is not hittable at {point:?}, hit {hit:?}"
+            "{branch} branch: {second:?} is not hittable at {point:?}, hit {hit:?}"
         );
         for phase in [
             PointerPhase::Down(PointerButton::Primary),
@@ -788,21 +814,21 @@ export component Main() {
         assert!(
             matches!(
                 output.actions.as_slice(),
-                [UiAction::Trigger { action, payload: Some(UiValue::U64(7)), .. }]
+                [UiAction::Trigger { action, payload: Some(UiValue::U64(SECOND_KEY)), .. }]
                     if ui.store.action_interner().resolve(*action) == Some("choice")
             ),
             "{branch} branch: {:?}",
             output.actions
         );
-        assert!(selected(&ui, signed));
-        assert!(!selected(&ui, unsigned));
+        assert!(selected(&ui, first));
+        assert!(!selected(&ui, second));
     }
-    assert!(ui.store.set(picked, UiValue::U64(7)));
+    assert!(ui.store.set(picked, UiValue::U64(SECOND_KEY)));
     pump(&mut ui, &mut grids);
-    assert!(!selected(&ui, normal_signed));
-    assert!(!selected(&ui, virtual_signed));
-    assert!(selected(&ui, normal_unsigned));
-    assert!(selected(&ui, virtual_unsigned));
+    assert!(!selected(&ui, normal_first));
+    assert!(!selected(&ui, virtual_first));
+    assert!(selected(&ui, normal_second));
+    assert!(selected(&ui, virtual_second));
     assert!(ui.take_output().actions.is_empty());
 }
 
@@ -821,14 +847,14 @@ fn mount_matrix_grid(source: &'static str, viewport_key: &str) -> (FretTester, N
         column_widths: vec![42.0; 3],
     })
     .unwrap();
-    for (row, column, name) in [
-        (0, 2, "start"),
-        (1, 0, "short"),
-        (2, 0, "left"),
-        (2, 2, "right"),
-        (5, 2, "tail"),
+    for (row, column, id, name) in [
+        (0, 2, 1, "start"),
+        (1, 0, 2, "short"),
+        (2, 0, 3, "left"),
+        (2, 2, 4, "right"),
+        (5, 2, 5, "tail"),
     ] {
-        grid.insert_cell(Cell::new(row, column), item(name))
+        grid.insert_cell(Cell::new(row, column), item(id, name))
             .unwrap();
     }
     let root = ui.root();
@@ -850,7 +876,7 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
         let grid = grids.get_mut(viewport).unwrap();
         let mut consumer = Consumer::new(&ui);
         let root_id = consumer.id(viewport);
-        let start = grid_item(&consumer, grid, "start");
+        let start = grid_item(&consumer, grid, &1_u64.into());
         let root = consumer.node(root_id);
         assert_eq!(root.role(), Role::Grid);
         assert_eq!(root.data().row_count(), Some(6));
@@ -883,11 +909,15 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
         );
 
         grid.scroll_to([0.0, f64::MAX]);
-        assert!(grid.select_item(&"tail".into(), Default::default()));
         sync_grid(&mut ui, grid, viewport);
+        activate_grid_item(&mut ui, &mut grids, viewport, 5);
         consumer.replay(&ui);
         assert!(consumer.get(start).is_none());
-        let tail = consumer.node(grid_item(&consumer, grid, "tail"));
+        let tail = consumer.node(grid_item(
+            &consumer,
+            grids.get(viewport).unwrap(),
+            &5_u64.into(),
+        ));
         assert_eq!(tail.role(), Role::GridCell);
         assert_eq!(tail.data().column_index(), Some(2));
         assert_eq!(tail.data().is_selected(), Some(true));
@@ -903,14 +933,13 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
 
 fn replay_grid_keys(source: &'static str, viewport_key: &str, ops: &[UiOp]) -> bool {
     let (mut ui, viewport, mut grids) = mount_matrix_grid(source, viewport_key);
-    let grid = grids.get_mut(viewport).unwrap();
-    let path = ["start", "short", "right", "tail"];
+    let path = [1_u64, 2, 4, 5].map(RowKey::from);
     let mut cursor: Option<usize> = None;
     for &op in ops {
         match op {
             UiOp::ResetCursor => {
                 cursor = Some(0);
-                assert!(grid.select_item(&"start".into(), Default::default()));
+                activate_grid_item(&mut ui, &mut grids, viewport, 1);
             }
             UiOp::Move(direction) => {
                 let next = cursor.map_or(0, |index| match direction {
@@ -918,20 +947,23 @@ fn replay_grid_keys(source: &'static str, viewport_key: &str, ops: &[UiOp]) -> b
                     NavDirection::Down => (index + 1).min(path.len() - 1),
                     _ => unreachable!(),
                 });
-                let response =
-                    ui.dispatch_with(key(KeyCode::Arrow(direction)), |tree, event, response| {
-                        grid.handle_selection_input(tree, event, response);
-                    });
+                let event = key(KeyCode::Arrow(direction));
+                let mut response = ui.dispatch_raw(event.clone());
+                grids.handle_selection_input(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    viewport,
+                    &event,
+                    &mut response,
+                );
                 if cursor != Some(next) && !response.consumed {
                     return false;
                 }
                 cursor = Some(next);
+                sync_grid_selection(&mut ui, &mut grids, viewport);
             }
         }
-        sync_grid(&mut ui, grid, viewport);
-        if grid.selection_cursor().and_then(fret_grid::RowKey::as_str)
-            != cursor.map(|index| path[index])
-        {
+        if grids.get(viewport).unwrap().selection_cursor() != cursor.map(|index| &path[index]) {
             return false;
         }
     }
@@ -1160,7 +1192,7 @@ fn replay_table_window(
     let table = tables.get_mut(viewport).unwrap();
     table
         .table
-        .set_columns(vec![ColumnDef::new("name", 100.0)])
+        .set_columns(vec![ColumnDef::new(column_keys()[0].clone(), 100.0)])
         .unwrap();
     table
         .table
@@ -1348,7 +1380,7 @@ fn mounted_table_extends_selection_through_a_row_outside_the_window() {
         .set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
     table
         .table
-        .set_columns(vec![ColumnDef::new("name", 100.0)])
+        .set_columns(vec![ColumnDef::new(column_keys()[0].clone(), 100.0)])
         .unwrap();
     table
         .table
@@ -1420,40 +1452,36 @@ fn mounted_grid_pages_to_a_fresh_occupant_with_a_stable_accessibility_owner() {
     grid.set_viewport([42.0, 72.0]).unwrap();
     grid.set_sections(vec![GridSection {
         items: (0..BANDS)
-            .map(|index| {
-                let key = band_key(index);
-                GridItem {
-                    key: key.as_str().into(),
-                    value: key.as_str().into(),
-                }
-            })
+            .map(|index| item(index as u64 + 1, &band_key(index)))
             .collect(),
         ..Default::default()
     }])
     .unwrap();
     sync_grid(&mut ui, grid, viewport);
     let surface = ui.root();
-    let anchor = band_key(2);
-    assert!(grid.select_item(&anchor.as_str().into(), Default::default()));
-    assert!(grid.focus_item(
-        &mut ui.tree,
-        surface,
-        SeatId::PRIMARY,
-        &anchor.as_str().into()
-    ));
+    let anchor = RowKey::from(3_u64);
+    activate_grid_item(&mut ui, &mut grids, viewport, 3);
+    let grid = grids.get_mut(viewport).unwrap();
+    assert!(grid.focus_item(&mut ui.tree, surface, SeatId::PRIMARY, &anchor));
     grid.settle_focus(&mut ui.tree);
     let mut accessibility = Consumer::new(&ui);
     let owner = accessibility.id(viewport);
     let old_item = grid_item(&accessibility, grid, &anchor);
     let event = shift_page_down();
-    let response = ui.dispatch_with(event, |tree, event, response| {
-        assert!(grid.handle_selection_input(tree, event, response));
-    });
+    let mut response = ui.dispatch_raw(event.clone());
+    assert!(grids.handle_selection_input(
+        &mut ui.tree,
+        &mut ui.store,
+        viewport,
+        &event,
+        &mut response
+    ));
     assert!(response.consumed);
-    sync_grid(&mut ui, grid, viewport);
+    sync_grid_selection(&mut ui, &mut grids, viewport);
+    let grid = grids.get_mut(viewport).unwrap();
     grid.settle_focus(&mut ui.tree);
-    let endpoint = grid.selection_cursor().unwrap().as_str().unwrap();
-    assert_ne!(endpoint, anchor);
+    let endpoint = grid.selection_cursor().unwrap();
+    assert_ne!(endpoint, &anchor);
     assert!(grid.scroll_offset()[1] > 0.0);
     accessibility.replay(&ui);
     let next_item = grid_item(&accessibility, grid, endpoint);
@@ -1476,9 +1504,14 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
     .unwrap();
     let viewport = keyed(&ui, viewport_key);
     let table = tables.get_mut(viewport).unwrap();
+    let [name_key, rank_key] = column_keys();
     table
         .table
-        .set_columns([ColumnDef::new("name", 100.0), ColumnDef::new("rank", 100.0)].into())
+        .set_columns(
+            [&name_key, &rank_key]
+                .map(|key| ColumnDef::new(key.clone(), 100.0))
+                .into(),
+        )
         .unwrap();
     table
         .table
@@ -1504,7 +1537,7 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
     ui.pump(Duration::ZERO).unwrap();
     let cell = CellKey {
         row: band_key(0).into(),
-        column: "name".into(),
+        column: name_key.clone(),
     };
     let editor = table.cell_node(&cell).unwrap();
     let stamp = ui.tree.occupant_id(editor).unwrap();
@@ -1529,8 +1562,8 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
     ui.dispatch(key(KeyCode::Escape));
 
-    let name = keyed(&ui, "name");
-    let rank = keyed(&ui, "rank");
+    let name = keyed(&ui, &name_key);
+    let rank = keyed(&ui, &rank_key);
     let divider = ui
         .tree
         .find_by_key(ui.tree.parent(name).unwrap(), "data_table_resize")
@@ -1552,7 +1585,7 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
     let up = PointerPhase::Up(PointerButton::Primary);
     let start = point(&ui, divider);
     let end = [start[0] + 24.0, start[1]];
-    let original = table.table.column("name").unwrap().size;
+    let original = table.table.column(&name_key).unwrap().size;
     send(&mut ui, table, down.at(mouse, start));
     assert_eq!(ui.tree.pointer_capture(mouse).unwrap().target, divider);
     send(
@@ -1560,9 +1593,9 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
         table,
         PointerPhase::Move([24.0, 0.0]).at(mouse, end),
     );
-    assert!(table.table.column("name").unwrap().size > original);
+    assert!(table.table.column(&name_key).unwrap().size > original);
     send(&mut ui, table, key(KeyCode::Escape));
-    assert_eq!(table.table.column("name").unwrap().size, original);
+    assert_eq!(table.table.column(&name_key).unwrap().size, original);
     assert!(ui.tree.pointer_capture(mouse).is_none());
     send(&mut ui, table, up.at(mouse, end));
 
@@ -1588,6 +1621,6 @@ fn mounted_table_keeps_inline_edit_across_scroll_and_cancels_header_gestures() {
             .iter()
             .map(|column| column.key.as_str())
             .collect::<Vec<_>>(),
-        ["name", "rank"]
+        [name_key.as_str(), rank_key.as_str()]
     );
 }

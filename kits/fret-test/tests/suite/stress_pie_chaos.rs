@@ -578,7 +578,25 @@ export component Main() {
         .collect::<String>();
     let mut pool = DamageNumberPool::new(1);
     let mut warm = None;
+    let dirty = |tree: &UiTree, phase| {
+        let layout: Vec<_> = tree
+            .dirty_nodes()
+            .iter()
+            .map(|&node| {
+                (
+                    node,
+                    tree.key(node),
+                    tree.kind(node),
+                    tree.dirty_flags(node),
+                )
+            })
+            .collect();
+        eprintln!("diagnostic stress {phase}: {layout:?}");
+    };
     for frame in 2..=HZ + 1 {
+        if frame == 2 {
+            dirty(&tree, "start");
+        }
         assert!(
             store.set(
                 secret_path,
@@ -593,6 +611,9 @@ export component Main() {
         assert!(store.set(atlas_path, glyph_flood[3 * (frame as usize % 16)..].into()));
         mounts[3].flush(&mut tree, &mut store).unwrap();
         mounts[4].flush(&mut tree, &mut store).unwrap();
+        if frame == 2 {
+            dirty(&tree, "after flush");
+        }
         let marker = WorldMarker {
             id: 1,
             position: [(frame as f32 * 0.05).sin() * 0.5, 0.1, 0.5],
@@ -624,6 +645,9 @@ export component Main() {
         )
         .unwrap();
         assert!(damage.project_damage(&mut tree, &pool));
+        if frame == 2 {
+            dirty(&tree, "after damage");
+        }
         assert!(graph.controller.set_view([frame as f64 * 0.125, 0.0], 0.34));
         assert!(
             show(

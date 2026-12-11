@@ -8,8 +8,7 @@ use fret_data::{UiValue, frame::SettlementOutcome};
 use fret_test::{Finder, FretTester};
 
 use super::{
-    Projection, accept, center, commit, control, focus, frame, mount, node, one, part, press,
-    reject, set,
+    Projection, accept, center, commit, control, focus, frame, mount, one, part, press, reject, set,
 };
 
 const COMBOBOX: &str = r#"@fret(1)
@@ -290,7 +289,7 @@ fn combobox_replaces_remote_rows_mid_preedit_and_commits_only_the_new_query() {
     accept(&mut ui, &write, UiValue::U64(4));
     ui.pump_until_settled().unwrap();
     assert!(!ui.tree.layers().contains(panel));
-    assert_eq!(ui.tree.focused(), Some(node(&ui, "combobox_trigger")));
+    assert_eq!(ui.tree.focused(), Some(part(&ui, "combobox", "trigger")));
 }
 
 #[test]
@@ -313,7 +312,7 @@ fn combobox_enter_neither_selects_nor_reannounces_empty_or_disabled_results() {
         active(&ui, editor, None);
         let native = Projection::new(&ui);
         if query == "zzq" {
-            let empty = native.node(node(&ui, "combobox_empty"));
+            let empty = native.node(part(&ui, "combobox", "empty"));
             assert_eq!(
                 (empty.role(), empty.live()),
                 (Role::Status, Some(Live::Polite))
@@ -388,6 +387,14 @@ export component Main() {
     active(&ui, editor, Some(aster));
 
     for accepted in [false, true] {
+        let point = center(&ui, aster);
+        let hit = ui.tree.hit_test(ui.root(), point);
+        eprintln!(
+            "diagnostic autocomplete aster={aster:?} hit={hit:?} hit_kind={:?} hit_part={:?} active={:?}",
+            hit.and_then(|id| ui.tree.kind(id)),
+            hit.and_then(|id| ui.mounted().unwrap().part(id)),
+            ui.tree.state_attr(aster, "data-active")
+        );
         click(&mut ui, aster);
         let write = commit(&mut ui, "picked", UiValue::from("Aster"));
         assert!(matches!(

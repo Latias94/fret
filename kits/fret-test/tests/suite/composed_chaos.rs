@@ -289,7 +289,7 @@ export component Row() {
     state row_key: String = ""
     state label: String = ""
     frame(w: 216px, h: 20px) as part item {
-        text(label, hit: .ignore_tree)
+        text(label, hit: .none)
     }
 }
 "#;

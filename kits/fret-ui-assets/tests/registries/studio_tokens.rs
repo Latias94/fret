@@ -1,12 +1,15 @@
 use std::time::Duration;
 
 use fret_core::input::{PointerButton, PointerId, PointerPhase};
-use fret_core::layout::Direction;
+use fret_core::{layout::Direction, semantics::SemanticsRole};
 use fret_data::DataStore;
 use fret_render::Color;
 use fret_test::Finder;
 
-use super::{contrast_over, keyed, mount_registry_fixture, record, set_list, text, token};
+use super::{
+    contrast_over, keyed, mount_registry_fixture, package_fixtures::part, record, registry_palette,
+    set_list, text,
+};
 
 #[test]
 fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
@@ -15,12 +18,12 @@ fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
         "Fixture",
         r#"@fret(1)
 
-import "@fret_ui/studio/themes/dark.fret"
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
 
 import { InspectorSection } from "@fret_ui/studio/components/inspector_section.fret"
 
 export component Fixture() {
-    InspectorSection(label: "Transform", expanded: false)
+    InspectorSection(label: "Transform", expanded: false) @theme(apply: studio_dark)
 }
 "#
         .into(),
@@ -28,18 +31,18 @@ export component Fixture() {
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
-    let glyph = keyed(&ui, "collapsed_chevron");
-    let [toggle, header, panel] =
-        std::iter::successors(ui.tree.parent(glyph), |&node| ui.tree.parent(node))
-            .take(4)
-            .skip(1)
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+    let [toggle] = Finder::Label("Transform")
+        .and(Finder::Role(SemanticsRole::Button))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    let header = ui.tree.parent(toggle).unwrap();
+    let panel = ui.tree.parent(header).unwrap();
     assert_eq!(ui.mounted().unwrap().part(toggle), Some("trigger"));
     let section = ui.tree.style(header).unwrap();
     let panel = ui.tree.style(panel).unwrap();
-    assert_eq!(section.border_color, token(&ui, "$border.default"));
+    let palette = registry_palette("studio", "dark");
+    assert_eq!(section.border_color, palette("$border.default"));
     for (name, background) in [("section", section.background), ("panel", panel.background)] {
         let ratio = contrast_over(section.border_color, background);
         assert!(
@@ -94,7 +97,7 @@ export component Fixture() {
             @theme(apply: [fixture_colors, fixture_density])
         studio::MenuBar(key: "menu_bar")
         frame &tools(key: "tools") {
-            studio::ToolStrip()
+            studio::ToolStrip(tools: [{ id: 1u64, label: "Move", icon: null, shortcut: null, checked: null }])
         }
         studio::InspectorSection()
         frame &status(key: "status") {
@@ -127,13 +130,15 @@ export component Fixture() {
         store,
     );
     ui.pump(Duration::ZERO).unwrap();
-    for (key, height) in [("outer", 34.0), ("menu_bar", 28.0), ("header", 26.0)] {
-        assert_eq!(
-            ui.tree.bounds(keyed(&ui, key)).unwrap().height,
-            height,
-            "{key}"
-        );
-    }
+    let [inspector_toggle] = Finder::Label("Inspector")
+        .and(Finder::Role(SemanticsRole::Button))
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap();
+    let inspector_header = ui.tree.parent(inspector_toggle).unwrap();
+    assert_eq!(ui.tree.bounds(inspector_header).unwrap().height, 26.0);
+    assert_eq!(ui.tree.bounds(keyed(&ui, "outer")).unwrap().height, 34.0);
+    assert_eq!(ui.tree.bounds(keyed(&ui, "menu_bar")).unwrap().height, 28.0);
     for (parent, height) in [("tools", 28.0), ("status", 22.0)] {
         let [component] = ui.tree.children(keyed(&ui, parent)) else {
             panic!("expected one component in {parent}");
@@ -166,12 +171,13 @@ export component Fixture() {
     assert_eq!(outer, Color::from_hex("#CCCCCC").unwrap());
     assert_ne!(frame, outer);
 
-    let separator = keyed(&ui, "custom_separator");
+    let separator = ui.tree.find_by_key(ui.root(), "custom_separator").unwrap();
     let bounds = ui.tree.bounds(separator).unwrap();
     assert_eq!([bounds.width, bounds.height], [12.0, 12.0]);
+    let palette = registry_palette("studio", "dark");
     assert_eq!(
         ui.tree.style(separator).unwrap().text_color,
-        token(&ui, "$text.muted")
+        palette("$text.muted")
     );
     ui.tree.set_root_language(Direction::Rtl, Some("ar".into()));
     ui.pump(Duration::ZERO).unwrap();
@@ -185,12 +191,12 @@ fn studio_split_divider_animates_only_the_hover_paint() {
         "Fixture",
         r#"@fret(1)
 
-import "@fret_ui/studio/themes/dark.fret"
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
 
 import { SplitPanel } from "@fret_ui/studio/components/split_panel.fret"
 
 export component Fixture() {
-    SplitPanel(w: 240px, h: 100px)
+    SplitPanel(w: 240px, h: 100px) @theme(apply: studio_dark)
 }
 "#
         .into(),
@@ -198,14 +204,15 @@ export component Fixture() {
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
-    let divider = keyed(&ui, "divider");
+    let divider = part(&ui, "handle");
     let rect = ui.tree.bounds(divider).unwrap();
     let middle = rect.y + rect.height * 0.5;
     let center = [rect.x + rect.width * 0.5, middle];
     let paint = |ui: &fret_test::FretTester| ui.tree.style(divider).unwrap().border_color;
-    let resting = token(&ui, "$border.separator");
-    let hover = token(&ui, "$accent.text");
     assert_eq!(rect.width, 1.0);
+    let palette = registry_palette("studio", "dark");
+    let resting = palette("$border.separator");
+    let hover = palette("$accent.text");
     assert_eq!(
         ui.tree.hit_test(ui.root(), [rect.x - 3.25, middle]),
         Some(divider)
@@ -215,7 +222,7 @@ export component Fixture() {
         Some(divider)
     );
 
-    let target = Finder::Key("divider");
+    let target = Finder::Id(divider);
     ui.hover(&target, true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(paint(&ui), resting);
@@ -241,7 +248,7 @@ export component Fixture() {
     ui.hover(&target, true).unwrap();
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, center));
     ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(paint(&ui), token(&ui, "$border.focus"));
+    assert_eq!(paint(&ui), palette("$border.focus"));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, center));
     ui.dispatch(away);
     ui.pump(Duration::ZERO).unwrap();

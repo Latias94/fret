@@ -91,11 +91,14 @@ export component Main() {
                 for (name, value) in [
                     ("palette_open", false.into()),
                     ("palette_query", "".into()),
-                    ("grid_height", 400_i64.into()),
+                    ("grid_height", 400.0.into()),
                     ("grid_zoom", 88_i64.into()),
                     ("asset_kind", 1_i64.into()),
                     ("context_open", false.into()),
-                    ("context_point", UiValue::Vec2([0.0; 2])),
+                    (
+                        "context_point",
+                        UiValue::List([0.0.into(), 0.0.into()].into()),
+                    ),
                     ("status", "Scene ready".into()),
                     ("selection_label", "No selection".into()),
                 ] {
@@ -103,7 +106,25 @@ export component Main() {
                 }
                 mount(&editor, "EditorWorkspace", store)
             };
-            run_page_oracles(open_editor).unwrap_or_else(|error| panic!("Editor: {error}"))
+            run_page_oracles(open_editor).unwrap_or_else(|error| {
+                let ui = open_editor().unwrap();
+                let message = error.to_string();
+                for id in ui
+                    .tree
+                    .node_ids()
+                    .filter(|id| message.contains(&format!("{id:?}")))
+                {
+                    for id in std::iter::successors(Some(id), |&id| ui.tree.parent(id)) {
+                        eprintln!(
+                            "diagnostic page {id:?}: {:?} {:?} {:?}",
+                            ui.tree.key(id),
+                            ui.tree.kind(id),
+                            ui.mounted().unwrap().part(id)
+                        );
+                    }
+                }
+                panic!("Editor: {error}")
+            })
         });
 
         let section_handles: Vec<_> = [("workspace", 1_u64), ("craft", 2), ("data", 3)]

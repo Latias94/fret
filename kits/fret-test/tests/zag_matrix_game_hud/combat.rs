@@ -1,15 +1,13 @@
 //! Activation gates and host-sampled combat state in the official skins.
 
+use super::{
+    AccessKitFrame, ActionResult, FretTester, InputEvent, NodeId, P1, P2, PointerId, UiValue,
+    assert_parked, center, click, confirm, focus, labelled, labelled_role, mount, present, set,
+    silent, store, take_trigger,
+};
 use fret_a11y::accesskit::{Action, AriaCurrent, Live, Role};
 use fret_core::{CursorIcon, layout::Direction, semantics::SemanticsRole};
 use fret_render::BorderStyle;
-use fret_test::Finder;
-
-use super::{
-    AccessKitFrame, ActionResult, FretTester, InputEvent, NodeId, P1, P2, PointerId, UiValue,
-    assert_parked, center, click, confirm, focus, labelled, labelled_role, mount, node, present,
-    set, silent, store, take_trigger,
-};
 
 const SIZE: (f32, f32) = (680.0, 380.0);
 const BARS: &str = r#"@fret(1)
@@ -168,6 +166,11 @@ fn cross_hotbar_bank_switch_updates_current_while_rtl_preserves_physical_banks()
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(left).aria_current(), Some(AriaCurrent::False));
     assert_eq!(a11y.node(right).aria_current(), Some(AriaCurrent::True));
+    eprintln!(
+        "diagnostic cross hotbar left {:?}, right {:?}",
+        ui.tree.visual_bounds(left),
+        ui.tree.visual_bounds(right)
+    );
     assert_eq!(center(&ui, left)[1], center(&ui, right)[1]);
     assert_ne!(ui.tree.style(right).unwrap().border_color, inactive);
     silent(&mut ui);
@@ -218,8 +221,17 @@ fn combat_vital_shield_adds_a_separate_fill_and_critical_health_clears_after_hea
         Default::default(),
     );
     let health = labelled_role(&ui, "Health", SemanticsRole::ProgressIndicator);
-    let shields = Finder::Key("vital-shield");
-    assert!(shields.find(&ui.snapshot()).is_empty());
+    let track = crate::package_fixtures::part(&ui, "track");
+    let segments = ui.tree.children(track).to_vec();
+    assert_eq!(segments.len(), 4);
+    let assert_no_shields = |ui: &FretTester| {
+        assert!(
+            segments
+                .iter()
+                .all(|&segment| ui.tree.children(segment).len() == 2)
+        );
+    };
+    assert_no_shields(&ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(health).numeric_value(),
         Some(80.0)
@@ -234,19 +246,34 @@ fn combat_vital_shield_adds_a_separate_fill_and_critical_health_clears_after_hea
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(health).role(), Role::ProgressIndicator);
     assert_eq!(a11y.node(health).numeric_value(), Some(20.0));
-    let segments = shields.find(&ui.snapshot());
-    assert_eq!(segments.len(), 4);
-    for (shield, expected) in segments.into_iter().zip([1.0, 0.8, 0.0, 0.0]) {
-        let segment = ui.tree.parent(shield).unwrap();
+    assert_eq!(ui.tree.children(track), segments);
+    for (&segment, expected) in segments.iter().zip([1.0, 0.8, 0.0, 0.0]) {
+        let fill_fraction = match ui.tree.children(segment) {
+            [_, _] => 0.0,
+            [_, _, shield] => {
+                let width = ui
+                    .tree
+                    .visual_bounds(*shield)
+                    .map_or(0.0, |rect| rect.width);
+                let full_width = ui.tree.local_bounds(*shield).unwrap().width;
+                assert!(full_width > 0.0);
+                width / full_width
+            }
+            children => {
+                panic!("expected current and ghost fills and an optional shield: {children:?}")
+            }
+        };
+        assert!(
+            (fill_fraction - expected).abs() < 0.02,
+            "shield fraction {fill_fraction}, expected {expected}"
+        );
+    }
+    for &segment in &segments {
         let style = ui.tree.style(segment).unwrap();
-        assert_eq!(style.decoration.unwrap().border_style, BorderStyle::Dashed);
-        let width = ui
-            .tree
-            .visual_bounds(shield)
-            .map_or(0.0, |bounds| bounds.width);
-        let full_width = ui.tree.local_bounds(shield).unwrap().width;
-        assert!(full_width > 0.0);
-        assert!((width / full_width - expected).abs() < 0.02);
+        let border = style
+            .decoration
+            .map_or(BorderStyle::Solid, |paint| paint.border_style);
+        assert_eq!(border, BorderStyle::Dashed);
     }
 
     set(&mut ui, "health", 0.6);
@@ -255,7 +282,7 @@ fn combat_vital_shield_adds_a_separate_fill_and_critical_health_clears_after_hea
     let recovered = AccessKitFrame::new(&ui);
     assert_eq!(recovered.node(health).label(), Some("Health"));
     assert_eq!(recovered.node(health).numeric_value(), Some(60.0));
-    assert!(shields.find(&ui.snapshot()).is_empty());
+    assert_no_shields(&ui);
     assert_parked(&ui);
 }
 
@@ -297,6 +324,10 @@ fn cast_terminal_states_replace_progress_and_ticks_with_distinct_statuses() {
     let start = ui.tree.visual_bounds(fill).unwrap();
     let rail = ui.tree.visual_bounds(track).unwrap();
     assert!((start.width / rail.width - 0.25).abs() < 0.01);
+    eprintln!(
+        "diagnostic cast fill={start:?}, track={rail:?}, rtl={}",
+        ui.tree.resolved_layout_direction(fill).is_rtl()
+    );
     assert!((start.x + start.width - rail.x - rail.width).abs() < 0.01);
     assert!(ui.tree.is_painted(tick));
 
@@ -381,7 +412,14 @@ fn aura_expiry_updates_duration_stacks_and_border_without_rekeying_effects() {
     set(&mut ui, "remaining", -1.0);
     set(&mut ui, "stacks", 1_i64);
     present(&mut ui);
-    assert_eq!(node(&ui, "haste"), haste);
+    assert_eq!(
+        labelled_role(
+            &ui,
+            "Buff: Haste, 1 stack, 0.0 seconds remaining, Expired",
+            SemanticsRole::ListItem,
+        ),
+        haste
+    );
     let expired = AccessKitFrame::new(&ui);
     assert_eq!(
         expired.node(haste).label(),

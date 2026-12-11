@@ -9,12 +9,12 @@ use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
     PointerButton, PointerId, PseudoState, SeatId, UiAction, input::PointerPhase,
-    text::TextLayoutCache,
+    semantics::SemanticsRole, text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue};
 use fret_test::{Finder, FretTester, ddmin};
 
-use super::common::node;
+use super::common::{node, unique};
 
 const OFFICIAL: &str = r##"@fret(1)
 
@@ -91,8 +91,10 @@ export component StudioTest() {
         }
         button &after(key: "after", a11y_label: "After", h: 24px)
         toolbar() {
-            icon::IconButton(label: "Save", icon: $Icons.check) as part item {
-                on activate => emit press_payload("studio")
+            frame(key: "icon_button_control") as part item {
+                icon::IconButton(key: "icon_button", label: "Save", icon: $Icons.check) {
+                    on activate => emit press_payload("studio")
+                }
             }
         }
         inspector::InspectorSection(label: "Inspector") {
@@ -205,8 +207,8 @@ export component ButtonsTest() {
 
 export component ChoicesTest() {
     col(w: 320px, gap: 8px) {
-        Toggle(checked <=> pressed)
-        ToggleGroup(items: choices, selected <=> toggles, allow_empty: false)
+        Toggle(key: "toggle_trigger", checked <=> pressed)
+        ToggleGroup(key: "toggle_group", items: choices, selected <=> toggles, allow_empty: false)
         Checkbox(checked <=> checked)
         CheckboxGroup(items: choices, selected <=> checks, select_all_label: "Select all")
         Switch(checked <=> enabled)
@@ -316,7 +318,7 @@ export component ChoicesTest() {
         }
         checkbox(value <=> checked) {
             frame &checkbox(key: "checkbox", a11y_label: "Show grid", h: 28px) as part trigger {
-                frame &checkbox_glyph(key: "checkbox_glyph", w: 16px, h: 16px, hit: .ignore_tree) as part glyph
+                frame &checkbox_glyph(key: "checkbox_glyph", w: 16px, h: 16px, hit: .none) as part glyph
             }
         }
         checkbox_group &checkbox_group(key: "checkbox_group", value <=> checks) {
@@ -327,7 +329,7 @@ export component ChoicesTest() {
         }
         switch(value <=> enabled) {
             frame &switch(key: "switch", a11y_label: "Auto-save", h: 28px) as part trigger {
-                frame &switch_thumb(key: "switch_thumb", w: 14px, h: 14px, hit: .ignore_tree) as part thumb
+                frame &switch_thumb(key: "switch_thumb", w: 14px, h: 14px, hit: .none) as part thumb
             }
         }
         button &before(key: "before", a11y_label: "Before", h: 24px)
@@ -339,7 +341,7 @@ export component ChoicesTest() {
         ) {
             for row in (rows) key (row.id) {
                 frame &radio_option(item_key: row.id, disabled: row.disabled, a11y_label: row.label, h: 26px) as part item {
-                    frame &radio_dot(key: "radio_dot", w: 12px, h: 12px, hit: .ignore_tree) as part dot
+                    frame &radio_dot(key: "radio_dot", w: 12px, h: 12px, hit: .none) as part dot
                 }
             }
         }
@@ -356,11 +358,11 @@ extern first_key: RowKey = "first_key"
 extern middle: Bool = "middle"
 extern blocked: Bool = "blocked"
 extern radio_selection: RowKey? = "radio_selection"
-extern disclosure_open: Bool
-extern pressed: Bool
-extern toggles: RowKey
-extern checked: Bool?
-extern checks: List<RowKey>
+state disclosure_open: Bool = false
+state pressed: Bool = false
+state toggles: RowKey = 1u64
+state checked: Bool? = null
+state checks: List<RowKey> = [1u64]
 extern readonly button_action: String?
 action press_payload(String) = "press"
 action close(RowKey) = "close"
@@ -427,10 +429,6 @@ fn mount(source: &str, template: &str) -> FretTester {
         ("first_key", 1_u64.into()),
         ("middle", true.into()),
         ("blocked", false.into()),
-        ("disclosure_open", false.into()),
-        ("pressed", false.into()),
-        ("toggles", 1_u64.into()),
-        ("checks", vec![1_u64.into()].into()),
         ("enabled", false.into()),
         ("radio_selection", 1_u64.into()),
         ("showcase.palette_open", false.into()),
@@ -473,7 +471,7 @@ fn set(ui: &mut FretTester, path: &str, value: impl Into<UiValue>) {
     let id = ui
         .store
         .find_path(path)
-        .or_else(|| ui.store.find_path(&ui.mounted()?.namespace().qualify(path)))
+        .or_else(|| ui.mounted()?.state_path(None, path))
         .unwrap();
     let value = value.into();
     assert!(
@@ -481,6 +479,30 @@ fn set(ui: &mut FretTester, path: &str, value: impl Into<UiValue>) {
         "could not inject {path}"
     );
     ui.pump(Duration::ZERO).unwrap();
+}
+
+fn button(ui: &FretTester, label: &str) -> NodeId {
+    unique(
+        ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label(label)),
+    )
+}
+
+fn button_gesture_targets(ui: &FretTester, source: &str) -> (NodeId, NodeId, NodeId) {
+    let save = button(ui, "Save");
+    let commit = button(ui, "Commit");
+    let caption = if source == OFFICIAL {
+        let captions: Vec<_> = crate::package_fixtures::parts(ui, "caption")
+            .filter(|&node| ui.tree.parent(node) == Some(commit))
+            .collect();
+        let &[caption] = captions.as_slice() else {
+            panic!("expected one Commit caption")
+        };
+        caption
+    } else {
+        ui.tree.find_by_key(commit, "caption").unwrap()
+    };
+    (save, commit, caption)
 }
 
 fn focus(ui: &mut FretTester, node: NodeId) {
@@ -916,7 +938,7 @@ fn tabs_and_dock_tab_bar_replay_host_selection_receipts() {
 fn gallery_command_palette_waits_for_the_host_after_one_dismiss_per_close() {
     let mut ui = mount(OFFICIAL, "PaletteGalleryTest");
     let panel = node(&ui, "command_palette_panel");
-    let trigger = node(&ui, "button");
+    let trigger = button(&ui, "Commands");
     focus(&mut ui, trigger);
     set(&mut ui, "showcase.palette_open", true);
     ui.pump_until_settled().unwrap();
@@ -1041,7 +1063,7 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     native.update(&ui);
     assert_eq!(native.node(alpha).data().is_expanded(), Some(false));
 
-    let button = node(&ui, "button");
+    let button = button(&ui, "Save");
     for (path, value) in [
         ("blocked", true.into()),
         ("button_action", UiValue::Null),
@@ -1050,7 +1072,13 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     ] {
         set(&mut ui, path, value);
         native.update(&ui);
-        assert_eq!(node(&ui, "button"), button);
+        assert_eq!(
+            unique(
+                &ui,
+                Finder::Role(SemanticsRole::Button).and(Finder::Label("Save"))
+            ),
+            button
+        );
         assert!(ui.take_output().actions.is_empty());
     }
     focus(&mut ui, button);
@@ -1062,11 +1090,7 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
 
 #[test]
 fn studio_parts_keep_activation_projection_styling_and_tab_order() {
-    let custom = OFFICIAL
-        .replace(" as studio", "")
-        .replace(" as inspector", "")
-        .replace("inspector::InspectorSection", "InspectorSection");
-    let mut ui = mount(&custom, "StudioTest");
+    let mut ui = mount(OFFICIAL, "StudioTest");
     let native = Replay::new(&ui);
     let button = node(&ui, "icon_button");
     let wrapper = node(&ui, "icon_button_control");
@@ -1080,7 +1104,7 @@ fn studio_parts_keep_activation_projection_styling_and_tab_order() {
     let after = node(&ui, "after");
     let selected = part(&ui, "tabs", "tab", 2);
     let close = part(&ui, "tabs", "close", 2);
-    let selected_dot = ui.tree.find_by_key(selected, "dirty").unwrap();
+    let selected_dot = part(&ui, "tabs", "dirty_indicator", 2);
     for name in ["data-dirty", "data-closable"] {
         assert_eq!(ui.tree.state_attr(selected_dot, name), Some("true"));
         assert_eq!(
@@ -1103,9 +1127,12 @@ fn studio_parts_keep_activation_projection_styling_and_tab_order() {
     }
     assert!(ui.take_output().actions.is_empty());
 
-    let toggle = node(&ui, "toggle");
-    let toggle_style = ui.tree.box_model(node(&ui, "header")).unwrap();
-    let body = node(&ui, "body");
+    let toggle = unique(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Inspector")),
+    );
+    let toggle_style = ui.tree.box_model(toggle).unwrap();
+    let body = crate::package_fixtures::part(&ui, "content");
     assert_eq!(toggle_style.content.x - toggle_style.padding.x, 9.0);
     let body_style = ui.tree.box_model(body).unwrap();
     assert_eq!(body_style.content.y - body_style.padding.y, 13.0);
@@ -1176,12 +1203,11 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
             native.update(&ui);
             for (trigger, key, open) in [(alpha, 1, true), (gamma, 3, multiple)] {
                 let section = ui.tree.parent(ui.tree.parent(trigger).unwrap()).unwrap();
-                let mark = ui
-                    .tree
-                    .find_by_key(trigger, "accordion_mark")
-                    .and_then(|mark| ui.tree.find_by_key(mark, "accordion_glyph"))
-                    .or_else(|| ui.tree.find_by_key(section, "accordion_mark"))
-                    .unwrap();
+                let mark = if source == OFFICIAL {
+                    ui.tree.find_by_key(trigger, "accordion_glyph").unwrap()
+                } else {
+                    ui.tree.find_by_key(section, "accordion_mark").unwrap()
+                };
                 let entry = native.node(trigger);
                 assert_eq!(entry.role(), Role::Button);
                 assert_eq!(entry.data().is_expanded(), Some(open));
@@ -1222,9 +1248,7 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
 fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
     for source in [OFFICIAL, INDEPENDENT] {
         let mut ui = mount(source, "ButtonsTest");
-        let button = node(&ui, "button");
-        let hold = node(&ui, "hold_button");
-        let child = ui.tree.find_by_key(hold, "caption").unwrap();
+        let (button, hold, child) = button_gesture_targets(&ui, source);
         let mut native = Replay::new(&ui);
         for target in [button, hold] {
             let target = native.node(target);
@@ -1418,9 +1442,7 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
     let (mut open, mut gamma_open, mut armed, mut hold) = (false, true, false, None);
     let (mut toggled, mut gamma, mut checked, mut all, mut switch, mut radio) =
         (false, false, Toggled::Mixed, Toggled::Mixed, false, false);
-    let button = node(&buttons, "button");
-    let hold_target = node(&buttons, "hold_button");
-    let caption = buttons.tree.find_by_key(hold_target, "caption").unwrap();
+    let (button, hold_target, caption) = button_gesture_targets(&buttons, source);
     let disclosure_toggle = node(&disclosure, "collapsible_toggle");
     let alpha_fold = part(&disclosure, "accordion_sections", "trigger", 1);
     let gamma_fold = part(&disclosure, "accordion_sections", "trigger", 3);

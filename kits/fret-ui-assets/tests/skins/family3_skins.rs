@@ -11,7 +11,7 @@ use fret_core::{
     input::PointerPhase, text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue};
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
 
 const IMPORTS: &str = r#"
 
@@ -76,10 +76,7 @@ fn find(ui: &FretTester, key: &str) -> NodeId {
 }
 
 fn set(ui: &mut FretTester, path: &str, value: UiValue) {
-    let path = ui
-        .store
-        .find_path(&ui.mounted().unwrap().namespace().qualify(path))
-        .unwrap();
+    let path = ui.mounted().unwrap().state_path(None, path).unwrap();
     assert!(ui.store.set(path, value));
 }
 
@@ -90,7 +87,11 @@ fn controller(ui: &FretTester, key: &str) -> ControlId {
 }
 
 fn part(ui: &FretTester, control: ControlId, part: &'static str) -> NodeId {
-    ui.base.state(control).unwrap().part(PartId(part)).unwrap()
+    ui.base
+        .state(control)
+        .unwrap()
+        .part(PartId(part))
+        .unwrap_or_else(|| panic!("missing {part} for {control:?}"))
 }
 
 fn key(ui: &mut FretTester, key: KeyCode) {
@@ -306,7 +307,7 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
             let panel_id = panel.locate().0;
             assert_eq!(panel.data().role(), overlay.role());
             if matches!(overlay, Overlay::Alert) {
-                let safe = part(&ui, id, "safe-action");
+                let safe = part(&ui, id, "safe_action");
                 assert_eq!(ui.tree.focused(), Some(safe));
                 assert!(!panel.data().described_by().is_empty());
                 for phase in [
@@ -458,10 +459,7 @@ Dialog(open <=> shown, show_cancel: true, request_dismiss: {request_dismiss}, re
                 ),
                 "{gesture} with request_dismiss={request_dismiss}, request_close={request_close}"
             );
-            let shown = ui
-                .store
-                .find_path(&ui.mounted().unwrap().namespace().qualify("shown"))
-                .unwrap();
+            let shown = ui.mounted().unwrap().state_path(None, "shown").unwrap();
             assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(remains_open)));
             assert_eq!(
                 ui.base.overlay_state(&ui.tree, id).unwrap().presented,
@@ -481,7 +479,7 @@ Dialog(open: shown, request_close: false, request_dismiss: false) {
                 emit closed()
             }
     fill footer {
-        Button(label: "Done", part: "close")
+        Button(label: "Done") as part close = trigger
     }
 }
 "#,
@@ -491,7 +489,10 @@ Dialog(open: shown, request_close: false, request_dismiss: false) {
     pump(&mut ui, 180);
     let dialog = controller(&ui, "dialog");
     assert!(ui.base.overlay_state(&ui.tree, dialog).unwrap().presented);
-    let footer_button = find(&ui, "button");
+    let footer_button = super::common::unique(
+        &ui,
+        Finder::Label("Done").and(Finder::Role(fret_core::semantics::SemanticsRole::Button)),
+    );
     let position = point(&ui, footer_button);
     ui.take_output();
     for phase in [
@@ -526,16 +527,10 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
             &format!(
                 r#"
                 {component} {{
-                    slot trigger {{
-                        button &first {{
-                            key: "first"
-                            value: "First"
-                        }}
-                        if (extra) {{
-                            button &second {{
-                                key: "second"
-                                value: "Second"
-                            }}
+                    fill trigger {{
+                        button &first(key: "first", label: "First")
+                        if extra {{
+                            button &second(key: "second", label: "Second")
                         }}
                     }}
                 }}
@@ -739,12 +734,12 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
     for (source, id, panel) in [
         (
             r#"
-Dialog(open <=> shown, role: .alertdialog) {
-    override part panel { opacity: 0.5 }
+Dialog(open <=> shown, role: .AlertDialog) {
+    override part content { opacity: 0.5 }
 }
 "#,
             "dialog",
-            "panel",
+            "content",
         ),
         (
             r#"
@@ -861,24 +856,7 @@ toast_viewport &toast_viewport(key: "toast_viewport", gap: 3px) {
         );
         let old = ui.tree.semantics_id(first_node);
         let old_access = replay.get(first_node).unwrap().locate().0;
-        let first_dismiss = ui
-            .tree
-            .find_by_key(first_node, "toast_dismiss")
-            .or_else(|| {
-                ui.base
-                    .state(viewport)?
-                    .parts()
-                    .iter()
-                    .find(|binding| {
-                        binding.owner.part == PartId("toast-dismiss")
-                            && std::iter::successors(Some(binding.node), |&node| {
-                                ui.tree.parent(node)
-                            })
-                            .any(|node| node == first_node)
-                    })
-                    .map(|binding| binding.node)
-            })
-            .unwrap();
+        let first_dismiss = toast_dismiss(&ui, viewport, first_node);
         assert!(
             ui.tree
                 .set_focus_for_seat(root, SeatId::PRIMARY, first_dismiss)
@@ -900,6 +878,26 @@ toast_viewport &toast_viewport(key: "toast_viewport", gap: 3px) {
         assert!(ui.tree.node_for_semantics_id(old).is_none());
         assert!(replay.get(second_node).is_some());
     }
+}
+
+fn toast_dismiss(ui: &FretTester, viewport: ControlId, card: NodeId) -> NodeId {
+    let mut buttons = ui
+        .base
+        .state(viewport)
+        .unwrap()
+        .parts()
+        .iter()
+        .filter(|binding| {
+            binding.owner.part == PartId("toast_dismiss")
+                && std::iter::successors(ui.tree.parent(binding.node), |&node| ui.tree.parent(node))
+                    .any(|node| node == card)
+        });
+    let button = buttons
+        .next()
+        .expect("toast must expose its dismiss button")
+        .node;
+    assert!(buttons.next().is_none());
+    button
 }
 
 #[test]
@@ -959,16 +957,18 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
     };
     let exiting = node(&ui, first);
     let promoted = node(&ui, second);
-    let dismiss = |ui: &FretTester, card| ui.tree.find_by_key(card, "toast_dismiss").unwrap();
     let root = ui.root();
     let outside = find(&ui, "outside");
     assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, outside));
-    let target = dismiss(&ui, exiting);
+    let target = toast_dismiss(&ui, viewport, exiting);
     let point = point(&ui, target);
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
     assert_eq!(ui.tree.focused(), Some(target));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
-    assert_eq!(ui.tree.focused(), Some(dismiss(&ui, promoted)));
+    assert_eq!(
+        ui.tree.focused(),
+        Some(toast_dismiss(&ui, viewport, promoted))
+    );
     let check = |ui: &FretTester| {
         assert!(ui.tree.animation_running(exiting));
         assert!(
@@ -1161,15 +1161,14 @@ meter &meter(
 "##;
     for (source, official) in [
         (
-            r#"Meter(label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
+            r#"Meter(key: "meter", label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
             true,
         ),
         (raw, false),
     ] {
         let mut ui = mount(source, official);
-        let root = find(&ui, "meter");
-        let id = controller(&ui, "meter");
-        let fill = part(&ui, id, "fill");
+        let root = meter_root(&ui);
+        let fill = part(&ui, ui.base.control(root).unwrap(), "fill");
         let mut replay = Replay::default();
         replay.update(&ui);
         let meter = replay.get(root).unwrap();
@@ -1196,6 +1195,10 @@ meter &meter(
     }
 }
 
+fn meter_root(ui: &FretTester) -> NodeId {
+    super::common::unique(ui, Finder::Role(fret_core::semantics::SemanticsRole::Meter))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum UiOp {
     Open,
@@ -1214,7 +1217,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
         r#"
 Dialog(open <=> shown)
 ToastViewport()
-Meter(value: level, max: maximum)
+Meter(key: "meter", value: level, max: maximum)
 "#
     } else {
         r#"
@@ -1249,7 +1252,7 @@ meter &meter(key: "meter", value: level, max: maximum) {
     let dialog = controller(&ui, "dialog");
     let content = part(&ui, dialog, "content");
     let viewport = controller(&ui, "toast_viewport");
-    let meter = find(&ui, "meter");
+    let meter = meter_root(&ui);
     let expand = part(&ui, viewport, "trigger");
     let mut replay = Replay::default();
     let mut queue = std::collections::VecDeque::new();

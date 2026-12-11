@@ -10,7 +10,8 @@ use fret_data::{DataStore, SurfaceEnvironment, patch::MountOptions};
 use fret_render::{Color, Corners, Rect};
 use fret_test::{Finder, FretTester};
 
-use super::common::key;
+use super::common::{key, unique as find};
+use crate::package_fixtures::part;
 
 const PALETTES: [&str; 3] = ["light", "dark", "high-contrast"];
 
@@ -25,6 +26,16 @@ export component Fixture() {{
     col(w: 500px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base)
         @theme(apply: {palette_module}) {{
         {body}
+        stack(display: .none) {{
+            frame(key: "surface.base", bg: $AppTokens.surface.base)
+            frame(key: "surface.raised", bg: $AppTokens.surface.raised)
+            frame(key: "surface.elevated", bg: $AppTokens.surface.elevated)
+            frame(key: "surface.overlay", bg: $AppTokens.surface.overlay)
+            frame(key: "accent.primary", bg: $AppTokens.accent.primary)
+            frame(key: "text.primary", bg: $AppTokens.text.primary)
+            frame(key: "border.focus", bg: $AppTokens.border.focus)
+            frame(key: "status.danger", bg: $AppTokens.status.danger)
+        }}
     }}
 }}
 "#
@@ -47,16 +58,11 @@ fn settle(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(150)).unwrap();
 }
 
-fn find(ui: &FretTester, finder: Finder<'_>) -> NodeId {
-    let matches = finder.find(&ui.snapshot());
-    let &[id] = matches.as_slice() else {
-        panic!("expected one match for {finder:?}, got {matches:?}");
-    };
-    id
-}
-
+#[track_caller]
 fn keyed(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree.find_by_key(ui.root(), key).unwrap()
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
 fn style(ui: &FretTester, id: NodeId) -> NodeStyle {
@@ -64,12 +70,7 @@ fn style(ui: &FretTester, id: NodeId) -> NodeStyle {
 }
 
 fn token(ui: &FretTester, name: &str) -> Color {
-    let mount = ui.mounted().unwrap();
-    let path = ui
-        .store
-        .find_path(&mount.namespace().qualify(name))
-        .unwrap();
-    ui.store.get(path).unwrap().as_color().unwrap()
+    style(ui, keyed(ui, name)).background
 }
 
 fn contrast(a: Color, b: Color) -> f32 {
@@ -119,7 +120,7 @@ fn slider_track_contrasts_on_all_surfaces_and_pressed_hc_thumb_keeps_its_edge() 
             palette,
             "state volume: Number = 50",
             r#"
-frame &raised(key: "raised", w: 320px, bg: $surface.raised) {
+frame &raised(key: "raised", w: 320px, bg: $AppTokens.surface.raised) {
     Slider(value <=> volume)
 }
 "#,
@@ -131,10 +132,10 @@ frame &raised(key: "raised", w: 320px, bg: $surface.raised) {
         assert_eq!(ui.tree.bounds(track).unwrap().height, 5.0);
         let minimum = if palette == "high-contrast" { 7.0 } else { 3.0 };
         for surface in [
-            "$surface.base",
-            "$surface.raised",
-            "$surface.elevated",
-            "$surface.overlay",
+            "surface.base",
+            "surface.raised",
+            "surface.elevated",
+            "surface.overlay",
         ] {
             let ratio = contrast(style(&ui, track).background, token(&ui, surface));
             assert!(ratio >= minimum, "{palette}/{surface}: {ratio:.3}:1");
@@ -169,7 +170,7 @@ ScrollArea(visibility: "always", h: 120px) {
     let track = ui.tree.visual_bounds(keyed(&ui, "slider_track")).unwrap();
     let start = [track.x + track.width * 0.15, center(track)[1]];
     let end = [track.x + track.width * 0.75, start[1]];
-    let accent = token(&ui, "$accent.primary");
+    let accent = token(&ui, "accent.primary");
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start));
     settle(&mut ui);
     assert_eq!(ui.tree.state_attr(lower, "data-active"), Some("true"));
@@ -186,7 +187,7 @@ ScrollArea(visibility: "always", h: 120px) {
     let [thumb] = ui.tree.children(scrollbar).try_into().unwrap();
     let point = press(&mut ui, scrollbar);
     assert_eq!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
-    assert_eq!(style(&ui, thumb).background, token(&ui, "$text.primary"));
+    assert_eq!(style(&ui, thumb).background, token(&ui, "text.primary"));
     release(&mut ui, point);
     assert_ne!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
 }
@@ -197,35 +198,34 @@ fn selected_segments_and_checked_toggles_stay_distinct_through_pointer_feedback(
         let mut ui = mount(
             palette,
             r#"
-state segment: RowKey? = "selected"
+state segment: RowKey? = 1u64
 state checked: Bool = true
 "#,
             r#"
 SegmentedControl(selected <=> segment, items: [
-                { id: "selected", label: "Selected" }, { id: "other", label: "Other" },
+                { id: 1u64, label: "Selected" }, { id: 2u64, label: "Other" },
             ])
-SegmentedControl(selected: "disabled", items: [
-                { id: "disabled", label: "Disabled selection", disabled: true },
+SegmentedControl(selected: 3u64, items: [
+                { id: 3u64, label: "Disabled selection", disabled: true },
             ])
 Toggle(label: "Checked toggle", checked <=> checked)
 Toggle(label: "Unchecked toggle", checked: false)
 "#,
             DataStore::new(),
         );
-        let selected_id = labelled_part(&ui, "segment_caption", "Selected");
-        let other = labelled_part(&ui, "segment_caption", "Other");
-        let disabled = labelled_part(&ui, "segment_caption", "Disabled selection");
-        let checked_id = find(
-            &ui,
-            Finder::Key("toggle_trigger").and(Finder::Label("Checked toggle")),
-        );
-        let unchecked_id = find(
-            &ui,
-            Finder::Key("toggle_trigger").and(Finder::Label("Unchecked toggle")),
-        );
+        let [selected_id, other, disabled, checked_id, unchecked_id] = [
+            "Selected",
+            "Other",
+            "Disabled selection",
+            "Checked toggle",
+            "Unchecked toggle",
+        ]
+        .map(|label| find(&ui, Finder::Label(label)));
         let track = style(&ui, ui.tree.parent(selected_id).unwrap()).background;
         assert_eq!(style(&ui, selected_id).corners, Corners::all(5.0));
-        let caption = ui.tree.find_by_key(disabled, "segment_caption").unwrap();
+        let &[caption] = ui.tree.children(disabled) else {
+            panic!("expected one segment caption")
+        };
         assert!(
             contrast(
                 style(&ui, caption).text_color,
@@ -270,7 +270,7 @@ fn checked_toggles_and_segments_keep_a_distinct_indicator_with_keyboard_focus() 
     for palette in PALETTES {
         let mut ui = mount(
             palette,
-            r#"state segment: RowKey? = "selected""#,
+            r#"state segment: RowKey? = 1u64"#,
             r#"
 Toggle(label: "Checked toggle", checked: true)
 Toggle(label: "Unchecked toggle", checked: false)
@@ -278,24 +278,21 @@ SegmentedControl(
     selected <=> segment,
     activation: "manual",
     items: [
-                { id: "selected", label: "Selected segment" },
-                { id: "other", label: "Unselected segment" },
+                { id: 1u64, label: "Selected segment" },
+                { id: 2u64, label: "Unselected segment" },
             ],
 )
 "#,
             DataStore::new(),
         );
-        let checked_toggle = find(
-            &ui,
-            Finder::Key("toggle_trigger").and(Finder::Label("Checked toggle")),
-        );
-        let unchecked_toggle = find(
-            &ui,
-            Finder::Key("toggle_trigger").and(Finder::Label("Unchecked toggle")),
-        );
-        let selected = labelled_part(&ui, "segment_caption", "Selected segment");
-        let unselected = labelled_part(&ui, "segment_caption", "Unselected segment");
-        let focus = token(&ui, "$border.focus");
+        let [checked_toggle, unchecked_toggle, selected, unselected] = [
+            "Checked toggle",
+            "Unchecked toggle",
+            "Selected segment",
+            "Unselected segment",
+        ]
+        .map(|label| find(&ui, Finder::Label(label)));
+        let focus = token(&ui, "border.focus");
         let hc = palette == "high-contrast";
         key(&mut ui, KeyCode::Tab);
         for (checked, unchecked) in [(checked_toggle, unchecked_toggle), (selected, unselected)] {
@@ -353,12 +350,12 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
         let mut ui = mount(
             palette,
             "",
-            r#"Button(label: "Delete", variant: DestructiveSolid, aria_invalid: true)"#,
+            r#"Button(label: "Delete", variant: .DestructiveSolid, aria_invalid: true)"#,
             DataStore::new(),
         );
-        let button = keyed(&ui, "button");
+        let button = part(&ui, "trigger");
         let resting = style(&ui, button);
-        let danger = token(&ui, "$status.danger");
+        let danger = token(&ui, "status.danger");
         assert_eq!(resting.border_color, danger);
         key(&mut ui, KeyCode::Tab);
         settle(&mut ui);
@@ -388,15 +385,15 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
 fn app_switch_thumb_tracks_its_effective_direction() {
     let mut store = DataStore::new();
     let direction = store.path("reading_direction");
-    assert!(store.set(direction, "rtl".into()));
+    assert!(store.set(direction, true.into()));
     let mut ui = mount(
         "light",
         r#"
-extern reading_direction: String
+extern rtl: Bool = "reading_direction"
 state checked: Bool = true
 "#,
         r#"
-col(key: "mirrored", direction: reading_direction) {
+col(key: "mirrored", direction: rtl ? .rtl : .ltr) {
     Switch(label: "Mirrored", checked <=> checked)
     col(key: "explicit-ltr", direction: .ltr) {
         Switch(label: "Explicit LTR", checked <=> checked)
@@ -416,7 +413,7 @@ col(key: "mirrored", direction: reading_direction) {
     let forward = travel(&ui, overridden);
     assert!(forward > 0.0);
     assert_eq!(travel(&ui, inherited), -forward);
-    assert!(ui.store.set(direction, "ltr".into()));
+    assert!(ui.store.set(direction, false.into()));
     settle(&mut ui);
     assert_eq!(travel(&ui, inherited), forward);
     assert_eq!(travel(&ui, overridden), forward);
@@ -430,29 +427,35 @@ fn value_controls_draw_the_same_focus_edge_and_halo() {
             r#"
 state value: Number = 50
 state checked: Bool = false
-state selected: RowKey? = "option"
-state choices: List<RowKey> = ["option"]
+state selected: RowKey? = 1u64
+state choices: List<RowKey> = [1u64]
 "#,
             r#"
             ButtonGroup {
-                Button(label: "Action", variant: Outline)
-                Button(label: "Neighbor", variant: Outline)
+                Button(label: "Action", variant: .Outline)
+                Button(label: "Neighbor", variant: .Outline)
             }
             Toggle(checked <=> checked)
             Switch(checked <=> checked)
             Checkbox(checked: false, aria_invalid: true)
-            CheckboxGroup(items: [{ id: "option", label: "Group choice" }], selected <=> choices, aria_invalid: true)
-            RadioGroup(items: [{ id: "option", label: "Radio choice" }], selected <=> selected, aria_invalid: true)
-            SegmentedControl(items: [{ id: "other", label: "Segment choice" }])
+            CheckboxGroup(items: [{ id: 1u64, label: "Group choice" }], selected <=> choices, aria_invalid: true)
+            RadioGroup(items: [{ id: 1u64, label: "Radio choice" }], selected <=> selected, aria_invalid: true)
+            SegmentedControl(items: [{ id: 2u64, label: "Segment choice" }])
             Slider(value <=> value)
             "#,
             DataStore::new(),
         );
         let hc = palette == "high-contrast";
-        let focus = token(&ui, "$border.focus");
-        let danger = token(&ui, "$status.danger");
-        let action = find(&ui, Finder::Key("button").and(Finder::Label("Action")));
-        let neighbor = find(&ui, Finder::Key("button").and(Finder::Label("Neighbor")));
+        let focus = token(&ui, "border.focus");
+        let danger = token(&ui, "status.danger");
+        let action = find(
+            &ui,
+            Finder::Role(SemanticsRole::Button).and(Finder::Label("Action")),
+        );
+        let neighbor = find(
+            &ui,
+            Finder::Role(SemanticsRole::Button).and(Finder::Label("Neighbor")),
+        );
         let group_choice = find(
             &ui,
             Finder::Role(SemanticsRole::CheckBox).and(Finder::Label("Group choice")),
@@ -460,12 +463,12 @@ state choices: List<RowKey> = ["option"]
         key(&mut ui, KeyCode::Tab);
         for (node, edge) in [
             (action, focus),
-            (keyed(&ui, "toggle_trigger"), focus),
+            (find(&ui, Finder::Label("Toggle")), focus),
             (keyed(&ui, "switch"), focus),
             (keyed(&ui, "checkbox"), danger),
             (group_choice, danger),
             (keyed(&ui, "radio_option"), danger),
-            (keyed(&ui, "segment"), focus),
+            (find(&ui, Finder::Label("Segment choice")), focus),
             (keyed(&ui, "slider_thumb"), focus),
         ] {
             assert!(
@@ -516,16 +519,16 @@ fn checkbox_and_radio_markers_center_on_the_first_line_and_groups_wrap() {
             "",
             &format!(
                 r#"
-col(w: 164px, gap: 8px, direction: "{direction}") {{
+col(w: 164px, gap: 8px, direction: .{direction}) {{
     Checkbox(checked: true, label: "One line")
     Checkbox(checked: false, label: "A longer option that wraps naturally across lines")
     RadioGroup(items: [
-                    {{ id: "short", label: "One short radio" }},
-                    {{ id: "long", label: "Another longer option that wraps across lines" }},
-                ], selected: "short")
+                    {{ id: 1u64, label: "One short radio" }},
+                    {{ id: 2u64, label: "Another longer option that wraps across lines" }},
+                ], selected: 1u64)
     CheckboxGroup(
         items: [
-                    {{ id: "long", label: "A grouped checkbox option that wraps across lines" }},
+                    {{ id: 2u64, label: "A grouped checkbox option that wraps across lines" }},
                 ],
         selected: [],
         select_all_label: "All grouped choices including the long option",
@@ -601,9 +604,9 @@ fn disabled_checkbox_group_items_keep_a_visible_checked_indicator() {
             palette,
             "",
             r#"
-CheckboxGroup(selected: ["checked"], items: [
-                { id: "checked", label: "Checked", disabled: true },
-                { id: "unchecked", label: "Unchecked", disabled: true },
+CheckboxGroup(selected: [1u64], items: [
+                { id: 1u64, label: "Checked", disabled: true },
+                { id: 2u64, label: "Unchecked", disabled: true },
             ])
 "#,
             DataStore::new(),
@@ -637,13 +640,13 @@ fn disabled_toggles_keep_a_contrasting_checked_inset_and_the_same_caption_ink() 
     for palette in PALETTES {
         let ui = mount(
             palette,
-            "",
+            "state selected: RowKey = 1u64",
             r#"
 Toggle(label: "Pinned", checked: true, disabled: true)
 Toggle(label: "Unpinned", checked: false, disabled: true)
-ToggleGroup(selected: "checked", items: [
-                { id: "checked", label: "Checked item", disabled: true },
-                { id: "other", label: "Unchecked item", disabled: true },
+ToggleGroup(selected <=> selected, items: [
+                { id: 1u64, label: "Checked item", disabled: true },
+                { id: 2u64, label: "Unchecked item", disabled: true },
             ])
 "#,
             DataStore::new(),
@@ -663,7 +666,7 @@ ToggleGroup(selected: "checked", items: [
             let captions = [checked, unchecked]
                 .map(|node| ui.tree.style(ui.tree.children(node)[0]).unwrap().text_color);
             assert_eq!(captions[0], captions[1], "{palette}: disabled ink");
-            assert_ne!(captions[0], token(&ui, "$text.primary"));
+            assert_ne!(captions[0], token(&ui, "text.primary"));
             for (node, checked) in [(checked, true), (unchecked, false)] {
                 let state = ui.tree.pseudo_state(node);
                 assert!(state.contains(PseudoState::DISABLED));
@@ -697,17 +700,17 @@ extern pending: Bool
 action save() = "save"
 "#,
         r#"
-Button(label: "Save these changes", loading: pending, variant: Outline) {
+Button(label: "Save these changes", loading: pending, variant: .Outline) {
+    on activate => emit save()
     fill prefix {
         frame(w: 12px, h: 12px, bg: #333)
     }
-    on activate => emit save()
 }
 "#,
         store,
     );
-    let button = keyed(&ui, "button");
-    let caption = keyed(&ui, "caption");
+    let button = part(&ui, "trigger");
+    let caption = part(&ui, "caption");
     let initial = (ui.tree.bounds(button), ui.tree.bounds(caption));
     assert!(
         ui.tree
@@ -754,7 +757,7 @@ Button(label: "Save these changes", loading: pending, variant: Outline) {
     assert!(!ui.pump(Duration::from_millis(150)).unwrap().motion_busy);
     assert_eq!(ui.tree.children(button).len(), 2);
     assert_eq!((ui.tree.bounds(button), ui.tree.bounds(caption)), initial);
-    ui.click(&Finder::Key("button"), true).unwrap();
+    ui.click(&Finder::Id(button), true).unwrap();
     assert!(matches!(
         ui.take_output().actions.as_slice(),
         [UiAction::Trigger { .. }]
@@ -766,19 +769,22 @@ fn keyed_choices_accept_numeric_selection_bindings_and_row_key_events() {
     let ui = mount(
         "light",
         r#"
-state radio: RowKey? = -42
+state radio: RowKey? = 42u64
 state segment: RowKey? = 9223372036854775808u64
 action choose(RowKey) = "choose"
 "#,
         r#"
-RadioGroup(items: [{ id: -42, label: "Signed" }], selected <=> radio) {
+RadioGroup(items: [{ id: 42u64, label: "Low key" }], selected <=> radio) {
     on change(key) => emit choose(key)
 }
-SegmentedControl(items: [{ id: 9223372036854775808u64, label: "Unsigned" }], selected <=> segment) {
+SegmentedControl(items: [{ id: 9223372036854775808u64, label: "High key" }], selected <=> segment) {
     on change(key) => emit choose(key)
 }
 "#,
         DataStore::new(),
     );
-    assert_ne!(keyed(&ui, "radio_option"), keyed(&ui, "segment"));
+    assert_ne!(
+        keyed(&ui, "radio_option"),
+        find(&ui, Finder::Label("High key"))
+    );
 }
