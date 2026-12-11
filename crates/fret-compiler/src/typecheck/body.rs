@@ -1910,6 +1910,21 @@ impl Checker<'_> {
                 self.checked.secret_hosts.insert((site.owner, start));
             }
         }
+        let directives = super::structure::node_directives(node);
+        if let Some(anchor) = directives
+            .iter()
+            .find(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::AnchorTo))
+            && !directives
+                .iter()
+                .any(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::Portal))
+        {
+            self.error(
+                site,
+                anchor.syntax(),
+                "E310",
+                "@anchor_to requires @portal on the same node",
+            );
+        }
         for directive in node.directives() {
             self.directive(site, env, &directive);
         }
@@ -2736,7 +2751,11 @@ impl Checker<'_> {
                 self.error(
                     site,
                     a.syntax(),
-                    "E205",
+                    if matches!(d.as_str(), "portal" | "anchor_to") {
+                        "E310"
+                    } else {
+                        "E205"
+                    },
                     "directive requires a lexical NodeRef",
                 );
                 continue;

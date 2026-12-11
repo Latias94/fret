@@ -397,10 +397,11 @@ impl UiTree {
     pub(crate) fn portal_space(&self, root: NodeId) -> Option<(TransformSpace, Option<ClipBox>)> {
         let fallback = if let Some(entry) = self.layers.open_layer(root) {
             let failed = entry.placement == PlacementStatus::Unprojectable;
-            if entry.layer.kind != LayerKind::Modal
-                && (failed
-                    || self.layers.overlay_panel(root).is_some()
-                        && entry.placement == PlacementStatus::Pending)
+            if entry.placement == PlacementStatus::Hidden
+                || entry.layer.kind != LayerKind::Modal
+                    && (failed
+                        || self.layers.overlay_panel(root).is_some()
+                            && entry.placement == PlacementStatus::Pending)
             {
                 return None;
             }

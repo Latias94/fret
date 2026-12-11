@@ -212,7 +212,7 @@ fn recycling_either_endpoint_cancels_the_drag_and_rejects_a_deferred_drop() {
         r#"
 @fret(1)
 export component Row() {
-    row(h: 32px, w: 100px, hit: .block)
+    row(h: 32px, w: 100px, hit: .opaque)
 }
 "#,
     )

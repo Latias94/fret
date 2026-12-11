@@ -207,6 +207,8 @@ impl Projection {
                 .collect();
             (Arc::new(animation), endpoints)
         };
+        // Track names are cascade keys. A higher-priority declaration can change phase.
+        self.cache.retain(|cached| cached.name != track.name);
         self.cache.push(Cached {
             key,
             animation,
@@ -258,7 +260,8 @@ impl Projection {
                     KeyframeTrack::new(property, stops).map_err(|_| rom::INVALID)?;
             }
             if cached.exiting {
-                self.effects.exit = Some(Arc::clone(&cached.animation));
+                self.effects
+                    .exit_animation(cached.name.clone(), Arc::clone(&cached.animation));
             } else {
                 self.effects.animation(
                     cached.name.clone().ok_or(rom::INVALID)?,

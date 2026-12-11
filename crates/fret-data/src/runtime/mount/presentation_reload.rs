@@ -2,12 +2,20 @@
 
 use std::sync::Arc;
 
-use fret_core::{NodeKind, UiTree, runtime::FrameScratchBytes};
-use fret_loader::{OP_LOAD_TOKEN, SafeBytes, SectionKind, TAINT_PUBLIC};
-use rustc_hash::FxHashMap;
+use fret_core::{
+    NodeKind, UiTree,
+    runtime::{FrameScratchBytes, InkSlotId},
+};
+use fret_loader::{
+    BG_IMAGE_TEMPLATE_LEN, GRADIENT_TEMPLATE_LEN, OP_LOAD_TOKEN, SafeBytes, SectionKind,
+    TAINT_PUBLIC,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{BundleMountOptions, DataStore, FretBundle, MountedBundle, pools, rom, style};
+use super::{
+    BundleMountOptions, DataStore, FretBundle, MountedBundle, pools, rom, rom::ReadRecord, style,
+};
 
 pub(crate) struct PresentationReload {
     bundle: FretBundle,
@@ -32,6 +40,8 @@ pub(super) struct Sites {
     slots: Vec<u16>,
     shared: FxHashMap<u32, SmallVec<[u16; 4]>>,
     tokens: FxHashMap<(u16, u16), DagReaders>,
+    inks: FxHashMap<u32, DagReaders>,
+    template_inks: Option<FxHashSet<u32>>,
     metrics: FxHashMap<u32, DagReaders>,
     skins: Vec<u16>,
     motion: Vec<u16>,
@@ -45,6 +55,7 @@ impl Sites {
         let bundle = &mount.bundle;
         let mut sites = Self {
             slots: vec![BLOCKED; bundle.dag_count()],
+            template_inks: template_inks(bundle),
             ..Self::default()
         };
         for owner in mount.rom.owners.values() {
@@ -60,6 +71,13 @@ impl Sites {
                         rom::KEYFRAMES => KEYFRAME,
                         _ => UNUSED,
                     };
+                }
+                if binding.pool == 3 && InkSlotId(binding.handle).is_static() {
+                    sites
+                        .inks
+                        .entry(binding.handle)
+                        .or_default()
+                        .push(binding.dag);
                 }
                 if binding.pool == 5 {
                     sites
@@ -173,7 +191,10 @@ impl Sites {
             BLOCKED | SKIN | KEYFRAME => {}
             UNUSED => *slot = index,
             SHARED => {
-                let readers = self.shared.get_mut(&dag).expect("linked DAG readers");
+                let Some(readers) = self.shared.get_mut(&dag) else {
+                    *slot = BLOCKED;
+                    return;
+                };
                 if readers.last() != Some(&index) {
                     readers.push(index);
                 }
@@ -185,6 +206,30 @@ impl Sites {
             }
             _ => {}
         }
+    }
+
+    fn extend_ink_changes(
+        &self,
+        before: SolidInks<'_>,
+        after: SolidInks<'_>,
+        changed: &mut SmallVec<[u32; 8]>,
+    ) -> Option<()> {
+        let template_inks = self.template_inks.as_ref()?;
+        if before.templates != after.templates
+            || template_inks
+                .iter()
+                .any(|&slot| before.rgba.get(slot as usize) != after.rgba.get(slot as usize))
+        {
+            return None;
+        }
+        for (slot, prior) in before.rgba.iter().enumerate() {
+            if Some(prior) != after.rgba.get(slot)
+                && let Some(readers) = self.inks.get(&(slot as u32))
+            {
+                changed.extend_from_slice(readers);
+            }
+        }
+        Some(())
     }
 
     fn affected(
@@ -221,6 +266,40 @@ impl Sites {
     }
 }
 
+fn template_inks(bundle: &FretBundle) -> Option<FxHashSet<u32>> {
+    let mut inks = FxHashSet::default();
+    let Some(section) = bundle.section(SectionKind::InkAndGradient) else {
+        return Some(inks);
+    };
+    let mut reader = rom::Reader::new(section);
+    let header = reader.record(16).ok()?;
+    reader.take(header.count(0).ok()?, 16).ok()?;
+    let gradients = reader
+        .take(header.count(4).ok()?, GRADIENT_TEMPLATE_LEN)
+        .ok()?;
+    let images = reader
+        .take(header.count(8).ok()?, BG_IMAGE_TEMPLATE_LEN)
+        .ok()?;
+    reader.done().ok()?;
+
+    let mut record_ink = |raw| {
+        if InkSlotId(raw).is_static() {
+            inks.insert(raw);
+        }
+    };
+    // FretBundle has verified the descriptor records. Use only the occupied stops.
+    for gradient in gradients.0.as_chunks::<GRADIENT_TEMPLATE_LEN>().0 {
+        let gradient = SafeBytes(gradient);
+        for stop in 0..usize::from(gradient.u8_at(1)?) {
+            record_ink(gradient.u32_le(16 + 4 * stop)?);
+        }
+    }
+    for image in images.0.as_chunks::<BG_IMAGE_TEMPLATE_LEN>().0 {
+        record_ink(SafeBytes(image).u32_le(4)?);
+    }
+    Some(inks)
+}
+
 impl MountedBundle {
     pub(super) fn prepare_presentation_reload(
         &self,
@@ -236,8 +315,6 @@ impl MountedBundle {
             || !self.same_linkage(bundle)
             || dirty.paths_changed()
             || self.has_structure && dirty.structure_inputs_changed(self, tree)
-            || !self.row_exits.is_empty()
-            || !self.retired_portals.is_empty()
             || !self.pseudo_previews.is_empty()
             || self.bus.externs.values().any(|external| {
                 store.privacy(external.path)
@@ -255,10 +332,63 @@ impl MountedBundle {
         let expressions_changed = !old.same_expression_layout(bundle)
             || old.section(SectionKind::FlatExprDag) != bundle.section(SectionKind::FlatExprDag);
         let mut changed = changed_dags(old, bundle, expressions_changed)?;
+        let before_rom = old.section(SectionKind::TemplateRom);
+        let after_rom = bundle.section(SectionKind::TemplateRom);
+        let rom_changed = before_rom != after_rom;
+        let before_ink = old.section(SectionKind::InkAndGradient);
+        let after_ink = bundle.section(SectionKind::InkAndGradient);
+        let inks_changed = before_ink != after_ink;
+        let static_ink_base = if rom_changed || inks_changed {
+            let before = parse_solid_inks(before_ink)?;
+            let after = parse_solid_inks(after_ink)?;
+            if rom_changed {
+                diff_template_rom_solid_inks(before_rom?, after_rom?, before, after, &mut changed)?;
+                if inks_changed {
+                    // The ROM diff walks component and global bindings. Skin and keyframe
+                    // bindings are in a separate section and still use their original slots.
+                    let template_inks = self.presentation_sites.template_inks.as_ref()?;
+                    if before.templates != after.templates
+                        || template_inks.iter().any(|&slot| {
+                            before.rgba.get(slot as usize) != after.rgba.get(slot as usize)
+                        })
+                    {
+                        return None;
+                    }
+                    for owner in
+                        self.rom.owners.values().filter(|owner| {
+                            matches!(owner.records[0].tag, rom::SKIN | rom::KEYFRAMES)
+                        })
+                    {
+                        for binding in &owner.bindings {
+                            if binding.pool == 3 && InkSlotId(binding.handle).is_static() {
+                                let slot = binding.handle as usize;
+                                if before.rgba.get(slot)? != after.rgba.get(slot)? {
+                                    changed.push(binding.dag);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.presentation_sites
+                    .extend_ink_changes(before, after, &mut changed)?;
+            }
+            if before.rgba.len() == after.rgba.len() {
+                None
+            } else {
+                // Active Mods were relocated against the old static pool size.
+                if !self.mods.is_empty() {
+                    return None;
+                }
+                Some(u32::try_from(after.rgba.len()).ok()?)
+            }
+        } else {
+            None
+        };
         let styles_changed = old.section(SectionKind::SkinAndKeyframe)
             != bundle.section(SectionKind::SkinAndKeyframe);
-        let rom = if styles_changed {
-            if !self.choreography.is_empty() {
+        let rom = if styles_changed || rom_changed {
+            if styles_changed && !self.choreography.is_empty() {
                 return None;
             }
             let rom = rom::Templates::read(bundle).ok()?;
@@ -287,60 +417,6 @@ impl MountedBundle {
         } else {
             None
         };
-        let before_rom = old.section(SectionKind::TemplateRom);
-        let after_rom = bundle.section(SectionKind::TemplateRom);
-        let before_ink = old.section(SectionKind::InkAndGradient);
-        let after_ink = bundle.section(SectionKind::InkAndGradient);
-        let mut static_ink_base = None;
-        if before_rom != after_rom || before_ink != after_ink {
-            let before_inks = parse_solid_inks(before_ink)?;
-            let after_inks = parse_solid_inks(after_ink)?;
-            let inks_changed = before_ink != after_ink;
-            if inks_changed {
-                // Gradients and background images can reference solid ink slots internally;
-                // fall back to structural reconciliation when solid colors change alongside them.
-                if before_inks.has_dependents || after_inks.has_dependents {
-                    return None;
-                }
-                if before_inks.rgba.len() != after_inks.rgba.len() {
-                    // Active Mods were relocated against the prior static_ink_base.
-                    if !self.mods.is_empty() {
-                        return None;
-                    }
-                    static_ink_base = Some(u32::try_from(after_inks.rgba.len()).ok()?);
-                }
-            }
-            match (before_rom, after_rom) {
-                (Some(old_rom), Some(new_rom)) => {
-                    diff_template_rom_solid_inks(
-                        old_rom,
-                        new_rom,
-                        before_inks.rgba,
-                        after_inks.rgba,
-                        inks_changed,
-                        &mut changed,
-                    )?;
-                }
-                (None, None) => {}
-                _ => return None,
-            }
-            if inks_changed && !styles_changed {
-                for owner in self.rom.owners.values() {
-                    if matches!(owner.records[0].tag, rom::SKIN | rom::KEYFRAMES) {
-                        for binding in &owner.bindings {
-                            if binding.pool == 3 && (binding.handle & 0xC000_0000) == 0 {
-                                let index = binding.handle as usize;
-                                let prior = before_inks.rgba.get(index)?;
-                                let next = after_inks.rgba.get(index)?;
-                                if prior != next {
-                                    changed.push(binding.dag);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let before = old.section(SectionKind::TextMetricsPool);
         let after = bundle.section(SectionKind::TextMetricsPool);
         let metrics_changed = before != after;
@@ -377,13 +453,13 @@ impl MountedBundle {
             .into_iter()
             .map(|index| {
                 let index = usize::from(index);
-                let node = &self.nodes[index];
+                let node = self.nodes.get(index)?;
                 if !matches!(
                     tree.kind(node.node),
                     Some(NodeKind::Box | NodeKind::Text(_))
                 ) || !node.visible
                     || node.exiting
-                    || tree.is_exiting_snapshot(node.node)
+                    || tree.is_exiting_subtree(node.node)
                     || node.secret
                     || node.defaults.editor.is_some()
                     || tree.text_edit(node.node).is_some()
@@ -538,7 +614,7 @@ impl MountedBundle {
         prepared: PresentationReload,
         tree: &mut UiTree,
         store: &mut DataStore,
-    ) {
+    ) -> Result<(), super::BundleError> {
         let PresentationReload {
             bundle,
             rom,
@@ -548,6 +624,7 @@ impl MountedBundle {
             relink,
         } = prepared;
         self.bundle = bundle;
+        let rebuild_sites = rom.is_some();
         if let Some(rom) = rom {
             self.rom = rom;
         }
@@ -556,7 +633,7 @@ impl MountedBundle {
         } else if let Some(base) = static_ink_base {
             Arc::make_mut(&mut self.pools).counts.static_ink_base = base;
         }
-        self.publish_presentation_nodes(tree, nodes);
+        self.publish_presentation_nodes(tree, nodes)?;
         self.publish_motion_faults(store);
         if relink {
             let previous = self.invalidation.take();
@@ -564,7 +641,10 @@ impl MountedBundle {
             if let (Some(next), Some(previous)) = (&mut self.invalidation, previous) {
                 next.inherit_pending(previous);
             }
+        } else if rebuild_sites {
+            self.presentation_sites = Sites::build(self);
         }
+        Ok(())
     }
 }
 
@@ -705,22 +785,21 @@ fn literal_text<'a>(bundle: &'a FretBundle, raw: &[u8; 24]) -> Option<&'a str> {
     bundle.string(SafeBytes(raw).u32_le(8)?)
 }
 
+#[derive(Clone, Copy)]
 struct SolidInks<'a> {
     rgba: &'a [[u8; 16]],
-    has_dependents: bool,
+    templates: &'a [u8],
 }
 
 fn parse_solid_inks(section: Option<&[u8]>) -> Option<SolidInks<'_>> {
     let Some(bytes) = section else {
         return Some(SolidInks {
             rgba: &[],
-            has_dependents: false,
+            templates: &[],
         });
     };
     let header = SafeBytes(bytes);
     let inks = header.u32_le(0)? as usize;
-    let gradients = header.u32_le(4)?;
-    let images = header.u32_le(8)?;
     if header.u32_le(12)? != 0 {
         return None;
     }
@@ -732,18 +811,20 @@ fn parse_solid_inks(section: Option<&[u8]>) -> Option<SolidInks<'_>> {
     let tail = bytes.get(end..)?;
     Some(SolidInks {
         rgba,
-        has_dependents: gradients != 0 || images != 0 || !tail.is_empty(),
+        templates: tail,
     })
 }
 
 fn diff_template_rom_solid_inks(
     old_rom: &[u8],
     new_rom: &[u8],
-    before_rgba: &[[u8; 16]],
-    after_rgba: &[[u8; 16]],
-    inks_changed: bool,
+    before: SolidInks<'_>,
+    after: SolidInks<'_>,
     changed: &mut SmallVec<[u32; 8]>,
 ) -> Option<()> {
+    let before_rgba = before.rgba;
+    let after_rgba = after.rgba;
+    let inks_changed = before_rgba != after_rgba;
     if old_rom.len() != new_rom.len() {
         return None;
     }
@@ -840,7 +921,7 @@ fn diff_owner_solid_inks<'a>(
             }
             let old_handle = u32::from_le_bytes([prior[16], prior[17], prior[18], prior[19]]);
             let new_handle = u32::from_le_bytes([next[16], next[17], next[18], next[19]]);
-            if (old_handle & 0xC000_0000) != 0 || (new_handle & 0xC000_0000) != 0 {
+            if !InkSlotId(old_handle).is_static() || !InkSlotId(new_handle).is_static() {
                 return None;
             }
             let old_rgba = before_rgba.get(old_handle as usize)?;
@@ -851,7 +932,7 @@ fn diff_owner_solid_inks<'a>(
             }
         } else if inks_changed && prior[13] == 3 {
             let handle = u32::from_le_bytes([prior[16], prior[17], prior[18], prior[19]]);
-            if (handle & 0xC000_0000) == 0 {
+            if InkSlotId(handle).is_static() {
                 let old_rgba = before_rgba.get(handle as usize)?;
                 let new_rgba = after_rgba.get(handle as usize)?;
                 if old_rgba != new_rgba {

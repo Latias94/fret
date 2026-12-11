@@ -78,7 +78,11 @@ impl UiTree {
             {
                 changed = true;
                 if capture.press.is_some() {
-                    self.refresh_text_selection_point(target, capture.spec.id, point);
+                    self.refresh_text_selection_point(
+                        target,
+                        (capture.device, capture.spec.id),
+                        point,
+                    );
                 }
             }
         }
@@ -141,7 +145,11 @@ impl UiTree {
             return None;
         }
         let target = if capture.press.is_some() {
-            self.selection_drag_target(capture.spec.id, capture.spec.target)?
+            self.selection_drag_target(
+                capture.surface,
+                (capture.device, capture.spec.id),
+                capture.spec.target,
+            )?
         } else {
             capture.spec.target
         };

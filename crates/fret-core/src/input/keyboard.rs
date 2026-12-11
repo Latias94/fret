@@ -28,7 +28,7 @@ struct EndingComposition {
 #[derive(Debug, Default)]
 pub(super) struct ImeOwnership {
     // Retain the origin until the queued commit arrives, even if focus or the range is retired.
-    dispatched: Option<(NodeId, ImeCommitStamp)>,
+    dispatched: SmallVec<[(NodeId, ImeCommitStamp); 1]>,
     ending: SmallVec<[EndingComposition; 1]>,
     held: SmallVec<[(NodeId, SeatId, KeyStroke); 1]>,
     confirmed: SmallVec<[(NodeId, SeatId); 1]>,
@@ -73,14 +73,14 @@ fn composition_key(stroke: &KeyStroke) -> bool {
 
 impl UiTree {
     pub(crate) fn finish_dispatched_composition(&mut self, editor: NodeId) {
-        if self
-            .input
+        self.clear_dispatched_composition_for_seat(self.event_seat(), editor);
+    }
+
+    pub(crate) fn clear_dispatched_composition_for_seat(&mut self, seat: SeatId, editor: NodeId) {
+        self.input
             .ime
             .dispatched
-            .is_some_and(|(_, stamp)| stamp.editor() == editor)
-        {
-            self.input.ime.dispatched = None;
-        }
+            .retain(|(_, stamp)| stamp.editor() != editor || stamp.seat() != seat);
     }
 
     /// Clears the pending confirm-key handoff after a native IME consumes its terminating key.
@@ -92,8 +92,31 @@ impl UiTree {
             .retain(|ending| ending.session.0 != root);
     }
 
+    pub(super) fn finish_ime_key_sequence_for_seat(&mut self, root: NodeId, seat: SeatId) {
+        self.input
+            .ime
+            .ending
+            .retain(|ending| ending.session != (root, seat));
+    }
+
+    pub(super) fn retire_ime_seat(&mut self, seat: SeatId) {
+        self.input
+            .ime
+            .dispatched
+            .retain(|(_, stamp)| stamp.seat() != seat);
+        self.input
+            .ime
+            .ending
+            .retain(|ending| ending.session.1 != seat);
+        self.input.ime.held.retain(|(_, owner, _)| *owner != seat);
+        self.input.ime.confirmed.retain(|(_, owner)| *owner != seat);
+        self.input
+            .dismiss_keys
+            .retain(|(_, owner, _)| *owner != seat);
+    }
+
     fn ending_composition(&self, root: NodeId, seat: SeatId) -> Option<&EndingComposition> {
-        let editor = self.shortcut_editor(root, seat)?;
+        let editor = self.focused_text_editor(root, seat)?;
         if !self.is_text_editing(editor) || !self.window_has_focus(root) {
             return None;
         }
@@ -108,8 +131,12 @@ impl UiTree {
 
     /// Reports whether an IME candidate owns this input before platform shortcuts run.
     pub fn ime_owns_input(&self, root: NodeId, event: &InputEvent) -> bool {
-        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
-        let editor = self.shortcut_editor(root, seat);
+        let seat = event.explicit_seat().unwrap_or_else(|| self.event_seat());
+        self.ime_owns_input_for_seat(root, seat, event)
+    }
+
+    fn ime_owns_input_for_seat(&self, root: NodeId, seat: SeatId, event: &InputEvent) -> bool {
+        let editor = self.focused_text_editor(root, seat);
         let composing = editor
             .and_then(|id| self.selection_edit(id))
             .is_some_and(|edit| edit.composing());
@@ -132,12 +159,12 @@ impl UiTree {
     }
 
     fn route_ime_ownership(&mut self, root: NodeId, event: &InputEvent) -> Option<InputResponse> {
-        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
-        let target = self.shortcut_editor(root, seat);
+        let seat = self.event_seat();
+        let target = self.focused_text_editor(root, seat);
         let composing = target
             .and_then(|id| self.selection_edit(id))
             .is_some_and(|edit| edit.composing());
-        let owned = self.ime_owns_input(root, event);
+        let owned = self.ime_owns_input_for_seat(root, seat, event);
         let session = (root, seat);
         let ending = target
             .filter(|&id| match event {
@@ -210,13 +237,6 @@ impl UiTree {
         })
     }
 
-    fn shortcut_editor(&self, root: NodeId, seat: SeatId) -> Option<NodeId> {
-        self.focused_for_seat(seat).filter(|&id| {
-            seat == SeatId::PRIMARY
-                && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
-        })
-    }
-
     pub(super) fn shortcuts_accept_input(&self, root: NodeId, seat: SeatId) -> bool {
         self.is_available(root)
             && self.window_has_focus(root)
@@ -224,19 +244,18 @@ impl UiTree {
                 .input
                 .captures
                 .iter()
-                .any(|capture| capture.surface == root)
+                .any(|capture| (capture.surface, capture.seat.seat) == (root, seat))
             && !self
                 .active_transfer_drags()
-                .any(|transfer| transfer.surface == root)
+                .any(|transfer| (transfer.surface, transfer.session.seat()) == (root, seat))
             && !self
-                .shortcut_editor(root, seat)
+                .focused_text_editor(root, seat)
                 .and_then(|id| self.selection_edit(id))
                 .is_some_and(|edit| edit.composing())
     }
 
     pub(super) fn shortcut_is_editing(&self, root: NodeId, seat: SeatId) -> bool {
-        self.shortcut_editor(root, seat)
-            .is_some_and(|id| self.is_text_editing(id))
+        self.focused_text_editor(root, seat).is_some()
     }
 
     accessors! {
@@ -263,13 +282,19 @@ impl UiTree {
             InputEvent::KeyUp { stroke } => (stroke, true),
             _ => return false,
         };
-        let Some(index) = self.input.dismiss_keys.iter().position(|&(surface, key)| {
-            surface == root
-                && match (key, stroke.physical_key) {
-                    (Some(held), Some(received)) => held == received,
-                    _ => stroke.key == KeyCode::Escape,
-                }
-        }) else {
+        let seat = self.event_seat();
+        let Some(index) = self
+            .input
+            .dismiss_keys
+            .iter()
+            .position(|&(surface, owner, key)| {
+                (surface, owner) == (root, seat)
+                    && match (key, stroke.physical_key) {
+                        (Some(held), Some(received)) => held == received,
+                        _ => stroke.key == KeyCode::Escape,
+                    }
+            })
+        else {
             return false;
         };
         if release {
@@ -321,7 +346,7 @@ impl UiTree {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         use RoutingVerdict::*;
-        let seat = event.explicit_seat().unwrap_or(SeatId::PRIMARY);
+        let seat = self.event_seat();
         let primary = seat == SeatId::PRIMARY;
         let event = match event {
             GamepadButton {
@@ -359,12 +384,15 @@ impl UiTree {
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
         let composition = if matches!(event, TextCommit(_)) {
-            match self.input.ime.dispatched.take() {
+            match super::take_by(&mut self.input.ime.dispatched, |(_, stamp)| {
+                stamp.seat() == seat
+            }) {
                 Some((surface, stamp))
                     if surface == root
                         && window_focused
-                        && self.shortcut_editor(root, seat) == Some(stamp.editor())
-                        && self.capture_ime_commit(stamp.editor()) == Some(stamp) =>
+                        && self.focused_text_editor(root, seat) == Some(stamp.editor())
+                        && self.capture_ime_commit_for_seat(root, seat, stamp.editor())
+                            == Some(stamp) =>
                 {
                     Some(stamp)
                 }
@@ -416,6 +444,7 @@ impl UiTree {
         }
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event
             && !stroke.key.is_gamepad()
+            && seat == SeatId::PRIMARY
         {
             self.set_input_modifiers(stroke.modifiers);
         }
@@ -459,7 +488,7 @@ impl UiTree {
             TextCommit(_)
                 if self.ending_composition(root, seat).is_none()
                     && !self
-                        .shortcut_editor(root, seat)
+                        .focused_text_editor(root, seat)
                         .and_then(|id| self.selection_edit(id))
                         .is_some_and(|edit| edit.composing()) =>
             {
@@ -500,10 +529,13 @@ impl UiTree {
         if TRACE {
             self.trace_path(path);
         }
-        if let Some(id) = target.filter(|_| primary)
+        if let Some(id) = target
             && !self.is_text_editing(id)
+            && available
+            && window_focused
+            && route_policy.allows_ui()
             && self.is_text_input(id)
-            && self.can_interact_in(root, id, Interaction::Edit)
+            && self.can_interact_for_seat(root, seat, id, Interaction::Edit)
             && self.current_text_edit(id).is_some_and(|edit| match &event {
                 ImePreedit { text, .. } => !text.is_empty() && edit.accepts_preedit(),
                 TextCommit(text) => !text.is_empty() && edit.accepts_direct_commit(),
@@ -516,14 +548,15 @@ impl UiTree {
                                 | KeyCode::Delete
                                 | KeyCode::Space
                         )
+                        || stroke.primary_letter_for(self.shortcut_platform(), b'v')
                 }
                 _ => false,
             })
         {
-            let _ = self.begin_text(root, id);
+            let _ = self.begin_text_for_seat(root, seat, id);
         }
         let editor = target
-            .filter(|_| primary)
+            .filter(|&id| self.visible_text_seat(root, id) == Some(seat))
             .and_then(|id| self.selection_edit(id));
         let composing = editor.is_some_and(|edit| edit.composing());
         let selectable = target.filter(|_| editor.is_some());
@@ -595,7 +628,7 @@ impl UiTree {
             }
             WindowFocus(true) => {
                 self.change_window_focus(root, true);
-                target.is_some_and(|id| self.focus_text(root, id))
+                self.focus_text_sessions_for_window(root)
             }
             ImePreedit {
                 text,
@@ -603,8 +636,12 @@ impl UiTree {
             } if window_focused || text.is_empty() && composing => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
-                    if let Some(stamp) = self.capture_ime_commit(id) {
-                        self.input.ime.dispatched = Some((root, stamp));
+                    if let Some(stamp) = self.capture_ime_commit_for_seat(root, seat, id) {
+                        self.input
+                            .ime
+                            .dispatched
+                            .retain(|(_, previous)| previous.seat() != seat);
+                        self.input.ime.dispatched.push((root, stamp));
                     }
                     self.cancel_key_chord_for_mount(root, seat, None);
                 }
@@ -668,9 +705,8 @@ impl UiTree {
                     } else {
                         self.cancel_seat_pointers(root, seat)
                     })
-                    || primary
-                        && !editor_overlay
-                        && editing.is_some_and(|id| self.cancel_text_draft(id, source));
+                    || !editor_overlay
+                        && editing.is_some_and(|id| self.cancel_text_draft(root, id, source));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
                     let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);
@@ -686,7 +722,7 @@ impl UiTree {
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
                     let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
                     if consumed && let KeyDown { ref stroke, .. } = event {
-                        let key = (root, stroke.physical_key);
+                        let key = (root, seat, stroke.physical_key);
                         if !self.input.dismiss_keys.contains(&key) {
                             self.input.dismiss_keys.push(key);
                         }
@@ -877,7 +913,7 @@ impl UiTree {
                             if accepts_text && let Some(id) = editing {
                                 self.resume_text_ime(root, id);
                                 if !self.text_commit_is_ime(id) {
-                                    self.input.ime.dispatched = None;
+                                    self.finish_dispatched_composition(id);
                                 }
                             }
                             handled || editing.is_some() && plain

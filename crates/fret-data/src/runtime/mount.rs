@@ -14,8 +14,10 @@ mod motion;
 mod overlay;
 mod paint;
 mod pools;
+mod portal_binding;
 mod ports;
 mod presentation_reload;
+mod queries;
 mod reload;
 mod rom;
 #[cfg(feature = "source")]
@@ -912,8 +914,8 @@ pub struct MountedBundle {
     decorator_sites: Vec<usize>,
     decorators: Vec<crate::patch::DecoratorAttachment>,
     portal_sites: Vec<usize>,
-    portal_seats: BTreeMap<NodeId, fret_core::SeatStamp>,
-    retired_portals: std::collections::BTreeSet<NodeId>,
+    portal_bindings: BTreeMap<NodeId, portal_binding::PortalBinding>,
+    queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
@@ -1268,8 +1270,8 @@ impl FretBundle {
             decorator_sites: Vec::new(),
             decorators: Vec::new(),
             portal_sites: Vec::new(),
-            portal_seats: BTreeMap::new(),
-            retired_portals: std::collections::BTreeSet::new(),
+            portal_bindings: BTreeMap::new(),
+            queries: queries::Queries::default(),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
@@ -1450,7 +1452,14 @@ impl MountedBundle {
     pub(crate) fn sandbox_gpu_budget(&self) -> GpuAdmissionBudget {
         self.sandbox_gpu
             .combine(self.sandbox_retained_gpu, SourceSpan::default())
-            .expect("admitted GPU reservation")
+            .unwrap_or(GpuAdmissionBudget {
+                isolated_layers: u64::MAX,
+                nesting_depth: u64::MAX,
+                backdrop_blurs: u64::MAX,
+                blur_radius: u64::MAX,
+                clip_paths: u64::MAX,
+                offscreen_samples: u64::MAX,
+            })
     }
 
     pub(super) fn prepare_sandbox_gpu(
@@ -1939,8 +1948,8 @@ impl MountedBundle {
     ) {
         if self.row_exits.is_empty()
             && self.exit_removals.is_empty()
-            && self.retired_portals.is_empty()
             && self.frozen_bindings.is_empty()
+            && !self.has_portal_exit(tree)
         {
             self.sandbox_retained_gpu = GpuAdmissionBudget::default();
         }

@@ -198,8 +198,9 @@ impl<'a> BundleCandidate<'a> {
             .map(|index| self.mount().nodes[index].node)
     }
 
-    pub(crate) fn identity(self, staged: NodeId) -> u64 {
-        self.mount().nodes[self.mount().node_index(staged).expect("staged node")].identity
+    pub(crate) fn identity(self, staged: NodeId) -> Option<u64> {
+        let mount = self.mount();
+        Some(mount.nodes[mount.node_index(staged)?].identity)
     }
 
     pub(crate) fn anchor(self, staged: NodeId) -> Arc<std::sync::OnceLock<NodeId>> {
@@ -210,7 +211,7 @@ impl<'a> BundleCandidate<'a> {
             prepared
                 .anchors
                 .lock()
-                .expect("candidate anchors")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(staged)
                 .or_default(),
         )
@@ -346,7 +347,21 @@ pub(super) struct RowExit {
     root: NodeId,
     identity: u64,
     nodes: Vec<(u64, NodeId, bool)>,
+    participants: Vec<NodeId>,
     motion: BTreeMap<NodeId, Box<super::motion::Projection>>,
+}
+
+impl RowExit {
+    fn is_running(&self, tree: &UiTree, store: &DataStore, owner: (super::TreeId, NodeId)) -> bool {
+        tree.kind(self.root).is_some()
+            && (self
+                .participants
+                .iter()
+                .any(|&node| tree.animation_running(node))
+                || self.nodes.iter().any(|&(_, node, _)| {
+                    store.bundle_choreography.holds_exit(owner.0, owner.1, node)
+                }))
+    }
 }
 
 #[derive(Default)]
@@ -958,14 +973,9 @@ impl MountedBundle {
     }
 
     pub(super) fn reap_row_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
-        let (owner, mount) = (self.tree, self.root);
+        let owner = (self.tree, self.root);
         self.row_exits.retain(|exit| {
-            if tree.kind(exit.root).is_some()
-                && (tree.animation_running(exit.root)
-                    || exit.nodes.iter().any(|&(_, node, _)| {
-                        store.bundle_choreography.holds_exit(owner, mount, node)
-                    }))
-            {
+            if exit.is_running(tree, store, owner) {
                 true
             } else {
                 retire_subtree(tree, store, exit.root);
@@ -1132,16 +1142,14 @@ impl MountedBundle {
                 self.publish_reconciliation(*prepared, tree, store)
             }
             PreparedBundleUpdate::Presentation(prepared) => {
-                tree.defer_observer_invalidations(|tree| {
+                let result = tree.defer_observer_invalidations(|tree| {
                     self.publish_presentation_reload(prepared, tree, store)
                 });
                 tree.flush_observer_invalidations();
-                Ok(())
+                result
             }
             #[cfg(feature = "source")]
-            PreparedBundleUpdate::Window(_) => {
-                unreachable!("replacement cannot change a virtual window directly")
-            }
+            PreparedBundleUpdate::Window(_) => Err(rom::INVALID.into()),
         }
     }
 
@@ -1183,20 +1191,13 @@ impl MountedBundle {
         options: BundleMountOptions<'_>,
         reconcile: BundleReconcile<'_>,
     ) -> Result<Box<PreparedReload>, BundleError> {
-        let BundleReconcile {
-            replacement,
-            reset,
-            defer_admission,
-            ..
-        } = reconcile;
         self.check_owner(tree, store)?;
         bundle.check_app_header(options)?;
         let checkpoint = store.action_interner().checkpoint();
         let prepared = self
             .prepare_reload(bundle, entry, store, options, tree, reconcile)
             .and_then(|(candidate, staging)| {
-                let mut plan = self.plan_reload(&candidate, &staging, tree, store, replacement)?;
-                plan.reset = reset;
+                let plan = self.plan_reload(&candidate, &staging, tree, store, reconcile)?;
                 let mut prepared = Box::new(PreparedReload {
                     candidate,
                     staging,
@@ -1205,7 +1206,7 @@ impl MountedBundle {
                     #[cfg(feature = "source")]
                     anchors: Default::default(),
                 });
-                if !defer_admission {
+                if !reconcile.defer_admission {
                     self.admit_reconciliation(tree, store, &mut prepared)?;
                 }
                 Ok(prepared)
@@ -1239,14 +1240,11 @@ impl MountedBundle {
                 || !plan.exit_removals.is_empty()
             {
                 self.sandbox_gpu_budget()
-            } else if (!plan.replacement
-                && self.row_exits.iter().any(|exit| {
-                    !plan.reopened_roots.contains(&exit.root) && tree.animation_running(exit.root)
-                }))
-                || self
-                    .retired_portals
-                    .iter()
-                    .any(|&node| tree.is_exiting_snapshot(node))
+            } else if self.row_exits.iter().any(|exit| {
+                !plan.reopened_roots.contains(&exit.root)
+                    && !plan.retiring_roots.contains(&exit.root)
+                    && exit.is_running(tree, store, (self.tree, self.root))
+            }) || self.has_portal_exit(tree)
                 || !self.exit_removals.is_empty()
                 || !self.frozen_bindings.is_empty()
             {
@@ -1323,7 +1321,9 @@ impl MountedBundle {
         staging: &UiTree,
         tree: &mut UiTree,
         store: &DataStore,
-        replacement: bool,
+        BundleReconcile {
+            replacement, reset, ..
+        }: BundleReconcile<'_>,
     ) -> Result<ReloadPlan, BundleError> {
         let mut reset_sessions = BTreeSet::new();
         let mut rebind_parts = BTreeSet::new();
@@ -1336,16 +1336,10 @@ impl MountedBundle {
         let mut reopening = BTreeMap::new();
         let mut reopened_roots = BTreeSet::new();
         let mut retired_exit_nodes = Vec::new();
-        let keeps_choreography = |exit: &RowExit| {
-            exit.nodes
-                .iter()
-                .any(|&(_, node, _)| self.holds_choreography_exit(store, node))
-        };
         for exit in &self.row_exits {
-            if !replacement
-                && (tree.animation_running(exit.root) || keeps_choreography(exit))
-                && new_indices.get(&exit.identity).is_some_and(Option::is_some)
-            {
+            let running = exit.is_running(tree, store, (self.tree, self.root));
+            let returns = new_indices.get(&exit.identity).is_some_and(Option::is_some);
+            if !replacement && !reset && running && returns {
                 reopened_roots.insert(exit.root);
                 for &(identity, id, owned_scope) in &exit.nodes {
                     if let Some(&Some(index)) = new_indices.get(&identity) {
@@ -1358,7 +1352,7 @@ impl MountedBundle {
                         retired_exit_nodes.push(id);
                     }
                 }
-            } else if replacement && !keeps_choreography(exit) {
+            } else if reset || !running || replacement && returns {
                 retired_exit_nodes.push(exit.root);
             }
         }
@@ -1500,6 +1494,7 @@ impl MountedBundle {
                 continue;
             }
             if !replacement
+                && !reset
                 && let Some(old) = indices_by_id.get(&id)
                 && (old.keyed_row || old.structural_branch)
                 && old.visible
@@ -1511,7 +1506,16 @@ impl MountedBundle {
                     branch.extend_from_slice(tree.children(node));
                     cursor += 1;
                 }
-                if (tree.can_retain_exit(id)
+                let participants = branch
+                    .iter()
+                    .copied()
+                    .filter(|&node| {
+                        tree.is_painted(node)
+                            && !tree.is_exiting_snapshot(node)
+                            && tree.can_retain_exit(node)
+                    })
+                    .collect::<Vec<_>>();
+                if (!participants.is_empty()
                     || branch
                         .iter()
                         .any(|node| choreography_targets.contains(node)))
@@ -1527,6 +1531,7 @@ impl MountedBundle {
                         root: id,
                         identity: old.identity,
                         nodes,
+                        participants,
                         motion: BTreeMap::new(),
                     });
                     continue;
@@ -1558,7 +1563,7 @@ impl MountedBundle {
             reopened_roots,
             same_schemas,
             replacement,
-            reset: false,
+            reset,
             reset_sessions,
             rebind_parts,
         })
@@ -1588,6 +1593,9 @@ impl MountedBundle {
         candidate.install_sandbox_scope(tree)?;
         let schema_mask = theme_schemas(&candidate);
         self.release_preview_paint(tree);
+        self.clear_query_scopes(tree)?;
+        // Staging registrations belong to the staging tree, even when its IDs match live IDs.
+        candidate.queries = Default::default();
         candidate.closing_layers = plan.closing_layers;
         let reset_sessions = plan.reset_sessions;
         if plan.reset {
@@ -1615,8 +1623,22 @@ impl MountedBundle {
             }
         }
 
-        for &root in &plan.reopened_roots {
-            tree.cancel_exit(root);
+        for exit in &self.row_exits {
+            if plan.reopened_roots.contains(&exit.root) {
+                for node in exit
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|&node| node != exit.root)
+                    .chain(std::iter::once(exit.root))
+                {
+                    super::portal_binding::PortalBinding::cancel_exit(
+                        self.portal_bindings.get_mut(&node),
+                        tree,
+                        node,
+                    );
+                }
+            }
         }
         for (index, (node, &prior)) in candidate.nodes.iter_mut().zip(&plan.previous).enumerate() {
             let staged_node = node.node;
@@ -1651,11 +1673,17 @@ impl MountedBundle {
                     node.themes.clone_from(&old.themes);
                     node.theme_context = old.theme_context;
                 }
-                if (plan.replacement || plan.reset) && tree.portal_host(old.node).is_some() {
-                    tree.unregister_layer(old.node);
+                let portal = super::dirty::Features::PORTAL;
+                if old.features.has(portal)
+                    && (plan.reset
+                        || !node.features.has(portal)
+                        || reset_sessions.contains(&old.node))
+                {
+                    if !self.foreign_portal_opening(old.node, tree) {
+                        tree.unregister_layer(old.node);
+                    }
+                    self.portal_bindings.remove(&old.node);
                 }
-                tree.set_container_query_scope(old.node, None)
-                    .map_err(tree_error)?;
             } else if let Some(&id) = plan.reopening.get(&index) {
                 node.node = id;
             } else {
@@ -1680,8 +1708,13 @@ impl MountedBundle {
             ids.insert(staged_node, node.node);
         }
         #[cfg(feature = "source")]
-        for (staged, anchor) in anchors.into_inner().expect("candidate anchors") {
-            let _ = anchor.set(ids[&staged]);
+        for (staged, anchor) in anchors
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            if let Some(&node) = ids.get(&staged) {
+                let _ = anchor.set(node);
+            }
         }
 
         let mut order: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
@@ -1774,7 +1807,8 @@ impl MountedBundle {
         candidate.structure_generation = self.structure_generation.wrapping_add(1);
         for (index, (node, prior)) in candidate.nodes.iter_mut().zip(plan.previous).enumerate() {
             let old = prior.map(|index| &mut self.nodes[index]);
-            node.exiting = old.as_ref().is_some_and(|old| old.exiting);
+            node.exiting =
+                old.as_ref().is_some_and(|old| old.exiting) && tree.is_exiting_snapshot(node.node);
             node.visible =
                 old.as_ref().is_some_and(|old| old.visible) || plan.reopening.contains_key(&index);
             node.transform = old.as_ref().is_some_and(|old| old.transform);
@@ -1827,10 +1861,10 @@ impl MountedBundle {
         candidate
             .pseudo_previews
             .retain(|id, (occupant, _)| managed.contains(id) && occupant.is_live_in(tree));
-        candidate.portal_seats = std::mem::take(&mut self.portal_seats);
-        candidate.portal_seats.retain(|id, _| managed.contains(id));
-        candidate.retired_portals = std::mem::take(&mut self.retired_portals);
-        candidate.retired_portals.retain(|id| managed.contains(id));
+        candidate.portal_bindings = std::mem::take(&mut self.portal_bindings);
+        candidate
+            .portal_bindings
+            .retain(|&id, _| managed.contains(&id));
         candidate.changed_properties.clear();
         candidate.inherit_control_changes(self, &managed);
         self.clear_event_routes(tree, store);
@@ -1857,14 +1891,16 @@ impl MountedBundle {
                 .nodes
                 .iter()
                 .any(|&(_, node, _)| self.holds_choreography_exit(store, node));
-            if held {
+            let mut running = false;
+            for &node in exit.participants.iter().rev() {
+                running |= tree.start_branch_exit(node);
+            }
+            if held || running {
                 tree.set_pseudo_state(
                     exit.root,
                     fret_core::PseudoState::EXITING | fret_core::PseudoState::ENDING,
                     true,
                 );
-                self.row_exits.push(exit);
-            } else if tree.start_branch_exit(exit.root) {
                 self.row_exits.push(exit);
             } else {
                 retire_subtree(tree, store, exit.root);

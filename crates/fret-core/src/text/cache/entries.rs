@@ -56,7 +56,7 @@ impl LayoutEntries {
             .estimated_bytes()
             .saturating_add(size_of::<Resident>() + size_of::<LayoutKey>());
         if bytes > self.budget {
-            let layout = self.remove(key).expect("entry being finished");
+            let layout = self.remove(key).unwrap_or_default();
             return self.transient.insert(layout);
         }
         let (old_bytes, older, newer) = (resident.bytes, resident.older, resident.newer);
@@ -67,12 +67,12 @@ impl LayoutEntries {
             self.unlink(older, newer);
             self.bytes -= old_bytes;
         }
-        while self.bytes > self.budget - bytes {
-            let oldest = self.oldest.expect("nonempty LRU");
+        while self.bytes > self.budget - bytes
+            && let Some(oldest) = self.oldest
+        {
             self.remove(oldest);
         }
-        let resident = self.items.get_mut(&key).expect("entry being finished");
-        resident.bytes = bytes;
+        self.items.entry(key).or_default().bytes = bytes;
         self.link_newest(key);
         self.bytes += bytes;
         &self.items[&key].layout
@@ -93,11 +93,13 @@ impl LayoutEntries {
     }
 
     fn link_newest(&mut self, key: LayoutKey) {
-        let resident = self.items.get_mut(&key).expect("entry being linked");
+        let Some(resident) = self.items.get_mut(&key) else {
+            return;
+        };
         resident.older = self.newest;
         resident.newer = None;
-        if let Some(newest) = self.newest {
-            self.items.get_mut(&newest).expect("linked entry").newer = Some(key);
+        if let Some(previous) = self.newest.and_then(|key| self.items.get_mut(&key)) {
+            previous.newer = Some(key);
         } else {
             self.oldest = Some(key);
         }
@@ -128,13 +130,13 @@ impl LayoutEntries {
     }
 
     fn unlink(&mut self, older: Option<LayoutKey>, newer: Option<LayoutKey>) {
-        if let Some(older) = older {
-            self.items.get_mut(&older).expect("linked entry").newer = newer;
+        if let Some(previous) = older.and_then(|key| self.items.get_mut(&key)) {
+            previous.newer = newer;
         } else {
             self.oldest = newer;
         }
-        if let Some(newer) = newer {
-            self.items.get_mut(&newer).expect("linked entry").older = older;
+        if let Some(next) = newer.and_then(|key| self.items.get_mut(&key)) {
+            next.older = older;
         } else {
             self.newest = older;
         }

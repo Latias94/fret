@@ -583,6 +583,12 @@ impl UiTree {
         self.cancel_key_chords_matching(|_, context| context.surface == surface)
     }
 
+    pub(crate) fn cancel_key_chords_on_seat(&mut self, root: NodeId, seat: SeatId) {
+        self.discard_key_chords(|_, pending| {
+            (pending.context.surface, pending.context.seat) == (root, seat)
+        });
+    }
+
     pub(crate) fn cancel_key_chords_for_seat(&mut self, seat: SeatId) {
         self.discard_key_chords(|_, pending| pending.context.seat == seat);
     }

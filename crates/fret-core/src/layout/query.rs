@@ -71,9 +71,19 @@ macro_rules! query_layout {
             $(#[doc = $doc] pub $field: Option<$ty>,)+
         }
 
+        #[derive(Default)]
+        struct LayoutPriorities {
+            $($field: u32,)+
+        }
+
         impl ContainerQueryLayout {
-            fn overlay(&mut self, next: Self) {
-                $(self.$field = next.$field.or(self.$field);)+
+            fn overlay(&mut self, rule: &ContainerQueryRule, priorities: &mut LayoutPriorities) {
+                $(if let Some(value) = rule.layout.$field
+                    && (self.$field.is_none() || rule.priority > priorities.$field)
+                {
+                    self.$field = Some(value);
+                    priorities.$field = rule.priority;
+                })+
             }
         }
     };
@@ -101,6 +111,8 @@ pub struct ContainerQueryRule {
     pub breakpoint: u8,
     /// Node to update when the breakpoint matches.
     pub target: NodeId,
+    /// Source declaration order. Higher values win independently for each slot.
+    pub priority: u32,
     /// Layout values to apply.
     pub layout: ContainerQueryLayout,
 }
@@ -110,7 +122,7 @@ pub struct ContainerQueryRule {
 pub struct ContainerQueryScope {
     /// Up to eight breakpoints.
     pub breakpoints: Vec<ContainerBreakpoint>,
-    /// Later matching rules win for slots written more than once on a node.
+    /// For equal priority, the nearest host wins, then the later rule within that host.
     pub rules: Vec<ContainerQueryRule>,
 }
 
@@ -162,19 +174,16 @@ impl ContainerQueries {
 
     fn active_value(&self, nodes: &LayoutNodes, node: NodeId) -> ContainerQueryLayout {
         let mut layout = ContainerQueryLayout::default();
+        let mut priorities = LayoutPriorities::default();
         for host in std::iter::successors(Some(node), |&id| nodes.get(id)?.parent) {
             if let Some(scope) = self.scopes.get(host)
                 && let Some(mask) = scope.active
             {
-                // Prefer the nearest scope on overlapping slots, preserving source order within it.
-                let mut matched = ContainerQueryLayout::default();
-                for rule in &scope.definition.rules {
+                for rule in scope.definition.rules.iter().rev() {
                     if rule.target == node && mask & (1 << rule.breakpoint) != 0 {
-                        matched.overlay(rule.layout);
+                        layout.overlay(rule, &mut priorities);
                     }
                 }
-                matched.overlay(layout);
-                layout = matched;
             }
         }
         layout
@@ -190,8 +199,8 @@ impl ContainerQueries {
         } else {
             self.values.insert(node, value);
         }
-        if old.display != value.display && !self.presentation.contains(&node) {
-            self.presentation.push(node);
+        if old.display != value.display {
+            self.queue_presentation(node);
         }
         true
     }
@@ -251,6 +260,12 @@ impl ContainerQueries {
 
     pub(super) fn take_presentation(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.presentation)
+    }
+
+    pub(super) fn queue_presentation(&mut self, node: NodeId) {
+        if !self.presentation.contains(&node) {
+            self.presentation.push(node);
+        }
     }
 
     pub(super) fn return_presentation(&mut self, scratch: Vec<NodeId>) {

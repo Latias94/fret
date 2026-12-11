@@ -941,7 +941,7 @@ fn refresh_node_with_origin(
     let mut edge_order = [[0; 4]; 4];
     let mut corner_order = [[0; 4]; 2];
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
-    let inputs = (max_bytes, store.layout_sample(tree.id(), id));
+    let inputs = (max_bytes, store.layout_sample(tree, id));
     let mut ordinary = SmallVec::<[_; 8]>::new();
     for (index, Property(name, prop, _)) in node.properties() {
         let name = name.as_str();
@@ -1239,9 +1239,7 @@ fn refresh_node_with_origin(
         // Initialize newly mounted nodes at their authored values before enabling transitions.
         effects.set_transitions(tree, id, &empty);
     }
-    if old_effects.exit != effects.exit {
-        tree.set_exit_animation(id, effects.exit.clone());
-    }
+    effects.apply_exit_animations(tree, id, old_effects);
     if old_effects.layout != effects.layout {
         tree.set_layout_transition(id, effects.layout);
     }

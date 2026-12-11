@@ -18,6 +18,28 @@ pub enum FallbackStrategy {
     Explicit([AnchorPlacement; 4], u8),
 }
 
+/// How to place a layer when its anchor lies behind the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BehindPolicy {
+    /// Suppress the layer until its anchor projects in front of the camera.
+    Hide,
+    /// Attach to the viewport boundary in the direction of the anchor.
+    Clamp,
+}
+
+/// How to place a layer when its projected anchor leaves the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffscreenPolicy {
+    /// Keep the original reference, subject to the collision pipeline.
+    Visible,
+    /// Suppress the layer while the entire reference is outside the viewport.
+    Hide,
+    /// Pin the reference to the viewport rectangle along a ray from its center.
+    ClampRect,
+    /// Pin the reference to the ellipse inscribed in the viewport.
+    ClampEllipse,
+}
+
 /// Compiles into one stage of the floating placement pipeline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlacementStep {
@@ -97,6 +119,15 @@ bitflags! {
         const UNCLIPPED_ATTACHMENT = 1 << 11;
         const PHYSICAL_SIDE = 1 << 12;
     }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct Projection: u8 {
+        const HIDE_BEHIND = 1 << 0;
+        const CLAMP_BEHIND = 1 << 1;
+        const HIDE_OFFSCREEN = 1 << 2;
+        const CLAMP_RECT = 1 << 3;
+        const CLAMP_ELLIPSE = 1 << 4;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -120,6 +151,7 @@ pub struct PlacementPipeline {
     pub(super) legacy: PlacementAdjustments,
     pub(super) preferred: Option<AnchorPlacement>,
     pub(super) fallback: Fallback,
+    pub(super) projection: Projection,
     fallbacks: [AnchorPlacement; 4],
 }
 
@@ -136,12 +168,31 @@ impl Default for PlacementPipeline {
             legacy: PlacementAdjustments::empty(),
             preferred: None,
             fallback: Fallback::default(),
+            projection: Projection::empty(),
             fallbacks: [AnchorPlacement::BottomStart; 4],
         }
     }
 }
 
 impl PlacementPipeline {
+    /// Resolves a live node reference against the current camera and surface before collision.
+    pub fn with_anchor_projection(
+        mut self,
+        behind: BehindPolicy,
+        offscreen: OffscreenPolicy,
+    ) -> Self {
+        self.projection = match behind {
+            BehindPolicy::Hide => Projection::HIDE_BEHIND,
+            BehindPolicy::Clamp => Projection::CLAMP_BEHIND,
+        } | match offscreen {
+            OffscreenPolicy::Visible => Projection::empty(),
+            OffscreenPolicy::Hide => Projection::HIDE_OFFSCREEN,
+            OffscreenPolicy::ClampRect => Projection::CLAMP_RECT,
+            OffscreenPolicy::ClampEllipse => Projection::CLAMP_ELLIPSE,
+        };
+        self
+    }
+
     pub(super) fn for_floating(mut self, placement: AnchorPlacement, size: PlacementSize) -> Self {
         self.preferred = Some(placement);
         self.stages.remove(Stage::PHYSICAL_SIDE);

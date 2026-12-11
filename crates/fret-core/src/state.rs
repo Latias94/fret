@@ -76,7 +76,7 @@ struct OccupantRecord {
 pub(crate) struct OccupantTable {
     by_node: FxHashMap<NodeId, OccupantRecord>,
     by_semantics_id: FxHashMap<u64, NodeId>,
-    next_epoch: u64,
+    last_epoch: NonZeroU64,
     next_semantic_serial: u64,
 }
 
@@ -85,7 +85,7 @@ impl Default for OccupantTable {
         Self {
             by_node: FxHashMap::default(),
             by_semantics_id: FxHashMap::default(),
-            next_epoch: 2,
+            last_epoch: NonZeroU64::MIN,
             next_semantic_serial: 2,
         }
     }
@@ -109,12 +109,12 @@ impl OccupantTable {
     }
 
     pub(crate) fn advance(&mut self, node: NodeId) -> OccupantEpoch {
-        let epoch =
-            OccupantEpoch(NonZeroU64::new(self.next_epoch).expect("nonzero occupant epoch"));
-        self.next_epoch = self
-            .next_epoch
-            .checked_add(1)
-            .expect("occupant epoch space exhausted");
+        assert!(
+            self.last_epoch.get() < u64::MAX,
+            "occupant epoch space exhausted"
+        );
+        self.last_epoch = self.last_epoch.saturating_add(1);
+        let epoch = OccupantEpoch(self.last_epoch);
         self.assign_semantics_id(node, epoch);
         epoch
     }
@@ -746,18 +746,14 @@ impl UiTree {
         let Some((source, index)) = self.visual_links.targets.remove(&target) else {
             return false;
         };
-        let targets = self
-            .visual_links
-            .sources
-            .get_mut(&source)
-            .expect("linked source");
+        let Some(targets) = self.visual_links.sources.get_mut(&source) else {
+            return true;
+        };
         targets.swap_remove(index);
-        if let Some(&(moved, _)) = targets.get(index) {
-            self.visual_links
-                .targets
-                .get_mut(&moved)
-                .expect("linked target")
-                .1 = index;
+        if let Some(&(moved, _)) = targets.get(index)
+            && let Some(target) = self.visual_links.targets.get_mut(&moved)
+        {
+            target.1 = index;
         }
         if targets.is_empty() {
             self.visual_links.sources.remove(&source);
@@ -1088,6 +1084,11 @@ impl UiTree {
         let mask = P::FOCUSED | P::FOCUS_VISIBLE | P::ENGAGED;
         let state = (self.pseudo_state(id) - mask) | (focus & mask);
         self.write_pseudo(id, state);
+    }
+
+    pub(crate) fn enter_layer_exit_state(&mut self, root: NodeId) {
+        let state = (self.pseudo_state(root) - P::STARTING) | P::EXITING | P::ENDING;
+        self.write_pseudo(root, state);
     }
 
     /// Sets local state. Authored semantics and ancestor state can also contribute effective bits.

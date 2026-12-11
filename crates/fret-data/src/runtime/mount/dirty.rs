@@ -275,7 +275,9 @@ impl Link<'_> {
 struct Work {
     values: OrderedBits,
     nodes: OrderedBits,
+    queries: OrderedBits,
     value_count: usize,
+    node_count: usize,
 }
 
 impl Work {
@@ -283,8 +285,11 @@ impl Work {
         let target = target as usize;
         if target < self.value_count {
             self.values.insert(target);
-        } else {
+        } else if target < self.value_count + self.node_count {
             self.nodes.insert(target - self.value_count);
+        } else {
+            self.queries
+                .insert(target - self.value_count - self.node_count);
         }
     }
 
@@ -365,6 +370,17 @@ impl Invalidation {
         for (index, node) in mount.nodes.iter().enumerate() {
             let target = (steps.len() + index) as Target;
             let scope = Some(index);
+            let query = (steps.len() + mount.nodes.len() + index) as Target;
+            if let Some(uses_tokens) =
+                mount.queries.definition_inputs(mount, index, |frame, dag| {
+                    link.dag(dag, Some(frame), scope, query);
+                })
+            {
+                push(&mut link.readers.env, query);
+                if uses_tokens {
+                    link.theme(scope, query);
+                }
+            }
             for guard in &node.gates {
                 link.dag(guard.dag, Some(guard.instance), scope, target);
             }
@@ -460,7 +476,13 @@ impl Invalidation {
             work: Work {
                 values: OrderedBits::new(steps.len()),
                 nodes: OrderedBits::new(mount.nodes.len()),
+                queries: if mount.queries.has_subscribers() {
+                    OrderedBits::new(mount.nodes.len())
+                } else {
+                    OrderedBits::default()
+                },
                 value_count: steps.len(),
+                node_count: mount.nodes.len(),
             },
             steps,
             readers,
@@ -660,6 +682,14 @@ impl Invalidation {
 
     pub(super) fn mark_node(&mut self, index: usize) {
         self.work.nodes.insert(index);
+    }
+
+    pub(super) fn collect_query_definitions(&mut self, queries: &mut super::queries::Queries) {
+        let mut next = 0;
+        while let Some(index) = self.work.queries.pop_from(next) {
+            queries.invalidate_definitions(index);
+            next = index + 1;
+        }
     }
 
     pub(super) fn parameter_changed(&mut self, frame: usize, slot: u16) {
