@@ -23,7 +23,7 @@ use taffy::{
     LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
     LayoutPartialTree, MaybeResolve, NodeId as TaffyId, ResolveOrZero, RunMode, SizingMode,
     TraversePartialTree, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout,
+    compute_oof_layout,
 };
 
 use super::cache::{LayoutCache, NO_SLOT, Pool, normalize_available};
@@ -46,6 +46,9 @@ use crate::{
 };
 
 const SCRATCH_STYLE: u32 = 1 << 31;
+// A solver activation includes Taffy's flex/grid stack frames. Bound the combined
+// depth even in debug builds running on a 1 MiB thread stack.
+const MAX_LAYOUT_DEPTH: u8 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StyleId(u32);
@@ -823,6 +826,10 @@ pub(super) struct LayoutCaches {
     entries: Pool<LayoutCache>,
     details: SparseSecondaryMap<NodeId, DetailedLayoutInfo>,
     pub(super) contained: SparseSecondaryMap<NodeId, LayoutInput>,
+    // The active Solve exclusively borrows these transient counters.
+    depth: u8,
+    cutoffs: u64,
+    limited_at_depth: SparseSecondaryMap<NodeId, u8>,
 }
 
 impl LayoutCaches {
@@ -836,10 +843,12 @@ impl LayoutCaches {
         release_column(record, "layout.caches.fixed_buckets", self.results.buckets);
         release_column(record, "layout.caches.grid_details", self.details);
         release_column(record, "layout.caches.boundaries", self.contained);
+        release_column(record, "layout.caches.depth_limits", self.limited_at_depth);
     }
 
     pub(super) fn clear(&mut self, id: NodeId, node: &mut LayoutNode) {
         self.remove_fixed(id);
+        self.limited_at_depth.remove(id);
         self.entries.clear(&mut node.cache_id);
         node.flags
             .remove(LayoutFlags::PROBES_DISCARDED | LayoutFlags::LEAF_PROBES);
@@ -1350,6 +1359,22 @@ impl Solve<'_> {
         (axes, parent_axes, derived)
     }
 
+    fn hide_branch(&mut self, root: TaffyId) -> LayoutOutput {
+        let mut pending = SmallVec::<[TaffyId; 16]>::new();
+        pending.push(root);
+        while let Some(id) = pending.pop() {
+            let node = node_id(id);
+            if self.nodes[node].flags.contains(LayoutFlags::EXITING) {
+                continue;
+            }
+            self.natural_boxes.remove(node);
+            self.cache_clear(id);
+            self.set_unrounded_layout(id, &Layout::with_order(0));
+            pending.extend(self.children(id).iter().copied().map(taffy_id));
+        }
+        LayoutOutput::HIDDEN
+    }
+
     fn layout_node(&mut self, id: TaffyId, node: NodeId, input: LayoutInput) -> LayoutOutput {
         let display = self.style(node).display;
         let contents = self.nodes[node].contents;
@@ -1357,7 +1382,7 @@ impl Solve<'_> {
             self.pre_resolve_direct_split_lead_children(node);
         }
         let mut result = match (display, self.child_count(id) > 0) {
-            (TaffyDisplay::None, _) => compute_hidden_layout(self, id),
+            (TaffyDisplay::None, _) => self.hide_branch(id),
             (TaffyDisplay::Flex, true) => self.layout_flex(id, node, input),
             (TaffyDisplay::Grid, true) => {
                 let children = self.children(id);
@@ -1704,16 +1729,53 @@ impl LayoutPartialTree for Solve<'_> {
         }
     }
 
-    fn compute_child_layout(&mut self, id: TaffyId, mut input: LayoutInput) -> LayoutOutput {
+    fn compute_child_layout(&mut self, id: TaffyId, input: LayoutInput) -> LayoutOutput {
         let node = node_id(id);
         if self.nodes[node].flags.contains(LayoutFlags::EXITING) {
             return LayoutOutput::HIDDEN;
         }
-        sanitize_input(&mut input);
         if input.run_mode == RunMode::PerformHiddenLayout {
-            self.natural_boxes.remove(node);
-            return compute_hidden_layout(self, id);
+            return self.hide_branch(id);
         }
+        let depth = self.caches.depth;
+        if depth == MAX_LAYOUT_DEPTH {
+            self.caches.cutoffs = self.caches.cutoffs.wrapping_add(1);
+            return if input.run_mode == RunMode::PerformLayout {
+                self.hide_branch(id)
+            } else {
+                LayoutOutput::HIDDEN
+            };
+        }
+        if self
+            .caches
+            .limited_at_depth
+            .get(node)
+            .is_some_and(|&cached| cached != depth)
+        {
+            self.caches.clear(node, &mut self.nodes[node]);
+        }
+        self.caches.depth = depth + 1;
+        let cutoffs = self.caches.cutoffs;
+        let output = self.compute_at_depth(id, node, input);
+        self.caches.depth = depth;
+        if self.caches.cutoffs != cutoffs {
+            self.caches.limited_at_depth.insert(node, depth);
+        } else if self.caches.limited_at_depth.contains_key(node) {
+            // A cached cutoff also limits the ancestors that reuse its result.
+            self.caches.cutoffs = self.caches.cutoffs.wrapping_add(1);
+        }
+        output
+    }
+}
+
+impl Solve<'_> {
+    fn compute_at_depth(
+        &mut self,
+        id: TaffyId,
+        node: NodeId,
+        mut input: LayoutInput,
+    ) -> LayoutOutput {
+        sanitize_input(&mut input);
         let mut on_split_spine = self.split.contains(node);
         let style = self.style(node);
         let visible = style.display != TaffyDisplay::None;

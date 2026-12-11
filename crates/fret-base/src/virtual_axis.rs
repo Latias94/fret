@@ -11,156 +11,386 @@ use fret_core::{
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-/// A prefix-sum tree of positive finite band sizes. Updates recompute sums
-/// from children, preserving small bands when a large band shrinks.
+const BRANCH_CAPACITY: usize = 8;
+const SCENE_ORIGIN_SPAN: f64 = 4096.0;
+const REBASE_THRESHOLD: f64 = 131_072.0;
+
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    count: usize,
+    size: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Extent {
+    count: usize,
+    size: f64,
+}
+
 #[derive(Debug, Clone)]
+struct Branch {
+    children: Vec<Node>,
+    extent: Extent,
+    height: u8,
+}
+
+// Each leaf stores a run inline in its parent. An empty or single-run tree owns no heap.
+#[derive(Debug, Clone)]
+enum Node {
+    Run(Run),
+    Branch(Box<Branch>),
+}
+
+impl Node {
+    fn extent(&self) -> Extent {
+        match self {
+            Self::Run(run) => Extent {
+                count: run.count,
+                size: run.count as f64 * run.size,
+            },
+            Self::Branch(branch) => branch.extent,
+        }
+    }
+
+    fn height(&self) -> u8 {
+        match self {
+            Self::Run(_) => 0,
+            Self::Branch(branch) => branch.height,
+        }
+    }
+
+    fn group(mut children: Vec<Self>) -> Option<Self> {
+        match children.len() {
+            0 | 1 => children.pop(),
+            _ => Some(Self::branch(children)),
+        }
+    }
+
+    fn branch(children: Vec<Self>) -> Self {
+        let height = children.first().map_or(1, |node| node.height() + 1);
+        let mut branch = Branch {
+            children,
+            extent: Extent::default(),
+            height,
+        };
+        branch.refresh();
+        Self::Branch(Box::new(branch))
+    }
+
+    fn edge_run(&self, back: bool) -> Run {
+        match self {
+            Self::Run(run) => *run,
+            Self::Branch(branch) => {
+                let index = if back { branch.children.len() - 1 } else { 0 };
+                branch.children[index].edge_run(back)
+            }
+        }
+    }
+
+    fn join(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        let (left, right) = match (left, right) {
+            (Some(left), Some(right)) => (left, right),
+            (left, right) => return left.or(right),
+        };
+        let (first, second) = Self::join_level(left, right);
+        Some(match second {
+            Some(second) => Self::branch(vec![first, second]),
+            None => first,
+        })
+    }
+
+    // Returns one or two nodes at the greater input height. Only the joining spine changes.
+    fn join_level(left: Self, right: Self) -> (Self, Option<Self>) {
+        match (left, right) {
+            (Self::Branch(left), right) if left.height > right.height() => {
+                left.insert_edge(right, true)
+            }
+            (left, Self::Branch(right)) if left.height() < right.height => {
+                right.insert_edge(left, false)
+            }
+            (Self::Branch(mut left), Self::Branch(mut right))
+                if left.children.len() + right.children.len() <= BRANCH_CAPACITY =>
+            {
+                left.children.append(&mut right.children);
+                left.refresh();
+                (Self::Branch(left), None)
+            }
+            (left, right) => (left, Some(right)),
+        }
+    }
+
+    fn split(self, count: usize) -> [Option<Self>; 2] {
+        if count == 0 {
+            return [None, Some(self)];
+        }
+        if count >= self.extent().count {
+            return [Some(self), None];
+        }
+        match self {
+            Self::Run(run) => [
+                Some(Self::Run(Run { count, ..run })),
+                Some(Self::Run(Run {
+                    count: run.count - count,
+                    ..run
+                })),
+            ],
+            Self::Branch(mut branch) => {
+                let mut within = count;
+                let index = branch.children.iter().position(|child| {
+                    let child_count = child.extent().count;
+                    if within < child_count {
+                        true
+                    } else {
+                        within -= child_count;
+                        false
+                    }
+                });
+                let Some(index) = index else {
+                    return [Some(Self::Branch(branch)), None];
+                };
+                let mut right = branch.children.split_off(index);
+                let [head, tail] = right.remove(0).split(within);
+                [
+                    Self::join(Self::group(branch.children), head),
+                    Self::join(tail, Self::group(right)),
+                ]
+            }
+        }
+    }
+
+    fn concat(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        let (Some(last), Some(first)) = (
+            left.as_ref().map(|node| node.edge_run(true)),
+            right.as_ref().map(|node| node.edge_run(false)),
+        ) else {
+            return left.or(right);
+        };
+        if last.size != first.size {
+            return Self::join(left, right);
+        }
+        let left = left.and_then(|node| {
+            let keep = node.extent().count - last.count;
+            let [head, _] = node.split(keep);
+            head
+        });
+        let right = right.and_then(|node| {
+            let [_, tail] = node.split(first.count);
+            tail
+        });
+        let combined = Self::Run(Run {
+            count: last.count + first.count,
+            size: last.size,
+        });
+        Self::join(Self::join(left, Some(combined)), right)
+    }
+
+    fn descend(&self, right: impl Fn(usize, f64) -> bool) -> (Run, usize, f64, f64) {
+        let mut node = self;
+        let (mut band, mut lower, mut upper) = (0, 0.0, self.extent().size);
+        loop {
+            match node {
+                Self::Run(run) => return (*run, band, lower, upper),
+                Self::Branch(branch) => {
+                    let [siblings @ .., last] = branch.children.as_slice() else {
+                        // Branches are built with at least two children.
+                        return (
+                            Run {
+                                count: 0,
+                                size: 1.0,
+                            },
+                            band,
+                            lower,
+                            upper,
+                        );
+                    };
+                    node = last;
+                    for child in siblings {
+                        let extent = child.extent();
+                        let boundary = (lower + extent.size).min(upper);
+                        let next = band + extent.count;
+                        if !right(next, boundary) {
+                            node = child;
+                            upper = boundary;
+                            break;
+                        }
+                        (band, lower) = (next, boundary);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Branch {
+    fn refresh(&mut self) {
+        // Recompute from positive totals. Updating by subtraction loses small bands.
+        self.extent = self.children.iter().fold(Extent::default(), |sum, child| {
+            let extent = child.extent();
+            Extent {
+                count: sum.count + extent.count,
+                size: sum.size + extent.size,
+            }
+        });
+    }
+
+    fn insert_edge(mut self: Box<Self>, node: Node, back: bool) -> (Node, Option<Node>) {
+        let index = if back { self.children.len() - 1 } else { 0 };
+        let edge = self.children.remove(index);
+        let (first, second) = if back {
+            Node::join_level(edge, node)
+        } else {
+            Node::join_level(node, edge)
+        };
+        self.children.insert(index, first);
+        if let Some(second) = second {
+            self.children.insert(index + 1, second);
+        }
+        let overflow = (self.children.len() > BRANCH_CAPACITY)
+            .then(|| Node::branch(self.children.split_off(self.children.len() / 2)));
+        self.refresh();
+        (Node::Branch(self), overflow)
+    }
+}
+
+/// Run-length compressed order-statistic B-tree of positive finite band sizes.
+///
+/// Queries descend by row count or cumulative extent. Mutations rebuild the summaries
+/// on the affected paths. The public name also serves callers that supply explicit sizes
+/// when constructing a virtual axis.
+#[derive(Debug, Clone, Default)]
 pub struct SegmentTree {
-    sums: Vec<f64>,
-    leaves: usize,
-    len: usize,
+    root: Option<Node>,
 }
 
 impl SegmentTree {
-    /// Builds prefix sums from the supplied band sizes in order.
+    /// Builds the index from the supplied band sizes in order.
     /// Returns `None` for invalid sizes or unrepresentable counts or sums.
     pub fn new(sizes: Vec<f64>) -> Option<Self> {
-        if !sizes.iter().copied().all(valid_size) {
-            return None;
-        }
-        let len = sizes.len();
-        let leaves = len.checked_next_power_of_two()?;
-        let mut sums = vec![0.0; leaves.checked_mul(2)?];
-        sums[leaves..leaves + len].copy_from_slice(&sizes);
-        for node in (1..leaves).rev() {
-            sums[node] = sums[node * 2] + sums[node * 2 + 1];
-        }
-        sums[1].is_finite().then_some(Self { sums, leaves, len })
+        Self::from_sizes(sizes).ok()
     }
 
-    /// Returns the number of bands represented by the tree.
+    fn uniform(count: usize, size: f64) -> Option<Self> {
+        (valid_size(size) && (count as f64 * size).is_finite()).then(|| Self {
+            root: (count != 0).then_some(Node::Run(Run { count, size })),
+        })
+    }
+
+    fn from_sizes(sizes: impl IntoIterator<Item = f64>) -> Result<Self, VirtualAxisError> {
+        let mut root = None;
+        let mut run: Option<Run> = None;
+        for size in sizes {
+            if !valid_size(size) {
+                return Err(VirtualAxisError::InvalidSize);
+            }
+            if let Some(last) = &mut run
+                && last.size == size
+            {
+                last.count += 1;
+            } else if let Some(last) = run.replace(Run { count: 1, size }) {
+                root = Node::join(root, Some(Node::Run(last)));
+            }
+        }
+        let tree = Self {
+            root: Node::join(root, run.map(Node::Run)),
+        };
+        if tree.total().is_finite() {
+            Ok(tree)
+        } else {
+            Err(VirtualAxisError::Overflow)
+        }
+    }
+
+    /// Returns the number of represented bands.
     pub fn len(&self) -> usize {
-        self.len
+        self.root.as_ref().map_or(0, |node| node.extent().count)
     }
 
-    /// Reports whether the tree represents zero bands.
+    /// Reports whether the index is empty.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.root.is_none()
     }
 
-    /// Returns the sum of all band sizes in the caller's units.
+    /// Returns the full extent in the caller's units.
     pub fn total(&self) -> f64 {
-        self.sums[1]
+        self.root.as_ref().map_or(0.0, |node| node.extent().size)
     }
 
-    /// Returns the size of a zero-based band, or `None` beyond the last band.
+    /// Returns the size of a zero-based band, if present.
     pub fn size(&self, band: usize) -> Option<f64> {
-        (band < self.len).then(|| self.sums[self.leaves + band])
+        let root = self.root.as_ref().filter(|_| band < self.len())?;
+        Some(root.descend(|next, _| next <= band).0.size)
     }
 
-    /// Returns the start of the band or the total if the index is past the end.
+    /// Returns the leading offset of a band, or the total extent past the end.
     pub fn prefix(&self, band: usize) -> f64 {
-        if band >= self.len {
+        let Some(root) = self.root.as_ref().filter(|_| band < self.len()) else {
             return self.total();
-        }
-        self.descend(|middle, _| middle <= band).1
+        };
+        let (run, first, lower, upper) = root.descend(|next, _| next <= band);
+        (lower + (band - first) as f64 * run.size).min(upper)
     }
 
-    /// Returns the containing band, or `len()` at or beyond the end.
+    /// Finds the containing band, or `len()` at or beyond the end.
     pub fn lookup(&self, offset: f64) -> usize {
         let offset = offset.max(0.0);
-        if offset >= self.total() {
-            return self.len;
+        let Some(root) = self.root.as_ref().filter(|_| offset < self.total()) else {
+            return self.len();
+        };
+        let (run, first, lower, upper) = root.descend(|_, boundary| boundary <= offset);
+        let boundary = |band: usize| (lower + band as f64 * run.size).min(upper);
+        let estimate = (((offset - lower) / run.size) as usize).min(run.count - 1);
+        if boundary(estimate) <= offset
+            && (estimate + 1 == run.count || boundary(estimate + 1) > offset)
+        {
+            return first + estimate;
         }
-        self.descend(|_, boundary| boundary <= offset).0
-    }
-
-    fn descend(&self, go_right: impl Fn(usize, f64) -> bool) -> (usize, f64) {
-        let (mut node, mut start, mut step) = (1, 0, self.leaves / 2);
-        let (mut lower, mut upper) = (0.0, self.total());
-        while step > 0 {
-            let left = node * 2;
-            let middle = start + step;
-            let boundary = (lower + self.sums[left]).min(upper);
-            if go_right(middle, boundary) {
-                start = middle;
-                lower = boundary;
-                node = left + 1;
+        // Resolve rounding ties against the same absolute boundaries as prefix().
+        let (mut left, mut right) = (0, run.count);
+        while right - left > 1 {
+            let mid = left + (right - left) / 2;
+            if boundary(mid) <= offset {
+                left = mid;
             } else {
-                upper = boundary;
-                node = left;
+                right = mid;
             }
-            step /= 2;
         }
-        (start, lower)
+        first + left
     }
 
-    /// Replaces a band in O(log n). Invalid sizes and overflowing sums leave the tree intact.
+    /// Replaces one band's size. Invalid requests leave the index intact.
     pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
         let old = self.size(band)?;
-        if !valid_size(size) {
-            return None;
+        if old != size {
+            self.replace(band..band + 1, Self::uniform(1, size)?).ok()?;
         }
-        self.write_leaf(band, size).then_some(size - old)
+        Some(size - old)
     }
 
-    fn write_leaf(&mut self, band: usize, size: f64) -> bool {
-        let leaf = self.leaves + band;
-        let mut staged = [0.0; usize::BITS as usize];
-        let mut height = 0;
-        let mut node = leaf;
-        staged[0] = size;
-        while node > 1 {
-            staged[height + 1] = staged[height] + self.sums[node ^ 1];
-            height += 1;
-            node /= 2;
+    fn replace(&mut self, range: Range<usize>, insert: Self) -> Result<(), VirtualAxisError> {
+        if range.is_empty() && insert.is_empty() {
+            return Ok(());
         }
-        if !staged[height].is_finite() {
-            return false;
+        // Only extreme sums require a transactional copy to check overflow after grouping.
+        let can_overflow = self.total().max(insert.total()) >= f64::MAX / 2.0;
+        let original = if can_overflow {
+            self.root.clone()
+        } else {
+            self.root.take()
+        };
+        let [before, tail] = original.map_or([None, None], |node| node.split(range.start));
+        let after = tail.and_then(|node| {
+            let [_, after] = node.split(range.len());
+            after
+        });
+        let root = Node::concat(Node::concat(before, insert.root), after);
+        if root
+            .as_ref()
+            .is_some_and(|node| !node.extent().size.is_finite())
+        {
+            return Err(VirtualAxisError::Overflow);
         }
-        for (level, &sum) in staged[..=height].iter().enumerate() {
-            self.sums[leaf >> level] = sum;
-        }
-        true
-    }
-
-    fn append(&mut self, sizes: &[f64]) -> Result<(), VirtualAxisError> {
-        use VirtualAxisError::{InvalidSize, Overflow};
-        if !sizes.iter().copied().all(valid_size) {
-            return Err(InvalidSize);
-        }
-        let end = self.len.checked_add(sizes.len()).ok_or(Overflow)?;
-        if end > self.leaves {
-            let leaves = end.checked_next_power_of_two().ok_or(Overflow)?;
-            let scale = leaves / self.leaves;
-            let mut sums = vec![0.0; leaves.checked_mul(2).ok_or(Overflow)?];
-            let mut level = 1;
-            while level <= self.leaves {
-                let start = level * scale;
-                sums[start..start + level].copy_from_slice(&self.sums[level..level * 2]);
-                level *= 2;
-            }
-            let mut ancestor = scale / 2;
-            while ancestor != 0 {
-                sums[ancestor] = self.total();
-                ancestor /= 2;
-            }
-            self.sums = sums;
-            self.leaves = leaves;
-        }
-        for (band, &size) in (self.len..end).zip(sizes) {
-            if !self.write_leaf(band, size) {
-                for band in (self.len..band).rev() {
-                    self.write_leaf(band, 0.0);
-                }
-                return Err(Overflow);
-            }
-        }
-        self.len = end;
+        self.root = root;
         Ok(())
-    }
-
-    fn sizes(&self) -> &[f64] {
-        &self.sums[self.leaves..self.leaves + self.len]
     }
 }
 
@@ -168,7 +398,7 @@ fn valid_size(size: f64) -> bool {
     size.is_finite() && size > 0.0
 }
 
-/// Source of main-axis band sizes in a [`VirtualAxis`].
+/// Initial main-axis band sizes for a [`VirtualAxis`].
 #[derive(Debug, Clone)]
 pub enum SizeModel {
     /// Every band has the same positive, finite size.
@@ -679,7 +909,8 @@ fn presenting_root(tree: &UiTree, mut node: NodeId) -> NodeId {
 pub struct VirtualAxis {
     items: usize,
     lanes: usize,
-    sizes: SizeModel,
+    sizes: SegmentTree,
+    default_size: Option<f64>,
 }
 
 /// Whole bands to insert into an axis using its existing size model.
@@ -733,14 +964,16 @@ impl VirtualAxis {
             return None;
         }
         let bands = items.div_ceil(lanes);
-        let valid = match &sizes {
-            SizeModel::Uniform(size) => valid_size(*size) && (bands as f64 * size).is_finite(),
-            SizeModel::Variable(tree) => tree.len() == bands,
+        let (sizes, default_size) = match sizes {
+            SizeModel::Uniform(size) => (SegmentTree::uniform(bands, size)?, Some(size)),
+            SizeModel::Variable(tree) if tree.len() == bands => (tree, None),
+            SizeModel::Variable(_) => return None,
         };
-        valid.then_some(Self {
+        Some(Self {
             items,
             lanes,
             sizes,
+            default_size,
         })
     }
 
@@ -756,37 +989,39 @@ impl VirtualAxis {
 
     /// Returns the full main-axis extent of all bands.
     pub fn total_size(&self) -> f64 {
-        self.prefix(self.band_count())
+        self.sizes.total()
     }
 
     /// Returns the leading offset of a band, or the total extent past the end.
     pub fn prefix(&self, band: usize) -> f64 {
-        match &self.sizes {
-            SizeModel::Uniform(size) => band.min(self.band_count()) as f64 * size,
-            SizeModel::Variable(tree) => tree.prefix(band),
-        }
+        self.sizes.prefix(band)
     }
 
     /// Finds the band containing the content offset, returning `band_count()` at or beyond the end.
     pub fn lookup(&self, offset: f64) -> usize {
-        let offset = offset.max(0.0);
-        match &self.sizes {
-            SizeModel::Uniform(size) => {
-                let bands = self.band_count();
-                if offset >= self.total_size() {
-                    return bands;
-                }
-                let band = ((offset / size) as usize).min(bands);
-                if band < bands && self.prefix(band + 1) <= offset {
-                    band + 1
-                } else if self.prefix(band) > offset {
-                    band.saturating_sub(1)
-                } else {
-                    band
-                }
-            }
-            SizeModel::Variable(tree) => tree.lookup(offset),
+        self.sizes.lookup(offset)
+    }
+
+    /// Chooses a scene origin for a logical scroll offset. Keep scrolling and lookups in
+    /// `f64`, then subtract this origin from both the viewport and each realized edge
+    /// before converting to layout or GPU coordinates.
+    pub fn scene_origin(logical_scroll: f64) -> f64 {
+        if logical_scroll.is_finite() && logical_scroll.abs() >= REBASE_THRESHOLD {
+            (logical_scroll / SCENE_ORIGIN_SPAN).floor() * SCENE_ORIGIN_SPAN
+        } else {
+            0.0
         }
+    }
+
+    /// Returns the scene origin and the viewport offset in its local `f32` coordinate space.
+    pub fn rebase_scroll(logical_scroll: f64) -> (f64, f32) {
+        let origin = Self::scene_origin(logical_scroll);
+        (origin, (logical_scroll - origin) as f32)
+    }
+
+    /// Projects a band's leading edge relative to an origin from [`Self::scene_origin`].
+    pub fn local_prefix(&self, band: usize, scene_origin: f64) -> f32 {
+        (self.prefix(band) - scene_origin) as f32
     }
 
     /// Returns the largest nonnegative scroll offset for the given viewport extent.
@@ -892,12 +1127,9 @@ impl VirtualAxis {
         }
     }
 
-    /// Resizes a variable band and returns the size change. Invalid requests return `None`.
+    /// Measures a band and returns its size change. Invalid requests return `None`.
     pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
-        match &mut self.sizes {
-            SizeModel::Variable(tree) => tree.resize(band, size),
-            SizeModel::Uniform(_) => None,
-        }
+        self.sizes.resize(band, size)
     }
 
     /// Adds the item capacity of the supplied bands after the existing items.
@@ -915,8 +1147,7 @@ impl VirtualAxis {
         self.splice(0..0, insert, frame)
     }
 
-    /// Replaces whole bands and adjusts the captured reading position. Uniform
-    /// splices take constant work. Variable splices rebuild the band sums.
+    /// Replaces whole bands and adjusts the captured reading position.
     pub fn splice(
         &mut self,
         range: Range<usize>,
@@ -943,7 +1174,7 @@ impl VirtualAxis {
         range: Range<usize>,
         insert: BandInsert<'_>,
     ) -> Result<(), VirtualAxisError> {
-        use VirtualAxisError::{BandRange, InvalidSize, Overflow, SizeModel as Mismatch};
+        use VirtualAxisError::{BandRange, Overflow, SizeModel as Mismatch};
 
         if range.start > range.end || range.end > self.band_count() {
             return Err(BandRange);
@@ -954,28 +1185,16 @@ impl VirtualAxis {
             .checked_mul(self.lanes)
             .and_then(|added| (self.items - removed).checked_add(added))
             .ok_or(Overflow)?;
-        match (&mut self.sizes, insert) {
-            (SizeModel::Uniform(size), BandInsert::Uniform(_)) => {
-                if !(items.div_ceil(self.lanes) as f64 * *size).is_finite() {
-                    return Err(Overflow);
-                }
+        let bands = items.div_ceil(self.lanes);
+        let insert = match (self.default_size, insert) {
+            (Some(size), BandInsert::Uniform(count)) => {
+                SegmentTree::uniform(count, size).ok_or(Overflow)?
             }
-            (SizeModel::Variable(tree), BandInsert::Variable(sizes)) => {
-                if !sizes.iter().copied().all(valid_size) {
-                    return Err(InvalidSize);
-                }
-                if range.is_empty() && range.end == tree.len() {
-                    tree.append(sizes)?;
-                } else if !range.is_empty() || !sizes.is_empty() {
-                    let updated = tree.sizes()[..range.start]
-                        .iter()
-                        .chain(sizes)
-                        .chain(&tree.sizes()[range.end..]);
-                    *tree = SegmentTree::new(updated.copied().collect()).ok_or(Overflow)?;
-                }
-            }
+            (None, BandInsert::Variable(sizes)) => SegmentTree::from_sizes(sizes.iter().copied())?,
             _ => return Err(Mismatch),
-        }
+        };
+        debug_assert_eq!(self.band_count() - range.len() + insert.len(), bands);
+        self.sizes.replace(range, insert)?;
         self.items = items;
         Ok(())
     }

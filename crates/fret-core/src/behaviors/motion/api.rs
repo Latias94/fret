@@ -6,6 +6,16 @@ use crate::{
     value::update,
 };
 
+/// Paint policy for a changing layout box.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FlipMode {
+    /// Redraws box bounds and translates children without stretching them.
+    #[default]
+    Redraw,
+    /// Affine-scales the entire subtree, including its contents and decoration.
+    Scale,
+}
+
 /// Selects the host-supplied clock for motion playback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ClockDomain {

@@ -136,6 +136,20 @@ impl MarkerCursor {
 }
 
 impl Animation {
+    pub(super) fn has_remaining_exit_markers(&self, cursor: &MarkerCursor) -> bool {
+        if cursor.pending() {
+            return true;
+        }
+        let last = self.iteration_count() - 1.0;
+        let backwards = self.direction.reversed(last);
+        let marker = if backwards {
+            self.markers.first()
+        } else {
+            self.markers.last()
+        };
+        marker.is_some_and(|marker| marker_time(last, backwards, marker) > cursor.through)
+    }
+
     pub(super) fn valid_markers(&self) -> bool {
         self.markers.iter().all(|m| (0.0..=1.0).contains(&m.offset))
             && self

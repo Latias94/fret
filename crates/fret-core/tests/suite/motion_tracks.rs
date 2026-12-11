@@ -1,8 +1,8 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use fret_core::{
-    ActionId, ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiAction, UiTree,
-    WakeDemand,
+    ActionId, ChangeSource, ClockDomain, EventKind, NodeId, NodeKind, NodeStyle, PseudoState,
+    SeatId, UiAction, UiTree, WakeDemand,
     behaviors::{
         Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
         KeyframeTrack, Layer, LayerKind, MarkerEvent, MotionProperty, TransitionSpec,
@@ -47,6 +47,221 @@ fn opacity_transition(tree: &mut UiTree, id: NodeId) {
             },
         )],
     );
+}
+
+#[test]
+fn real_timeline_wakes_once_at_the_delay_boundary() {
+    for exiting in [false, true] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let now = 5_000_000_000;
+        let deadline_ns = now + 500_000_000;
+        tree.sample_frame_time(now);
+        let delayed = Animation {
+            delay: 0.5,
+            ..timeline(MotionProperty::Opacity, 1.0, 0.0)
+        };
+        if exiting {
+            tree.set_exit_animation(node, Some(Arc::new(delayed)));
+            assert!(tree.start_exit(node));
+        } else {
+            tree.set_animation(node, Some(delayed));
+        }
+        assert!(tree.animation_running(node));
+        assert!(!tree.has_active_animations());
+        tree.sample_frame_time(now + 250_000_000);
+        assert!(tree.tick_animations_for_frame(1, 0.25));
+        assert!(tree.tick_animations_for_frame(1, 0.25));
+        for sampled in [now, now + 250_000_000, deadline_ns - 1] {
+            assert_eq!(
+                tree.surface_wake_demand(node, sampled).demand,
+                WakeDemand::OneShotDeadline { deadline_ns }
+            );
+        }
+        assert_eq!(
+            tree.surface_wake_demand(node, deadline_ns).demand,
+            WakeDemand::ContinuousFrame
+        );
+        tree.sample_frame_time(deadline_ns);
+        assert!(tree.catch_up_animations(0.25, 0.0));
+        assert_eq!(opacity(&tree, node), 1.0);
+        assert_eq!(
+            tree.surface_wake_demand(node, deadline_ns).demand,
+            WakeDemand::ContinuousFrame
+        );
+        assert!(tree.tick_animations_domains(0.25, 0.0));
+        assert_eq!(opacity(&tree, node), 0.75);
+    }
+}
+
+#[test]
+fn catch_up_advances_each_clock_before_the_new_tracks_exist() {
+    let mut tree = UiTree::new();
+    let [real, sim, new] = [(); 3].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+    tree.set_motion_clock_domain(sim, ClockDomain::Sim);
+    tree.set_animation(real, Some(timeline(MotionProperty::Opacity, 0.0, 1.0)));
+    tree.set_animation(
+        sim,
+        Some(Animation {
+            delay: 0.125,
+            ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+        }),
+    );
+    assert_eq!(
+        tree.surface_wake_demand(sim, 0).demand,
+        WakeDemand::ContinuousFrame
+    );
+
+    assert!(tree.catch_up_animations(0.5, 0.25));
+    assert_eq!(opacity(&tree, real), 0.5);
+    assert_eq!(opacity(&tree, sim), 0.125);
+    tree.set_animation(new, Some(timeline(MotionProperty::Opacity, 0.25, 1.0)));
+    assert!(tree.tick_animations_domains_for_frame(1, 0.0, 0.0));
+    assert_eq!(opacity(&tree, new), 0.25);
+    assert_eq!(opacity(&tree, real), 0.5);
+    assert_eq!(opacity(&tree, sim), 0.125);
+}
+
+#[test]
+fn switching_to_real_time_anchors_the_remaining_delay() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.sample_frame_time(1_000_000_000);
+    tree.set_motion_clock_domain(node, ClockDomain::Sim);
+    tree.set_animation(
+        node,
+        Some(Animation {
+            delay: 1.0,
+            ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+        }),
+    );
+    let now = 5_000_000_000;
+    tree.sample_frame_time(now);
+    assert!(tree.catch_up_animations(4.0, 0.25));
+    tree.set_motion_clock_domain(node, ClockDomain::Real);
+    assert_eq!(
+        tree.surface_wake_demand(node, now).demand,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: now + 750_000_000,
+        }
+    );
+}
+
+#[test]
+fn an_invisible_exit_tail_completes_its_branch_epoch_at_effective_opacity() {
+    let mut tree = UiTree::new();
+    let parent = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.opacity = 0.5),
+    );
+    let node = tree
+        .spawn_child(parent, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_event_actions(node, &[(EventKind::AnimationEnd, ActionId(1))]);
+    tree.set_exit_animation(
+        node,
+        Some(Arc::new(timeline(MotionProperty::Opacity, 1.0, 0.0))),
+    );
+    assert!(tree.start_branch_exit(node));
+    let epoch = tree.transition_epoch(node).unwrap();
+    assert!(tree.tick_animations(0.99));
+    assert!(tree.animation_running(node));
+    assert!(tree.tick_animations(0.004));
+    assert!(opacity(&tree, node) > 1.0 / 255.0);
+    assert!(!tree.animation_running(node));
+    assert_eq!(
+        tree.surface_wake_demand(parent, 1_000_000_000).demand,
+        WakeDemand::Parked
+    );
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(1),
+            ..
+        }]
+    ));
+    assert_eq!(tree.finish_branch_exit(node), Some(epoch));
+    assert_eq!(tree.finish_branch_exit(node), None);
+}
+
+#[test]
+fn an_opacity_only_exit_transition_retires_its_invisible_tail() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_event_actions(node, &[(EventKind::TransitionEnd, ActionId(2))]);
+    tree.set_exit_transition(node, true);
+    assert!(tree.start_branch_exit(node));
+    opacity_transition(&mut tree, node);
+    tree.node_mut(node).unwrap().set_opacity(0.0).unwrap();
+    tree.finish_exit_transition(node);
+    assert!(tree.tick_animations(0.995));
+    assert!(tree.animation_running(node));
+    assert!(tree.tick_animations(0.002));
+    assert_eq!(opacity(&tree, node), 0.0);
+    assert!(!tree.animation_running(node));
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(2),
+            ..
+        }]
+    ));
+    assert!(tree.finish_branch_exit(node).is_some());
+}
+
+#[test]
+fn an_exit_keeps_future_visibility_markers_and_unrelated_descendant_motion() {
+    for (visibility, marker, independent) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut exit = timeline(MotionProperty::Opacity, 1.0, 0.0);
+        if visibility {
+            exit.tracks = vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, 1.0.into()), (0.5, 0.0.into()), (1.0, 1.0.into())],
+                )
+                .unwrap(),
+            ];
+        }
+        if marker {
+            exit.markers.push(emit_at(1.0, ActionId(2)));
+        }
+        if independent {
+            let child = tree
+                .spawn_child(node, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            tree.set_animation(
+                child,
+                Some(Animation {
+                    duration: 2.0,
+                    ..timeline(MotionProperty::Opacity, 1.0, 0.0)
+                }),
+            );
+        }
+        tree.set_exit_animation(node, Some(Arc::new(exit)));
+        assert!(tree.start_branch_exit(node));
+        assert!(tree.tick_animations(if visibility { 0.5 } else { 0.998 }));
+        assert!(opacity(&tree, node) < 1.0 / 255.0);
+        assert!(tree.animation_running(node));
+        assert!(tree.tick_animations(0.5));
+        if visibility {
+            assert_eq!(opacity(&tree, node), 1.0);
+        }
+        if marker {
+            assert!(matches!(
+                tree.pending_actions(),
+                [UiAction::Trigger {
+                    action: ActionId(2),
+                    ..
+                }]
+            ));
+        }
+    }
 }
 
 #[test]

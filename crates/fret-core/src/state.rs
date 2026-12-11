@@ -418,6 +418,7 @@ impl UiTree {
             .map_or(monotonic_ns, |old| old.max(monotonic_ns));
         if self.frame_monotonic_ns.is_none() {
             self.tooltips.rebase_clock(now);
+            self.anchor_motion_delays(now);
         }
         self.frame_monotonic_ns = Some(now);
         self.sample_keymap_time(now);
@@ -435,9 +436,9 @@ impl UiTree {
         now: u64,
         mut visit: impl FnMut(WakeReason, Option<NodeId>, WakeDemand) -> bool,
     ) {
-        use WakeDemand::{ContinuousFrame, OneShotDeadline};
+        use WakeDemand::OneShotDeadline;
 
-        if self.any_surface_motion(root, |reason, node| visit(reason, node, ContinuousFrame)) {
+        if self.any_surface_motion(root, now, &mut visit) {
             return;
         }
         for node in self.anim_frame_requests_on(root) {

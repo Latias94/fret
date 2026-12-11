@@ -12,6 +12,7 @@ mod eligibility;
 pub mod input;
 pub mod layout;
 mod lifecycle;
+pub mod machine;
 #[path = "behaviors/motion/api.rs"]
 mod motion_api;
 pub mod observe;
@@ -66,7 +67,7 @@ pub use input::{
 };
 pub use layout::Direction;
 pub use layout::scroll::{OverscanPrewarmBudget, project_fling_snap_target};
-pub use motion_api::{ClockDomain, MotionSampleLease, ValueSmoother};
+pub use motion_api::{ClockDomain, FlipMode, MotionSampleLease, ValueSmoother};
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{
     AtlasRegion, MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource,
