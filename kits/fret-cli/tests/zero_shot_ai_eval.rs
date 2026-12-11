@@ -257,17 +257,43 @@ enum Probe {
 
 #[test]
 fn reference_candidates_match_the_corpus() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let corpus = read_corpus();
     let scratch = scratch_directory();
-    let failures: Vec<_> = corpus
-        .tasks
-        .iter()
-        .filter_map(|task| {
-            evaluate(task, &task_dir(task).join("reference.fret"), scratch.path())
-                .err()
-                .map(|error| format!("{}: {error}", task.id))
-        })
-        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(corpus.tasks.len().max(1));
+    let mut failures: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let tasks = &corpus.tasks;
+                let scratch_path = scratch.path();
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    while let Some((idx, task)) = {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        tasks.get(idx).map(|task| (idx, task))
+                    } {
+                        if let Err(error) =
+                            evaluate(task, &task_dir(task).join("reference.fret"), scratch_path)
+                        {
+                            local.push((idx, format!("{}: {error}", task.id)));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    failures.sort_by_key(|(idx, _)| *idx);
+    let failures: Vec<_> = failures.into_iter().map(|(_, msg)| msg).collect();
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
     if let Some(candidates) = env::var_os("FRET_EVAL_CANDIDATES_DIR") {
         score_first_attempts(&corpus, scratch.path(), Path::new(&candidates));

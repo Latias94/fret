@@ -808,6 +808,8 @@ fn atlas_and_cue_assets_are_classified_by_name_and_reference() {
 
 #[test]
 fn every_embedded_blueprint_compiles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     fn check(
         provider: &mut BuiltinAssetProvider,
         uri: &str,
@@ -831,43 +833,110 @@ fn every_embedded_blueprint_compiles() {
     }
 
     let tags = tags();
-    let mut assets = BuiltinAssetProvider::new();
-    let mut failures = Vec::new();
-    for package in &assets.manifest().packages {
-        for entry in &package.assets {
-            if entry.kind == AssetKind::Blueprint
-                && let Err(error) = check(&mut assets, &entry.uri, &tags)
-            {
-                failures.push(format!("{}\n{error}", entry.uri));
-            }
-        }
-    }
+    let assets = BuiltinAssetProvider::new();
+    let uris: Vec<String> = assets
+        .manifest()
+        .packages
+        .iter()
+        .flat_map(|package| package.assets.iter())
+        .filter(|entry| entry.kind == AssetKind::Blueprint)
+        .map(|entry| entry.uri.clone())
+        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(uris.len().max(1));
+    let mut failures: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let uris = &uris;
+                let tags = &tags;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut provider = BuiltinAssetProvider::new();
+                    let mut local = Vec::new();
+                    while let Some((idx, uri)) = {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        uris.get(idx).map(|uri| (idx, uri))
+                    } {
+                        if let Err(error) = check(&mut provider, uri, tags) {
+                            local.push((idx, format!("{uri}\n{error}")));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    failures.sort_by_key(|(idx, _)| *idx);
+    let failures: Vec<_> = failures.into_iter().map(|(_, msg)| msg).collect();
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 #[test]
 fn manifest_lists_declared_cues() {
-    let mut assets = BuiltinAssetProvider::new();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let assets = BuiltinAssetProvider::new();
     let tags = tags();
-    for package in &assets.manifest().packages {
+    let packages = &assets.manifest().packages;
+    let mut cues_by_pkg: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    let mut work: Vec<(usize, String, String)> = Vec::new();
+    for (pkg_idx, package) in packages.iter().enumerate() {
         let prefix = format!("{}/cues/", package.package_id);
-        let mut cues = BTreeSet::new();
         for entry in &package.assets {
             if entry.kind == AssetKind::Cue {
-                cues.insert(entry.uri.clone());
+                cues_by_pkg[pkg_idx].insert(entry.uri.clone());
             } else if entry.kind == AssetKind::Blueprint {
-                cues.extend(
-                    load(&mut assets, &entry.uri)
-                        .unwrap()
-                        .extract_manifest_with_tags(&tags)
-                        .unwrap()
-                        .assets
-                        .into_iter()
-                        .filter(|asset| asset.name.starts_with(&prefix))
-                        .map(|asset| asset.name.to_string()),
-                );
+                work.push((pkg_idx, prefix.clone(), entry.uri.clone()));
             }
         }
+    }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(work.len().max(1));
+    let extracted: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let work = &work;
+                let tags = &tags;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut provider = BuiltinAssetProvider::new();
+                    let mut found = Vec::new();
+                    while let Some((pkg_idx, prefix, uri)) = {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        work.get(idx)
+                    } {
+                        for asset in load(&mut provider, uri)
+                            .unwrap()
+                            .extract_manifest_with_tags(tags)
+                            .unwrap()
+                            .assets
+                        {
+                            if asset.name.starts_with(prefix) {
+                                found.push((*pkg_idx, asset.name.to_string()));
+                            }
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    for (pkg_idx, cue) in extracted {
+        cues_by_pkg[pkg_idx].insert(cue);
+    }
+    for (package, cues) in packages.iter().zip(cues_by_pkg) {
         assert_eq!(package.cue_uris, cues.into_iter().collect::<Vec<_>>());
     }
 }
