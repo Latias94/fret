@@ -1239,9 +1239,7 @@ fn refresh_node_with_origin(
         // Initialize newly mounted nodes at their authored values before enabling transitions.
         effects.set_transitions(tree, id, &empty);
     }
-    if old_effects.exit != effects.exit {
-        tree.set_exit_animation(id, effects.exit.clone());
-    }
+    effects.apply_exit_animations(tree, id, old_effects);
     if old_effects.layout != effects.layout {
         tree.set_layout_transition(id, effects.layout);
     }

@@ -966,9 +966,7 @@ impl MountedBundle {
                     },
                 );
             }
-            if motion.effects.exit != old.exit {
-                tree.set_exit_animation(id, motion.effects.exit.clone());
-            }
+            motion.effects.apply_exit_animations(tree, id, old);
             let deferred = tree.layer_placement(id).is_none() && tree.portal_host(id).is_some();
             motion
                 .effects
@@ -2768,9 +2766,7 @@ impl<'a> Projection<'a> {
         if !retained.visible {
             motion.set_transitions(tree, node, &empty);
         }
-        if motion.exit != old.exit {
-            tree.set_exit_animation(node, motion.exit.clone());
-        }
+        motion.apply_exit_animations(tree, node, old);
         motion.play_animations(
             tree,
             node,
