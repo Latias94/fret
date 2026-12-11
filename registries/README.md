@@ -1,85 +1,45 @@
 # Official Fret registries
 
-These registries ship declarative templates and styles. The app pack uses clear focus rings,
-roomy spacing, and raised surfaces. The studio pack uses compact rows, hairline rules, and mono
-readouts. Every theme defines the 36 canonical
-[semantic tokens](../docs/plans/07-app-and-studio-design-systems.md), plus
-its registry's density and decoration tokens.
+These `@fret(1)` registries ship declarative components, typed skins, and semantic themes. The app pack uses clear focus rings, roomy spacing, and raised surfaces. The studio pack uses compact rows, hairline rules, and mono readouts. Every theme defines the canonical semantic tokens described in [Core Contracts](../docs/contracts.md) and [Component Craft Standards](../docs/component-craft-standards.md), plus its registry's density and decoration tokens.
 
-Use `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons` today through
-`fret_ui_assets::BuiltinAssetProvider`, mount them from disk with `FsAssetProvider::mount_package`,
-or copy their `.fret` sources into your project. To override embedded assets, put your filesystem
-or memory provider first in a `CompositeAssetProvider` and register the same package roots. Keep
-theme and component imports in the same namespace. Import the `index.fret` catalog or individual
-`components/<name>.fret` files.
+Use `@fret_ui/app`, `@fret_ui/studio`, `@fret_ui/icons`, `@fret_ui/game`, `@fret_ui/hud_recipes`, and `@fret_ui/stories` through `fret_ui_assets::BuiltinAssetProvider`, mount them from disk with `FsAssetProvider::mount_package`, or copy their `.fret` sources into your project. To override embedded assets, put your filesystem or memory provider first in a `CompositeAssetProvider` and register the same package roots. Import package modules via their `src/` paths (for example `@fret_ui/app/src/index.fret` or `@fret_ui/app/src/components/button.fret`).
 
-Open third-party installation through `fret add` is specified in
-[Plan 11](../docs/plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md).
+Package installation and upgrade workflows are tracked in the [plan index](../docs/plans/README.md).
 
 ```fret
 @fret(1)
 
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/icons/index.fret" as icons
+import { light } from "@fret_ui/app/src/themes/light.fret"
+import { Icon, icon_search } from "@fret_ui/icons/src/index.fret"
 
-template SearchMark {
-    icons::Icon(path: $(icons::icon.search), color: $(text.primary))
+export component SearchMark {
+    Icon(icon: icon_search, color: $text.primary)
 }
 ```
 
 ```fret
 @fret(1)
 
-import "ui/themes/dark.fret"
-import "ui/components/button.fret"
+import { dark } from "./ui/themes/dark.fret"
+import { Button } from "./ui/components/button.fret"
 ```
 
-For both packs in one document, import the catalogs under separate aliases and import their
-palettes under the same aliases in each `theme` block. The trusted root selects a palette pair
-from `$env.color-scheme`; the two control heights remain independent. See [the same-window
-fixture](coexistence.fret).
+For both App and Studio packs in one window, import each package under its own namespace and scope palettes via `@theme` blocks. The two packs' control heights and density tokens remain independent. See [the same-window coexistence fixture](stories/src/coexistence.fret).
 
-Compile with `fret_base::CONTROL_TAGS` and mount with `MountOptions::track_changes`. Attach the
-mount to `fret_base::BaseRuntime` and step it with `fret_base::UiSurfaceRuntime`. App's `Field`
-wires semantic links through scoped slots. `Input` and `NumberField` project their editors and
-affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value
-bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
+Compile with `fret_base::CONTROL_TAGS` and mount with `MountOptions::track_changes` (or mount a compiled ABI v1 `.fretb` bundle via `FretBundle::mount`). Attach the mount to `fret_base::BaseRuntime` and step it with `fret_base::UiSurfaceRuntime`. App's `Field` wires semantic links through explicit handles (`&field_label`, `&field_hint`, `&field_error_text`). `Input` and `NumberField` project their editors and affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
 
-`TreeOutliner` uses `TreeOutlinerRow` by default. Supply your tree model through
-`BaseRuntime::set_tree_view_rows` on each mount. Set `row-template` to select another authored
-row template, or install an explicit `TreeViewSkin` from Rust to override it.
-Asset picker results use `AssetPickerRow` with the same row model protocol. `AssetPickerPopover` defaults
-to hiding its empty message. To show it, bind `empty` to whether the same result set passed to
-`set_tree_view_rows` is empty, and update both when the search results change.
+`TreeOutliner` uses `TreeOutlinerRow` by default. Supply your tree model through `BaseRuntime::set_tree_view_rows` on each mount. Set `row_template` to select another authored row component, or install an explicit `TreeViewSkin` from Rust to override it. Asset picker results use `AssetPickerRow` with the same row model protocol. `AssetPickerPopover` defaults to hiding its empty message; bind `empty` to whether the same result set passed to `set_tree_view_rows` is empty, and update both when the search results change.
 
-Route value edits through `DataStore`, handle application actions with the payload carried by
-`UiAction::Trigger`, and drain `UiCue` separately. Registry actions are namespaced. Feedback
-identifiers under `@fret-ui/*/cues/` are host-resolved; the packs do not include audio files.
+Route value edits through `DataStore`, handle application actions with the payload carried by `UiAction::Trigger`, and drain `UiCue` separately. Registry actions are namespaced; feedback identifiers are host-resolved and the packs do not bundle audio files.
 
-Table and grid skins declare `data_table` and `data_grid` roots. Register `DATA_TABLE_TAG` and
-`DATA_GRID_TAG`, enable `MountOptions::track_changes`, and forward mount deltas to both kits before
-layout. Override `HostApp::flush_surface_mounts` with `runtime.flush_with_mount_deltas` in a native
-host, or use `HostedSurface::step_with_mount_deltas` in a caller-managed frame. Forward the final
-delta from an explicit `MountedBlueprint::unmount` when it returns. Populate the visible rows and
-tiles from your model and leave the preview row or tile slots empty when the kit supplies nodes.
-The [app](fret-ui-app/gallery.fret) and [studio](fret-ui-studio/gallery.fret) galleries demonstrate
-arguments and slots. Their sample host paths are initialized in the
-[registry harness](../kits/fret-ui-assets/tests/registries.rs).
+Table and grid skins declare `data_table` and `data_grid` roots. Register `DATA_TABLE_TAG` and `DATA_GRID_TAG`, enable `MountOptions::track_changes`, and forward mount deltas to both kits before layout. Populate the visible rows and tiles from your model and leave the preview row or tile slots empty when the kit supplies nodes. The [app](fret-ui-app/src/gallery.fret) and [studio](fret-ui-studio/src/gallery.fret) galleries demonstrate arguments and slots; their sample host paths are initialized in the [registry harness](../kits/fret-ui-assets/tests/registries.rs).
 
-Keep one panel per file and declare its host paths with `extern`. Generate the panel's Rust
-paths and actions in `build.rs` with `fret-bindgen`, then validate the project with
-`fret check ui/ --builtin --schema-json schema.json`. Use `fret tokens dtcg-to-fret` and
-`fret tokens fret-to-dtcg` to exchange W3C DTCG 2025.10 palettes with design tools.
-When checking App or Studio sources directly, register their package roots, or use
-`fret check @fret-ui/app/gallery.fret --builtin` to check the embedded package and palettes.
+Keep one panel per file and declare its host paths with `extern`. Generate typed Rust handles and actions in `build.rs` with `fret-bindgen`, then validate the project with `fret check ui/ --builtin --schema-json schema.json`. Use `fret tokens dtcg-to-fret` and `fret tokens fret-to-dtcg` to exchange W3C DTCG 2025.10 palettes with design tools.
 
-The registry suite parses all assets with Fret, validates tokens, exercises template reload and
-input, and compares offscreen sRGB fixtures. The fixtures embed Noto Sans and a Fira Mono subset
-for repeatable font selection. The subset is distributed under the SIL Open Font License in the
-[test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE). The default suite runs the
-CPU checks. Enable `registry-goldens` for the comparisons on a native `wgpu` adapter.
+The registry suite compiles all `@fret(1)` assets, validates tokens and parity with `kits/fret-ui-assets/assets/`, exercises hot reload and input, and compares offscreen sRGB fixtures. The fixtures embed Noto Sans and a Fira Mono subset for repeatable font selection (distributed under the SIL Open Font License in [test fixtures](../kits/fret-test/tests/fixtures/FiraMono-LICENSE)). Enable `registry-goldens` for native `wgpu` comparisons:
 
 ```bash
+cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity
 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test registries
 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries
 FRET_UPDATE_GOLDENS=1 cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries goldens

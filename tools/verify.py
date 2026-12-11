@@ -19,9 +19,9 @@ DENY_WARNINGS = ("--", "-D", "warnings")
 WASM = ("--target", "wasm32-unknown-unknown")
 
 WASM_CHECKS = (
-    (*CHECK, *WASM, "-p", "fret-syntax", "-p", "fret-render", "-p", "fret-core", "-p", "fret-cpu",
-     "-p", "fret-data", "-p", "fret-base", "-p", "fret-canvas", "-p", "fret-inspector",
-     "-p", "fret-devtools", "-p", "fret-wgpu", "-p", "fret-a11y"),
+    (*CHECK, *WASM, "-p", "fret-syntax", "-p", "fret-loader", "-p", "fret-compiler", "-p", "fret-render",
+     "-p", "fret-core", "-p", "fret-cpu", "-p", "fret-data", "-p", "fret-base", "-p", "fret-canvas",
+     "-p", "fret-inspector", "-p", "fret-devtools", "-p", "fret-wgpu", "-p", "fret-a11y"),
     (*CHECK, *WASM, "-p", "fret-wgpu", "--features", "vello"),
     (*CHECK, *WASM, "-p", "fret-wgpu", "--example", "embedded_3d_sandbox"),
     (*CHECK, *KITS, *WASM, "-p", "fret-datetime", "-p", "fret-dockspace", "-p", "fret-game", "-p", "fret-graph",
@@ -45,16 +45,20 @@ LINT_CHECKS = (
 
 GPU_CHECKS = (
     (*TEST, "-p", "fret-wgpu", "--test", "pixel_tests"),
+    (*TEST, "-p", "fret-wgpu", "--features", "vello", "--test", "vello_layer"),
+    (*TEST, "-p", "fret-driver", "--lib"),
     (*TEST, "-p", "fret-wgpu", "--test", "wave5c_upload_scroll", "--test", "wave6_plan15a",
      "--test", "wave6_plan15c_wesl"),
-    (*TEST, *KITS, "-p", "fret-ui-assets", "--features", "registry-goldens", "--test", "pixel_goldens",
+    (*TEST, *KITS, "-p", "fret-ui-assets", "--features", "registry-goldens",
+     "--test", "pixel_goldens", "--test", "dynamic_state_goldens", "--test", "w2b_kit_goldens",
      "--", "--nocapture"),
-    (*TEST, *KITS, "-p", "fret-test", "--features", "golden", "--test", "golden", "--test", "external_widget",
+    (*TEST, *KITS, "-p", "fret-test", "--features", "golden",
+     "--test", "golden", "--test", "external_widget", "--test", "stress_helios_breach",
      "--", "--nocapture"),
     (*TEST, *KITS, "-p", "fret-ui-assets", "--features", "registry-goldens", "--test", "registries",
      "--", "--nocapture"),
     (*TEST, *KITS, "-p", "fret-cli", "--features", "gpu", "--test", "preview",
-     "phantom_renders_offscreen_around_the_unavailable_host_render_slot", "--", "--ignored", "--exact"),
+     "phantom_renders_offscreen_around_the_unavailable_host_render_slot", "--", "--exact"),
 )
 
 

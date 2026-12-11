@@ -43,14 +43,14 @@ mod native {
     fn check_grid_binding_allocations() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let width = store.key::<i32>("width");
-        let _ = store.set_typed(width, 80);
+        let width = store.key::<Length>("width");
+        let _ = store.set_typed(width, Length::Px(80.0));
         let source = parse_blueprint(
             r#"
             @fret(1)
-            extern readonly width: Int
-            template Main {
-                box { display: "grid"; width: width }
+            extern readonly width: Length
+            export component Main {
+                grid(w: width) {}
             }
             "#,
         )
@@ -66,11 +66,11 @@ mod native {
                 })
             })
             .unwrap();
-        let _ = store.set_typed(width, 100);
+        let _ = store.set_typed(width, Length::Px(100.0));
         assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         tree.clear_dirty();
         let allocations = allocation_counter::measure(|| {
-            let _ = store.set_typed(width, 120);
+            let _ = store.set_typed(width, Length::Px(120.0));
             assert_eq!(store.flush(&mut tree).bindings_patched, 1);
         });
         let style = tree.style(grid).unwrap();

@@ -108,16 +108,15 @@ pub(crate) fn read(
 pub(crate) fn grant_assets(policy: &mut SandboxPolicy) {
     policy.allow_asset(ENTRY);
     for path in [
-        "@fret-ui/app/components",
-        "@fret-ui/app/cues",
-        "@fret-ui/app/themes",
-        "@fret-ui/studio/components",
-        "@fret-ui/studio/cues",
-        "@fret-ui/studio/themes",
+        "@fret_ui/app",
+        "@fret_ui/studio",
+        "@fret_ui/icons",
+        "@fret_ui/game",
+        "@fret_ui/hud_recipes",
+        "@fret_ui/stories",
     ] {
         policy.allow_asset_prefix(path);
     }
-    policy.allow_asset("@fret-ui/icons/index.fret");
 }
 
 fn syntax_colors(node: &SyntaxNode, output: &mut Vec<Highlight>) {
@@ -140,12 +139,17 @@ fn syntax_colors(node: &SyntaxNode, output: &mut Vec<Highlight>) {
                     | Kind::BindForward
                     | Kind::Arrow
                     | Kind::ThinArrow
-                    | Kind::QueryOpen
+                    | Kind::Dollar
+                    | Kind::QuestionDot
+                    | Kind::Coalesce
                     | Kind::InterpOpen
                     | Kind::InterpClose => "operator",
                     Kind::Ident => match node.kind() {
                         Kind::Name | Kind::TypeExpr | Kind::Ref | Kind::SelectorName => "name",
-                        Kind::Property | Kind::TokenDefinition | Kind::DirectiveField => "property",
+                        Kind::Property
+                        | Kind::TokenField
+                        | Kind::ThemeField
+                        | Kind::DirectivePayload => "property",
                         Kind::NameExpr => continue,
                         _ => "keyword",
                     },

@@ -149,7 +149,7 @@ jobs:
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'ubuntu-native'
         shell: bash
         run: |
-          cargo test --no-run --locked -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host -p fret-wgpu
+          cargo test --no-run --locked -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-driver -p fret-host -p fret-wgpu
           cargo check --locked -p fret-core --features complex-scripts
           cargo check --locked -p fret-wgpu --features vello
           cargo test --no-run --locked --manifest-path kits/Cargo.toml --workspace
@@ -162,7 +162,7 @@ jobs:
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'macos-native'
         shell: bash
         run: |
-          cargo test --no-run --locked -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host -p fret-wgpu
+          cargo test --no-run --locked -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-driver -p fret-host -p fret-wgpu
           cargo test --no-run --locked -p fret-wgpu --features vello
           cargo test --no-run --locked --manifest-path kits/Cargo.toml --workspace
           cargo test --no-run --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens
@@ -174,7 +174,7 @@ jobs:
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'windows-native'
         shell: bash
         run: |
-          cargo test --no-run --locked -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host -p fret-wgpu
+          cargo test --no-run --locked -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-driver -p fret-host -p fret-wgpu
           cargo test --no-run --locked -p fret-wgpu --features vello
           cargo test --no-run --locked --manifest-path kits/Cargo.toml --workspace
           cargo test --no-run --locked --manifest-path fuzz/Cargo.toml --test corpus
@@ -183,7 +183,7 @@ jobs:
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'wasm32'
         shell: bash
         run: |
-          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
+          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo build --release --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox

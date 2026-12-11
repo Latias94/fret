@@ -112,7 +112,7 @@ App is the same engine's native desktop layer for launchers, settings and accoun
 reporters, and lightweight companion utilities. It supplies themed `.fret` controls and can
 share a window and host color preference with Studio while keeping separate lexical theme
 scopes for spacing and typography.
-[App registry](../registries/fret-ui-app) | [App and Studio coexistence fixture](../registries/coexistence.fret)
+[App registry](../registries/fret-ui-app) | [App and Studio coexistence fixture](../registries/stories/src/coexistence.fret)
 
 Optional `fret-cpu` rasterizes the same `DrawList` into caller-owned pixel buffers without a
 GPU driver. It redraws up to three dirty rectangles per `DamageRegion`. The warmed 800 × 600
