@@ -1382,6 +1382,10 @@ impl Build<'_> {
         let mut props = Vec::new();
         let actuals = self.projected_actuals(owner, index, site.instance);
         for (instance, actual) in actuals {
+            if !self.has_actual(instance, actual) && self.write_channel(instance, actual).is_none()
+            {
+                continue;
+            }
             if let Some(name) = bundle.string(actual.value.name) {
                 let property = style::property_key(tag, name);
                 writebacks.retain(|(key, _)| key != &property);

@@ -966,3 +966,122 @@ export component Main() {
         "self-backed inout value must not flicker to null on the structural reload frame"
     );
 }
+
+#[test]
+fn unbacked_optional_inout_omits_primitive_binding_when_unprovided_and_forwards_when_supplied() {
+    let source = r#"@fret(1)
+extern shown: Bool
+
+component Inner(inout open: Bool) {
+    col(key: "ctrl", open <=>? open)
+}
+
+component Outer(inout open: Bool) {
+    Inner(open <=>? open)
+}
+
+export component Uncontrolled() {
+    Outer()
+}
+
+export component ReadOnly() {
+    Outer(open: true)
+}
+
+export component Controlled() {
+    Outer(open <=> shown)
+}
+"#;
+    let compiled = bundle(source);
+    let find_ctrl = |tree: &UiTree, root: fret_core::NodeId| {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if tree.key(id) == Some("ctrl") {
+                return id;
+            }
+            stack.extend_from_slice(tree.children(id));
+        }
+        panic!("missing ctrl node");
+    };
+
+    // 1. Omitted: neither writeback nor active property should be bound.
+    {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let shown = store.path("shown");
+        assert!(store.set(shown, false.into()));
+        let mount = compiled
+            .mount(
+                "Uncontrolled",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    extern_paths: &[shown],
+                    capture_properties: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ctrl = find_ctrl(&tree, mount.root());
+        assert!(mount.node_write_binding(ctrl, "open").is_none());
+        assert!(mount.active_property(&store, ctrl, "open").is_none());
+    }
+
+    // 2. Read-only: property is projected without a writeback channel.
+    {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let shown = store.path("shown");
+        assert!(store.set(shown, false.into()));
+        let mount = compiled
+            .mount(
+                "ReadOnly",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    extern_paths: &[shown],
+                    capture_properties: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ctrl = find_ctrl(&tree, mount.root());
+        assert!(mount.node_write_binding(ctrl, "open").is_none());
+        assert_eq!(
+            mount.active_property(&store, ctrl, "open"),
+            Some(&UiValue::Bool(true))
+        );
+    }
+
+    // 3. Two-way: both writeback and active property bind to `shown`.
+    {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let shown = store.path("shown");
+        assert!(store.set(shown, false.into()));
+        let mut mount = compiled
+            .mount(
+                "Controlled",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    extern_paths: &[shown],
+                    capture_properties: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ctrl = find_ctrl(&tree, mount.root());
+        assert_eq!(mount.node_write_binding(ctrl, "open").unwrap().path, shown);
+        assert_eq!(
+            mount.active_property(&store, ctrl, "open"),
+            Some(&UiValue::Bool(false))
+        );
+        assert!(store.set(shown, true.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            mount.active_property(&store, ctrl, "open"),
+            Some(&UiValue::Bool(true))
+        );
+    }
+}
