@@ -2,26 +2,10 @@
 
 extern receiver_band: String = "receiver.band"
 export context cabinet_band: String
-export template RecordCabinet {
-    param caption: String = "Signal log"
+
+export component RecordCabinet(caption: String = "Signal log") {
     provide cabinet_band <=> receiver_band
-    box &cabinet {
-        width: 320px
-        height: 260px
-        padding: 16px
-        gap: 8px
-        flex-direction: "column"
-        bg: #202a37
-        text &ledger_title {
-            key: "ledger_title"
-            value: caption
-            height: 24px
-        }
-        text &ledger_hint {
-            key: "ledger_hint"
-            value: "Archived receiver results"
-            height: 20px
-        }
-        slot instruments(label_ref: &ledger_title, hint_ref: &ledger_hint)
+    col &cabinet(w: 320px, h: 260px, pad: 16px, gap: 8px, bg: #202a37) {
+        slot instruments(title: caption, hint: "Archived receiver results")
     }
 }

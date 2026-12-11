@@ -16,7 +16,7 @@ pub(super) fn format(
     input_roles: &[(smol_str::SmolStr, fret_core::SeatId)],
     presentation_seat: fret_core::SeatId,
     request: LocaleRequest<'_>,
-    writer: &mut TextScratch<'_>,
+    writer: &mut TextScratch<'_, '_>,
 ) -> Option<Localized> {
     let locale = store.catalog_locale();
     if request.key == u16::MAX {
@@ -103,7 +103,7 @@ fn pattern(
     bundle: &FretBundle,
     current: Pattern<'_>,
     request: LocaleRequest<'_>,
-    writer: &mut TextScratch<'_>,
+    writer: &mut TextScratch<'_, '_>,
     depth: u8,
 ) -> Option<()> {
     if depth > 16 {
@@ -168,7 +168,7 @@ fn read_pattern<'a>(reader: &mut Reader<'a>) -> Option<&'a [u8]> {
     Some(reader.take(len, 1).ok()?.0)
 }
 
-fn write_value(value: ValueRef<'_>, writer: &mut TextScratch<'_>) -> Option<()> {
+fn write_value(value: ValueRef<'_>, writer: &mut TextScratch<'_, '_>) -> Option<()> {
     if let Some(text) = value.as_text() {
         return writer.push_text(text).ok();
     }
@@ -190,7 +190,7 @@ fn choose<'a>(
     select: SafeBytes<'_>,
     value: ValueRef<'_>,
     locale: &str,
-    writer: &TextScratch<'_>,
+    writer: &TextScratch<'_, '_>,
 ) -> Option<&'a [u8]> {
     let number = value
         .as_f64()

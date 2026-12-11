@@ -1,31 +1,16 @@
 @fret(1)
 
-style (&keyed) {
-    opacity: 0.8
+skin KeyedSkin { opacity: 0.8 }
+component Child(...root: Props<Paint>) {
+    box &keyed(skin: KeyedSkin(), ...root) as export part endpoint: Skin<Paint>
 }
-export style (Wrapper::part(exposed)) {
-    bg: #123456
+component Wrapper(...root: Props<Paint>) {
+    Child(...root) { export part exposed = endpoint: Skin<Paint> }
 }
-export style (.forwarded-key) {
-    width: 32px
-}
-template Child {
-    forward root: Props<Paint>
-    box &keyed @class(active, false) ...root export @part(endpoint) {
-        key: "keyed"
+component Unkeyed(...root: Props<Layout>) { box &forwarded(...root) }
+export component Main() {
+    row {
+        Wrapper() { override part exposed { bg: #123456 } }
+        Unkeyed(w: 32px)
     }
-}
-template Wrapper {
-    forward root: Props<Paint>
-    if (true) {
-        Child ...root export @part(exposed = endpoint)
-    }
-}
-template Unkeyed {
-    forward root: Props<Layout>
-    box ...root
-}
-template Main {
-    Wrapper &outer { root { class: "caller active" } }
-    Unkeyed { root { class: "forwarded-key" } }
 }

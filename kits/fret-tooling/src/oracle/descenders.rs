@@ -142,6 +142,10 @@ pub(super) struct DrawCursor {
 }
 
 impl DrawCursor {
+    pub(super) fn index(&self) -> usize {
+        self.command - 1
+    }
+
     // Core supplies the owner and glyph slice. Walk the same command stream to associate
     // the active clip scopes and distinguish the real glyph pass from its shadow.
     pub(super) fn advance(&mut self, draw: &DrawList, run: &TextGlyphRun<'_>) -> bool {

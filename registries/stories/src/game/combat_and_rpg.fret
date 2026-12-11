@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "game.combat-and-rpg", "title": "Combat and RPG overlays", "symbols": ["CastBar", "AuraStrip", "PromptLegend", "StatDiffCard", "TurnTimeline", "PartyFrame", "SubtitleOverlay", "PerfOverlay", "ToastQueue"], "viewport": [912, 860]}
+// fret-story {"schema": 1, "title": "Combat and RPG overlays", "symbols": ["CastBar", "AuraStrip", "PromptLegend", "StatDiffCard", "TurnTimeline", "PartyFrame", "SubtitleOverlay", "PerfOverlay", "ToastQueue"], "viewport": [912, 860]}
 @fret(1)
 @story("game.combat-and-rpg")
 

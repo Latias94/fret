@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.controls", "title": "App input and choice controls", "symbols": ["Input", "InputGroup", "Autocomplete", "CheckboxGroup", "RangeSlider", "Stepper", "Toggle", "ToggleGroup", "ButtonGroup", "Button"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "title": "App input and choice controls", "symbols": ["Input", "InputGroup", "Autocomplete", "CheckboxGroup", "RangeSlider", "Stepper", "Toggle", "ToggleGroup", "ButtonGroup", "Button"], "viewport": [720, 760]}
 @fret(1)
 @story("app.controls")
 

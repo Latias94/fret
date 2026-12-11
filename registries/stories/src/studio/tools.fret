@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.tools", "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 800]}
+// fret-story {"schema": 1, "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 800]}
 @fret(1)
 @story("studio.tools")
 

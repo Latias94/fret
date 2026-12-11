@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "game.pause-menu", "title": "Pause inside a play-in-editor pane", "symbols": ["PauseMenuShell"], "viewport": [960, 360]}
+// fret-story {"schema": 1, "title": "Pause inside a play-in-editor pane", "symbols": ["PauseMenuShell"], "viewport": [960, 360]}
 @fret(1)
 @story("game.pause-menu")
 

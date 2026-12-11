@@ -1,0 +1,7 @@
+[package]
+name = "@kit/assets"
+version = "1.0.0"
+role = "library"
+
+[exports]
+"./hud" = "src/hud.fret"

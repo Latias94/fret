@@ -1,0 +1,10 @@
+@fret(1)
+
+action overlay_activate() = "overlay.activate"
+
+export component Icon() {
+    row(a11y_label: "Override", role: .button) {
+        on press => emit overlay_activate()
+        text("Override", selectable: false)
+    }
+}

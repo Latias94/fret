@@ -1,0 +1,8 @@
+[package]
+name = "bindgen_fixture"
+version = "1.0.0"
+role = "app"
+entry = "src/main.fret"
+
+[dependencies]
+"@kit/assets" = { path = "../package" }

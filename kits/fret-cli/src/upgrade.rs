@@ -1,3 +1,4 @@
+pub(crate) mod native;
 mod receipt;
 
 use std::{
@@ -5,17 +6,18 @@ use std::{
     env,
     ffi::OsString,
     io::{self, Write as _},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use fret_tooling::{
     registry_lock::read_package_mappings,
-    sha256, standard_tags,
+    sha256,
     upgrade::{
-        self, FileDrift, FileUpgrade, InputSide, NativeUpgradeFs, ProjectionSnapshot,
-        ProjectionSource, UpgradeConflict, UpgradeFs, UpgradeState,
+        self, FileDrift, FileUpgrade, InputSide, ProjectionSnapshot, ProjectionSource,
+        UpgradeConflict, UpgradeFs, UpgradeState,
     },
 };
+use native::NativeUpgradeFs;
 use serde::Serialize;
 
 use crate::{
@@ -26,10 +28,10 @@ use crate::{
 };
 
 pub(super) const DIFF_USAGE: &str =
-    "Usage: fret diff <imported-recipe> [--from <source>] [--root <dir>] [--format human|json]
+    "Usage: fret diff <imported-recipe> [--from <source>] [--root <dir>] [--catalog <path>] [--format human|json]
 Omit --from to compare local files against the pinned registry projection.";
 pub(super) const USAGE: &str = "Usage: fret upgrade <imported-recipe> [--plan|--apply|--rollback] \
-[--from <source>] [--root <dir>] [--format human|json]
+[--from <source>] [--root <dir>] [--catalog <path>] [--format human|json]
 Plan is the default. Rollback restores the last applied upgrade if its published state is unchanged.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,6 +59,7 @@ struct Options {
     action: Action,
     recipe: String,
     root: PathBuf,
+    catalog: Option<PathBuf>,
     from: Option<String>,
     json: bool,
 }
@@ -97,6 +100,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
     let mut action = None;
     let mut from = None;
     let mut root = None;
+    let mut catalog = None;
     let mut json = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -114,6 +118,11 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
             }
             Some("--from") => set_once(&mut from, utf8(next(&mut args, &arg)?)?, "--from")?,
             Some("--root") => set_once(&mut root, PathBuf::from(next(&mut args, &arg)?), "--root")?,
+            Some("--catalog") => set_once(
+                &mut catalog,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--catalog",
+            )?,
             Some("--format") => {
                 let value = next(&mut args, &arg)?;
                 let selected = match value.to_str() {
@@ -137,6 +146,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
         action,
         recipe: recipe.ok_or(usage)?,
         root: root.map_or_else(env::current_dir, Ok)?,
+        catalog,
         from,
         json: json.unwrap_or_default(),
     };
@@ -170,6 +180,9 @@ fn dispatch(mut args: impl Iterator<Item = OsString>, diff: bool) -> CliResult<b
 
 fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
     let root = PinnedDirectory::new(&options.root)?;
+    if matches!(options.action, Action::Apply | Action::Rollback) {
+        crate::transaction::recover(&root)?;
+    }
     let registry = InstalledRegistry::read(&root)?;
     let package = registry.package(&options.recipe)?;
     let (current, snapshot) = registry.read_import(&root, package)?;
@@ -183,7 +196,7 @@ fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
 
     let mut disk = NativeUpgradeFs::new(root.path(), package)?;
     if options.action == Action::Rollback {
-        let receipt = receipt::Location::new(&root, package)?.read()?;
+        let receipt = receipt::Location::new(&root, package, &current.lock)?.read(&current)?;
         root.verify()?;
         upgrade::rollback(&mut disk, &receipt)?;
         root.verify()?;
@@ -196,9 +209,17 @@ fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
         });
     }
 
-    let (source, files, builtin) = registry.upstream(&root, package, options.from.as_deref())?;
-    let plan = upgrade::plan(&current, &source, &files)?;
-    report.upstream = Some(source);
+    let project_sources = Sources {
+        pinned_root: Some(root.clone()),
+        catalog: options.catalog.clone(),
+        ..Sources::default()
+    };
+    let target = PathBuf::from(format!("{package}/fret.toml"));
+    let (project, _) = project_sources.resolve(&target)?;
+    let catalog = project.catalog();
+    let (source, files) = registry.upstream(&root, package, options.from.as_deref(), catalog)?;
+    let mut plan = upgrade::plan(&current, &source, &files)?;
+    report.upstream = Some(source.clone());
     report.candidate_directory = read_package_mappings(&plan.candidate().lock)?.remove(package);
     if options.action == Action::Diff && plan.is_empty() {
         return local_diff(&current, &snapshot, report);
@@ -219,41 +240,96 @@ fn execute(options: &Options, report: &mut Report) -> CliResult<Status> {
         return Ok(Status::NoOp);
     }
     InstalledRegistry::validate_candidate(&plan.candidate().lock)?;
+    let candidate_digest =
+        |staged: &upgrade::FileTree, validate| -> Result<String, upgrade::UpgradeError> {
+            let validation_error =
+                |error: Box<dyn std::error::Error>| upgrade::UpgradeError::Validation {
+                    path: source.entry.clone(),
+                    message: error.to_string(),
+                };
+            let (fresh, _) = project_sources.resolve(&target).map_err(validation_error)?;
+            let packages = crate::add::package_roots(&root).map_err(validation_error)?;
+            let compiled = crate::files::installed::compile(
+                package,
+                packages
+                    .iter()
+                    .map(|(name, directory)| (name.as_str(), directory)),
+                Some(staged),
+            );
+            let candidate_catalog = if options.catalog.is_none() {
+                fret_tooling::catalog::ProjectCatalog::load(
+                    Some(std::path::Path::new("fret.toml")),
+                    None,
+                    |path| {
+                        let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                        let bytes = staged.get(name).ok_or(io::ErrorKind::NotFound)?;
+                        String::from_utf8(bytes.clone()).map_err(io::Error::other)
+                    },
+                )
+                .map_err(|error| validation_error(error.into()))?
+            } else {
+                fresh.catalog().clone()
+            };
+            let digest = compiled
+                .as_ref()
+                .map_or_else(String::new, |project| project.input_digest());
+            if validate {
+                let roots = fret_data::asset::PackageRoots::new();
+                if let Some(compiled) = &compiled
+                    && let Some(error) =
+                        crate::check::project_diagnostics(compiled, &roots, &candidate_catalog)
+                            .into_iter()
+                            .find(|item| item.severity == fret_tooling::Severity::Error)
+                {
+                    return Err(upgrade::UpgradeError::Validation {
+                        path: error.uri.clone(),
+                        message: error.compact(),
+                    });
+                }
+                upgrade::validate_compilation(&source, compiled)?;
+            }
+            Ok(sha256(
+                format!(
+                    "{}{digest}{}",
+                    fresh.resolution_digest(),
+                    candidate_catalog.digest().unwrap_or_default()
+                )
+                .as_bytes(),
+            ))
+        };
+    if options.action != Action::Diff {
+        plan.pin_inputs(candidate_digest(
+            &plan.candidate().files,
+            options.action == Action::Apply,
+        )?);
+    }
     match options.action {
         Action::Diff => Ok(Status::Different),
         Action::Plan => Ok(Status::Planned),
         Action::Apply => {
-            let sources = Sources {
-                pinned_root: Some(root.clone()),
-                builtin,
-                ..Sources::default()
-            };
-            let input = format!("{package}/{}", snapshot.source.entry);
-            let (files, _) = sources.resolve(Path::new(&input))?;
-            let mut fallback = files.into_provider()?;
-            let location = receipt::Location::new(&root, package)?;
-            let pending = location.stage()?;
-            root.verify()?;
-            let Some(undo) =
-                upgrade::apply_checked(&mut disk, &plan, Some(&mut *fallback), &standard_tags())?
+            let location = receipt::Location::new(&root, package, &plan.candidate().lock)?;
+            let candidate = &plan;
+            let mut disk = NativeUpgradeFs::new(root.path(), package)?;
+            disk.before_activate(|| {
+                location
+                    .save(location.stage().map_err(upgrade_io)?, &candidate.receipt()?)
+                    .map_err(upgrade_io)?;
+                candidate.verify_inputs(&candidate_digest(&candidate.candidate().files, true)?)
+            });
+            let Some(_) = upgrade::apply_checked(&mut disk, &plan, |_, staged| {
+                plan.verify_inputs(&candidate_digest(staged, true)?)
+            })?
             else {
                 return Ok(Status::NoOp);
             };
-            if let Err(error) = location.save(pending, &undo) {
-                let restored = root
-                    .verify()
-                    .map_err(Into::into)
-                    .and_then(|()| upgrade::rollback(&mut disk, &undo));
-                return Err(match restored {
-                    Ok(()) => format!("could not save the upgrade receipt and restored the previous install: {error}"),
-                    Err(rollback) => format!("could not save the upgrade receipt: {error}. Automatic rollback failed: {rollback}"),
-                }
-                .into());
-            }
             Ok(Status::Applied)
         }
         Action::Rollback => unreachable!(),
     }
+}
+
+fn upgrade_io(error: Box<dyn std::error::Error>) -> upgrade::UpgradeError {
+    io::Error::other(error.to_string()).into()
 }
 
 fn local_diff(

@@ -81,19 +81,22 @@ pub(in crate::preview) struct NameBindings<'a> {
 }
 
 impl NameBindings<'_> {
-    fn missing_for(&self, id: NodeId, role: Role) -> Option<&str> {
+    fn missing_for(&self, tree: &UiTree, id: NodeId, role: Role) -> Option<&str> {
         if self.missing.is_empty() {
             return None;
         }
         let properties: &[_] = if role == Role::Label {
-            &["aria-label", "value"]
+            &["a11y_label", "aria_label", "text", "value", "content"]
         } else {
-            &["aria-label", "label"]
+            &["a11y_label", "aria_label", "label"]
         };
-        let mut pending: Vec<_> = properties
-            .iter()
-            .filter_map(|prop| self.mounted.read_binding(id, prop))
-            .flat_map(|binding| binding.dependencies())
+        let mut pending: Vec<_> = self
+            .mounted
+            .style_trace(tree, self.store, id)
+            .into_iter()
+            .flatten()
+            .filter(|(property, ..)| properties.contains(property))
+            .flat_map(|(_, _, _, paths)| paths)
             .collect();
         let mut seen = HashSet::new();
         while let Some(path) = pending.pop() {
@@ -172,7 +175,7 @@ pub(in crate::preview) fn collect_accessibility(
                     && let Some(source) = retained_node(source)
                     && !tree.semantic_flags(source).contains(SemanticsFlags::SECRET)
                 {
-                    missing = bindings.missing_for(source, role);
+                    missing = bindings.missing_for(tree, source, role);
                 }
             })
         };

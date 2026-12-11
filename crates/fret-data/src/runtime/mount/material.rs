@@ -59,6 +59,10 @@ impl BundleMaterialBinding {
         &self.layout
     }
 
+    pub(super) fn path(&self) -> PathId {
+        self.path
+    }
+
     pub(super) fn check_source(&self, store: &DataStore) -> Result<(), BundleError> {
         if self.name.is_empty()
             || store.origin(self.path) != Some(PathOrigin::Host)

@@ -3,12 +3,17 @@
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 use fret_data::{
-    BlueprintError, BlueprintNode, SourceSpan,
-    asset::AssetUri,
+    BlueprintError, SourceSpan,
+    asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, Visibility},
     blueprint::{StoryIdError, parse_story_id},
-    parse_blueprint,
+};
+use fret_syntax::{
+    SyntaxNode,
+    ast::{self, AstNode},
 };
 use serde_json::Value;
+
+use crate::project_docs::{name, visibility};
 
 #[path = "stories/fixtures.rs"]
 mod fixtures;
@@ -18,7 +23,38 @@ mod snippets;
 pub use fixtures::{StoryFixture, StoryMotion};
 
 pub const STORY_ENTRY: &str = "Story";
+pub const STORY_PACKAGE: &str = "@fret_ui/stories";
 const HEADER: &str = "// fret-story ";
+
+/// Resolves embedded stories from the package's source paths in the asset manifest.
+pub fn embedded_story_sources<'a>(
+    provider: &mut dyn AssetProvider,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Vec<(AssetUri, &'static str)> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let uri = provider.package_roots().resolve(path).ok()?;
+            let relative = uri.rel_path().strip_prefix("src/")?;
+            let name = relative.rsplit('/').next()?;
+            if uri.package_id() != Some(STORY_PACKAGE)
+                || !name.ends_with(".fret")
+                || name.starts_with('_')
+                || name == "index.fret"
+            {
+                return None;
+            }
+            let AssetStatus::Ready {
+                bytes: AssetBytes::Static(bytes),
+                ..
+            } = provider.fetch(path)
+            else {
+                return None;
+            };
+            Some((uri, std::str::from_utf8(bytes).ok()?))
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoryHeader {
@@ -39,18 +75,10 @@ pub enum StoryError {
     UnknownFixture(String),
     MissingDirective,
     DuplicateDirective,
-    ConflictingId {
-        directive: String,
-        legacy: String,
-        span: SourceSpan,
-    },
     Source(BlueprintError),
     MissingEntry,
     DuplicateEntry,
-    DuplicateId {
-        id: String,
-        first: AssetUri,
-    },
+    DuplicateId { id: String, first: AssetUri },
 }
 
 impl fmt::Display for StoryError {
@@ -69,15 +97,9 @@ impl fmt::Display for StoryError {
                 write!(formatter, "expected a module `@story(\"id\")` directive")
             }
             Self::DuplicateDirective => write!(formatter, "multiple module `@story` directives"),
-            Self::ConflictingId {
-                directive, legacy, ..
-            } => write!(
-                formatter,
-                "`@story` id `{directive}` conflicts with legacy story header id `{legacy}`"
-            ),
             Self::Source(error) => error.fmt(formatter),
-            Self::MissingEntry => write!(formatter, "missing `export template {STORY_ENTRY}`"),
-            Self::DuplicateEntry => write!(formatter, "multiple templates named `{STORY_ENTRY}`"),
+            Self::MissingEntry => write!(formatter, "missing `export component {STORY_ENTRY}()`"),
+            Self::DuplicateEntry => write!(formatter, "multiple components named `{STORY_ENTRY}`"),
             Self::DuplicateId { id, first } => write!(
                 formatter,
                 "duplicate story id `{id}` (first defined in {first})"
@@ -112,7 +134,6 @@ pub fn parse_story_header(source: &str) -> Result<StoryHeader, StoryError> {
 }
 
 struct StoryMetadata {
-    legacy_id: Option<String>,
     title: String,
     symbols: Vec<String>,
     viewport: [u32; 2],
@@ -162,7 +183,6 @@ impl StoryMetadata {
             })
             .transpose()?;
         Ok(Self {
-            legacy_id: header.get("id").map(|_| string("id")).transpose()?,
             title: string("title")?,
             symbols,
             viewport,
@@ -171,21 +191,12 @@ impl StoryMetadata {
     }
 
     fn with_identity(self, source: &str) -> Result<StoryHeader, StoryError> {
-        let (id, span) = parse_story_id(source)
+        let (id, _) = parse_story_id(source)
             .map_err(|error| match error {
                 StoryIdError::Duplicate => StoryError::DuplicateDirective,
                 _ => StoryError::InvalidField("@story"),
             })?
             .ok_or(StoryError::MissingDirective)?;
-        if let Some(legacy) = self.legacy_id
-            && id != legacy
-        {
-            return Err(StoryError::ConflictingId {
-                directive: id,
-                legacy,
-                span,
-            });
-        }
         Ok(StoryHeader {
             id,
             title: self.title,
@@ -205,10 +216,10 @@ pub struct Story<'source> {
     usages: BTreeMap<String, Range<usize>>,
 }
 
-/// The exact template text and its byte range in the original source asset.
+/// The exact component text and its byte range in the original source asset.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StorySnippet<'source> {
-    pub uri: &'source AssetUri,
+    pub uri: AssetUri,
     pub span: Range<usize>,
     pub text: &'source str,
 }
@@ -221,12 +232,12 @@ impl Story<'_> {
     /// Finds a symbol use reachable within the standalone story source.
     pub fn snippet_for_symbol(&self, symbol: &str) -> Option<&str> {
         let candidate = self.catalog_symbol(symbol)?;
-        let (_, local) = symbol_parts(candidate);
+        let (namespace, local) = symbol_parts(candidate);
         let range = self.usages.iter().find_map(|(usage, range)| {
-            let (_, name) = symbol_parts(usage);
-            normalized_symbol(name)
-                .eq(normalized_symbol(local))
-                .then_some(range)
+            let (qualifier, name) = symbol_parts(usage);
+            (namespace.is_none_or(|namespace| qualifier == Some(namespace))
+                && normalized_symbol(name).eq(normalized_symbol(local)))
+            .then_some(range)
         })?;
         Some(&self.source[range.clone()])
     }
@@ -326,7 +337,10 @@ fn catalog_symbol<'a>(uri: &AssetUri, symbols: &'a [String], symbol: &str) -> Op
 }
 
 fn story_namespace(uri: &AssetUri) -> Option<&str> {
-    uri.rel_path().split_once('/').map(|(prefix, _)| prefix)
+    uri.rel_path()
+        .strip_prefix("src/")?
+        .split_once('/')
+        .map(|(prefix, _)| prefix)
 }
 
 fn symbol_parts(symbol: &str) -> (Option<&str>, &str) {
@@ -347,27 +361,40 @@ fn parse_story<'source>(
     source: &'source str,
     header: StoryHeader,
 ) -> Result<Story<'source>, StoryError> {
-    let blueprint = parse_blueprint(source).map_err(StoryError::Source)?;
-    let mut entries = blueprint.declarations.iter().filter(|node| {
-        node.tag == "template"
-            && node.entries.first().and_then(|entry| entry.as_str()) == Some(STORY_ENTRY)
-    });
+    let parsed = fret_syntax::parse(source);
+    if let Some(diagnostic) = parsed.diagnostics().first() {
+        let start = diagnostic.range.start as usize;
+        let len = diagnostic.range.end as usize - start;
+        return Err(StoryError::Source(BlueprintError::new(
+            SourceSpan {
+                file_id: 0,
+                start,
+                len,
+            },
+            diagnostic.message.clone(),
+        )));
+    }
+    let module = ast::Module::cast(parsed.root()).ok_or(StoryError::MissingEntry)?;
+    let mut entries = module
+        .components()
+        .filter(|component| component.name().map(name).as_deref() == Some(STORY_ENTRY));
     let entry = entries.next().ok_or(StoryError::MissingEntry)?;
     if entries.next().is_some() {
         return Err(StoryError::DuplicateEntry);
     }
-    if !entry.exported {
+    if visibility(entry.syntax()) != Visibility::Public {
         return Err(StoryError::MissingEntry);
     }
     Ok(Story {
         uri: uri.clone(),
         header,
         source,
-        entry: node_range(entry),
-        usages: snippets::local_usages(&blueprint, entry),
+        entry: node_range(entry.syntax()),
+        usages: snippets::local_usages(&module, entry),
     })
 }
 
-fn node_range(node: &BlueprintNode) -> Range<usize> {
-    node.span.start..node.span.start + node.span.len
+fn node_range(node: &SyntaxNode) -> Range<usize> {
+    let range = node.range();
+    range.start as usize..range.end as usize
 }

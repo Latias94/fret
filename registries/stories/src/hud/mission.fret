@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "hud.mission", "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel", "HoldAction", "InventoryTransfer", "KeybindCapture", "TypewriterDialog"], "viewport": [720, 920]}
+// fret-story {"schema": 1, "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel", "HoldAction", "InventoryTransfer", "KeybindCapture", "TypewriterDialog"], "viewport": [720, 920]}
 @fret(1)
 @story("hud.mission")
 

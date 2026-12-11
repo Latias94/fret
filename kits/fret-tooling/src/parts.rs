@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
 use fret_data::schema::{DescriptorCatalog, PartDescriptor, Placement, TagDescriptor};
-use fret_syntax::{SyntaxKind as K, SyntaxNode};
+use fret_syntax::{
+    SyntaxKind as K, SyntaxNode,
+    ast::{self, AstNode},
+};
 
 use super::catalog::{TagScope, canonical_descriptor_property};
-use super::semantic::index::{child, key, name, trimmed};
+use super::docs::source_key;
+use super::project_docs::{key_text, name};
 
 pub(crate) fn is_implicit_root_part(part: &PartDescriptor) -> bool {
     part.placement == Placement::Root && part.id == "root" && part.key.is_none()
@@ -22,9 +26,12 @@ pub(super) fn part_control<'a>(
     scope: &TagScope,
 ) -> Option<(SyntaxNode, &'a TagDescriptor)> {
     std::iter::successors(Some(node), |node| node.parent())
+        // The recipient owns parts projected through its slots. An enclosing
+        // controller in the caller cannot validate their names or cardinality.
+        .take_while(|node| node.kind() != K::FillSlot)
         .filter(|node| node.kind() == K::Node)
         .find_map(|candidate| {
-            let tag = scope.resolve(catalog, &name(candidate)?).ok()??;
+            let tag = scope.resolve(catalog, &control_name(candidate)?).ok()??;
             let owns = if candidate.range() == node.range() {
                 tag.parts.iter().any(|part| !is_implicit_root_part(part))
             } else {
@@ -34,13 +41,73 @@ pub(super) fn part_control<'a>(
         })
 }
 
+pub(super) fn control_name(node: &SyntaxNode) -> Option<String> {
+    if let Some(component) = node
+        .parent()
+        .filter(|parent| parent.kind() == K::ComponentBody)
+        && let Some(component) = component.parent().cloned().and_then(ast::Component::cast)
+        && let Some(controller) = component.wraps().and_then(|wraps| wraps.controller())
+    {
+        return Some(name(controller));
+    }
+    node_name(node)
+}
+
+pub(super) fn missing_part_key(
+    part: &ast::PartSpec,
+    catalog: &DescriptorCatalog,
+    scope: &TagScope,
+) -> Option<(String, String)> {
+    if part.is_exported() || part.inner_part().is_some() {
+        return None;
+    }
+    let node = part.syntax().parent()?;
+    let surface = scope.resolve(catalog, &node_name(node)?).ok()??;
+    if surface.package != "fret-data" {
+        return None;
+    }
+    let (owner, control) = part_control(node, catalog, scope)?;
+    if std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .take_while(|ancestor| ancestor.range() != owner.range())
+        .any(|ancestor| {
+            ancestor.kind() == K::Slot
+                || ast::ForNode::cast(ancestor.clone())
+                    .and_then(|loop_node| loop_node.source()?.virtualization())
+                    .is_some()
+        })
+    {
+        return None;
+    }
+    let part = part.name().map(key_text)?;
+    let key = control
+        .parts
+        .iter()
+        .find(|descriptor| source_key(&descriptor.id) == part)?
+        .key
+        .as_deref()?;
+    let supplied = ast::child::<ast::Actuals>(node).is_some_and(|actuals| {
+        actuals
+            .syntax()
+            .children()
+            .any(|child| child.kind() == K::RootSpread)
+            || actuals
+                .arguments()
+                .filter_map(|argument| argument.key())
+                .any(|name| {
+                    let name = key_text(name);
+                    name == "key" || source_key(key) == name
+                })
+    });
+    (!supplied).then(|| (part, source_key(key)))
+}
+
 pub(super) fn validate_control_parts(
     control: &SyntaxNode,
     tag: &TagDescriptor,
     catalog: &DescriptorCatalog,
     scope: &TagScope,
 ) -> Result<(), String> {
-    let mut counts = BTreeMap::<String, usize>::new();
+    let mut counts = BTreeMap::<&str, usize>::new();
     for node in control.descendants().filter(|node| node.kind() == K::Node) {
         if node.range() != control.range()
             && part_control(&node, catalog, scope)
@@ -59,7 +126,7 @@ pub(super) fn validate_control_parts(
         let part = tag
             .parts
             .iter()
-            .find(|part| part.id == part_id)
+            .find(|part| source_key(&part.id) == part_id)
             .ok_or_else(|| format!("unknown part `{part_id}`"))?;
         let is_root = node.range() == control.range();
         let mut ancestors = std::iter::successors(node.parent(), |parent| parent.parent())
@@ -71,7 +138,9 @@ pub(super) fn validate_control_parts(
         let is_parent = |node: &SyntaxNode| {
             let expected = part.parent.as_deref().unwrap_or("root");
             (expected == "root" && node.range() == control.range())
-                || node_parts(node).flatten().any(|id| id == expected)
+                || node_parts(node)
+                    .flatten()
+                    .any(|id| id == source_key(expected))
         };
         let placed = match part.placement {
             Placement::Root => is_root,
@@ -88,15 +157,20 @@ pub(super) fn validate_control_parts(
             return Err(format!("invalid placement for part `{part_id}`"));
         }
         if let Some(part_key) = &part.key {
-            let owner = name(&node).and_then(|name| scope.resolve(catalog, &name).ok().flatten());
-            let key = owner.and_then(|owner| canonical_descriptor_property(owner, part_key));
+            let owner =
+                node_name(&node).and_then(|name| scope.resolve(catalog, &name).ok().flatten());
+            let key = owner.and_then(|owner| {
+                canonical_descriptor_property(owner, part_key)
+                    .or_else(|| canonical_descriptor_property(owner, &source_key(part_key)))
+            });
             let has_key = key.is_some_and(|key| {
-                node.children()
-                    .filter(|item| item.kind() == K::Property)
-                    .filter_map(|item| child(&item, K::SurfaceKey))
+                ast::child::<ast::Actuals>(&node)
+                    .iter()
+                    .flat_map(|actuals| actuals.arguments())
+                    .filter_map(|actual| actual.key().map(key_text))
                     .any(|item| {
-                        let spelling = trimmed(&item).0;
-                        spelling == key.key || key.aliases.iter().any(|alias| alias == spelling)
+                        item == source_key(&key.key)
+                            || key.aliases.iter().any(|alias| source_key(alias) == item)
                     })
             });
             if !has_key {
@@ -105,7 +179,7 @@ pub(super) fn validate_control_parts(
                 ));
             }
         }
-        *counts.entry(part_id).or_default() += 1;
+        *counts.entry(&part.id).or_default() += 1;
     }
     let count = |id: &str| counts.get(id).copied().unwrap_or(0);
     for part in &tag.parts {
@@ -131,14 +205,10 @@ pub(super) fn validate_control_parts(
     Ok(())
 }
 
+fn node_name(node: &SyntaxNode) -> Option<String> {
+    Some(name(ast::child(node)?))
+}
+
 fn node_parts(node: &SyntaxNode) -> impl Iterator<Item = Option<String>> + '_ {
-    node.children()
-        .filter(|child| child.kind() == K::DirectiveAttachment)
-        .filter_map(|attachment| {
-            (trimmed(&key(&attachment)?).0 == "part").then(|| {
-                child(&attachment, K::DirectivePayload)
-                    .and_then(|payload| key(&payload))
-                    .map(|key| trimmed(&key).0.to_owned())
-            })
-        })
+    ast::children::<ast::PartSpec>(node).map(|part| part.name().map(key_text))
 }

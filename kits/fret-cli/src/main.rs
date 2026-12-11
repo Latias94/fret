@@ -3,6 +3,7 @@
 mod add;
 mod ai;
 mod author;
+mod build;
 mod check;
 mod color;
 mod files;
@@ -28,19 +29,18 @@ use std::{
     process::ExitCode,
 };
 
-use fret_bindgen::{Options, RustEdition, generate_with_provider};
+use fret_bindgen::{Options, RustEdition, generate, generate_with_provider};
 use fret_cli::dtcg;
-use fret_tooling::standard_tags;
 
 use files::Sources;
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
 const BINDGEN_USAGE: &str = "<source.fret> [-o|--output|--out <bindings.rs>] [--root <dir>] \
-[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--module <identifier>] \
+[--package @org/pkg=<dir>]... [--builtin] [--catalog <path>] [--entry <component>] [--module <identifier>] \
 [--edition 2015|2018|2021|2024] [--path-type <path=RustType>] [--path-name <path=identifier>] [--action-name <action=identifier>]";
 const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
-[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--format human|compact|json] [--fix] [--deny-warnings] [--schema-json [out.json]] \
+[--package @org/pkg=<dir>]... [--builtin] [--catalog <path>] [--entry <component>] [--format human|compact|json] [--fix] [--deny-warnings] [--schema-json [out.json]] \
 [--sandbox [--max-nodes <N>] [--max-backdrop-blurs <M>]]";
 const TOKENS_USAGE: &str =
     "Usage: fret tokens dtcg-to-fret <input> [-o|--output|--out <output>] [--theme <name>]
@@ -56,6 +56,7 @@ fn main() -> ExitCode {
     let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("bindgen") => source_command(args, false),
         Some("check") => source_command(args, true),
+        Some("build") => build::run(args),
         Some("fmt") => author::fmt_run(args),
         Some("docs") => author::docs_run(args),
         Some("add") => add::run(args),
@@ -109,6 +110,7 @@ fn print_help() {
     println!("Usage: fret <command> ...\n\nUsage: fret bindgen {BINDGEN_USAGE}");
     for usage in [
         CHECK_USAGE,
+        build::USAGE,
         author::FMT_USAGE,
         author::DOCS_USAGE,
         preview::USAGE,
@@ -142,10 +144,7 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
     let mut input = None;
     let mut output = None;
     let mut sources = Sources::default();
-    let mut options = Options {
-        custom_tags: standard_tags(),
-        ..Options::default()
-    };
+    let mut options = Options::default();
     let mut check_options = check::Options::default();
     let mut edition = None;
     while let Some(arg) = args.next() {
@@ -160,7 +159,7 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
                 PathBuf::from(next(&mut args, &arg)?),
                 "--output",
             )?,
-            Some("--root" | "--package" | "--builtin") => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
             Some("--entry") => {
@@ -247,19 +246,28 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
             }
             check_options.schema_output = Some(Some(output));
         }
-        check::run(
-            &input,
-            &sources,
-            &options.custom_tags,
-            options.entry.as_deref(),
-            check_options,
-        )
+        check::run(&input, &sources, options.entry.as_deref(), check_options)
     } else {
         let (files, input) = sources.resolve(&input)?;
         let uri = files.project_uri(&input)?;
-        let mut provider = files.into_provider()?;
-        let generated = generate_with_provider(&mut *provider, &uri, &options)?
-            .ok_or("waiting for an imported asset")?;
+        options.custom_tags = files.catalog().tags().to_vec();
+        let generated = if let Some(project) = files.compile_entry(&uri)? {
+            let provider = files.provider()?;
+            let (blueprint, diagnostics) =
+                preview::project_blueprint(&*provider, &project, &uri, files.catalog());
+            let blueprint = blueprint.ok_or_else(|| {
+                diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+            generate(&blueprint, &options)?
+        } else {
+            let mut provider = files.into_provider()?;
+            generate_with_provider(&mut *provider, &uri, &options)?
+                .ok_or("waiting for an imported asset")?
+        };
         if let Some(path) = output {
             generated.write_if_changed(path)?;
         } else {
@@ -301,7 +309,7 @@ fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             )?,
             Some("--theme") => set_once(&mut theme, utf8(next(&mut args, &arg)?)?, "--theme")?,
             Some("--all-modes") if exporting => all_modes = true,
-            Some("--root" | "--package" | "--builtin") if exporting => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") if exporting => {
                 source_option(&mut sources, &arg, &mut args)?;
             }
             Some(flag) if flag.starts_with('-') => {
@@ -353,6 +361,11 @@ fn source_option(
             }
         }
         Some("--builtin") => sources.builtin = true,
+        Some("--catalog") => set_once(
+            &mut sources.catalog,
+            PathBuf::from(next(args, arg)?),
+            "--catalog",
+        )?,
         _ => unreachable!("source options are dispatched by the caller"),
     }
     Ok(())

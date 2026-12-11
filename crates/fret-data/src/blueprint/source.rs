@@ -23,6 +23,18 @@ impl SourceSnapshot {
         }
     }
 
+    #[cfg(feature = "source")]
+    pub(crate) fn for_package_path(path: &str, text: &str) -> Self {
+        let uri = AssetUri::new(path)
+            .ok()
+            .or_else(|| AssetUri::new(&format!("/{path}")).ok());
+        Self {
+            asset: uri.map(|uri| (uri, 0)),
+            bytes: AssetBytes::Shared(Arc::from(text.as_bytes())),
+            line_offsets: OnceLock::new(),
+        }
+    }
+
     /// Returns the asset URI if the source was loaded through a provider.
     pub fn uri(&self) -> Option<&AssetUri> {
         self.asset.as_ref().map(|(uri, _)| uri)

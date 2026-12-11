@@ -2,6 +2,6 @@
 /* 🦊 */ extern hp: Number = "player.hp"
 action cast() = "hud.cast"
 
-template Hud {
+export component Hud() {
     text(f"{hp:.0}")
 }

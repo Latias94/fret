@@ -143,7 +143,7 @@ impl Native {
     }
 }
 
-type ProbeSlot = (Option<usize>, u8, u16);
+pub(super) type ProbeSlot = (Option<usize>, u8, u16);
 pub(super) type ProbeValues = FxHashMap<ProbeSlot, UiValue>;
 
 #[derive(Default)]
@@ -343,6 +343,80 @@ enum Value {
     Live(LiveBinding),
     Actual(usize, Binding),
     Output,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ValueStep {
+    pub(super) target: ProbeSlot,
+    value: Value,
+}
+
+impl ValueStep {
+    pub(super) fn inputs(
+        self,
+        mount: &MountedBundle,
+    ) -> impl Iterator<Item = (Option<usize>, Option<usize>, u32)> {
+        let (frame, _, _) = self.target;
+        let read = self.read(mount);
+        let node = read.and_then(|read| match &read.output {
+            Output::Native(native) => Some(native.node),
+            Output::Component(_) => None,
+        });
+        let mut dags = SmallVec::<[_; 4]>::new();
+        if let Some(frame) = frame {
+            dags.extend(
+                self.value
+                    .dags(mount, frame, read)
+                    .into_iter()
+                    .map(|(source, dag)| {
+                        (
+                            Some(source),
+                            node.or(mount.instances[source].theme_parent),
+                            dag,
+                        )
+                    }),
+            );
+        } else if let Value::Live(LiveBinding::Value(binding)) = self.value {
+            dags.push((None, None, binding.dag));
+        }
+        dags.into_iter()
+    }
+
+    fn read(self, mount: &MountedBundle) -> Option<&Read> {
+        (matches!(self.value, Value::Output))
+            .then(|| mount.port_schedule.read(self.target.0?, self.target.2))
+            .flatten()
+    }
+
+    pub(super) fn output_slot(self, mount: &MountedBundle) -> Option<ProbeSlot> {
+        let (frame, opcode, slot) = Value::output_slot(self.read(mount))?;
+        Some((Some(frame), opcode, slot))
+    }
+
+    pub(super) fn native_path(self, mount: &MountedBundle) -> Option<PathId> {
+        match &self.read(mount)?.output {
+            Output::Native(native) => native.path(),
+            Output::Component(_) => None,
+        }
+    }
+
+    pub(super) fn refresh(self, mount: &mut MountedBundle, store: &DataStore, tree: &mut UiTree) {
+        let (frame, opcode, slot) = self.target;
+        match (frame, self.value) {
+            (Some(frame), Value::Live(binding)) => mount.evaluate_live(frame, binding, store, tree),
+            (Some(frame), value) => {
+                let next = mount.linked_parameter(value, self.read(mount), store, tree);
+                mount.instances[frame].parameters.insert(slot, next);
+            }
+            (None, Value::Live(LiveBinding::Value(binding))) => {
+                let input = style::Inputs::app(mount, store, None, None, Some(tree));
+                let next = style::owned(&mount.bundle, binding, &input, tree).unwrap_or_default();
+                mount.globals.insert(slot, next);
+            }
+            _ => return,
+        }
+        mount.refresh_event_value(frame, opcode, slot);
+    }
 }
 
 impl Value {
@@ -749,6 +823,55 @@ impl Schedule {
 }
 
 impl MountedBundle {
+    pub(super) fn value_steps(&self) -> Vec<ValueStep> {
+        let mut steps: Vec<_> = self
+            .rom
+            .globals
+            .iter()
+            .flat_map(|id| {
+                let owner = &self.rom.owners[id];
+                let declaration = &owner.records[0];
+                owner.refs(declaration).filter_map(move |binding| {
+                    (!matches!(declaration.tag, rom::EXTERN | rom::STATE)).then_some(ValueStep {
+                        target: (None, OP_LOAD_STATE, binding.slot?),
+                        value: Value::Live(LiveBinding::Value(binding)),
+                    })
+                })
+            })
+            .collect();
+        if self.port_schedule.is_empty() {
+            for (frame, instance) in self.instances.iter().enumerate() {
+                steps.extend(
+                    instance
+                        .actuals
+                        .iter()
+                        .map(|&(source, slot, binding)| ValueStep {
+                            target: (Some(frame), OP_LOAD_PARAM, slot),
+                            value: Value::Actual(source, binding),
+                        }),
+                );
+                steps.extend(instance.live_bindings.iter().filter_map(|&binding| {
+                    let (opcode, slot) = match binding {
+                        LiveBinding::Value(binding) => (OP_LOAD_STATE, binding.slot?),
+                        LiveBinding::Context { slot, .. } => (OP_LOAD_CONTEXT, slot),
+                    };
+                    Some(ValueStep {
+                        target: (Some(frame), opcode, slot),
+                        value: Value::Live(binding),
+                    })
+                }));
+            }
+        } else {
+            steps.extend(self.port_schedule.ordered.iter().map(
+                |&((frame, opcode, slot), value)| ValueStep {
+                    target: (Some(frame), opcode, slot),
+                    value,
+                },
+            ));
+        }
+        steps
+    }
+
     pub(super) fn absent_output(&self, instance: usize, slot: u16) -> Option<&UiValue> {
         static ABSENT: UiValue = UiValue::Null;
         let owner = self.rom.owners.get(&self.instances.get(instance)?.owner)?;

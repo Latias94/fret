@@ -10,11 +10,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const PACKAGE: &str = "@vendor/panel";
-const ENTRY: &str = "panel.fret";
+const ENTRY: &str = "src/panel.fret";
+const SOURCE_FILE: &str = "panel.fret";
 const ORIGINAL_DIRECTORY: &str = "vendor/vendor/panel";
 const REGISTRY: &str = "registry/fret-registry.json";
-const BASE: &str = "@fret(1)\n\nexport template Panel {\n    box &panel {\n        width: 80px\n        opacity: 0.5\n    }\n}\n";
-const LOCAL: &str = "@fret(1)\n\nexport template Panel {\n    col &frame {\n        // Keep the local layout note.\n        box &panel {\n            width: 110px\n            opacity: 0.5\n        }\n    }\n}\n";
+const BASE: &str =
+    "@fret(1)\n\nexport component Panel() {\n    row &panel(w: 80dp, opacity: 0.5)\n}\n";
+const LOCAL: &str = "@fret(1)\n\nexport component Panel() {\n    col &frame {\n        // Keep the local layout note.\n        row &panel(w: 110dp, opacity: 0.5)\n    }\n}\n";
 
 struct Fixture {
     root: TempDir,
@@ -30,10 +32,10 @@ impl Fixture {
     }
 
     fn revise(&self, version: &str, source: &str) {
-        fs::write(self.root.path().join("registry").join(ENTRY), source).unwrap();
+        fs::write(self.root.path().join("registry").join(SOURCE_FILE), source).unwrap();
         let manifest = json!({"schema_version": 1, "recipes": [{
             "id": PACKAGE, "version": version, "license": "MIT", "entry": ENTRY,
-            "files": [{"path": ENTRY, "uri": ENTRY, "sha256": sha256(source.as_bytes())}]
+            "files": [{"path": ENTRY, "uri": SOURCE_FILE, "sha256": sha256(source.as_bytes())}]
         }]});
         fs::write(self.root.path().join(REGISTRY), manifest.to_string()).unwrap();
     }
@@ -149,7 +151,13 @@ fn import_diff_plan_apply_and_rollback_keep_local_cst_changes() {
     assert_eq!(plan["before"]["version"], "1.0.0");
     assert_eq!(plan["upstream"]["version"], "2.0.0");
     assert_eq!(plan["conflicts"], json!([]));
-    assert_eq!(plan["files"][0]["upstream_changes"][0]["kind"], "edit");
+    let source = plan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == ENTRY)
+        .unwrap();
+    assert_eq!(source["upstream_changes"][0]["kind"], "edit");
     assert_eq!(fixture.image(), before);
 
     let applied = success_json(&fixture.command(&["upgrade", PACKAGE, "--apply", "--format=json"]));
@@ -197,8 +205,8 @@ fn import_diff_plan_apply_and_rollback_keep_local_cst_changes() {
 fn conflicting_upgrade_reports_both_edits_without_writing() {
     let fixture = Fixture::new();
     fixture.add();
-    fs::write(fixture.active_file(), BASE.replace("80px", "110px")).unwrap();
-    fixture.revise("2.0.0", &BASE.replace("80px", "120px"));
+    fs::write(fixture.active_file(), BASE.replace("80dp", "110dp")).unwrap();
+    fixture.revise("2.0.0", &BASE.replace("80dp", "120dp"));
     let before = fixture.image();
     for args in [
         &["diff", PACKAGE, "--from", "registry", "--format=json"][..],
@@ -217,7 +225,7 @@ fn conflicting_upgrade_reports_both_edits_without_writing() {
                 .iter()
                 .any(|part| part == "&panel")
         );
-        for (side, width) in [("base", "80px"), ("local", "110px"), ("upstream", "120px")] {
+        for (side, width) in [("base", "80dp"), ("local", "110dp"), ("upstream", "120dp")] {
             assert!(conflict[side].as_str().unwrap().contains(width));
         }
         assert_eq!(fixture.image(), before);
@@ -228,7 +236,7 @@ fn conflicting_upgrade_reports_both_edits_without_writing() {
 fn invalid_staged_merge_leaves_the_active_package_and_store_unchanged() {
     let fixture = Fixture::new();
     fixture.add();
-    fs::write(fixture.active_file(), BASE.replace("80px", "true")).unwrap();
+    fs::write(fixture.active_file(), BASE.replace("80dp", "true")).unwrap();
     fixture.revise("2.0.0", &BASE.replace("0.5", "0.8"));
     let before = fixture.image();
     let plan = success_json(&fixture.command(&["upgrade", PACKAGE, "--plan", "--format=json"]));
@@ -255,7 +263,7 @@ fn unrelated_builtin_import_preserves_the_active_projection_and_blocks_stale_rol
     fixture.revise("2.0.0", &BASE.replace("0.5", "0.8"));
     success_json(&fixture.command(&["upgrade", PACKAGE, "--apply", "--format=json"]));
     let upgraded: Value = serde_json::from_slice(&fixture.lock()).unwrap();
-    let icons = "@fret-ui/icons";
+    let icons = "@fret_ui/icons";
     success_json(&fixture.command(&["add", icons, "--mode", "import"]));
     let lock: Value = serde_json::from_slice(&fixture.lock()).unwrap();
     assert_eq!(lock["packages"][PACKAGE], upgraded["packages"][PACKAGE]);
@@ -336,7 +344,7 @@ fn external_registry_revisions_require_explicit_verified_sources() {
         false,
     );
     assert!(missing["error"].as_str().unwrap().contains("pass --from"));
-    fs::write(registry.join(ENTRY), BASE.replace("0.5", "0.8")).unwrap();
+    fs::write(registry.join(SOURCE_FILE), BASE.replace("0.5", "0.8")).unwrap();
     let corrupt = output_json(
         &fixture.command(&[
             "upgrade",
@@ -359,28 +367,28 @@ fn upgrade_compiles_against_the_locked_generation_of_each_dependency() {
     let revise = |version: &str, width: &str| {
         let panel = format!(
             "@fret(1)\nimport \"{dependency}/detail.fret\" as detail\n\
-             export template Panel {{ detail::Detail() }}\n"
+             export component Panel() {{ detail::Detail() }}\n"
         );
-        let detail = format!("@fret(1)\nexport template Detail {{ box {{ width: {width} }} }}\n");
+        let detail = format!("@fret(1)\nexport component Detail() {{ row(w: {width}) }}\n");
         let registry = fixture.root.path().join("registry");
-        fs::write(registry.join(ENTRY), &panel).unwrap();
+        fs::write(registry.join(SOURCE_FILE), &panel).unwrap();
         fs::write(registry.join("detail.fret"), &detail).unwrap();
         let manifest = json!({"schema_version": 1, "recipes": [
             {
                 "id": PACKAGE, "version": version, "license": "MIT", "entry": ENTRY,
                 "dependencies": [{"recipe": dependency, "version": version}],
-                "files": [{"path": ENTRY, "uri": ENTRY, "sha256": sha256(panel.as_bytes())}]
+                "files": [{"path": ENTRY, "uri": SOURCE_FILE, "sha256": sha256(panel.as_bytes())}]
             },
             {
-                "id": dependency, "version": version, "license": "MIT", "entry": "detail.fret",
-                "files": [{"path": "detail.fret", "uri": "detail.fret", "sha256": sha256(detail.as_bytes())}]
+                "id": dependency, "version": version, "license": "MIT", "entry": "src/detail.fret",
+                "files": [{"path": "src/detail.fret", "uri": "detail.fret", "sha256": sha256(detail.as_bytes())}]
             }
         ]});
         fs::write(fixture.root.path().join(REGISTRY), manifest.to_string()).unwrap();
     };
-    revise("1.0.0", "80px");
+    revise("1.0.0", "80dp");
     fixture.add();
-    revise("2.0.0", "120px");
+    revise("2.0.0", "120dp");
     let before = fixture.image();
     let mismatch = output_json(
         &fixture.command(&["upgrade", PACKAGE, "--apply", "--format=json"]),

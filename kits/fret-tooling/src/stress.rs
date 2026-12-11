@@ -1,5 +1,6 @@
 //! Deterministic data for stress-testing a linked entry in a fresh preview store.
 
+mod types;
 mod values;
 
 use std::{
@@ -8,13 +9,21 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintEntry, BlueprintError, BlueprintNode, DataStore, PathOrigin, PathPrivacy, PropExpr,
-    UiBlueprint, UiValue,
+    BlueprintError, DataStore, PathOrigin, PathPrivacy, SourceSpan, UiBlueprint, UiValue,
     patch::{CompiledModule, MountedBlueprint},
+};
+use fret_syntax::{
+    SyntaxKind as K,
+    ast::{self, AstNode},
 };
 use serde::Serialize;
 
-use crate::Source;
+use crate::{
+    Source,
+    project::ProjectCompilation,
+    project_docs::{SourceModules, host_name, name, source_span},
+};
+use types::TypeShape;
 use values::Synthesizer;
 
 /// A data or presentation axis. Presentation variants use the Dense collection sizes.
@@ -81,8 +90,15 @@ pub struct StressFixture {
     pub host_data: BTreeMap<String, UiValue>,
     pub limits: Vec<StressLimit>,
     secrets: BTreeSet<String>,
-    module_state: BTreeMap<String, UiValue>,
-    instance_state: BTreeMap<(String, String), UiValue>,
+    states: Vec<StateFixture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateFixture {
+    owner: Option<SourceSpan>,
+    label: String,
+    name: String,
+    value: UiValue,
 }
 
 impl StressFixture {
@@ -114,229 +130,337 @@ impl StressFixture {
         mounted: &MountedBlueprint,
         store: &mut DataStore,
     ) -> Vec<StressLimit> {
-        let rejected = |name| StressLimit {
-            name,
-            reason: "live state did not accept the synthetic value",
-        };
+        let live: Vec<_> = mounted
+            .live_nodes()
+            .filter_map(|node| Some((node, mounted.source_span(node)?)))
+            .collect();
         let mut limits = Vec::new();
-        for (name, value) in &self.module_state {
-            let path = store.find_path(&mounted.namespace().qualify(name));
-            if let Some(path) = path.filter(|path| store.origin(*path) == Some(PathOrigin::Local)) {
-                let _ = store.set(path, value.clone());
-                if store.get(path) == Some(value) {
+        for state in &self.states {
+            let paths: HashSet<_> = match state.owner {
+                Some(owner) => live
+                    .iter()
+                    .filter(|(_, span)| {
+                        span.file_id == owner.file_id
+                            && span.start >= owner.start
+                            && span.start.saturating_add(span.len)
+                                <= owner.start.saturating_add(owner.len)
+                    })
+                    .filter_map(|(node, _)| mounted.state_path(Some(*node), &state.name))
+                    .collect(),
+                None => mounted.state_path(None, &state.name).into_iter().collect(),
+            };
+            // An inactive component has no state to modify. Module state is always mounted.
+            let mut rejected = paths.is_empty() && state.owner.is_none();
+            for path in paths {
+                if store.origin(path) != Some(PathOrigin::Local)
+                    || store.privacy(path) != Some(PathPrivacy::Public)
+                {
+                    rejected = true;
                     continue;
                 }
+                let _ = store.set(path, state.value.clone());
+                rejected |= store.get(path) != Some(&state.value);
             }
-            limits.push(rejected(name.clone()));
-        }
-        if !self.instance_state.is_empty() {
-            let mut instances = vec![mounted.root_instance()];
-            let mut seen = HashSet::from([mounted.root_instance()]);
-            instances.extend(
-                mounted
-                    .live_nodes()
-                    .filter_map(|node| mounted.instance(node))
-                    .filter(|instance| seen.insert(*instance)),
-            );
-            for ((owner, name), value) in &self.instance_state {
-                let mut failed = false;
-                for &instance in &instances {
-                    if mounted.local_path_for(owner, instance, name).is_some()
-                        && !mounted.set_local_for(store, owner, instance, name, value.clone())
-                        && mounted.get_local_for(store, owner, instance, name) != Some(value)
-                    {
-                        failed = true;
-                    }
-                }
-                if failed {
-                    limits.push(rejected(format!("{owner}::{name}")));
-                }
+            if rejected {
+                limits.push(StressLimit {
+                    name: state.label.clone(),
+                    reason: "live state did not accept the synthetic value",
+                });
             }
         }
         limits
     }
 }
 
-/// Builds an in-memory caller in the template's own type scope. An ordinary
-/// root mount cannot supply template parameters or typed write routes.
+/// Builds a caller in the component's own type scope. Required inputs and write
+/// routes become synthetic externs, leaving optional inputs to their authored defaults.
 pub fn parameter_fixture(blueprint: &UiBlueprint, entry: &str) -> Option<(String, Source)> {
-    let canonical = blueprint.canonical_name(0, entry);
-    let template = blueprint.declarations("template").find(|template| {
-        let file = template.span.file_id;
-        (file == 0 || template.exported)
-            && declaration_name(template).is_some_and(|name| {
-                let name = blueprint.canonical_name(file, name);
-                name == entry || name == canonical
-            })
-    })?;
-    let mut params = template
-        .children
-        .iter()
-        .filter(|node| node.tag == "param")
-        .peekable();
-    params.peek()?;
-    let file = template.span.file_id;
-    let snapshot = blueprint.source_snapshot(file)?;
-    let uri = snapshot.uri()?.as_str();
-    let mut text = std::str::from_utf8(snapshot.bytes()).ok()?.to_owned();
-    let (name, prefix) = (0..)
+    let modules = SourceModules::new(blueprint);
+    let binding = modules.resolve(modules.root(), entry)?;
+    let component = ast::Component::cast(binding.node.clone())?;
+    let snapshot = blueprint.source_snapshot(binding.file)?;
+    let uri = snapshot.uri().map_or("blueprint.fret", |uri| uri.as_str());
+    let (caller, text) =
+        parameter_caller(&component, std::str::from_utf8(snapshot.bytes()).ok()?, "")?;
+    Some((caller, Source::new(uri, text)))
+}
+
+/// Recompiles a disposable App with a caller next to the selected declaration.
+pub fn project_parameter_fixture(
+    project: &ProjectCompilation,
+    entry: &str,
+) -> Option<(String, ProjectCompilation)> {
+    project.bundle.as_ref()?;
+    let modules = SourceModules::for_project(project);
+    let binding = modules.resolve(modules.root(), entry)?;
+    let component = ast::Component::cast(binding.node.clone())?;
+    let (entry_path, owner_path) = project.app_source_pair(binding.file)?;
+    let entry_source = project.entry_source()?.text();
+    let owner_source = project
+        .source_file_ids()
+        .find_map(|(id, source)| (id == binding.file).then(|| source.text()))?;
+    let (caller, source) = parameter_caller(&component, owner_source, entry_source)?;
+    let mut overlays = vec![(owner_path, source)];
+    if owner_path != entry_path {
+        let mut from = entry_path.rsplit_once('/')?.0.split('/').peekable();
+        let mut to = owner_path.split('/').peekable();
+        while from.peek().is_some() && from.peek() == to.peek() {
+            from.next();
+            to.next();
+        }
+        let parent = "../".repeat(from.count());
+        let relative = if parent.is_empty() { "./" } else { &parent };
+        let import = format!("{relative}{}", to.collect::<Vec<_>>().join("/"));
+        overlays.push((
+            entry_path,
+            format!("{entry_source}\nexport {{ {caller} }} from {import:?}\n"),
+        ));
+    }
+    Some((caller, project.recompile_sources(&overlays)?))
+}
+
+fn parameter_caller(
+    component: &ast::Component,
+    text: &str,
+    entry_text: &str,
+) -> Option<(String, String)> {
+    if component.type_params().is_some() {
+        return None;
+    }
+    let (caller, prefix) = (0..)
         .map(|index| {
             (
                 format!("FretStressFixture{index}"),
                 format!("fret_stress_fixture{index}"),
             )
         })
-        .find(|(name, prefix)| !text.contains(name) && !text.contains(prefix))?;
-    let entry_name = declaration_name(template)?;
+        .find(|(caller, prefix)| {
+            [text, entry_text]
+                .iter()
+                .all(|source| !source.contains(caller) && !source.contains(prefix))
+        })?;
+    let mut text = text.to_owned();
     let mut actuals = Vec::new();
-    for param in params {
-        let param_name = declaration_name(param)?;
-        let kind = param.prop("@type").and_then(BlueprintEntry::as_str)?;
-        let binding = format!("{prefix}_{param_name}");
-        let writable = flag(param, "inout") || flag(param, "inout-required");
+    for param in component.parameters()?.parameters().filter(required_input) {
+        let key = param.name().map(name)?;
+        let ty = param.type_expr()?;
+        let ty = ty.syntax().text().trim();
+        let writable = param.mode() == ast::ParamMode::RequiredInout;
         let direction = if writable { "" } else { "readonly " };
+        let inlet = format!("{prefix}_{key}");
         writeln!(
             text,
-            "\nextern {direction}{binding}: {kind} = \"{prefix}.{param_name}\""
+            "\nextern {direction}{inlet}: {ty} = \"{prefix}.{key}\""
         )
         .ok()?;
-        let mode = if writable { " <=> " } else { ": " };
-        actuals.push(format!("{param_name}{mode}{binding}"));
+        let operator = if writable { " <=> " } else { ": " };
+        actuals.push(format!("{key}{operator}{inlet}"));
     }
-    let export = if file == 0 { "" } else { "export " };
+    if actuals.is_empty() {
+        return None;
+    }
+    let callee = component.name().map(name)?;
     writeln!(
         text,
-        "\n{export}template {name} {{ {entry_name}({}); }}",
+        "\nexport component {caller}() {{ {callee}({}) }}",
         actuals.join(", ")
     )
     .ok()?;
-    Some((
-        blueprint.canonical_name(file, &name).into_owned(),
-        Source::new(uri, text),
-    ))
+    Some((caller, text))
 }
 
-/// Synthesizes data from a compiled entry without evaluating its authored defaults,
-/// registering resources, or taking ownership of mounting and presentation.
+fn required_input(param: &ast::Param) -> bool {
+    param.mode() == ast::ParamMode::RequiredInout
+        || (param.mode() == ast::ParamMode::Input && param.default_value().is_none())
+}
+
+/// Synthesizes deterministic input for the selected component and the verified host bus.
 pub fn synthesize(
     compiled: &CompiledModule,
     entry: &str,
     variant: StressVariant,
 ) -> Result<StressFixture, BlueprintError> {
-    let manifest = compiled.manifest(entry)?;
-    let documents = compiled.documents();
-    let templates: Vec<_> = documents
-        .declarations("template")
-        .filter_map(|node| {
-            let owner = manifest
-                .templates
-                .iter()
-                .find(|site| site.span == node.span)?;
-            Some((owner.name.as_str(), node))
-        })
+    synthesize_modules(
+        compiled,
+        &SourceModules::new(compiled.documents()),
+        entry,
+        variant,
+    )
+}
+
+/// Resolves types and declarations through the project's package facades.
+pub fn synthesize_project(
+    compiled: &CompiledModule,
+    project: &ProjectCompilation,
+    entry: &str,
+    variant: StressVariant,
+) -> Result<StressFixture, BlueprintError> {
+    synthesize_modules(
+        compiled,
+        &SourceModules::for_project(project),
+        entry,
+        variant,
+    )
+}
+
+fn synthesize_modules(
+    compiled: &CompiledModule,
+    modules: &SourceModules,
+    entry: &str,
+    variant: StressVariant,
+) -> Result<StressFixture, BlueprintError> {
+    let components = modules.reachable_components(entry);
+    let Some((_, root)) = components.first() else {
+        return Err(BlueprintError::new(
+            SourceSpan::default(),
+            format!("unknown component `{entry}`"),
+        ));
+    };
+    let public_types: BTreeMap<_, _> = compiled
+        .public_bundle_externs()?
+        .into_iter()
+        .map(|(path, _, id)| (path, id))
         .collect();
     let mut fixture = StressFixture::default();
-    let mut synth = Synthesizer::new(compiled, variant, templates.iter().map(|(_, node)| *node));
-    let paths = manifest.read_paths.iter().chain(&manifest.write_paths);
-    let host_paths: BTreeSet<_> = paths
-        .clone()
-        .filter(|site| !site.instance_local)
-        .map(|site| site.name.as_str())
-        .collect();
-    for node in documents.declarations("extern") {
-        let Some(name) = declaration_name(node).filter(|name| host_paths.contains(name)) else {
-            continue;
-        };
-        if fixture.host_data.contains_key(name) {
-            continue;
-        }
-        let secret = node.prop("@secret").is_some();
-        let label = node
-            .arg(0)
-            .and_then(|arg| arg.annotation.as_deref())
-            .unwrap_or(name);
-        if let Some(value) = synth.declaration(node, name, label, secret) {
-            fixture.host_data.insert(name.to_owned(), value);
-            if secret {
-                fixture.secrets.insert(name.to_owned());
-            }
+    let mut synth = Synthesizer::new(variant, components.iter().map(|(_, component)| component));
+    if root.type_params().is_some() {
+        synth.limit(
+            entry,
+            "generic entry needs an authored caller with concrete types",
+        );
+    }
+    for parameter in root
+        .parameters()
+        .iter()
+        .flat_map(|params| params.parameters())
+        .filter(required_input)
+    {
+        if let Some(symbol) = parameter.name().map(name) {
+            synth.limit(
+                &format!("{entry}::{symbol}"),
+                "entry parameter needs an authored caller",
+            );
         }
     }
 
-    let module_writes: BTreeMap<_, _> = manifest
-        .write_paths
-        .iter()
-        .filter(|site| !site.instance_local && site.channel.is_none())
-        .map(|site| {
-            (
-                (site.span.file_id, site.span.start, site.span.len),
-                site.name.as_str(),
-            )
-        })
-        .collect();
-    let module_reads: BTreeSet<_> = manifest
-        .read_paths
-        .iter()
-        .filter(|site| !site.instance_local)
-        .map(|site| site.name.as_str())
-        .collect();
-    for state in documents.declarations("state") {
-        let Some(name) = state
-            .arg(0)
-            .and_then(|arg| module_writes.get(&(arg.span.file_id, arg.span.start, arg.span.len)))
-        else {
-            continue;
-        };
-        if module_reads.contains(name)
-            && synth.is_state_input(state)
-            && let Some(value) = synth.declaration(state, name, name, false)
-        {
-            fixture.module_state.insert((*name).to_owned(), value);
-        }
-    }
-
-    let local_declarations: HashSet<_> = paths.filter_map(|site| site.local_declaration).collect();
-    for (owner, template) in templates {
-        let addressable =
-            template.exported || template.span.file_id == 0 || documents.dependencies.is_empty();
-        for node in &template.children {
-            let Some(name) = declaration_name(node) else {
-                continue;
-            };
-            if node.tag == "param" && addressable && owner == entry && flag(node, "required") {
-                synth.limit(
-                    &format!("{owner}::{name}"),
-                    "entry parameter needs an authored caller",
-                );
-            }
-            if node.tag != "state"
-                || !local_declarations.contains(&node.span)
-                || !synth.is_state_input(node)
+    let mut module_states = BTreeMap::<String, Vec<_>>::new();
+    for file in modules.files() {
+        for item in modules.local_declarations(file) {
+            let node = item.syntax();
+            if let Some(external) = ast::Extern::cast(node.clone()) {
+                let Some(symbol) = external.name().map(name) else {
+                    continue;
+                };
+                let Some(ty) = external.type_expr() else {
+                    continue;
+                };
+                let host = host_name(external.host_name(), &symbol);
+                let mut shape = TypeShape::from_source(modules, file, ty);
+                let secret = if let Some(&id) = public_types.get(host.as_str()) {
+                    shape.link_public(compiled, id);
+                    false
+                } else if external.is_secret() || shape.contains_secret() {
+                    true
+                } else {
+                    synth.limit(&host, "extern has no public ABI shape");
+                    continue;
+                };
+                if let Some(value) = synth.declaration(&shape, &host, &symbol, secret, false) {
+                    if secret {
+                        fixture.secrets.insert(host.clone());
+                    }
+                    fixture.host_data.insert(host, value);
+                }
+            } else if let Some(state) = ast::State::cast(node.clone())
+                && let Some(symbol) = state.name().map(name)
             {
-                continue;
+                module_states.entry(symbol).or_default().push((file, state));
             }
-            let qualified = format!("{owner}::{name}");
-            if !addressable {
-                synth.limit(
-                    &qualified,
-                    "private imported state keeps its authored default",
-                );
-            } else if let Some(value) = synth.declaration(node, &qualified, name, false) {
-                fixture
-                    .instance_state
-                    .insert((owner.to_owned(), name.to_owned()), value);
+        }
+    }
+
+    let mut used_globals = BTreeSet::new();
+    let root_locals: BTreeSet<_> = root
+        .items()
+        .filter_map(|item| ast::State::cast(item.syntax().clone()))
+        .filter_map(|state| state.name().map(name))
+        .collect();
+    for (file, component) in &components {
+        let Some(owner) = component.name().map(name) else {
+            continue;
+        };
+        let span = source_span(*file, component.syntax());
+        let local_states: BTreeMap<_, _> = component
+            .items()
+            .filter_map(|item| ast::State::cast(item.syntax().clone()))
+            .filter_map(|state| Some((name(state.name()?), state)))
+            .collect();
+        let reads: BTreeSet<_> = component
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameExpr::cast)
+            .filter_map(|expr| expr.name().map(name))
+            .collect();
+        for symbol in reads {
+            if let Some(state) = local_states.get(&symbol) {
+                let label = format!("{owner}::{symbol}");
+                if let Some(value) =
+                    sample_state(modules, &mut synth, *file, state, &label, &symbol)
+                {
+                    fixture.states.push(StateFixture {
+                        owner: Some(span),
+                        label,
+                        name: symbol,
+                        value,
+                    });
+                }
+            } else if modules
+                .resolve(*file, &symbol)
+                .is_some_and(|binding| binding.node.kind() == K::State)
+            {
+                used_globals.insert(symbol);
             }
+        }
+    }
+    for symbol in used_globals {
+        let Some(declarations) = module_states.get(&symbol) else {
+            continue;
+        };
+        let [(file, state)] = declarations.as_slice() else {
+            synth.limit(
+                &symbol,
+                "module state name is ambiguous in the runtime scope",
+            );
+            continue;
+        };
+        if root_locals.contains(&symbol) {
+            synth.limit(&symbol, "entry state shadows the module state name");
+            continue;
+        }
+        if let Some(value) = sample_state(modules, &mut synth, *file, state, &symbol, &symbol) {
+            fixture.states.push(StateFixture {
+                owner: None,
+                label: symbol.clone(),
+                name: symbol,
+                value,
+            });
         }
     }
     fixture.limits = synth.into_limits();
     Ok(fixture)
 }
 
-fn declaration_name(node: &BlueprintNode) -> Option<&str> {
-    node.arg(0)?.as_str()
-}
-
-fn flag(node: &BlueprintNode, name: &str) -> bool {
-    node.prop(name)
-        .is_some_and(|entry| entry.value == PropExpr::Literal(UiValue::Bool(true)))
+fn sample_state(
+    modules: &SourceModules,
+    synth: &mut Synthesizer,
+    file: u32,
+    state: &ast::State,
+    label: &str,
+    symbol: &str,
+) -> Option<UiValue> {
+    let shape = TypeShape::from_source(modules, file, state.type_expr()?);
+    if shape.contains_secret() || !shape.is_state_input() {
+        return None;
+    }
+    synth.declaration(&shape, label, symbol, false, true)
 }

@@ -1,0 +1,8 @@
+[package]
+name = "preview_studio"
+version = "0.1.0"
+role = "app"
+entry = "src/studio.fret"
+
+[dependencies]
+"@fret_ui/studio" = { path = "../../../../../../registries/fret-ui-studio" }

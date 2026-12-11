@@ -1,25 +1,9 @@
-use fret_data::{asset::MemoryAssetProvider, parse_blueprint};
 use fret_tooling::{
-    Applicability, ByteSpan, Diagnostic, RelatedSpan, Source, TextEdit, apply_fixes,
-    check_blueprint, check_error, standard_tags,
+    Applicability, ByteSpan, Diagnostic, DocumentIndex, RelatedSpan, Source, TextEdit, apply_fixes,
+    catalog::{ProjectCatalog, TagScope},
+    source_diagnostics,
 };
 use serde_json::{Value, json};
-
-fn lint(source: &str, code: &str) -> Diagnostic {
-    let tags = standard_tags();
-    let issues = match parse_blueprint(source) {
-        Ok(blueprint) => check_blueprint(&blueprint, &mut MemoryAssetProvider::default(), &tags).1,
-        Err(error) => check_error(&error, "skin.fret", &tags),
-    };
-    issues
-        .into_iter()
-        .find(|issue| issue.code.starts_with(code))
-        .unwrap_or_else(|| panic!("missing {code} in {source}"))
-}
-
-fn fragment(source: &str, span: ByteSpan) -> &str {
-    &source[span.start..span.end]
-}
 
 #[test]
 fn diagnostics_keep_the_previous_json_shape_without_optional_fields() {
@@ -76,32 +60,23 @@ fn applicability_and_related_spans_have_stable_wire_values() {
 }
 
 #[test]
-fn related_spans_identify_the_other_authored_locations() {
-    let styles = r#"@fret(1)
-style (.trigger) { box-shadow: "inset 0 -1 #000000" }
-style (.trigger:focus-visible) { inset-shadow-spread: 1px }
-style (.trigger:active) { bg: #111111 }
-style (.trigger:hover) { bg: #222222 }
-template Main { button { class: "trigger" } }
-"#;
-    let focus = lint(styles, "W106");
-    assert!(fragment(styles, focus.span).contains(":focus-visible"));
-    assert_eq!(focus.related_spans.len(), 1);
-    assert!(fragment(styles, focus.related_spans[0].span).contains("box-shadow"));
-    let collision = lint(styles, "W112");
-    assert_eq!(collision.related_spans.len(), 2);
-    for (site, selector) in collision.related_spans.iter().zip([":active", ":hover"]) {
-        assert_eq!(site.uri, collision.uri);
-        assert!(fragment(styles, site.span).contains(selector));
-        assert!(!site.message.is_empty());
-    }
-    let parts = "@fret(1)\ntemplate Main { dialog { box @part(content) @part(content) } }";
-    let duplicate = lint(parts, "W110");
-    assert_eq!(duplicate.related_spans.len(), 1);
-    let original = duplicate.related_spans[0].span;
-    assert_eq!(fragment(parts, original), "@part(content)");
-    assert_eq!(fragment(parts, duplicate.span), "@part(content)");
-    assert!(original.end < duplicate.span.start);
+fn diagnostic_spans_are_versioned_and_slice_the_authored_controller_name() {
+    let source =
+        "@fret(1)\n// Écran 🐿\nexport component Panel() wraps headless::MissingControl { box }\n";
+    let index = DocumentIndex::new("panel.fret", source);
+    let catalog = ProjectCatalog::default();
+    let diagnostics = source_diagnostics(&index, catalog.descriptors(), &TagScope::default());
+    let issue = diagnostics
+        .into_iter()
+        .find(|issue| issue.code.as_str() == "descriptor.unknown-controller")
+        .unwrap()
+        .into_diagnostic();
+    assert_eq!(
+        &source[issue.span.start..issue.span.end],
+        "headless::MissingControl"
+    );
+    assert_eq!(issue.version.as_deref(), Some(index.revision()));
+    assert!(issue.compact().starts_with("panel.fret:3:"));
 }
 
 #[test]

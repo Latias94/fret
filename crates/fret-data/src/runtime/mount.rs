@@ -4,6 +4,7 @@ mod anatomy;
 mod build;
 pub(crate) mod choreography;
 mod controls;
+mod dirty;
 pub(crate) mod events;
 mod inspection;
 mod keyboard;
@@ -14,6 +15,7 @@ mod overlay;
 mod paint;
 mod pools;
 mod ports;
+mod presentation_reload;
 mod reload;
 mod rom;
 #[cfg(feature = "source")]
@@ -728,6 +730,7 @@ struct Retained {
     parent: Option<usize>,
     theme_parent: Option<usize>,
     props: Vec<Property>,
+    features: dirty::Features,
     visual_sources: Vec<style::VisualSource>,
     gates: SmallVec<[Guard; 2]>,
     theme_scope: Option<ThemeScopeId>,
@@ -789,7 +792,7 @@ struct Instance {
     contexts: BTreeMap<u16, UiValue>,
     parameters: BTreeMap<u16, UiValue>,
     loop_inputs: Option<build::LoopInputs>,
-    handles: BTreeMap<SmolStr, NodeId>,
+    handles: FxHashMap<SmolStr, NodeId>,
     provided: SmallVec<[u16; 4]>,
     host_parameters: SmallVec<[u16; 4]>,
     channels: BTreeMap<u16, WriteChannel>,
@@ -836,14 +839,19 @@ pub struct MountedBundle {
     drag: BTreeMap<NodeId, crate::patch::configuration::DragConfig>,
     row_exits: Vec<reload::RowExit>,
     capture_properties: bool,
-    properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
+    properties: FxHashMap<NodeId, Vec<inspection::PropertySample>>,
     computed_styles: style::ComputedStyles,
-    control_properties: BTreeMap<NodeId, Vec<inspection::ControlProperty>>,
+    control_properties: FxHashMap<NodeId, Vec<inspection::ControlProperty>>,
     preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
     preview_paint: Vec<fret_core::MotionSampleLease>,
     inspected_node: Option<fret_core::OccupantId>,
     pseudo_previews: BTreeMap<NodeId, (fret_core::OccupantId, fret_core::PseudoState)>,
     control_changes: controls::ControlChanges,
+    invalidation: Option<dirty::Invalidation>,
+    presentation_sites: presentation_reload::Sites,
+    focus_sites: Vec<u32>,
+    last_flush_nodes: usize,
+    motion_faults: [usize; 2],
     pub(crate) changed_properties: BTreeSet<NodeId>,
     pub(crate) reset_sessions: BTreeSet<NodeId>,
     pub(crate) changed_parts: BTreeSet<NodeId>,
@@ -920,6 +928,18 @@ impl std::fmt::Debug for MountedBundle {
 }
 
 impl FretBundle {
+    fn check_app_header(&self, options: BundleMountOptions<'_>) -> Result<(), BundleError> {
+        let header = self.header();
+        if header.role != BundleRole::App
+            || options
+                .host_schema_hash
+                .is_some_and(|hash| hash != header.binding_hash)
+        {
+            return Err(LoadError::BindingOrVersionMismatch.into());
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn source_entries(&self) -> Result<Vec<(SmolStr, u16)>, BundleError> {
         Ok(Templates::read(self)?.entries.into_iter().collect())
@@ -999,6 +1019,7 @@ impl FretBundle {
         mount.activate_events(tree, store, events, None, false);
         mount.publish_sandbox_gpu(None, store, surface);
         mount.bind_structure_reads(store);
+        mount.bind_invalidation(tree, store);
         mount.observe_focus_requests(tree, store);
         mount.publish_motion_faults(store);
         Ok(mount)
@@ -1030,13 +1051,7 @@ impl FretBundle {
         prior: Option<(&MountedBundle, bool)>,
         #[cfg(feature = "source")] row_seed: Option<&mut row_pool::RowSeed<'_>>,
     ) -> Result<MountedBundle, BundleError> {
-        if self.header().role != BundleRole::App
-            || options
-                .host_schema_hash
-                .is_some_and(|hash| hash != self.header().binding_hash)
-        {
-            return Err(LoadError::BindingOrVersionMismatch.into());
-        }
+        self.check_app_header(options)?;
         let previous = prior.map(|(mount, _)| mount);
         let sandbox = Sandbox::for_bundle(
             previous.and_then(|mount| mount.sandbox.as_ref()),
@@ -1140,14 +1155,19 @@ impl FretBundle {
             drag: BTreeMap::new(),
             row_exits: Vec::new(),
             capture_properties: options.capture_properties,
-            properties: BTreeMap::new(),
+            properties: FxHashMap::default(),
             computed_styles: Default::default(),
-            control_properties: BTreeMap::new(),
+            control_properties: FxHashMap::default(),
             preview_properties: BTreeMap::new(),
             preview_paint: Vec::new(),
             inspected_node: None,
             pseudo_previews: BTreeMap::new(),
             control_changes: controls::ControlChanges::default(),
+            invalidation: None,
+            presentation_sites: Default::default(),
+            focus_sites: Vec::new(),
+            last_flush_nodes: 0,
+            motion_faults: [0; 2],
             changed_properties: BTreeSet::new(),
             reset_sessions: BTreeSet::new(),
             changed_parts: BTreeSet::new(),
@@ -1534,7 +1554,7 @@ impl MountedBundle {
         parent: NodeId,
         adapter: &str,
     ) -> Option<(usize, usize)> {
-        let index = self.nodes.iter().position(|node| node.node == parent)?;
+        let index = self.node_index(parent)?;
         let budget = self.virtual_budgets.get(&index)?.get(adapter)?;
         (budget.columns.is_none() && budget.frozen_rows == 0)
             .then_some((budget.rows.min(budget.cells), budget.overscan))
@@ -1559,9 +1579,8 @@ impl MountedBundle {
 
     #[cfg(feature = "source")]
     pub(crate) fn is_host_container(&self, id: NodeId) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.node == id && node.host_container)
+        self.node_index(id)
+            .is_some_and(|index| self.nodes[index].host_container)
     }
 
     /// Returns the retained root of the component instance.
@@ -1576,11 +1595,7 @@ impl MountedBundle {
 
     /// Returns the authored seat role inherited by a retained node.
     pub fn input_role(&self, id: NodeId) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|node| node.node == id)?
-            .input_role
-            .as_deref()
+        self.nodes[self.node_index(id)?].input_role.as_deref()
     }
 
     /// Looks up a visible host slot by its public key.
@@ -1628,15 +1643,12 @@ impl MountedBundle {
 
     /// Returns the controller or primitive tag attached to a live authored node.
     pub fn tag(&self, node: NodeId) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|retained| retained.node == node)
-            .map(|retained| retained.tag.as_str())
+        Some(self.nodes[self.node_index(node)?].tag.as_str())
     }
 
     #[cfg(feature = "source")]
     pub(crate) fn node_source_key(&self, node: NodeId) -> Option<(u16, u32)> {
-        let retained = self.nodes.iter().find(|entry| entry.node == node)?;
+        let retained = &self.nodes[self.node_index(node)?];
         Some((
             self.instances.get(retained.instance)?.owner,
             retained.record,
@@ -1652,10 +1664,7 @@ impl MountedBundle {
         let scope = if node == self.root {
             0
         } else {
-            let node = self
-                .nodes
-                .iter()
-                .find(|entry| entry.node == node && !entry.exiting)?;
+            let node = &self.nodes[self.live_node_index(node)?];
             self.instances.get(node.instance)?.state_scope
         };
         self.scoped_instance_id(root, scope)
@@ -1736,25 +1745,17 @@ impl MountedBundle {
 
     /// Returns the authored part name of a mounted node.
     pub fn part(&self, node: NodeId) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|retained| retained.node == node)?
-            .part_name
-            .as_deref()
+        self.nodes[self.node_index(node)?].part_name.as_deref()
     }
 
     /// Returns the part role a `wraps headless::*` control root declares for itself.
     pub fn self_part(&self, node: NodeId) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|retained| retained.node == node)?
-            .self_part
-            .as_deref()
+        self.nodes[self.node_index(node)?].self_part.as_deref()
     }
 
     /// Resolves a projected node property to its admitted public host write channel.
     pub fn node_write_binding(&self, node: NodeId, property: &str) -> Option<WriteBinding> {
-        let node = self.nodes.iter().find(|retained| retained.node == node)?;
+        let node = &self.nodes[self.node_index(node)?];
         let property = crate::schema::canonical_property(&node.tag, property);
         node.writebacks
             .iter()
@@ -1838,6 +1839,11 @@ impl MountedBundle {
         Ok(())
     }
 
+    /// Authored nodes visited by the most recent binding publication.
+    pub fn last_flush_node_count(&self) -> usize {
+        self.last_flush_nodes
+    }
+
     pub(crate) fn publish_sandbox_surface(
         &mut self,
         store: &mut DataStore,
@@ -1876,9 +1882,7 @@ impl MountedBundle {
             return Ok(());
         }
         self.reap_row_exits(tree, store);
-        self.refresh_values(tree, store)?;
-        self.update_choreography(tree, store, None)?;
-        self.publish_nodes(tree, store)?;
+        self.refresh_dirty(tree, store)?;
         self.refresh_portals(tree, store)?;
         self.observe_focus_requests(tree, store);
         self.publish_motion_faults(store);
@@ -1886,19 +1890,12 @@ impl MountedBundle {
     }
 
     fn publish_motion_faults(&mut self, store: &mut DataStore) {
-        for projection in self
-            .nodes
-            .iter_mut()
-            .filter_map(|node| node.motion.as_mut())
-        {
-            for fault in projection.delay_faults.drain(..) {
-                match fault {
-                    motion::DelayFault::Range(_) => store.record_animation_delay_faults(1),
-                    motion::DelayFault::ZeroDivisor => {
-                        store.record_presentation_fault(crate::expr::EvalFault::ZeroDivisor)
-                    }
-                }
-            }
+        let [range, divisor] = std::mem::take(&mut self.motion_faults);
+        if range != 0 {
+            store.record_animation_delay_faults(range as u64);
+        }
+        for _ in 0..divisor {
+            store.record_presentation_fault(crate::expr::EvalFault::ZeroDivisor);
         }
     }
 
@@ -2010,6 +2007,9 @@ impl MountedBundle {
         self.schema_count = schema_count;
         self.usage = usage;
         self.motion_generation = self.motion_generation.wrapping_add(1);
+        if let Some(invalidation) = &mut self.invalidation {
+            invalidation.mods_changed(&self.mods);
+        }
         Ok(ModMount {
             id: Some(id),
             stale_parts,
@@ -2068,6 +2068,9 @@ impl MountedBundle {
 
     fn compact_mods(&mut self, mut removed: usize) -> Result<(), BundleError> {
         self.motion_generation = self.motion_generation.wrapping_add(1);
+        if let Some(invalidation) = &mut self.invalidation {
+            invalidation.mods_changed(&self.mods);
+        }
         while self.mods.last().is_some_and(|layer| !layer.active) {
             let layer = self.mods.pop().ok_or(INVALID)?;
             self.end = layer.base;

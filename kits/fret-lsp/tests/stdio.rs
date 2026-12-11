@@ -138,7 +138,7 @@ fn binary_runs_the_editor_stdio_lifecycle_without_arguments() {
     server.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
     server.send(
         json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
-            "uri": uri, "languageId": "fret", "version": 1, "text": "@fret(1)\ntemplate  Main {box; }"
+            "uri": uri, "languageId": "fret", "version": 1, "text": "@fret(1)\nexport component  Main() {row(); }"
         }}}),
     );
     let diagnostics =
@@ -149,14 +149,14 @@ fn binary_runs_the_editor_stdio_lifecycle_without_arguments() {
     );
     server.send(
         json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {
-            "textDocument": {"uri": uri}, "position": {"line": 1, "character": 17}
+            "textDocument": {"uri": uri}, "position": {"line": 1, "character": 27}
         }}),
     );
     assert!(
         server.expect(|message| message["id"] == 2)["result"]["contents"]["value"]
             .as_str()
             .unwrap()
-            .contains("box")
+            .contains("row")
     );
     server.send(
         json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/formatting", "params": {

@@ -1,10 +1,68 @@
 use core::fmt::{self, Write};
 
-use fret_core::{UiTree, runtime::StrRef, value::UiValue};
+use fret_core::{
+    UiTree,
+    runtime::{FrameScratchBytes, StrRef},
+    value::UiValue,
+};
 use fret_loader::*;
 
 use super::value::{Payload, Read, Scope, ValueRef, is_nullable};
 use super::{MAX_DAG_LEN, Operands, Register, Source, ValSlot, VmFault, VmResult};
+
+pub(in crate::runtime) trait ResolveText {
+    fn resolve_str<'a>(&'a self, rom: &'a [u8], text: StrRef) -> Option<&'a str>;
+}
+
+impl ResolveText for UiTree {
+    fn resolve_str<'a>(&'a self, rom: &'a [u8], text: StrRef) -> Option<&'a str> {
+        self.resolve_str(rom, text)
+    }
+}
+
+pub(in crate::runtime) enum Scratch<'a> {
+    Live(&'a mut UiTree),
+    Detached(&'a UiTree, &'a mut FrameScratchBytes),
+}
+
+impl Scratch<'_> {
+    pub(in crate::runtime) fn tree(&self) -> &UiTree {
+        match self {
+            Self::Live(tree) => tree,
+            Self::Detached(tree, _) => tree,
+        }
+    }
+
+    pub(in crate::runtime) fn live(&mut self) -> Option<&mut UiTree> {
+        match self {
+            Self::Live(tree) => Some(tree),
+            Self::Detached(..) => None,
+        }
+    }
+
+    fn push_str(&mut self, text: &str) -> Option<StrRef> {
+        match self {
+            Self::Live(tree) => tree.push_scratch_str(text),
+            Self::Detached(_, bytes) => bytes.push_str(text),
+        }
+    }
+
+    fn format(&mut self, args: fmt::Arguments<'_>) -> Option<StrRef> {
+        match self {
+            Self::Live(tree) => tree.format_into_scratch(args),
+            Self::Detached(_, bytes) => bytes.write_fmt(args),
+        }
+    }
+}
+
+impl ResolveText for Scratch<'_> {
+    fn resolve_str<'a>(&'a self, rom: &'a [u8], text: StrRef) -> Option<&'a str> {
+        match self {
+            Self::Live(tree) => tree.resolve_str(rom, text),
+            Self::Detached(_, bytes) => bytes.resolve(rom, text),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::runtime) enum Text<'a> {
@@ -26,13 +84,17 @@ impl<'a> Text<'a> {
         }
     }
 
-    pub(in crate::runtime) fn resolve<'t>(self, tree: &'t UiTree, rom: &'t [u8]) -> Option<&'t str>
+    pub(in crate::runtime) fn resolve<'t>(
+        self,
+        text: &'t (impl ResolveText + ?Sized),
+        rom: &'t [u8],
+    ) -> Option<&'t str>
     where
         'a: 't,
     {
         match self {
             Self::Borrowed(text) => Some(text),
-            Self::Ref(text) => tree.resolve_str(rom, text),
+            Self::Ref(reference) => text.resolve_str(rom, reference),
         }
     }
 }
@@ -70,8 +132,8 @@ impl Piece {
 
 /// A writer for one formatting or localization operation.
 /// Text is appended to the current frame and inline placements retain register references.
-pub(in crate::runtime) struct TextScratch<'a> {
-    tree: &'a mut UiTree,
+pub(in crate::runtime) struct TextScratch<'a, 'tree> {
+    tree: &'a mut Scratch<'tree>,
     rom: &'a [u8],
     text: Option<StrRef>,
     pieces: &'a mut [Piece],
@@ -81,15 +143,15 @@ pub(in crate::runtime) struct TextScratch<'a> {
     failed: bool,
 }
 
-impl fmt::Debug for TextScratch<'_> {
+impl fmt::Debug for TextScratch<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TextScratch").finish_non_exhaustive()
     }
 }
 
-impl<'a> TextScratch<'a> {
+impl<'a, 'tree> TextScratch<'a, 'tree> {
     fn new(
-        tree: &'a mut UiTree,
+        tree: &'a mut Scratch<'tree>,
         scope: Scope<'a>,
         pieces: &'a mut [Piece],
         inline: Option<Register>,
@@ -117,10 +179,10 @@ impl<'a> TextScratch<'a> {
         &self,
         seat: fret_core::SeatId,
     ) -> (&'static str, bool) {
-        let family = self.tree.controller_glyph_family_for_seat(seat).as_str();
-        let engaged = self.tree.focused_for_seat(seat).is_some_and(|node| {
-            self.tree
-                .pseudo_state(node)
+        let tree = self.tree.tree();
+        let family = tree.controller_glyph_family_for_seat(seat).as_str();
+        let engaged = tree.focused_for_seat(seat).is_some_and(|node| {
+            tree.pseudo_state(node)
                 .contains(fret_core::PseudoState::ENGAGED)
         });
         (family, engaged)
@@ -129,14 +191,14 @@ impl<'a> TextScratch<'a> {
     pub(in crate::runtime) fn push_text(&mut self, text: Text<'_>) -> fmt::Result {
         self.spend(text.len())?;
         let result = match text {
-            Text::Borrowed(text) => self.tree.push_scratch_str(text),
+            Text::Borrowed(text) => self.tree.push_str(text),
             Text::Ref(text) if !text.is_scratch() => {
                 let start = text.byte_offset();
                 start
                     .checked_add(text.len as usize)
                     .and_then(|end| self.rom.get(start..end))
                     .and_then(|bytes| core::str::from_utf8(bytes).ok())
-                    .and_then(|text| self.tree.push_scratch_str(text))
+                    .and_then(|text| self.tree.push_str(text))
             }
             Text::Ref(text) => self.copy_scratch(text),
         };
@@ -169,7 +231,7 @@ impl<'a> TextScratch<'a> {
 
     fn copy_scratch(&mut self, text: StrRef) -> Option<StrRef> {
         self.tree.resolve_str(self.rom, text)?;
-        let start = self.tree.push_scratch_str("")?;
+        let start = self.tree.push_str("")?;
         // Reuse the prefix at the current end. Older references are copied in UTF-8 chunks.
         if self.text.is_none()
             && text.byte_offset().checked_add(text.len as usize)? == start.byte_offset()
@@ -191,7 +253,7 @@ impl<'a> TextScratch<'a> {
                 bytes = bytes.checked_sub(1).filter(|&len| len > 0)?;
             }
             let part = core::str::from_utf8(buffer.get(..bytes)?).ok()?;
-            self.tree.push_scratch_str(part)?;
+            self.tree.push_str(part)?;
             copied += bytes;
         }
         StrRef::from_scratch(u32::try_from(start.byte_offset()).ok()?, text.len)
@@ -242,15 +304,15 @@ impl<'a> TextScratch<'a> {
             return Err(VmFault::Scratch);
         }
         self.text
-            .or_else(|| self.tree.push_scratch_str(""))
+            .or_else(|| self.tree.push_str(""))
             .ok_or(VmFault::Scratch)
     }
 }
 
-impl Write for TextScratch<'_> {
+impl Write for TextScratch<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.spend(text.len())?;
-        let next = self.tree.push_scratch_str(text);
+        let next = self.tree.push_str(text);
         self.append(next)
     }
 
@@ -258,12 +320,15 @@ impl Write for TextScratch<'_> {
         if self.bytes_left.is_some() {
             return fmt::write(self, args);
         }
-        let next = self.tree.format_into_scratch(args);
+        let next = self.tree.format(args);
         self.append(next)
     }
 }
 
-pub(super) fn format_part<'a>(x: Operands<'_, 'a>, tree: &mut UiTree) -> VmResult<Payload<'a>> {
+pub(super) fn format_part<'a>(
+    x: Operands<'_, 'a>,
+    tree: &mut Scratch<'_>,
+) -> VmResult<Payload<'a>> {
     let [a, _, spec] = x.op.operands;
     if !matches!(x.op.regs(), 2 | 3) || (x.op.regs() == 2 && a != 0) {
         return Err(VmFault::InvalidDag);
@@ -320,7 +385,7 @@ fn string<'a>(slot: ValSlot<'a>) -> VmResult<Text<'a>> {
 
 pub(super) fn concat<'a>(
     scope: Scope<'_>,
-    tree: &mut UiTree,
+    tree: &mut Scratch<'_>,
     a: ValSlot<'a>,
     b: ValSlot<'a>,
 ) -> VmResult<Payload<'a>> {
@@ -336,7 +401,7 @@ pub(super) fn concat<'a>(
 pub(super) fn localize<'a>(
     x: Operands<'_, 'a>,
     source: Source,
-    tree: &mut UiTree,
+    tree: &mut Scratch<'_>,
     available: &mut [Piece],
     used: &mut usize,
 ) -> VmResult<Payload<'a>> {

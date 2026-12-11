@@ -2,21 +2,27 @@ use std::{fs, path::Path, process::Command};
 
 const SOURCE: &str = r#"@fret(1)
 
-import "@fret-ui/app/components/field.fret" as app
-import "@fret-ui/studio/components/tree_outliner.fret" as studio
+import { NumberField } from "@fret_ui/app/components/field.fret"
+import { TreeOutlinerRow } from "@fret_ui/studio/components/tree_outliner.fret"
+
+export component Main() {
+    col() {
+        NumberField(label: t("zoom-level"))
+        TreeOutlinerRow(item: { id: 1u64, label: t("scene-root") })
+    }
+}
 "#;
 
 const CATALOG: &str = r#"
-fret-ui-app-number-field-decrease = Decrease { $label }
-fret-ui-app-number-field-increase = Increase { $label }
-fret-ui-studio-tree-outliner-toggle = Expand or collapse
-fret-ui-studio-tree-outliner-rename = Object name
+zoom-level = Zoom level
+scene-root = Scene root
 "#;
 
 #[test]
-fn extracts_official_accessibility_messages_from_registries_and_builtins() {
+fn checks_localized_components_through_disk_and_builtin_official_exports() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("official.fret");
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let source = dir.path().join("src/official.fret");
     let catalog = dir.path().join("en.ftl");
     fs::write(&source, SOURCE).unwrap();
     fs::write(&catalog, CATALOG).unwrap();
@@ -24,11 +30,11 @@ fn extracts_official_accessibility_messages_from_registries_and_builtins() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let disk = [
         "--package",
-        "@fret-ui/app=registries/fret-ui-app",
+        "@fret_ui/app=registries/fret-ui-app",
         "--package",
-        "@fret-ui/studio=registries/fret-ui-studio",
+        "@fret_ui/studio=registries/fret-ui-studio",
         "--package",
-        "@fret-ui/icons=registries/fret-ui-icons",
+        "@fret_ui/icons=registries/fret-ui-icons",
     ];
     for packages in [&disk[..], &["--builtin"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_fret"))
@@ -45,4 +51,20 @@ fn extracts_official_accessibility_messages_from_registries_and_builtins() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    fs::write(&catalog, "zoom-level = Zoom level\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(&repo)
+        .arg("l10n")
+        .arg(&source)
+        .arg(&catalog)
+        .arg("--builtin")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let diagnostics = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        diagnostics.contains("official.fret:9:50: missing key `scene-root`"),
+        "{diagnostics}"
+    );
 }

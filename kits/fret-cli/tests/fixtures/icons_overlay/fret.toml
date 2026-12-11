@@ -1,0 +1,9 @@
+[package]
+name = "@fret_ui/icons"
+version = "1.0.0"
+role = "app"
+entry = "src/index.fret"
+
+[exports]
+"." = "src/index.fret"
+"./index.fret" = "src/index.fret"

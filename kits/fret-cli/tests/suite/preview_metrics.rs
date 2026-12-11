@@ -9,8 +9,8 @@ fn report(dir: &Path, args: &[&str], success: bool) -> Value {
         .output()
         .unwrap();
     assert_eq!(
-        output.status.success(),
-        success,
+        output.status.code(),
+        Some(i32::from(!success)),
         "{args:?}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -19,15 +19,11 @@ fn report(dir: &Path, args: &[&str], success: bool) -> Value {
 }
 
 const QUADS: &str = r#"@fret(1)
-export template Main {
+export component Main() {
     col {
-        box { width: 40px; height: 20px; bg: #446688 }
-        box {
-            width: 40px; height: 20px; bg: #446688
-            inset-shadow-color: #0008
-            inset-shadow-spread: 2px
-        }
-        text("Preview") { color: #ffffff }
+        frame(w: 40px, h: 20px, bg: #446688) {}
+        frame(w: 40px, h: 20px, bg: #446688, radius: 4px) {}
+        text("Preview", color: #fff)
     }
 }
 "#;
@@ -71,48 +67,21 @@ fn glyph_oracle_attributes_descender_ink_only_to_an_own_clip() {
     fs::write(
         dir.path().join("descenders.fret"),
         r#"@fret(1)
-export template Main {
+export component Main() {
     col {
-        text("png") {
-            key: "self_clip"
-            width: 100px; height: 25px; font-size: 32px
-            text-box-trim: "cap-alphabetic"
-            clip-children: true
-            color: #fff
+        text("png", key: "self_clip", w: 100px, h: 32px, font_size: 32px, line_height: 1x, overflow: .clip, color: #fff)
+        text("png", key: "enough_room", w: 100px, h: 48px, font_size: 32px, line_height: 1x, overflow: .clip, color: #fff)
+        frame(w: 100px, h: 32px, overflow: .clip) {
+            text("png", key: "ancestor_clip", w: 100px, h: 32px, font_size: 32px, line_height: 1x, color: #fff)
         }
-        text("png") {
-            key: "enough_room"
-            width: 100px; height: 40px; font-size: 32px
-            text-box-trim: "cap-alphabetic"
-            clip-children: true
-            color: #fff
-        }
-        box {
-            width: 100px; height: 25px; clip-children: true
-            text("png") {
-                key: "ancestor_clip"
-                width: 100px; height: 25px; font-size: 32px
-                text-box-trim: "cap-alphabetic"
-                color: #fff
-            }
-        }
-        text_input {
-            key: "editor_self_clip"
-            value: "png"
-            aria-label: "Clipped editor"
-            width: 100px; height: 25px; font-size: 32px
-            text-box-trim: "cap-alphabetic"
-            clip-children: true
-            color: #fff
-        }
-        text_input {
-            key: "auto_height_editor"
-            value: "png"
-            aria-label: "Auto height editor"
-            width: 100px; font-size: 32px
-            text-box-trim: "cap-alphabetic"
-            color: #fff
-        }
+        text_input(
+            key: "editor_self_clip", value: "png", a11y_label: "Clipped editor",
+            w: 100px, h: 32px, font_size: 32px, line_height: 1x, overflow: .clip, color: #fff,
+        )
+        text_input(
+            key: "auto_height_editor", value: "png", a11y_label: "Auto height editor",
+            w: 100px, font_size: 32px, color: #fff,
+        )
     }
 }
 "#,
@@ -173,12 +142,9 @@ fn zero_ink_oracle_fails_on_aria_hidden_surface_and_passes_painted_surface() {
     fs::write(
         dir.path().join("hidden.fret"),
         r#"@fret(1)
-export template Main {
-    box {
-        width: 120px; height: 48px
-        bg: #446688
-        aria-hidden: true
-        text("Invisible") { color: #ffffff }
+export component Main() {
+    frame(w: 120px, h: 48px, bg: #446688, aria_hidden: true) {
+        text("Invisible", color: #fff)
     }
 }
 "#,
@@ -242,7 +208,7 @@ fn stress_fixtures_report_work_in_json_and_human_trace() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("stress.fret"),
-        QUADS.replace("color: #ffffff", "color: #ffffff; font-size: 1rem"),
+        QUADS.replace("color: #fff", "color: #fff, font_size: 1rem"),
     )
     .unwrap();
     let stress = report(
@@ -287,13 +253,9 @@ fn trace_withholds_private_text_work() {
     fs::write(
         dir.path().join("secret.fret"),
         r#"@fret(1)
-template Main {
-    text_input {
-        width: 140px; height: 32px
-        aria-label: "Password"
-        secret: true
-        value: "a private draft with descenders"
-    }
+export component Main() {
+    state draft: Secret<String> = "a private draft with descenders"
+    text_input(w: 140px, h: 32px, a11y_label: "Password", secret: true, value <=> draft)
 }
 "#,
     )
@@ -313,7 +275,6 @@ template Main {
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "requires a GPU adapter"]
 fn gpu_reports_uploads_from_both_submitted_frames() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("quads.fret"), QUADS).unwrap();

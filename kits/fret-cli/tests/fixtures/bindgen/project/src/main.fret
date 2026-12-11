@@ -1,0 +1,13 @@
+@fret(1)
+
+import "@kit/assets/hud" as hud
+
+extern readonly unused_path: String = "unrelated.path"
+
+export component Main() {
+    hud::Hud() { fill footer { text("Project footer") } }
+}
+
+export component Other() {
+    text(unused_path)
+}

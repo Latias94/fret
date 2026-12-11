@@ -65,6 +65,16 @@ impl Kind {
         }
     }
 
+    pub(super) fn fret_type(self) -> &'static str {
+        match self {
+            Self::Color => "Color",
+            Self::Dimension => "Length",
+            Self::Duration => "Duration",
+            Self::Number | Self::FontWeight => "Number",
+            _ => "String",
+        }
+    }
+
     pub(super) fn declared(properties: &Object, path: &str) -> Result<Option<Self>, Error> {
         properties
             .get("$type")
@@ -298,12 +308,31 @@ pub(super) enum Projection {
     Json,
 }
 
+impl Projection {
+    pub(super) fn literal(self) -> Option<String> {
+        match self {
+            Self::Number(number) => Some(number.fret_literal()),
+            Self::Text(text) => Some(text),
+            Self::Json => None,
+        }
+    }
+}
+
+pub(super) fn uses_exponent(kind: Kind, value: &Value) -> bool {
+    let number = match kind {
+        Kind::Number | Kind::FontWeight => value.as_number(),
+        Kind::Dimension | Kind::Duration => value.get("value").and_then(Value::as_number),
+        _ => None,
+    };
+    number.is_some_and(|number| number.to_string().contains(['e', 'E']))
+}
+
 pub(super) fn project(kind: Kind, value: &Value, path: &str) -> Result<Projection, Error> {
     Ok(match kind {
         Kind::Color => Projection::Text(hex(rgba(value, path)?)),
         Kind::Dimension | Kind::Duration => {
             let (number, unit) = unit_value(kind, value, path)?;
-            Projection::Text(format!("{number}{unit}"))
+            Projection::Text(format!("{}{unit}", number.fret_literal()))
         }
         Kind::FontFamily if value.is_string() => {
             Projection::Text(value.as_str().unwrap_or_default().to_owned())

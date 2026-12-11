@@ -28,15 +28,14 @@ pub(super) fn parse(bytes: &[u8], side: InputSide) -> Result<Parse, SyntaxError>
 }
 
 pub(super) fn digest(root: &SyntaxNode) -> String {
-    fn visit(node: &GreenNode, text: &str, mut verbatim: bool, hash: &mut Sha256) {
-        verbatim |= node.kind() == K::OpaqueTree;
+    fn visit(node: &GreenNode, text: &str, hash: &mut Sha256) {
         hash.update((node.kind() as u16).to_be_bytes());
         let mut offset = 0;
         for child in node.children() {
             let end = offset + child.text_len() as usize;
             match child {
-                GreenElement::Node(child) => visit(child, &text[offset..end], verbatim, hash),
-                GreenElement::Token(token) if verbatim || !token.kind.is_trivia() => {
+                GreenElement::Node(child) => visit(child, &text[offset..end], hash),
+                GreenElement::Token(token) if !token.kind.is_trivia() => {
                     hash_token(hash, token.kind, &text[offset..end]);
                 }
                 _ => {}
@@ -48,7 +47,7 @@ pub(super) fn digest(root: &SyntaxNode) -> String {
 
     use std::fmt::Write as _;
     let mut hash = Sha256::new();
-    visit(root.green(), root.text(), false, &mut hash);
+    visit(root.green(), root.text(), &mut hash);
     let digest = hash.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -109,8 +108,9 @@ impl Site {
             self.role,
             K::Property
                 | K::Field
-                | K::FocusEntry
                 | K::ContextEntry
+                | K::TokenField
+                | K::ThemeField
                 | K::DirectiveAttachment
                 | K::SlotHeadArg
         ) && !(self.role == K::Actual && !self.label.starts_with('$'))
@@ -126,22 +126,19 @@ pub(super) struct Document<'a> {
 struct Token {
     kind: K,
     range: Range<usize>,
-    verbatim: bool,
 }
 
 impl<'a> Document<'a> {
     pub fn new(parsed: &'a Parse) -> Self {
-        fn collect(node: &GreenNode, start: usize, verbatim: bool, tokens: &mut Vec<Token>) {
-            let verbatim = verbatim || node.kind() == K::OpaqueTree;
+        fn collect(node: &GreenNode, start: usize, tokens: &mut Vec<Token>) {
             let mut offset = start;
             for child in node.children() {
                 let end = offset + child.text_len() as usize;
                 match child {
-                    GreenElement::Node(child) => collect(child, offset, verbatim, tokens),
+                    GreenElement::Node(child) => collect(child, offset, tokens),
                     GreenElement::Token(token) if offset < end => tokens.push(Token {
                         kind: token.kind,
                         range: offset..end,
-                        verbatim,
                     }),
                     _ => {}
                 }
@@ -155,7 +152,7 @@ impl<'a> Document<'a> {
             sites: Vec::new(),
             tokens: Vec::new(),
         };
-        collect(root.green(), 0, false, &mut doc.tokens);
+        collect(root.green(), 0, &mut doc.tokens);
         let header_end = child(&root, K::FretHeader).map_or(0, |header| offset(&header).end);
         let span = 0..doc.text.len();
         doc.add_list(
@@ -197,7 +194,7 @@ impl<'a> Document<'a> {
             label: label.into(),
             scope: None,
             aliases: Vec::new(),
-            role: K::Block,
+            role: K::Body,
             parent: place.parent,
             core: span.clone(),
             span,
@@ -248,8 +245,8 @@ impl<'a> Document<'a> {
     ) -> usize {
         let index = self.sites.len();
         let (label, aliases) = label(&node);
-        let template = (node.kind() == K::Template).then(|| label.clone());
-        let scope = template.as_deref().or(place.scope);
+        let component = (node.kind() == K::Component).then(|| label.clone());
+        let scope = component.as_deref().or(place.scope);
         self.sites.push(Site {
             label,
             scope: (!aliases.is_empty())
@@ -270,16 +267,33 @@ impl<'a> Document<'a> {
             parent: Some(index),
             scope,
         };
-        let direct: Vec<_> = node.children().collect();
         let mut groups = Vec::new();
-        let first_block = direct_delimiters(&node, K::LBrace, K::RBrace);
-        let body_start = first_block.first().map_or(core.end, |(open, _)| open.start);
+        let wrapped_body = match node.kind() {
+            K::Component => child(&node, K::ComponentBody),
+            K::Node => child(&node, K::NodeBody),
+            K::Skin => child(&node, K::SkinBody),
+            K::PartSkin | K::OverridePart => child(&node, K::SkinLeafBody),
+            K::ModOverride => child(&node, K::ModBody),
+            K::ModPart => child(&node, K::ModPartBody),
+            K::Slot | K::FillSlot | K::IfNode | K::ElseNode | K::ForNode | K::NodeArm => {
+                child(&node, K::Body)
+            }
+            K::On | K::IfHandler | K::ElseHandler | K::HandlerArm => child(&node, K::Handler),
+            _ => None,
+        };
+        let body = wrapped_body
+            .as_ref()
+            .or_else(|| direct_body(&node).then_some(&node));
+        let body_start = body
+            .and_then(|node| direct_delimiters(node, K::LBrace, K::RBrace).pop())
+            .map_or(core.end, |(open, _)| open.start);
+        let direct: Vec<_> = node.children().collect();
         let attachments: Vec<_> = direct
             .iter()
             .filter(|child| {
                 matches!(
                     child.kind(),
-                    K::DirectiveAttachment | K::ExportPart | K::RootSpread
+                    K::DirectiveAttachment | K::DeclSuffix | K::PartSpec
                 ) && offset(child).end <= body_start
             })
             .cloned()
@@ -295,37 +309,38 @@ impl<'a> Document<'a> {
             self.tokens_in(core.start..end)
                 .iter()
                 .rev()
-                .find(|token| !token.kind.is_trivia())
+                .find(|token| !token.kind.is_trivia() && token.kind != K::Semicolon)
                 .map_or(core.start, |token| token.range.end)
         };
         let args_end = last_significant(head_end);
         let attachments_end = last_significant(body_start);
         let args = match node.kind() {
-            K::Node => Some(K::Actuals),
-            K::Slot => Some(K::SlotArgs),
+            K::Node => child(&node, K::Actuals),
+            K::Component => child(&node, K::CompParams),
+            K::Slot => child(&node, K::SlotArgs),
+            K::Skin | K::FillSlot => Some(node.clone()),
             _ => None,
         };
-        if let Some(kind) = args {
-            let input = child(&node, kind).and_then(|group| {
-                let (open, close) = direct_delimiters(&group, K::LParen, K::RParen).pop()?;
-                Some(ListInput {
-                    span: open.start..close.end,
-                    inner: open.end..close.start,
-                    nodes: group.children().collect(),
-                })
-            });
+        if args.is_some() || matches!(node.kind(), K::Node | K::Slot) {
+            let input = args
+                .as_ref()
+                .and_then(|group| list_input(group, K::LParen, K::RParen));
             groups.push(self.add_list(place, "$args", ListKind::Comma, input, args_end));
         }
         if attachment_span.is_some()
             || matches!(
                 node.kind(),
                 K::Node
-                    | K::Slot
-                    | K::Template
+                    | K::Component
+                    | K::Skin
+                    | K::Tokens
                     | K::Theme
+                    | K::Slot
                     | K::Keyframes
-                    | K::InlineStyle
-                    | K::SharedStyle
+                    | K::IfNode
+                    | K::ForNode
+                    | K::MatchNode
+                    | K::NodeArm
             )
         {
             let input = attachment_span.map(|span| ListInput {
@@ -341,54 +356,57 @@ impl<'a> Document<'a> {
                 attachments_end,
             ));
         }
-        if has_list_body(&node) {
-            for (number, (open, close)) in first_block.into_iter().enumerate() {
-                let inner = open.end..close.start;
-                let kind = if node.kind() == K::Enum {
-                    ListKind::Comma
-                } else {
-                    ListKind::Hard
-                };
-                let input = ListInput {
-                    span: open.start..close.end,
-                    nodes: direct
-                        .iter()
-                        .filter(|child| inside(&offset(child), &inner))
-                        .cloned()
-                        .collect(),
-                    inner,
-                };
-                groups.push(self.add_list(
-                    place,
-                    &format!("$body{number}"),
-                    kind,
-                    Some(input),
-                    core.end,
-                ));
-            }
+        if body.is_some() || matches!(node.kind(), K::Node | K::Slot | K::FillSlot) {
+            let input = body.and_then(|node| list_input(node, K::LBrace, K::RBrace));
+            let kind = if node.kind() == K::Enum {
+                ListKind::Comma
+            } else {
+                ListKind::Hard
+            };
+            groups.push(self.add_list(place, "$body0", kind, input, core.end));
         }
-        if matches!(node.kind(), K::Node | K::Slot)
-            && !groups
-                .iter()
-                .any(|&group| self.sites[group].label == "$body0")
-        {
-            groups.push(self.add_list(place, "$body0", ListKind::Hard, None, core.end));
-        }
-        if node.kind() == K::IfNode
-            && let Some(otherwise) = child(&node, K::IfNode)
-        {
-            let (_, span) = self.item_ranges(&otherwise);
+        let branch = match node.kind() {
+            K::IfNode => child(&node, K::ElseNode),
+            K::IfHandler => child(&node, K::ElseHandler),
+            K::ElseNode => child(&node, K::IfNode),
+            K::ElseHandler => child(&node, K::IfHandler),
+            _ => None,
+        };
+        if let Some(branch) = branch {
+            let (_, span) = self.item_ranges(&branch);
             groups.push(self.add_list(
                 place,
-                "$else-if",
+                "$else",
                 ListKind::Group,
                 Some(ListInput {
                     inner: span.clone(),
                     span,
-                    nodes: vec![otherwise],
+                    nodes: vec![branch],
                 }),
                 core.end,
             ));
+        }
+        if matches!(
+            node.kind(),
+            K::Actual | K::Property | K::RecordField | K::ThemeField | K::TokenField
+        ) {
+            let expression = if node.kind() == K::Actual {
+                child(&node, K::Binding).and_then(|binding| child(&binding, K::RecordExpr))
+            } else {
+                child(&node, K::RecordExpr)
+            };
+            if let Some(record) = expression
+                .as_ref()
+                .and_then(|record| list_input(record, K::LBrace, K::RBrace))
+            {
+                groups.push(self.add_list(
+                    place,
+                    "$record",
+                    ListKind::Comma,
+                    Some(record),
+                    core.end,
+                ));
+            }
         }
         groups.sort_by_key(|&index| {
             let span = &self.sites[index].span;
@@ -428,7 +446,7 @@ impl<'a> Document<'a> {
                 let selected = if comments {
                     is_comment(token.kind)
                 } else {
-                    token.verbatim || !token.kind.is_trivia()
+                    !token.kind.is_trivia()
                 };
                 if selected {
                     hash_token(hash, token.kind, &self.text[token.range.clone()]);
@@ -602,7 +620,7 @@ impl<'a> Document<'a> {
                 if !self
                     .tokens_in(first.range.start..last.range.end)
                     .iter()
-                    .any(|token| is_comment(token.kind) || token.verbatim) =>
+                    .any(|token| is_comment(token.kind)) =>
             {
                 output.push_str(&self.text[old.start..first.range.start]);
                 output.push_str(&next.text[new_first.range.start..new_last.range.end]);
@@ -699,32 +717,52 @@ fn compact(node: &SyntaxNode) -> String {
     text
 }
 
-fn has_list_body(node: &SyntaxNode) -> bool {
+fn list_input(node: &SyntaxNode, opener: K, closer: K) -> Option<ListInput> {
+    let (open, close) = direct_delimiters(node, opener, closer).pop()?;
+    let inner = open.end..close.start;
+    Some(ListInput {
+        span: open.start..close.end,
+        nodes: node
+            .children()
+            .filter(|child| inside(&offset(child), &inner))
+            .collect(),
+        inner,
+    })
+}
+
+fn direct_body(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
-        K::Template
-            | K::Enum
+        K::Enum
             | K::Struct
+            | K::Tokens
+            | K::TokenGroup
             | K::Theme
-            | K::LayerBlock
-            | K::SharedStyle
-            | K::InlineStyle
-            | K::NestedStyle
+            | K::ThemeGroup
+            | K::WhenBlock
             | K::Keyframes
             | K::Frame
-            | K::Node
-            | K::Slot
-            | K::RootBlock
-            | K::IfNode
-            | K::ForNode
             | K::MatchNode
-            | K::NodeArm
+            | K::MatchHandler
             | K::CommandContext
             | K::Choreo
             | K::Edge
             | K::MotionTarget
             | K::Keymap
-    ) || node.kind() == K::StandaloneBlock && child(node, K::OpaqueTree).is_none()
+    )
+}
+
+fn part_label(node: &SyntaxNode) -> Option<String> {
+    let name = key(node)?;
+    if direct_words(node).any(|word| word == "export") {
+        Some(format!("export part {name}"))
+    } else {
+        Some(format!("part {name}"))
+    }
+}
+
+fn declaration_label(node: &SyntaxNode, prefix: &str) -> Option<String> {
+    Some(format!("{prefix} {}", crate::semantic::index::name(node)?))
 }
 
 fn label(node: &SyntaxNode) -> (String, Vec<String>) {
@@ -732,152 +770,109 @@ fn label(node: &SyntaxNode) -> (String, Vec<String>) {
     let mut aliases = Vec::new();
     let name = match node_kind {
         K::Node => {
-            let ast = ast::Node::cast(node.clone()).expect("node role");
-            aliases.extend(ast.reference().map(|reference| compact(reference.syntax())));
-            for attachment in ast.directives().filter(|directive| {
-                directive
-                    .key()
-                    .is_some_and(|key| key.syntax().text() == "part")
-            }) {
-                if let Some(payload) = attachment.payload() {
-                    let static_name = key(payload.syntax()).or_else(|| {
-                        let field = payload.fields().next()?;
-                        let expression = field.expression()?;
-                        let text = compact(expression.syntax());
-                        fret_syntax::decode_string_literal(&text)
-                            .or_else(|| (expression.syntax().kind() == K::NameExpr).then_some(text))
-                    });
-                    aliases.extend(static_name.map(|name| format!("@part({name})")));
-                }
-            }
+            aliases.extend(child(node, K::Ref).map(|reference| compact(&reference)));
             aliases.extend(
-                ast.exported_parts()
-                    .filter_map(|part| key(part.syntax()))
-                    .map(|name| format!("export @part({name})")),
+                node.children()
+                    .filter(|part| part.kind() == K::PartSpec)
+                    .filter_map(|part| part_label(&part)),
             );
-            aliases.first().cloned().or_else(|| {
-                ast.name()
-                    .map(|name| format!("node {}", compact(name.syntax())))
-            })
+            aliases
+                .first()
+                .cloned()
+                .or_else(|| declaration_label(node, "node"))
         }
         K::Slot => key(node).map(|key| {
             let label = format!("slot {key}");
             aliases.push(label.clone());
             label
         }),
-        K::Template | K::Enum | K::Struct => child(node, K::Name).map(|name| {
-            format!(
-                "{} {}",
-                direct_words(node)
-                    .find(|word| word != "export")
-                    .unwrap_or_default(),
-                compact(&name)
-            )
-        }),
-        K::LayerBlock | K::Theme | K::Keyframes | K::Keymap | K::Choreo => Some(
-            direct_words(node)
-                .filter(|word| word != "export")
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        K::SharedStyle | K::InlineStyle => {
-            let selectors: Vec<_> = node
-                .children()
-                .filter(|child| child.kind() == K::Selector)
-                .map(|selector| compact(&selector))
-                .collect();
-            let layer = direct_words(node).skip_while(|word| word != "layer").nth(1);
-            let style =
-                layer.map_or_else(|| "style".into(), |layer| format!("style layer {layer}"));
-            Some(if selectors.is_empty() {
-                style
-            } else {
-                format!("{style} ({})", selectors.join(", "))
-            })
+        K::FillSlot => Some(key(node).map_or_else(|| "fill".into(), |key| format!("fill {key}"))),
+        K::Component => declaration_label(node, "component"),
+        K::Skin => declaration_label(node, "skin"),
+        K::Enum => declaration_label(node, "enum"),
+        K::Struct => declaration_label(node, "struct"),
+        K::TypeAlias => declaration_label(node, "type"),
+        K::Tokens => declaration_label(node, "tokens"),
+        K::Theme => declaration_label(node, "theme"),
+        K::Keyframes => declaration_label(node, "keyframes"),
+        K::Keymap => declaration_label(node, "keymap"),
+        K::Choreo => declaration_label(node, "choreography"),
+        K::Extern => declaration_label(node, "extern"),
+        K::State => declaration_label(node, "state"),
+        K::Computed => declaration_label(node, "computed"),
+        K::Event => declaration_label(node, "event"),
+        K::Action => declaration_label(node, "action"),
+        K::Out => declaration_label(node, "out"),
+        K::ConstDecl => declaration_label(node, "const"),
+        K::ContextDecl => declaration_label(node, "context"),
+        K::FnDecl => declaration_label(node, "fn"),
+        K::ModOverride => declaration_label(node, "@mod override"),
+        K::SkinSpread => declaration_label(node, "..."),
+        K::Param | K::SkinParam | K::EnumCase | K::SlotHeadArg => {
+            crate::semantic::index::name(node).or_else(|| key(node))
         }
-        K::NestedStyle => child(node, K::PredRun).map(|predicates| compact(&predicates)),
-        K::Property => key(node).map(|name| {
-            let tag = node
-                .parent()
-                .filter(|parent| parent.kind() == K::Node)
-                .and_then(|parent| child(parent, K::Name))
-                .map(|name| compact(&name));
-            fret_data::schema::canonical_property(tag.as_deref().unwrap_or(""), &name).to_owned()
-        }),
-        K::Actual => {
-            let tag = node
-                .parent()
-                .and_then(SyntaxNode::parent)
-                .and_then(|node| child(node, K::Name))
-                .map(|name| compact(&name));
-            if child(node, K::Binding).is_some() {
-                direct_words(node).next().map(|name| {
-                    fret_data::schema::canonical_property(tag.as_deref().unwrap_or(""), &name)
-                        .into()
-                })
-            } else {
-                Some(
-                    match tag.as_deref() {
-                        Some("text" | "button" | "rich_text") => "value",
-                        Some("icon") => "icon-path",
-                        _ => "$positional",
-                    }
-                    .into(),
-                )
-            }
+        K::Actual => key(node).or_else(|| Some("$positional".into())),
+        K::Property | K::Field | K::RecordField | K::ContextEntry | K::ContextMask => key(node),
+        K::TokenGroup | K::TokenField | K::ThemeGroup | K::ThemeField => child(node, K::TokenKey)
+            .and_then(ast::TokenKey::cast)
+            .and_then(|key| key.spelling())
+            .map(|token| {
+                fret_syntax::decode_string_literal(token.text())
+                    .unwrap_or_else(|| token.text().to_owned())
+            }),
+        K::Let | K::PureAlias => {
+            child(node, K::LetPattern).map(|pattern| format!("let {}", compact(&pattern)))
         }
-        K::Field | K::EnumCase | K::SlotHeadArg => direct_words(node).next(),
-        K::RootBlock => Some("root".into()),
+        K::WhenBlock => {
+            ast::child::<ast::Expr>(node).map(|expr| format!("when {}", compact(expr.syntax())))
+        }
         K::On => child(node, K::EventKey).map(|key| format!("on {}", compact(&key))),
-        K::Extern | K::Param | K::State | K::Computed | K::Event | K::Action | K::Out | K::Let => {
-            let mut words = direct_words(node)
-                .filter(|word| !matches!(word.as_str(), "readonly" | "secret" | "inout"));
-            words
-                .next()
-                .zip(words.next())
-                .map(|(kind, name)| format!("{kind} {name}"))
-        }
-        K::Frame => node
-            .children_with_tokens()
-            .find(|element| !element.kind().is_trivia())
-            .map(|element| format!("frame {}", element.text())),
-        K::Import => {
-            let alias = direct_words(node).skip_while(|word| word != "as").nth(1);
-            alias
-                .or_else(|| {
-                    let literal =
-                        ast::token(node, K::String).or_else(|| ast::token(node, K::Raw))?;
-                    fret_syntax::decode_string_literal(literal.text())
-                })
+        K::Frame => ast::Frame::cast(node.clone())
+            .and_then(|frame| frame.position())
+            .map(|position| {
+                format!(
+                    "frame {}",
+                    match position.text() {
+                        "from" => "0%",
+                        "to" => "100%",
+                        text => text,
+                    }
+                )
+            }),
+        K::Import | K::Reexport => {
+            let source = ast::token(node, K::String).or_else(|| ast::token(node, K::Raw));
+            crate::semantic::index::name(node)
+                .or_else(|| fret_syntax::decode_string_literal(source?.text()))
                 .map(|name| format!("import {name}"))
         }
-        K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock => key(node).map(|name| {
-            let qualifier = child(node, K::DirectivePayload).and_then(|payload| {
-                if matches!(name.as_str(), "class" | "fact" | "cue" | "transition") {
-                    return key(&payload);
-                }
-                if name == "animation" {
-                    let field = ast::children::<ast::DirectiveField>(&payload)
-                        .find(|field| key(field.syntax()).as_deref() == Some("track"))?;
-                    return fret_syntax::decode_string_literal(field.string()?.text());
-                }
-                None
-            });
-            qualifier.map_or_else(
-                || format!("@{name}"),
-                |qualifier| format!("@{name}({qualifier})"),
-            )
-        }),
-        K::ExportPart => key(node).map(|name| format!("export @part({name})")),
-        K::FocusEntry | K::ContextEntry | K::StyleFact => key(node),
-        K::TokenDefinition | K::TokenExport | K::TokenOverride => {
-            child(node, K::TokenPath).map(|path| compact(&path))
-        }
-        K::NodeArm => child(node, K::Pattern).map(|pattern| compact(&pattern)),
+        K::Directive => child(node, K::DirectiveAttachment).and_then(|node| directive_label(&node)),
+        K::DirectiveAttachment | K::DeclSuffix => directive_label(node),
+        K::PartSpec | K::ExportPart | K::PartSkin | K::ModPart => part_label(node),
+        K::OverridePart => key(node).map(|name| format!("override part {name}")),
+        K::NodeArm | K::HandlerArm => child(node, K::Pattern).map(|pattern| compact(&pattern)),
+        K::MotionTarget => child(node, K::Ref).map(|reference| compact(&reference)),
         _ => None,
     };
     (name.unwrap_or_else(|| format!("{node_kind:?}")), aliases)
+}
+
+fn directive_label(node: &SyntaxNode) -> Option<String> {
+    let name = key(node)?;
+    let field = match name.as_str() {
+        "transition" => "prop",
+        "animation" => "track",
+        _ => return Some(format!("@{name}")),
+    };
+    let qualifier = child(node, K::DirectivePayload).and_then(|payload| {
+        ast::children::<ast::Arg>(&payload)
+            .find(|arg| key(arg.syntax()).as_deref() == Some(field))?
+            .value()
+            .map(|value| compact(value.syntax()))
+    });
+    Some(qualifier.map_or_else(
+        || format!("@{name}"),
+        |qualifier| format!("@{name}({qualifier})"),
+    ))
 }
 
 pub(super) fn reindent(text: &str, from: &str, to: &str, output: &mut String) {

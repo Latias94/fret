@@ -1,8 +1,10 @@
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 
 use fret_syntax::{SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, ast};
 
-use super::{PatchEditScope, PatchError, PatchRole, PatchTarget, StyleAddress};
+use crate::semantic::index::name;
+
+use super::{PatchEditScope, PatchError, PatchRole, PatchTarget};
 
 pub(super) fn conflict(message: impl Into<String>) -> PatchError {
     PatchError::Conflict(message.into())
@@ -12,12 +14,7 @@ pub(super) type Result<T> = std::result::Result<T, PatchError>;
 
 pub(super) fn resolve(root: SyntaxNode, target: &PatchTarget) -> Result<SyntaxNode> {
     let role = target.kind;
-    if target.owner.is_empty()
-        || usize::from(!target.site.is_empty())
-            + usize::from(target.path.is_some())
-            + usize::from(target.style.is_some())
-            > 1
-    {
+    if target.owner.is_empty() || !target.site.is_empty() && target.path.is_some() {
         return Err(conflict("invalid or competing physical locators"));
     }
     if let Some(path) = &target.path {
@@ -29,29 +26,18 @@ pub(super) fn resolve(root: SyntaxNode, target: &PatchTarget) -> Result<SyntaxNo
     let eligible = root
         .descendants()
         .filter(|node| role.matches(node) && has_owner(node, &target.owner));
-    if let Some(style) = &target.style {
-        if !matches!(role, PatchRole::SharedStyle | PatchRole::InlineStyle) {
-            return Err(conflict("style address requires a style rule role"));
-        }
-        return unique(
-            eligible.filter(|node| style_matches(node, style)),
-            "style anchor",
-        );
-    }
     if target.site.is_empty() {
         return unique(
             eligible.filter(|node| owner_name(node).as_deref() == Some(&target.owner)),
             &target.owner,
         );
     }
-    if target
-        .site
-        .iter()
-        .any(|segment| !matches!(segment.as_bytes(), [b'&' | b'@', _, ..]))
-    {
-        return Err(conflict(
-            "lexical sites require &handle or @anchor segments",
-        ));
+    if target.site.iter().any(|segment| {
+        !segment
+            .strip_prefix('&')
+            .is_some_and(fret_syntax::is_value_name)
+    }) {
+        return Err(conflict("lexical sites require &handle segments"));
     }
     unique(
         eligible.filter(|node| site_matches(node, target)),
@@ -91,178 +77,86 @@ pub(super) fn verify_projection(
 }
 
 fn site_matches(node: &SyntaxNode, target: &PatchTarget) -> bool {
-    let levels = site_labels(node, &target.owner);
-    levels.is_some_and(|levels| {
-        levels.len() == target.site.len()
-            && levels
-                .iter()
-                .zip(target.site.iter().rev())
-                .all(|(labels, segment)| labels.contains(segment.as_str()))
-    })
+    site_labels(node, &target.owner).is_some_and(|labels| labels == target.site)
 }
 
-fn site_labels(node: &SyntaxNode, owner: &str) -> Option<Vec<BTreeSet<Rc<str>>>> {
-    let nonempty = |label: &String| label.len() > 1;
-    let own: BTreeSet<_> = labels(node).filter(nonempty).map(Rc::from).collect();
-    if own.is_empty() {
-        return None;
-    }
-    let mut levels = vec![own];
-    for parent in ancestors(node).skip(1) {
-        if owner_name(parent).as_deref() == Some(owner) {
-            return Some(levels);
+fn site_labels(node: &SyntaxNode, owner: &str) -> Option<Vec<String>> {
+    // Child list wrappers are physically addressable through their node's handle.
+    let mut current = match node.kind() {
+        K::NodeBody | K::Actuals => node.parent()?,
+        _ => node,
+    };
+    handle(current)?;
+    let mut labels = Vec::new();
+    loop {
+        if owner_name(current).as_deref() == Some(owner) {
+            labels.reverse();
+            return Some(labels);
         }
-        let mut parent_labels = labels(parent).peekable();
-        if parent_labels.peek().is_some() {
-            levels.push(parent_labels.filter(nonempty).map(Rc::from).collect());
-        }
+        labels.extend(handle(current));
+        current = current.parent()?;
     }
-    None
-}
-
-fn style_matches(node: &SyntaxNode, style: &StyleAddress) -> bool {
-    let (theme, layer) = style_context(node);
-    theme == style.theme
-        && layer == style.layer
-        && labels(node).any(|label| label.strip_prefix('@') == Some(&style.rule_anchor))
-}
-
-fn style_context(node: &SyntaxNode) -> (Option<String>, String) {
-    let theme = ancestors(node)
-        .find(|parent| parent.kind() == K::Theme)
-        .and_then(owner_name);
-    let inline_layer = head_tokens(node)
-        .skip_while(|token| token.text() != "layer")
-        .nth(1);
-    let block_layer = ancestors(node)
-        .find(|parent| parent.kind() == K::LayerBlock)
-        .and_then(|parent| head_tokens(parent).nth(1));
-    let layer = inline_layer.or(block_layer);
-    (
-        theme,
-        layer.as_ref().map_or("unlayered", SyntaxToken::text).into(),
-    )
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum PhysicalAddress {
-    Site(String, u16, Vec<Rc<str>>),
-    Style(String, u16, Option<String>, String, String),
-}
+pub(super) struct PhysicalAddress(String, u16, Vec<String>);
 
 pub(super) fn ambiguities(root: SyntaxNode) -> Result<BTreeSet<PhysicalAddress>> {
     let mut seen = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
     let mut remaining = 262_144usize;
-    let mut record = |address| -> Result<()> {
-        let cost = match &address {
-            PhysicalAddress::Site(_, _, path) => path.len() + 1,
-            PhysicalAddress::Style(..) => 1,
+    for node in root
+        .descendants()
+        .filter(|node| PatchRole::supports(node.kind()))
+    {
+        let owner = ancestors(&node).find_map(owner_name);
+        let Some(owner) = owner else { continue };
+        let path = if owner_name(&node).is_some() {
+            Vec::new()
+        } else if let Some(path) = site_labels(&node, &owner) {
+            path
+        } else {
+            continue;
         };
         remaining = remaining
-            .checked_sub(cost)
+            .checked_sub(path.len() + 1)
             .ok_or_else(|| conflict("physical address index exceeds its limit"))?;
+        let address = PhysicalAddress(owner, node.kind() as u16, path);
         if seen.contains(&address) {
             ambiguous.insert(address);
         } else {
             seen.insert(address);
         }
-        Ok(())
-    };
-    for node in root
-        .descendants()
-        .filter(|node| PatchRole::supports(node.kind()))
-    {
-        let Some(owner) = ancestors(&node)
-            .find_map(owner_name)
-            .filter(|owner| !owner.is_empty())
-        else {
-            continue;
-        };
-        let role = node.kind() as u16;
-        if owner_name(&node).is_some() {
-            record(PhysicalAddress::Site(owner.clone(), role, Vec::new()))?;
-        }
-        if let Some(levels) = site_labels(&node, &owner)
-            && !levels.iter().any(BTreeSet::is_empty)
-        {
-            each_site(&levels, &mut Vec::new(), &mut |path| {
-                record(PhysicalAddress::Site(owner.clone(), role, path.to_vec()))
-            })?;
-        }
-        if matches!(node.kind(), K::SharedStyle | K::InlineStyle) {
-            let (theme, layer) = style_context(&node);
-            for anchor in labels(&node)
-                .filter_map(|label| label.strip_prefix('@').map(str::to_owned))
-                .collect::<BTreeSet<_>>()
-            {
-                record(PhysicalAddress::Style(
-                    owner.clone(),
-                    role,
-                    theme.clone(),
-                    layer.clone(),
-                    anchor,
-                ))?;
-            }
-        }
     }
     Ok(ambiguous)
 }
 
-fn each_site(
-    levels: &[BTreeSet<Rc<str>>],
-    path: &mut Vec<Rc<str>>,
-    visit: &mut impl FnMut(&[Rc<str>]) -> Result<()>,
-) -> Result<()> {
-    let Some((labels, remaining)) = levels.split_last() else {
-        return visit(path);
-    };
-    for label in labels {
-        path.push(label.clone());
-        each_site(remaining, path, visit)?;
-        path.pop();
+fn handle(node: &SyntaxNode) -> Option<String> {
+    if node.kind() != K::Node {
+        return None;
     }
-    Ok(())
-}
-
-fn labels(node: &SyntaxNode) -> impl Iterator<Item = String> + '_ {
-    let handle = (node.kind() == K::Node)
-        .then(|| child(node, K::Ref))
-        .flatten()
-        .and_then(|reference| ast::token(&reference, K::Ident))
-        .map(|name| format!("&{}", name.text()));
-    handle
-        .into_iter()
-        .chain(node.children().filter_map(|directive| {
-            if !matches!(directive.kind(), K::DirectiveAttachment)
-                || key(&directive).as_deref() != Some("anchor")
-            {
-                return None;
-            }
-            let payload = child(&directive, K::DirectivePayload)?;
-            let literal =
-                tokens(&payload).find(|token| matches!(token.kind(), K::String | K::Raw))?;
-            fret_syntax::decode_string_literal(literal.text()).map(|name| format!("@{name}"))
-        }))
+    let reference = child(node, K::Ref)?;
+    let name = ast::token(&reference, K::Ident)?;
+    Some(format!("&{}", name.text()))
 }
 
 pub(super) fn owner_name(node: &SyntaxNode) -> Option<String> {
     match node.kind() {
         K::Module => Some("$module".into()),
-        K::Template | K::Enum | K::Struct => child(node, K::Name).map(|name| compact_name(&name)),
-        K::Theme | K::Keyframes | K::Keymap => head_tokens(node)
-            .filter(|token| token.kind() == K::Ident && token.text() != "export")
-            .nth(1)
-            .map(|token| token.text().into()),
+        K::Component
+        | K::Enum
+        | K::Struct
+        | K::Theme
+        | K::Tokens
+        | K::Skin
+        | K::Keyframes
+        | K::Keymap => name(node),
         K::State | K::Extern | K::Computed | K::Action
             if node
                 .parent()
                 .is_some_and(|parent| parent.kind() == K::Module) =>
         {
-            head_tokens(node)
-                .filter(|token| token.kind() == K::Ident)
-                .nth(1)
-                .map(|token| token.text().into())
+            name(node)
         }
         _ => None,
     }
@@ -273,7 +167,9 @@ pub(super) fn has_owner(node: &SyntaxNode, owner: &str) -> bool {
 }
 
 pub(super) fn key(node: &SyntaxNode) -> Option<String> {
-    child(node, K::SurfaceKey).map(|key| key.text().into())
+    child(node, K::SurfaceKey)
+        .and_then(|key| ast::token(&key, K::Ident))
+        .map(|token| token.text().to_owned())
 }
 
 pub(super) fn compact_name(node: &SyntaxNode) -> String {

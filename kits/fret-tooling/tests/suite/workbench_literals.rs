@@ -6,20 +6,24 @@ use fret_tooling::{Source, workbench::literal_site};
 
 const SOURCE: &str = r#"@fret(1)
 enum Phase { Idle, Open }
-state phase: Phase = Idle
+state phase: Phase = .Idle
 const clock: Duration = 1_070ms
-template Main {
+tokens Colors {
+    brand: Color = oklch(0.4, 0.2, 0.25turn)
+}
+theme dim for Colors {
+    brand = oklch(0.3, 0.2, 90deg)
+}
+export component Main() {
     choreography reveal (phase) {
-        from Idle -> Open {
-            handoff: overlap(120ms) // keep this note
+        from .Idle -> .Open {
+            handoff: .overlap(120ms) // keep this note
         }
-        from Open -> Idle {
-            handoff: overlap(clock + 20ms)
+        from .Open -> .Idle {
+            handoff: .overlap(clock + 20ms)
         }
     }
-    box {
-        bg: oklch(0.4, 0.2, 0.25turn, 0.8)
-        opacity: 1.0 / 2.0
+    col(bg: $Colors.brand, opacity: 1.0 / 2.0) {
         @material(material, params: { offset: -0.25 })
     }
 }
@@ -51,7 +55,7 @@ fn only_whole_standalone_literals_offer_an_override() {
     let color = locate("0.25turn").unwrap();
     assert_eq!(
         &SOURCE[color.range().start..color.range().end],
-        "oklch(0.4, 0.2, 0.25turn, 0.8)"
+        "oklch(0.4, 0.2, 0.25turn)"
     );
     assert_eq!(
         color.value(),
@@ -59,9 +63,11 @@ fn only_whole_standalone_literals_offer_an_override() {
             lightness: 0.4,
             chroma: 0.2,
             hue_degrees: 90.0,
-            alpha: Some(0.8),
+            alpha: None,
         }
     );
+    assert!(locate("90deg").is_some());
+    assert!(literal_site(SOURCE, SOURCE.find("1.0 /").unwrap()).is_none());
 }
 
 #[test]

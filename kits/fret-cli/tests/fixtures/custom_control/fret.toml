@@ -1,0 +1,8 @@
+[package]
+name = "custom_control"
+version = "1.0.0"
+role = "app"
+entry = "src/main.fret"
+
+[controls]
+catalog = "controls.fret-controls.json"

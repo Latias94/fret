@@ -1,0 +1,5 @@
+@fret(1)
+
+export component Label(name: String = "Guest") {
+    text(t("greeting.short", args: { name: name }))
+}

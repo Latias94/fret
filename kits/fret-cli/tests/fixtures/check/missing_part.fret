@@ -1,10 +1,10 @@
 @fret(1)
 
-template Main {
-    if (false) {
-        slider {
-            value: 3
-            box @part(track)
-        }
+component MissingThumb() wraps headless::Slider {
+    row(w: 80dp, h: 12dp, value: 3) {
+        box(w: 80dp, h: 6dp) as part track
     }
+}
+export component Main() {
+    if false { MissingThumb() }
 }
