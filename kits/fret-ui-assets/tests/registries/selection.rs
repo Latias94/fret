@@ -311,7 +311,10 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     let trigger = part(&ui, "trigger");
     let label = part(&ui, "value_label");
     let popup = part(&ui, "content");
-    assert_eq!(ui.tree.text_content(label).map(|text| text.as_str()), Some("High"));
+    assert_eq!(
+        ui.tree.text_content(label).map(|text| text.as_str()),
+        Some("High")
+    );
     assert_eq!(
         ui.tree.semantic_node(trigger).unwrap().described_by,
         Some(label)

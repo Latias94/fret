@@ -400,7 +400,8 @@ impl MountedBundle {
                 }
             });
             if let Some(owner) = managed {
-                let destination = portal.map(|host| (host, tree.capture_presentation_seat(stamp.seat)));
+                let destination =
+                    portal.map(|host| (host, tree.capture_presentation_seat(stamp.seat)));
                 if tree
                     .configure_managed_portal(node_id, destination, anchor)
                     .map_err(tree_error)?

@@ -45,11 +45,12 @@ export component Field(
         required: required,
         required_message: required_message,
         error: error,
-        labelled_by: label == "" ? null : "#field_label",
+        labelled_by: &field_label,
+        described_by: description != "" ? &field_hint : (error != "" ? &field_error_text : null),
         aria_invalid: error != "",
     ) as export part root: Skin<Layout, Paint, Typography> {
         if label != "" {
-            text(
+            text &field_label(
                 label,
                 key: "field_label",
                 font_weight: 500,
@@ -63,14 +64,10 @@ export component Field(
             }
         }
         col(w: 100%) as export part input: Skin<Paint> {
-            slot(
-                label_ref: label == "" ? null : "#field_label",
-                description_ref: description != "" || error != "" ? "#field_hint" : null,
-                invalid: error != "",
-            )
+            slot(invalid: error != "")
         }
         if description != "" {
-            text(
+            text &field_hint(
                 description,
                 key: "field_hint",
                 color: $AppTokens.text.secondary,
@@ -86,7 +83,7 @@ export component Field(
             role: .alert,
         ) as export part error: Skin<Paint, Typography> {
             // Base projects validation messages into this node as they arrive.
-            text(
+            text &field_error_text(
                 error,
                 key: description == "" ? "field_hint" : "field_error_text",
                 overflow_wrap: .anywhere,
@@ -148,7 +145,7 @@ export component Input(
         required_message: required_message,
         ...root,
     ) {
-        fill(label_ref, description_ref, invalid) {
+        fill(invalid) {
             row(w: 100%, align_y: .center, gap: $AppTokens.space.xs)
                 as export part frame: Skin<Paint> {
                 slot prefix
@@ -161,8 +158,6 @@ export component Input(
                     read_only: read_only,
                     autofocus: autofocus,
                     a11y_label: label,
-                    labelled_by: label_ref,
-                    described_by: description_ref,
                     aria_invalid: invalid,
                     font_numeric: numeric ? .tabular : .proportional,
                 ) as export part input: Skin<Paint, Typography>
@@ -181,8 +176,6 @@ component NumberEditor(
     precision: Int?,
     allow_empty: Bool,
     label: String,
-    label_ref: String?,
-    description_ref: String?,
     invalid: Bool,
     disabled: Bool,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
@@ -212,8 +205,6 @@ component NumberEditor(
             font_numeric: .tabular,
             direction: .ltr,
             a11y_label: label,
-            labelled_by: label_ref,
-            described_by: description_ref,
             aria_invalid: invalid,
             selectable: false,
         ) as export part input: Skin<Paint, Typography>
@@ -239,7 +230,7 @@ export component NumberField(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     Field(label: label, description: description, error: error, disabled: disabled, ...root) {
-        fill(label_ref, description_ref, invalid) {
+        fill(invalid) {
             NumberEditor(
                 value <=>? value,
                 min: min,
@@ -249,8 +240,6 @@ export component NumberField(
                 precision: precision,
                 allow_empty: allow_empty,
                 label: label,
-                label_ref: label_ref,
-                description_ref: description_ref,
                 invalid: invalid,
                 disabled: disabled,
             ) {

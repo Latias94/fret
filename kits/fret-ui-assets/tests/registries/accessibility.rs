@@ -337,7 +337,11 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         (ChangeSource::Mouse, ChangeReason::Typing),
     );
     assert_eq!(ui.tree.focused(), Some(input));
-    assert!(Finder::Label("Clear search").find(&ui.snapshot()).is_empty());
+    assert!(
+        Finder::Label("Clear search")
+            .find(&ui.snapshot())
+            .is_empty()
+    );
     assert!(ui.dispatch(InputEvent::TextCommit("jpeg".into())).consumed);
     accept_write(
         &mut ui,

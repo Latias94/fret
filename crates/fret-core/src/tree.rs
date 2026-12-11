@@ -1402,10 +1402,17 @@ impl UiTree {
         use crate::layout::{AlignItems, Length, Overflow};
         use crate::text::WhiteSpace;
         let text = text.into();
-        let kind = self.kind(id).ok_or(TreeError::MissingNode)?;
+        use crate::text::TextContent;
+        if self.kind(id).is_none() {
+            return Err(TreeError::MissingNode);
+        }
         let layout = &self.styles.layout[id];
         let flags = &self.styles.flags[id];
         let style = TextStyle::defaulted(self.text_styles.get(id));
+        let capped_to_one_line = self.node_text_leaf_payload(id).map_or_else(
+            || style.max_lines.is_some_and(|lines| lines.get() == 1),
+            |leaf| leaf.max_lines.is_some_and(|lines| lines.get() == 1),
+        );
         let fixed =
             |length| matches!(length, Length::Px(value) if value.is_finite() && value >= 0.0);
         let single_line = |value: &str| {
@@ -1423,14 +1430,15 @@ impl UiTree {
         });
         let hides_axis =
             |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
-        if self.kinds.has_cached_text(id)
-            || !matches!(kind, NodeKind::Text(old) if single_line(old))
+        if !matches!(self.text_content(id), Some(TextContent::Plain(old)) if single_line(old))
             || !single_line(&text)
             || !fixed(layout.width)
             || !fixed(layout.height)
             || !hides_axis(flags.overflow_x)
             || !hides_axis(flags.overflow_y)
-            || style.wrap && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+            || !capped_to_one_line
+                && style.wrap
+                && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
             || baseline
             || self.text_edits.contains_key(id)
             || !self.children(id).is_empty()
@@ -1438,14 +1446,17 @@ impl UiTree {
         {
             return self.set_text_authoritative(id, text);
         }
+        if matches!(self.text_content(id), Some(TextContent::Plain(old)) if old == text.as_str()) {
+            return Ok(());
+        }
+        self.kinds.clear_cached_text(id);
         let Some(NodeKind::Text(current)) = self.kinds.get_mut(id) else {
             unreachable!()
         };
-        if update(current, text) {
-            let mut dirty = Dirty::PAINT;
-            dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
-            self.mark_dirty(id, dirty);
-        }
+        *current = text;
+        let mut dirty = Dirty::PAINT;
+        dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
+        self.mark_dirty(id, dirty);
         Ok(())
     }
 

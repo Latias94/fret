@@ -1651,8 +1651,8 @@ state name: String = ""
 official::Form(label: "Registration", show_submit: true) {
             on submit => emit submitted()
             fields::Field(label: "Name", required: true, required_message: "Enter your name") {
-                fill(label_ref, description_ref, invalid) {
-                    text_input(key: "name", h: 32px, labelled_by: label_ref, described_by: description_ref, value <=> name using .change, caret_blink_ms: 0)
+                fill(invalid) {
+                    text_input(key: "name", h: 32px, value <=> name using .change, caret_blink_ms: 0)
                 }
             }
         }

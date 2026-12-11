@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
-    NodeKind, PointerButton, PointerId, PseudoState, UiAction, UiValue,
+    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection,
+    NodeId, NodeKind, PointerButton, PointerId, PseudoState, UiAction, UiValue,
     behaviors::LayerKind,
     input::{CursorIcon, PointerPhase},
     layout::Length,
@@ -16,8 +16,9 @@ use fret_table::{ColumnDef, Row, TableRowKey, Tables, WindowRequest};
 use fret_test::{Finder, FretTester};
 
 use super::{
-    ExpectedWrite, accept_write, contrast_over, mount_registry_fixture, record, token,
+    ExpectedWrite, accept_write, contrast_over, mount_registry_fixture,
     package_fixtures::{part, parts},
+    record, token,
     visual_qa::quad,
 };
 
@@ -157,9 +158,7 @@ fn app_hover_overlays_delay_dismissal_for_the_authored_duration() {
             "light",
             r#"import "@fret_ui/app/components/tooltip.fret""#,
             &if trigger == "Preview" {
-                format!(
-                    r#"{body} {{ fill trigger {{ text("Preview", selectable: false) }} }}"#
-                )
+                format!(r#"{body} {{ fill trigger {{ text("Preview", selectable: false) }} }}"#)
             } else {
                 body.into()
             },
@@ -202,7 +201,8 @@ Popover(open <=> opened, auto_focus: false) {
     );
     ui.tree.set_reduced_motion(true);
     ui.pump(Duration::ZERO).unwrap();
-    ui.click(&Finder::Label("Open nonmodal dialog"), true).unwrap();
+    ui.click(&Finder::Label("Open nonmodal dialog"), true)
+        .unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let layer = ui.tree.layers().paint_order().next().unwrap();
     assert_eq!(layer.kind, LayerKind::Popover);
@@ -214,7 +214,10 @@ Popover(open <=> opened, auto_focus: false) {
     ui.click(&Finder::Label("Show details"), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let trigger = only(&ui, &Finder::Label("Show details"));
-    let panel = only(&ui, &Finder::Label("Details").and(Finder::Role(SemanticsRole::Dialog)));
+    let panel = only(
+        &ui,
+        &Finder::Label("Details").and(Finder::Role(SemanticsRole::Dialog)),
+    );
     assert!(ui.tree.layers().contains(panel));
     assert_eq!(ui.tree.focused(), Some(trigger));
     ui.click(&Finder::Key("pop_input"), true).unwrap();
@@ -274,7 +277,10 @@ LogConsole(
     assert!(ui.tree.kind(duplicate).is_none());
     assert_eq!(ui.tree.occupant_id(first), occupant);
     let repeats = part(&ui, "repeats");
-    assert_eq!(ui.tree.text_content(repeats).map(|text| text.as_str()), Some("×2"));
+    assert_eq!(
+        ui.tree.text_content(repeats).map(|text| text.as_str()),
+        Some("×2")
+    );
     ui.click(&collapse, true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let [still_first, _, still_detail, still_last] = messages(&ui).try_into().unwrap();
@@ -507,10 +513,7 @@ extern readonly active: RowKey?
 fn app_accordion_and_field_project_controller_and_authored_state() {
     let mut store = DataStore::new();
     for (path, value) in [
-        (
-            "sections",
-            records(&[(1, "North"), (2, "South")]),
-        ),
+        ("sections", records(&[(1, "North"), (2, "South")])),
         (
             "expanded",
             vec![UiValue::from(1u64), UiValue::from(2u64)].into(),
@@ -537,9 +540,9 @@ extern readonly disabled: Bool
         r#"
 Accordion::<List<RowKey>>(items: sections, multiple: true, expanded <=> expanded)
 Field(label: "Name", description: "Use a short name", error: error, disabled: disabled) {
-    fill(label_ref, description_ref, invalid) {
+    fill(invalid) {
         text_input &input(key: "input", w: 140px, h: 24px,
-            labelled_by: label_ref, described_by: description_ref, aria_invalid: invalid)
+            aria_invalid: invalid)
     }
 }
 "#,
@@ -645,9 +648,14 @@ frame(offset_y: 385px, anchor: .top_start) {
     ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(150)).unwrap();
     let popup = part(&ui, "content");
-    let [label] = ui.mounted().unwrap().live_nodes().filter(|&node| {
-        ui.tree.kind(node) == Some(&NodeKind::Text("Last title".into()))
-    }).collect::<Vec<_>>().try_into().unwrap();
+    let [label] = ui
+        .mounted()
+        .unwrap()
+        .live_nodes()
+        .filter(|&node| ui.tree.kind(node) == Some(&NodeKind::Text("Last title".into())))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     let placement = ui.tree.layer_placement(popup).unwrap();
     assert_eq!(placement.side, PlacementSide::Above);
     assert!(ui.store.set(title, "".into()));
@@ -834,9 +842,15 @@ NumberField(label: "Samples", value <=> count)
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
-    let input = only(&tester, &Finder::Label("Project").and(Finder::Role(SemanticsRole::TextInput)));
+    let input = only(
+        &tester,
+        &Finder::Label("Project").and(Finder::Role(SemanticsRole::TextInput)),
+    );
     let frame = tester.tree.parent(input).unwrap();
-    let number = only(&tester, &Finder::Label("Samples").and(Finder::Role(SemanticsRole::SpinButton)));
+    let number = only(
+        &tester,
+        &Finder::Label("Samples").and(Finder::Role(SemanticsRole::SpinButton)),
+    );
     for id in [input, number] {
         assert_eq!(
             tester.tree.text_vertical_align(id),
@@ -879,7 +893,10 @@ fn studio_scrub_and_vec3_keep_invalid_borders_inside_keyboard_focus_rings() {
         let exposure = store.path("host.exposure");
         let position = store.path("host.position");
         assert!(store.set(exposure, 5.0.into()));
-        assert!(store.set(position, record([("x", 0.0.into()), ("y", 0.0.into()), ("z", 0.0.into())])));
+        assert!(store.set(
+            position,
+            record([("x", 0.0.into()), ("y", 0.0.into()), ("z", 0.0.into())])
+        ));
         let mut tester = mount(
             "studio",
             "dark",
@@ -962,10 +979,16 @@ frame(key: "primary_ink", w: 0dp, h: 0dp, bg: $AppTokens.text.primary, hit: .non
         let [hover_color, press_color, primary_ink] =
             ["hover_color", "press_color", "primary_ink"].map(swatch);
         let segment = |ui: &FretTester, label| {
-            only(ui, &Finder::Label(label).and(Finder::Role(SemanticsRole::RadioButton)))
+            only(
+                ui,
+                &Finder::Label(label).and(Finder::Role(SemanticsRole::RadioButton)),
+            )
         };
         let item = segment(&tester, "Export");
-        let tab = only(&tester, &Finder::Label("History").and(Finder::Role(SemanticsRole::Tab)));
+        let tab = only(
+            &tester,
+            &Finder::Label("History").and(Finder::Role(SemanticsRole::Tab)),
+        );
         let submit = part(&tester, "submit");
         for (target, control) in [("item", item), ("tab", tab), ("submit", submit)] {
             let bounds = tester.tree.visual_bounds(control).unwrap();
@@ -1173,9 +1196,13 @@ ContextMenu(label: "Actions", items: [{ id: 1, label: "Delete selection", destru
             &ui,
             &Finder::Label("Delete selection").and(Finder::Role(SemanticsRole::MenuItem)),
         );
-        let label = ui.tree.children(option).iter().copied().find(|&node| {
-            ui.tree.kind(node) == Some(&NodeKind::Text("Delete selection".into()))
-        }).unwrap();
+        let label = ui
+            .tree
+            .children(option)
+            .iter()
+            .copied()
+            .find(|&node| ui.tree.kind(node) == Some(&NodeKind::Text("Delete selection".into())))
+            .unwrap();
         let rect = ui.tree.visual_bounds(option).unwrap();
         let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
         ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
@@ -1323,20 +1350,44 @@ extern readonly matches: List<CommandItem> = "host.matches"
     tester.click(&Finder::Id(input), true).unwrap();
     let update_matches = |ui: &mut FretTester, expected: &str| {
         let output = ui.take_output();
-        let [action] = output.actions.iter().filter(|action| matches!(action,
-            UiAction::SetPath { path, phase: EditPhase::Commit, .. } if *path == query
-        )).collect::<Vec<_>>().try_into().unwrap_or_else(|_| panic!("query actions: {:?}", output.actions));
-        assert!(matches!(action, UiAction::SetPath { mode: EditMode::Absolute(value), .. }
-            if value.as_str() == Some(expected)));
+        let [action] = output
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(action,
+                    UiAction::SetPath { path, phase: EditPhase::Commit, .. } if *path == query
+                )
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|_| panic!("query actions: {:?}", output.actions));
+        assert!(
+            matches!(action, UiAction::SetPath { mode: EditMode::Absolute(value), .. }
+            if value.as_str() == Some(expected))
+        );
         assert!(ui.store.set(query, expected.into()));
-        let query = ui.store.get(query).unwrap().as_str().unwrap().trim().to_lowercase();
-        let filtered: Vec<_> = commands.into_iter().filter(|(_, label)| label.to_lowercase().contains(&query)).collect();
+        let query = ui
+            .store
+            .get(query)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase();
+        let filtered: Vec<_> = commands
+            .into_iter()
+            .filter(|(_, label)| label.to_lowercase().contains(&query))
+            .collect();
         let filtered = records(&filtered);
         let _ = ui.store.set(matches, filtered.clone());
         assert_eq!(ui.store.get(matches), Some(&filtered));
         ui.pump(Duration::ZERO).unwrap();
     };
-    assert!(tester.dispatch(InputEvent::TextCommit("zzz".into())).consumed);
+    assert!(
+        tester
+            .dispatch(InputEvent::TextCommit("zzz".into()))
+            .consumed
+    );
     update_matches(&mut tester, "zzz");
     assert!(results(&tester).is_empty());
     assert_eq!(empty(&tester).len(), 1);
@@ -1345,7 +1396,11 @@ extern readonly matches: List<CommandItem> = "host.matches"
         key(&mut tester, KeyCode::Backspace);
         update_matches(&mut tester, remaining);
     }
-    assert!(tester.dispatch(InputEvent::TextCommit("  PNG  ".into())).consumed);
+    assert!(
+        tester
+            .dispatch(InputEvent::TextCommit("  PNG  ".into()))
+            .consumed
+    );
     update_matches(&mut tester, "  PNG  ");
     let [result] = results(&tester).try_into().unwrap();
     assert_eq!(
@@ -1383,7 +1438,10 @@ button &after(key: "after", w: 70px, h: 28px, a11y_label: "After")
             .find(|layer| layer.kind == LayerKind::Tooltip)
             .unwrap();
         assert_eq!(
-            tester.tree.text_content(layer.root).map(|text| text.as_str()),
+            tester
+                .tree
+                .text_content(layer.root)
+                .map(|text| text.as_str()),
             Some("Open document settings")
         );
     };
@@ -1422,10 +1480,7 @@ fn datatable_keeps_its_fixed_header_in_the_same_semantic_table_as_its_rows() {
             UiValue::List(
                 [record([
                     ("id", 1u64.into()),
-                    (
-                        "cells",
-                        records(&[(1, "atlas.png"), (2, "Ready")])
-                    ),
+                    ("cells", records(&[(1, "atlas.png"), (2, "Ready")])),
                 ])]
                 .into()
             )
@@ -1509,7 +1564,10 @@ fn datatable_publishes_the_virtual_row_count_on_the_table_with_the_fixed_header(
         .unwrap();
     runtime
         .table
-        .set_columns(vec![ColumnDef::new(fret_base::RowKey::Uint(1).focus_key(), bounds.width)])
+        .set_columns(vec![ColumnDef::new(
+            fret_base::RowKey::Uint(1).focus_key(),
+            bounds.width,
+        )])
         .unwrap();
     let window = runtime.table.window(WindowRequest {
         viewport: [f64::from(bounds.width), f64::from(bounds.height)],

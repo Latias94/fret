@@ -1598,7 +1598,12 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
         let mut grids = GridMounts::default();
         if kind == "app" {
             let section = gallery_section(&tester);
-            assert!(tester.store.commit_local_value(section, 3u64.into()).is_some());
+            assert!(
+                tester
+                    .store
+                    .commit_local_value(section, 3u64.into())
+                    .is_some()
+            );
         }
         tester
             .pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
@@ -3367,7 +3372,9 @@ export component Fixture() {
             Some(AriaCurrent::Page)
         );
         assert_eq!(
-            ui.tree.text_content(keyed(ui, "pagination_page")).map(|text| text.as_str()),
+            ui.tree
+                .text_content(keyed(ui, "pagination_page"))
+                .map(|text| text.as_str()),
             Some(status)
         );
     };
@@ -3403,7 +3410,9 @@ export component Fixture() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(button("Page 3").find(&ui.snapshot()).is_empty());
     assert_eq!(
-        ui.tree.text_content(keyed(&ui, "pagination_page")).map(|text| text.as_str()),
+        ui.tree
+            .text_content(keyed(&ui, "pagination_page"))
+            .map(|text| text.as_str()),
         Some("3 / 4")
     );
 
@@ -3413,7 +3422,9 @@ export component Fixture() {
     assert_disabled(&ui, "Next");
     assert!(button("Page 1").find(&ui.snapshot()).is_empty());
     assert_eq!(
-        ui.tree.text_content(keyed(&ui, "pagination_page")).map(|text| text.as_str()),
+        ui.tree
+            .text_content(keyed(&ui, "pagination_page"))
+            .map(|text| text.as_str()),
         Some("0 / 0")
     );
 }
@@ -3565,7 +3576,10 @@ export component Fixture() {
     );
     ui.pump(Duration::ZERO).unwrap();
     let editor = keyed(&ui, "number_input");
-    assert_eq!(ui.tree.text_content(editor).map(|text| text.as_str()), Some("1.50"));
+    assert_eq!(
+        ui.tree.text_content(editor).map(|text| text.as_str()),
+        Some("1.50")
+    );
     ui.click(&Finder::Key("number_input"), true).unwrap();
     assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
     key(&mut ui, KeyCode::Backspace);

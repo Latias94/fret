@@ -589,7 +589,18 @@ fn decorative_fixed_text_updates_glyphs_and_semantics_without_taffy() {
         );
         node
     };
-    let slot = make(&mut tree, root);
+    let slot = tree
+        .spawn_child(root, NodeKind::Text("".into()), fixed.clone())
+        .unwrap();
+    tree.set_node_text_leaf_options(
+        slot,
+        fret_core::runtime::TextLeafPayload {
+            max_lines: std::num::NonZeroU16::new(1),
+            ..Default::default()
+        },
+    );
+    let initial_text = tree.push_scratch_str("9").unwrap();
+    assert!(tree.set_node_text_from_scratch(slot, initial_text));
     let baseline_parent = tree
         .spawn_child(
             root,

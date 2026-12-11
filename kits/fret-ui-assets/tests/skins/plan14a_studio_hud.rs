@@ -1792,7 +1792,9 @@ fn carousel_clamps_async_shrinks_without_rewriting_the_page() {
             Some(label)
         );
         assert_eq!(
-            ui.tree.text_content(part(ui, "status")).map(|text| text.as_str()),
+            ui.tree
+                .text_content(part(ui, "status"))
+                .map(|text| text.as_str()),
             Some(status)
         );
     };
@@ -2368,7 +2370,9 @@ export component MinimalInspector() {
         .path;
     assert_eq!(ui.store.get(write_path), Some(&UiValue::Null));
     assert_eq!(
-        ui.tree.text_content(node(&ui, "select_placeholder")).map(|text| text.as_str()),
+        ui.tree
+            .text_content(node(&ui, "select_placeholder"))
+            .map(|text| text.as_str()),
         Some("Mixed")
     );
     let row = ui.tree.visual_bounds(node(&ui, "property")).unwrap();

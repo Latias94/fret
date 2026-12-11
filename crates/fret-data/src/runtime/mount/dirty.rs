@@ -553,6 +553,13 @@ impl Invalidation {
     }
 
     #[cfg(feature = "source")]
+    pub(super) fn reads_path(&self, path: PathId) -> bool {
+        self.subscription
+            .as_ref()
+            .is_some_and(|subscription| subscription.reads(path))
+    }
+
+    #[cfg(feature = "source")]
     pub(super) fn has_pending_values(&self, store: &DataStore) -> bool {
         self.paths_changed()
             || self.subscription.as_ref().is_some_and(|subscription| {

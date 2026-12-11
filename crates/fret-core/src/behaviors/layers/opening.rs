@@ -426,7 +426,8 @@ impl UiTree {
         layer: Layer,
         seat: SeatId,
     ) -> Result<(), TreeError> {
-        let request = self.layer_request(surface, layer, Some(self.capture_presentation_seat(seat)))?;
+        let request =
+            self.layer_request(surface, layer, Some(self.capture_presentation_seat(seat)))?;
         self.open_legacy_presentation(request, false)
     }
 
@@ -437,7 +438,11 @@ impl UiTree {
         layer: Layer,
         opener: Arc<CommandContext>,
     ) -> Result<(), TreeError> {
-        let mut request = self.layer_request(surface, layer, Some(self.capture_presentation_seat(opener.seat())))?;
+        let mut request = self.layer_request(
+            surface,
+            layer,
+            Some(self.capture_presentation_seat(opener.seat())),
+        )?;
         request.source = PresentationSource::CommandContext(opener);
         self.open_legacy_presentation(request, false)
     }
@@ -449,9 +454,11 @@ impl UiTree {
         seat: Option<PresentationSeat>,
     ) -> Result<OpenPresentation<'static>, TreeError> {
         if let Some(portal) = self.layers.managed_portals.get(&layer.root) {
-            let portal = portal.filter(|portal| portal.host.surface() == surface)
+            let portal = portal
+                .filter(|portal| portal.host.surface() == surface)
                 .ok_or(TreeError::InvalidLayer)?;
-            let mut request = OpenPresentation::portal_overlay(portal.host, layer, seat.unwrap_or(portal.seat));
+            let mut request =
+                OpenPresentation::portal_overlay(portal.host, layer, seat.unwrap_or(portal.seat));
             if layer.placement_target.is_none() && layer.placement.is_none() {
                 request.floating = portal.anchor.map(FloatingSpec::from_anchor);
             }

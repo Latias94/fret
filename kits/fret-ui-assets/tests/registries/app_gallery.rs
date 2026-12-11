@@ -74,12 +74,21 @@ fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
         let mut ui = mount_gallery(size, store);
         let selected = gallery_section(&ui);
         for section in SECTIONS {
-            assert!(ui.store.commit_local_value(selected, section.into()).is_some());
+            assert!(
+                ui.store
+                    .commit_local_value(selected, section.into())
+                    .is_some()
+            );
             ui.pump(Duration::ZERO).unwrap();
             assert_eq!(ui.tree.root_direction(), Direction::Rtl);
-            let heading = only(&ui, Finder::Role(SemanticsRole::Heading)
-                .within(Finder::Label("Component gallery")));
-            assert!(matches!(ui.tree.text_content(heading), Some(fret_core::text::TextContent::Plain(value)) if value.contains('\u{202e}') && value.contains('~')), "section {section} at {size:?}");
+            let heading = only(
+                &ui,
+                Finder::Role(SemanticsRole::Heading).within(Finder::Label("Component gallery")),
+            );
+            assert!(
+                matches!(ui.tree.text_content(heading), Some(fret_core::text::TextContent::Plain(value)) if value.contains('\u{202e}') && value.contains('~')),
+                "section {section} at {size:?}"
+            );
             let snapshot = ui.snapshot();
             let anomalies: Vec<_> = ui
                 .check_layout_anomalies()
@@ -227,7 +236,10 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         ui.pump(Duration::ZERO).unwrap();
     }
     assert_eq!(ui.tree.focused(), Some(workspace));
-    let trigger = only(&ui, Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button)));
+    let trigger = only(
+        &ui,
+        Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button)),
+    );
     assert!(ui.tree.set_focus_in(root, trigger));
     let open = mounted_path(&ui, "export_open");
     assert!(
@@ -243,7 +255,12 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     ui.pump(Duration::from_millis(200)).unwrap();
     let panel = only(&ui, Finder::Role(SemanticsRole::Dialog));
     let [cancel, confirm, close] = ["Cancel", "Export", "Close"].map(|label| {
-        only(&ui, Finder::Label(label).and(Finder::Role(SemanticsRole::Button)).within(Finder::Id(panel)))
+        only(
+            &ui,
+            Finder::Label(label)
+                .and(Finder::Role(SemanticsRole::Button))
+                .within(Finder::Id(panel)),
+        )
     });
     assert_eq!(ui.tree.focused(), Some(cancel));
     let mut bridge = super::accessibility::bridge();

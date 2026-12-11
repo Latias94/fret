@@ -19,6 +19,7 @@ export component Alert(
         border: { width: 1px, color: status_border(tone) },
         text_style: $AppTokens.font.body,
         color: status_ink(tone),
+        a11y_live: tone == .Danger ? .assertive : .polite,
         ...root,
         role: match tone { .Danger => .alert, _ => .status },
         a11y_label: title,

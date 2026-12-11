@@ -1095,16 +1095,8 @@ impl StyleColumns {
             flex_direction: self.flex_axis(id, query).to_taffy(),
             flex_wrap: query
                 .wrap
-                .unwrap_or_else(|| {
-                    if topology == Some(ContainerTopology::Flow)
-                        && layout.flex_wrap == FlexWrap::NoWrap
-                    {
-                        FlexWrap::Wrap
-                    } else {
-                        layout.flex_wrap
-                    }
-                })
-                .to_taffy(),
+                .unwrap_or(layout.flex_wrap)
+                .to_taffy(topology == Some(ContainerTopology::Flow)),
             flex_grow: node::solver_length(layout.flex_grow, true),
             flex_shrink: node::solver_length(
                 if layout.flex_shrink.is_finite() {

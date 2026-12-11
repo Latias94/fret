@@ -285,7 +285,11 @@ impl UiTree {
         let scopes = &self.theme_scopes;
         let slots = scopes.projected(id, &self.links);
         let length = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
-            scopes.metrics.present(slots.metrics_id).contains(Flags::OVERRIDE_FONT_SIZE).then_some(())?;
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_SIZE)
+                .then_some(())?;
             match metrics.font_size {
                 MetricField::Literal(size) => Some(size),
                 MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(

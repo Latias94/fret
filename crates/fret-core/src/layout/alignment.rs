@@ -47,15 +47,29 @@ impl FlexDirection {
     }
 }
 
-solver_enum! {
-    /// Flex line wrapping policy.
-    FlexWrap {
-        /// Place all items on one line.
-        #[default] NoWrap,
-        /// Wrap in cross-axis order.
-        Wrap,
-        /// Wrap in reversed cross-axis order.
-        WrapReverse,
+/// Flex line wrapping policy.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FlexWrap {
+    /// Place all items on one line.
+    NoWrap,
+    /// Wrap in cross-axis order.
+    Wrap,
+    /// Wrap in reversed cross-axis order.
+    WrapReverse,
+    /// Use the topology's default wrapping behavior.
+    #[default]
+    Auto,
+}
+
+impl FlexWrap {
+    pub(super) const fn to_taffy(self, flow: bool) -> taffy::FlexWrap {
+        match self {
+            Self::Auto if flow => taffy::FlexWrap::Wrap,
+            Self::Auto | Self::NoWrap => taffy::FlexWrap::NoWrap,
+            Self::Wrap => taffy::FlexWrap::Wrap,
+            Self::WrapReverse => taffy::FlexWrap::WrapReverse,
+        }
     }
 }
 

@@ -1022,7 +1022,7 @@ impl Checker<'_> {
                                 .filter(|value| self.public(site, prop.syntax(), value, &n, true))
                         };
                         if let Some(value) = value {
-                            self.emit_value(site, prop.syntax(), &n, value, None);
+                            self.emit_style_value(site, prop.syntax(), &n, value);
                         }
                     }
                 }
@@ -1791,7 +1791,11 @@ impl Checker<'_> {
                 } else if !params.contains_key(&k) {
                     self.public(site, actual.syntax(), &value, &k, true);
                 }
-                self.emit_value(site, actual.syntax(), &k, value.clone(), None);
+                if params.contains_key(&k) {
+                    self.emit_value(site, actual.syntax(), &k, value.clone(), None);
+                } else {
+                    self.emit_style_value(site, actual.syntax(), &k, value.clone());
+                }
                 seen.insert(k, value);
             }
         }

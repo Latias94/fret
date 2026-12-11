@@ -735,6 +735,14 @@ fn set_controller_output(store: &mut DataStore, path: PathId, value: &UiValue) -
 }
 
 impl MountedBlueprint {
+    /// Reports whether the mounted entry currently subscribes to a data path.
+    #[cfg(feature = "source")]
+    pub fn reads_path(&self, path: PathId) -> bool {
+        self.mounted_bundle
+            .as_ref()
+            .is_some_and(|mount| mount.reads_path(path))
+    }
+
     /// Supplies the read inputs shared by source and binary control reconciliation.
     #[doc(hidden)]
     pub fn with_bundle_control_inputs<T>(

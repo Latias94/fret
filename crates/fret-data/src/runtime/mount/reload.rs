@@ -1084,7 +1084,9 @@ impl MountedBundle {
         environment: Option<crate::SurfaceEnvironment>,
     ) -> bool {
         let environment = environment.or(self.environment);
-        let direction = store.locale_direction().unwrap_or_else(|| tree.root_direction());
+        let direction = store
+            .locale_direction()
+            .unwrap_or_else(|| tree.root_direction());
         let same_view =
             self.structure_environment == environment && self.structure_direction == direction;
         (!self.has_structural_loops

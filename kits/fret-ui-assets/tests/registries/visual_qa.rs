@@ -2424,7 +2424,9 @@ export component LegacyInspector() {{
         .unwrap();
         settle(&mut ui);
         assert_eq!(
-            ui.tree.text_content(keyed(&ui, "property_text")).map(|text| text.as_str()),
+            ui.tree
+                .text_content(keyed(&ui, "property_text"))
+                .map(|text| text.as_str()),
             Some("Sector 0001")
         );
         let values = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
@@ -2749,7 +2751,10 @@ export component Fixture() {
     assert!(ui.tree.kind(banner.root).is_none());
     assert_eq!(ui.tree.len(), node_count);
     assert_eq!(keyed(&ui, "status"), status);
-    assert_eq!(ui.tree.text_content(status).map(|text| text.as_str()), Some("After"));
+    assert_eq!(
+        ui.tree.text_content(status).map(|text| text.as_str()),
+        Some("After")
+    );
     let status_glyphs = glyphs_in(&ui, visual(&ui, status)).collect::<Vec<_>>();
     assert_glyph_text(&ui, &status_glyphs, "After");
     assert_eq!(ui.tree.focused(), Some(editor));

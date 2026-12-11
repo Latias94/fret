@@ -113,7 +113,7 @@ fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() 
         errors
             .iter()
             .any(|message| message
-                == &format!("{child:?} has actions that need an accessible label"))
+                .starts_with(&format!("{child:?} has actions that need an accessible label")))
     );
 }
 

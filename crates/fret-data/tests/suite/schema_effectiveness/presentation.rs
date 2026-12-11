@@ -169,9 +169,13 @@ fn bounded_text_and_transforms_reach_retained_consumers() {
     let mut scene = Fixture::new(
         r#"@fret(1)
 export component Main() {
+    state scale: Number = 2.0
     col {
         text &caption("A long file name to truncate", w: clamp(28px, 40px, 44px), truncate: true, max_lines: 1)
         frame &translated(w: 20px, h: 10px, x: 7px, y: 4px, scale_x: 2.0, rotate: 0.25rad)
+        frame &mirrored(w: 20px, h: 10px, direction: .rtl, transform: { x: 7px, y: 4px, scale_x: scale, rotate: 0.25rad }) {
+            when .rtl { transform: { pivot: (1.0, 0.5) } }
+        }
     }
 }
 "#,
@@ -191,6 +195,11 @@ export component Main() {
     assert_eq!(transform.translate, [7.0, 4.0]);
     assert_eq!(transform.scale, [2.0, 1.0]);
     assert_eq!(transform.rotation, 0.25);
+    let mirrored = scene.tree.transform(scene.node("mirrored")).unwrap();
+    assert_eq!(mirrored.translate, transform.translate);
+    assert_eq!(mirrored.scale, transform.scale);
+    assert_eq!(mirrored.rotation, transform.rotation);
+    assert_eq!(mirrored.origin, [1.0, 0.5]);
 }
 
 #[test]

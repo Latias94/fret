@@ -636,7 +636,10 @@ export component Main() {
             Some(resident_probe),
             "frame {frame}: secret layout leakage"
         );
-        assert_eq!(tree.text_content(atlas_node).map(|text| text.as_str()), Some("Mod"));
+        assert_eq!(
+            tree.text_content(atlas_node).map(|text| text.as_str()),
+            Some("Mod")
+        );
         assert_eq!(
             work.0.lock().unwrap().layout_passes,
             0,

@@ -351,11 +351,14 @@ impl<'a> MatrixSession<'a> {
                     let matches_key = if let Some(text) = key.as_str() {
                         control.part_key(node) == Some(text)
                     } else {
-                        mount.and_then(|mount| {
-                            mount.active_prop(&self.ui.store, node, "item_key").or_else(|| {
-                                mount.active_prop(&self.ui.store, node, "key")
+                        mount
+                            .and_then(|mount| {
+                                mount
+                                    .active_prop(&self.ui.store, node, "item_key")
+                                    .or_else(|| mount.active_prop(&self.ui.store, node, "key"))
                             })
-                        }).as_ref() == Some(&value)
+                            .as_ref()
+                            == Some(&value)
                     };
                     matches_key.then_some(node)
                 }));

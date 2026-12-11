@@ -467,7 +467,9 @@ fn workbench_editors_preserve_full_glyph_ink_at_double_text_scale() {
     focus(&mut ui, filter);
     assert!(ui.dispatch(InputEvent::TextCommit("Ắg".into())).consumed);
     ui.pump_until_settled().unwrap();
-    assert!(matches!(ui.tree.text_content(filter), Some(fret_core::text::TextContent::Plain(text)) if text == "Ắg"));
+    assert!(
+        matches!(ui.tree.text_content(filter), Some(fret_core::text::TextContent::Plain(text)) if text == "Ắg")
+    );
     assert_editor_ink(&mut ui, filter, Color::from_srgb8(61, 137, 233, 255));
 }
 

@@ -1,8 +1,8 @@
 use fret_a11y::accesskit::{Invalid, Role};
 use fret_base::{ControlEvent, ControlInput, WriteRejection};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
-    PointerButton, PointerId, SeatId, UiAction, Utf16Range,
+    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
+    PointerId, SeatId, UiAction, Utf16Range,
     input::{ClipboardIntent, PointerPhase},
     observe::SnapshotMode,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -560,7 +560,9 @@ fn masked_pin_rtl_slot_clicks_and_delayed_receipt_keep_the_code_private() {
     expect_event(&mut ui, "pin.complete", Some(CODE));
     assert!(!ui.acknowledge_base_write(&complete, receipt));
     for slot in &slots {
-        assert!(matches!(ui.tree.text_content(*slot), Some(fret_core::text::TextContent::Plain(text)) if text == "•"));
+        assert!(
+            matches!(ui.tree.text_content(*slot), Some(fret_core::text::TextContent::Plain(text)) if text == "•")
+        );
     }
     let first = ui.tree.visual_bounds(slots[0]).unwrap();
     for (slot, point, caret) in [

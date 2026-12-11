@@ -297,13 +297,9 @@ pub fn inspect_layout_with_file_uris(
                             fixed += 1;
                         }
                         let requires_full_text = alert || text_scale == 2.0 && rem;
-                        if let Some(measurements) = text_loss(
-                            tree,
-                            text,
-                            node,
-                            &style,
-                            requires_full_text,
-                        ) {
+                        if let Some(measurements) =
+                            text_loss(tree, text, node, &style, requires_full_text)
+                        {
                             issue(LayoutIssueKind::TextTruncation, measurements, None);
                         }
                     }
@@ -608,9 +604,9 @@ fn text_loss(
             (requires_full_text || overflows[axis] == Overflow::Visible)
                 && metrics.size[axis] > available[axis] + TOLERANCE
         }))
-        .then_some(Measurements::Text {
-            available,
-            measured: metrics.size,
-            lines,
-        })
+    .then_some(Measurements::Text {
+        available,
+        measured: metrics.size,
+        lines,
+    })
 }

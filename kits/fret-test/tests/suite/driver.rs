@@ -247,6 +247,7 @@ fn observations_redact_private_labels_and_reject_changed_store_revisions() {
 extern name: String
 
 export component Main() {
+    state private_value: Secret<String> = "private-value"
     col() {
         frame(key: "public", role: .button, w: 80px, h: 20px, labelled_by: &caption)
         text &caption("private-caption", key: "hidden")
@@ -254,7 +255,10 @@ export component Main() {
             key: "private-field",
             test_id: "private-id",
             a11y_label: "private-label",
-            value: "private-value",
+            value <=> private_value,
+            secret: true,
+            w: 80px,
+            h: 20px,
         )
         text(name)
     }

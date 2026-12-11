@@ -43,7 +43,8 @@ use super::{
     Alignment, Blob, Brush, FirstLine, FontData, FontFeatureSettings, FontStyle, GenericFamily,
     LineHeight, ResolvedTextStyle, RichSpan, RichSpanHit, RichText, RichToken, SemanticTextRun,
     TextBlock, TextBoxTrim, TextContent, TextDecorationLine, TextDirection, TextLayout,
-    TextModifierUnit, TextOverflow, TextPresentation, TextStyle, TextVerticalAlign, VisibleCharsMode,
+    TextModifierUnit, TextOverflow, TextPresentation, TextStyle, TextVerticalAlign,
+    VisibleCharsMode,
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, positive_or,
@@ -1638,7 +1639,11 @@ impl TextLayoutCache {
                 || {
                     let lines = layout.len();
                     let width = layout.lines().map(line_advance).fold(0.0, f32::max);
-                    (width / layout.scale(), text_block(layout, lines, entry.cap_trim).height, lines)
+                    (
+                        width / layout.scale(),
+                        text_block(layout, lines, entry.cap_trim).height,
+                        lines,
+                    )
                 },
                 |line| (line.measured.size.0, line.measured.size.1, 1),
             );
@@ -1677,8 +1682,17 @@ impl TextLayoutCache {
                         .map_or((m.block_min_coord, m.block_max_coord), |line| {
                             (0.0, line.line_bottom)
                         });
-                    let [x0, y0, x1, y1] =
-                        [m.inline_min_coord, top, m.inline_max_coord, bottom].map(f64::from);
+                    let left = m.inline_min_coord + m.offset;
+                    let right = line.items().last().map_or(left, |item| match item {
+                        parley::PositionedLayoutItem::GlyphRun(run) => run.offset() + run.advance(),
+                        parley::PositionedLayoutItem::InlineBox(inline) => inline.x + inline.width,
+                    });
+                    let (left, right) = if entry.layout.is_rtl() {
+                        (left + m.hanging_advance, right)
+                    } else {
+                        (left, right - m.hanging_advance)
+                    };
+                    let [x0, y0, x1, y1] = [left, top, right.max(left), bottom].map(f64::from);
                     let bounds =
                         logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
                     let range = line.text_range();

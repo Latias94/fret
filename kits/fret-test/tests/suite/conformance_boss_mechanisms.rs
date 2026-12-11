@@ -703,11 +703,23 @@ export component Main() {
     ui.pump(FRAME).unwrap();
 
     let preview_actions = ui.take_output().actions;
-    let deltas: Vec<_> = preview_actions.iter().filter_map(|action| match action {
-        UiAction::SetPath { path, phase: EditPhase::Live, mode: EditMode::RelativeDelta(delta), .. } => Some((*path, *delta)),
-        _ => None,
-    }).collect();
-    assert_eq!(deltas, [(axes[0], 24.0), (axes[1], 24.0)], "{preview_actions:?}");
+    let deltas: Vec<_> = preview_actions
+        .iter()
+        .filter_map(|action| match action {
+            UiAction::SetPath {
+                path,
+                phase: EditPhase::Live,
+                mode: EditMode::RelativeDelta(delta),
+                ..
+            } => Some((*path, *delta)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deltas,
+        [(axes[0], 24.0), (axes[1], 24.0)],
+        "{preview_actions:?}"
+    );
     assert!(
         ui.base.state(cx).unwrap().edit_key().is_some()
             && ui.base.state(cy).unwrap().edit_key().is_some(),

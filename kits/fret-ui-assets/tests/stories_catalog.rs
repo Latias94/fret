@@ -3,13 +3,15 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use fret_core::{
-    UiAction,
+    SeatId, UiAction,
+    layout::ViewportMetrics,
     semantics::{SemanticsFlags, SemanticsRole},
 };
 use fret_data::{
-    DataStore, UiBlueprint, UiValue,
+    DataStore, SurfaceEnvironment, UiBlueprint, UiValue,
     asset::{AssetProvider, AssetStatus},
     parse_blueprint,
+    patch::MountOptions,
 };
 use fret_syntax::ast::{self, AstNode};
 use fret_test::{Finder, FretTester};
@@ -36,25 +38,34 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
         fixture.seed(&mut store);
     }
     let [width, height] = story.header.viewport.map(|dimension| dimension as f32);
-    let mut ui = FretTester::mount_with_store(
+    let input_roles = if story.header.id == "game.hud-kit-suite" {
+        vec![("player_two".into(), SeatId(1))]
+    } else {
+        Vec::new()
+    };
+    let mut ui = FretTester::mount_with_options(
         blueprint,
         STORY_ENTRY,
         (width, height),
         &standard_tags(),
         store,
+        MountOptions {
+            input_roles,
+            ..MountOptions::default()
+        },
     )
     .unwrap_or_else(|error| panic!("{}: {error}", story.uri));
     ui.set_screen_overlay(true);
     if let Some(rows) = story
         .header
         .fixture
-        .and_then(|fixture| fixture.outliner_rows())
+        .and_then(|fixture| fixture.outliner_rows_by_key())
     {
         let outline = ui.tree.find_by_key(ui.root(), "outline").unwrap();
         let control = ui.base.control(outline).unwrap();
         ui.with_mount(|tree, store, controls, _| {
             controls
-                .set_tree_view_rows(tree, store, control, rows)
+                .set_tree_view_rows_by_key(tree, store, control, rows)
                 .unwrap();
         })
         .unwrap();
@@ -150,7 +161,8 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
         assert!(catalog.get(id).is_some(), "missing {id}");
     }
     for story in catalog.iter() {
-        let mut ui = mount(load(story), story);
+        let blueprint = load(story);
+        let mut ui = mount(blueprint.clone(), story);
         if ui.draw_list().commands().is_empty() {
             // An entering surface can start fully transparent.
             ui.pump_until_settled()
@@ -158,8 +170,28 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
         }
         assert!(story.snippet().starts_with("export component Story()"));
         let snapshot = ui.snapshot();
-        fret_test::check_a11y_invariants(&snapshot)
-            .unwrap_or_else(|errors| panic!("{}: {errors:#?}", story.uri));
+        fret_test::check_a11y_invariants(&snapshot).unwrap_or_else(|errors| {
+            let mount = ui.mounted().unwrap();
+            let sources: Vec<_> = snapshot
+                .nodes
+                .iter()
+                .filter(|node| {
+                    let prefix = format!("{:?} ", node.id);
+                    errors.iter().any(|error| error.starts_with(&prefix))
+                })
+                .filter_map(|node| {
+                    let span = mount.source_span(node.id)?;
+                    let source = blueprint.source_snapshot(span.file_id)?;
+                    let text = std::str::from_utf8(source.bytes()).ok()?;
+                    Some((
+                        node.id,
+                        source.uri(),
+                        text.get(span.start..span.start + span.len),
+                    ))
+                })
+                .collect();
+            panic!("{}: {errors:#?}\nSources: {sources:#?}", story.uri);
+        });
         assert!(!ui.draw_list().commands().is_empty(), "{}", story.uri);
     }
 }
@@ -169,7 +201,23 @@ fn controls_story_drags_the_range_and_switches_palettes() {
     let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.controls").unwrap();
-    let mut ui = mount(load(story), story);
+    let source = r#"@fret(1)
+import "@fret_ui/stories/app/controls.fret" as controls
+import { light, dark, high_contrast } from "@fret_ui/app/core.fret"
+export component Story() {
+    state dark_palette: Bool = false
+    col(key: "story_scope", w: 100%, h: 100%)
+        @theme(apply: $env.prefers_high_contrast ? high_contrast : (dark_palette ? dark : light)) {
+        controls::Story()
+    }
+}
+"#;
+    let mut ui = mount(package_fixtures::fixture(source), story);
+    let scope = ui.tree.find_by_key(ui.root(), "story_scope").unwrap();
+    let [controls] = ui.tree.children(scope) else {
+        panic!("expected the controls story inside its theme scope");
+    };
+    let controls = *controls;
     let track = package_fixtures::part(&ui, "track");
     let rail = ui.tree.children(track)[0];
     let thumb = Finder::Label("Minimum").and(Finder::Role(SemanticsRole::Slider));
@@ -180,16 +228,33 @@ fn controls_story_drags_the_range_and_switches_palettes() {
     ui.drag(&thumb, [80.0, 0.0], true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.tree.bounds(lower).unwrap().x > before.x);
-    let range = ui.mounted().unwrap().state_path(None, "range").unwrap();
+    let range = ui
+        .mounted()
+        .unwrap()
+        .state_path(Some(controls), "range")
+        .unwrap();
     let range = ui.store.get(range).unwrap().as_list().unwrap();
     assert!(range[0].as_f64().unwrap() > 25.0);
     assert_eq!(range[1].as_f64(), Some(75.0));
 
+    let root = ui.root();
+    let dark_palette = ui
+        .mounted()
+        .unwrap()
+        .state_path(None, "dark_palette")
+        .unwrap();
+    let viewport = ViewportMetrics::new(story.header.viewport.map(|length| length as f32).into());
+    let mut environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
     let mut colors = Vec::new();
-    for theme in ["light", "dark", "high_contrast"] {
-        ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, [theme.into()]))
-            .unwrap()
-            .unwrap();
+    for (theme, dark, high_contrast) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("high_contrast", true, true),
+    ] {
+        let _ = ui.store.set(dark_palette, UiValue::Bool(dark));
+        environment.high_contrast = high_contrast;
+        ui.store
+            .set_surface_environment(&ui.tree, root, environment);
         ui.pump(Duration::ZERO).unwrap();
         let color = ui.tree.style(rail).unwrap().background;
         assert!(

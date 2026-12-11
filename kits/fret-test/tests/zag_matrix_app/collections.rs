@@ -1,8 +1,8 @@
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{Collection, WriteIssue};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    UiAction, Utf16Range, input::PointerPhase, layout::Direction, semantics::SemanticsRole,
+    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, PointerButton, PointerId, UiAction,
+    Utf16Range, input::PointerPhase, layout::Direction, semantics::SemanticsRole,
 };
 use fret_data::{UiValue, frame::SettlementOutcome};
 use fret_test::{Finder, FretTester};

@@ -855,11 +855,19 @@ export component Main() {
             .iter()
             .any(|finding| finding["rule_id"] == "truncated_text")
     );
-    assert!(
-        findings
-            .iter()
-            .any(|finding| finding["rule_id"] == "text-scale-2x"
-                && finding["measurements"]["new_overlap"].is_object())
+    let overlapping = source
+        .replace("w: 26px", "w: 50px")
+        .replace("w: 80px", "w: 80px, margin_start: -22px");
+    fs::write(&path, overlapping).unwrap();
+    preview(&args[..3], true);
+    let failed = preview(&args, false);
+    assert!(failed["oracle"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["rule_id"] == "text-scale-2x"
+            && finding["measurements"]["new_overlap"].is_object()),
+        "{failed}"
     );
 
     fs::write(&path, source.replace("0.75rem", "12px")).unwrap();
@@ -1100,7 +1108,8 @@ export component Main() {
     let overlay_path = dir.path().join("overlay.fret");
     let unscrollable = r#"@fret(1)
 export component Main() wraps headless::Select {
-    col &picker(open: true, a11y_label: "Choose") @portal_host(space: .local, clip: .surface) {
+    col &picker(open: true, a11y_label: "Choose")
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
         row &trigger(w: 120px, h: 24px, a11y_label: "Choose") as part trigger {
             text("Choose")
         }
@@ -1134,7 +1143,7 @@ export component Main() wraps headless::Select {
     state open: Bool = false
     state choice: String = "1"
     col &picker(open <=> open, value <=> choice, a11y_label: "Choose")
-        @portal_host(space: .local, clip: .surface) {
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
         row &trigger(w: 120px, h: 28px, a11y_label: "Choose") as part trigger {
             text("Choose")
         }

@@ -376,7 +376,10 @@ impl vm::VmInputs for Inputs<'_> {
     }
 
     fn sandbox_limits(&self) -> Option<&crate::SandboxLimits> {
-        self.mount.sandbox.as_ref().map(|sandbox| &sandbox.policy.limits)
+        self.mount
+            .sandbox
+            .as_ref()
+            .map(|sandbox| &sandbox.policy.limits)
     }
 
     fn allow_mod_hdr_headroom(&self) -> bool {
@@ -1894,7 +1897,6 @@ struct Projection<'a> {
     text_reveal: TextReveal,
     selectable: bool,
     hit: Option<fret_core::PointerFilter>,
-    wrap_false: bool,
     sprite_fit: fret_render::TextureFit,
     sprite: Option<SpriteProjection>,
     bg_image: Option<Option<BgImageProjection>>,
@@ -2269,7 +2271,6 @@ impl<'a> Projection<'a> {
             text_reveal: TextReveal::default(),
             selectable: false,
             hit: None,
-            wrap_false: false,
             sprite_fit: fret_render::TextureFit::Fill,
             sprite: matches!(node.defaults.kind, NodeKind::Sprite { .. })
                 .then(SpriteProjection::default),
@@ -2638,6 +2639,32 @@ impl<'a> Projection<'a> {
                         color: value.field(0)?.as_color()?,
                     })
                 })();
+            }
+            "outline" => {
+                // Record members are sorted by name: color, optional offset, width.
+                let ring = (|| {
+                    let len = value.len()?;
+                    let color = value.field(0)?.as_color()?;
+                    let width = self.pixels(value.field(len.checked_sub(1)?)?)?.max(0.0);
+                    let offset = if len == 3 {
+                        value.field(1).and_then(|value| self.pixels(value)).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let limit = if input.layer.is_some() {
+                        8.0 * self.density
+                    } else {
+                        f32::MAX
+                    };
+                    Some((color, width.min(limit), offset.clamp(-limit, limit)))
+                })();
+                if ring.is_some() || self.style.decoration.is_some() {
+                    let (color, width, offset) = ring.unwrap_or_default();
+                    let paint = self.style.decoration.get_or_insert_default();
+                    paint.ring_color = color;
+                    paint.ring_width = width;
+                    paint.ring_offset = offset;
+                }
             }
             "text_shadow" => {
                 self.typography.shadow = (|| {
@@ -3009,15 +3036,6 @@ impl<'a> Projection<'a> {
                     }));
                 }
             }
-            "wrap" => {
-                let wraps = value.as_bool() == Some(true);
-                self.wrap_false = value.as_bool() == Some(false);
-                self.style.flex_wrap = if wraps {
-                    fret_core::layout::FlexWrap::Wrap
-                } else {
-                    fret_core::layout::FlexWrap::NoWrap
-                };
-            }
             "id" if node.tag == "render_slot" => {
                 if let Some(id) = value.as_i64().and_then(|id| u32::try_from(id).ok()) {
                     let kind = NodeKind::RenderSlot { id };
@@ -3359,12 +3377,6 @@ impl<'a> Projection<'a> {
 
     fn complete_style(&mut self) {
         use fret_core::PointerFilter;
-        if self.wrap_false && self.style.topology == Some(ContainerTopology::Flow) {
-            self.style.topology = Some(match self.style.flow_axis {
-                fret_core::layout::LayoutAxis::Y => ContainerTopology::Col,
-                fret_core::layout::LayoutAxis::X => ContainerTopology::Row,
-            });
-        }
         if let Some(hit) = self.hit {
             self.style.pointer_filter = hit;
         } else if self.style.pointer_filter == PointerFilter::IgnoreSelf

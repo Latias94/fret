@@ -204,7 +204,7 @@ export component CraftPage() {
                     }
                     flow(wrap: true, gap: $app::AppTokens.space.sm) {
                         app::Button(
-                            label: motion_playing == true ? "Pause" : "Play",
+                            label: (motion_playing ?? false) ? "Pause" : "Play",
                             size: .Sm,
                             variant: .Outline,
                         ) {

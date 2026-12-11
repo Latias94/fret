@@ -1595,6 +1595,13 @@ impl MountedBundle {
     }
 
     #[cfg(feature = "source")]
+    pub(crate) fn reads_path(&self, path: PathId) -> bool {
+        self.invalidation
+            .as_ref()
+            .is_some_and(|invalidation| invalidation.reads_path(path))
+    }
+
+    #[cfg(feature = "source")]
     pub(crate) fn structure_generation(&self) -> u64 {
         self.structure_generation
     }

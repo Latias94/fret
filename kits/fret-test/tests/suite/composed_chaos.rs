@@ -493,7 +493,8 @@ fn row_menu_retires_on_mutation(collection: Collection, mutation: Mutation) {
             let definition = collection
                 .definition()
                 .replace("key: \"rows\"", "key: \"replacement-rows\"");
-            let replacement = format!("{replacement}\ncomponent ReplacementRows() {{ {definition} }}");
+            let replacement =
+                format!("{replacement}\ncomponent ReplacementRows() {{ {definition} }}");
             ui.reload(parse_blueprint(&replacement).unwrap()).unwrap();
             ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
                 tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});

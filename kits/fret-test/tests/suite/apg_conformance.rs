@@ -516,7 +516,7 @@ form(key: "form", labelled_by: &form_label) {
         text("Name", key: "label") as part label
         text &hint("Use your full name", key: "hint")
         text_input(key: "name", h: 32px, caret_blink_ms: 0) as part input
-        text("", key: "error", aria_live: "assertive") as part error
+        text("", key: "error", aria_live: .assertive) as part error
     }
     button(key: "submit", a11y_label: "Register", h: 32px) as part trigger
 }

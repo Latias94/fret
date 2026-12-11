@@ -82,8 +82,6 @@ export(package) component ChoiceRow<K>(
 
 component SelectControl<K>(
     label: String,
-    label_ref: String?,
-    description_ref: String?,
     invalid: Bool,
     inout value: K? = null,
     options: List<ChoiceItem>,
@@ -111,8 +109,6 @@ component SelectControl<K>(
             skin: FieldSkin,
             disabled: disabled || (!virtualized && len(options) + len(items) == 0),
             a11y_label: label,
-            labelled_by: label_ref,
-            described_by: description_ref,
             placeholder: placeholder,
             aria_invalid: invalid,
         ) as export part trigger: Skin<Paint, Typography> {
@@ -198,11 +194,9 @@ export component Select<K>(
         required: required,
         ...root,
     ) as export part root = root: Skin<Paint> {
-        fill(label_ref, description_ref, invalid) {
+        fill(invalid) {
             SelectControl::<K>(
                 label: label,
-                label_ref: label_ref,
-                description_ref: description_ref,
                 invalid: invalid,
                 value <=>? value,
                 options: options,

@@ -130,13 +130,11 @@ export component WorkspacePage(
                                 required: true,
                                 required_message: "Enter a project name.",
                             ) {
-                                fill(label_ref, description_ref, invalid) {
+                                fill(invalid) {
                                     text_input &workspace_name(
                                         key: "workspace_name",
                                         skin: app::FieldSkin,
                                         w: 100%,
-                                        labelled_by: label_ref,
-                                        described_by: description_ref,
                                         aria_invalid: invalid,
                                         value <=> project_name using .change,
                                     )

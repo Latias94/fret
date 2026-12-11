@@ -152,14 +152,23 @@ fn hdr_hex_error_is_related_to_the_focused_editor_and_escape_rolls_back_the_draf
     // The mounted color skin consumes the host's validation projection.
     publish(&mut ui, "picker_view", picker_view(Some("hex"), true));
     tick(&mut ui);
-    let error = ui.tree.node_ids().find(|&node| {
-        ui.tree.text_content(node).is_some_and(|text| text.as_str() == "Enter #RRGGBB or #RRGGBBAA.")
-    }).unwrap();
+    let error = ui
+        .tree
+        .node_ids()
+        .find(|&node| {
+            ui.tree
+                .text_content(node)
+                .is_some_and(|text| text.as_str() == "Enter #RRGGBB or #RRGGBBAA.")
+        })
+        .unwrap();
     let native = AccessFrame::read(&ui);
     assert_eq!(native.update.focus, native.id(hex));
     assert_eq!(native.node(hex).invalid(), Some(Invalid::True));
     assert_eq!(native.node(hex).error_message(), Some(native.id(error)));
-    assert_eq!(native.node(error).value(), Some("Enter #RRGGBB or #RRGGBBAA."));
+    assert_eq!(
+        native.node(error).value(),
+        Some("Enter #RRGGBB or #RRGGBBAA.")
+    );
     assert_eq!(ui.tree.text_edit(hex).unwrap().draft(), "#MISMATCH");
 
     press(&mut ui, KeyCode::Escape);
@@ -199,7 +208,11 @@ extern hex_value: String
     let native = AccessFrame::read(&ui);
     assert!(!native.node(hex).is_disabled());
     assert_eq!(native.node(hex).value(), Some("#336699"));
-    assert!(crate::package_fixtures::parts(&ui, "exposure_track").next().is_none());
+    assert!(
+        crate::package_fixtures::parts(&ui, "exposure_track")
+            .next()
+            .is_none()
+    );
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, hex));
     replace_text(&mut ui, hex, "#12345Z");

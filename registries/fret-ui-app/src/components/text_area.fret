@@ -20,7 +20,7 @@ export component TextArea(
 ) {
     event submit()
     Field(label: label, description: description, error: error, disabled: disabled, ...root) {
-        fill(label_ref, description_ref, field_invalid) {
+        fill(field_invalid) {
             frame(w: 100%, h: height * 1px, skin: FieldSkin, overflow: .clip)
                 as export part frame: Skin<Paint> {
                 if commit == "blur" {
@@ -31,8 +31,6 @@ export component TextArea(
                         value <=>? value using .blur,
                         placeholder: placeholder,
                         a11y_label: label,
-                        labelled_by: label_ref,
-                        described_by: description_ref,
                         disabled: disabled,
                         read_only: read_only,
                         aria_invalid: invalid || field_invalid,
@@ -49,8 +47,6 @@ export component TextArea(
                         value <=>? value using .enter,
                         placeholder: placeholder,
                         a11y_label: label,
-                        labelled_by: label_ref,
-                        described_by: description_ref,
                         disabled: disabled,
                         read_only: read_only,
                         aria_invalid: invalid || field_invalid,
@@ -67,8 +63,6 @@ export component TextArea(
                         value <=>? value using .change,
                         placeholder: placeholder,
                         a11y_label: label,
-                        labelled_by: label_ref,
-                        described_by: description_ref,
                         disabled: disabled,
                         read_only: read_only,
                         aria_invalid: invalid || field_invalid,
