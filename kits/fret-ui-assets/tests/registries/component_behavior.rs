@@ -32,20 +32,20 @@ fn mount(
         .strip_prefix("@fret(1)")
         .unwrap_or(imports);
     let theme = theme.replace('-', "_");
+    let theme_name = match (registry, theme.as_str()) {
+        ("studio", "light") => "studio_light",
+        ("studio", "dark") => "studio_dark",
+        ("studio", "high_contrast") => "studio_high_contrast",
+        _ => &theme,
+    };
     let source = format!(
         r#"
         @fret(1)
 
-        import "@fret-ui/{registry}/themes/{theme}.fret"
+        import {{ {theme_name} }} from "@fret_ui/{registry}/themes/{theme}.fret"
         {imports}
-        template Fixture {{
-            box {{
-                width: 360px
-                height: 420px
-                flex-direction: "column"
-                align-items: "start"
-                padding: 8px
-                gap: 8px
+        export component Fixture() {{
+            col(w: 360px, h: 420px, align_x: .start, pad: 8px, gap: 8px) @theme(apply: {theme_name}) {{
                 {body}
             }}
         }}
@@ -107,7 +107,7 @@ fn number_field_stepper_uses_the_uncommitted_display_value() {
     let mut ui = mount(
         "app",
         "light",
-        r#"import "@fret-ui/app/components/field.fret"
+        r#"import "@fret_ui/app/components/field.fret"
         extern amount: Number?"#,
         "NumberField(value <=> amount, min: 0, max: 5)",
         store,
@@ -154,10 +154,10 @@ fn app_hover_overlays_delay_dismissal_for_the_authored_duration() {
         let mut ui = mount(
             "app",
             "light",
-            r#"import "@fret-ui/app/components/tooltip.fret""#,
+            r#"import "@fret_ui/app/components/tooltip.fret""#,
             &if trigger == "card_trigger" {
                 format!(
-                    r#"{body} {{ slot trigger {{ button {{ key: "card_trigger"; label: "Preview"; width: 80px; height: 30px }} }} }}"#
+                    r#"{body} {{ fill trigger {{ button(key: "card_trigger", a11y_label: "Preview", w: 80px, h: 30px) }} }}"#
                 )
             } else {
                 body.into()
@@ -182,17 +182,21 @@ fn app_dialog_nonmodal_and_popover_autofocus_opt_out_reach_base() {
     let mut ui = mount(
         "app",
         "light",
-        r#"import "@fret-ui/app/components/dialog.fret"
-        import "@fret-ui/app/components/popover.fret"
+        r#"import "@fret_ui/app/components/dialog.fret"
+        import "@fret_ui/app/components/popover.fret"
         state opened: Bool = false
         action outside_pressed()"#,
         r#"
-        button { key: "outside"; label: "Outside"; width: 80px; height: 24px; on click => emit outside_pressed() }
-        Dialog(modal: false)
-        Popover(open <=> opened, auto_focus: false) {
-            slot body { text_input { key: "pop_input"; width: 180px; height: 28px; autofocus: true } }
-        }
-        "#,
+button(key: "outside", a11y_label: "Outside", w: 80px, h: 24px) {
+    on click => emit outside_pressed()
+}
+Dialog(modal: false)
+Popover(open <=> opened, auto_focus: false) {
+    fill body {
+        text_input(key: "pop_input", w: 180px, h: 28px, autofocus: true)
+    }
+}
+"#,
         DataStore::new(),
     );
     ui.tree.set_reduced_motion(true);
@@ -220,8 +224,8 @@ fn studio_split_panel_caps_both_panes() {
     let mut ui = mount(
         "studio",
         "dark",
-        r#"import "@fret-ui/studio/components/split_panel.fret""#,
-        r#"SplitPanel(max_first: 230, max_second: 195) { root { width: 320px; height: 100px } }"#,
+        r#"import "@fret_ui/studio/components/split_panel.fret""#,
+        r#"SplitPanel(max_first: 230, max_second: 195, w: 320px, h: 100px)"#,
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
@@ -241,13 +245,19 @@ fn studio_log_console_collapses_adjacent_duplicates_and_retains_the_first_row() 
     let mut ui = mount(
         "studio",
         "dark",
-        r#"import "@fret-ui/studio/components/log_console.fret""#,
-        r#"LogConsole(collapsible: true, view_height: 140, rows: [
+        r#"import "@fret_ui/studio/components/log_console.fret""#,
+        r#"
+LogConsole(
+    collapsible: true,
+    view_height: 140,
+    rows: [
             { id: "first", time: "11:00", message: "Loaded", repeats: 2 },
             { id: "repeat", time: "11:01", message: "Loaded" },
             { id: "detail", message: "Loaded", detail: "Materials" },
             { id: "last", message: "Loaded" },
-        ])"#,
+        ],
+)
+"#,
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
@@ -288,27 +298,23 @@ fn studio_property_projection_reveals_actions_without_retargeting_focus() {
     let mut ui = mount(
         "studio",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/components/property_row.fret"
-        action reset_exposure(String)
-        action key_exposure(String)
-        "#,
+import "@fret_ui/studio/components/property_row.fret"
+
+action reset_exposure(String)
+
+action key_exposure(String)
+"#,
         r#"
-        PropertyRow(label: "Exposure", overridden: true, can_reset: true, can_keyframe: true) {
-            on reset => emit reset_exposure("exposure")
-            on keyframe => emit key_exposure("exposure")
-            slot control {
-                button &editor {
-                    key: "editor"
-                    value: "Edit"
-                    width: 70px
-                    height: 22px
-                }
-            }
-        }
-        "#,
+PropertyRow(label: "Exposure", overridden: true, can_reset: true, can_keyframe: true) {
+    on reset => emit reset_exposure("exposure")
+    on keyframe => emit key_exposure("exposure")
+    fill control {
+        button &editor(key: "editor", a11y_label: "Edit", w: 70px, h: 22px)
+    }
+}
+"#,
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
@@ -408,11 +414,10 @@ fn studio_dirty_dock_tab_projects_hover_and_focus_without_moving_focus() {
     let mut ui = mount(
         "studio",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/components/dock_tab_bar.fret"
-        "#,
+import "@fret_ui/studio/components/dock_tab_bar.fret"
+"#,
         r#"DockTabBar(tabs: tabs, active: active)"#,
         store,
     );
@@ -467,11 +472,10 @@ fn studio_dirty_nonclosable_tab_keeps_its_dot_on_hover_and_focus() {
     let mut ui = mount(
         "studio",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/components/dock_tab_bar.fret"
-        "#,
+import "@fret_ui/studio/components/dock_tab_bar.fret"
+"#,
         r#"DockTabBar(tabs: tabs, active: active)"#,
         store,
     );
@@ -514,22 +518,18 @@ fn app_accordion_and_field_project_controller_and_authored_state() {
     let mut ui = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/accordion.fret"
-        import "@fret-ui/app/components/field.fret"
-        "#,
+import "@fret_ui/app/components/accordion.fret"
+
+import "@fret_ui/app/components/field.fret"
+"#,
         r#"
-        Accordion(items: sections, multiple: true, expanded: expanded)
-        Field(label: "Name", description: "Use a short name", error: error, disabled: disabled) {
-            text_input &input {
-                key: "input"
-                width: 140px
-                height: 24px
-            }
-        }
-        "#,
+Accordion(items: sections, multiple: true, expanded: expanded)
+Field(label: "Name", description: "Use a short name", error: error, disabled: disabled) {
+    text_input &input(key: "input", w: 140px, h: 24px)
+}
+"#,
         store,
     );
     ui.pump(Duration::from_millis(200)).unwrap();
@@ -610,24 +610,19 @@ fn app_flipped_popover_keeps_the_bottom_pivot_and_title_on_close() {
     let mut ui = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/popover.fret"
-        "#,
+import "@fret_ui/app/components/popover.fret"
+"#,
         r#"
-        box {
-            position: "absolute"
-            inset-top: 385px
-            Popover(open: open, title: title) {
-            slot body {
-                text {
-                    value: "Content"
-                }
-            }
+frame(offset_y: 385px, anchor: .top_start) {
+    Popover(open: open, title: title) {
+        fill body {
+            text("Content")
         }
-        }
-        "#,
+    }
+}
+"#,
         store,
     );
     ui.pump(Duration::ZERO).unwrap();
@@ -663,11 +658,10 @@ fn inspector_disclosure_uses_local_state_or_a_writable_host_path() {
     let mut tester = mount(
         "studio",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/components/inspector_section.fret"
-        "#,
+import "@fret_ui/studio/components/inspector_section.fret"
+"#,
         r#"
         InspectorSection &local(label: "Local") {
             text {
@@ -734,11 +728,10 @@ fn embedded_toast_paints_its_dismiss_icon_on_the_first_frame() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/toast.fret"
-        "#,
+import "@fret_ui/app/components/toast.fret"
+"#,
         r#"Toast(open: true, show_dismiss: true)"#,
         DataStore::new(),
     );
@@ -762,13 +755,13 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/slider.fret"
-        extern slider_level: Number = "host.level"
-        "#,
-        r#"Slider(value <=> slider_level, orientation: "vertical")"#,
+import "@fret_ui/app/components/slider.fret"
+
+extern slider_level: Number = "host.level"
+"#,
+        r#"Slider(value <=> slider_level, orientation: .vertical)"#,
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -810,21 +803,15 @@ fn field_text_is_centered_and_invalid_border_survives_keyboard_focus() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/field.fret"
-        "#,
+import "@fret_ui/app/components/field.fret"
+"#,
         r#"
-        button &before {
-            key: "before"
-            width: 70px
-            height: 28px
-            aria-label: "Before"
-        }
-        Input(label: "Project", value: host.name, error: "Use a unique name")
-        NumberField(label: "Samples", value: host.count)
-        "#,
+button &before(key: "before", w: 70px, h: 28px, a11y_label: "Before")
+Input(label: "Project", value: host.name, error: "Use a unique name")
+NumberField(label: "Samples", value: host.count)
+"#,
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -876,12 +863,12 @@ fn studio_scrub_and_vec3_keep_invalid_borders_inside_keyboard_focus_rings() {
         let mut tester = mount(
             "studio",
             "dark",
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/studio/components/scrub_number.fret"
-            import "@fret-ui/studio/components/vec3_row.fret"
-            "#,
+import "@fret_ui/studio/components/scrub_number.fret"
+
+import "@fret_ui/studio/components/vec3_row.fret"
+"#,
             body,
             store,
         );
@@ -924,25 +911,24 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
         let mut tester = mount(
             "app",
             theme,
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/app/components/segmented_control.fret"
-            import "@fret-ui/app/components/tabs.fret"
-            import "@fret-ui/app/components/password_input.fret"
-            action test_submit() = "test.submit"
-            "#,
+import "@fret_ui/app/components/segmented_control.fret"
+
+import "@fret_ui/app/components/tabs.fret"
+
+import "@fret_ui/app/components/password_input.fret"
+
+action test_submit() = "test.submit"
+"#,
             r#"
-            button &before {
-                key: "before"
-                width: 70px
-                height: 28px
-                aria-label: "Before"
-            }
-            SegmentedControl(items: host.items, selected: host.selected)
-            Tabs(items: host.items, selected: host.selected)
-            PasswordInput(show_submit: true) { on submit => emit test_submit() }
-            "#,
+button &before(key: "before", w: 70px, h: 28px, a11y_label: "Before")
+SegmentedControl(items: host.items, selected: host.selected)
+Tabs(items: host.items, selected: host.selected)
+PasswordInput(show_submit: true) {
+    on submit => emit test_submit()
+}
+"#,
             store,
         );
         tester.pump(Duration::ZERO).unwrap();
@@ -1024,23 +1010,17 @@ fn datagrid_tiles_keep_selected_fill_and_border_on_hover() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/data_grid.fret"
-        "#,
+import "@fret_ui/app/components/data_grid.fret"
+"#,
         r#"
-        DataGrid() {
-            slot tile {
-                box &tile {
-                    key: "tile"
-                    class: "app-data-grid-tile"
-                    width: 92px
-                    height: 54px
-                }
-            }
-        }
-        "#,
+DataGrid() {
+    fill tile {
+        frame &tile(key: "tile", w: 92px, h: 54px)
+    }
+}
+"#,
         DataStore::new(),
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -1082,14 +1062,11 @@ fn split_panel_paints_a_one_pixel_resting_divider_with_a_wider_hit_target() {
         let mut tester = mount(
             "studio",
             theme,
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/studio/components/split_panel.fret"
-            "#,
-            &format!(
-                r#"SplitPanel(orientation: "{orientation}") {{ root {{ width: 320px; height: 100px }} }}"#
-            ),
+import "@fret_ui/studio/components/split_panel.fret"
+"#,
+            &format!(r#"SplitPanel(orientation: "{orientation}", w: 320px, h: 100px)"#),
             DataStore::new(),
         );
         tester.pump(Duration::ZERO).unwrap();
@@ -1124,17 +1101,12 @@ fn studio_checked_checkbox_keeps_its_keyboard_focus_stroke_visible() {
         let mut ui = mount(
             "studio",
             theme,
-            r#"import "@fret-ui/studio/components/property_row.fret""#,
+            r#"import "@fret_ui/studio/components/property_row.fret""#,
             r#"
-            checkbox {
-                default-value: true
-                box @part(trigger) {
-                    key: "studio-check"
-                    class: "studio-inspector-checkbox"
-                    aria-label: "Visible"
-                }
-            }
-            "#,
+checkbox(value: true) {
+    frame(key: "studio-check", a11y_label: "Visible") as part trigger
+}
+"#,
             DataStore::new(),
         );
         ui.pump(Duration::ZERO).unwrap();
@@ -1165,12 +1137,14 @@ fn studio_destructive_menu_option_paints_its_press_with_readable_ink() {
         let mut ui = mount(
             "studio",
             theme,
-            r#"import "@fret-ui/studio/components/context_menu.fret""#,
+            r#"import "@fret_ui/studio/components/context_menu.fret""#,
             r#"
-            ContextMenu(items: [{ id: "delete", label: "Delete selection", variant: "destructive" }]) {
-                slot trigger { text("Actions") }
-            }
-            "#,
+ContextMenu(items: [{ id: "delete", label: "Delete selection", variant: "destructive" }]) {
+    fill trigger {
+        text("Actions")
+    }
+}
+"#,
             DataStore::new(),
         );
         ui.pump(Duration::ZERO).unwrap();
@@ -1206,7 +1180,7 @@ fn studio_palette_launcher_focus_and_result_highlight_paint_independently() {
         "studio",
         "dark",
         r#"
-        import "@fret-ui/studio/components/command_palette.fret"
+        import "@fret_ui/studio/components/command_palette.fret"
         state open: Bool = false
         state query: String = ""
         "#,
@@ -1240,26 +1214,15 @@ fn datagrid_viewport_is_a_tab_stop_and_routes_arrow_navigation() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/data_grid.fret"
-        "#,
+import "@fret_ui/app/components/data_grid.fret"
+"#,
         r#"
-        button &before {
-            key: "before"
-            width: 70px
-            height: 28px
-            aria-label: "Before"
-        }
-        DataGrid()
-        button &after {
-            key: "after"
-            width: 70px
-            height: 28px
-            aria-label: "After"
-        }
-        "#,
+button &before(key: "before", w: 70px, h: 28px, a11y_label: "Before")
+DataGrid()
+button &after(key: "after", w: 70px, h: 28px, a11y_label: "After")
+"#,
         DataStore::new(),
     );
     let mut grids = GridMounts::default();
@@ -1320,11 +1283,10 @@ fn command_palette_shows_empty_state_only_when_the_query_has_no_matches() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/command_palette.fret"
-        "#,
+import "@fret_ui/app/components/command_palette.fret"
+"#,
         r#"CommandPalette(presentation: "embedded", open: true, items: host.commands)"#,
         store,
     );
@@ -1360,29 +1322,18 @@ fn custom_tooltip_trigger_has_one_tab_stop_and_shows_on_focus_or_hover() {
     let mut tester = mount(
         "app",
         "light",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/components/tooltip.fret"
-        "#,
+import "@fret_ui/app/components/tooltip.fret"
+"#,
         r#"
-        Tooltip(message: "Open document settings") {
-            slot trigger {
-                button &custom {
-                    key: "custom"
-                    width: 120px
-                    height: 28px
-                    aria-label: "Settings"
-                }
-            }
-        }
-        button &after {
-            key: "after"
-            width: 70px
-            height: 28px
-            aria-label: "After"
-        }
-        "#,
+Tooltip(message: "Open document settings") {
+    fill trigger {
+        button &custom(key: "custom", w: 120px, h: 28px, a11y_label: "Settings")
+    }
+}
+button &after(key: "after", w: 70px, h: 28px, a11y_label: "After")
+"#,
         DataStore::new(),
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -1445,7 +1396,7 @@ fn datatable_keeps_its_fixed_header_in_the_same_semantic_table_as_its_rows() {
     let mut tester = mount(
         "app",
         "light",
-        r#"import "@fret-ui/app/components/data_table.fret""#,
+        r#"import "@fret_ui/app/components/data_table.fret""#,
         r#"DataTable(label: "Exports", columns: host.columns, rows: host.rows, viewport_height: 48)"#,
         store,
     );
@@ -1498,7 +1449,7 @@ fn datatable_publishes_the_virtual_row_count_on_the_table_with_the_fixed_header(
     let mut tester = mount(
         "app",
         "light",
-        r#"import "@fret-ui/app/components/data_table.fret""#,
+        r#"import "@fret_ui/app/components/data_table.fret""#,
         r#"DataTable(label: "Exports", columns: host.columns, viewport_height: 30)"#,
         store,
     );
@@ -1552,11 +1503,10 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
         let mut tester = mount(
             "app",
             theme,
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/app/components/button.fret"
-            "#,
+import "@fret_ui/app/components/button.fret"
+"#,
             r#"
             Button &solid(label: "Apply")
             Button &secondary(label: "Secondary", variant: Secondary)
@@ -1677,25 +1627,25 @@ fn wave2c_dialog_embedded_confirm_dialog_root_style_and_icon_button_regressions(
         "app",
         "dark",
         r#"
-        import "@fret-ui/app/components/dialog.fret"
-        import "@fret-ui/app/components/confirm_dialog.fret"
+        import "@fret_ui/app/components/dialog.fret"
+        import "@fret_ui/app/components/confirm_dialog.fret"
         extern embedded_open: Bool
         extern confirm_open: Bool
         action confirmed()
         "#,
         r#"
-        Dialog(
-            open <=> embedded_open,
-            presentation: Embedded,
-            title: "Inline settings",
-            description: "Embedded panel body",
-            show_cancel: true,
-            show_confirm: true,
-        ) {
-            on confirm => emit confirmed()
-        }
-        ConfirmDialog(open <=> confirm_open, title: "Archive project")
-        "#,
+Dialog(
+    open <=> embedded_open,
+    presentation: Embedded,
+    title: "Inline settings",
+    description: "Embedded panel body",
+    show_cancel: true,
+    show_confirm: true,
+) {
+    on confirm => emit confirmed()
+}
+ConfirmDialog(open <=> confirm_open, title: "Archive project")
+"#,
         store,
     );
     ui.pump(Duration::ZERO).unwrap();
@@ -1745,15 +1695,15 @@ fn wave2c_dialog_embedded_confirm_dialog_root_style_and_icon_button_regressions(
     let mut ui = mount(
         "app",
         "dark",
-        r#"import "@fret-ui/app/components/button.fret""#,
+        r#"import "@fret_ui/app/components/button.fret""#,
         r#"
-        Button(label: "Close panel", size: Icon, variant: Ghost, test_id: "icon_with_prefix") {
-            slot prefix {
-                box { width: 14px; height: 14px }
-            }
-        }
-        Button(label: "Fallback", size: Icon, variant: Outline, test_id: "icon_fallback")
-        "#,
+Button(label: "Close panel", size: Icon, variant: Ghost, test_id: "icon_with_prefix") {
+    fill prefix {
+        frame(w: 14px, h: 14px)
+    }
+}
+Button(label: "Fallback", size: Icon, variant: Outline, test_id: "icon_fallback")
+"#,
         DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();

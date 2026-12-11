@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use fret_base::{ControlEvent, ControlInput, PartId, TreeRow, TreeViewSkin};
+use fret_base::{ControlEvent, ControlInput, PartId, TreeRow};
 use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
     NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree, UiValue,
@@ -20,10 +20,6 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SurfaceEnvironment,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_render::{BorderStyle, Color, DrawCmd, DrawList, Rect};
@@ -35,7 +31,6 @@ use fret_tooling::{
     oracle::{OracleStatus, OracleVerdict, inspect_drawlist_focus},
     standard_tags,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 #[path = "fixtures/inspector_color.rs"]
 mod inspector_color;
@@ -71,15 +66,7 @@ fn mount_dynamic_scene(
     direction: Direction,
     configure_env: impl FnOnce(&mut SurfaceEnvironment),
 ) -> FretTester {
-    let mut memory = MemoryAssetProvider::default();
-    memory
-        .insert("scene.fret", AssetBytes::Shared(source.as_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let uri = AssetUri::new("scene.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded scene load unexpectedly pending");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut store = DataStore::new();
     let locale = if direction == Direction::Rtl {
         "ar"
@@ -150,22 +137,25 @@ fn mouse(ui: &mut FretTester, phase: PointerPhase, node: NodeId) {
 fn command_palette_press_preserves_the_current_row_inset() {
     for registry in ["app", "studio"] {
         let call = if registry == "app" {
-            "CommandPalette(open <=> open, items: [{ id: \"align\", label: \"Align\" }])"
+            "CommandPalette(open <=> open, items: [{ id: 1, label: \"Align\" }])"
         } else {
-            "CommandPalette(open <=> open, query <=> query, commands: [{ id: \"align\", label: \"Align\" }])"
+            "CommandPalette(open <=> open, query <=> query, commands: [{ id: 1, label: \"Align\" }])"
         };
         for theme in ["light", "dark", "high_contrast"] {
+            let (theme_name, tokens, base_theme) = if registry == "studio" {
+                (format!("studio_{theme}"), "StudioTokens", "dark")
+            } else {
+                (theme.to_owned(), "AppTokens", "light")
+            };
             let source = format!(
                 r#"@fret(1)
-import "@fret-ui/{registry}/themes/{theme}.fret"
-import "@fret-ui/{registry}/components/command_palette.fret"
-export template Scene {{
+import {{ {theme_name} }} from "@fret_ui/{registry}/themes/{theme}.fret"
+import {{ {tokens} }} from "@fret_ui/{registry}/themes/{base_theme}.fret"
+import "@fret_ui/{registry}/components/command_palette.fret"
+export component Scene() {{
     state open: Bool = true
     {query}
-    col {{
-        width: 100%
-        height: 100%
-        bg: $(surface.base)
+    col(w: 100%, h: 100%, bg: ${tokens}.surface.base) @theme(apply: {theme_name}) {{
         {call}
     }}
 }}
@@ -227,25 +217,31 @@ export template Scene {{
 #[test]
 fn app_invalid_controls_keep_a_border_and_add_a_halo_on_focus() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/segmented_control.fret"
-import "@fret-ui/app/components/slider.fret"
-import "@fret-ui/app/components/switch.fret"
-import "@fret-ui/app/components/toggle.fret"
-export template Scene {
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { SegmentedControl } from "@fret_ui/app/components/segmented_control.fret"
+
+import { Slider } from "@fret_ui/app/components/slider.fret"
+
+import { Switch } from "@fret_ui/app/components/switch.fret"
+
+import { Toggle } from "@fret_ui/app/components/toggle.fret"
+
+export component Scene() {
     state writing: Bool = true
     state pinned: Bool = true
-    state segment: RowKey? = "summary"
+    state segment: RowKey? = 1u64
     state gain: Number = 60
-    col {
-        width: 100%
-        height: 100%
-        padding: $(space.lg)
-        gap: $(space.md)
-        bg: $(surface.base)
+    col(w: 100%, h: 100%, pad: $AppTokens.space.lg, gap: $AppTokens.space.md, bg: $AppTokens.surface.base) {
         Switch(checked <=> writing, label: "Write", aria_invalid: true)
         Toggle(checked <=> pinned, label: "Pin", aria_invalid: true)
-        SegmentedControl(items: [{ id: "summary", label: "Summary" }], selected <=> segment, aria_invalid: true)
+        SegmentedControl(
+            items: [{ id: 1u64, label: "Summary" }],
+            selected <=> segment,
+            aria_invalid: true,
+        )
         Slider(value <=> gain, label: "Gain", aria_invalid: true)
     }
 }
@@ -280,11 +276,16 @@ export template Scene {
 #[test]
 fn app_tabs_keep_pending_paint_separate_from_selection() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/tabs.fret"
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Tabs } from "@fret_ui/app/components/tabs.fret"
+
 action select(RowKey)
-export template Scene {
-    Tabs(selected: "a", items: [{ id: "a", label: "Accepted" }, { id: "b", label: "Pending" }]) {
+
+export component Scene() {
+    Tabs(selected: 1u64, items: [{ id: 1u64, label: "Accepted" }, { id: 2u64, label: "Pending" }]) {
         on change(key) => emit select(key)
     }
 }
@@ -322,16 +323,16 @@ export template Scene {
 #[test]
 fn studio_outliner_dims_selection_when_focus_leaves_the_tree() {
     let source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/tree_outliner.fret"
-export template Scene {
-    state selection: Value = "camera"
-    col {
-        width: 320px
-        height: 180px
-        bg: $(surface.base)
-        TreeOutliner(selection_mode: "single", selection <=> selection)
-        button { key: "outside"; label: "Outside" }
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { TreeOutliner } from "@fret_ui/studio/components/tree_outliner.fret"
+
+export component Scene() {
+    state selection: List<RowKey> = [1u64]
+    col(w: 320px, h: 180px, bg: $StudioTokens.surface.base) {
+        TreeOutliner(selection <=> selection, row_capacity: 8)
+        button(key: "outside", a11y_label: "Outside")
     }
 }
 "#;
@@ -339,22 +340,14 @@ export template Scene {
     let root = ui.root();
     let outline = find(&ui, Finder::Key("outline"));
     let control = ui.base.control(outline).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8),
-        )
-        .unwrap();
-        base.set_tree_view_rows(
+    ui.with_mount(|tree, store, base, _| {
+        base.set_tree_view_rows_by_key(
             tree,
             store,
             control,
             [
-                TreeRow::new("camera", "Camera"),
-                TreeRow::new("light", "Light"),
+                TreeRow::new_typed(1u64, "Camera"),
+                TreeRow::new_typed(2u64, "Light"),
             ],
         )
         .unwrap();
@@ -403,28 +396,30 @@ export template Scene {
 #[test]
 fn studio_asset_tiles_show_capture_and_drop_feedback() {
     let source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/asset_grid.fret"
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { AssetGrid, AssetTile } from "@fret_ui/studio/components/asset_grid.fret"
+
 extern readonly rejected: Bool
-export template Scene {
-    state selected: Value = "atlas"
-    col {
-        width: 360px
-        height: 156px
-        bg: $(surface.base)
-        AssetGrid(virtualized: true, selection <=> selected, view_height: 112, content_height: 96) {
-            slot default {
-                row {
-                    gap: $(space.sm)
-                    AssetTile(label: "Atlas", asset_key: "atlas", draggable: true, drag_kind: 17, drag_handle: 1) {
-                        root { width: 100px; height: 80px }
-                    }
-                    AssetTile(label: "River", asset_key: "river", drop_rejected: rejected) {
-                        root { width: 100px; height: 80px }
-                    }
-                    AssetTile(label: "Forest", asset_key: "forest") {
-                        root { width: 100px; height: 80px }
-                    }
+
+export component Scene() {
+    state selected: RowKey? = 1u64
+    col(w: 360px, h: 156px, bg: $StudioTokens.surface.base) {
+        AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content_height: 96px) {
+            fill {
+                row(gap: $StudioTokens.space.sm) {
+                    AssetTile(
+                        label: "Atlas",
+                        asset_key: 1u64,
+                        draggable: true,
+                        drag_kind: 17,
+                        drag_handle: 1,
+                        w: 100px,
+                        h: 80px,
+                    )
+                    AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
+                    AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
                 }
             }
         }
@@ -520,14 +515,14 @@ export template Scene {
 #[test]
 fn app_tooltip_reopens_from_its_in_flight_exit_opacity() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/tooltip.fret"
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        padding: $(space.lg)
-        bg: $(surface.base)
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Tooltip } from "@fret_ui/app/components/tooltip.fret"
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: $AppTokens.space.lg, bg: $AppTokens.surface.base) {
         Tooltip(message: "Inspect the source", delay: 0ms)
     }
 }
@@ -576,46 +571,48 @@ export template Scene {
 #[test]
 fn gpu_dynamic_game_hud_combat_and_confirmation() {
     let source = r#"@fret(1)
-import "@fret-ui/game/tokens.fret"
-import "@fret-ui/game/components/aura_strip.fret"
-import "@fret-ui/game/components/cast_bar.fret"
-import "@fret-ui/game/components/combat_vitals.fret"
-import "@fret-ui/hud/hold_action.fret"
-import "@fret-ui/hud/hotbar.fret"
-import "@fret-ui/hud/radial_wheel.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/game/themes/high_contrast.fret" }
+
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { AuraStrip } from "@fret_ui/game/components/aura_strip.fret"
+
+import { CastBar } from "@fret_ui/game/components/cast_bar.fret"
+
+import { VitalBar } from "@fret_ui/game/components/combat_vitals.fret"
+
+import { HoldAction } from "@fret_ui/hud_recipes/hold_action.fret"
+
+import { Hotbar } from "@fret_ui/hud_recipes/hotbar.fret"
+
+import { RadialWheel } from "@fret_ui/hud_recipes/radial_wheel.fret"
+
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
 extern readonly hold_progress: Number
+
 action extract()
+
 action use_slot(RowKey)
 
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        padding: $(hud.space-lg)
-        gap: $(hud.space-lg)
-        bg: $(hud.curtain)
-        row {
-            gap: $(hud.space-lg)
-            align-items: "start"
-            col {
-                width: $(hud.menu-width)
-                gap: $(hud.space-md)
+export component Scene() {
+    col(w: 100%, h: 100%, pad: $GameTokens.space_lg, gap: $GameTokens.space_lg, bg: $GameTokens.curtain) {
+        row(gap: $GameTokens.space_lg, align_y: .start) {
+            col(w: $GameTokens.menu_width, gap: $GameTokens.space_md) {
                 HoldAction(label: "Hold to extract", hold_ms: 300, progress: hold_progress) {
                     on press => emit extract()
                 }
                 Hotbar(slots: [
-                    { id: "dash", label: "Dash", cooldown: 0.65, binding: "X" },
-                    { id: "ward", label: "Ward", insufficient_resource: true, binding: "Y" },
-                    { id: "recall", label: "Recall", disabled: true, binding: "B" },
-                    { id: "tonic", label: "Tonic", binding: "A" },
-                ], current: "tonic") {
+                    { id: 2u64, label: "Dash", cooldown: 0.65, binding: "X" },
+                    { id: 3u64, label: "Ward", insufficient_resource: true, binding: "Y" },
+                    { id: 4u64, label: "Recall", disabled: true, binding: "B" },
+                    { id: 5u64, label: "Tonic", binding: "A" },
+                ], current: 5u64) {
                     on activate(id) => emit use_slot(id)
                 }
                 VitalBar(current: 0.2, shield: 0.45, segmented: true, readout: "20 / 100")
                 AuraStrip(effects: [
-                    { id: "haste", label: "Haste", stacks: 3, remaining_seconds: 1.2, expiring: true },
-                    { id: "guard", label: "Guard", remaining_seconds: 0 },
+                    { id: 6u64, label: "Haste", stacks: 3, remaining_seconds: 1.2, expiring: true },
+                    { id: 7u64, label: "Guard", remaining_seconds: 0 },
                 ])
             }
             RadialWheel(value: "ping", items: [
@@ -625,17 +622,10 @@ export template Scene {
                 { id: "mark", label: "Mark" },
             ])
         }
-        row {
-            gap: $(hud.space-md)
-            CastBar(spell: "Recall", status: Interrupted, progress: 0.47) {
-                root { flex-grow: 1; width: 0px; min-width: 0px }
-            }
-            CastBar(spell: "Blink", status: Failed, progress: 0.3) {
-                root { flex-grow: 1; width: 0px; min-width: 0px }
-            }
-            CastBar(spell: "Beacon", status: Completed, progress: 0.93) {
-                root { flex-grow: 1; width: 0px; min-width: 0px }
-            }
+        row(gap: $GameTokens.space_md) {
+            CastBar(spell: "Recall", status: .Interrupted, progress: 0.47, w: clamp(0px, 0px, .unbounded))
+            CastBar(spell: "Blink", status: .Failed, progress: 0.3, w: clamp(0px, 0px, .unbounded))
+            CastBar(spell: "Beacon", status: .Completed, progress: 0.93, w: clamp(0px, 0px, .unbounded))
         }
     }
 }
@@ -827,18 +817,16 @@ fn assert_gpu_and_cpu_parity(
 #[test]
 fn gpu_z3_hotbar_keeps_the_selected_border_while_hovered() {
     let source = r#"@fret(1)
-import "@fret-ui/game/tokens.fret"
-import "@fret-ui/hud/hotbar.fret"
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        bg: $(hud.curtain)
-        padding: 20px
-        align-items: "start"
-        Hotbar(current: "dash", slots: [
-            { id: "dash", label: "Dash", binding: "X" },
-            { id: "tonic", label: "Tonic", binding: "A" },
+
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { Hotbar } from "@fret_ui/hud_recipes/hotbar.fret"
+
+export component Scene() {
+    col(w: 100%, h: 100%, bg: $GameTokens.curtain, pad: 20px, align_x: .start) {
+        Hotbar(current: 2u64, slots: [
+            { id: 2u64, label: "Dash", binding: "X" },
+            { id: 5u64, label: "Tonic", binding: "A" },
         ])
     }
 }
@@ -877,22 +865,15 @@ export template Scene {
 #[test]
 fn gpu_z3_vital_bars_fill_from_logical_start_in_rtl() {
     let source = r#"@fret(1)
-import "@fret-ui/game/tokens.fret"
-import "@fret-ui/game/components/combat_vitals.fret"
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        direction: "rtl"
-        bg: $(hud.curtain)
-        padding: 20px
-        gap: 14px
-        VitalBar(label: "Health", current: 0.36, ghost: 0.64, shield: 0.28, readout: "36 / 100") {
-            root { width: 100% }
-        }
-        VitalBar(label: "Ward", current: 0.36, ghost: 0.64, shield: 0.28, segmented: true) {
-            root { width: 100% }
-        }
+
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { VitalBar } from "@fret_ui/game/components/combat_vitals.fret"
+
+export component Scene() {
+    col(w: 100%, h: 100%, direction: .rtl, bg: $GameTokens.curtain, pad: 20px, gap: 14px) {
+        VitalBar(label: "Health", current: 0.36, ghost: 0.64, shield: 0.28, readout: "36 / 100", w: 100%)
+        VitalBar(label: "Ward", current: 0.36, ghost: 0.64, shield: 0.28, segmented: true, w: 100%)
     }
 }
 "#;
@@ -1019,18 +1000,19 @@ fn gpu_z3_timeline_focus_paints_above_the_opaque_renderer() {
     };
 
     let source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/timeline_editor.fret"
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        padding: 16px
-        bg: $(surface.base)
-        TimelineEditor(rows: [{ id: "group", label: "Geometry", top: 0px, height: 28px, group: true,
-            child: false, collapsed: false, muted: false, locked: false, selected: false }]) {
-            root { width: 100%; height: 100% }
-        }
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { TimelineEditor } from "@fret_ui/studio/components/timeline_editor.fret"
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 16px, bg: $StudioTokens.surface.base) {
+        TimelineEditor(
+            rows: [{ id: 8u64, label: "Geometry", top: 0px, height: 28px, group: true,
+            child: false, collapsed: false, muted: false, locked: false, selected: false }],
+            w: 100%,
+            h: 100%,
+        )
     }
 }
 "#;
@@ -1117,17 +1099,20 @@ const STATE_TOLERANCE: GoldenTolerance = GoldenTolerance {
 #[test]
 fn gpu_dynamic_carousel_rotation_control() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/carousel.fret"
-export template Scene {
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Carousel } from "@fret_ui/app/components/carousel.fret"
+
+export component Scene() {
     state page: Int = 1
-    col {
-        width: 440px
-        height: 180px
-        padding: $(space.lg)
-        bg: $(surface.base)
-        Carousel(page <=> page, autoplay: 1500,
-            slides: [{ id: "a", label: "Morning light" }, { id: "b", label: "Evening light" }])
+    col(w: 440px, h: 180px, pad: $AppTokens.space.lg, bg: $AppTokens.surface.base) {
+        Carousel(
+            page <=> page,
+            autoplay: 1500,
+            slides: [{ id: 1u64, label: "Morning light" }, { id: 2u64, label: "Evening light" }],
+        )
     }
 }
 "#;
@@ -1156,16 +1141,16 @@ fn gpu_dynamic_pagination_jumps_and_shrinks_the_window() {
     use fret_core::semantics::AriaCurrent;
 
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/pagination.fret"
+
+import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
+
+import { Pagination } from "@fret_ui/app/components/pagination.fret"
+
 extern readonly page_count: Int
-export template Scene {
+
+export component Scene() {
     state page: Int = 6
-    col {
-        width: 520px
-        height: 100px
-        padding: $(space.lg)
-        bg: $(surface.base)
+    col(w: 520px, h: 100px, pad: $AppTokens.space.lg, bg: $AppTokens.surface.base) {
         Pagination(page <=> page, page_count: page_count)
     }
 }
@@ -1217,16 +1202,21 @@ export template Scene {
 #[test]
 fn gpu_dynamic_select_keeps_its_open_popup_after_selection() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/select.fret"
-export template Scene {
-    state choice: RowKey? = "Linen"
-    col {
-        width: 320px
-        height: 230px
-        padding: $(space.lg)
-        bg: $(surface.base)
-        Select(label: "Material", value <=> choice, items: ["Linen", "Canvas", "Wool"], close_on_select: false)
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Select } from "@fret_ui/app/components/select.fret"
+
+export component Scene() {
+    state choice: String? = "Linen"
+    col(w: 320px, h: 230px, pad: $AppTokens.space.lg, bg: $AppTokens.surface.base) {
+        Select(
+            label: "Material",
+            value <=> choice,
+            items: ["Linen", "Canvas", "Wool"],
+            close_on_select: false,
+        )
     }
 }
 "#;
@@ -1247,18 +1237,23 @@ export template Scene {
 #[test]
 fn gpu_dynamic_file_dropzone_distinguishes_drag_validation_and_disabled() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/file_dropzone.fret"
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { FileDropzone } from "@fret_ui/app/components/file_dropzone.fret"
+
 extern readonly invalid: Bool
+
 extern readonly disabled: Bool
-export template Scene {
-    col {
-        width: 340px
-        height: 218px
-        padding: $(space.lg)
-        bg: $(surface.base)
-        FileDropzone(show_browse: true, disabled: disabled == true,
-            error: invalid == true ? "Choose a PNG image" : "")
+
+export component Scene() {
+    col(w: 340px, h: 218px, pad: $AppTokens.space.lg, bg: $AppTokens.surface.base) {
+        FileDropzone(
+            show_browse: true,
+            disabled: disabled == true,
+            error: invalid == true ? "Choose a PNG image" : "",
+        )
     }
 }
 "#;
@@ -1295,32 +1290,43 @@ export template Scene {
 #[test]
 fn gpu_dynamic_party_damage_and_timeline_track_states() {
     let source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/timeline_editor.fret"
-import "@fret-ui/game/components/party_frame.fret"
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { TimelineEditor } from "@fret_ui/studio/components/timeline_editor.fret"
+
+import { PartyFrame } from "@fret_ui/game/components/party_frame.fret"
+
 extern readonly changed: Bool
-export template Scene {
-    row {
-        width: 744px
-        height: 270px
-        align-items: "start"
-        padding: $(space.lg)
-        gap: $(space.lg)
-        bg: $(surface.base)
+
+export component Scene() {
+    row(
+        w: 744px,
+        h: 270px,
+        align_y: .start,
+        pad: $StudioTokens.space.lg,
+        gap: $StudioTokens.space.lg,
+        bg: $StudioTokens.surface.base,
+    ) {
         PartyFrame(members: [
-            { id: "scout", name: "Avery", role_label: "Scout", health: 0.42,
+            { id: 9u64, name: "Avery", role_label: "Scout", health: 0.42,
               ghost: changed == true ? 0.76 : null, leader: true, status: "Poisoned" },
-            { id: "medic", name: "Mina", role_label: "Medic", health: 0.68,
+            { id: 10u64, name: "Mina", role_label: "Medic", health: 0.68,
               ghost: 0.9, downed: changed == true },
         ])
-        TimelineEditor(track_width: 140px, rows: [
-            { id: "position", label: "Position", top: 0px, height: 28px, group: false,
+        TimelineEditor(
+            track_width: 140px,
+            rows: [
+            { id: 10u64, label: "Position", top: 0px, height: 28px, group: false,
               child: false, collapsed: false, muted: changed == true, locked: false, selected: false },
-            { id: "rotation", label: "Rotation", top: 28px, height: 28px, group: false,
+            { id: 11u64, label: "Rotation", top: 28px, height: 28px, group: false,
               child: false, collapsed: false, muted: false, locked: changed == true, selected: false },
-            { id: "lighting", label: "Lighting", top: 56px, height: 28px, group: true,
+            { id: 12u64, label: "Lighting", top: 56px, height: 28px, group: true,
               child: false, collapsed: changed == true, muted: false, locked: false, selected: false },
-        ]) { root { width: 420px; height: 222px } }
+        ],
+            w: 420px,
+            h: 222px,
+        )
     }
 }
 "#;
@@ -1425,39 +1431,51 @@ fn assert_graph_feedback_over_host_canvas(ui: &mut FretTester, graph: NodeId, st
 #[test]
 fn gpu_dynamic_studio_chrome_scales_and_keeps_overflowed_tabs_reachable() {
     let source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/menu_bar.fret"
-import "@fret-ui/studio/components/dock_tab_bar.fret"
-import "@fret-ui/studio/components/node_graph.fret"
-import "@fret-ui/studio/components/asset_picker_popover.fret"
-import "@fret-ui/studio/components/color_picker_popover.fret"
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { MenuBar } from "@fret_ui/studio/components/menu_bar.fret"
+
+import { DockTabBar } from "@fret_ui/studio/components/dock_tab_bar.fret"
+
+import { NodeGraph } from "@fret_ui/studio/components/node_graph.fret"
+
+import { AssetPickerPopover } from "@fret_ui/studio/components/asset_picker_popover.fret"
+
+import { ColorPickerPopover } from "@fret_ui/studio/components/color_picker_popover.fret"
+
 extern readonly show_assets: Bool
+
 extern readonly show_color: Bool
+
 extern readonly valid_connection: Bool
-export template Scene {
-    state tab: RowKey? = "scene"
-    col {
-        width: 560px
-        height: 710px
-        padding: $(space.lg)
-        gap: $(space.sm)
-        bg: $(surface.base)
-        MenuBar(menus: [{ id: "file", label: "File", items: [{ id: "new", label: "New" }] }])
-        DockTabBar(active <=> tab, tabs: [
-            { id: "scene", label: "Scene overview" },
-            { id: "material", label: "Material library" },
-            { id: "animation", label: "Animation", reorder_target: "before" },
-        ]) { root { width: 248px } }
+
+export component Scene() {
+    state tab: RowKey? = 15u64
+    col(
+        w: 560px,
+        h: 710px,
+        pad: $StudioTokens.space.lg,
+        gap: $StudioTokens.space.sm,
+        bg: $StudioTokens.surface.base,
+    ) {
+        MenuBar(menus: [{ id: 13u64, label: "File", items: [{ id: 14u64, label: "New" }] }])
+        DockTabBar(
+            active <=> tab,
+            tabs: [
+            { id: 15u64, label: "Scene overview" },
+            { id: 16u64, label: "Material library" },
+            { id: 17u64, label: "Animation", reorder_target: .Before },
+        ],
+            w: 248px,
+        )
         NodeGraph(projection: { zoom: 1, lod: "full", selection_count: 0u64, hovered_port: null, preview: {
             state: valid_connection == true ? "valid" : "rejected",
             fixed: { node: 1u64, port: 2u64 }, target: { node: 3u64, port: 4u64 },
             replacing: null, reason: "Ports use different types", cubic: [],
-        } }) { root { height: 136px } }
-        row {
-            gap: $(space.lg)
-            AssetPickerPopover(open: show_assets == true, query: "Atlas", empty: true) {
-                root { width: 192px }
-            }
+        } }, h: 136px)
+        row(gap: $StudioTokens.space.lg) {
+            AssetPickerPopover(open: show_assets == true, query: "Atlas", empty: true, w: 192px)
             ColorPickerPopover(open: show_color == true, label: "Tint")
         }
     }
@@ -1544,28 +1562,24 @@ export template Scene {
 #[test]
 fn gpu_dynamic_select_collision_flip_and_focus_ring() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/select.fret" as selects
 
-export template Scene {
-    state selected: RowKey? = "vulkan"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import "@fret_ui/app/components/select.fret" as selects
+
+export component Scene() {
+    state selected: String? = "vulkan"
     state open: Bool? = false
-    col {
-        width: 320px
-        height: 220px
-        bg: $(surface.base)
-        padding: 16px
-        box { height: 136px; flex-shrink: 0 }
+    col(w: 320px, h: 220px, bg: $AppTokens.surface.base, pad: 16px) {
+        frame(h: 136px)
         selects::Select(
             label: "Render Backend",
             items: ["vulkan", "metal", "dx12", "webgpu"],
             value <=> selected,
             open <=> open,
-        ) {
-            root {
-                width: 240px
-            }
-        }
+            w: 240px,
+        )
     }
 }
 "#;
@@ -1638,53 +1652,44 @@ export template Scene {
 #[test]
 fn gpu_dynamic_studio_mixed_and_validation_error() {
     let studio_source = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/scrub_number.fret" as scrub
 
-export template Scene {
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import "@fret_ui/studio/components/scrub_number.fret" as scrub
+
+export component Scene() {
     state mixed_x: Number? = null
     state active_y: Number? = 42.5
     state active_z: Number? = -18.0
-    col {
-        width: 420px
-        height: 110px
-        bg: $(surface.base)
-        padding: 16px
-        gap: 12px
-        text {
-            value: "Transform (3 Selected — Mixed X)"
-            color: $(text.secondary)
-            font-size: 12px
-        }
-        row {
-            width: 100%
-            gap: 8px
+    col(w: 420px, h: 110px, bg: $StudioTokens.surface.base, pad: 16px, gap: 12px) {
+        text("Transform (3 Selected — Mixed X)", color: $StudioTokens.text.secondary, font_size: 12px)
+        row(w: 100%, gap: 8px) {
             scrub::ScrubNumber(
-                target <=> mixed_x,
+                value <=> mixed_x,
                 label: "X",
-                axis: "x",
+                axis: .X,
                 accessible_name: "Position X",
                 min: -100,
                 max: 100,
-                grow: 1,
+                w: 1fr,
             )
             scrub::ScrubNumber(
-                target <=> active_y,
+                value <=> active_y,
                 label: "Y",
-                axis: "y",
+                axis: .Y,
                 accessible_name: "Position Y",
                 min: -100,
                 max: 100,
-                grow: 1,
+                w: 1fr,
             )
             scrub::ScrubNumber(
-                target <=> active_z,
+                value <=> active_z,
                 label: "Z",
-                axis: "z",
+                axis: .Z,
                 accessible_name: "Position Z",
                 min: -100,
                 max: 100,
-                grow: 1,
+                w: 1fr,
             )
         }
     }
@@ -1709,16 +1714,15 @@ export template Scene {
     assert_eq!(studio_img.size(), [420, 110]);
 
     let error_source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/field.fret" as fields
 
-export template Scene {
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import "@fret_ui/app/components/field.fret" as fields
+
+export component Scene() {
     state bad_name: String = "!!"
-    col {
-        width: 360px
-        height: 120px
-        bg: $(surface.base)
-        padding: 16px
+    col(w: 360px, h: 120px, bg: $AppTokens.surface.base, pad: 16px) {
         fields::Input(
             label: "Asset Slug",
             value <=> bad_name,
@@ -1750,35 +1754,24 @@ export template Scene {
 #[test]
 fn gpu_dynamic_rtl_tabs_and_slider() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/tabs.fret" as tabs
-import "@fret-ui/app/components/slider.fret" as sliders
 
-export template Scene {
-    state active_tab: RowKey? = "first"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import "@fret_ui/app/components/tabs.fret" as tabs
+
+import "@fret_ui/app/components/slider.fret" as sliders
+
+export component Scene() {
+    state active_tab: RowKey? = 18u64
     state volume: Number = 72
-    col {
-        width: 340px
-        height: 160px
-        direction: "rtl"
-        bg: $(surface.base)
-        padding: 16px
-        gap: 14px
-        tabs::Tabs(
-            selected <=> active_tab,
-            items: [
-                { id: "first", label: "General", content: "RTL Tab 1" },
-                { id: "second", label: "Display", content: "RTL Tab 2" },
-                { id: "third", label: "Audio", content: "RTL Tab 3" },
-            ],
-        )
-        sliders::Slider(
-            label: "Output Gain",
-            value <=> volume,
-            min: 0,
-            max: 100,
-            step: 1,
-        )
+    col(w: 340px, h: 160px, direction: .rtl, bg: $AppTokens.surface.base, pad: 16px, gap: 14px) {
+        tabs::Tabs(selected <=> active_tab, items: [
+                { id: 18u64, label: "General", content: "RTL Tab 1" },
+                { id: 19u64, label: "Display", content: "RTL Tab 2" },
+                { id: 20u64, label: "Audio", content: "RTL Tab 3" },
+            ])
+        sliders::Slider(label: "Output Gain", value <=> volume, min: 0, max: 100, step: 1)
     }
 }
 "#;
@@ -1799,24 +1792,22 @@ export template Scene {
 #[test]
 fn gpu_dynamic_high_contrast_and_2x_text_scale() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/button.fret" as buttons
-import "@fret-ui/app/components/switch.fret" as switches
-import "@fret-ui/app/components/badge.fret" as badges
 
-export template Scene {
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import "@fret_ui/app/components/button.fret" as buttons
+
+import "@fret_ui/app/components/switch.fret" as switches
+
+import "@fret_ui/app/components/badge.fret" as badges
+
+export component Scene() {
     state enabled: Bool = true
-    col {
-        width: 420px
-        height: 180px
-        bg: $(surface.base)
-        padding: 16px
-        gap: 12px
-        row {
-            gap: 10px
-            align-items: "center"
-            buttons::Button(label: "Confirm", variant: Solid)
-            badges::Badge(label: "Ready", tone: Success)
+    col(w: 420px, h: 180px, bg: $AppTokens.surface.base, pad: 16px, gap: 12px) {
+        row(gap: 10px, align_y: .center) {
+            buttons::Button(label: "Confirm", variant: .Solid)
+            badges::Badge(label: "Ready", tone: .Success)
         }
         switches::Switch(checked <=> enabled, label: "High Contrast Mode")
     }
@@ -1847,28 +1838,25 @@ export template Scene {
 #[test]
 fn gpu_dynamic_150_fractional_dpi_controls() {
     let source = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/button.fret" as buttons
-import "@fret-ui/app/components/checkbox.fret" as checks
-import "@fret-ui/app/components/badge.fret" as badges
-import "@fret-ui/app/components/field.fret" as fields
 
-export template Scene {
-    state checked: Bool = true
+import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/button.fret" as buttons
+
+import "@fret_ui/app/components/checkbox.fret" as checks
+
+import "@fret_ui/app/components/badge.fret" as badges
+
+import "@fret_ui/app/components/field.fret" as fields
+
+export component Scene() {
+    state checked: Bool? = true
     state query: String = "fret-wgpu"
-    col {
-        width: 320px
-        height: 192px
-        bg: $(surface.base)
-        padding: 14px
-        gap: 10px
-        row {
-            width: 100%
-            gap: 8px
-            align-items: "center"
-            buttons::Button(label: "Build", variant: Solid)
-            buttons::Button(label: "Cancel", variant: Outline)
-            badges::Badge(label: "150% DPI", tone: Info)
+    col(w: 320px, h: 192px, bg: $AppTokens.surface.base, pad: 14px, gap: 10px) {
+        row(w: 100%, gap: 8px, align_y: .center) {
+            buttons::Button(label: "Build", variant: .Solid)
+            buttons::Button(label: "Cancel", variant: .Outline)
+            badges::Badge(label: "150% DPI", tone: .Info)
         }
         checks::Checkbox(checked <=> checked, label: "Enable pixel snapping")
         fields::Input(label: "Target Crate", value <=> query)
@@ -1956,54 +1944,74 @@ fn painted_glyphs(ui: &mut FretTester, labels: &[&str], scale: f32) -> Vec<Vec<(
 #[test]
 fn gpu_numeric_readouts_keep_their_glyph_order_and_scale_live() {
     let game = r#"@fret(1)
-import "@fret-ui/game/tokens.fret"
-import "@fret-ui/game/components/combat_vitals.fret"
-import "@fret-ui/game/components/scoreboard.fret"
-import "@fret-ui/hud/compass_bar.fret"
-import "@fret-ui/hud/minimap_frame.fret"
-import "@fret-ui/hud/resource_bar.fret"
-import "@fret-ui/hud/dialog_box.fret"
-import "@fret-ui/hud/quest_tracker.fret"
-import "@fret-ui/hud/radial_wheel.fret"
-export template Scene {
-    row { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(hud.curtain)
-        col { gap: 12px; width: 480px; flex-shrink: 0; align-items: "start"
-            VitalBar(current: 0.36, readout: "36 / 100") { root { width: 390px } }
-            ResourceBar(label: "Stamina", readout: "27 / 50") { root { width: 390px } }
+
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { VitalBar } from "@fret_ui/game/components/combat_vitals.fret"
+
+import { Scoreboard } from "@fret_ui/game/components/scoreboard.fret"
+
+import { CompassBar } from "@fret_ui/hud_recipes/compass_bar.fret"
+
+import { MinimapFrame } from "@fret_ui/hud_recipes/minimap_frame.fret"
+
+import { ResourceBar } from "@fret_ui/hud_recipes/resource_bar.fret"
+
+import { DialogBox } from "@fret_ui/hud_recipes/dialog_box.fret"
+
+import { QuestTracker } from "@fret_ui/hud_recipes/quest_tracker.fret"
+
+import { RadialWheel } from "@fret_ui/hud_recipes/radial_wheel.fret"
+
+export component Scene() {
+    row(w: 100%, h: 100%, pad: 20px, gap: 20px, bg: $GameTokens.curtain) {
+        col(gap: 12px, w: 480px, align_x: .start) {
+            VitalBar(current: 0.36, readout: "36 / 100", w: 390px)
+            ResourceBar(label: "Stamina", readout: "27 / 50", w: 390px)
             CompassBar(heading: "NE 042°")
-            MinimapFrame(coordinates: "E 128 · N 064 · 1x") { root { width: 420px } }
-            Scoreboard() { root { width: 480px } }
+            MinimapFrame(coordinates: "E 128 · N 064 · 1x", w: 420px)
+            Scoreboard(w: 480px)
         }
-        col { gap: 12px; flex-grow: 1; align-items: "start"
+        col(gap: 12px, align_x: .start, w: 1fr) {
             DialogBox(speaker: "Navigator", line: "Return to the dock.")
-            QuestTracker(quests: [{ id: "dock", label: "Reach the dock", objectives: [{ id: "key", label: "Recover the key" }] }])
+            QuestTracker(quests: [{ id: 21u64, label: "Reach the dock", objectives: [{ id: 22u64, label: "Recover the key" }] }])
             RadialWheel(items: [{ id: "signal", label: "Signal" }, { id: "guard", label: "Guard" }])
         }
     }
 }
 "#;
     let app = r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/pagination.fret"
-import "@fret-ui/app/components/carousel.fret"
-export template Scene {
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Pagination } from "@fret_ui/app/components/pagination.fret"
+
+import { Carousel } from "@fret_ui/app/components/carousel.fret"
+
+export component Scene() {
     state page: Int = 1
-    col { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(surface.base); align-items: "start"
+    col(w: 100%, h: 100%, pad: 20px, gap: 20px, bg: $AppTokens.surface.base, align_x: .start) {
         Pagination(page <=> page, page_count: 2)
         Carousel(page <=> page, slides: [{ id: 1, label: "First" }, { id: 2, label: "Second" }])
     }
 }
 "#;
     let studio = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/property_row.fret"
-import "@fret-ui/studio/components/log_console.fret"
-import "@fret-ui/studio/components/timeline_editor.fret"
-export template Scene {
-    col { width: 100%; height: 100%; padding: 20px; gap: 20px; bg: $(surface.base)
-        ColorField(hdr: true, exposure: "+1.50 EV") { root { width: 480px } }
-        LogConsole(rows: [{ id: 1, time: "12:34:56.789", level: "success", message: "Renderer initialized", repeats: 1234 }], filters: false)
-        TimelineEditor(ruler: [{ id: "tick", x: 48px, major: true, label: "01:23:45:12" }]) { root { height: 130px } }
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { ColorField } from "@fret_ui/studio/components/property_row.fret"
+
+import { LogConsole } from "@fret_ui/studio/components/log_console.fret"
+
+import { TimelineEditor } from "@fret_ui/studio/components/timeline_editor.fret"
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 20px, gap: 20px, bg: $StudioTokens.surface.base) {
+        ColorField(hdr: true, exposure: "+1.50 EV", w: 480px)
+        LogConsole(rows: [{ id: 1, time: "12:34:56.789", level: .Success, message: "Renderer initialized", repeats: 1234 }], filters: false)
+        TimelineEditor(ruler: [{ id: 23u64, x: 48px, major: true, label: "01:23:45:12" }], h: 130px)
     }
 }
 "#;
@@ -2100,3 +2108,6 @@ export template Scene {
         }
     }
 }
+
+#[path = "fixtures/packages.rs"]
+mod package_fixtures;

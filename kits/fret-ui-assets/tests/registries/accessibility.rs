@@ -21,15 +21,17 @@ fn mount(store: DataStore, body: &str) -> FretTester {
         r#"
         @fret(1)
 
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/light.fret"
+        import "@fret_ui/app/index.fret"
+        import {{ AppTokens }} from "@fret_ui/app/themes/light.fret"
         action password_submit() = "password.submit"
-        extern selected: String?
+        extern selected: RowKey?
+        extern readonly options: List<ChoiceItem>
+        extern readonly axis: String
         extern query: String
         extern notes: String
         extern dialog_open: Bool = "open"
         extern readonly progress: Number?
-        template Main {{
+        export component Main() {{
             {body}
         }}
         "#
@@ -134,23 +136,13 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            button &before {
-                key: "before"
-                value: "Before"
-            }
-            RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
-            button &after {
-                key: "after"
-                value: "After"
-            }
-            box &pressed_color {
-                key: "pressed_color"
-                bg: $(accent.subtle)
-            }
-        }
-        "#,
+col() {
+    button &before(key: "before", a11y_label: "Before")
+    RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
+    button &after(key: "after", a11y_label: "After")
+    frame &pressed_color(key: "pressed_color", bg: $AppTokens.accent.subtle)
+}
+"#,
     );
     let group = one(&ui, Finder::Key("radio_options"));
     let label = one(&ui, Finder::Key("radio_group_label"));
@@ -258,7 +250,10 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     const SECRET: &str = "F6a-private-draft";
     let mut ui = mount(
         DataStore::new(),
-        r#"PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) { on submit => emit password_submit() }"#,
+        r#"state password: Secret<String> = ""
+PasswordInput(value <=> password, label: "Preview password", error: "Password is required", show_submit: true) {
+    on submit => emit password_submit()
+}"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
     let button = one(&ui, Finder::Key("password_submit"));
@@ -416,10 +411,7 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let mut store = DataStore::new();
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
-    let mut ui = mount(
-        store,
-        r#"SearchInput(query <=> query) { root { width: 240px } }"#,
-    );
+    let mut ui = mount(store, r#"SearchInput(query <=> query, w: 240px)"#);
     let input = one(&ui, Finder::Key("search_input"));
     assert!(ui.tree.set_focus_in(ui.root(), input));
     let clear = one(&ui, Finder::Key("search_clear"));
@@ -555,13 +547,13 @@ fn spark_and_capacity_meters_publish_normalized_percentages() {
     let mut ui = mount(
         DataStore::new(),
         r#"
-        col {
-            SparkBar(label: "Throughput", value: 50, max: 50)
-            CapacityMeter(label: "Storage", value: 50, max: 50)
-            CapacityMeter(label: "Partial", value: 10, max: 50)
-            SparkBar(label: "Unavailable", value: 50, max: 0, value_text: "No capacity")
-        }
-        "#,
+col() {
+    SparkBar(label: "Throughput", value: 50, max: 50)
+    CapacityMeter(label: "Storage", value: 50, max: 50)
+    CapacityMeter(label: "Partial", value: 10, max: 50)
+    SparkBar(label: "Unavailable", value: 50, max: 0, value_text: "No capacity")
+}
+"#,
     );
     settle(&mut ui);
     let mut a11y = bridge();
@@ -592,17 +584,16 @@ fn spark_and_capacity_meters_publish_normalized_percentages() {
 fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
     let mut store = DataStore::new();
     let progress = store.path("progress");
-    assert!(store.set(progress, 64.into()));
+    assert!(store.set(progress, 64.0.into()));
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            ProgressBar(label: "Export", value: progress)
-            Alert(title: "Export rejected", tone: Danger)
-            Alert(title: "Export queued", tone: Info)
-        }
-        "#,
+col() {
+    ProgressBar(label: "Export", value: progress)
+    Alert(title: "Export rejected", tone: .Danger)
+    Alert(title: "Export queued", tone: .Info)
+}
+"#,
     );
     let bar = one(&ui, Finder::Key("progress_bar"));
     let danger = one(&ui, Finder::Role(SemanticsRole::Alert));
@@ -640,15 +631,11 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            TextArea(value <=> notes, commit: "blur")
-            button &after {
-                key: "after"
-                value: "After"
-            }
-        }
-        "#,
+col() {
+    TextArea(value <=> notes, commit: "blur")
+    button &after(key: "after", a11y_label: "After")
+}
+"#,
     );
     let editor = one(&ui, Finder::Key("text_area"));
     let frame = one(&ui, Finder::Key("text_area_frame"));
@@ -699,17 +686,17 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
 
 #[test]
 fn date_field_and_date_time_picker_error_text_is_selectable() {
-    let source = r#"
-        @fret(1)
+    let source = r#"@fret(1)
 
-        import "@fret-ui/app/components/date_field.fret"
-        import "@fret-ui/app/components/date_time_picker.fret"
-        import "@fret-ui/app/themes/light.fret"
-        template Main {
-            col {
-                DateField(
-                    label: "Release date",
-                    view: {
+import { DateField } from "@fret_ui/app/components/date_field.fret"
+
+import { DateTimePicker } from "@fret_ui/app/components/date_time_picker.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+export component Main() {
+    col() {
+        DateField(label: "Release date", view: {
                         value: "2026-04-15",
                         separator: "-",
                         segments: [
@@ -719,11 +706,8 @@ fn date_field_and_date_time_picker_error_text_is_selectable() {
                         ],
                         invalid: true,
                         error: "Release date is out of range",
-                    },
-                )
-                DateTimePicker(
-                    label: "Publish window",
-                    view: {
+                    })
+        DateTimePicker(label: "Publish window", view: {
                         value: "2026-04-15T09:30",
                         draft: null,
                         date: {
@@ -749,11 +733,10 @@ fn date_field_and_date_time_picker_error_text_is_selectable() {
                         calendar: { month: "2026-04", label: "April 2026", weekdays: [], rows: [] },
                         invalid: true,
                         error: "Publish window must be in the future",
-                    },
-                )
-            }
-        }
-    "#;
+                    })
+    }
+}
+"#;
     let mut ui = mount_registry_fixture(
         "app",
         "Main",

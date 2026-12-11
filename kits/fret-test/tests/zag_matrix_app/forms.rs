@@ -22,18 +22,29 @@ use super::{
 };
 
 const PIN_FORM: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Form } from "@fret-ui/app/components/form.fret"
-import { Field } from "@fret-ui/app/components/field.fret"
-import { PinInput } from "@fret-ui/app/components/pin_input.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Form } from "@fret_ui/app/components/form.fret"
+
+import { Field } from "@fret_ui/app/components/field.fret"
+
+import { PinInput } from "@fret_ui/app/components/pin_input.fret"
+
 extern code: String
+
 extern required_code: Bool
+
 extern masked: Bool
+
 extern rtl: Bool
+
 action submit_form() = "pin.submit"
+
 action completed(String) = "pin.complete"
-export template Main {
-    col { width: 100%; height: 100%; padding: 12px; direction: rtl ? "rtl" : "ltr"
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px, direction: rtl ? "rtl" : "ltr") {
         Form(show_submit: true, label: "Verify") {
             on submit => emit submit_form()
             Field(label: "", required: required_code) {
@@ -56,10 +67,14 @@ fn setup(required: bool, masked: bool, rtl: bool) -> [(&'static str, UiValue); 4
 }
 
 const NUMBER_REPEAT: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { NumberField } from "@fret-ui/app/components/field.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { NumberField } from "@fret_ui/app/components/field.fret"
+
 state count: Number? = 2
-template Main {
+
+export component Main() {
     NumberField(value <=> count, min: 0, max: 5, step: 1)
 }
 "#;
@@ -68,16 +83,22 @@ template Main {
 fn focused_input_high_contrast_selection_and_text_are_both_legible() {
     let mut ui = mount_at(
         r#"@fret(1)
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
-import "@fret-ui/app/components/field.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { Input } from "@fret_ui/app/components/field.fret"
+
 state value: String = "Selected text"
-template Main { Input(value <=> value) }
+
+export component Main() {
+    Input(value <=> value)
+}
 "#,
         &[],
         SIZE,
         |env| env.high_contrast = true,
     );
-    let input = node(&ui, "input");
+    let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
     ui.dispatch(InputEvent::WindowFocus(true));
     press(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(input));
@@ -86,7 +107,7 @@ template Main { Input(value <=> value) }
     frame(&mut ui);
     assert_eq!(ui.tree.copy_selection(ui.root()), Some("Selected text"));
 
-    let bg = ui.tree.style(node(&ui, "input_frame")).unwrap().background;
+    let bg = ui.tree.style(input).unwrap().background;
     assert_eq!(bg, Color::BLACK);
     let fill = ui.tree.text_style(input).unwrap().selection_color.unwrap();
     let ink = ui.tree.style(input).unwrap().text_color;
@@ -118,7 +139,7 @@ fn repeat_sample(ui: &FretTester) -> NumberFieldRepeatSample {
 }
 
 fn hold_increase(ui: &mut FretTester) -> [f32; 2] {
-    let point = center(ui, node(ui, "number_increase"));
+    let point = center(ui, part(ui, "drag_number", "increase"));
     assert!(
         ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point))
             .consumed
@@ -180,20 +201,22 @@ fn number_field_oracle_observes_release_and_blur_before_repeat() {
 }
 
 const RESET_FORM: &str = r#"@fret(1)
+
 extern amount: Number
-template Main {
-    form { key: "reset-form"
-        field { key: "amount-field"
-            box @part(input) {
-                drag_number { value <=> amount; min: 0; max: 10
-                    text_input @part(input) { key: "amount-editor"; width: 120px; height: 24px }
+
+export component Main() {
+    form(key: "reset-form") {
+        field(key: "amount-field") {
+            frame() as part input {
+                drag_number(value <=> amount, min: 0, max: 10) {
+                    text_input(key: "amount-editor", w: 120px, h: 24px) as part input
                 }
             }
         }
-        field {
-            box @part(input) {
-                pin_input { default-value: "824691"; length: 6; mask: true
-                    text_input @part(input) { key: "secret-editor"; width: 120px; height: 24px }
+        field() {
+            frame() as part input {
+                pin_input(default_value: "824691", length: 6, mask: true) {
+                    text_input(key: "secret-editor", w: 120px, h: 24px) as part input
                 }
             }
         }
@@ -431,7 +454,7 @@ fn expect_invalid(ui: &FretTester, editor: NodeId, error_code: &str) {
 fn pin_form_validates_optional_and_required_empty_partial_complete_and_shortened_codes() {
     for required in [false, true] {
         let mut ui = mount(PIN_FORM, &setup(required, false, false));
-        let editor = node(&ui, "pin_editor");
+        let editor = part(&ui, "pin_input", "input");
         click_submit(&mut ui);
         if required {
             assert!(ui.take_output().actions.is_empty());
@@ -514,7 +537,7 @@ fn masked_pin_rtl_slot_clicks_and_delayed_receipt_keep_the_code_private() {
     let editor = part(&ui, "pin_input", "input");
     let slots = parts(control(&ui, "pin_input"), "slot").collect::<Vec<_>>();
     assert_eq!(slots.len(), 6);
-    let pin = node(&ui, "pin");
+    let pin = control(&ui, "pin_input").node();
     assert!(ui.tree.resolved_layout_direction(pin).is_rtl());
     assert!(
         slots
@@ -569,16 +592,20 @@ fn masked_pin_rtl_slot_clicks_and_delayed_receipt_keep_the_code_private() {
 fn search_clear_preserves_preedit_selection_and_accepts_the_next_ime_update() {
     let mut ui = super::mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { SearchInput } from "@fret-ui/app/components/search_input.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { SearchInput } from "@fret_ui/app/components/search_input.fret"
+
 extern query: String
-export template Main {
-    SearchInput(query <=> query) { root { width: 260px } }
+
+export component Main() {
+    SearchInput(query <=> query, w: 260px)
 }
 "#,
         &[("query", "png".into())],
     );
-    let editor = super::node(&ui, "search_input");
+    let editor = one(&ui, Finder::Role(SemanticsRole::TextInput));
     super::focus(&mut ui, editor);
     let key = KeyStroke::logical(KeyCode::End, Default::default());
     ui.dispatch(InputEvent::KeyDown {
@@ -599,8 +626,7 @@ export template Main {
     let token = ui.tree.capture_ime_commit(editor).unwrap();
     let focus_rev = ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY);
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "png🌿葉");
-    ui.click(&fret_test::Finder::Key("search_clear_hit"), true)
-        .unwrap();
+    ui.click(&Finder::Label("Clear search"), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(
         ui.tree.focus_revision_for_seat(fret_core::SeatId::PRIMARY),
@@ -630,12 +656,15 @@ export template Main {
 fn password_paste_select_copy_and_cut_keep_plaintext_inside_the_editor() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { PasswordInput } from "@fret-ui/app/components/password_input.fret"
-export template Main {
-    PasswordInput() { root { width: 280px } }
-}
 
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { PasswordInput } from "@fret_ui/app/components/password_input.fret"
+
+export component Main() {
+    state secret: Secret<String> = ""
+    PasswordInput(value <=> secret, w: 280px)
+}
 "#,
         &[],
     );
@@ -673,22 +702,26 @@ export template Main {
 fn official_text_fields_keep_a_logical_selection_through_reverse_drags_and_soft_wrap() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/field.fret"
-import "@fret-ui/app/components/text_area.fret"
-export template Main {
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Input } from "@fret_ui/app/components/field.fret"
+
+import { TextArea } from "@fret_ui/app/components/text_area.fret"
+
+export component Main() {
     state line: String = "alpha beta gamma"
     state notes: String = "alpha beta gamma\nsecond line\n日本語 中文 العربية English trailing words"
-    col { width: 160px; gap: 12px
+    col(w: 160px, gap: 12px) {
         Input(value <=> line)
-        TextArea(value <=> notes, height: 184)
+        TextArea(value <=> notes, h: 184px)
     }
 }
 "#,
         &[],
     );
-    let input = node(&ui, "input");
-    let area = node(&ui, "text_area");
+    let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
+    let area = one(&ui, Finder::Role(SemanticsRole::MultilineTextInput));
     let caret = |ui: &mut FretTester, editor, index| {
         let mut cache = std::mem::take(ui.text_cache());
         let bounds = ui

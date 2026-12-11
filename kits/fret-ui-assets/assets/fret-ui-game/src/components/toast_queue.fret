@@ -1,0 +1,77 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudTypography, hud_fade_in, hud_fade_out } from "./primitives.fret"
+
+export enum GameToastKind { Achievement, Loot, System }
+
+export struct GameToast {
+    id: RowKey
+    kind: GameToastKind = .System
+    title: String
+    detail: String = ""
+}
+
+export component ToastQueue(
+    notifications: List<GameToast> = [],
+    label: String = "Notifications",
+    achievement_label: String = "Achievement",
+    loot_label: String = "Loot",
+    system_label: String = "System",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &queue(
+        skin: HudTypography,
+        w: clamp(0dp, 100%, 304dp * $GameViewportTokens.scale),
+        gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+        hit: .none,
+        role: .list,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        for notice in notifications key notice.id {
+            let category = match notice.kind {
+                .Achievement => achievement_label,
+                .Loot => loot_label,
+                .System => system_label,
+            }
+            let ink = match notice.kind {
+                .Achievement => $GameTokens.rarity.legendary,
+                .Loot => $GameTokens.rarity.rare,
+                .System => $GameTokens.accent,
+            }
+            col &notice_card(
+                w: .fill,
+                gap: $GameTokens.space_xs,
+                pad: $GameTokens.space_sm * $GameViewportTokens.scale,
+                bg: $GameTokens.panel,
+                border: { width: $GameTokens.outline_width, color: ink },
+                border_start_width: 3dp,
+                radius: $GameTokens.radius,
+                role: .listitem,
+            )
+                @animation(frames: hud_fade_in, track: "arrival", duration: 120ms, phase: .enter)
+                @animation(
+                    frames: hud_fade_out,
+                    track: "departure",
+                    duration: 150ms,
+                    curve: .ease_in,
+                    phase: .exit,
+                )
+                as export part notice: Skin<Paint, Typography, Motion> {
+                HudLabel(label: category, color: ink)
+                HudLabel(label: notice.title, font_weight: 700)
+                if notice.detail != "" {
+                    text(
+                        notice.detail,
+                        color: $GameTokens.muted,
+                        overflow_wrap: .anywhere,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+    }
+}

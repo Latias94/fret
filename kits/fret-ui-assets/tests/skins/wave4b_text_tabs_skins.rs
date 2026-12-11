@@ -10,37 +10,26 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::SurfaceEnvironment;
-use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-    load_blueprint,
-};
 use fret_data::frame::{SettlementOutcome, SurfaceFrame};
 use fret_render::{Color, Corners};
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 
 fn mount(palette: &str, declarations: &str, body: &str, width: f32) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("wave4b.fret").unwrap();
     let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{palette_module}.fret"
+import "@fret_ui/app"
+import {{ {palette_module} }} from "@fret_ui/app/themes/{palette_module}.fret"
 {declarations}
-export template Fixture {{
-    col {{ width: {width}px; align-items: "stretch"; bg: $(surface.base); gap: 8px; padding: 8px; {body} }}
+export component Fixture() {{
+    col(w: {width}px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base)
+        @theme(apply: {palette_module}) {{
+        {body}
+    }}
 }}
 "#
     );
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded App fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let mut ui = FretTester::mount(
         blueprint,
         "Fixture",
@@ -79,8 +68,10 @@ fn text_area_enter_inserts_a_newline_and_primary_enter_commits_and_submits() {
     for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
         let mut ui = mount(
             "light",
-            r#"state notes: String = "Draft"
-            action save(String) = "save""#,
+            r#"
+state notes: String = "Draft"
+action save(String) = "save"
+"#,
             r#"
             Form {
                 TextArea(value <=> notes, commit: "enter")
@@ -148,11 +139,11 @@ fn dark_read_only_editors_preserve_selection_contrast_and_distinct_fill() {
         "dark",
         "",
         r#"
-        Input(read_only: true, value: "Read only")
-        Input(value: "Editable")
-        TextArea(read_only: true, value: "Read only")
-        TextArea(value: "Editable")
-        "#,
+Input(read_only: true, value: "Read only")
+Input(value: "Editable")
+TextArea(read_only: true, value: "Read only")
+TextArea(value: "Editable")
+"#,
         240.0,
     );
     for (editor_key, frame_key) in [("input", "input_frame"), ("text_area", "text_area_frame")] {
@@ -184,9 +175,9 @@ fn field_and_text_area_errors_grow_and_allow_copying() {
         "light",
         r#"state message: String = "This value could not be saved. Review your changes and enter another value before trying again.""#,
         r#"
-        Input(value: "", error: message)
-        TextArea(value: "", error: message, height: 64)
-        "#,
+Input(value: "", error: message)
+TextArea(value: "", error: message, h: 64px)
+"#,
         210.0,
     );
     let error = ui.tree.children(keyed(&ui, "field_error"))[0];
@@ -209,9 +200,9 @@ fn visible_descriptions_are_selectable_and_labels_are_not() {
         "light",
         "",
         r#"
-        Input(value: "", description: "Instructions for the name")
-        TextArea(value: "", description: "Instructions for the notes")
-        "#,
+Input(value: "", description: "Instructions for the name")
+TextArea(value: "", description: "Instructions for the notes")
+"#,
         240.0,
     );
     for (hint, label) in [
@@ -229,7 +220,7 @@ fn text_area_editor_colors_and_stationary_danger_ring_cover_all_palettes() {
         let mut ui = mount(
             palette,
             r#"state notes: String = """#,
-            r#"TextArea(value <=> notes, placeholder: "Write notes", error: "Review notes", height: 60)"#,
+            r#"TextArea(value <=> notes, placeholder: "Write notes", error: "Review notes", h: 60px)"#,
             240.0,
         );
         let editor = keyed(&ui, "text_area");
@@ -317,15 +308,15 @@ fn number_frame_uses_danger_halo_and_disabled_steps_are_muted() {
     let mut ui = mount(
         "dark",
         r#"
-        state mid: Number = 5
-        state low: Number = 0
-        state high: Number = 100
-        "#,
+state mid: Number = 5
+state low: Number = 0
+state high: Number = 100
+"#,
         r#"
-        NumberField(value <=> mid)
-        NumberField(value <=> low)
-        NumberField(value <=> high)
-        "#,
+NumberField(value <=> mid)
+NumberField(value <=> low)
+NumberField(value <=> high)
+"#,
         240.0,
     );
     let frame = keyed(&ui, "number_frame");
@@ -462,12 +453,12 @@ fn input_affixes_and_stepper_labels_are_readable_in_dark_and_embedded_buttons_ar
         "dark",
         "",
         r#"
-        InputGroup(prefix_text: "Workspace", suffix_text: "Projects")
-        Stepper(steps: [{ id: "setup", label: "Setup" }], current: "setup")
-        SearchInput(query: "Workspace")
-        PasswordInput(show_submit: true)
-        Input(read_only: true, value: "Read only")
-        "#,
+InputGroup(prefix_text: "Workspace", suffix_text: "Projects")
+Stepper(steps: [{ id: "setup", label: "Setup" }], current: "setup")
+SearchInput(query: "Workspace")
+PasswordInput(show_submit: true)
+Input(read_only: true, value: "Read only")
+"#,
         300.0,
     );
     for (key, frame) in [
@@ -520,10 +511,10 @@ fn tabs_keep_labels_and_close_geometry_when_the_strip_scrolls() {
         "high-contrast",
         r#"action close(RowKey) = "close-tab""#,
         r#"
-        Tabs(selected: "first", items: [{ id: "first", label: "First section", closable: true }, { id: "second", label: "Second section" }]) {
-            on close(key) => emit close(key)
-        }
-        "#,
+Tabs(selected: "first", items: [{ id: "first", label: "First section", closable: true }, { id: "second", label: "Second section" }]) {
+    on close(key) => emit close(key)
+}
+"#,
         150.0,
     );
     let strip = keyed(&ui, "tabs_list");
@@ -570,7 +561,11 @@ fn vertical_tabs_place_the_panel_beside_the_strip() {
     let ui = mount(
         "light",
         "",
-        r#"Tabs(selected: "first", orientation: "vertical", items: [{ id: "first", label: "First", content: "Panel content" }])"#,
+        r#"Tabs(
+    selected: "first",
+    orientation: .vertical,
+    items: [{ id: "first", label: "First", content: "Panel content" }],
+)"#,
         320.0,
     );
     let strip = ui.tree.bounds(keyed(&ui, "tabs_list")).unwrap();
@@ -594,7 +589,9 @@ fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
             "accordion_glyph",
         ),
         (
-            r#"Collapsible(open: opened) { text("Body") }"#,
+            r#"Collapsible(open: opened) {
+    text("Body")
+}"#,
             r#"extern opened: Bool"#,
             "opened",
             fret_data::UiValue::from(true),
@@ -633,12 +630,14 @@ fn high_contrast_press_and_hover_differ_from_the_strip_and_card() {
         "high-contrast",
         "",
         r#"
-        Tabs(selected: "a", items: [{ id: "a", label: "One" }, { id: "b", label: "Two" }])
-        Card {
-            Accordion(items: [{ id: "details", label: "Details" }])
-            Collapsible(open: false) { text("Details") }
-        }
-        "#,
+Tabs(selected: "a", items: [{ id: "a", label: "One" }, { id: "b", label: "Two" }])
+Card() {
+    Accordion(items: [{ id: "details", label: "Details" }])
+    Collapsible(open: false) {
+        text("Details")
+    }
+}
+"#,
         350.0,
     );
     let strip = ui.tree.style(keyed(&ui, "tabs_list")).unwrap().background;

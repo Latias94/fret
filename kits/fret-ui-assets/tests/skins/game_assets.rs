@@ -6,55 +6,56 @@ use fret_core::{
     semantics::{AriaCurrent, SemanticsRole},
     text::Blob,
 };
-use fret_data::{
-    ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-};
+use fret_data::asset::AssetProvider;
+use fret_data::{ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint, UiValue};
 use fret_render::{Color, Rect};
 use fret_test::{Finder, FretTester, golden::CpuGoldenRenderer};
 use fret_ui_assets::{AssetKind, BuiltinAssetProvider};
 
-const PACKAGE: &str = "@fret-ui/game";
+const PACKAGE: &str = "@fret_ui/game";
 const GAME_FIXTURE: &[u8] = br#"@fret(1)
-import "@fret-ui/game/index.fret" as hud
+
+import "@fret_ui/game/index.fret" as hud
 
 extern teams: List<hud::ScoreboardTeam> = "teams"
+
 extern damage: List<hud::DamageShare> = "damage"
+
 extern title: String = "title"
+
 extern covered: Bool = "covered"
+
 extern urgency: hud::ObjectiveUrgency = "urgency"
+
 extern progress: Number = "progress"
+
 action resume() = "game.resume"
 
-template Surface {
-    col {
-        width: 100vw
-        height: 100vh
-        bg: #FFFFFF
-        slot content
+export component Surface() {
+    col(w: 100vw, h: 100vh, bg: #FFFFFF) {
+        slot content {}
     }
 }
-template Scores {
-    Surface {
-        slot content {
-            hud::Scoreboard(title: title, teams: teams, local_player: "local", rank_label: title)
+
+export component Scores() {
+    Surface() {
+        fill content {
+            hud::Scoreboard(title: title, teams: teams, local_player: 1u64, rank_label: title)
         }
     }
 }
-template Paused {
-    Surface {
-        slot content {
-            hud::PauseMenuShell(title: title, status: "Round halted", controller_hint: title, keyboard_hint: "Esc  Resume") {
-                slot actions {
-                    button {
-                        key: "resume"
-                        label: "Resume"
-                        height: 32px
-                        bg: #D0E6F5
-                        color: #111B26
+
+export component Paused() {
+    Surface() {
+        fill content {
+            hud::PauseMenuShell(
+                title: title,
+                status: "Round halted",
+                controller_hint: title,
+                keyboard_hint: "Esc  Resume",
+            ) {
+                fill actions {
+                    button(key: "resume", label: "Resume", h: 32px, bg: #D0E6F5, color: #111B26) {
                         on click => emit resume()
                     }
                 }
@@ -62,26 +63,35 @@ template Paused {
         }
     }
 }
-template Recap {
-    Surface {
-        slot content {
-            hud::DeathRecap(title: title, killer: "Northwind", lethal_source: title, damage: damage, respawn_countdown: "Respawn in 5 s")
+
+export component Recap() {
+    Surface() {
+        fill content {
+            hud::DeathRecap(
+                title: title,
+                killer: "Northwind",
+                lethal_source: title,
+                damage: damage,
+                respawn_countdown: "Respawn in 5 s",
+            )
         }
     }
 }
-template Objective {
-    Surface {
-        slot content {
+
+export component Objective() {
+    Surface() {
+        fill content {
             hud::ObjectiveBanner(title: title, urgency: urgency, progress: progress)
         }
     }
 }
-template Transition {
-    Surface {
-        slot content {
+
+export component Transition() {
+    Surface() {
+        fill content {
             hud::TransitionCurtain(tip: title, covered: covered) {
-                slot loading {
-                    text("Preparing scene") { key: "loading"; color: #FFFFFF }
+                fill loading {
+                    text("Preparing scene", key: "loading", color: #FFFFFF)
                 }
             }
         }
@@ -89,22 +99,8 @@ template Transition {
 }
 "#;
 
-fn load(assets: &mut dyn AssetProvider, uri: &str) -> UiBlueprint {
-    let uri = assets.package_roots().resolve(uri).unwrap();
-    match load_blueprint(assets, &uri).unwrap_or_else(|error| panic!("{uri}: {error}")) {
-        LoadOutcome::Ready(blueprint) => blueprint,
-        LoadOutcome::Pending { .. } => panic!("{uri} must load synchronously"),
-    }
-}
-
 fn fixture(source: &'static [u8]) -> UiBlueprint {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    memory
-        .insert("game-fixture.fret", AssetBytes::Static(source))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    load(&mut assets, "game-fixture.fret")
+    crate::package_fixtures::fixture(std::str::from_utf8(source).unwrap())
 }
 
 fn record<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
@@ -249,7 +245,7 @@ fn game_is_an_embedded_package_without_runtime_kits() {
         .expect("game recipes must be published in the built-in manifest");
     assert!(game.required_kits.is_empty());
     for name in ["index", "tokens"] {
-        let uri = format!("{PACKAGE}/{name}.fret");
+        let uri = format!("{PACKAGE}/src/{name}.fret");
         assert!(assets.package_roots().resolve(&uri).is_ok(), "{uri}");
         assert!(
             game.assets
@@ -262,16 +258,19 @@ fn game_is_an_embedded_package_without_runtime_kits() {
 
 #[test]
 fn every_game_document_compiles_without_diagnostics() {
-    let mut assets = BuiltinAssetProvider::new();
+    let assets = BuiltinAssetProvider::new();
     let game = assets
         .manifest()
         .packages
         .iter()
         .find(|package| package.package_id == PACKAGE)
         .unwrap();
-    for entry in &game.assets {
-        assert_eq!(entry.kind, AssetKind::Blueprint);
-        let program = load(&mut assets, &entry.uri)
+    for entry in game
+        .assets
+        .iter()
+        .filter(|entry| entry.kind == AssetKind::Blueprint)
+    {
+        let program = crate::package_fixtures::load(&entry.uri)
             .compile(&[])
             .unwrap_or_else(|error| panic!("{}: {error}", entry.uri));
         let analysis = program.analyze();
@@ -637,27 +636,25 @@ fn curtain_fades_in_both_directions_and_snaps_with_reduced_motion() {
 fn studio_and_game_resolve_independently_in_one_pie_tree() {
     let blueprint = fixture(
         br#"@fret(1)
-import "@fret-ui/studio/components/status_bar.fret" as studio
-import "@fret-ui/game/tokens.fret" as game
-import "@fret-ui/game/index.fret" as hud
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/studio/themes/light.fret" as studio
-}
-theme contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-    import "@fret-ui/game/themes/high_contrast.fret" as hud
-    import "@fret-ui/game/themes/high_contrast.fret" as game
-}
-template PIE {
-    col {
-        width: 100vw
-        height: 100vh
+
+import "@fret_ui/studio/components/status_bar.fret" as studio
+
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import "@fret_ui/game/index.fret" as hud
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+import { studio_light } from "@fret_ui/studio/themes/light.fret"
+
+import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
+export component PIE() {
+    col(w: 100vw, h: 100vh) {
         studio::StatusBar(label: "Scene ready", metric: "60 fps")
         hud::ObjectiveBanner(title: "Secure relay", progress: 0.4)
-        box { key: "game-token-sample"; height: 8px; bg: $(game::hud.panel) }
+        frame(key: "game-token-sample", h: 8px, bg: $GameTokens.panel)
     }
 }
 "#,
@@ -714,24 +711,18 @@ template PIE {
 fn transition_curtain_is_split_screen_contained_and_tv_safe_frame_applies_overscan() {
     let blueprint = fixture(
         br#"@fret(1)
-import "@fret-ui/game/index.fret" as game
 
-template SplitHud {
-    row {
-        width: 960px
-        height: 540px
-        box {
-            key: "p1-pane"
-            position: "relative"
-            width: 480px
-            height: 540px
-            game::HudSafeFrame(band: "title", label: "P1 Safe") {
-                slot content {
-                    col {
-                        gap: 8px
+import "@fret_ui/game/index.fret" as game
+
+export component SplitHud() {
+    row(w: 960px, h: 540px) {
+        row(key: "p1-pane", w: 480px, h: 540px) {
+            game::HudSafeFrame(band: .Title, label: "P1 Safe") {
+                fill content {
+                    col(gap: 8px) {
                         game::VitalBar(label: "HP", current: 0.7, ghost: 0.85, shield: 0.25)
                         game::ActionPromptChip(glyph: "A", action_label: "Interact")
-                        game::InventorySlotCard(label: "Blade", quantity: 2, rarity: "legendary")
+                        game::InventorySlotCard(label: "Blade", quantity: 2, rarity: .Legendary)
                         game::WorldMarkerPin(label: "Beacon", distance: "42m", offscreen: true)
                     }
                 }

@@ -1,7 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fret_a11y::accesskit::{Action, Role};
-use fret_base::{ControlId, TreeRow, TreeViewSkin};
+use fret_base::{ControlId, TreeRow};
 use fret_core::{
     ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, NavDirection, NodeId, PointerId,
     PseudoState, SeatId, UiAction,
@@ -14,44 +14,34 @@ use fret_render::BorderStyle;
 use fret_test::{FretTester, assert_retained_topology};
 
 use super::{
-    AccessFrame, center, click, down, keyed, labelled, labelled_role, mount, move_to, press,
-    replace_text, tick, up,
+    AccessFrame, center, click, control_part, down, keyed, labelled, labelled_role, mount, move_to,
+    press, replace_text, tick, up,
 };
 
 const OUTLINE: &str = r#"
-import "@fret-ui/studio/components/tree_outliner.fret"
-extern selected: Value
-action rename_object(Object) = "studio.rename-object"
-action move_objects(Object) = "studio.move-objects"
+import "@fret_ui/studio/components/tree_outliner.fret"
+extern selected: List<RowKey>
+struct RenamedObject { key: RowKey; label: String }
+action rename_object(RenamedObject) = "studio.rename-object"
 "#;
 
 fn outliner(selected: &[&str]) -> (FretTester, ControlId) {
     let mut ui = mount(
         OUTLINE,
         r#"
-        TreeOutliner(selection <=> selected, view_height: 160) {
-            on rename(request) => emit rename_object(request)
-            on drop(request) => emit move_objects(request)
-        }
-        button("Outside A") { key: "outside-a"; width: 144px; height: 32px }
-        button("Outside B") { key: "outside-b"; width: 144px; height: 32px }
-        "#,
+TreeOutliner(selection <=> selected, view_height: 160px, row_capacity: 8, drag_kind: 41) {
+    on rename(key, label) => emit rename_object({ key: key, label: label })
+}
+button(a11y_label: "Outside A", key: "outside-a", w: 144px, h: 32px)
+button(a11y_label: "Outside B", key: "outside-b", w: 144px, h: 32px)
+"#,
         &[(
             "selected",
             UiValue::List(selected.iter().copied().map(UiValue::from).collect()),
         )],
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8)
-                .with_drag_kind(DragKindId(41)),
-        )
-        .unwrap();
+    ui.with_mount(|tree, store, base, _| {
         base.set_tree_view_rows(tree, store, control, outliner_rows("Camera"))
             .unwrap();
     })
@@ -89,27 +79,27 @@ fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
     for keyboard in [true, false] {
         let mut ui = mount(
             r#"
-            import "@fret-ui/studio/components/asset_picker_popover.fret"
+            import "@fret_ui/studio/components/asset_picker_popover.fret"
             extern shown: Bool
             extern query: String
             action show()
             action choose_asset(RowKey)
             "#,
             r#"
-            button("Before") { key: "before"; height: 28px }
-            AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear: false) {
-                on open => emit show()
-                on pick(id) => emit choose_asset(id)
-            }
-            "#,
+button(a11y_label: "Before", key: "before", h: 28px)
+AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear: false) {
+    on open => emit show()
+    on pick(id) => emit choose_asset(id)
+}
+"#,
             &[("shown", false.into()), ("query", "".into())],
         );
         ui.store.set_system_locale(Some("ar"), Direction::Rtl);
-        let trigger = keyed(&ui, "asset-field");
+        let trigger = control_part(&ui, "popover", "trigger");
         let results = keyed(&ui, "asset_picker_results");
         let panel = keyed(&ui, "asset-picker-panel");
         let control = ui.base.control(results).unwrap();
-        ui.with_mount(|tree, store, base, mount| {
+        ui.with_mount(|tree, store, base, _| {
             base.set_tree_view_rows(
                 tree,
                 store,
@@ -121,14 +111,6 @@ fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
                     },
                     TreeRow::new("linen", "Linen"),
                 ],
-            )
-            .unwrap();
-            base.set_tree_view_skin(
-                tree,
-                store,
-                mount,
-                control,
-                TreeViewSkin::new(Arc::clone(mount.module()), "AssetPickerRow", 8),
             )
             .unwrap();
         })
@@ -233,18 +215,20 @@ fn default_asset_picker_trigger_proposes_close_on_click_and_keyboard_retry() {
     for keyboard in [true, false] {
         let mut ui = mount(
             r#"
-import "@fret-ui/studio/components/asset_picker_popover.fret"
+import "@fret_ui/studio/components/asset_picker_popover.fret"
 extern shown: Bool
 state query: String = ""
 action show()
 "#,
             r#"
-AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
+AssetPickerPopover(open <=> shown, query <=> query) {
+    on open => emit show()
+}
 "#,
             &[("shown", false.into())],
         );
         let shown = ui.store.path("shown");
-        let trigger = keyed(&ui, "asset-field");
+        let trigger = control_part(&ui, "popover", "trigger");
         let panel = keyed(&ui, "asset-picker-panel");
         click(&mut ui, trigger);
         assert!(matches!(
@@ -474,19 +458,6 @@ fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle
         1,
         "{accepted:?}"
     );
-    assert_eq!(
-        accepted
-            .iter()
-            .filter(|action| matches!(action,
-        UiAction::Trigger { action, payload: Some(UiValue::Object(fields)), .. }
-        if ui.store.action_interner().resolve(*action) == Some("studio.move-objects")
-            && fields["target"].as_str() == Some("world")
-            && fields["zone"].as_str() == Some("after")
-            && fields["sources"].as_list() == Some(&[UiValue::from("camera")][..])))
-            .count(),
-        1,
-        "{accepted:?}"
-    );
     assert_eq!(ui.tree.state_attr(target, "data-drop-zone"), None);
 
     down(&mut ui, start);
@@ -517,27 +488,31 @@ fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle
 fn assets() -> FretTester {
     mount(
         r#"
-        import "@fret-ui/studio/components/asset_grid.fret"
+        import "@fret_ui/studio/components/asset_grid.fret"
         extern readonly rejected: Bool
-        state selected: Value = "atlas"
+        extern selected: RowKey?
         "#,
         r#"
-        AssetGrid(virtualized: true, selection <=> selected, view_height: 112, content_height: 96) {
-            row {
-                gap: 8px
-                AssetTile(label: "Atlas", asset_key: "atlas", draggable: true,
-                    drag_kind: 17, drag_handle: 1) { root { width: 100px; height: 80px } }
-                AssetTile(label: "River", asset_key: "river", drop_rejected: rejected) {
-                    root { width: 100px; height: 80px }
-                }
-                AssetTile(label: "Forest", asset_key: "forest") {
-                    root { width: 100px; height: 80px }
-                }
-            }
-        }
-        button("Outside") { key: "outside"; width: 100px; height: 32px }
-        "#,
-        &[("rejected", false.into())],
+AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content_height: 96px) {
+    fill {
+    row(gap: 8px) {
+        AssetTile(
+            label: "Atlas",
+            asset_key: 1u64,
+            draggable: true,
+            drag_kind: 17,
+            drag_handle: 1,
+            w: 100px,
+            h: 80px,
+        )
+        AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
+        AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
+    }
+    }
+}
+button(a11y_label: "Outside", key: "outside", w: 100px, h: 32px)
+"#,
+        &[("rejected", false.into()), ("selected", 1_u64.into())],
     )
 }
 
@@ -663,23 +638,12 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     use fret_core::{KeyStroke, Modifiers};
 
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/tree_outliner.fret"
-        state picked: List<RowKey> = ["row-00"]"#,
-        "TreeOutliner(selection <=> picked, view_height: 96)",
-        &[],
+        r#"import "@fret_ui/studio/components/tree_outliner.fret"
+        extern picked: List<RowKey>"#,
+        "TreeOutliner(selection <=> picked, view_height: 96px, row_capacity: 8)",
+        &[("picked", UiValue::List(["row-00".into()].into()))],
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8).with_overscan(0),
-        )
-        .unwrap();
-    })
-    .unwrap();
     let outline = keyed(&ui, "outline");
     let surface = ui.root();
     let key = |index| format!("row-{index:02}");

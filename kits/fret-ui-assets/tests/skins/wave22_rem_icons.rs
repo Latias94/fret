@@ -1,13 +1,8 @@
 use std::{fmt::Write, time::Duration};
 
 use fret_core::layout::ViewportMetrics;
-use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-    load_blueprint,
-};
 use fret_render::{Icon, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 use fret_test::{FretTester, golden::CpuGoldenRenderer};
-use fret_ui_assets::BuiltinAssetProvider;
 use swash::zeno::{Fill, bounds, validate_svg};
 
 const APP_FONT_SIZES: &[(&str, u16)] = &[
@@ -35,16 +30,7 @@ const KEYCAPS: [&str; 10] = [
 ];
 
 fn mount(source: String, size: [f32; 2]) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("wave22.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded registry fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     FretTester::mount(blueprint, "Fixture", size.into(), fret_base::CONTROL_TAGS).unwrap()
 }
 
@@ -55,36 +41,27 @@ fn official_font_tokens_scale_the_painted_component_text() {
     for palette in ["light", "dark", "high_contrast"] {
         let mut source = format!(
             r#"@fret(1)
-import "@fret-ui/app/components/button.fret" as app
-import "@fret-ui/studio/components/inspector_section.fret"
-import "@fret-ui/studio/components/status_bar.fret"
-theme fixture {{
-    import "@fret-ui/app/themes/{palette}.fret" as app
-    import "@fret-ui/studio/themes/{palette}.fret"
-}}
-template Fixture {{
-    col @theme(apply: fixture) {{
-        app::Button(label: "H")
+
+import {{ Button, AppTokens, {palette} }} from "@fret_ui/app/core.fret"
+import {{ InspectorSection, StatusBar, StudioTokens, studio_{palette} }} from "@fret_ui/studio"
+
+export component Fixture() {{
+    col() @theme(apply: [{palette}, studio_{palette}]) {{
+        Button(label: "H")
         InspectorSection(label: "H", default_expanded: false)
 "#
         );
         for (suffix, _) in APP_FONT_SIZES {
             writeln!(
                 source,
-                r#"        app::Button(label: "H") {{
-            root {{ height: 54px; flex-shrink: 0 }}
-            style (::part(caption)) {{ font-size: $(app::font.size-{suffix}) }}
-        }}"#
+                r#"        Button(label: "H", h: 54px) {{ override part caption {{ font_size: $AppTokens.font.size_{suffix} }} }}"#
             )
             .unwrap();
         }
         for (suffix, _) in STUDIO_FONT_SIZES {
             writeln!(
                 source,
-                r#"        StatusBar(label: "H") {{
-            root {{ height: 40px }}
-            style (::part(label)) {{ font-size: $(font.size-{suffix}) }}
-        }}"#
+                r#"        StatusBar(label: "H", h: 40px) {{ override part label {{ font_size: $StudioTokens.font.size_{suffix} }} }}"#
             )
             .unwrap();
         }
@@ -122,18 +99,18 @@ template Fixture {{
 fn keycap_paths_fit_the_icon_viewbox_and_paint_at_16px() {
     let mut source = String::from(
         r#"@fret(1)
-import "@fret-ui/icons/index.fret" as icons
-template Fixture {
-    row {
-        bg: #000
-        gap: 4px
-        padding: 2px
+
+import { Icons } from "@fret_ui/icons"
+
+export component Fixture() {
+    row(bg: #000, gap: 4px, pad: 2px) {
 "#,
     );
     for name in KEYCAPS {
         writeln!(
             source,
-            "        icons::Icon(path: $(icons::icon.{name}), color: #fff)"
+            "        icon($Icons.{}, size: 16px, color: #fff)",
+            name.replace('-', "_")
         )
         .unwrap();
     }

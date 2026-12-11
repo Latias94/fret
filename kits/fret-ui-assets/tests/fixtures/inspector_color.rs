@@ -8,19 +8,26 @@ use fret_render::Color;
 use fret_test::FretTester;
 
 pub const SCENE: &str = r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/workbench_inspector.fret"
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { InspectorColorEdit, InspectorEditRequest, PropertyInspector } from "@fret_ui/studio/components/workbench_inspector.fret"
+
 action edit(InspectorEditRequest)
+
 action edit_color(InspectorColorEdit)
+
 action reset(String) = "reset_override"
-export template Scene {
-    col {
-        width: 100%
-        height: 100%
-        padding: 16px
-        bg: $(surface.base)
-        PropertyInspector(model: { document: 1u64, targets: [0u64, 1u64] }, edit_request: edit, color_edit_request: edit_color) {
-            root { width: 380px; height: 252px; flex-shrink: 0 }
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 16px, bg: $StudioTokens.surface.base) {
+        PropertyInspector(
+            model: { document: 1u64, targets: [0u64, 1u64] },
+            w: 380px,
+            h: 252px,
+        ) {
+            on edit(value) => emit edit(value)
+            on color_edit(value) => emit edit_color(value)
             on revert_override(path) => emit reset(path)
         }
     }

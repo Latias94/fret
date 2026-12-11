@@ -12,35 +12,41 @@ use super::{
 };
 
 const SOURCE: &str = r#"@fret(1)
-action move_rows(Object)
+
+action move_rows(sources: List<String>, target: String, zone: String)
+
 action peer_click()
-template Scene {
-    col {
-        tree_view {
-            key: "outline"
-            width: 200px
-            height: 80px
-            row-height: 20
-            row-template: "Row"
-            row-capacity: 4
-            row-overscan: 0
-            drag-kind: 17
-            on drop(request) => emit move_rows(request)
-            scroll_view {
-                width: 200px
-                height: 80px
-                scroll-axis: "vertical"
-                host_slot &content @part(content) { key: "content" }
+
+export component Scene() {
+    state picked: String? = null
+    col() {
+        tree_view(
+            key: "outline",
+            w: 200px,
+            h: 80px,
+            row_height: 20,
+            row_template: "Row",
+            row_capacity: 4,
+            row_overscan: 0,
+            drag_kind: 17,
+            value: picked,
+        ) {
+            on drop(sources: sources, target: target, zone: zone) => emit move_rows(sources, target, zone)
+            scroll_view(w: 200px, h: 80px, axis: .y) {
+                host_slot &content(key: "content") as part content
             }
         }
-        button { key: "peer"; width: 80px; height: 24px; on click => emit peer_click() }
+        button(key: "peer", w: 80px, h: 24px) {
+            on click => emit peer_click()
+        }
     }
 }
-template Row {
-    state row_key: RowKey = ""
+
+export component Row() {
+    state row_key: String = ""
     state label: String = ""
-    box {
-        box @part(item) { width: 200px; height: 20px; aria-label: label }
+    frame() {
+        frame(w: 200px, h: 20px, a11y_label: label) as part item
     }
 }
 "#;
@@ -365,8 +371,8 @@ fn invalidate(scene: &mut Scene, mode: u8, frames: &mut FrameAudit<'_>) {
         ),
         4 => {
             let source = SOURCE.replace(
-                r#"&content @part(content) { key: "content" }"#,
-                r#"&replacement @part(content) { key: "replacement" }"#,
+                r#"&content(key: "content") as part content"#,
+                r#"&replacement(key: "replacement") as part content"#,
             );
             scene.ui.reload(parse_blueprint(&source).unwrap()).unwrap();
             assert_eq!(

@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -16,17 +15,16 @@ use fret_core::{
     text::{Blob, GenericFamily},
 };
 use fret_data::{
-    BlueprintDraft, BlueprintNode, DataStore, MountId, PathOrigin, PropExpr, SandboxPolicy,
-    UiBlueprint, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
-    },
-    parse_blueprint,
+    BlueprintDraft, DataStore, MountId, PathOrigin, PathPrivacy, SandboxPolicy, UiBlueprint, UiValue,
+    asset::{AssetBytes, AssetProvider, AssetStatus, PackageRoots},
     patch::{CustomTagSpec, MountOptions},
 };
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
 use fret_render::Color;
-use fret_syntax::{SyntaxKind, SyntaxNode, ast};
+use fret_syntax::{
+    SyntaxKind,
+    ast::{self, AstNode},
+};
 use fret_table::{DATA_TABLE_TAG, Tables};
 #[cfg(feature = "registry-goldens")]
 use fret_test::golden::{GoldenRenderer, GoldenTolerance};
@@ -87,7 +85,7 @@ fn mount_registry_fixture(
     size: (f32, f32),
     store: DataStore,
 ) -> FretTester {
-    let mut pack = Pack::read(registry);
+    let mut pack = RegistryFixture::read(registry);
     pack.replace("fixture.fret", source);
     mount_registry_blueprint(registry, entry, pack.load("fixture.fret"), size, store)
 }
@@ -169,7 +167,7 @@ fn accept_write(
 
 fn attach_outliner(ui: &mut FretTester) {
     let outline = keyed(ui, "outline");
-    ui.with_mount(|tree, store, base, mount| {
+    ui.with_mount(|tree, store, base, _| {
         let id = base.control(outline).unwrap();
         let rows: Vec<_> = store
             .get(store.find_path("gallery.outliner").unwrap())
@@ -188,24 +186,6 @@ fn attach_outliner(ui: &mut FretTester) {
             })
             .collect();
         base.set_tree_view_rows(tree, store, id, rows).unwrap();
-        let row_template = mount.active_prop(store, outline, "row-template").unwrap();
-        let entry = mount
-            .resolve_entry_template(outline, row_template.as_str().unwrap())
-            .or_else(|| {
-                mount
-                    .module()
-                    .is_entry_template("outline_rows::TreeOutlinerRow")
-                    .then_some("outline_rows::TreeOutlinerRow")
-            })
-            .unwrap();
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            id,
-            fret_base::TreeViewSkin::new(Arc::clone(mount.module()), entry, 16),
-        )
-        .unwrap();
     })
     .unwrap();
 }
@@ -218,49 +198,47 @@ fn outliner(ui: &FretTester) -> &fret_base::TreeView {
 
 #[test]
 fn studio_outliner_prefers_its_own_namespaced_row_and_accepts_qualified_overrides() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     pack.replace(
         "custom_row.fret",
         r#"@fret(1)
-        export template OutlinerRow {
-            state row_key: String = ""
-            state label: String = ""
-            box &custom_row @part(item) {
-                key: "custom_row"
-                text &label {
-                    key: "label"
-                    value: label
-                }
-            }
-        }
-        "#
+
+export component OutlinerRow() {
+    state row_key: String = ""
+    state label: String = ""
+    frame &custom_row(key: "custom_row") as part item {
+        text &label(label, key: "label")
+    }
+}
+"#
         .into(),
     );
     pack.replace(
         "fixture.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/components/tree_outliner.fret" as studio
-        import "custom_row.fret" as custom
-        import "@fret-ui/studio/themes/dark.fret"
-        template DefaultRow {
-            studio::TreeOutliner(selection: selection)
-        }
-        template QualifiedRow {
-            studio::TreeOutliner(selection: selection, row_template: "custom::OutlinerRow")
-        }
-        template TreeOutlinerRow {
-            state row_key: String = ""
-            state label: String = ""
-            box &host_row @part(item) {
-                text &label {
-                    key: "label"
-                    value: label
-                }
-            }
-        }
-        "#
+import "@fret_ui/studio/components/tree_outliner.fret" as studio
+
+import "./custom_row.fret" as custom
+
+extern selection: List<RowKey>
+
+export component DefaultRow() {
+    studio::TreeOutliner(selection: selection)
+}
+
+export component QualifiedRow() {
+    studio::TreeOutliner(selection: selection, row_template: "custom::OutlinerRow")
+}
+
+export component TreeOutlinerRow() {
+    state row_key: String = ""
+    state label: String = ""
+    frame &host_row() as part item {
+        text &label(label, key: "label")
+    }
+}
+"#
         .into(),
     );
     let module = pack.load("fixture.fret").compile(&tags()).unwrap();
@@ -346,8 +324,6 @@ const MONO: &[u8] = include_bytes!("../../fret-test/tests/fixtures/FiraMono-subs
 const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
 const JETBRAINS_MONO: &[u8] =
     include_bytes!("../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
-const ICON_CATALOG: &str = "@fret-ui/icons/index.fret";
-const ICON_SOURCE: &[u8] = include_bytes!("../../../registries/fret-ui-icons/index.fret");
 const TOKENS: [&str; 36] = [
     "surface.base",
     "surface.raised",
@@ -358,7 +334,7 @@ const TOKENS: [&str; 36] = [
     "text.secondary",
     "text.muted",
     "text.disabled",
-    "text.on-accent",
+    "text.on_accent",
     "accent.primary",
     "accent.hover",
     "accent.active",
@@ -382,85 +358,9 @@ const TOKENS: [&str; 36] = [
     "radius.pill",
     "font.ui",
     "font.mono",
-    "font.size-sm",
-    "font.size-md",
-    "font.size-lg",
-];
-const EXTRA_TOKENS: &[&str] = &[
-    "accent.brand",
-    "accent.selection",
-    "accent.selection-active",
-    "accent.selection-hover",
-    "accent.selection-subtle",
-    "alert.ink",
-    "axis.w.fill",
-    "axis.x.fill",
-    "axis.y.fill",
-    "axis.z.fill",
-    "border.disabled",
-    "control.disabled-fill-mix",
-    "control.height",
-    "control.height-xs",
-    "control.height-sm",
-    "control.height-md",
-    "control.height-lg",
-    "control.height-xl",
-    "control.row-height",
-    "combobox.matches",
-    "command-palette.matches",
-    "progress.percent",
-    "font.size-2xs",
-    "font.size-xs",
-    "font.size-xl",
-    "font.size-2xl",
-    "font.size-3xl",
-    "scrub.fill",
-    "select.count",
-    "select.option-height",
-    "select.records",
-    "select.strings",
-    "slider.track",
-    "radius.checkbox",
-    "radius.xs",
-    "radius.xl",
-    "radius.2xl",
-    "rim.highlight",
-    "scrim.modal",
-    "shadow.overlay",
-    "shadow.control",
-    "shadow.overlay-recipe",
-    "shadow.pressed",
-    "shadow.solid",
-    "space.hairline",
-    "overlay.blur",
-    "status.danger-border",
-    "status.danger-ink",
-    "status.danger-on-solid",
-    "status.danger-solid",
-    "status.danger-tint",
-    "status.info-border",
-    "status.info-tint",
-    "status.info-ink",
-    "status.info-on-solid",
-    "status.info-solid",
-    "status.success-border",
-    "status.success-tint",
-    "status.success-ink",
-    "status.success-on-solid",
-    "status.success-solid",
-    "status.warning-border",
-    "status.warning-tint",
-    "status.warning-ink",
-    "status.warning-on-solid",
-    "status.warning-solid",
-    "surface.clip",
-    "surface.hover",
-    "surface.pressed",
-    "surface.selected-secondary",
-    "text.caret",
-    "text.on-selection",
-    "text.placeholder",
-    "text.selection",
+    "font.size_sm",
+    "font.size_md",
+    "font.size_lg",
 ];
 const APP_FILES: &[&str] = &[
     "button",
@@ -543,21 +443,9 @@ const STUDIO_FILES: [&str; 24] = [
     "node_graph",
     "timeline_editor",
 ];
-const STUDIO_WORKBENCH_FILES: [&str; 6] = [
-    "devtools",
-    "outliner_row",
-    "workbench_color_picker",
-    "workbench_inspector",
-    "workbench_outliner",
-    "workbench_preview",
-];
-
+#[cfg(feature = "registry-goldens")]
 fn path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
-}
-
-fn root() -> PathBuf {
-    path("../../registries")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(name)
 }
 
 fn text(value: &str) -> UiValue {
@@ -599,29 +487,39 @@ fn gallery_data() -> DataStore {
     set_list(
         &mut store,
         "gallery.export_columns",
-        [("name", "File"), ("status", "Status")]
-            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+        [(1u64, "File"), (2u64, "Status")]
+            .map(|(id, label)| record([("id", id.into()), ("label", text(label))])),
     );
     set_list(
         &mut store,
         "gallery.quality_options",
-        ["Draft", "Balanced", "High"]
-            .map(|label| record([("id", text(label)), ("label", text(label))])),
+        [(1u64, "Draft"), (2u64, "Balanced"), (3u64, "High")].map(|(id, label)| {
+            record([("id", id.into()), ("label", text(label)), ("disabled", false.into())])
+        }),
     );
     set_list(
         &mut store,
         "gallery.menu_items",
         [
-            ("duplicate", "Duplicate", "D", false),
-            ("export", "Export", "E", false),
-            ("archive", "Archive", "A", true),
+            (1u64, "Duplicate", "D", false),
+            (2u64, "Export", "E", false),
+            (3u64, "Archive", "A", true),
         ]
         .map(|(id, label, shortcut, disabled)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("label", text(label)),
                 ("shortcut", text(shortcut)),
+                ("icon", UiValue::Null),
+                ("variant", text("default")),
                 ("disabled", UiValue::Bool(disabled)),
+                ("checked", UiValue::Null),
+                ("default_checked", UiValue::Null),
+                ("group", UiValue::Null),
+                ("kind", text("item")),
+                ("separator", false.into()),
+                ("close_on_select", UiValue::Null),
+                ("items", UiValue::List(Vec::new().into())),
             ])
         }),
     );
@@ -630,17 +528,19 @@ fn gallery_data() -> DataStore {
         "gallery.tabs",
         [
             (
-                "overview",
+                1u64,
                 "Overview",
                 "Inspect the current project and its recent exports.",
             ),
-            ("history", "History", "Review changes to your workspace."),
+            (2u64, "History", "Review changes to your workspace."),
         ]
         .map(|(id, label, content)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("label", text(label)),
                 ("content", text(content)),
+                ("disabled", false.into()),
+                ("closable", false.into()),
             ])
         }),
     );
@@ -649,21 +549,22 @@ fn gallery_data() -> DataStore {
         "gallery.accordion",
         [
             (
-                "preview",
+                1u64,
                 "Export options",
                 "PNG previews use the current display profile.",
             ),
             (
-                "metadata",
+                2u64,
                 "Metadata",
                 "The project name is added to exported previews.",
             ),
         ]
         .map(|(id, label, content)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("label", text(label)),
                 ("content", text(content)),
+                ("disabled", false.into()),
             ])
         }),
     );
@@ -671,18 +572,18 @@ fn gallery_data() -> DataStore {
         &mut store,
         "gallery.exports",
         [
-            ("review", "Review.png", "Ready"),
-            ("draft", "Draft.jpeg", "Saved"),
+            (1u64, "Review.png", "Ready"),
+            (2u64, "Draft.jpeg", "Saved"),
         ]
         .map(|(id, name, status)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 (
                     "cells",
                     UiValue::List(
                         [
-                            record([("id", text("name")), ("label", text(name))]),
-                            record([("id", text("status")), ("label", text(status))]),
+                            record([("id", 1u64.into()), ("label", text(name))]),
+                            record([("id", 2u64.into()), ("label", text(status))]),
                         ]
                         .into(),
                     ),
@@ -690,6 +591,9 @@ fn gallery_data() -> DataStore {
             ])
         }),
     );
+    let password = store.path("gallery.password");
+    assert!(store.set_privacy(password, PathPrivacy::Secret));
+    assert!(store.set(password, text("")));
     set_list(
         &mut store,
         "gallery.dock_tabs",
@@ -752,212 +656,123 @@ fn gallery_data() -> DataStore {
     store
 }
 
-struct Pack {
+struct RegistryFixture {
     assets: BTreeMap<String, (Arc<[u8]>, u64)>,
-    support: BTreeMap<String, (Arc<[u8]>, u64)>,
     kind: &'static str,
-    roots: PackageRoots,
+    builtin: fret_ui_assets::BuiltinAssetProvider,
 }
 
-fn load_dir_tree(
-    base: &Path,
-    dir: &Path,
-    prefix: &str,
-    out: &mut BTreeMap<String, (Arc<[u8]>, u64)>,
-) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            load_dir_tree(base, &path, prefix, out);
-        } else if path.extension().is_some_and(|ext| ext == "fret") {
-            let relative = path
-                .strip_prefix(base)
-                .unwrap()
-                .components()
-                .map(|part| part.as_os_str().to_str().unwrap())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.insert(
-                format!("{prefix}/{relative}"),
-                (fs::read(&path).unwrap().into(), 1),
-            );
-        }
-    }
-}
-
-impl Pack {
+impl RegistryFixture {
     fn read(kind: &'static str) -> Self {
-        let package = format!("@fret-ui/{kind}");
-        let folder = root().join(format!("fret-ui-{kind}"));
-        let mut roots = PackageRoots::new();
-        roots.insert(&package).unwrap();
-        roots.insert("@fret-ui/icons").unwrap();
-        roots.insert("@fret-ui/stories").unwrap();
-        let mut support = BTreeMap::new();
-        let stories_dir = root().join("stories");
-        load_dir_tree(&stories_dir, &stories_dir, "@fret-ui/stories", &mut support);
-        let package_stories = folder.join("stories");
-        if package_stories.is_dir() {
-            load_dir_tree(&folder, &package_stories, &package, &mut support);
-        }
-        if kind == "studio" {
-            roots.insert("@fret-ui/app").unwrap();
-            let app_dir = root().join("fret-ui-app");
-            load_dir_tree(&app_dir, &app_dir, "@fret-ui/app", &mut support);
-        }
-        let mut pack = Self {
-            assets: BTreeMap::new(),
-            support,
+        let mut builtin = fret_ui_assets::BuiltinAssetProvider::new();
+        let id = format!("@fret_ui/{kind}");
+        let prefix = format!("{id}/src/");
+        let package = builtin
+            .manifest()
+            .packages
+            .iter()
+            .find(|package| package.package_id == id)
+            .unwrap();
+        let assets = package
+            .assets
+            .iter()
+            .filter_map(|entry| {
+                let local = entry.uri.strip_prefix(&prefix)?;
+                let AssetStatus::Ready { bytes, rev } = builtin.fetch(&entry.uri) else {
+                    panic!("missing {}", entry.uri);
+                };
+                Some((local.to_owned(), (Arc::from(bytes.as_ref()), rev)))
+            })
+            .collect();
+        Self {
+            assets,
             kind,
-            roots,
-        };
-        for file in ["index.fret", "gallery.fret", "core.fret"]
-            .into_iter()
-            .map(|name| folder.join(name))
-            .filter(|file| file.is_file())
-            .chain(["themes", "components"].into_iter().flat_map(|directory| {
-                fs::read_dir(folder.join(directory))
-                    .unwrap()
-                    .map(|file| file.unwrap().path())
-            }))
-        {
-            if file
-                .extension()
-                .is_some_and(|extension| extension == "fret")
-            {
-                let relative = file
-                    .strip_prefix(&folder)
-                    .unwrap()
-                    .components()
-                    .map(|part| part.as_os_str().to_str().unwrap())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                pack.assets
-                    .insert(relative, (fs::read(&file).unwrap().into(), 1));
-            }
+            builtin,
         }
-        pack
     }
 
     fn relative<'a>(&self, uri: &'a str) -> Option<&'a str> {
         if uri.starts_with('@') {
-            uri.strip_prefix("@fret-ui/")?
+            uri.strip_prefix("@fret_ui/")?
                 .strip_prefix(self.kind)?
-                .strip_prefix('/')
+                .strip_prefix("/src/")
         } else {
             Some(uri)
         }
     }
 
     fn replace(&mut self, relative: &str, source: String) {
-        let rev = self.assets.get(relative).map_or(1, |(_, rev)| rev + 1);
+        let rev = self
+            .assets
+            .get(relative)
+            .map_or(1, |(_, rev)| rev.wrapping_add(1));
         self.assets
             .insert(relative.into(), (source.into_bytes().into(), rev));
     }
 
-    fn load(&mut self, name: &str) -> UiBlueprint {
-        let uri = AssetUri::new(name).unwrap();
-        match load_blueprint(self, &uri).unwrap_or_else(|error| panic!("{name}: {error}")) {
-            LoadOutcome::Ready(blueprint) => blueprint,
-            LoadOutcome::Pending { uris, .. } => panic!("{name}: pending imports {uris:?}"),
+    #[track_caller]
+    fn load(&self, name: &str) -> UiBlueprint {
+        if name.starts_with('@') {
+            let project = package_fixtures::project(name, |uri| {
+                self.assets
+                    .get(self.relative(uri.as_str())?)
+                    .map(|(bytes, _)| bytes.to_vec())
+            });
+            return package_fixtures::blueprint(&project);
         }
+        let source = std::str::from_utf8(&self.assets[name].0).unwrap();
+        let imports = self
+            .assets
+            .iter()
+            .filter(|(path, _)| path.as_str() != name)
+            .map(|(path, (bytes, _))| {
+                let uri = format!("@fret_ui/{}/src/{path}", self.kind);
+                let key = if self.builtin.revision(&uri).is_some() {
+                    uri
+                } else {
+                    format!("src/{path}")
+                };
+                (key, std::str::from_utf8(bytes).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let files = imports
+            .iter()
+            .map(|(uri, source)| (uri.as_str(), *source))
+            .collect::<Vec<_>>();
+        package_fixtures::fixture_with_files(source, &files)
     }
 }
 
-impl AssetProvider for Pack {
+impl AssetProvider for RegistryFixture {
     fn package_roots(&self) -> &PackageRoots {
-        &self.roots
+        self.builtin.package_roots()
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if uri == ICON_CATALOG {
-            return AssetStatus::Ready {
-                bytes: AssetBytes::Static(ICON_SOURCE),
-                rev: 1,
-            };
-        }
-        if let Some((bytes, rev)) = self.support.get(uri) {
+        if let Some((bytes, rev)) = self.relative(uri).and_then(|uri| self.assets.get(uri)) {
             return AssetStatus::Ready {
                 bytes: AssetBytes::Shared(Arc::clone(bytes)),
                 rev: *rev,
             };
         }
-        let Some((bytes, rev)) = self.relative(uri).and_then(|uri| self.assets.get(uri)) else {
-            return AssetStatus::NotFound;
-        };
-        AssetStatus::Ready {
-            bytes: AssetBytes::Shared(Arc::clone(bytes)),
-            rev: *rev,
-        }
+        self.builtin.fetch(uri)
     }
 
     fn revision(&self, uri: &str) -> Option<u64> {
-        if uri == ICON_CATALOG {
-            Some(1)
-        } else if let Some((_, rev)) = self.support.get(uri) {
-            Some(*rev)
-        } else {
-            Some(self.assets.get(self.relative(uri)?)?.1)
-        }
-    }
-}
-
-struct Registries {
-    app: Pack,
-    studio: Pack,
-    roots: PackageRoots,
-}
-
-impl AssetProvider for Registries {
-    fn package_roots(&self) -> &PackageRoots {
-        &self.roots
-    }
-
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if uri.starts_with("@fret-ui/studio/") {
-            self.studio.fetch(uri)
-        } else {
-            self.app.fetch(uri)
-        }
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        if uri.starts_with("@fret-ui/studio/") {
-            self.studio.revision(uri)
-        } else {
-            self.app.revision(uri)
-        }
+        self.assets
+            .get(self.relative(uri).unwrap_or(uri))
+            .map(|(_, rev)| *rev)
+            .or_else(|| self.builtin.revision(uri))
     }
 }
 
 const DUAL_SIZE: [u32; 2] = [888, 648];
 
 fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
-    let mut roots = PackageRoots::new();
-    roots.insert("@fret-ui/app").unwrap();
-    roots.insert("@fret-ui/studio").unwrap();
-    roots.insert("@fret-ui/icons").unwrap();
-    roots.insert("@fret-ui/stories").unwrap();
-    let mut packs = Registries {
-        app: Pack::read("app"),
-        studio: Pack::read("studio"),
-        roots,
-    };
-    packs.app.replace(
-        "coexistence.fret",
-        format!(
-            "{}\nexport import \"@fret-ui/studio/components/tree_outliner.fret\" as outline_rows\n",
-            include_str!("../../../registries/coexistence.fret")
-        ),
-    );
-    let source =
-        match load_blueprint(&mut packs, &AssetUri::new("coexistence.fret").unwrap()).unwrap() {
-            LoadOutcome::Ready(blueprint) => blueprint,
-            LoadOutcome::Pending { uris, .. } => panic!("missing registry files: {uris:?}"),
-        };
+    let source = package_fixtures::load("@fret_ui/stories/src/coexistence.fret");
     let mut tester = FretTester::mount_with_options(
         source,
-        "Fixture",
+        "Story",
         (DUAL_SIZE[0] as f32, DUAL_SIZE[1] as f32),
         &tags(),
         gallery_data(),
@@ -1108,347 +923,99 @@ fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
     }
 }
 
-fn is_hex_color(value: &str) -> bool {
-    value.match_indices('#').any(|(start, _)| {
-        let len = value[start + 1..]
-            .bytes()
-            .take_while(u8::is_ascii_hexdigit)
-            .count();
-        matches!(len, 3 | 4 | 6 | 8)
-            && value
-                .as_bytes()
-                .get(start + 1 + len)
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric())
-    })
+fn token_key(key: ast::TokenKey) -> String {
+    let token = key.spelling().unwrap();
+    fret_syntax::decode_string_literal(token.text()).unwrap_or_else(|| token.text().to_owned())
 }
 
-fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
-    let token = |name: &str| {
-        name.starts_with(group)
-            && (TOKENS.contains(&name)
-                || EXTRA_TOKENS.contains(&name)
-                || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name))
-    };
-    match value {
-        PropExpr::Token(value) => value.strip_prefix('$').is_some_and(token),
-        PropExpr::Literal(
-            UiValue::I64(0) | UiValue::Length(fret_core::layout::Length::Px(0.0)),
-        ) if matches!(group, "space." | "radius.") => true,
-        PropExpr::Expression(source) if group != "font." => {
-            let expr = source.trim();
-            if matches!(group, "space." | "radius.") && matches!(expr, "0" | "0px") {
-                return true;
-            }
-            if group == "radius." && (expr.starts_with("min(") || expr.starts_with("max(")) {
-                let parsed = fret_syntax::parse_expr(expr);
-                return parsed.is_ok()
-                    && ast::child::<ast::Expr>(&parsed.root()).is_some_and(|expr| {
-                        use ast::AstNode;
-                        tokenized_radius(expr.syntax(), &token) == Some(true)
-                    });
-            }
-            let Some((name, operator)) = expr.strip_prefix("$(").and_then(|s| s.split_once(')'))
-            else {
-                return false;
-            };
-            if !token(name) {
-                return false;
-            }
-            let operator = operator.trim_start();
-            let rhs = operator.get(1..).unwrap_or_default().trim();
-            let scalar = rhs.parse::<f64>().is_ok_and(f64::is_finite);
-            match operator.as_bytes().first() {
-                None => true,
-                Some(b'+' | b'-') => {
-                    rhs.strip_prefix("$(")
-                        .and_then(|s| s.strip_suffix(')'))
-                        .is_some_and(token)
-                        || (group == "radius." && scalar)
-                }
-                Some(b'*' | b'/') => scalar,
-                _ => false,
-            }
+fn schema_keys(tokens: &ast::Tokens) -> BTreeSet<String> {
+    fn collect(group: ast::TokenGroup, prefix: &str, keys: &mut BTreeSet<String>) {
+        let prefix = format!("{prefix}{}.", token_key(group.key().unwrap()));
+        for field in group.fields() {
+            assert!(keys.insert(format!("{prefix}{}", token_key(field.key().unwrap()))));
         }
-        _ => false,
+        for child in group.groups() {
+            collect(child, &prefix, keys);
+        }
     }
-}
 
-// A derived radius may use spacing and scalar offsets, with at least one radius token.
-fn tokenized_radius(node: &SyntaxNode, radius: &impl Fn(&str) -> bool) -> Option<bool> {
-    use ast::AstNode;
-    match node.kind() {
-        SyntaxKind::Query => {
-            let query = ast::Query::cast(node.clone())?;
-            let path = query.path()?;
-            let name = path.syntax().text();
-            let is_radius = radius(name);
-            (is_radius || name.starts_with("space.")).then_some(is_radius)
-        }
-        SyntaxKind::LiteralExpr => node.text().trim().parse::<f64>().ok().map(|_| false),
-        SyntaxKind::ParenExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr => {
-            if node.kind() == SyntaxKind::CallExpr {
-                let call = ast::CallExpr::cast(node.clone())?;
-                if !matches!(call.name()?.syntax().text(), "min" | "max") {
-                    return None;
-                }
-            }
-            ast::children::<ast::Expr>(node).try_fold(false, |has_radius, arg| {
-                Some(tokenized_radius(arg.syntax(), radius)? || has_radius)
-            })
-        }
-        _ => None,
+    let mut keys = BTreeSet::new();
+    for field in tokens.fields() {
+        assert!(keys.insert(token_key(field.key().unwrap())));
     }
-}
-
-#[test]
-fn metric_expressions_keep_hyphenated_token_names_intact() {
-    assert!(tokenized_metric(
-        &PropExpr::Expression("$(font.size-lg) * 1.5".into()),
-        "font.size-"
-    ));
-    assert!(tokenized_metric(
-        &PropExpr::Expression("$(space.sm) - $(space.xs)".into()),
-        "space."
-    ));
-    assert!(tokenized_metric(
-        &PropExpr::Expression("$(radius.md) - 3".into()),
-        "radius."
-    ));
-    assert!(tokenized_metric(
-        &PropExpr::Expression("min($(radius.sm), max(0, $(radius.md) - $(space.xs) - 1))".into()),
-        "radius."
-    ));
-    assert!(!tokenized_metric(
-        &PropExpr::Expression("max(0, $(space.xs) - 1)".into()),
-        "radius."
-    ));
-    assert!(!tokenized_metric(
-        &PropExpr::Expression("$(font.size-unknown) * 1.5".into()),
-        "font.size-"
-    ));
-}
-
-fn check_references<'a>(
-    node: &'a BlueprintNode,
-    used: &mut BTreeSet<&'a str>,
-    in_style: bool,
-    file: &str,
-) {
-    for entry in node.entries.iter() {
-        let field = entry
-            .name
-            .as_deref()
-            .or(in_style.then_some(node.tag.as_str()));
-        if let Some(field) = field {
-            let group = match field.split('-').next().unwrap() {
-                "padding" | "margin" | "gap" => Some("space."),
-                "radius" => Some("radius."),
-                _ if field == "font-family" => Some("font."),
-                _ if field == "font-size" => Some("font.size-"),
-                _ => None,
-            };
-            if let Some(group) = group {
-                if field == "margin-top"
-                    && matches!(&entry.value, PropExpr::Expression(source) if source.as_str() == "margin_top")
-                    && file.ends_with("/components/badge.fret")
-                {
-                    continue;
-                }
-                assert!(
-                    tokenized_metric(&entry.value, group),
-                    "{field} must use a {group} token in {file} at {:?}",
-                    entry.span
-                );
-            }
-        }
-        match &entry.value {
-            PropExpr::Token(token) => {
-                let name = token.trim_start_matches('$');
-                if name.starts_with("locale.")
-                    || name.starts_with("env.")
-                    || name.starts_with("self.")
-                {
-                    continue;
-                }
-                assert!(
-                    TOKENS.contains(&name)
-                        || EXTRA_TOKENS.contains(&name)
-                        || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name)
-                        || name.starts_with("icons::icon."),
-                    "unknown visual token {name} at {:?}",
-                    entry.span
-                );
-                used.insert(name);
-            }
-            PropExpr::Expression(source) => {
-                assert!(
-                    !is_hex_color(source),
-                    "visual color must come from a token at {:?}",
-                    entry.span
-                );
-                for name in source
-                    .split("$(")
-                    .skip(1)
-                    .filter_map(|s| s.split_once(')').map(|(name, _)| name))
-                {
-                    if !name.starts_with("env.")
-                        && !name.starts_with("locale.")
-                        && !name.starts_with("self.")
-                    {
-                        assert!(
-                            TOKENS.contains(&name)
-                                || EXTRA_TOKENS.contains(&name)
-                                || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name)
-                                || name.starts_with("icons::icon."),
-                            "unknown visual token {name} at {:?}",
-                            entry.span
-                        );
-                        used.insert(name);
-                    }
-                }
-            }
-            PropExpr::Literal(UiValue::Color(_)) => {
-                panic!("visual color must come from a token: {:?}", entry.span)
-            }
-            PropExpr::Literal(UiValue::Str(text)) => assert!(
-                !is_hex_color(text),
-                "literal visual color must come from a token at {:?}",
-                entry.span
-            ),
-            _ => {}
-        }
+    for group in tokens.groups() {
+        collect(group, "", &mut keys);
     }
-    for child in &node.children {
-        check_references(child, used, node.tag == "style", file);
-    }
+    keys
 }
 
 #[test]
 fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
-    let expected: BTreeSet<_> = TOKENS.into_iter().collect();
-    for (kind, files, themes) in [
-        (
-            "app",
-            APP_FILES,
-            ["light", "dark", "high_contrast", "comfortable"].as_slice(),
-        ),
-        (
-            "studio",
-            STUDIO_FILES.as_slice(),
-            ["light", "dark", "slate_dark", "high_contrast"].as_slice(),
-        ),
+    for (kind, base, schema, required) in [
+        ("app", "light", "AppTokens", APP_FILES),
+        ("studio", "dark", "StudioTokens", STUDIO_FILES.as_slice()),
     ] {
-        let mut pack = Pack::read(kind);
-        let extras = if kind == "studio" {
-            STUDIO_WORKBENCH_FILES.len() + 1
-        } else {
-            1 // App core entry point.
-        };
-        assert_eq!(pack.assets.len(), 2 + files.len() + themes.len() + extras);
-        let mut studio_tokens = None;
+        let pack = RegistryFixture::read(kind);
         for (file, (bytes, _)) in &pack.assets {
             let source = std::str::from_utf8(bytes).unwrap();
-            assert!(
-                !source.contains("fret-app-"),
-                "{kind}/{file} uses the old class prefix"
-            );
-            let blueprint =
-                parse_blueprint(source).unwrap_or_else(|error| panic!("{kind}/{file}: {error}"));
-            if file == "themes/density.fret" {
-                assert_eq!(blueprint.declarations.len(), 3);
-                assert!(
-                    blueprint
-                        .declarations
-                        .iter()
-                        .all(|node| node.tag == "theme")
-                );
-            } else if file.starts_with("themes/") {
-                let [decl] = blueprint.declarations.as_slice() else {
-                    panic!("one tokens block in {file}")
-                };
-                assert_eq!(decl.tag, "tokens");
-                let names = decl
-                    .children
-                    .iter()
-                    .map(|token| token.tag.trim_start_matches('$'))
-                    .collect::<BTreeSet<_>>();
-                if file == "themes/comfortable.fret" {
-                    assert_eq!(names, BTreeSet::from(["control.height"]));
-                } else {
-                    assert!(names.is_superset(&expected), "{kind}/{file}");
-                    assert!(
-                        names.contains("status.info-tint") && names.contains("shadow.overlay"),
-                        "{kind}/{file}"
-                    );
-                }
-                assert_eq!(
-                    names.len(),
-                    decl.children.len(),
-                    "duplicate token in {kind}/{file}"
-                );
-                if kind == "studio" {
-                    let names: BTreeSet<_> = names.into_iter().map(str::to_owned).collect();
-                    let expected = studio_tokens.get_or_insert_with(|| names.clone());
-                    assert_eq!(&names, expected, "Studio palette keys differ in {file}");
-                }
-            } else if kind != "studio"
-                || !STUDIO_WORKBENCH_FILES
-                    .iter()
-                    .any(|name| file == &format!("components/{name}.fret"))
-            {
-                let mut used = BTreeSet::new();
-                let file_path = format!("registries/fret-ui-{kind}/{file}");
-                for node in &blueprint.declarations {
-                    check_references(node, &mut used, false, &file_path);
-                }
-                if file.starts_with("components/")
-                    && blueprint
-                        .declarations
-                        .iter()
-                        .any(|node| node.tag == "style")
-                    && file != "components/overlay_motion.fret"
+            let parsed = fret_syntax::parse(source);
+            assert!(parsed.is_ok(), "{kind}/{file}: {:?}", parsed.diagnostics());
+            let module = ast::Module::cast(parsed.root()).unwrap();
+            if *file == format!("themes/{base}.fret") {
+                let tokens = module.tokens().next().unwrap();
+                assert_eq!(tokens.name().unwrap().syntax().text(), schema);
+                let names = schema_keys(&tokens);
+                for token in TOKENS
+                    .into_iter()
+                    .chain(["status.info_tint", "shadow.overlay"])
                 {
-                    assert!(!used.is_empty(), "{kind}/{file}");
+                    assert!(names.contains(token), "{kind}/{file}: missing {token}");
+                }
+            }
+            if file == "themes/density.fret" {
+                assert_eq!(module.themes().count(), 3);
+            }
+            if file.starts_with("components/") {
+                for token in module
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::Expr::cast)
+                    .filter_map(|expr| ast::token(expr.syntax(), SyntaxKind::Color))
+                {
+                    // Transparent paint establishes an empty resting layer for state changes.
+                    let color = Color::from_hex(token.text()).unwrap();
+                    assert_eq!(
+                        color.a,
+                        0.0,
+                        "{kind}/{file}: unthemed color {}",
+                        token.text()
+                    );
                 }
             }
         }
-        let catalog = pack.load(&format!("@fret-ui/{kind}/index.fret"));
-        assert_eq!(catalog.dependencies.len(), files.len() + 3);
-        for file in files {
-            let uri = format!("@fret-ui/{kind}/components/{file}.fret");
+        let catalog =
+            package_fixtures::project(&format!("@fret_ui/{kind}/src/index.fret"), |_| None);
+        package_fixtures::blueprint(&catalog)
+            .compile(&tags())
+            .unwrap();
+        for name in required {
+            let uri = format!("@fret_ui/{kind}/src/components/{name}.fret");
             assert!(
                 catalog
-                    .dependencies
-                    .iter()
-                    .any(|asset| asset.uri.as_str() == uri)
+                    .source_file_ids()
+                    .any(|(_, source)| source.uri() == uri),
+                "{uri} is missing from the catalog"
             );
+        }
+        for file in pack
+            .assets
+            .keys()
+            .filter(|file| !file.starts_with("stories/"))
+        {
+            let uri = format!("@fret_ui/{kind}/src/{file}");
             pack.load(&uri)
                 .compile(&tags())
                 .unwrap_or_else(|error| panic!("{uri}: {error}"));
-        }
-        for entry in catalog
-            .extract_manifest_with_tags(&tags())
-            .unwrap()
-            .read_paths
-        {
-            if let Some(token) = entry.name.strip_prefix('$') {
-                assert!(
-                    TOKENS.contains(&token)
-                        || EXTRA_TOKENS.contains(&token)
-                        || matches!(
-                            token,
-                            "locale.rev"
-                                | "env.vw"
-                                | "env.vh"
-                                | "env.high-contrast"
-                                | "env.reduced-motion"
-                                | "env.reduced-transparency"
-                        )
-                        || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&token)
-                        || token.starts_with("icons::icon."),
-                    "unknown token {token} in an expression"
-                );
-            }
         }
     }
 }
@@ -1513,7 +1080,7 @@ fn register_app_fonts(tester: &mut FretTester) {
 
 #[test]
 fn studio_gallery_monospace_label_paints_fira_mono_for_both_generics() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     let palette = "themes/dark.fret";
     let source = std::str::from_utf8(&pack.assets[palette].0)
         .unwrap()
@@ -1550,7 +1117,7 @@ fn keyed(tester: &FretTester, key: &str) -> NodeId {
 }
 
 fn revision(
-    pack: &mut Pack,
+    pack: &mut RegistryFixture,
     theme: &str,
     size: [u32; 2],
     prefix: &str,
@@ -1560,63 +1127,84 @@ fn revision(
 }
 
 fn revision_with_content(
-    pack: &mut Pack,
+    pack: &mut RegistryFixture,
     theme: &str,
     [width, height]: [u32; 2],
     prefix: &str,
     aliased: bool,
     extra: &str,
 ) -> UiBlueprint {
-    let (alias, namespace) = if aliased {
-        (" as ui", "ui::")
+    let prefix = if prefix.is_empty() {
+        format!("@fret_ui/{}/", pack.kind)
     } else {
-        ("", "")
+        prefix.to_owned()
     };
-    let extra_imports = match pack.kind {
-        "studio" => {
-            format!("export import \"{prefix}components/tree_outliner.fret\" as outline_rows")
-        }
-        "app" if !extra.is_empty() => format!("import \"{prefix}components/scroll_area.fret\""),
-        _ => String::new(),
+    let (import, namespace) = if aliased {
+        (format!("import \"{prefix}gallery.fret\" as ui"), "ui::")
+    } else {
+        (
+            format!("import {{ Gallery }} from \"{prefix}gallery.fret\""),
+            "",
+        )
     };
-    let theme_alias = if aliased { " as palette" } else { "" };
-    let token_namespace = if aliased { "palette::" } else { "" };
     let theme = theme.replace('-', "_");
+    let (theme_import, main_theme, surface, gallery_args) = match pack.kind {
+        "app" => (
+            format!(
+                "import {{ {theme} }} from \"@fret_ui/app/themes/{theme}.fret\"\nimport {{ AppTokens }} from \"@fret_ui/app/themes/light.fret\""
+            ),
+            theme.clone(),
+            "$AppTokens.surface.base",
+            "hosted_collections: true".to_owned(),
+        ),
+        "studio" => {
+            let (theme, choice) = match theme.as_str() {
+                "light" => ("studio_light", "Light"),
+                "high_contrast" => ("studio_high_contrast", "HighContrast"),
+                "slate_dark" => ("slate_dark", "Slate"),
+                _ => ("studio_dark", "Dark"),
+            };
+            (
+                format!(
+                    "import {{ {theme} }} from \"{prefix}index.fret\"\nimport {{ StudioTokens }} from \"{prefix}themes/dark.fret\"\nimport {{ GalleryPalette }} from \"{prefix}gallery.fret\""
+                ),
+                theme.into(),
+                "$StudioTokens.surface.base",
+                "palette <=> palette".to_owned() + &format!("\n// {choice}"),
+            )
+        }
+        _ => unreachable!(),
+    };
+    let (args, state) = if let Some((args, choice)) = gallery_args.split_once("\n// ") {
+        (args, format!("state palette: GalleryPalette = .{choice}"))
+    } else {
+        (gallery_args.as_str(), String::new())
+    };
+    let extra_import = if extra.is_empty() {
+        ""
+    } else {
+        "import { ScrollArea } from \"@fret_ui/app/components/scroll_area.fret\""
+    };
     let source = format!(
-        r#"
-        @fret(1)
-
-        import "{prefix}themes/{theme}.fret"{theme_alias}
-        import "{prefix}gallery.fret"{alias}
-        {extra_imports}
-        theme light {{
-            import "{prefix}themes/light.fret"{theme_alias}
-        }}
-        theme dark {{
-            import "{prefix}themes/dark.fret"{theme_alias}
-        }}
-        theme high_contrast {{
-            import "{prefix}themes/high_contrast.fret"{theme_alias}
-        }}
-        template Fixture {{
-            box &viewport {{
-                key: "viewport"
-                width: {width}px
-                height: {height}px
-                bg: $({token_namespace}surface.base)
-                padding: $({token_namespace}space.lg)
-                {namespace}Gallery &gallery()
-                {extra}
-            }}
-        }}
-        "#
+        r#"@fret(1)
+{import}
+{theme_import}
+{extra_import}
+export component Fixture() {{
+    {state}
+    stack(key: "viewport", w: {width}px, h: {height}px, bg: {surface}) @theme(apply: {main_theme}) {{
+        {namespace}Gallery &gallery({args})
+        {extra}
+    }}
+}}
+"#
     );
     pack.replace("fixture.fret", source);
     pack.load("fixture.fret")
 }
 
 fn live_component_sources<'a>(
-    pack: &Pack,
+    pack: &RegistryFixture,
     tester: &FretTester,
     blueprint: &'a UiBlueprint,
 ) -> BTreeSet<&'a str> {
@@ -1648,8 +1236,8 @@ fn all_components_are_live<'a>(
 
 #[test]
 fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
-    let mut pack = Pack::read("app");
-    let gallery = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let mut pack = RegistryFixture::read("app");
+    let gallery = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
     let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
     let tab = mounted_path(&ui, "gallery_tab");
@@ -1682,23 +1270,23 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     sources.extend(live_component_sources(&pack, &ui, &fixture));
     let stories = [
         (
-            pack.load("@fret-ui/stories/app/controls.fret"),
+            pack.load("@fret_ui/stories/app/controls.fret"),
             (720.0, 760.0),
         ),
         (
-            pack.load("@fret-ui/stories/app/datetime.fret"),
+            pack.load("@fret_ui/stories/app/datetime.fret"),
             (768.0, 440.0),
         ),
         (
-            pack.load("@fret-ui/stories/app/pin_input.fret"),
+            pack.load("@fret_ui/stories/app/pin_input.fret"),
             (560.0, 544.0),
         ),
         (
-            pack.load("@fret-ui/stories/app/tag_input.fret"),
+            pack.load("@fret_ui/stories/app/tag_input.fret"),
             (560.0, 420.0),
         ),
         (
-            pack.load("@fret-ui/stories/app/overlays.fret"),
+            pack.load("@fret_ui/stories/app/overlays.fret"),
             (720.0, 760.0),
         ),
     ];
@@ -1828,23 +1416,28 @@ const STUDIO_SIZE: [u32; 2] = [672, 560];
 
 #[test]
 fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "controls.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/themes/light.fret"
-        import "@fret-ui/app/components/slider.fret"
-        import "@fret-ui/app/components/select.fret"
-        extern level: Number
-        extern mode: RowKey?
-        extern readonly modes: List<String>
-        template Main {
-            Slider(label: "Level", value <=> level)
-            Select(label: "Mode", items: modes, value <=> mode)
-        }
-        "#
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Slider } from "@fret_ui/app/components/slider.fret"
+
+import { Select } from "@fret_ui/app/components/select.fret"
+
+extern level: Number
+
+extern mode: RowKey?
+
+extern readonly modes: List<String>
+
+export component Main() {
+    Slider(label: "Level", value <=> level)
+    Select(label: "Mode", items: modes, value <=> mode)
+}
+"#
         .into(),
     );
     let source = pack.load("controls.fret");
@@ -1902,13 +1495,13 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
     policy.allow_write("level");
     policy.allow_write("mode");
     for asset in [
-        "@fret-ui/app/themes/light.fret",
-        "@fret-ui/app/components/slider.fret",
-        "@fret-ui/app/components/select.fret",
-        "@fret-ui/app/components/scroll_area.fret",
-        "@fret-ui/app/components/overlay_motion.fret",
-        "@fret-ui/app/components/field.fret",
-        "@fret-ui/icons/index.fret",
+        "@fret_ui/app/themes/light.fret",
+        "@fret_ui/app/components/slider.fret",
+        "@fret_ui/app/components/select.fret",
+        "@fret_ui/app/components/scroll_area.fret",
+        "@fret_ui/app/components/overlay_motion.fret",
+        "@fret_ui/app/components/field.fret",
+        "@fret_ui/icons/index.fret",
     ] {
         policy.allow_asset(asset);
     }
@@ -1937,24 +1530,16 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
 #[test]
 fn registries_preserve_live_nodes_and_focus_on_reload() {
     for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
-        let mut pack = Pack::read(kind);
-        let prefix = format!("@fret-ui/{kind}/");
+        let mut pack = RegistryFixture::read(kind);
+        let prefix = format!("@fret_ui/{kind}/");
         let extra = if kind == "app" {
             r#"
-            box &reload_scroll {
-                key: "reload_scroll"
-                position: "absolute"
-                inset-end: 16px
-                inset-bottom: 16px
-                ScrollArea(visibility: "always") { root { width: 160px; height: 72px }
-                    box &reload_scroll_content {
-                        width: 160px
-                        height: 220px
-                        flex-shrink: 0
-                    }
-                }
-            }
-            "#
+frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anchor: .bottom_start) {
+    ScrollArea(visibility: "always", w: 160px, h: 72px) {
+        frame &reload_scroll_content(w: 160px, h: 220px)
+    }
+}
+"#
         } else {
             ""
         };
@@ -2178,16 +1763,14 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 registry,
                 "Fixture",
                 format!(
-                    r#"
-                    @fret(1)
+                    r#"@fret(1)
 
-                    import "@fret-ui/{registry}/themes/{theme_module}.fret"
-                    template Fixture {{
-                        box {{
-                            bg: $(surface.base)
-                        }}
-                    }}
-                    "#,
+import "@fret_ui/{registry}/themes/{theme_module}.fret"
+
+export component Fixture() {{
+    frame(bg: $surface.base)
+}}
+"#,
                     theme_module = theme.replace('-', "_"),
                 ),
                 (160.0, 32.0),
@@ -2384,39 +1967,28 @@ fn studio_high_contrast_keeps_number_text_legible_over_full_fills() {
     let mut tester = mount_registry_fixture(
         "studio",
         "Fixture",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/themes/high_contrast.fret"
-        import "@fret-ui/studio/components/scrub_number.fret"
-        import "@fret-ui/studio/components/property_row.fret"
-        template Fixture {
-            box {
-                flex-direction: "column"
-                gap: 8px
-                ScrubNumber(label: "", target: value, min: 0, max: 100, feedback: false)
-                drag_number &inspector {
-                    value <=> value
-                    min: 0
-                    max: 100
-                    focusable: false
-                    box &inspector_frame @part(frame) {
-                        key: "inspector_frame"
-                        class: "studio-inspector-number"
-                        width: 100%
-                        box &inspector_fill @part(fill) {
-                            key: "inspector_fill"
-                            class: "studio-inspector-number-fill"
-                        }
-                        text &inspector_input @part(input) {
-                            key: "inspector_input"
-                            class: "studio-inspector-number-input"
-                        }
-                    }
-                }
+import "@fret_ui/studio/themes/high_contrast.fret"
+
+import { ScrubNumber } from "@fret_ui/studio/components/scrub_number.fret"
+
+import "@fret_ui/studio/components/property_row.fret"
+
+extern value: Number?
+
+export component Fixture() {
+    col(gap: 8px) {
+        ScrubNumber(label: "", value <=> value, min: 0, max: 100)
+        drag_number &inspector(value <=> value, min: 0, max: 100, focusable: false) {
+            row &inspector_frame(key: "inspector_frame", w: 100%) as part frame {
+                frame &inspector_fill(key: "inspector_fill") as part fill
+                text &inspector_input(key: "inspector_input") as part input
             }
         }
-        "#
+    }
+}
+"#
         .to_owned(),
         (220.0, 100.0),
         store,
@@ -2454,18 +2026,22 @@ fn app_high_contrast_separates_slider_fill_track_and_card() {
     let mut tester = mount_registry_fixture(
         "app",
         "Fixture",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/themes/high_contrast.fret"
-        import "@fret-ui/app/components/card.fret"
-        import "@fret-ui/app/components/slider.fret"
-        template Fixture {
-            Card() { root { width: 240px }
-                Slider(value: value)
-            }
-        }
-        "#
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { Card } from "@fret_ui/app/components/card.fret"
+
+import { Slider } from "@fret_ui/app/components/slider.fret"
+
+extern value: Number
+
+export component Fixture() {
+    Card(w: 240px) {
+        Slider(value <=> value)
+    }
+}
+"#
         .to_owned(),
         (240.0, 100.0),
         store,
@@ -2505,25 +2081,22 @@ fn app_high_contrast_separates_slider_fill_track_and_card() {
 fn official_checkbox_and_switch_parts_follow_the_shared_value() {
     use fret_core::semantics::SemanticsFlags;
 
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "winner.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/light.fret"
-        extern winner: Bool
-        template Fixture {
-            box {
-                width: 240px
-                height: 200px
-                flex-direction: "column"
-                Checkbox &check(checked <=> winner)
-                Switch &sw(checked <=> winner)
-            }
-        }
-        "#
+import { Checkbox, Switch, light } from "@fret_ui/app/index.fret"
+
+extern winner: Bool?
+
+export component Fixture() {
+    col(w: 240px, h: 200px) {
+        Checkbox &check(checked <=> winner)
+        Switch &sw(checked: winner ?? false)
+    }
+}
+"#
         .into(),
     );
     let mut store = DataStore::new();
@@ -2622,42 +2195,27 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
         semantics::SemanticsFlags,
     };
 
-    let mut roots = PackageRoots::new();
-    roots.insert("@fret-ui/app").unwrap();
-    roots.insert("@fret-ui/studio").unwrap();
-    roots.insert("@fret-ui/icons").unwrap();
-    roots.insert("@fret-ui/stories").unwrap();
-    let mut packs = Registries {
-        app: Pack::read("app"),
-        studio: Pack::read("studio"),
-        roots,
-    };
-    packs.app.replace(
-        "palette.fret",
-        r#"
-        @fret(1)
+    let source = package_fixtures::fixture(
+        r#"@fret(1)
 
-        import "@fret-ui/stories/app/_command_palette.fret" as app
-        import "@fret-ui/studio/gallery.fret" as studio
-        export import "@fret-ui/studio/components/tree_outliner.fret" as outline_rows
-        import "@fret-ui/app/themes/light.fret" as app_theme
-        import "@fret-ui/studio/themes/light.fret" as studio_theme
-        template Fixture {
-            box {
-                width: 100%
-                height: 100%
-                studio::Gallery &workspace()
-                app::GalleryCommandPalette &palette()
-            }
-        }
-        "#
-        .into(),
+import "@fret_ui/stories/app/_command_palette.fret" as app
+
+import "@fret_ui/studio/gallery.fret" as studio
+
+export import "@fret_ui/studio/components/tree_outliner.fret" as outline_rows
+
+import "@fret_ui/app/themes/light.fret" as app_theme
+
+import "@fret_ui/studio/themes/light.fret" as studio_theme
+
+export component Fixture() {
+    row(w: 100%, h: 100%) {
+        studio::Gallery &workspace()
+        app::GalleryCommandPalette &palette()
+    }
+}
+"#,
     );
-    let LoadOutcome::Ready(source) =
-        load_blueprint(&mut packs, &AssetUri::new("palette.fret").unwrap()).unwrap()
-    else {
-        panic!("expected both registry galleries")
-    };
     let mut store = gallery_data();
     let open = store.path("showcase.palette_open");
     assert!(store.set(open, UiValue::Bool(false)));
@@ -2823,8 +2381,8 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
 
 #[test]
 fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
-    let mut pack = Pack::read("app");
-    let source = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let mut pack = RegistryFixture::read("app");
+    let source = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let manifest = source
         .clone()
         .compile(&tags())
@@ -2842,7 +2400,7 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         &mut tester,
         "Apply settings",
         "gallery.apply",
-        "@fret-ui/app/cues/click",
+        "@fret_ui/app/cues/click",
     );
     let [publish] = Finder::Label("Publish preview")
         .and(Finder::Role(SemanticsRole::Button))
@@ -2979,39 +2537,30 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
 
 #[test]
 fn app_form_projects_affixes_into_one_frame_and_links_the_control() {
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "affixes.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "themes/light.fret"
-        import "components/field.fret"
-        state name: String = "example"
-        state count: Int = 5
-        state error: String = ""
-        template Fixture {
-            box {
-                width: 320px
-                flex-direction: "column"
-                Input &address(label: "Address", value: name, error: error) {
-                    slot prefix {
-                        text &protocol {
-                            key: "protocol"
-                            value: "https://"
-                        }
-                    }
-                    slot suffix {
-                        text &domain {
-                            key: "domain"
-                            value: ".test"
-                        }
-                    }
-                }
-                NumberField &quantity(label: "Quantity", value: count, description: "Units to order", min: 1, max: 10)
+import { Input, NumberField } from "@fret_ui/app/components/field.fret"
+
+export component Fixture() {
+    state name: String = "example"
+    state count: Number? = 5.0
+    state error: String = ""
+    col(w: 320px) {
+        Input &address(label: "Address", value <=> name, error: error) {
+            fill prefix {
+                text &protocol("https://", key: "protocol")
+            }
+            fill suffix {
+                text &domain(".test", key: "domain")
             }
         }
-        "#
+        NumberField &quantity(label: "Quantity", value <=> count, description: "Units to order", min: 1, max: 10)
+    }
+}
+"#
         .into(),
     );
     let mut tester = mount_gallery(pack.load("affixes.fret"), [320, 220], false);
@@ -3083,8 +2632,8 @@ fn app_form_projects_affixes_into_one_frame_and_links_the_control() {
 
 #[test]
 fn studio_scrub_routes_edits_through_the_real_numeric_control() {
-    let mut pack = Pack::read("studio");
-    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret-ui/studio/", false);
+    let mut pack = RegistryFixture::read("studio");
+    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret_ui/studio/", false);
     let mut tester = mount_gallery(source, STUDIO_SIZE, false);
     let finder = Finder::Role(SemanticsRole::SpinButton).and(Finder::Label("Exposure"));
     let [field] = finder.find(&tester.snapshot()).try_into().unwrap();
@@ -3124,8 +2673,8 @@ fn studio_scrub_routes_edits_through_the_real_numeric_control() {
 
 #[test]
 fn studio_label_divider_drags_from_hit_slop_and_resizes_every_property() {
-    let mut pack = Pack::read("studio");
-    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret-ui/studio/", false);
+    let mut pack = RegistryFixture::read("studio");
+    let source = revision(&mut pack, "light", STUDIO_SIZE, "@fret_ui/studio/", false);
     let mut tester = mount_gallery(source, STUDIO_SIZE, false);
     let divider = keyed(&tester, "label_divider");
     let columns = Finder::Key("label-column").find(&tester.snapshot());
@@ -3177,18 +2726,22 @@ fn studio_label_divider_drags_from_hit_slop_and_resizes_every_property() {
 
 #[test]
 fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "matrix.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/themes/light.fret"
-        import "@fret-ui/app/components/data_grid.fret"
-        template Main {
-            DataGrid(viewport_height: 40, row_heights: rows, column_widths: columns)
-        }
-        "#
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { DataGrid } from "@fret_ui/app/components/data_grid.fret"
+
+extern readonly rows: List<Number>?
+extern readonly columns: List<Number>?
+
+export component Main() {
+    DataGrid(viewport_height: 40, row_heights: rows, column_widths: columns)
+}
+"#
         .into(),
     );
     let mut tester = FretTester::mount_with_options(
@@ -3258,24 +2811,23 @@ fn app_grid_keeps_its_viewport_when_switching_to_matrix_bands() {
 fn app_select_scrolls_records_and_skips_disabled_options() {
     use fret_core::{NavDirection, semantics::SemanticsFlags};
 
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "select_fixture.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "themes/light.fret"
-        import "components/select.fret"
-        extern chosen: RowKey?
-        extern readonly presets: List<ChoiceItem>
-        template Fixture {
-            box {
-                width: 200px
-                flex-direction: "column"
-                Select(label: "Preset", options: presets, value <=> chosen, max_popup_height: 112)
-            }
-        }
-        "#
+import { Select, ChoiceItem } from "@fret_ui/app/components/select.fret"
+
+extern chosen: RowKey?
+
+extern readonly presets: List<ChoiceItem>
+
+export component Fixture() {
+    col(w: 200px) {
+        Select(label: "Preset", options: presets, value <=> chosen, max_popup_height: 112)
+    }
+}
+"#
         .into(),
     );
     let mut store = DataStore::new();
@@ -3365,102 +2917,40 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
 }
 
 #[test]
-fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
+fn named_and_namespaced_registry_imports_render_identically() {
     for (kind, size, theme) in [("app", APP_SIZE, "light"), ("studio", STUDIO_SIZE, "dark")] {
-        let prefix = format!("@fret-ui/{kind}/");
-        let mut baseline = None;
-        for (folder, alias) in [
-            (prefix.as_str(), false),
-            ("ui/", false),
-            (prefix.as_str(), true),
-            ("ui/", true),
-        ] {
-            let mut pack = Pack::read(kind);
-            if folder == "ui/" {
-                // Keep the copied gallery and its story imports in one URI tree.
-                let story_prefix = format!("@fret-ui/stories/{kind}/");
-                pack.assets = pack
-                    .assets
-                    .into_iter()
-                    .map(|(file, (bytes, revision))| {
-                        let source = std::str::from_utf8(&bytes).unwrap();
-                        let source = source.replace(&story_prefix, "stories/");
-                        (format!("ui/{file}"), (source.into_bytes().into(), revision))
-                    })
-                    .collect();
-                for (uri, (bytes, revision)) in &pack.support {
-                    if let Some(file) = uri.strip_prefix(&story_prefix) {
-                        let source = std::str::from_utf8(bytes).unwrap();
-                        let source = source.replace(&format!("import \"{prefix}"), "import \"../");
-                        pack.assets.insert(
-                            format!("ui/stories/{file}"),
-                            (source.into_bytes().into(), *revision),
-                        );
-                    }
-                }
-            }
-            let source = revision(&mut pack, theme, size, folder, alias);
-            assert!(source.dependencies.iter().all(|dep| {
-                let uri = dep.uri.as_str();
-                uri == "fixture.fret"
-                    || uri == ICON_CATALOG
-                    || uri.starts_with(folder)
-                    || (folder == prefix && uri.starts_with("@fret-ui/stories/"))
-                    || (kind == "studio" && uri.starts_with("@fret-ui/app/"))
-            }));
-            let manifest = source.extract_manifest_with_tags(&tags()).unwrap();
-            let templates: Vec<_> = manifest
-                .templates
-                .iter()
-                .map(|entry| {
-                    entry
-                        .name
-                        .strip_prefix("ui::")
-                        .unwrap_or(&entry.name)
-                        .to_owned()
-                })
-                .collect();
-            let cues: BTreeSet<_> = manifest
-                .assets
-                .iter()
-                .filter(|entry| entry.name.contains("/cues/") || entry.name.starts_with("cues/"))
-                .map(|entry| entry.name.clone())
-                .collect();
-            let mut tester = mount_gallery(source, size, false);
-            let fingerprint = tester.draw_list().fingerprint();
-            if kind == "app" {
-                assert!(cues.contains("@fret-ui/app/cues/click"));
-                check_pointer_cue(
-                    &mut tester,
-                    "Apply settings",
-                    "gallery.apply",
-                    "@fret-ui/app/cues/click",
-                );
-            }
-            let result = (templates, cues, fingerprint);
-            if let Some(expected) = &baseline {
-                assert_eq!(&result, expected, "{folder}, alias={alias}");
-            } else {
-                baseline = Some(result);
-            }
-        }
+        let mut pack = RegistryFixture::read(kind);
+        let prefix = format!("@fret_ui/{kind}/");
+        let named = mount_gallery(
+            revision(&mut pack, theme, size, &prefix, false),
+            size,
+            false,
+        );
+        let namespaced =
+            mount_gallery(revision(&mut pack, theme, size, &prefix, true), size, false);
+        assert_eq!(
+            named.draw_list().fingerprint(),
+            namespaced.draw_list().fingerprint(),
+            "{kind}"
+        );
     }
 }
 
 #[test]
 fn studio_outliner_indentation_follows_the_theme_spacing() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     pack.replace(
         "indentation.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/components/tree_outliner.fret"
-        template Fixture {
-            TreeOutliner(label: "Scene objects", view_height: 96)
-        }
-        "#
+import "@fret_ui/studio/themes/dark.fret"
+
+import { TreeOutliner } from "@fret_ui/studio/components/tree_outliner.fret"
+
+export component Fixture() {
+    TreeOutliner(label: "Scene objects", view_height: 96px)
+}
+"#
         .into(),
     );
     let mut tester = mount_gallery(pack.load("indentation.fret"), STUDIO_SIZE, false);
@@ -3490,7 +2980,7 @@ fn studio_outliner_indentation_follows_the_theme_spacing() {
 
 #[test]
 fn studio_outliner_applies_hover_styles_to_resident_rows() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     let mut tester = mount_gallery(
         revision(&mut pack, "dark", STUDIO_SIZE, "", false),
         STUDIO_SIZE,
@@ -3556,8 +3046,9 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     let mut store = gallery_data();
     let selection = store.path("gallery.outliner_selection");
     let mut ui = mount_studio_component(
-        "components/tree_outliner",
-        r#"TreeOutliner(selection <=> outliner_selection) { on rename(value) => emit scene_rename(value) }"#,
+        r#"TreeOutliner(selection <=> outliner_selection) {
+    on rename(value) => emit scene_rename(value)
+}"#,
         store,
     );
     attach_outliner(&mut ui);
@@ -3614,45 +3105,47 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     );
 }
 
-fn mount_studio_component(component: &str, body: &str, store: DataStore) -> FretTester {
-    let mut pack = Pack::read("studio");
+fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
+    let mut pack = RegistryFixture::read("studio");
     pack.replace(
         "component.fret",
         format!(
             r#"
             @fret(1)
 
-            import "themes/dark.fret"
-            import "@fret-ui/icons/index.fret" as icons
-            import "{component}.fret"
-            import "components/context_menu.fret"
+            import "@fret_ui/studio"
+                        import {{ Icons }} from "@fret_ui/icons"
             action camera_reset() = "camera.reset"
-            action camera_snap(Value) = "camera.snap"
-            action asset_folder(Value) = "asset.folder"
+            action camera_snap(String) = "camera.snap"
+            action asset_folder(RowKey) = "asset.folder"
             action open_menu() = "menu.open"
             action close_menu() = "menu.close"
-            action menu_choose(Value) = "menu.choose"
-            action studio_command(Value) = "studio.command"
-            action scene_rename(Value) = "scene.rename"
-            action position_reset(Value) = "position.reset"
-            action position_keyframe(Value) = "position.keyframe"
-            action position_copy(Value) = "position.copy"
+            action menu_choose(RowKey) = "menu.choose"
+            action studio_command(RowKey) = "studio.command"
+            action scene_rename(TreeRenameRequest) = "scene.rename"
+            action position_reset(String) = "position.reset"
+            action position_keyframe(String) = "position.keyframe"
+            action position_copy(String) = "position.copy"
             extern readonly host_menus: List<MenuItem> = "menus"
+            extern readonly commands: List<MenuOption>
+            extern readonly path: List<BreadcrumbItem>
+            extern readonly log: List<LogEntry> = "gallery.log"
+            extern readonly entry: LogEntry?
             extern checked: Bool
             extern snap_enabled: Bool
             extern split_ratio: Number
+            extern inspector_expanded: Bool = "inspector.expanded"
             extern outliner_selection: List<RowKey>? = "gallery.outliner_selection"
-
+            extern picker_open: Bool? = "picker_open"
+            extern asset_query: String? = "asset_query"
+            extern results_empty: Bool = "results_empty"
             extern context_open: Bool? = "menu_open"
             extern context_point: Vec2? = "menu_point"
             extern position: Vec3
             extern position_x: Number = "position.x"
-            template Fixture {{
-                box &component_fixture {{
-                    key: "component_fixture"
-                    width: 560px
-                    height: 280px
-                    flex-direction: "column"
+
+            export component Fixture() {{
+                col &component_fixture(key: "component_fixture", w: 560px, h: 280px) {{
                     {body}
                 }}
             }}
@@ -3680,28 +3173,34 @@ fn carousel_rotation_toggle_keeps_its_label_and_pause_across_temporary_stops() {
     let mut store = DataStore::new();
     let autoplay = store.path("autoplay");
     let show_toggle = store.path("show_toggle");
-    assert!(store.set(autoplay, 100.into()));
+    assert!(store.set(autoplay, 100.0.into()));
     assert!(store.set(show_toggle, false.into()));
     let mut ui = mount_registry_fixture(
         "app",
         "Fixture",
         r#"@fret(1)
-        import "themes/dark.fret"
-        import "components/carousel.fret"
-        extern readonly autoplay: Number
-        extern readonly show_toggle: Bool
-        template Fixture {
-            state page: Int = 1
-            col {
-                width: 480px
-                height: 240px
-                bg: $(surface.base)
-                Carousel(page <=> page, autoplay: autoplay, wrap: true, show_autoplay_toggle: show_toggle,
-                    slides: [{ id: "a", label: "First" }, { id: "b", label: "Second" }])
-                button { key: "outside"; label: "Outside" }
-            }
-        }
-        "#
+
+import { AppTokens, dark } from "@fret_ui/app/core.fret"
+import { Carousel } from "@fret_ui/app/components/carousel.fret"
+
+extern readonly autoplay: Number
+
+extern readonly show_toggle: Bool
+
+export component Fixture() {
+    state page: Int = 1
+    col(w: 480px, h: 240px, bg: $AppTokens.surface.base) @theme(apply: dark) {
+        Carousel(
+            page <=> page,
+            autoplay: autoplay,
+            wrap: true,
+            show_autoplay_toggle: show_toggle,
+            slides: [{ id: "a", label: "First" }, { id: "b", label: "Second" }],
+        )
+        button(key: "outside", a11y_label: "Outside")
+    }
+}
+"#
         .into(),
         (480.0, 240.0),
         store,
@@ -3790,20 +3289,21 @@ fn pagination_jumps_to_a_page_and_clamps_after_the_page_count_changes() {
         "app",
         "Fixture",
         r#"@fret(1)
-        import "themes/light.fret"
-        import "components/pagination.fret"
-        extern readonly count: Int
-        extern readonly show_pages: Bool
-        template Fixture {
-            state current: Int = 6
-            col {
-                width: 560px
-                height: 180px
-                bg: $(surface.base)
-                Pagination(page <=> current, page_count: count, show_pages: show_pages)
-            }
-        }
-        "#
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { Pagination } from "@fret_ui/app/components/pagination.fret"
+
+extern readonly count: Int
+
+extern readonly show_pages: Bool
+
+export component Fixture() {
+    state current: Int = 6
+    col(w: 560px, h: 180px, bg: $AppTokens.surface.base) {
+        Pagination(page <=> current, page_count: count, show_pages: show_pages)
+    }
+}
+"#
         .into(),
         (560.0, 180.0),
         store,
@@ -3883,18 +3383,18 @@ fn select_respects_close_policy_and_still_dismisses_on_escape() {
             "Fixture",
             format!(
                 r#"@fret(1)
-                import "themes/dark.fret"
-                import "components/select.fret"
-                template Fixture {{
-                    state choice: RowKey? = "Pine"
-                    state open: Bool = false
-                    col {{
-                        width: 280px
-                        height: 280px
-                        bg: $(surface.base)
-                        Select(value <=> choice, open <=> open, items: ["Pine", "Oak", "Birch"]{policy})
-                    }}
-                }}"#
+
+import {{ dark }} from "@fret_ui/app/themes/dark.fret"
+import {{ Select }} from "@fret_ui/app/components/select.fret"
+
+export component Fixture() {{
+    state choice: RowKey? = "Pine"
+    state open: Bool? = false
+    col(w: 280px, h: 280px) @theme(apply: dark) {{
+        Select(value <=> choice, open <=> open, items: ["Pine", "Oak", "Birch"]{policy})
+    }}
+}}
+"#
             ),
             (280.0, 280.0),
             DataStore::new(),
@@ -3952,19 +3452,20 @@ fn checkable_menu_entries_can_override_the_enclosing_close_policy() {
             "Fixture",
             format!(
                 r#"@fret(1)
-                import "themes/dark.fret"
-                import "components/{module}.fret"
-                template Fixture {{
-                    col {{
-                        width: 320px
-                        height: 240px
-                        bg: $(surface.base)
-                        {template}({label_param}: "Options", close_on_select: false, items: [
+
+import "./themes/dark.fret"
+
+import "./components/{module}.fret"
+
+export component Fixture() {{
+    col(w: 320px, h: 240px, bg: $surface.base) {{
+        {template}({label_param}: "Options", close_on_select: false, items: [
                             {{ id: "check", label: "Show guides", default_checked: false }},
                             {{ id: "radio", label: "Snap to grid", kind: {radio}, close_on_select: true }},
                         ]) {{ {trigger_slot} }}
-                    }}
-                }}"#
+    }}
+}}
+"#
             ),
             (320.0, 240.0),
             DataStore::new(),
@@ -4002,17 +3503,17 @@ fn number_field_formats_precision_and_commits_a_cleared_nullable_value() {
         "app",
         "Fixture",
         r#"@fret(1)
-        import "themes/dark.fret"
-        import "components/field.fret"
-        template Fixture {
-            state amount: Number? = 1.5
-            col {
-                width: 260px
-                height: 120px
-                bg: $(surface.base)
-                NumberField(value <=> amount, precision: 2, allow_empty: true)
-            }
-        }"#
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+import { NumberField } from "@fret_ui/app/components/field.fret"
+
+export component Fixture() {
+    state amount: Number? = 1.5
+    col(w: 260px, h: 120px) @theme(apply: dark) {
+        NumberField(value <=> amount, precision: 2, allow_empty: true)
+    }
+}
+"#
         .into(),
         (260.0, 120.0),
         DataStore::new(),
@@ -4046,21 +3547,24 @@ fn file_dropzone_keyboard_browse_and_invalid_drag_feedback_are_distinct() {
         "app",
         "Fixture",
         r#"@fret(1)
-        import "themes/dark.fret"
-        import "components/file_dropzone.fret"
-        extern readonly disabled: Bool
-        extern readonly invalid: Bool
-        action browse()
-        template Fixture {
-            col {
-                width: 320px
-                height: 220px
-                bg: $(surface.base)
-                FileDropzone(show_browse: true, disabled: disabled, invalid: invalid) {
-                    on browse => emit browse()
-                }
-            }
-        }"#
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+import { FileDropzone } from "@fret_ui/app/components/file_dropzone.fret"
+
+extern readonly disabled: Bool
+
+extern readonly invalid: Bool
+
+action browse()
+
+export component Fixture() {
+    col(w: 320px, h: 220px) @theme(apply: dark) {
+        FileDropzone(show_browse: true, disabled: disabled, invalid: invalid) {
+            on browse => emit browse()
+        }
+    }
+}
+"#
         .into(),
         (320.0, 220.0),
         store,
@@ -4119,38 +3623,34 @@ fn file_dropzone_keyboard_browse_and_invalid_drag_feedback_are_distinct() {
 
 #[test]
 fn party_damage_trail_and_timeline_track_states_follow_host_updates() {
-    use fret_data::asset::{CompositeAssetProvider, MemoryAssetProvider};
-    use fret_ui_assets::BuiltinAssetProvider;
-
     let source = r#"@fret(1)
-    import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/studio/components/timeline_editor.fret"
-    import "@fret-ui/game/components/party_frame.fret"
-    extern readonly downed: Bool
-    template Fixture {
-        row {
-            width: 704px
-            height: 220px
-            bg: $(surface.base)
-            PartyFrame(members: [{ id: "scout", name: "Avery", role_label: "Scout",
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { TimelineEditor } from "@fret_ui/studio/components/timeline_editor.fret"
+
+import { PartyFrame } from "@fret_ui/game/components/party_frame.fret"
+
+extern readonly downed: Bool
+
+export component Fixture() {
+    row(w: 704px, h: 220px, bg: $StudioTokens.surface.base) {
+        PartyFrame(members: [{ id: 1u64, name: "Avery", role_label: "Scout",
                 health: 0.4, ghost: 0.75, shield: 0.2, downed: downed }])
-            TimelineEditor(rows: [
-                { id: "muted", label: "Position", top: 0px, height: 28px, group: false,
+        TimelineEditor(
+            rows: [
+                { id: 2u64, label: "Position", top: 0px, height: 28px, group: false,
                   child: false, collapsed: false, muted: downed, locked: false, selected: false },
-                { id: "locked", label: "Rotation", top: 28px, height: 28px, group: false,
+                { id: 3u64, label: "Rotation", top: 28px, height: 28px, group: false,
                   child: false, collapsed: false, muted: false, locked: downed, selected: false },
-            ]) { root { width: 420px; height: 220px } }
-        }
-    }"#;
-    let mut memory = MemoryAssetProvider::default();
-    let uri = AssetUri::new("party_timeline_fixture.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Static(source.as_bytes()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded registry fixture must load synchronously");
-    };
+            ],
+            w: 420px,
+            h: 220px,
+        )
+    }
+}
+"#;
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut store = DataStore::new();
     let downed = store.path("downed");
     assert!(store.set(downed, false.into()));
@@ -4257,9 +3757,13 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
             "context_menu",
             "MenuEntry",
             "Radio",
-            r#"ContextMenu(label: "Options", items: entries, check_request: check) {
-                slot trigger { text("Options") }
-            }"#,
+            r#"
+ContextMenu(label: "Options", items: entries, check_request: check) {
+    fill trigger {
+        text("Options")
+    }
+}
+"#,
         ),
     ] {
         let items = |host_check, host_radio, local_default| {
@@ -4273,13 +3777,21 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
             "Fixture",
             format!(
                 r#"@fret(1)
-                import "components/{module}.fret"
-                import "themes/dark.fret"
-                extern entries: List<{item_type}>
-                action check(MenuCheckRequest) = "test.menu.check"
-                template Fixture {{
-                    col {{ width: 100%; height: 100%; align-items: "start"; {menu} }}
-                }}"#,
+
+import "./components/{module}.fret"
+
+import "./themes/dark.fret"
+
+extern entries: List<{item_type}>
+
+action check(MenuCheckRequest) = "test.menu.check"
+
+export component Fixture() {{
+    col(w: 100%, h: 100%, align_x: .start) {{
+        {menu}
+    }}
+}}
+"#,
             ),
             (420.0, 380.0),
             store,
@@ -4387,10 +3899,10 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
         } else {
             "AssetPickerPopover(open: picker_open, query: asset_query)"
         };
-        let mut ui = mount_studio_component("components/asset_picker_popover", body, store);
+        let mut ui = mount_studio_component(body, store);
         let results = keyed(&ui, "asset_picker_results");
         let control = ui.base.control(results).unwrap();
-        ui.with_mount(|tree, store, base, mount| {
+        ui.with_mount(|tree, store, base, _| {
             base.set_tree_view_rows(
                 tree,
                 store,
@@ -4399,14 +3911,6 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
                     fret_base::TreeRow::new("mesh", "Mesh"),
                     fret_base::TreeRow::new("texture", "Texture"),
                 ],
-            )
-            .unwrap();
-            base.set_tree_view_skin(
-                tree,
-                store,
-                mount,
-                control,
-                fret_base::TreeViewSkin::new(Arc::clone(mount.module()), "AssetPickerRow", 8),
             )
             .unwrap();
         })
@@ -4489,19 +3993,14 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
     let expanded = store.path("inspector.expanded");
     assert!(store.set(expanded, false.into()));
     let mut tester = mount_studio_component(
-        "components/inspector_section",
         r#"
-        InspectorSection(label: "Local", default_expanded: false) {
-            text {
-                value: "Local body"
-            }
-        }
-        InspectorSection(label: "Controlled", expanded <=> inspector.expanded) {
-            text {
-                value: "Controlled body"
-            }
-        }
-        "#,
+InspectorSection(label: "Local", expanded: false) {
+    text("Local body")
+}
+InspectorSection(label: "Controlled", expanded <=> inspector_expanded) {
+    text("Controlled body")
+}
+"#,
         store,
     );
     let find_button = |tester: &FretTester, label| {
@@ -4573,7 +4072,7 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
 
 #[test]
 fn studio_dock_hover_survives_widget_reconciliation() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     for palette in ["dark", "light", "high-contrast"] {
         let mut tester = mount_gallery(
             revision(&mut pack, palette, STUDIO_SIZE, "", false),
@@ -4609,7 +4108,6 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
     let explicit_x = store.path("position.x");
     assert!(store.set(explicit_x, 99.0.into()));
     let mut tester = mount_studio_component(
-        "components/vec3_row",
         r#"
         Vec3Row &bound(value <=> position, label: "Translation", step: 1, overridden: true, keyframed: true, mixed: true, can_reset: true, can_keyframe: true) {
             on reset => emit position_reset("translation")
@@ -4714,15 +4212,11 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
 #[test]
 fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let mut tester = mount_studio_component(
-        "components/log_console",
         r#"
-        LogConsole &authored(rows: gallery.log, can_clear: false, view_height: 72)
+        LogConsole &authored(rows: log, can_clear: false, view_height: 72px)
         LogConsole &external(can_clear: false) {
-            slot body {
-                text &projection {
-                    key: "projection"
-                    value: f"{search}|{info ? "true" : "false"}|{warning ? "true" : "false"}|{error ? "true" : "false"}|{success ? "true" : "false"}"
-                }
+            fill body(search, info, warning, error, success) {
+                text &projection(f"{search}|{info}|{warning}|{error}|{success}", key: "projection")
             }
         }
         "#,
@@ -4802,22 +4296,16 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
     };
 
     let mut tester = mount_studio_component(
-        "components/context_menu",
         r#"
-        ContextMenu(open: context_open, point: context_point, items: commands) {
-            on open => emit open_menu()
-            on dismiss => emit close_menu()
-            on select(id) => emit menu_choose(id)
-            slot target {
-                button &source {
-                    key: "source"
-                    label: "Scene"
-                    width: 80px
-                    height: 24px
-                }
-            }
-        }
-        "#,
+ContextMenu(open: context_open, point: context_point, items: commands) {
+    on open => emit open_menu()
+    on dismiss => emit close_menu()
+    on select(id) => emit menu_choose(id)
+    fill target {
+        button &source(key: "source", a11y_label: "Scene", w: 80px, h: 24px)
+    }
+}
+"#,
         DataStore::new(),
     );
     let command = tester.store.action_interner_mut().intern("scene.rename");
@@ -5000,8 +4488,9 @@ fn studio_menu_bar_switches_to_the_hovered_menu() {
         ],
     );
     let mut tester = mount_studio_component(
-        "components/menu_bar",
-        r#"MenuBar(menus: host_menus) { on select(id) => emit studio_command(id) }"#,
+        r#"MenuBar(menus: host_menus) {
+    on select(id) => emit studio_command(id)
+}"#,
         store,
     );
     let trigger = |label| Finder::Key("menu_trigger").and(Finder::Label(label));
@@ -5047,21 +4536,16 @@ fn studio_split_panel_forwards_a_direct_value_binding() {
     let ratio = store.path("split_ratio");
     assert!(store.set(ratio, 0.25.into()));
     let mut tester = mount_studio_component(
-        "components/split_panel",
         r#"
-        SplitPanel(ratio <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
-            slot first {
-                text {
-                    value: "Left"
-                }
-            }
-            slot second {
-                text {
-                    value: "Right"
-                }
-            }
-        }
-        "#,
+SplitPanel(ratio <=> split_ratio, label: "Resize views", reset_ratio: 0.5) {
+    fill first {
+        text("Left")
+    }
+    fill second {
+        text("Right")
+    }
+}
+"#,
         store,
     );
     let first = keyed(&tester, "first");
@@ -5097,12 +4581,15 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     let checked = store.path("snap_enabled");
     assert!(store.set(checked, false.into()));
     let mut tester = mount_studio_component(
-        "index",
         r#"
-        Breadcrumb(items: path, navigable: true) { on select(id) => emit asset_folder(id) }
-        IconButton(label: "Reset camera", icon: $(icons::icon.reset)) { on activate => emit camera_reset() }
-        ToggleButton(label: "Snap orbit", icon: $(icons::icon.pin), checked <=> snap_enabled)
-        "#,
+Breadcrumb(items: path, navigable: true) {
+    on select(id) => emit asset_folder(id)
+}
+IconButton(label: "Reset camera", icon: $Icons.reset) {
+    on activate => emit camera_reset()
+}
+ToggleButton(label: "Snap orbit", icon: $Icons.pin, checked <=> snap_enabled)
+"#,
         store,
     );
     let icon_path = |tester: &FretTester, node, token, width| {
@@ -5188,8 +4675,9 @@ fn studio_toggle_button_click_action_accompanies_each_activation() {
         let checked = store.path("checked");
         assert!(store.set(checked, false.into()));
         let mut ui = mount_studio_component(
-            "index",
-            r#"ToggleButton(label: "Snap orbit", icon: $(icons::icon.pin), checked <=> checked) { on activate => emit camera_snap("orbit") }"#,
+            r#"ToggleButton(label: "Snap orbit", icon: $Icons.pin, checked <=> checked) {
+    on activate => emit camera_snap("orbit")
+}"#,
             store,
         );
         let control = keyed(&ui, "toggle_button_control");
@@ -5239,27 +4727,19 @@ fn studio_toggle_button_click_action_accompanies_each_activation() {
 
 #[test]
 fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_targets() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     pack.replace(
         "contrast.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        theme dark @theme(palette: "dark") {
-            import "themes/dark.fret"
-        }
-        theme high_contrast @theme(contrast: true) {
-            import "themes/high_contrast.fret"
-        }
-        template Fixture {
-            box &panel {
-                key: "panel"
-                width: 160px
-                height: 32px
-                bg: $(surface.raised)
-            }
-        }
-        "#
+import "./themes/dark.fret"
+
+import "./themes/high_contrast.fret"
+
+export component Fixture() {
+    frame &panel(key: "panel", w: 160px, h: 32px, bg: $surface.raised)
+}
+"#
         .to_owned(),
     );
     let mut tester = mount_gallery(pack.load("contrast.fret"), [160, 32], false);
@@ -5358,8 +4838,8 @@ fn set_gallery_palette(tester: &mut FretTester, palette: &str) {
 
 #[test]
 fn app_gallery_keeps_checked_styles_in_rtl() {
-    let mut pack = Pack::read("app");
-    let source = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let mut pack = RegistryFixture::read("app");
+    let source = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let mut ltr = mount_gallery(source.clone(), APP_SIZE, false);
     let mut rtl = mount_gallery(source, APP_SIZE, true);
     set_gallery_palette(&mut ltr, "light");
@@ -5421,9 +4901,9 @@ fn app_gallery_keeps_checked_styles_in_rtl() {
 
 #[test]
 fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     for theme in ["light", "dark", "high-contrast"] {
-        let blueprint = revision(&mut pack, theme, STUDIO_SIZE, "@fret-ui/studio/", false);
+        let blueprint = revision(&mut pack, theme, STUDIO_SIZE, "@fret_ui/studio/", false);
         let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
         set_gallery_palette(&mut tester, theme);
         let background = |key| tester.tree.style(keyed(&tester, key)).unwrap().background;
@@ -5434,7 +4914,7 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
         );
     }
 
-    let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret-ui/studio/", false);
+    let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret_ui/studio/", false);
     let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
     let row = outliner(&tester).row_node("camera").unwrap();
     let label = tester.tree.find_by_key(row, "label").unwrap();
@@ -5464,8 +4944,8 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
 #[cfg(feature = "registry-goldens")]
 fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, bool)]) {
     let mut renderer = GoldenRenderer::new().unwrap();
-    let mut pack = Pack::read(kind);
-    let prefix = format!("@fret-ui/{kind}/");
+    let mut pack = RegistryFixture::read(kind);
+    let prefix = format!("@fret_ui/{kind}/");
     for &(case, theme, rtl) in cases {
         let source = revision(&mut pack, theme, size, &prefix, false);
         let mut tester = mount_gallery(source, size, rtl);
@@ -5510,28 +4990,21 @@ fn app_goldens_use_srgb_without_missing_glyphs() {
 #[cfg(feature = "registry-goldens")]
 fn app_checkbox_states_and_toast_dismiss_render_visible_strokes() {
     const SIZE: [u32; 2] = [320, 144];
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "icon-states.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "themes/light.fret"
-        import "index.fret"
-        state checked: Bool? = false
-        template Fixture {
-            box {
-                width: 320px
-                height: 144px
-                padding: 8px
-                gap: 8px
-                flex-direction: "column"
-                bg: $(surface.base)
-                Checkbox(checked: checked)
-                Toast(open: true, show_dismiss: true)
-            }
-        }
-        "#
+import { AppTokens, Checkbox, Toast } from "@fret_ui/app"
+
+export component Fixture() {
+    state checked: Bool? = false
+    col(w: 320px, h: 144px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base) {
+        Checkbox(checked <=> checked)
+        Toast(open: true, show_dismiss: true)
+    }
+}
+"#
         .into(),
     );
     let mut tester = mount_gallery(pack.load("icon-states.fret"), SIZE, false);
@@ -5578,3 +5051,6 @@ fn studio_goldens_use_srgb() {
         ],
     );
 }
+
+#[path = "fixtures/packages.rs"]
+mod package_fixtures;

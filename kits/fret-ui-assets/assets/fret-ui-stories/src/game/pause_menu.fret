@@ -1,0 +1,38 @@
+// fret-story {"schema": 1, "title": "Pause inside a play-in-editor pane", "symbols": ["PauseMenuShell"], "viewport": [960, 360]}
+@fret(1)
+@story("game.pause-menu")
+
+import { GameTokens, HudButton, ObjectiveBanner, PauseMenuShell } from "@fret_ui/game"
+
+export component Story() {
+    state paused: Bool = true
+    state guides: Bool = true
+    row(w: 100%, h: 100vh, align_y: .stretch) {
+        stack(key: "play-pane", w: clamp(0dp, 50%, 320dp), bg: $GameTokens.band) {
+            PauseMenuShell(open: paused, status: "Mission paused") {
+                fill content {
+                    col(w: .fill, pad: 16dp, gap: 12dp) {
+                        ObjectiveBanner(title: "Secure the relay", progress: 0.45)
+                        HudButton(key: "pause-open", label: "Pause", w: .fit) {
+                            on press => set paused = true
+                        }
+                    }
+                }
+                fill actions {
+                    HudButton(key: "pause-resume", label: "Resume") {
+                        on press => set paused = false
+                    }
+                }
+            }
+        }
+        col(key: "adjacent-pane", w: 1fr, pad: 16dp, bg: $GameTokens.panel) {
+            HudButton(
+                key: "adjacent-action",
+                label: guides ? "Hide guides" : "Show guides",
+                w: .fit,
+            ) {
+                on press => set guides = !guides
+            }
+        }
+    }
+}

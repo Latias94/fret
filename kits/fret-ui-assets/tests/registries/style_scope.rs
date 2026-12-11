@@ -4,72 +4,64 @@ use super::*;
 
 #[test]
 fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     pack.replace(
         "container.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        style (.scoped) {
-            width: 20px
-        }
-        export template Container {
-            forward root: Props<Paint>
-            box &shell ...root {
-                key: "shell"
-                class: "scoped"
-                slot default @key("content")
-            }
-        }
-        "#
+skin ScopedSkin {
+    w: 20px
+}
+
+export component Container(...root: Props<Paint>) {
+    col &shell(key: "shell", skin: ScopedSkin, ...root) {
+        slot {}
+    }
+}
+"#
         .into(),
     );
     pack.replace(
         "component.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "container.fret"
-        style (.scoped) {
-            width: 40px
+import "./container.fret"
+
+skin ScopedSkin {
+    w: 40px
+}
+
+skin ForwardedSkin {
+    h: 24px
+}
+
+export component Component(...root: Props<Paint>) {
+    Container(...root) {
+        fill {
+            frame &authored(key: "authored", skin: ScopedSkin)
+            slot {}
         }
-        style (.forwarded) {
-            height: 24px
-        }
-        export template Component {
-            forward root: Props<Paint>
-            Container ...root {
-                slot default @key("container-contents") {
-                    box &authored {
-                        key: "authored"
-                        class: "scoped"
-                    }
-                    slot default @key("callers-content")
-                }
-            }
-        }
-        "#
+    }
+}
+"#
         .into(),
     );
     pack.replace(
         "scopes.fret",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "component.fret"
-        style (.scoped) {
-            width: 60px
-        }
-        template Fixture {
-            Component &component {
-                root { class: "forwarded"; opacity: 0.5 }
-                box &caller {
-                    key: "caller"
-                    class: "scoped"
-                }
-            }
-        }
-        "#
+import "./component.fret"
+
+skin ScopedSkin {
+    w: 60px
+}
+
+export component Fixture() {
+    Component &component(opacity: 0.5) {
+        frame &caller(key: "caller", skin: ScopedSkin)
+    }
+}
+"#
         .into(),
     );
     let tester =
@@ -93,9 +85,9 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
 
 #[test]
 fn app_select_and_command_results_keep_their_chrome() {
-    let mut pack = Pack::read("app");
+    let mut pack = RegistryFixture::read("app");
     let mut tester = mount_gallery(
-        revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false),
+        revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false),
         APP_SIZE,
         false,
     );
@@ -141,10 +133,10 @@ fn app_select_and_command_results_keep_their_chrome() {
 
 #[test]
 fn studio_panel_headers_keep_their_layout_and_palette() {
-    let mut pack = Pack::read("studio");
+    let mut pack = RegistryFixture::read("studio");
     for palette in ["light", "dark", "high-contrast"] {
         let tester = mount_gallery(
-            revision(&mut pack, palette, STUDIO_SIZE, "@fret-ui/studio/", false),
+            revision(&mut pack, palette, STUDIO_SIZE, "@fret_ui/studio/", false),
             STUDIO_SIZE,
             false,
         );
@@ -210,14 +202,12 @@ fn studio_log_details_align_with_the_message_column() {
         ]),
     ));
     let tester = mount_studio_component(
-        "components/log_console",
         r#"
-        LogRow &ltr(entry: entry)
-        box {
-            direction: "rtl"
-            LogRow &rtl(entry: entry)
+        LogRow(entry: entry ?? {}, key: "ltr")
+        col(direction: .rtl) {
+            LogRow(entry: entry ?? {}, key: "rtl")
         }
-        LogRow &plain()
+        LogRow(key: "plain")
         "#,
         store,
     );

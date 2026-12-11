@@ -12,7 +12,6 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SurfaceEnvironment, UiBlueprint, UiValue, ValueKey,
-    asset::{AssetUri, LoadOutcome, load_blueprint},
     patch::{
         EnvironmentScope, MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
         VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualItemKey, VirtualKeyOracle,
@@ -25,7 +24,7 @@ use fret_tooling::{
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
-const STORY: &str = "@fret-ui/stories/app/virtual_collections.fret";
+const STORY: &str = "@fret_ui/stories/src/app/virtual_collections.fret";
 const ROW_COUNT: usize = 1_000;
 const KEY_BASE: u64 = 1 << 53;
 
@@ -286,14 +285,7 @@ impl Scene {
 }
 
 fn load(uri: &str) -> UiBlueprint {
-    let LoadOutcome::Ready(blueprint) = load_blueprint(
-        &mut BuiltinAssetProvider::new(),
-        &AssetUri::new(uri).unwrap(),
-    )
-    .unwrap() else {
-        panic!("pending embedded source {uri}");
-    };
-    blueprint
+    crate::package_fixtures::load(uri)
 }
 
 #[test]
@@ -458,20 +450,20 @@ fn app_collections_keep_working_without_virtual_adapters() {
 fn app_virtual_collection_sources_have_no_diagnostics() {
     let files = [
         (
-            "@fret-ui/app/components/combobox.fret",
-            include_str!("../../../../registries/fret-ui-app/components/combobox.fret"),
+            "@fret_ui/app/components/combobox.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/combobox.fret"),
         ),
         (
-            "@fret-ui/app/components/select.fret",
-            include_str!("../../../../registries/fret-ui-app/components/select.fret"),
+            "@fret_ui/app/components/select.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/select.fret"),
         ),
         (
-            "@fret-ui/app/components/command_palette.fret",
-            include_str!("../../../../registries/fret-ui-app/components/command_palette.fret"),
+            "@fret_ui/app/components/command_palette.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/command_palette.fret"),
         ),
         (
             STORY,
-            include_str!("../../../../registries/stories/app/virtual_collections.fret"),
+            include_str!("../../../../registries/stories/src/app/virtual_collections.fret"),
         ),
     ];
     let mut provider = BuiltinAssetProvider::new();

@@ -27,26 +27,20 @@ const COMMANDS: [(&str, &str); 6] = [
 ];
 
 const PALETTE: &str = r#"@fret(1)
+
 extern query: String
-action execute(Value)
-template Palette {
-    box {
-        command_palette @virtual(adapter: "command-palette.options") {
-            key: "palette"
-            authored-results: true
-            query: query
-            box @part(content) {
-                key: "content"
-                width: 180px
-                flex-direction: "column"
-                text_input @part(input) { key: "query"; value <=> query using change; height: 24px }
-                scroll_view @part(results) {
-                    height: 48px
-                    scroll-axis: "vertical"
-                    for command @virtual(adapter: "command-palette.options", capacity: 2) {
-                        box @part(option) {
-                            item-key: command
-                            height: 24px
+extern readonly command_palette_options: VirtualAdapter<String> = "command-palette.options"
+
+action execute(String)
+
+export component Palette() {
+    frame() {
+        command_palette(key: "palette", authored_results: true, query: query) {
+            col(key: "content", w: 180px) as part content {
+                text_input(key: "query", value <=> query using .change, h: 24px) as part input
+                scroll_view(h: 48px, axis: .y) as part results {
+                    for command in @virtual(command_palette_options, extent: 24px, capacity: 2) {
+                        frame(item_key: command, h: 24px) as part option {
                             on click => emit execute(command)
                         }
                     }

@@ -1,0 +1,249 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppControl } from "./button.fret"
+
+import { OverlaySurfaceSkin, OverlayTitleSkin, OverlayDescriptionSkin } from "./overlay_motion.fret"
+
+export enum OverlayEdge { Start, End, Left, Right, Top, Bottom }
+
+keyframes left_enter { from { transform: { x: -360dp } } to { transform: { x: 0dp } } }
+
+keyframes left_exit { from { transform: { x: 0dp } } to { transform: { x: -360dp } } }
+
+keyframes right_enter { from { transform: { x: 360dp } } to { transform: { x: 0dp } } }
+
+keyframes right_exit { from { transform: { x: 0dp } } to { transform: { x: 360dp } } }
+
+keyframes top_enter { from { transform: { y: -420dp } } to { transform: { y: 0dp } } }
+
+keyframes top_exit { from { transform: { y: 0dp } } to { transform: { y: -420dp } } }
+
+keyframes bottom_enter { from { transform: { y: 420dp } } to { transform: { y: 0dp } } }
+
+keyframes bottom_exit { from { transform: { y: 0dp } } to { transform: { y: 420dp } } }
+
+skin EdgeMotion(edge: OverlayEdge) {
+    when edge == .Left || (edge == .Start && !.rtl) || (edge == .End && .rtl) {
+        @animation(
+            frames: left_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: left_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Right || (edge == .End && !.rtl) || (edge == .Start && .rtl) {
+        @animation(
+            frames: right_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: right_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Top {
+        @animation(
+            frames: top_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: top_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Bottom {
+        @animation(
+            frames: bottom_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: bottom_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+}
+
+fn overlay_edge(side: String) -> OverlayEdge {
+    match side {
+        "left" => .Left,
+        "right" => .Right,
+        "top" => .Top,
+        "bottom" => .Bottom,
+        "start" => .Start,
+        _ => .End,
+    }
+}
+
+component EdgePanel(
+    title: String,
+    description: String,
+    close_label: String,
+    swipe: Bool,
+    side: String,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let edge = overlay_edge(side)
+    let horizontal = side == "top" || side == "bottom"
+    col(
+        w: clamp(0dp, horizontal ? 100vw : 360dp, 100vw),
+        h: clamp(0dp, horizontal ? 420dp : 100vh, 100vh),
+        skin: [OverlaySurfaceSkin, EdgeMotion(edge: edge)],
+        gap: $AppTokens.space.md,
+        ...root,
+        a11y_label: title,
+        anchor: match edge {
+            .Top => .top,
+            .Bottom => .bottom,
+            .Left => .left,
+            .Right => .right,
+            .Start => .start,
+            .End => .end,
+        },
+    ) as export part content: Skin<Paint, Typography> {
+        if swipe {
+            frame(w: 100%, h: 24px, hit: .opaque) as export part handle: Skin<Paint> {
+                frame(
+                    w: 36px,
+                    h: 4px,
+                    anchor: .center,
+                    bg: $AppTokens.border.strong,
+                    radius: $AppTokens.radius.pill,
+                    a11y: .decorative,
+                    hit: .none,
+                )
+            }
+        }
+        text(title, skin: OverlayTitleSkin, selectable: false)
+        if description != "" {
+            text(description, skin: OverlayDescriptionSkin, selectable: true)
+        }
+        scroll_view(w: 100%, h: 1fr, axis: .y, overscroll: .contain)
+            as export part body: Skin<Paint> {
+            slot
+        }
+        row(skin: AppControl, a11y_label: close_label)
+            as export part close: Skin<Paint, Typography> {
+            text(close_label, selectable: false)
+        }
+    }
+}
+
+export component Sheet(
+    inout open: Bool = false,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Open sheet",
+    close_label: String = "Close",
+    side: String = "end",
+    swipe: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Sheet {
+    event open_change()
+    col &host(
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        ...root,
+        open <=>? open,
+        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        swipe: swipe,
+        scrim_color: $AppTokens.scrim.modal,
+        scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        on open_change => emit self::open_change()
+        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        row(w: .fit, skin: AppControl, a11y_label: trigger_label)
+            as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                text(trigger_label, selectable: false)
+            }
+        }
+        EdgePanel(
+            title: title,
+            description: description,
+            close_label: close_label,
+            swipe: swipe,
+            side: side,
+        ) as export part content = content @portal(to: &host) {
+            export part handle = handle
+            export part close = close
+            fill {
+                slot
+            }
+        }
+    }
+}
+
+export component Drawer(
+    inout open: Bool = false,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Open drawer",
+    close_label: String = "Close",
+    side: String = "bottom",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Drawer {
+    event open_change()
+    col &host(
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        ...root,
+        open <=>? open,
+        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        swipe: true,
+        scrim_color: $AppTokens.scrim.modal,
+        scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        on open_change => emit self::open_change()
+        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        row(w: .fit, skin: AppControl, a11y_label: trigger_label)
+            as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                text(trigger_label, selectable: false)
+            }
+        }
+        EdgePanel(
+            title: title,
+            description: description,
+            close_label: close_label,
+            swipe: true,
+            side: side,
+        ) as export part content = content @portal(to: &host) {
+            export part handle = handle
+            export part close = close
+            fill {
+                slot
+            }
+        }
+    }
+}

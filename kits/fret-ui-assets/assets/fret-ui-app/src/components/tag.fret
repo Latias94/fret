@@ -1,0 +1,24 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component Tag(
+    label: String = "Tag",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: .fit,
+        align_y: .center,
+        gap: $AppTokens.space.xs,
+        pad_x: $AppTokens.space.sm,
+        pad_y: 2px,
+        radius: $AppTokens.radius.xs,
+        bg: $AppTokens.surface.elevated,
+        color: $AppTokens.text.secondary,
+        font_size: $AppTokens.font.size_xs,
+        line_height: $AppTokens.font.line_height,
+        ...root,
+    ) as export part root: Skin<Paint, Typography> {
+        slot prefix
+        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+    }
+}

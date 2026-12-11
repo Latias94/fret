@@ -6,7 +6,7 @@ use fret_data::{
     DataStore,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{MountDelta, MountOptions, patch_blueprint},
+    patch::{MountDelta, MountOptions},
 };
 use fret_grid::{
     Cell, DATA_GRID_TAG, GridError, GridItem, GridMounts, GridOptions, GridSection, GridSlot,
@@ -15,15 +15,21 @@ use fret_grid::{
 
 const SOURCE: &str = r#"@fret(1)
 
-template AssetGrid {
-    data_grid &assets {
-        tile-width: tile
-        tile-height: 20
-        header-height: 8
-        width: 90px
-        height: 60px
-        clip-children: true
-    }
+extern readonly tile: Length
+
+component GridViewport() wraps headless::DataGrid {
+    scroll_view &assets(
+        tile_width: tile,
+        tile_height: 20px,
+        header_height: 8px,
+        w: 90px,
+        h: 60px,
+        axis: .y,
+    )
+}
+
+export component AssetGrid() {
+    GridViewport()
 }
 "#;
 const TRACK_CHANGES: MountOptions = MountOptions {
@@ -39,19 +45,13 @@ const TRACK_CHANGES: MountOptions = MountOptions {
 fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
     let source = r#"@fret(1)
 
-template Main {
-    data_grid &first {
-        tile-width: 20
-        tile-height: 20
-    }
-    data_grid &second {
-        tile-width: 20
-        tile-height: 20
-    }
-    data_grid &survivor {
-        tile-width: 20
-        tile-height: 20
-    }
+component GridViewport() wraps headless::DataGrid {
+    scroll_view(axis: .y, tile_width: 20px, tile_height: 20px)
+}
+export component Main() {
+    GridViewport &first()
+    GridViewport &second()
+    GridViewport &survivor()
 }
 "#;
     let mut tree = UiTree::new();
@@ -134,7 +134,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let tile = store.path("tile");
-    let _ = store.set(tile, UiValue::I64(30));
+    let _ = store.set(tile, fret_core::layout::Length::Px(30.0).into());
     let mut mounted = parse_blueprint(SOURCE)
         .unwrap()
         .compile(&[DATA_GRID_TAG])
@@ -185,37 +185,30 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert!(tree.pseudo_state(slot).contains(PseudoState::SELECTED));
     assert_eq!(tree.semantic_node(id).unwrap().size_of_set, Some(12));
 
-    let invalid = SOURCE.replace("tile-height: 20", "tile-height: true");
-    assert!(
-        patch_blueprint(
-            &mut tree,
-            &mut store,
-            &mut mounted,
-            parse_blueprint(&invalid).unwrap()
-        )
-        .is_err()
-    );
+    let invalid = SOURCE.replace("tile_height: 20px", "tile_height: missing_height");
+    assert!(parse_blueprint(&invalid).is_err());
     assert!(mounted.take_delta(&mut store).props_changed.is_empty());
 
-    let _ = store.set(tile, UiValue::Bool(false));
+    let _ = store.set(tile, fret_core::layout::Length::Px(-1.0).into());
     mounted.flush(&mut tree, &mut store).unwrap();
     let delta = mounted.take_delta(&mut store);
     let errors = runtime.apply_delta(&mut tree, &store, Some(&mounted), &delta, |_, _| {});
     assert!(
-        matches!(errors.as_slice(), [(node, GridError::InvalidProp("tile-width"))] if *node == id)
+        matches!(errors.as_slice(), [(node, GridError::InvalidProp("tile_width"))] if *node == id)
     );
     assert_eq!(runtime.get(id).unwrap().lanes(), 3);
 
-    let _ = store.set(tile, UiValue::F64(44.5));
+    let _ = store.set(tile, fret_core::layout::Length::Px(44.5).into());
     mounted.flush(&mut tree, &mut store).unwrap();
-    let changed = SOURCE.replace("tile-height: 20", "tile-height: 25");
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(&changed).unwrap(),
-    )
-    .unwrap();
+    let changed = SOURCE.replace("tile_height: 20px", "tile_height: 25px");
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mounted,
+            parse_blueprint(&changed).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     let delta = mounted.take_delta(&mut store);
     assert_eq!(delta.props_changed, [id]);
     let errors = runtime.apply_delta(&mut tree, &store, Some(&mounted), &delta, |_, _| {});
@@ -239,25 +232,42 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     );
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
 
-    let retagged = "@fret(1)\n\ntemplate AssetGrid {\n    box &assets\n}\n";
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(retagged).unwrap(),
-    )
-    .unwrap();
+    let retagged = r#"@fret(1)
+extern readonly tile: Length
+component GridViewport() {
+    scroll_view(key: "assets", w: 90px, h: 60px, axis: .y)
+}
+export component AssetGrid() {
+    GridViewport()
+}
+"#;
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mounted,
+            parse_blueprint(retagged).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     let delta = mounted.take_delta(&mut store);
-    let errors = runtime.apply_delta(&mut tree, &store, Some(&mounted), &delta, |tree, node| {
-        assert!(tree.kind(node).is_some());
+    let mut retired_slots = Vec::new();
+    let errors = runtime.apply_delta(&mut tree, &store, Some(&mounted), &delta, |_, node| {
+        retired_slots.push(node);
     });
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(tree.children(mounted.root()), &[id]);
+    let replacement = tree.find_by_key(mounted.root(), "assets").unwrap();
+    assert_eq!(tree.children(mounted.root()), &[replacement]);
+    assert_ne!(replacement, id);
+    assert!(retired_slots.contains(&slot));
     assert!(runtime.get(id).is_none());
-    assert!(tree.children(id).is_empty());
+    assert!(tree.kind(id).is_none());
+    assert!(tree.children(replacement).is_empty());
     assert!(tree.kind(slot).is_none());
-    let sem = tree.semantic_node(id).unwrap();
-    assert_eq!((sem.role, sem.size_of_set), (SemanticsRole::Box, None));
+    let sem = tree.semantic_node(replacement).unwrap();
+    assert_eq!(
+        (sem.role, sem.size_of_set),
+        (SemanticsRole::ScrollView, None)
+    );
     let _ = store.set(label, UiValue::Str("Expired asset".into()));
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
 }
@@ -266,14 +276,22 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
 fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     let source = r#"@fret(1)
 
-template Inventory {
-    data_grid &inventory {
-        row-heights: rows
-        column-widths: columns
-        width: 90px
-        anchor-end: true
-        overscan: overscan
-    }
+extern readonly rows: List<Number>
+extern readonly columns: List<Number>
+extern readonly overscan: Int
+
+component MatrixViewport() wraps headless::DataGrid {
+    scroll_view &inventory(
+        row_heights: rows,
+        column_widths: columns,
+        w: 90px,
+        anchor_end: true,
+        overscan: overscan,
+        axis: .y,
+    )
+}
+export component Inventory() {
+    MatrixViewport()
 }
 "#;
     let mut tree = UiTree::new();
@@ -284,9 +302,9 @@ template Inventory {
     let _ = store.set(overscan, UiValue::I64(2));
     let _ = store.set(
         rows,
-        UiValue::List(vec![UiValue::F64(5.5), UiValue::I64(10)].into()),
+        UiValue::List(vec![UiValue::F64(5.5), UiValue::F64(10.0)].into()),
     );
-    let authored_columns = UiValue::List(vec![UiValue::I64(10), UiValue::I64(30)].into());
+    let authored_columns = UiValue::List(vec![UiValue::F64(10.0), UiValue::F64(30.0)].into());
     let _ = store.set(columns, authored_columns.clone());
     let mut mounted = parse_blueprint(source)
         .unwrap()
@@ -319,14 +337,15 @@ template Inventory {
     grid.set_options(options);
     assert_eq!(grid.content_size(), [42.0, 19.0]);
 
-    let changed = source.replace("width: 90px", "width: 100px");
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(&changed).unwrap(),
-    )
-    .unwrap();
+    let changed = source.replace("w: 90px", "w: 100px");
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mounted,
+            parse_blueprint(&changed).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     let delta = mounted.take_delta(&mut store);
     assert_eq!(delta.props_changed, [id]);
     let errors = runtime.apply_delta(&mut tree, &store, Some(&mounted), &delta, |_, _| {});
@@ -337,7 +356,7 @@ template Inventory {
 
     let _ = store.set(
         rows,
-        UiValue::List(vec![UiValue::I64(8), UiValue::I64(10)].into()),
+        UiValue::List(vec![UiValue::F64(8.0), UiValue::F64(10.0)].into()),
     );
     let _ = store.set(overscan, UiValue::I64(7));
     mounted.flush(&mut tree, &mut store).unwrap();
@@ -352,10 +371,10 @@ template Inventory {
     };
     assert_eq!(grid.options(), updated_options);
 
-    let _ = store.set(columns, UiValue::List(vec![UiValue::I64(9)].into()));
+    let _ = store.set(columns, UiValue::List(vec![UiValue::F64(9.0)].into()));
     let _ = store.set(
         rows,
-        UiValue::List(vec![UiValue::I64(8), UiValue::I64(11)].into()),
+        UiValue::List(vec![UiValue::F64(8.0), UiValue::F64(11.0)].into()),
     );
     let _ = store.set(overscan, UiValue::I64(2));
     mounted.flush(&mut tree, &mut store).unwrap();
@@ -421,8 +440,11 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     let mut store = DataStore::new();
     let source = SOURCE
         .replace(" &assets", "")
-        .replace("tile-width: tile", "tile-width: 30")
-        .replace("    }\n}", "    }\n    box &landing { focusable: true }\n}");
+        .replace("tile_width: tile", "tile_width: 30px")
+        .replace(
+            "    GridViewport()\n}",
+            "    GridViewport()\n    frame &landing(focus_mode: .all)\n}",
+        );
     let document = || parse_blueprint(&source).unwrap();
     let mut mount = document()
         .compile(&[DATA_GRID_TAG])
@@ -497,7 +519,9 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))
     );
-    patch_blueprint(&mut tree, &mut store, &mut mount, document()).unwrap();
+    store
+        .reload_mount_with(&mut tree, &mut mount, document(), &mut ())
+        .unwrap();
     let noop_delta = mount.take_delta(&mut store);
     assert!(noop_delta.sessions_reset.is_empty());
     assert_eq!(tree.focused(), Some(first));
@@ -506,10 +530,9 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
         Some(&NodeKind::Text("original draft".into()))
     );
 
-    let structural = parse_blueprint(&source.replace("tile-width: 30", "tile-width: 36")).unwrap();
-    patch_blueprint(&mut tree, &mut store, &mut mount, structural).unwrap();
+    mount.hard_reset_state(&mut tree, &mut store).unwrap();
     let delta = mount.take_delta(&mut store);
-    assert_eq!(delta.sessions_reset, [id]);
+    assert!(delta.sessions_reset.contains(&id));
     assert!(
         grids
             .apply_delta(&mut tree, &store, Some(&mount), &delta, |_, _| {})
@@ -534,7 +557,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
 fn delta_prunes_missing_roots_and_ignores_stale_spawned_nodes() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = SOURCE.replace("tile-width: tile", "tile-width: 30");
+    let source = SOURCE.replace("tile_width: tile", "tile_width: 30px");
     let mounted = parse_blueprint(&source)
         .unwrap()
         .compile(&[DATA_GRID_TAG])

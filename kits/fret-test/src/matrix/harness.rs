@@ -1,6 +1,6 @@
 //! Mount fixtures and drive audited surface frames with injected time and assets.
 
-use std::sync::Arc;
+use std::{cell::Cell, collections::BTreeSet, path::Path, sync::Arc};
 
 use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
@@ -21,6 +21,7 @@ use fret_data::{
     i18n::document_direction,
     patch::{CompiledModule, EnvironmentScope, MountOptions},
 };
+use fret_tooling::project::{EmbeddedPackages, ProjectFiles, compile_project};
 
 use super::{
     Locator, Modality, OracleMask, Perturbation, SkinFixture, StepError, StepOracles,
@@ -33,20 +34,22 @@ use crate::{Finder, FretTester, Output, TestError};
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryFixtureAssets<'a> {
     files: &'a [(&'a str, &'a str)],
-    libraries: &'a [&'a str],
+    packages: Option<&'a EmbeddedPackages>,
 }
 
 impl<'a> MemoryFixtureAssets<'a> {
     pub const fn new(files: &'a [(&'a str, &'a str)]) -> Self {
         Self {
             files,
-            libraries: &[],
+            packages: None,
         }
     }
 
+    /// Supplies dependencies for a fixture with its own `fret.toml`. Fixture files at
+    /// canonical package URIs override those dependency assets for this fixture only.
     #[must_use]
-    pub const fn with_libraries(mut self, libraries: &'a [&'a str]) -> Self {
-        self.libraries = libraries;
+    pub const fn with_packages(mut self, packages: &'a EmbeddedPackages) -> Self {
+        self.packages = Some(packages);
         self
     }
 
@@ -59,13 +62,10 @@ impl<'a> MemoryFixtureAssets<'a> {
         entry: &str,
         replacements: &[(&str, &str)],
     ) -> Result<UiBlueprint, StepError> {
-        let mut roots = PackageRoots::new();
-        for package in self.libraries {
-            roots
-                .insert_library(package)
-                .map_err(|error| StepError::contract(error.to_string()))?;
+        if let Some(packages) = self.packages {
+            return self.load_project(packages, entry, replacements);
         }
-        let mut assets = MemoryAssetProvider::new(roots);
+        let mut assets = MemoryAssetProvider::new(PackageRoots::new());
         for (uri, source) in self.files {
             assets
                 .insert(uri, AssetBytes::Shared(source.as_bytes().into()))
@@ -93,6 +93,85 @@ impl<'a> MemoryFixtureAssets<'a> {
                 "load {entry} is waiting for {uris:?}"
             ))),
         }
+    }
+
+    fn load_project(
+        self,
+        packages: &EmbeddedPackages,
+        entry: &str,
+        replacements: &[(&str, &str)],
+    ) -> Result<UiBlueprint, StepError> {
+        let root = Path::new("fixture");
+        let changed = Cell::new(false);
+        let files = ProjectFiles::new(
+            |path: &Path| {
+                let name = if let Some(uri) = packages.uri(path) {
+                    uri.as_str()
+                } else {
+                    path.strip_prefix(root).ok()?.to_str()?
+                };
+                let original = self
+                    .files
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .map(|(_, source)| source.as_bytes().to_vec())
+                    .or_else(|| packages.read(path));
+                if let Some((_, source)) = replacements.iter().find(|(file, _)| *file == name) {
+                    changed.set(changed.get() || original.as_deref() != Some(source.as_bytes()));
+                    Some(source.as_bytes().to_vec())
+                } else {
+                    original
+                }
+            },
+            |path: &Path| {
+                let children = packages.list(path).cloned();
+                let names = path
+                    .strip_prefix(root)
+                    .ok()
+                    .into_iter()
+                    .flat_map(|directory| {
+                        self.files
+                            .iter()
+                            .chain(replacements)
+                            .map(|(name, _)| Path::new(name))
+                            .filter_map(move |name| {
+                                let relative = name.strip_prefix(directory).ok()?;
+                                Some(relative.iter().next()?.to_str()?.to_owned())
+                            })
+                    });
+                Some(
+                    children
+                        .chain(names)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                )
+            },
+            |_| false,
+        );
+        let project = compile_project(&files, root, |path| {
+            packages
+                .uri(path)
+                .map_or_else(|| path.display().to_string(), ToString::to_string)
+        })
+        .ok_or_else(|| StepError::contract(format!("load {entry}: missing fixture manifest")))?;
+        if !replacements.is_empty() && !changed.get() {
+            return Err(StepError::contract(
+                "reload source matches the original fixture",
+            ));
+        }
+        if let Some(source) = project.entry_source()
+            && source.uri() != root.join(entry).to_string_lossy()
+        {
+            return Err(StepError::contract(format!(
+                "load {entry}: manifest entry is {}",
+                source.uri()
+            )));
+        }
+        project
+            .blueprint()
+            .map_err(|error| StepError::contract(error.to_string()))?
+            .ok_or_else(|| StepError::contract(format!("load {entry}: {:?}", project.diagnostics)))
     }
 }
 

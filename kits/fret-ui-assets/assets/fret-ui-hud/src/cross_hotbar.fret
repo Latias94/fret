@@ -1,0 +1,247 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import { HudActionSkin, HudLabel, HudProgress } from "@fret_ui/game/components/primitives.fret"
+
+import {
+    ActivationReason,
+    activation_ink,
+    slot_activation,
+} from "@fret_ui/game/components/slot_activation.fret"
+
+export enum CrossTrigger { Left, Right }
+
+export struct CrossHotbarAction {
+    id: RowKey
+    label: String
+    cooldown: Number = 0.0
+    disabled: Bool = false
+    insufficient_resource: Bool = false
+}
+
+export struct CrossHotbarSet {
+    north: CrossHotbarAction? = null
+    west: CrossHotbarAction? = null
+    east: CrossHotbarAction? = null
+    south: CrossHotbarAction? = null
+}
+
+component FaceSlotButton(
+    ability: CrossHotbarAction?,
+    glyph: String,
+    name: String,
+    empty_label: String,
+    cooldown_label: String,
+    queue: Bool,
+) wraps headless::Button {
+    event activate(RowKey)
+    let cooldown = clamp(0.0, ability?.cooldown ?? 0.0, 1.0)
+    let activation = slot_activation(
+        ability?.disabled ?? true,
+        ability?.insufficient_resource ?? false,
+        cooldown,
+        queue,
+        cooldown_label,
+    )
+    let label = ability?.label ?? empty_label
+    let description = activation.label == "" ? "" : f", {activation.label}"
+    col &trigger(
+        skin: HudActionSkin,
+        w: .fill,
+        h: clamp(54dp * $GameViewportTokens.scale, .fit, .unbounded),
+        pad: $GameTokens.space_xs,
+        gap: 2dp,
+        align_x: .center,
+        bg: $GameTokens.band,
+        border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+        radius: $GameTokens.radius / 2,
+        a11y_label: f"{glyph}, {name}, {label}{description}",
+        role: .button,
+        disabled: !activation.enabled,
+    ) as export part trigger: Skin<Paint, Typography, Motion> {
+        on press => {
+            if activation.enabled {
+                emit self::activate(ability?.id ?? 0u64)
+            }
+        }
+        HudLabel(label: glyph, font_weight: 700, text_align: .center)
+        HudLabel(
+            label: label,
+            text_align: .center,
+            color: activation.enabled ? $GameTokens.ink : $GameTokens.muted,
+        )
+        if activation.reason == ActivationReason::Cooldown {
+            HudProgress(
+                label: cooldown_label,
+                progress: cooldown,
+                ink: $GameTokens.signal.warning,
+                h: 3dp,
+            )
+        } else if ability != null && activation.badge != "" {
+            text(
+                activation.badge,
+                color: activation_ink(activation.reason),
+                font_numeric: .tabular,
+                selectable: false,
+            )
+        }
+    }
+}
+
+component FaceAction(
+    ability: CrossHotbarAction?,
+    glyph: String,
+    name: String,
+    empty_label: String,
+    cooldown_label: String,
+    queue: Bool,
+) {
+    event activate(RowKey)
+
+    col(w: .fill) {
+        if let occupant = ability {
+            for entry in [occupant] key entry.id {
+                FaceSlotButton(
+                    ability: entry,
+                    glyph: glyph,
+                    name: name,
+                    empty_label: empty_label,
+                    cooldown_label: cooldown_label,
+                    queue: queue,
+                ) {
+                    on activate(id) => emit self::activate(id)
+                }
+            }
+        } else {
+            FaceSlotButton(
+                ability: null,
+                glyph: glyph,
+                name: name,
+                empty_label: empty_label,
+                cooldown_label: cooldown_label,
+                queue: queue,
+            ) {
+                on activate(id) => emit self::activate(id)
+            }
+        }
+    }
+}
+
+export component CrossHotbar(
+    left: CrossHotbarSet? = null,
+    right: CrossHotbarSet? = null,
+    active: CrossTrigger? = null,
+    label: String = "Cross hotbar",
+    left_label: String = "LT",
+    right_label: String = "RT",
+    north_glyph: String = "Y",
+    west_glyph: String = "X",
+    east_glyph: String = "B",
+    south_glyph: String = "A",
+    cooldown_label: String = "Cooldown",
+    empty_label: String = "Empty",
+    allow_cooldown_queue: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event activate(trigger: CrossTrigger, ability: RowKey)
+
+    flow &hotbar(
+        dir: .row,
+        wrap: true,
+        w: .fill,
+        direction: .ltr,
+        align_x: .center,
+        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        for bank in [0, 1] key bank {
+            let lhs = bank == 0
+            let trigger = lhs ? CrossTrigger::Left : CrossTrigger::Right
+            let actions = lhs ? left : right
+            let title = lhs ? left_label : right_label
+            let current = trigger == active
+            col(
+                w: clamp(190dp, .fit, .unbounded),
+                pad: $GameTokens.space_sm,
+                gap: $GameTokens.space_xs,
+                bg: $GameTokens.panel,
+                border: {
+                    width: $GameTokens.outline_width,
+                    color: current ? $GameTokens.accent : $GameTokens.outline,
+                },
+                radius: $GameTokens.radius,
+                role: .group,
+                a11y_label: title,
+                aria_current: current,
+            ) {
+                HudLabel(
+                    label: title,
+                    color: current ? $GameTokens.accent : $GameTokens.muted,
+                    font_weight: 700,
+                )
+                grid(
+                    cols: [1fr, 1fr, 1fr],
+                    rows: [
+                        minmax(54dp * $GameViewportTokens.scale, .fit),
+                        minmax(54dp * $GameViewportTokens.scale, .fit),
+                        minmax(54dp * $GameViewportTokens.scale, .fit),
+                    ],
+                    gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+                ) {
+                    frame(grid_row: 1, grid_col: 2, w: .fill) {
+                        FaceAction(
+                            ability: actions?.north,
+                            glyph: north_glyph,
+                            name: title,
+                            empty_label: empty_label,
+                            cooldown_label: cooldown_label,
+                            queue: allow_cooldown_queue,
+                        ) {
+                            on activate(id) => emit self::activate(trigger, id)
+                        }
+                    }
+                    frame(grid_row: 2, grid_col: 1, w: .fill) {
+                        FaceAction(
+                            ability: actions?.west,
+                            glyph: west_glyph,
+                            name: title,
+                            empty_label: empty_label,
+                            cooldown_label: cooldown_label,
+                            queue: allow_cooldown_queue,
+                        ) {
+                            on activate(id) => emit self::activate(trigger, id)
+                        }
+                    }
+                    frame(grid_row: 2, grid_col: 3, w: .fill) {
+                        FaceAction(
+                            ability: actions?.east,
+                            glyph: east_glyph,
+                            name: title,
+                            empty_label: empty_label,
+                            cooldown_label: cooldown_label,
+                            queue: allow_cooldown_queue,
+                        ) {
+                            on activate(id) => emit self::activate(trigger, id)
+                        }
+                    }
+                    frame(grid_row: 3, grid_col: 2, w: .fill) {
+                        FaceAction(
+                            ability: actions?.south,
+                            glyph: south_glyph,
+                            name: title,
+                            empty_label: empty_label,
+                            cooldown_label: cooldown_label,
+                            queue: allow_cooldown_queue,
+                        ) {
+                            on activate(id) => emit self::activate(trigger, id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

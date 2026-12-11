@@ -1,0 +1,68 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { ChoiceItem } from "./select.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin SegmentSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.xs
+    color: $AppTokens.text.secondary
+    when .hover && !.checked && !.disabled { bg: $AppTokens.surface.hover }
+    when .checked {
+        bg: $AppTokens.surface.raised;
+        color: $AppTokens.text.primary;
+        border: { width: 1px, color: $AppTokens.border.strong }
+    }
+    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+    when .disabled { color: $AppTokens.text.disabled }
+}
+
+export component SegmentedControl(
+    items: List<ChoiceItem>,
+    inout selected: RowKey? = null,
+    label: String = "View",
+    activation: String = "automatic",
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::RadioGroup {
+    event change(RowKey)
+    row(
+        w: .fit,
+        pad: $AppTokens.space.xs,
+        gap: 2px,
+        bg: $AppTokens.surface.elevated,
+        radius: $AppTokens.radius.md,
+        ...root,
+        orientation: "horizontal",
+        activation: activation,
+        value <=>? selected,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        on change => {
+            if let key = selected {
+                emit self::change(key)
+            }
+        }
+        for item in items key item.id {
+            frame(
+                skin: SegmentSkin,
+                item_key: item.id,
+                a11y_label: item.label,
+                disabled: item.disabled,
+                aria_invalid: aria_invalid,
+            ) as export part item: Skin<Paint, Typography> {
+                text(item.label, selectable: false)
+            }
+        }
+    }
+}

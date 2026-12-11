@@ -1,0 +1,99 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { Button } from "./button.fret"
+
+export component Pagination(
+    inout! page: Int,
+    page_count: Int = 1,
+    normalized_page: Int? = null,
+    label: String = "Pagination",
+    previous_label: String = "Previous",
+    next_label: String = "Next",
+    disabled: Bool = false,
+    show_pages: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let last_page = max(0, page_count)
+    let current_page = last_page > 0 ? clamp(1, normalized_page ?? page, last_page) : 0
+    flow(
+        dir: .row,
+        wrap: true,
+        gap: $AppTokens.space.sm,
+        ...root,
+        role: .navigation,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part root: Skin<Paint, Typography> {
+        Button(
+            label: previous_label,
+            variant: .Outline,
+            size: .Sm,
+            disabled: current_page <= 1 || disabled,
+        ) as export part previous = trigger {
+            on activate => emit write_intent(page, current_page - 1)
+            fill prefix {
+                icon($Icons.chevron_left, size: 14px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+        }
+        text(
+            f"{current_page} / {last_page}",
+            role: .status,
+            color: $AppTokens.text.secondary,
+            font_numeric: .tabular,
+            direction: .ltr,
+            selectable: false,
+        ) as export part page: Skin<Paint, Typography>
+        Button(
+            label: next_label,
+            variant: .Outline,
+            size: .Sm,
+            disabled: current_page >= last_page || disabled,
+        ) as export part next = trigger {
+            on activate => emit write_intent(page, current_page + 1)
+            fill suffix {
+                icon($Icons.chevron_right, size: 14px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+        }
+        if show_pages && last_page > 1 {
+            row(gap: $AppTokens.space.xs, align_y: .center) {
+                if current_page > 3 {
+                    Button(label: "1", variant: .Ghost, size: .Sm, disabled: disabled) {
+                        on activate => emit write_intent(page, 1)
+                    }
+                    if current_page > 4 {
+                        text("…", selectable: false, a11y: .decorative)
+                    }
+                }
+                for offset in [-2, -1, 0, 1, 2] key offset {
+                    let destination = current_page + offset
+                    if destination >= 1 && destination <= last_page {
+                        Button(
+                            label: f"{destination}",
+                            variant: destination == current_page ? .Secondary : .Ghost,
+                            size: .Sm,
+                            selected: destination == current_page,
+                            disabled: disabled,
+                        ) {
+                            on activate => emit write_intent(page, destination)
+                        }
+                    }
+                }
+                if current_page + 2 < last_page {
+                    if current_page + 3 < last_page {
+                        text("…", selectable: false, a11y: .decorative)
+                    }
+                    Button(label: f"{last_page}", variant: .Ghost, size: .Sm, disabled: disabled) {
+                        on activate => emit write_intent(page, last_page)
+                    }
+                }
+            }
+        }
+    }
+}

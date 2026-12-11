@@ -22,16 +22,9 @@ use support::{DRAG_NUMBER_TAG, DragNumber, center, key, number_edits};
 
 const NUMBER_SOURCE: &str = r#"@fret(1)
 
-template Main {
-    box &panel {
-        width: 120px
-        height: 72px
-        flex-direction: "column"
-        external_drag_number &exposure {
-            caption: "Exposure"
-            width: 100px
-            height: 28px
-        }
+export component Main() {
+    col &panel(w: 120px, h: 72px) {
+        external_drag_number &exposure(caption: "Exposure", w: 100px, h: 28px)
     }
 }
 "#;
@@ -328,7 +321,7 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
     let changed = NUMBER_SOURCE
         .replace(
             "        external_drag_number",
-            "        text(\"Added\") { height: 16px }\n        external_drag_number",
+            "        text(\"Added\", h: 16px)\n        external_drag_number",
         )
         .replace("caption: \"Exposure\"", "caption: \"Gain\"");
     ui.reload(parse_blueprint(&changed).unwrap()).unwrap();
@@ -455,22 +448,10 @@ fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
 fn curve_fixture(material: MaterialId) -> (FretTester, CurveEditor) {
     let source = r#"@fret(1)
 
-template Main {
-    box {
-        width: 120px
-        height: 96px
-        flex-direction: "column"
-        host_slot &curve {
-            key: "curve"
-            width: 96px
-            height: 64px
-        }
-        button &peer {
-            key: "peer"
-            label: "Peer"
-            width: 96px
-            height: 24px
-        }
+export component Main() {
+    col(w: 120px, h: 96px) {
+        host_slot &curve(key: "curve", w: 96px, h: 64px)
+        button &peer(key: "peer", a11y_label: "Peer", w: 96px, h: 24px)
     }
 }
 "#;

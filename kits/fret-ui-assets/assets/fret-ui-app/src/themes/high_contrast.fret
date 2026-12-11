@@ -1,0 +1,81 @@
+@fret(1)
+import { AppTokens } from "./light.fret"
+
+export theme high_contrast for AppTokens {
+    surface {
+        base = #000000
+        raised = #0A0A0A
+        elevated = #141414
+        overlay = #000000
+        input = #000000
+        hover = #141414
+        pressed = #0A0A0A
+        clip = .BorderBox
+    }
+    slider {
+        track = #A2A2A2
+    }
+    text {
+        primary = #FFFFFF
+        secondary = #F4F4F4
+        muted = #D4D4D4
+        disabled = #AFAFAF
+        on_accent = #000000
+        selection = #3A5F87
+        on_selection = #000000
+    }
+    accent {
+        primary = #FFFFFF
+        hover = #E5E5E5
+        active = #CCCCCC
+        subtle = #141414
+        selection = #7CC4FF
+        selection_hover = #A6D7FF
+        selection_active = #5EB4FF
+        selection_subtle = #10243A
+    }
+    border {
+        subtle = #8C8C8C
+        default = #B3B3B3
+        strong = #FFFFFF
+        focus = #FFDF5D
+    }
+    status {
+        info = #B6D8FF
+        info_tint = #10243A
+        info_solid = $AppTokens.status.info
+        info_on_solid = #000000
+        info_border = $AppTokens.status.info
+        success = #A7F4C8
+        success_tint = #102A20
+        success_solid = $AppTokens.status.success
+        success_on_solid = #000000
+        success_border = $AppTokens.status.success
+        warning = #FFE38A
+        warning_tint = #2E240F
+        warning_solid = $AppTokens.status.warning
+        warning_on_solid = #000000
+        warning_border = $AppTokens.status.warning
+        danger = #FFB6B6
+        danger_tint = #301616
+        danger_solid = $AppTokens.status.danger
+        danger_on_solid = #000000
+        danger_border = $AppTokens.status.danger
+    }
+    shadow {
+        overlay = #00000000
+        control = "none"
+        overlay_recipe = "none"
+        solid = "none"
+        pressed = "none"
+    }
+    scrim {
+        modal = #000000B3
+    }
+    overlay {
+        blur = 0px
+    }
+    control {
+        disabled_fill_mix = 0.14
+    }
+}

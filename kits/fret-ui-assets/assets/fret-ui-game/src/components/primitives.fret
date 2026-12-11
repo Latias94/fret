@@ -1,0 +1,138 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+export skin HudTypography {
+    color: $GameTokens.ink
+    font_family: $GameTokens.font
+    font_size: $GameTokens.label_size * $GameViewportTokens.scale
+    line_height: $GameTokens.line_height
+}
+
+export skin HudPanelSkin {
+    ...HudTypography
+    pad: $GameTokens.space_md * $GameViewportTokens.scale
+    gap: $GameTokens.space_sm * $GameViewportTokens.scale
+    bg: $GameTokens.panel
+    border: { width: $GameTokens.outline_width, color: $GameTokens.outline }
+    radius: $GameTokens.radius
+}
+
+export skin HudFocusSkin {
+    when .focus_visible {
+        outline: { width: $GameTokens.focus_width, color: $GameTokens.accent, offset: 2dp }
+    }
+}
+
+export skin HudActionSkin(high_contrast: Bool = false) {
+    ...HudTypography
+    ...HudFocusSkin
+    h: clamp(44dp * $GameViewportTokens.scale, .fit, .unbounded)
+    pad_x: $GameTokens.space_sm * $GameViewportTokens.scale
+    pad_y: $GameTokens.space_xs * $GameViewportTokens.scale
+    bg: $GameTokens.band
+    border: { width: $GameTokens.outline_width, color: $GameTokens.outline }
+    radius: $GameTokens.radius / 2
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    @transition(prop: .border_color, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled && !.selected { border_color: $GameTokens.ink }
+    when .pressed && !.disabled {
+        bg: $GameTokens.track
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .selected { border_color: $GameTokens.accent }
+    when .disabled {
+        opacity: high_contrast ? ratio(1.0) : $GameTokens.disabled_opacity
+        cursor: .auto
+    }
+}
+
+export component HudButton(
+    label: String,
+    accessible_label: String? = null,
+    disabled: Bool = false,
+    selected: Bool = false,
+    cue_asset: AssetRef<Cue>? = null,
+    cue_haptic: String = "light",
+    ...root: Props<Layout, Paint, Typography, A11y, Motion>,
+) wraps headless::Button {
+    event press()
+
+    row &trigger(
+        skin: HudActionSkin(high_contrast: $env.prefers_high_contrast),
+        align_x: .center,
+        align_y: .center,
+        role: .button,
+        disabled: disabled,
+        selected: selected,
+        cue_asset: cue_asset,
+        cue_haptic: cue_haptic,
+        a11y_label: accessible_label ?? label,
+        ...root,
+    ) as export part trigger: Skin<Paint, Typography, Motion> {
+        on press => emit self::press()
+        slot {
+            text(label, truncate: true, selectable: false, a11y: .decorative)
+        }
+    }
+}
+
+export keyframes hud_fade_in { from { opacity: 0.0 } to { opacity: 1.0 } }
+
+export keyframes hud_fade_out { from { opacity: 1.0 } to { opacity: 0.0 } }
+
+export component HudLabel(
+    label: String,
+    budget: Int = $GameTokens.label_budget,
+    heading: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let size = (heading ? $GameTokens.title_size : $GameTokens.label_size) * $GameViewportTokens.scale
+    text(
+        label,
+        w: clamp(0dp, .fit, size * max(1, budget) * 0.65),
+        font_size: size,
+        font_weight: heading ? 700 : 500,
+        truncate: true,
+        selectable: false,
+        ...root,
+    )
+}
+
+export component HudProgress(
+    label: String,
+    progress: Number,
+    ink: Color,
+    meter: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    let fraction = clamp(0.0, progress, 1.0)
+    stack &track(
+        w: .fill,
+        h: $GameTokens.track_height * $GameViewportTokens.scale,
+        role: meter ? .meter : .progressbar,
+        a11y_label: label,
+        aria_valuenow: fraction * 100.0,
+        bg: $GameTokens.track,
+        overflow: .clip,
+        ...root,
+    ) as export part track: Skin<Paint> {
+        HudFill(fraction: fraction, ink: ink) as export part fill_ink = ink: Skin<Paint>
+    }
+}
+
+export component HudFill(fraction: Number, ink: Color, h: Size = .fill) {
+    frame &fill_ink(
+        w: .fill,
+        h: h,
+        anchor: .top_start,
+        bg: ink,
+        hit: .none,
+        a11y: .decorative,
+        transform: { scale_x: clamp(0.0, fraction, 1.0), pivot: (0.0, 0.5) },
+    ) as export part ink: Skin<Paint> {
+        when .rtl { transform: { pivot: (1.0, 0.5) } }
+    }
+}

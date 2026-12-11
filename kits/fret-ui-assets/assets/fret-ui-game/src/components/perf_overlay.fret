@@ -1,0 +1,41 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudPanelSkin } from "./primitives.fret"
+
+component PerfMetric(label: String, readout: String) {
+    col(w: clamp(68dp * $GameViewportTokens.scale, .fit, .unbounded), gap: 2dp) {
+        text(readout, font_weight: 700, font_numeric: .tabular, direction: .ltr, selectable: true)
+        text(label, color: $GameTokens.muted, selectable: false)
+    }
+}
+
+export component PerfOverlay(
+    fps: Number = 0.0,
+    frame_ms: Number = 0.0,
+    draw_calls: Int = 0,
+    memory_mib: Number = 0.0,
+    label: String = "Frame telemetry",
+    fps_label: String = "FPS",
+    frame_label: String = "Frame (ms)",
+    draws_label: String = "Draw calls",
+    memory_label: String = "Mem (MiB)",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    flow &telemetry(
+        dir: .row,
+        wrap: true,
+        skin: HudPanelSkin,
+        hit: .passthrough,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        PerfMetric(label: fps_label, readout: f"{max(0.0, fps):.0}")
+        PerfMetric(label: frame_label, readout: f"{max(0.0, frame_ms):.1}")
+        PerfMetric(label: draws_label, readout: f"{max(0, draw_calls)}")
+        PerfMetric(label: memory_label, readout: f"{max(0.0, memory_mib):.1}")
+    }
+}

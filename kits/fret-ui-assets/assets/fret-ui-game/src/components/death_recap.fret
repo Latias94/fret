@@ -1,0 +1,76 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudPanelSkin, HudProgress } from "./primitives.fret"
+
+export struct DamageShare {
+    id: RowKey
+    label: String
+    share: Number
+}
+
+export component DeathRecap(
+    title: String = "Death recap",
+    killer: String = "",
+    lethal_source: String = "",
+    killer_label: String = "Eliminated by",
+    source_label: String = "Lethal source",
+    damage: List<DamageShare> = [],
+    respawn_countdown: String = "",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &recap(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, $GameTokens.recap_width * $GameViewportTokens.scale),
+        hit: .none,
+        role: .group,
+        a11y_label: title,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        HudLabel(label: title, heading: true, role: .heading)
+        if killer != "" {
+            HudLabel(label: f"{killer_label} · {killer}", color: $GameTokens.signal.danger)
+        }
+        if lethal_source != "" {
+            HudLabel(label: f"{source_label} · {lethal_source}", color: $GameTokens.muted)
+        }
+        if len(damage) > 0 {
+            col &breakdown(w: .fill, role: .list, gap: $GameTokens.space_sm)
+                as export part breakdown: Skin<Paint, Typography> {
+                for item in damage key item.id {
+                    let fraction = clamp(0.0, item.share, 1.0)
+                    col(w: .fill, gap: $GameTokens.space_xs, role: .listitem) {
+                        row(
+                            w: .fill,
+                            align_x: .between,
+                            align_y: .baseline,
+                            gap: $GameTokens.space_sm,
+                        ) {
+                            HudLabel(label: item.label, w: 1fr)
+                            HudLabel(label: f"{fraction * 100.0:.0}%", font_numeric: .tabular)
+                        }
+                        HudProgress(
+                            label: item.label,
+                            progress: fraction,
+                            ink: $GameTokens.signal.danger,
+                            meter: true,
+                        )
+                    }
+                }
+            }
+        }
+        if respawn_countdown != "" {
+            frame &respawn(w: .fill, pad: $GameTokens.space_sm, bg: $GameTokens.band)
+                as export part respawn: Skin<Paint, Typography, Motion> {
+                HudLabel(
+                    label: respawn_countdown,
+                    color: $GameTokens.signal.warning,
+                    font_weight: 700,
+                    font_numeric: .tabular,
+                )
+            }
+        }
+    }
+}

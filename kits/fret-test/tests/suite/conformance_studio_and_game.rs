@@ -7,13 +7,13 @@
 
 use std::time::Duration;
 
-use fret_base::{CONTROL_TAGS, TreeRow, TreeViewSkin};
+use fret_base::{CONTROL_TAGS, TreeRow};
 use fret_core::{
     ActiveInputDevice, DirtyFlags, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers,
     NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerId, SeatId, Transform2d,
     UiAction, UiTree,
     behaviors::FocusScope,
-    input::{DragKindId, DragPayload, PointerPhase},
+    input::{DragKindId, DragPayload, DropTarget, PointerPhase},
     layout::{AlignItems, Length, Overflow},
     semantics::{SemanticsNode, SemanticsRole},
     text::{TextStyle, WhiteSpace},
@@ -59,86 +59,50 @@ fn assert_surface_clean(ui: &FretTester) {
 #[test]
 fn split_screen_four_step_local_modal_global_pause_disconnect_and_reconnect() {
     let source = r#"@fret(1)
+
 extern p1_modal_open: Bool
+
 extern global_pause_open: Bool
+
 action close_p1()
+
 action close_global()
-template Main {
-    row {
-        width: 640px
-        height: 360px
-        padding: 12px
-        gap: 16px
-        col &p1_host @portal-host(space: local, clip: panel, modal: local) {
-            key: "p1_host"
-            width: 280px
-            height: 320px
-            gap: 8px
-            button {
-                key: "p1_opener"
-                value: "P1 Inventory"
-                width: 140px
-                height: 36px
-            }
-            box @portal(to: &p1_host) {
-                dialog {
-                    key: "p1_dialog"
-                    open: p1_modal_open
-                    box @part(content) {
-                        key: "p1_modal"
-                        role: "dialog"
-                        aria-label: "P1 Local Inventory"
+
+export component Main() {
+    row(w: 640px, h: 360px, pad: 12px, gap: 16px) {
+        col &p1_host(key: "p1_host", w: 280px, h: 320px, gap: 8px) @portal_host(space: .local, clip: .panel, modal: .local) {
+            button(key: "p1_opener", a11y_label: "P1 Inventory", w: 140px, h: 36px)
+            frame() @portal(to: &p1_host) {
+                dialog(key: "p1_dialog", open: p1_modal_open) {
+                    frame(
+                        key: "p1_modal",
+                        role: .dialog,
+                        a11y_label: "P1 Local Inventory",
+                        w: 200px,
+                        h: 120px,
+                        pad: 8px,
+                    ) as part content {
                         on dismiss => emit close_p1()
-                        width: 200px
-                        height: 120px
-                        padding: 8px
-                        button @part(close) {
-                            key: "p1_close"
-                            autofocus: true
-                            value: "Close P1"
-                            width: 100px
-                            height: 32px
-                        }
+                        button(key: "p1_close", autofocus: true, a11y_label: "Close P1", w: 100px, h: 32px) as part close
                     }
                 }
             }
         }
-        col {
-            key: "p2_pane"
-            width: 280px
-            height: 320px
-            gap: 8px
-            button {
-                key: "p2_btn_a"
-                value: "P2 Move"
-                width: 140px
-                height: 36px
-            }
-            button {
-                key: "p2_btn_b"
-                value: "P2 Action"
-                width: 140px
-                height: 36px
-            }
+        col(key: "p2_pane", w: 280px, h: 320px, gap: 8px) {
+            button(key: "p2_btn_a", a11y_label: "P2 Move", w: 140px, h: 36px)
+            button(key: "p2_btn_b", a11y_label: "P2 Action", w: 140px, h: 36px)
         }
-        dialog {
-            key: "global_dialog"
-            open: global_pause_open
-            box @part(content) {
-                key: "global_modal"
-                role: "dialog"
-                aria-label: "Global Pause"
+        dialog(key: "global_dialog", open: global_pause_open) {
+            frame(
+                key: "global_modal",
+                role: .dialog,
+                a11y_label: "Global Pause",
+                w: 240px,
+                h: 130px,
+                pad: 12px,
+            ) as part content {
                 on dismiss => emit close_global()
-                width: 240px
-                height: 130px
-                padding: 12px
-                button @part(close) {
-                    key: "global_resume"
-                    autofocus: true
-                    value: "Resume"
-                    width: 110px
-                    height: 34px
-                }
+                button(key: "global_resume", autofocus: true, a11y_label: "Resume", w: 110px, h: 34px) as part close
             }
         }
     }
@@ -371,47 +335,28 @@ fn spatial_nav_remember_last_scope_and_behind_camera_homography_cull() {
 fn studio_external_transfer_drag_into_tree_spring_load_and_cancel() {
     const ASSET_KIND: DragKindId = DragKindId(91);
     let source = r#"@fret(1)
-action on_drop(Object) = "tree.drop"
-template Main {
-    col {
-        width: 320px
-        height: 260px
-        gap: 8px
-        padding: 8px
-        box {
-            key: "drag_chip"
-            width: 100px
-            height: 28px
+
+export component Main() {
+    col(w: 320px, h: 260px, gap: 8px, pad: 8px) {
+        frame(key: "drag_chip", w: 100px, h: 28px) {
             text("Mesh.fbx")
         }
-        tree_view {
-            key: "tv"
-            width: 280px
-            height: 160px
-            row-height: 28px
-            on drop(payload) => emit on_drop(payload)
-            scroll_view {
-                key: "scroll"
-                width: 280px
-                height: 160px
-                host_slot @part(content) {
-                    key: "content"
-                    width: 100%
-                    flex-direction: "column"
-                }
+        tree_view(
+            key: "tv", w: 280px, h: 160px, row_height: 28px,
+            row_template: "Row", row_capacity: 6,
+        ) {
+            scroll_view(key: "scroll", w: 280px, h: 160px, axis: .y) {
+                host_slot(key: "content", w: 100%) as part content
             }
         }
     }
 }
-"#;
-    let row_source = r#"@fret(1)
-template Row {
-    state row_key: RowKey = ""
+
+export component Row() {
+    state row_key: String = ""
     state label: String = ""
-    box @part(item) {
-        width: 100%
-        height: 28px
-        text { value: label }
+    frame(w: 100%, h: 28px) as part item {
+        text(label)
     }
 }
 "#;
@@ -437,14 +382,7 @@ template Row {
         }),
     );
 
-    let row_module = parse_blueprint(row_source)
-        .unwrap()
-        .compile(CONTROL_TAGS)
-        .unwrap();
-    let skin = TreeViewSkin::new(row_module, "Row", 6).with_external_drop_kind(ASSET_KIND);
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(tree, store, mount, tv_id, skin)
-            .unwrap();
+    ui.with_mount(|tree, store, base, _| {
         let rows = vec![
             TreeRow {
                 expanded: false,
@@ -470,20 +408,13 @@ template Row {
     ui.pump(FRAME).unwrap();
 
     let chip_pt = center(&ui, chip);
-    let folder_a = ui
-        .base
-        .tree_view(tv_id)
-        .unwrap()
-        .row_node("folder_a")
-        .expect("folder_a must be mounted");
-    assert!(
-        ui.base
-            .tree_view(tv_id)
-            .unwrap()
-            .row_node("folder_b")
-            .is_some(),
-        "folder_b must be mounted"
-    );
+    let model = ui.base.tree_view(tv_id).unwrap();
+    let folder_a = model.row_node("folder_a").unwrap();
+    let folder_b = model.row_node("folder_b").unwrap();
+    for folder in [folder_a, folder_b] {
+        ui.tree
+            .set_drop_target(folder, Some(DropTarget::new(ASSET_KIND)));
+    }
     let folder_a_pt = center(&ui, folder_a);
 
     // Begin dragging external chip onto collapsed folder_a.
@@ -638,68 +569,38 @@ fn decorative_numeric_slot_pool_zero_relayout_and_unsafe_fallback() {
 #[test]
 fn game_headless_controls_blur_cancel_grapheme_typewriter_and_transfer() {
     let source = r#"@fret(1)
+
 action fired()
+
 action next_line()
-action moved(Object)
+
+action moved(from: String, to: String)
+
 action bound(String)
-template Main {
-    col {
-        width: 480px
-        height: 360px
-        padding: 12px
-        gap: 12px
-        hold_button {
-            key: "hold"
-            aria-label: "Hold to Salvage"
-            hold-duration: 200ms
+
+export component Main() {
+    col(w: 480px, h: 360px, pad: 12px, gap: 12px) {
+        hold_button(key: "hold", a11y_label: "Hold to Salvage", hold_duration: 200ms) {
             on click => emit fired()
-            button @part(trigger) {
-                key: "hold_trigger"
-                value: "Hold to Salvage"
-                width: 150px
-                height: 32px
-            }
+            button(key: "hold_trigger", a11y_label: "Hold to Salvage", w: 150px, h: 32px) as part trigger
         }
-        typewriter {
-            key: "tw"
-            text: "勇者⚔️勝利！"
-            speed: 4
+        typewriter(key: "tw", text: "勇者⚔️勝利！", speed: 4) {
             on advance => emit next_line()
-            box {
-                width: 300px
-                height: 40px
-                text @part(text) {
-                    key: "tw_text"
-                    value: "勇者⚔️勝利！"
-                    width: 280px
-                    height: 32px
-                }
+            frame(w: 300px, h: 40px) {
+                text("勇者⚔️勝利！", key: "tw_text", w: 280px, h: 32px) as part text
             }
-            button @part(advance) {
-                key: "tw_next"
-                value: "Next"
-                width: 80px
-                height: 28px
+            button(key: "tw_next", a11y_label: "Next", w: 80px, h: 28px) as part advance
+        }
+        slot_transfer(key: "xfer") {
+            on transfer(from, to) => emit moved(from: from, to: to)
+            row(gap: 8px) {
+                button(key: "slot_a", item_key: "sword", a11y_label: "Sword", w: 80px, h: 32px) as part slot
+                button(key: "slot_b", item_key: "shield", a11y_label: "Shield", w: 80px, h: 32px) as part slot
             }
         }
-        slot_transfer {
-            key: "xfer"
-            on transfer(p) => emit moved(p)
-            row {
-                gap: 8px
-                button @part(slot) { key: "slot_a"; item-key: "sword"; value: "Sword"; width: 80px; height: 32px }
-                button @part(slot) { key: "slot_b"; item-key: "shield"; value: "Shield"; width: 80px; height: 32px }
-            }
-        }
-        input_capture {
-            key: "cap"
+        input_capture(key: "cap") {
             on change(b) => emit bound(b)
-            button @part(trigger) {
-                key: "cap_trigger"
-                value: "Rebind Jump"
-                width: 130px
-                height: 32px
-            }
+            button(key: "cap_trigger", a11y_label: "Rebind Jump", w: 130px, h: 32px) as part trigger
         }
     }
 }

@@ -1,16 +1,9 @@
 use std::time::Duration;
 
 use fret_core::layout::{Length, ViewportMetrics};
-use fret_data::{
-    UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
+use fret_data::UiValue;
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
 const PALETTES: [&str; 4] = ["dark", "slate_dark", "light", "high_contrast"];
 const SURFACES: [&str; 10] = [
@@ -39,22 +32,18 @@ const SURFACE_COLORS: [[&str; 10]; 4] = [
 fn mount_palette(theme: &str) -> FretTester {
     mount(format!(
         r#"@fret(1)
-        import "@fret-ui/studio/themes/{theme}.fret"
-        template Fixture {{ box {{ bg: $(surface.panel) }} }}"#
+
+import "@fret_ui/studio/themes/{theme}.fret"
+
+export component Fixture() {{
+    frame(bg: $StudioTokens.surface.panel)
+}}
+"#
     ))
 }
 
 fn mount(source: String) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("studio_tokens.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded Studio palette must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     FretTester::mount(blueprint, "Fixture", (160.0, 40.0), fret_base::CONTROL_TAGS).unwrap()
 }
 
@@ -63,9 +52,15 @@ fn studio_component_text_scales_from_the_new_rem_baseline() {
     for theme in PALETTES {
         let mut ui = mount(format!(
             r#"@fret(1)
-            import "@fret-ui/studio/themes/{theme}.fret"
-            import "@fret-ui/studio/components/status_bar.fret"
-            template Fixture {{ StatusBar(label: "H") {{ root {{ width: 160px; height: 40px }} }} }}"#
+
+import "@fret_ui/studio/themes/{theme}.fret"
+
+import {{ StatusBar }} from "@fret_ui/studio/components/status_bar.fret"
+
+export component Fixture() {{
+    StatusBar(label: "H", w: 160px, h: 40px)
+}}
+"#
         ));
         for (root_font_size, expected) in [(16.0, 11.0), (32.0, 22.0)] {
             ui.set_viewport(ViewportMetrics {
@@ -350,10 +345,16 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
 fn studio_touch_density_layer_scales_all_workbench_rows_to_touch_targets() {
     let mut ui = mount(
         r#"@fret(1)
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/themes/density.fret"
-        template Fixture { box { bg: $(surface.panel) } }"#
-            .into(),
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import "@fret_ui/studio/themes/density.fret"
+
+export component Fixture() {
+    frame(bg: $StudioTokens.surface.panel)
+}
+"#
+        .into(),
     );
     ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["touch".into()]))
         .unwrap()

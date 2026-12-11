@@ -7,17 +7,9 @@ use fret_core::{
     layout::ViewportMetrics,
     semantics::SemanticsRole,
 };
-use fret_data::{
-    DataStore, SurfaceEnvironment,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-    patch::MountOptions,
-};
+use fret_data::{DataStore, SurfaceEnvironment, patch::MountOptions};
 use fret_render::{Color, Corners, Rect};
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 
 use super::common::key;
 
@@ -27,31 +19,18 @@ fn mount(palette: &str, declarations: &str, body: &str, store: DataStore) -> Fre
     let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{palette_module}.fret"
+import "@fret_ui/app"
+import {{ {palette_module} }} from "@fret_ui/app/themes/{palette_module}.fret"
 {declarations}
-template Fixture {{
-    col {{
-        width: 500px
-        padding: 12px
-        gap: 10px
-        align-items: "start"
-        bg: $(surface.base)
+export component Fixture() {{
+    col(w: 500px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base)
+        @theme(apply: {palette_module}) {{
         {body}
     }}
 }}
 "#
     );
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("wave5b.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("the embedded fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let mut ui = FretTester::mount_with_options(
         blueprint,
         "Fixture",
@@ -141,10 +120,10 @@ fn slider_track_contrasts_on_all_surfaces_and_pressed_hc_thumb_keeps_its_edge() 
             palette,
             "state volume: Number = 50",
             r#"
-            box &raised { key: "raised"; width: 320px; bg: $(surface.raised)
-                Slider(value <=> volume)
-            }
-            "#,
+frame &raised(key: "raised", w: 320px, bg: $surface.raised) {
+    Slider(value <=> volume)
+}
+"#,
             DataStore::new(),
         );
         let track = keyed(&ui, "slider_track");
@@ -179,12 +158,11 @@ fn range_and_scroll_skins_highlight_the_controller_capture_target() {
         "dark",
         "state bounds: List<Number> = [30, 40]",
         r#"
-        RangeSlider(value <=> bounds, collision: "swap")
-        ScrollArea(visibility: "always") {
-            root { height: 120px }
-            box { height: 360px; flex-shrink: 0 }
-        }
-        "#,
+RangeSlider(value <=> bounds, collision: "swap")
+ScrollArea(visibility: "always", h: 120px) {
+    frame(h: 360px)
+}
+"#,
         DataStore::new(),
     );
     let lower = keyed(&ui, "slider_thumb");
@@ -220,19 +198,19 @@ fn selected_segments_and_checked_toggles_stay_distinct_through_pointer_feedback(
         let mut ui = mount(
             palette,
             r#"
-            state segment: RowKey? = "selected"
-            state checked: Bool = true
-            "#,
+state segment: RowKey? = "selected"
+state checked: Bool = true
+"#,
             r#"
-            SegmentedControl(selected <=> segment, items: [
+SegmentedControl(selected <=> segment, items: [
                 { id: "selected", label: "Selected" }, { id: "other", label: "Other" },
             ])
-            SegmentedControl(selected: "disabled", items: [
+SegmentedControl(selected: "disabled", items: [
                 { id: "disabled", label: "Disabled selection", disabled: true },
             ])
-            Toggle(label: "Checked toggle", checked <=> checked)
-            Toggle(label: "Unchecked toggle", checked: false)
-            "#,
+Toggle(label: "Checked toggle", checked <=> checked)
+Toggle(label: "Unchecked toggle", checked: false)
+"#,
             DataStore::new(),
         );
         let selected_id = labelled_part(&ui, "segment_caption", "Selected");
@@ -295,13 +273,17 @@ fn checked_toggles_and_segments_keep_a_distinct_indicator_with_keyboard_focus() 
             palette,
             r#"state segment: RowKey? = "selected""#,
             r#"
-            Toggle(label: "Checked toggle", checked: true)
-            Toggle(label: "Unchecked toggle", checked: false)
-            SegmentedControl(selected <=> segment, activation: "manual", items: [
+Toggle(label: "Checked toggle", checked: true)
+Toggle(label: "Unchecked toggle", checked: false)
+SegmentedControl(
+    selected <=> segment,
+    activation: "manual",
+    items: [
                 { id: "selected", label: "Selected segment" },
                 { id: "other", label: "Unselected segment" },
-            ])
-            "#,
+            ],
+)
+"#,
             DataStore::new(),
         );
         let checked_toggle = find(
@@ -410,16 +392,18 @@ fn app_switch_thumb_tracks_its_effective_direction() {
     assert!(store.set(direction, "rtl".into()));
     let mut ui = mount(
         "light",
-        r#"extern reading_direction: String
-           state checked: Bool = true"#,
         r#"
-        col { key: "mirrored"; direction: reading_direction
-            Switch(label: "Mirrored", checked <=> checked)
-            col { key: "explicit-ltr"; direction: "ltr"
-                Switch(label: "Explicit LTR", checked <=> checked)
-            }
-        }
-        "#,
+extern reading_direction: String
+state checked: Bool = true
+"#,
+        r#"
+col(key: "mirrored", direction: reading_direction) {
+    Switch(label: "Mirrored", checked <=> checked)
+    col(key: "explicit-ltr", direction: .ltr) {
+        Switch(label: "Explicit LTR", checked <=> checked)
+    }
+}
+"#,
         store,
     );
     settle(&mut ui);
@@ -445,11 +429,11 @@ fn value_controls_draw_the_same_focus_edge_and_halo() {
         let mut ui = mount(
             palette,
             r#"
-            state value: Number = 50
-            state checked: Bool = false
-            state selected: RowKey? = "option"
-            state choices: List<RowKey> = ["option"]
-            "#,
+state value: Number = 50
+state checked: Bool = false
+state selected: RowKey? = "option"
+state choices: List<RowKey> = ["option"]
+"#,
             r#"
             ButtonGroup {
                 Button(label: "Action", variant: Outline)
@@ -533,21 +517,22 @@ fn checkbox_and_radio_markers_center_on_the_first_line_and_groups_wrap() {
             "",
             &format!(
                 r#"
-            col {{
-                width: 164px
-                gap: 8px
-                direction: "{direction}"
-                Checkbox(checked: true, label: "One line")
-                Checkbox(checked: false, label: "A longer option that wraps naturally across lines")
-                RadioGroup(items: [
+col(w: 164px, gap: 8px, direction: "{direction}") {{
+    Checkbox(checked: true, label: "One line")
+    Checkbox(checked: false, label: "A longer option that wraps naturally across lines")
+    RadioGroup(items: [
                     {{ id: "short", label: "One short radio" }},
                     {{ id: "long", label: "Another longer option that wraps across lines" }},
                 ], selected: "short")
-                CheckboxGroup(items: [
+    CheckboxGroup(
+        items: [
                     {{ id: "long", label: "A grouped checkbox option that wraps across lines" }},
-                ], selected: [], select_all_label: "All grouped choices including the long option")
-            }}
-            "#
+                ],
+        selected: [],
+        select_all_label: "All grouped choices including the long option",
+    )
+}}
+"#
             ),
             DataStore::new(),
         );
@@ -616,10 +601,12 @@ fn disabled_checkbox_group_items_keep_a_visible_checked_indicator() {
         let ui = mount(
             palette,
             "",
-            r#"CheckboxGroup(selected: ["checked"], items: [
+            r#"
+CheckboxGroup(selected: ["checked"], items: [
                 { id: "checked", label: "Checked", disabled: true },
                 { id: "unchecked", label: "Unchecked", disabled: true },
-            ])"#,
+            ])
+"#,
             DataStore::new(),
         );
         for (label, checked) in [("Checked", true), ("Unchecked", false)] {
@@ -653,13 +640,13 @@ fn disabled_toggles_keep_a_contrasting_checked_inset_and_the_same_caption_ink() 
             palette,
             "",
             r#"
-            Toggle(label: "Pinned", checked: true, disabled: true)
-            Toggle(label: "Unpinned", checked: false, disabled: true)
-            ToggleGroup(selected: "checked", items: [
+Toggle(label: "Pinned", checked: true, disabled: true)
+Toggle(label: "Unpinned", checked: false, disabled: true)
+ToggleGroup(selected: "checked", items: [
                 { id: "checked", label: "Checked item", disabled: true },
                 { id: "other", label: "Unchecked item", disabled: true },
             ])
-            "#,
+"#,
             DataStore::new(),
         );
         for labels in [["Pinned", "Unpinned"], ["Checked item", "Unchecked item"]] {
@@ -706,14 +693,18 @@ fn loading_keeps_button_and_caption_geometry_and_suppresses_activation() {
     assert!(store.set(pending, false.into()));
     let mut ui = mount(
         "light",
-        r#"extern pending: Bool
-        action save() = "save""#,
         r#"
-        Button(label: "Save these changes", loading: pending, variant: Outline) {
-            slot prefix { box { width: 12px; height: 12px; bg: #333 } }
-            on activate => emit save()
-        }
-        "#,
+extern pending: Bool
+action save() = "save"
+"#,
+        r#"
+Button(label: "Save these changes", loading: pending, variant: Outline) {
+    fill prefix {
+        frame(w: 12px, h: 12px, bg: #333)
+    }
+    on activate => emit save()
+}
+"#,
         store,
     );
     let button = keyed(&ui, "button");
@@ -776,18 +767,18 @@ fn keyed_choices_accept_numeric_selection_bindings_and_row_key_events() {
     let ui = mount(
         "light",
         r#"
-        state radio: RowKey? = -42
-        state segment: RowKey? = 9223372036854775808u64
-        action choose(RowKey) = "choose"
-        "#,
+state radio: RowKey? = -42
+state segment: RowKey? = 9223372036854775808u64
+action choose(RowKey) = "choose"
+"#,
         r#"
-        RadioGroup(items: [{ id: -42, label: "Signed" }], selected <=> radio) {
-            on change(key) => emit choose(key)
-        }
-        SegmentedControl(items: [{ id: 9223372036854775808u64, label: "Unsigned" }], selected <=> segment) {
-            on change(key) => emit choose(key)
-        }
-        "#,
+RadioGroup(items: [{ id: -42, label: "Signed" }], selected <=> radio) {
+    on change(key) => emit choose(key)
+}
+SegmentedControl(items: [{ id: 9223372036854775808u64, label: "Unsigned" }], selected <=> segment) {
+    on change(key) => emit choose(key)
+}
+"#,
         DataStore::new(),
     );
     assert_ne!(keyed(&ui, "radio_option"), keyed(&ui, "segment"));

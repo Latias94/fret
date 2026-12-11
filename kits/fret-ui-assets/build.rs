@@ -21,27 +21,27 @@ struct Package {
 
 const PACKAGES: &[Package] = &[
     Package {
-        id: "@fret-ui/app",
+        id: "@fret_ui/app",
         directory: "fret-ui-app",
         required_kits: &["fret-base", "fret-datetime", "fret-grid", "fret-table"],
     },
     Package {
-        id: "@fret-ui/game",
+        id: "@fret_ui/game",
         directory: "fret-ui-game",
         required_kits: &[],
     },
     Package {
-        id: "@fret-ui/hud",
+        id: "@fret_ui/hud_recipes",
         directory: "fret-ui-hud",
         required_kits: &["fret-base", "fret-game"],
     },
     Package {
-        id: "@fret-ui/icons",
+        id: "@fret_ui/icons",
         directory: "fret-ui-icons",
         required_kits: &[],
     },
     Package {
-        id: "@fret-ui/stories",
+        id: "@fret_ui/stories",
         directory: "fret-ui-stories",
         required_kits: &[
             "fret-base",
@@ -56,7 +56,7 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
-        id: "@fret-ui/studio",
+        id: "@fret_ui/studio",
         directory: "fret-ui-studio",
         required_kits: &[
             "fret-base",
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for package in PACKAGES {
         let directory = assets.join(package.directory);
         require_directory(&directory)?;
-        roots.insert(package.id)?;
+        roots.insert_library(package.id)?;
         packages.push((package, directory));
     }
     let mut payload = Vec::new();
@@ -102,8 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut files = Vec::new();
         collect_files(&directory, "", &mut files)?;
         files.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        if !files.iter().any(|(name, _)| name == "index.fret") {
-            return Err(format!("{} is missing index.fret", directory.display()).into());
+        for required in ["fret.toml", "src/index.fret"] {
+            if !files.iter().any(|(name, _)| name == required) {
+                return Err(format!("{} is missing {required}", directory.display()).into());
+            }
         }
 
         let mut entries = Vec::with_capacity(files.len());

@@ -1,0 +1,22 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+export theme hud_high_contrast for GameTokens {
+    panel = #000000
+    band = #101010
+    local_row = #142B3C
+    track = #151515
+    curtain = #000000
+    ink = #FFFFFF
+    muted = #EEEEEE
+    scrim = #000000E6
+    outline = #FFFFFF
+    accent = #FFFF90
+    focus_fill = #FFFF9029
+    damage_ghost = #FFB6A6
+    halo = #000000
+    outline_width = 2px
+    halo_blur = 0px
+    focus_width = 3px
+    disabled_opacity = 1.0
+}

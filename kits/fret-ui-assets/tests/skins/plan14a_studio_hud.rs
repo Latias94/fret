@@ -7,17 +7,12 @@ use fret_core::{
     ActiveInputDevice, ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode,
     KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, TransactionId,
     TransactionSink, UiAction, UiValue,
-    input::{DragKindId, DropZone, PointerPhase},
+    input::{DropZone, PointerPhase},
     semantics::SemanticsRole,
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, FieldKind, UiBlueprint, UiReflect, UiSchema,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-    fret_schema,
+    DataStore, FieldKind, UiBlueprint, UiReflect, UiSchema, fret_schema, parse_blueprint,
     patch::CustomTagSpec,
 };
 use fret_devtools::{DevTools, DevToolsAction, DevToolsSkin};
@@ -28,9 +23,9 @@ use fret_inspector::{
 };
 use fret_render::Color;
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 
 use super::{common::node, cpu_preview};
+use crate::package_fixtures::part;
 
 #[path = "../fixtures/inspector_color.rs"]
 mod inspector_color;
@@ -38,87 +33,64 @@ mod inspector_color;
 const HUD: &[(&str, &[u8], &[u8])] = &[
     (
         "index",
-        include_bytes!("../../../../registries/recipes/hud/index.fret"),
-        include_bytes!("../../assets/fret-ui-hud/index.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/index.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/index.fret"),
     ),
     (
         "hotbar",
-        include_bytes!("../../../../registries/recipes/hud/hotbar.fret"),
-        include_bytes!("../../assets/fret-ui-hud/hotbar.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/hotbar.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/hotbar.fret"),
     ),
     (
         "radial_wheel",
-        include_bytes!("../../../../registries/recipes/hud/radial_wheel.fret"),
-        include_bytes!("../../assets/fret-ui-hud/radial_wheel.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/radial_wheel.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/radial_wheel.fret"),
     ),
     (
         "dialog_box",
-        include_bytes!("../../../../registries/recipes/hud/dialog_box.fret"),
-        include_bytes!("../../assets/fret-ui-hud/dialog_box.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/dialog_box.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/dialog_box.fret"),
     ),
     (
         "quest_tracker",
-        include_bytes!("../../../../registries/recipes/hud/quest_tracker.fret"),
-        include_bytes!("../../assets/fret-ui-hud/quest_tracker.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/quest_tracker.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/quest_tracker.fret"),
     ),
     (
         "cue_profiles",
-        include_bytes!("../../../../registries/recipes/hud/cue_profiles.fret"),
-        include_bytes!("../../assets/fret-ui-hud/cue_profiles.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/cue_profiles.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/cue_profiles.fret"),
     ),
     (
         "typewriter_dialog",
-        include_bytes!("../../../../registries/recipes/hud/typewriter_dialog.fret"),
-        include_bytes!("../../assets/fret-ui-hud/typewriter_dialog.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/typewriter_dialog.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/typewriter_dialog.fret"),
     ),
     (
         "inventory_transfer",
-        include_bytes!("../../../../registries/recipes/hud/inventory_transfer.fret"),
-        include_bytes!("../../assets/fret-ui-hud/inventory_transfer.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/inventory_transfer.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/inventory_transfer.fret"),
     ),
     (
         "keybind_capture",
-        include_bytes!("../../../../registries/recipes/hud/keybind_capture.fret"),
-        include_bytes!("../../assets/fret-ui-hud/keybind_capture.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/keybind_capture.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/keybind_capture.fret"),
     ),
     (
         "hold_action",
-        include_bytes!("../../../../registries/recipes/hud/hold_action.fret"),
-        include_bytes!("../../assets/fret-ui-hud/hold_action.fret"),
+        include_bytes!("../../../../registries/recipes/hud/src/hold_action.fret"),
+        include_bytes!("../../assets/fret-ui-hud/src/hold_action.fret"),
     ),
 ];
 
-fn load(source: &str) -> UiBlueprint {
-    load_with_cues(source, None)
-}
-
-fn load_with_cues(source: &str, cue_profiles: Option<&[u8]>) -> UiBlueprint {
-    let builtin = BuiltinAssetProvider::new();
-    let roots = builtin.package_roots().clone();
-    let mut provider = MemoryAssetProvider::new(roots);
-    for &(name, source, embedded) in HUD {
-        assert_eq!(source, embedded, "HUD mirror differs: {name}");
-        let bytes = if name == "cue_profiles" {
-            cue_profiles.map_or(AssetBytes::Static(embedded), |bytes| {
-                AssetBytes::Shared(Arc::from(bytes))
-            })
-        } else {
-            AssetBytes::Static(embedded)
-        };
-        provider
-            .insert(&format!("@fret-ui/hud/{name}.fret"), bytes)
-            .unwrap();
+fn load_with_cues(source: &str, cue: Option<&str>) -> UiBlueprint {
+    for &(name, canonical, embedded) in HUD {
+        assert_eq!(canonical, embedded, "HUD mirror differs: {name}");
     }
-    provider
-        .insert(
-            "plan.fret",
-            AssetBytes::Shared(Arc::from(source.as_bytes())),
-        )
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(provider, builtin).unwrap();
-    match load_blueprint(&mut assets, &AssetUri::new("plan.fret").unwrap()).unwrap() {
-        LoadOutcome::Ready(blueprint) => blueprint,
-        LoadOutcome::Pending { .. } => panic!("fixture must resolve synchronously"),
+    if let Some(cue) = cue {
+        crate::package_fixtures::fixture_with_files(source, &[(cue, "test cue")])
+    } else {
+        crate::package_fixtures::fixture(source)
     }
 }
 
@@ -145,84 +117,72 @@ fn mount_with_cues(
     body: &str,
     store: DataStore,
     size: (f32, f32),
-    cues: Option<&[u8]>,
+    cue: Option<&str>,
 ) -> FretTester {
     let imports = imports.replacen("@fret(1)", "", 1);
-    let options_type = if body.contains("hud::Hotbar(") {
-        "hud::HotbarSlot"
-    } else if body.contains("hud::DialogBox(") {
-        "hud::DialogChoice"
-    } else if body.contains("hud::QuestTracker(") {
-        "hud::Quest"
-    } else if body.contains("hud::RadialWheel(") {
-        "hud::RadialItem"
+    let options = [
+        ("slots: options", "hud::HotbarSlot"),
+        ("choices: options", "hud::DialogChoice"),
+        ("quests: options", "hud::Quest"),
+        ("items: options", "hud::RadialItem"),
+    ]
+    .into_iter()
+    .find_map(|(argument, ty)| {
+        body.contains(argument)
+            .then(|| format!("extern readonly options: List<{ty}>"))
+    })
+    .unwrap_or_default();
+    let items = if body.contains("Menu(") {
+        "extern readonly items: List<MenuItem>"
+    } else if body.contains("Stepper(") || body.contains("for step in") {
+        "extern readonly items: List<StepItem>"
     } else {
-        "Value"
+        ""
     };
-    let items_type = if body.contains("Menu(") {
-        "MenuItem"
-    } else if body.contains("Stepper(") {
-        "StepItem"
+    let slides = if body.contains("slides: slides") {
+        "extern readonly slides: List<CarouselSlide>"
     } else {
-        "Value"
+        ""
     };
-    let slides_type = if imports.contains("carousel.fret") {
-        "CarouselSlide"
+    let quests = if body.contains("quests: quests") {
+        "extern readonly quests: List<hud::Quest>"
     } else {
-        "Value"
-    };
-    let quests_type = if imports.contains("as hud") {
-        "hud::Quest"
-    } else {
-        "Value"
+        ""
     };
     let source = format!(
         r#"
         @fret(1)
 
         {imports}
-        extern options: List<{options_type}> = "options"
-        extern items: List<{items_type}> = "items"
-        extern slides: List<{slides_type}> = "slides"
-        extern carousel_page: Int? = "carousel_page"
-        extern progress: Number = "progress"
-        extern speaker: String = "speaker"
-        extern quests: List<{quests_type}> = "quests"
-        extern announcement: String = "announcement"
-        action choose(Value) = "choose"
-        action activate(Value) = "activate"
+        {options}
+        {items}
+        {slides}
+        {quests}
+        extern carousel_page: Int = "carousel_page"
+        extern readonly progress: Number = "progress"
+        extern readonly speaker: String = "speaker"
+        extern readonly announcement: String = "announcement"
+        action choose(RowKey) = "choose"
+        action choose_radial(String) = "choose_radial"
+        action activate(RowKey) = "activate"
         action browse() = "browse"
-        action track(Value) = "track"
-        action aim(Value) = "aim"
-        action request_step(Value) = "step"
-        state page: Int = 1
-        state open: Bool = false
-        state query: String = ""
-        template Main {{
-            box {{
-                width: 100%
-                height: 100%
-                flex-direction: "column"
-                gap: 10px
-                padding: 8px
+        action track(RowKey) = "track"
+        action aim(String?) = "aim"
+        action request_step(RowKey) = "step"
+        export component Main() {{
+            state page: Int = 1
+            state open: Bool = false
+            state hex: String = ""
+            state query: String = ""
+            col(w: 100%, h: 100%, gap: 10px, pad: 8px) {{
                 {body}
-                button &other {{
-                    key: "other"
-                    value: "Other player"
-                    width: 124px
-                    height: 28px
-                }}
+                button(key: "other", a11y_label: "Other player", w: 124px, h: 28px)
             }}
         }}
         "#
     );
-    let blueprint = load_with_cues(&source, cues);
-    let inspector = if imports.contains("template MinimalInspector") {
-        InspectorParts::TAG_SPEC
-    } else {
-        ModelInspectorParts::TAG_SPEC
-    };
-    let tags = tags(inspector);
+    let blueprint = load_with_cues(&source, cue);
+    let tags = tags(ModelInspectorParts::TAG_SPEC);
     let analysis = blueprint.clone().compile(&tags).unwrap().analyze();
     assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
     assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
@@ -414,7 +374,7 @@ fn graft() -> GraftTarget {
 
 const HUD_IMPORTS: &str = r#"
 
-import "@fret-ui/hud/index.fret" as hud
+import "@fret_ui/hud_recipes/index.fret" as hud
 "#;
 
 #[test]
@@ -425,8 +385,8 @@ fn dialog_reveal_uses_supplied_progress_and_respects_reduced_motion() {
         store([("progress", 0.25.into()), ("speaker", "Guide".into())]),
         (360.0, 240.0),
     );
-    let line = node(&ui, "dialog_line");
-    let status = node(&ui, "dialog_announcement");
+    let line = part(&ui, "line");
+    let status = part(&ui, "announcement");
     let reveal = |ui: &FretTester| ui.tree.text_style(line).unwrap().visible_ratio;
     let mut a11y = A11y::new(&ui);
     assert_eq!(reveal(&ui), Some(0.25));
@@ -447,7 +407,7 @@ fn dialog_reveal_uses_supplied_progress_and_respects_reduced_motion() {
     pump(&mut ui);
     a11y.update_with(&ui, &mut changes);
     assert_eq!(changes.0, ["Scout: Take the stairs."]);
-    assert_eq!(node(&ui, "dialog_announcement"), status);
+    assert_eq!(part(&ui, "announcement"), status);
     ui.tree.set_reduced_motion(true);
     pump(&mut ui);
     assert_eq!(reveal(&ui), Some(1.0));
@@ -508,72 +468,58 @@ fn collapsed_quest_completion_announces_once_and_progress_is_silent() {
 
 #[test]
 fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
-    let studio = r#"
-    @fret(1)
+    let studio = r#"@fret(1)
 
-    import "@fret-ui/studio/components/color_picker_popover.fret" as studio
-    import "@fret-ui/studio/components/workbench_color_picker.fret" as workbench
-    import "@fret-ui/studio/themes/dark.fret"
-    "#;
-    let minimal = r#"
-    @fret(1)
+import "@fret_ui/studio/components/color_picker_popover.fret" as studio
 
-    import "@fret-ui/studio/components/color_picker_popover.fret"
-    import "@fret-ui/studio/themes/dark.fret"
+import "@fret_ui/studio/components/workbench_color_picker.fret" as workbench
 
-    action cancel() = "cancel"
-    action sample() = "sample"
-    action save() = "save"
-    action saved(Color) = "saved"
-    template MinimalPicker {
-        state picker_view: ColorPickerView? = null
-        state picker_swatches: ColorPickerSwatches? = null
-        hdr_color_picker &color_picker_panel {
-            key: "color-picker-panel"
-            flex-direction: "column"
-            picker-view: picker_view
-            picker-swatches: picker_swatches
-            box @part(plane) {
-                width: 96px
-                height: 24px
-            }
-            box @part(hue-track) {
-                width: 96px
-                height: 12px
-            }
-            box @part(alpha-track) {
-                width: 96px
-                height: 12px
-            }
-            button &save_swatch @part(save-swatch) {
-                value: "Save swatch"
-                height: 24px
-                on click => emit save()
-            }
-            button &eyedropper @part(eyedropper) {
-                value: "Eyedropper"
-                height: 24px
-                on click => emit sample()
-            }
-            if (picker_view.sampling == true) @key("sampling") {
-                button &cancel_eyedropper @part(cancel-eyedropper) {
-                    value: "Cancel eyedropper"
-                    height: 24px
-                    on click => emit cancel()
-                }
-            }
-            for swatch in (picker_swatches.saved) key (swatch.id) @key("saved-swatches") {
-                button &saved_swatch @part(saved-swatch) {
-                    key: "saved-swatch"
-                    width: 32px
-                    height: 24px
-                    aria-label: swatch.label
-                    on click => emit saved(swatch.color)
-                }
-            }
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+"#;
+    let minimal = r#"@fret(1)
+
+import { ColorPickerSwatches, ColorPickerView } from "@fret_ui/studio/components/color_picker_popover.fret"
+
+import "@fret_ui/studio/themes/dark.fret"
+
+action cancel() = "cancel"
+
+action sample() = "sample"
+
+action save() = "save"
+
+action saved(Color) = "saved"
+
+export component MinimalPicker() {
+    state picker_view: ColorPickerView? = null
+    state picker_swatches: ColorPickerSwatches? = null
+    hdr_color_picker &color_picker_panel(
+        key: "color-picker-panel",
+        picker_view: picker_view,
+        picker_swatches: picker_swatches,
+    ) {
+        frame(w: 96px, h: 24px) as part plane
+        frame(w: 96px, h: 12px) as part hue_track
+        frame(w: 96px, h: 12px) as part alpha_track
+        button &save_swatch(a11y_label: "Save swatch", h: 24px) as part save_swatch {
+            on click => emit save()
         }
+        button &eyedropper(a11y_label: "Eyedropper", h: 24px) as part eyedropper {
+            on click => emit sample()
+        }
+        if picker_view?.sampling == true {
+                button &cancel_eyedropper(a11y_label: "Cancel eyedropper", h: 24px) as part cancel_eyedropper {
+                on click => emit cancel()
+            }
+            }
+        for swatch in (picker_swatches?.saved ?? []) key swatch.id {
+                button &saved_swatch(key: "saved-swatch", w: 32px, h: 24px, a11y_label: swatch.label) as part saved_swatch {
+                on click => emit saved(swatch.color)
+            }
+            }
     }
-    "#;
+}
+"#;
     for (imports, body, root_key, trigger_key) in [
         (
             studio,
@@ -583,7 +529,11 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
         ),
         (
             studio,
-            r#"workbench::WorkbenchColorPicker(color: #ccc, label: "Tint", material: null, sample_scope: "Sample this window")"#,
+            r#"workbench::WorkbenchColorPicker(
+    color: #ccc,
+    label: "Tint",
+    sample_scope: "Sample this window",
+)"#,
             "color-picker-panel",
             None,
         ),
@@ -751,12 +701,12 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
 
 #[test]
 fn short_color_popover_scrolls_to_the_final_saved_swatch() {
-    let imports = r#"
-    @fret(1)
+    let imports = r#"@fret(1)
 
-    import "@fret-ui/studio/components/color_picker_popover.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret"
-    "#;
+import "@fret_ui/studio/components/color_picker_popover.fret" as studio
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+"#;
     let mut ui = mount(
         imports,
         r#"studio::ColorPickerPopover(open <=> open)"#,
@@ -830,71 +780,51 @@ fn short_color_popover_scrolls_to_the_final_saved_swatch() {
 
 #[test]
 fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
-    let studio = r#"
-    @fret(1)
+    let studio = r#"@fret(1)
 
-    import "@fret-ui/studio/components/tree_outliner.fret" as studio
-    import "@fret-ui/studio/components/workbench_outliner.fret" as workbench
-    import "@fret-ui/studio/themes/dark.fret"
-    "#;
+import "@fret_ui/studio/components/tree_outliner.fret" as studio
+
+import "@fret_ui/studio/components/workbench_outliner.fret" as workbench
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+"#;
     let minimal = r#"
-    tree_view &outline {
-        key: "outline"
-        aria-label: "Outliner"
-        row-height: 24
-        indentation: 12
-        height: 150px
-        scroll_view &rows {
-            key: "rows"
-            height: 100%
-            flex-direction: "column"
-            host_slot &outline_content @part(content) {
-                key: "outline_content"
-                flex-direction: "column"
-            }
-        }
+tree_view &outline(key: "outline", row_template: "MinimalRow", row_capacity: 16, drag_kind: 7, a11y_label: "Outliner", row_height: 24, indentation: 12, h: 150px) {
+    scroll_view &rows(key: "rows", h: 100%, axis: .y) {
+        host_slot &outline_content(key: "outline_content") as part content
     }
-    "#;
-    for (imports, body, row) in [
+}
+"#;
+    for (imports, body) in [
         (
             studio,
-            r#"studio::TreeOutliner(view_height: 150)"#,
-            "studio::TreeOutlinerRow",
+            r#"studio::TreeOutliner(view_height: 150px, row_capacity: 16, drag_kind: 7)"#,
         ),
         (
             studio,
-            r#"workbench::WorkbenchOutliner(query <=> query) { root { height: 150px } }"#,
-            "workbench::WorkbenchOutlinerRow",
+            r#"workbench::WorkbenchOutliner(query <=> query, h: 150px)"#,
         ),
         (
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            template MinimalRow {
-                state row_key: String = ""
-                state label: String = ""
-                box @part(item) {
-                    height: 24px
-                    box @part(indent) {
-                        host_slot &indent_guides @part(guides) { key: "indent-guides" }
-                    }
-                    box @part(trigger) {
-                        width: 16px
-                        height: 24px
-                    }
-                    text {
-                        value: label
-                    }
-                }
-            }
-            "#,
+export component MinimalRow() {
+    state row_key: String = ""
+    state label: String = ""
+    row(h: 24px) as part item {
+        frame() as part indent {
+            host_slot &indent_guides(key: "indent-guides") as part guides
+        }
+        frame(w: 16px, h: 24px) as part trigger
+        text(label)
+    }
+}
+"#,
             minimal,
-            "MinimalRow",
         ),
     ] {
         let mut ui = mount(imports, body, DataStore::new(), (360.0, 260.0));
         let outline = ui.base.control(node(&ui, "outline")).unwrap();
-        ui.with_mount(|tree, store, base, mount| {
+        ui.with_mount(|tree, store, base, _| {
             let mut root = fret_base::TreeRow::new("root", "Root");
             root.expanded = true;
             let child = |key: String, parent: &str| {
@@ -913,15 +843,6 @@ fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
             ]);
             base.set_tree_view_rows(tree, store, outline, entries)
                 .unwrap();
-            base.set_tree_view_skin(
-                tree,
-                store,
-                mount,
-                outline,
-                fret_base::TreeViewSkin::new(Arc::clone(mount.module()), row, 16)
-                    .with_drag_kind(DragKindId(7)),
-            )
-            .unwrap();
         })
         .unwrap();
         pump(&mut ui);
@@ -1040,96 +961,77 @@ fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
 
 #[test]
 fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
-    let official = r#"
-    @fret(1)
+    let minimal = r#"@fret(1)
 
-    import "@fret-ui/studio/components/devtools.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret"
-    template Main {
-        studio::DevTools()
-    }
-    "#;
-    let minimal = r#"
-    @fret(1)
+action fret_devtools_pick() = "fret.devtools.pick"
 
-    action fret_devtools_pick() = "fret.devtools.pick"
-    template Panel {
-        state view: String = "elements"
-        state elements: Value = null
-        state element_query: String = ""
-        state cascade: Value = null
-        state store_model: Value = null
-        state store_query: String = ""
-        state store_draft: String = ""
-        state events: Value = null
-        state perf: Value = null
-        devtools_panel {
-            flex-direction: "column"
-            button &pick {
-                key: "pick"
-                value: "Pick an element"
-                height: 24px
+struct AccessibilityDetails {
+    role: String
+    label: String? = null
+}
+
+struct ElementDetails {
+    accessibility: AccessibilityDetails? = null
+}
+
+struct Inactive {}
+
+export component Panel() {
+    state view: String = "elements"
+    state elements: ElementDetails? = null
+    state element_query: String = ""
+    state style: Inactive? = null
+    state store_model: Inactive? = null
+    state store_query: String = ""
+    state store_draft: String = ""
+    state events: Inactive? = null
+    state perf: Inactive? = null
+    devtools_panel() {
+        col {
+            button &pick(key: "pick", a11y_label: "Pick an element", w: 140px, h: 24px) {
                 on click => emit fret_devtools_pick()
             }
-            box @part(elements) {
-                flex-direction: "column"
-                host_slot &nodes @part(element-rows) {
-                    key: "nodes"
-                    scroll-axis: "vertical"
-                    width: 180px
-                    height: 64px
+            col as part elements {
+                scroll_view(axis: .y, w: 180px, h: 64px) {
+                    host_slot(w: .fill, h: .fit) as part element_rows
                 }
-                text @part(accessibility-details) {
-                    value: f"Role: {elements.accessibility.role}"
-                }
+                text(elements?.accessibility?.role ?? "") as part accessibility_details
             }
-            box @part(cascade)
-            box @part(store)
-            box @part(events)
-            box @part(perf) {
-                box @part(perf-plot)
+            frame as part style
+            frame as part store
+            frame as part events
+            col as part perf {
+                frame as part perf_plot
             }
         }
     }
-    template Row {
-        state label: String = ""
-        state depth: Int = 0
-        state branch: Bool = false
-        state expanded: Bool = false
-        state selected: Bool = false
-        devtools_element {
-            height: 20px
-            text @part(item) {
-                value: label
-            }
-        }
+}
+
+export component Row() {
+    state label: String = ""
+    state depth: Int = 0
+    state branch: Bool = false
+    state expanded: Bool = false
+    state selected: Bool = false
+    devtools_element(h: 20px) {
+        text(label) as part item
     }
-    "#;
-    for (source, panel, row, pick) in [
-        (
-            official,
-            "studio::DevTools",
-            "studio::DevToolsElement",
-            "devtools_pick",
-        ),
-        (minimal, "Panel", "Row", "pick"),
-    ] {
-        let program = load(source)
+}
+"#;
+    {
+        let program = parse_blueprint(minimal)
+            .unwrap()
             .compile(&tags(ModelInspectorParts::TAG_SPEC))
             .unwrap();
         let analysis = program.analyze();
         assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
         assert!(analysis.warnings.is_empty(), "{:?}", analysis.warnings);
-        let skin = DevToolsSkin::new(program, panel, row, 20.0, 8);
+        let skin = DevToolsSkin::new(program, "Panel", "Row", 20.0, 8);
         let mut ui = mount(
             "",
             r#"
-            host_slot &tools_host {
-                key: "tools_host"
-                width: 380px
-                height: 385px
-            }
-            "#,
+host_slot &tools_host(key: "tools_host", w: 380px, h: 385px)
+"#,
             DataStore::new(),
             (560.0, 540.0),
         );
@@ -1142,7 +1044,7 @@ fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
             .unwrap();
         tools.sync(&mut ui.tree, &mut ui.store, &mut []).unwrap();
         pump(&mut ui);
-        let button = ui.tree.find_by_key(tools.root().unwrap(), pick).unwrap();
+        let button = ui.tree.find_by_key(tools.root().unwrap(), "pick").unwrap();
         click(&mut ui, button);
         let output = ui.take_output();
         assert!(output.actions.iter().any(|action| {
@@ -1189,16 +1091,20 @@ fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
 
 #[test]
 fn devtools_commands_are_outside_the_five_tab_tablist() {
-    let ui = mount(
+    let mut ui = mount(
         r#"
-        @fret(1)
-
-        import "@fret-ui/studio/components/devtools.fret" as studio
-        import "@fret-ui/studio/themes/dark.fret"
-        "#,
-        "studio::DevTools",
+import { DevTools } from "@fret_ui/studio/components/devtools.fret"
+action pick() = "fret.devtools.pick"
+"#,
+        "DevTools() { on pick => emit pick() }",
         DataStore::new(),
         (560.0, 400.0),
+    );
+    let pick = labelled(&ui, "Pick an element");
+    click(&mut ui, pick);
+    assert_eq!(
+        triggers(&mut ui),
+        [("fret.devtools.pick".into(), None, SeatId::PRIMARY)]
     );
     let a11y = A11y::new(&ui);
     let tablist = a11y.node(node(&ui, "devtools_tabs"));
@@ -1224,75 +1130,60 @@ fn devtools_commands_are_outside_the_five_tab_tablist() {
 fn hud_pointer_and_gamepad_agree_without_stealing_the_other_seat() {
     for (official, minimal, target, action, payload) in [
         (
-            r#"hud::Hotbar(slots: options, current: "first") { on activate(id) => emit activate(id) }"#,
+            r#"hud::Hotbar(slots: options, current: "first") {
+    on activate(id) => emit activate(id)
+}"#,
             r#"
-            box {
-                role: "group"
-                button {
-                    value: "First"
-                    width: 64px
-                    height: 40px
-                    selected: true
-                    on click => emit activate("first")
-                }
-            }
-            "#,
+frame(role: .group) {
+    button(a11y_label: "First", w: 64px, h: 40px, selected: true) {
+        on click => emit activate("first")
+    }
+}
+"#,
             "First",
             "activate",
             Some("first"),
         ),
         (
-            r#"hud::DialogBox(speaker: "Guide", line: "Keep going.", choices: options) { on choose(id) => emit choose(id) }"#,
+            r#"hud::DialogBox(speaker: "Guide", line: "Keep going.", choices: options) {
+    on choose(id) => emit choose(id)
+}"#,
             r#"
-            box {
-                role: "group"
-                button {
-                    value: "First"
-                    width: 64px
-                    height: 40px
-                    on click => emit choose("first")
-                }
-            }
-            "#,
+frame(role: .group) {
+    button(a11y_label: "First", w: 64px, h: 40px) {
+        on click => emit choose("first")
+    }
+}
+"#,
             "First",
             "choose",
             Some("first"),
         ),
         (
-            r#"hud::QuestTracker(quests: options, show_track: true) { on track(id) => emit track(id) }"#,
+            r#"hud::QuestTracker(quests: options, show_track: true) {
+    on track(id) => emit track(id)
+}"#,
             r#"
-            box {
-                role: "group"
-                button {
-                    value: "Track: First"
-                    width: 100px
-                    height: 40px
-                    on click => emit track("first")
-                }
-            }
-            "#,
+frame(role: .group) {
+    button(a11y_label: "Track: First", w: 100px, h: 40px) {
+        on click => emit track("first")
+    }
+}
+"#,
             "Track: First",
             "track",
             Some("first"),
         ),
         (
-            r#"hud::RadialWheel(items: options) { on select(id) => emit aim(id) }"#,
+            r#"hud::RadialWheel(items: options) {
+    on select(id) => emit aim(id)
+}"#,
             r#"
-            radial_menu &wheel {
-                key: "wheel"
-                aria-label: "Action wheel"
-                width: 264px
-                height: 264px
-                value: null
-                on change(value) => emit aim(value)
-                box @part(item) {
-                    aria-label: "First"
-                    item-key: "first"
-                    width: 64px
-                    height: 40px
-                }
-            }
-            "#,
+radial_menu &wheel(key: "wheel", a11y_label: "Action wheel", w: 264px, h: 264px, value: null) {
+    on change(value) => emit aim(value)
+    frame(a11y_label: "First", item_key: "first", w: 64px, h: 40px) as part item
+}
+"#,
             "Action wheel",
             "aim",
             Some("first"),
@@ -1417,13 +1308,16 @@ fn radial_confirm(ui: &mut FretTester, wheel: NodeId, seat: SeatId, direction: [
 
 #[test]
 fn radial_pointer_uses_deadzone_and_angle_even_over_labels() {
+    let imports = format!("{HUD_IMPORTS}\nextern readonly selection: String");
     let mut ui = mount(
-        HUD_IMPORTS,
-        r#"hud::RadialWheel(items: options, value: selection, size: 180, deadzone: 22) { on select(id) => emit choose(id) }"#,
+        &imports,
+        r#"hud::RadialWheel(items: options, value: selection, size: 180, deadzone: 22) {
+    on select(id) => emit choose_radial(id)
+}"#,
         store([("options", radial_options()), ("selection", "west".into())]),
         (360.0, 270.0),
     );
-    let wheel = node(&ui, "wheel");
+    let wheel = part(&ui, "wheel");
     let east = labelled(&ui, "East");
     let [center_x, center_y] = point(&ui, wheel);
     let east_bounds = ui.tree.visual_bounds(east).unwrap();
@@ -1436,19 +1330,21 @@ fn radial_pointer_uses_deadzone_and_angle_even_over_labels() {
     radial_click(&mut ui, wheel, [37.0, 38.0]);
     assert_eq!(
         triggers(&mut ui),
-        [("choose".into(), Some("south".into()), SeatId::PRIMARY)]
+        [("choose_radial".into(), Some("south".into()), SeatId::PRIMARY)]
     );
     let mut ui = mount(
-        HUD_IMPORTS,
-        r#"hud::RadialWheel(items: options, value: selection, size: 180, deadzone: 22) { on select(id) => emit choose(id) }"#,
+        &imports,
+        r#"hud::RadialWheel(items: options, value: selection, size: 180, deadzone: 22) {
+    on select(id) => emit choose_radial(id)
+}"#,
         store([("options", radial_options()), ("selection", "west".into())]),
         (360.0, 270.0),
     );
-    let wheel = node(&ui, "wheel");
+    let wheel = part(&ui, "wheel");
     radial_confirm(&mut ui, wheel, SeatId::PRIMARY, [0.37, 0.38]);
     assert_eq!(
         triggers(&mut ui),
-        [("choose".into(), Some("south".into()), SeatId::PRIMARY)]
+        [("choose_radial".into(), Some("south".into()), SeatId::PRIMARY)]
     );
 }
 
@@ -1458,18 +1354,19 @@ fn two_radial_instances_in_one_mount_confirm_while_the_first_receipt_is_pending(
     let mut ui = mount(
         &imports,
         r#"
-        box {
-            gap: 16px
-            box &player_zero {
-                key: "player_zero"
-                hud::RadialWheel(items: options, value: seat0, size: 180) { on select(id) => emit choose(id) }
-            }
-            box &player_one {
-                key: "player_one"
-                hud::RadialWheel(items: options, value: seat1, size: 180) { on select(id) => emit choose(id) }
-            }
+row(gap: 16px) {
+    frame &player_zero(key: "player_zero") {
+        hud::RadialWheel(items: options, value: seat0, size: 180) {
+            on select(id) => emit choose_radial(id)
         }
-        "#,
+    }
+    frame &player_one(key: "player_one") {
+        hud::RadialWheel(items: options, value: seat1, size: 180) {
+            on select(id) => emit choose_radial(id)
+        }
+    }
+}
+"#,
         store([
             ("options", radial_options()),
             ("seat0", "east".into()),
@@ -1477,8 +1374,18 @@ fn two_radial_instances_in_one_mount_confirm_while_the_first_receipt_is_pending(
         ]),
         (480.0, 270.0),
     );
-    let wheels = ["player_zero", "player_one"]
-        .map(|key| ui.tree.find_by_key(node(&ui, key), "wheel").unwrap());
+    let wheels = ["player_zero", "player_one"].map(|key| {
+        let player = node(&ui, key);
+        let mount = ui.mounted().unwrap();
+        mount
+            .live_nodes()
+            .find(|&node| {
+                mount.part(node) == Some("wheel")
+                    && std::iter::successors(ui.tree.parent(node), |&id| ui.tree.parent(id))
+                        .any(|id| id == player)
+            })
+            .expect("player's wheel")
+    });
     let paths = ["seat0", "seat1"].map(|name| ui.store.path(name));
     let capture = |ui: &mut FretTester, seat, wheel, selection| {
         let [write] = ui.take_output().actions.try_into().unwrap();
@@ -1518,19 +1425,8 @@ fn two_radial_instances_in_one_mount_confirm_while_the_first_receipt_is_pending(
 
 #[test]
 fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
-    const CUE: &str = "@fret-ui/app/cues/menu-select";
+    const CUE: &str = "src/menu_select.cue";
     let imports = format!("{HUD_IMPORTS}\nextern selection: String");
-    let profile = format!(
-        r#"
-        @fret(1)
-        export style (.hud-cue-click) {{
-            @cue(click, "{CUE}", haptic: "light")
-        }}
-        export style (.hud-cue-radial) {{
-            @cue(value-change, "{CUE}", haptic: "light")
-        }}
-        "#
-    );
     for (call, event, label) in [
         ("hud::Hotbar(slots: options", "activate", "East"),
         ("hud::DialogBox(choices: options", "choose", "East"),
@@ -1548,23 +1444,26 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
         for configured in [false, true] {
             for gamepad in [false, true] {
                 let radial = label == "Action wheel";
-                let config = match (configured, radial) {
-                    (true, true) => ", cue: \"hud-cue-radial\"",
-                    (true, false) => ", cue: \"hud-cue-click\"",
-                    _ => "",
+                let config = if configured {
+                    r#", feedback: { asset: "menu_select.cue", haptic: "light" }"#
+                } else {
+                    ""
                 };
                 let mut ui = mount_with_cues(
                     &imports,
-                    &format!("{call}{config}) {{ on {event}(id) => emit choose(id) }}"),
+                    &format!(
+                        "{call}{config}) {{ on {event}(id) => emit {action}(id) }}",
+                        action = if radial { "choose_radial" } else { "choose" }
+                    ),
                     store([
                         ("options", rows([item("east", "East")])),
                         ("selection", "old".into()),
                     ]),
                     (400.0, 420.0),
-                    configured.then_some(profile.as_bytes()),
+                    configured.then_some(CUE),
                 );
                 let target = if radial {
-                    node(&ui, "wheel")
+                    part(&ui, "wheel")
                 } else {
                     labelled(&ui, label)
                 };
@@ -1606,7 +1505,7 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
                     let [cue] = output.cues.as_slice() else {
                         panic!("{label} gamepad={gamepad}: {:?}", output.cues);
                     };
-                    assert_eq!(cue.cue.0, CUE);
+                    assert!(cue.cue.0.ends_with(CUE), "{}", cue.cue.0);
                     assert_eq!(cue.haptic, fret_core::input::HapticKind::Light);
                     assert_eq!(cue.seat, seat);
                     assert_eq!(
@@ -1627,10 +1526,10 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
 
 const APP_IMPORTS: &str = r#"
 
-import "@fret-ui/app/components/file_dropzone.fret"
-import "@fret-ui/app/components/stepper.fret"
-import "@fret-ui/app/components/carousel.fret"
-import "@fret-ui/app/themes/light.fret"
+import "@fret_ui/app/components/file_dropzone.fret"
+import "@fret_ui/app/components/stepper.fret"
+import "@fret_ui/app/components/carousel.fret"
+import "@fret_ui/app/themes/light.fret"
 "#;
 
 fn active_carousel_slide(ui: &FretTester) -> NodeId {
@@ -1647,89 +1546,64 @@ fn active_carousel_slide(ui: &FretTester) -> NodeId {
 #[test]
 fn app_requests_remain_host_owned_and_carousel_is_bounded() {
     let official = r#"
-    FileDropzone(show_browse: true) { on browse => emit browse() }
-    Stepper(steps: items, current: current) { on request_step(id) => emit request_step(id) }
-    Carousel(slides: slides, page <=> page)
-    "#;
+FileDropzone(show_browse: true) {
+    on browse => emit browse()
+}
+Stepper(steps: items, current: current) {
+    on request_step(id) => emit request_step(id)
+}
+Carousel(slides: slides, page <=> page)
+"#;
     let minimal = r##"
-    box &file_dropzone {
-        key: "file_dropzone"
-        drop-kinds: "external-files"
-        role: "group"
-        aria-label: "Drop files here"
-        height: 50px
-        button &browse_files {
-            key: "browse_files"
-            value: "Browse files"
-            on click => emit browse()
-            width: 100px
-            height: 28px
-        }
+frame &file_dropzone(
+    key: "file_dropzone",
+    drop_kinds: "external-files",
+    role: .group,
+    a11y_label: "Drop files here",
+    h: 50px,
+) {
+    button &browse_files(key: "browse_files", a11y_label: "Browse files", w: 100px, h: 28px) {
+        on click => emit browse()
     }
-    box &stepper {
-        key: "stepper"
-        role: "navigation"
-        aria-label: "Steps"
-        for step in (items) key (step.id) {
-            button &step {
-                aria-label: step.label
-                height: 28px
-                on click => emit request_step(step.id)
-                disabled: step.disabled == true
-                selected: step.id == current
-                aria-current: step.id == current ? "step" : "false"
-                described-by: step.completed == true ? "#done" : null
-                text {
-                    value: step.label
+}
+frame &stepper(key: "stepper", role: .navigation, a11y_label: "Steps") {
+    for step in (items) key (step.id) {
+            button &step(
+            a11y_label: step.label,
+            h: 28px,
+            disabled: step.disabled == true,
+            selected: step.id == current,
+            aria_current: step.id == current ? "step" : "false",
+            described_by: step.completed == true ? "#done" : null,
+        ) {
+            on click => emit request_step(step.id)
+            text(step.label)
+            if (step.completed == true) {
+                    text &done("Completed")
                 }
-                if (step.completed == true) {
-                    text &done {
-                        value: "Completed"
-                    }
-                }
-            }
         }
-    }
-    box {
-        role: "group"
-        aria-label: "Carousel"
-        flex-direction: "column"
-        for slide, index in (items) key (slide.id) {
+        }
+}
+col(role: .group, a11y_label: "Carousel") {
+    for slide, index in (items) key (slide.id) {
             if (index + 1 == page) {
-                box &slide {
-                    key: "slide"
-                    role: "group"
-                    aria-label: slide.label
-                    text {
-                        value: slide.label
-                    }
-                }
+                frame &slide(key: "slide", role: .group, a11y_label: slide.label) {
+                text(slide.label)
             }
-        }
-        text &pagination_page {
-            key: "pagination_page"
-            value: f"{page} / 3"
-            role: "status"
-            aria-live: "polite"
-        }
-        button &pagination_previous {
-            value: "Previous slide"
-            disabled: page == 1
-            height: 28px
-            on click => {
+            }        }
+    text &pagination_page(f"{page} / 3", key: "pagination_page", role: .status, aria_live: "polite")
+    button &pagination_previous(a11y_label: "Previous slide", disabled: page == 1, h: 28px) {
+        on click => {
                 set page = page - 1
             }
-        }
-        button &pagination_next {
-            value: "Next slide"
-            disabled: page == 3
-            height: 28px
-            on click => {
+    }
+    button &pagination_next(a11y_label: "Next slide", disabled: page == 3, h: 28px) {
+        on click => {
                 set page = page + 1
             }
-        }
     }
-    "##;
+}
+"##;
     for (imports, body) in [(APP_IMPORTS, official), ("", minimal)] {
         let items = rows([
             record(&[
@@ -1891,13 +1765,13 @@ fn drag_only_dropzone_has_no_browse_button_and_still_accepts_files() {
 }
 
 #[test]
-fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page() {
+fn carousel_clamps_async_shrinks_without_rewriting_the_page() {
     let mut ui = mount(
         APP_IMPORTS,
         r#"Carousel(slides: slides, page <=> carousel_page)"#,
         store([
             ("slides", radial_options()),
-            ("carousel_page", UiValue::Null),
+            ("carousel_page", 1.into()),
         ]),
         (360.0, 220.0),
     );
@@ -1913,7 +1787,7 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
             Some(label)
         );
         assert_eq!(
-            ui.tree.kind(node(ui, "pagination_page")),
+            ui.tree.kind(part(ui, "status")),
             Some(&fret_core::NodeKind::Text(status.into()))
         );
     };
@@ -1957,7 +1831,7 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
         }
     ));
     pump(&mut ui);
-    assert_eq!(ui.store.get(page), Some(&UiValue::Null));
+    assert_eq!(ui.store.get(page), Some(&UiValue::I64(1)));
     assert_page(&ui, "South", "2 / 4");
     for (slide, occupant) in all_slides {
         assert_eq!(ui.tree.occupant_id(slide), Some(occupant));
@@ -1975,68 +1849,37 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
 
 #[test]
 fn two_submenu_levels_route_keyboard_and_restore_focus() {
-    let imports = r#"
-    @fret(1)
+    let imports = r#"@fret(1)
 
-    import "@fret-ui/app/components/menu.fret"
-    import "@fret-ui/app/themes/light.fret"
-    "#;
-    let official =
-        r#"Menu(trigger_label: "Commands", items: items) { on select(id) => emit choose(id) }"#;
+import "@fret_ui/app/components/menu.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+"#;
+    let official = r#"Menu(trigger_label: "Commands", items: items) {
+    on select(id) => emit choose(id)
+}"#;
     let minimal = r#"
-    menu {
-        button @part(trigger) {
-            value: "Commands"
-            width: 94px
-            height: 32px
-        }
-        box @part(content) {
-            width: 162px
-            flex-direction: "column"
-            aria-label: "Commands"
-            menu @part(entry) {
-                box @part(trigger) {
-                    aria-label: "More"
-                    width: 162px
-                    height: 28px
-                }
-                box @part(content) {
-                    width: 155px
-                    flex-direction: "column"
-                    aria-label: "More"
-                    menu @part(entry) {
-                        box @part(trigger) {
-                            aria-label: "Tools"
-                            width: 155px
-                            height: 28px
-                        }
-                        box @part(content) {
-                            width: 140px
-                            flex-direction: "column"
-                            aria-label: "Tools"
-                            menu_item @part(entry) {
-                                aria-label: "Blocked"
-                                width: 140px
-                                height: 28px
-                                disabled: true
-                            }
-                            menu_item_checkbox @part(entry) {
-                                aria-label: "Snap"
-                                width: 140px
-                                height: 28px
-                                on click => emit choose("snap")
-                                box @part(indicator) {
-                                    width: 12px
-                                    height: 12px
-                                }
-                            }
+menu() {
+    button(a11y_label: "Commands", w: 94px, h: 32px) as part trigger
+    col(w: 162px, a11y_label: "Commands") as part content {
+        menu() as part entry {
+            frame(a11y_label: "More", w: 162px, h: 28px) as part trigger
+            col(w: 155px, a11y_label: "More") as part content {
+                menu() as part entry {
+                    frame(a11y_label: "Tools", w: 155px, h: 28px) as part trigger
+                    col(w: 140px, a11y_label: "Tools") as part content {
+                        menu_item(a11y_label: "Blocked", w: 140px, h: 28px, disabled: true) as part entry
+                        menu_item_checkbox(a11y_label: "Snap", w: 140px, h: 28px) as part entry {
+                            on click => emit choose("snap")
+                            frame(w: 12px, h: 12px) as part indicator
                         }
                     }
                 }
             }
         }
     }
-    "#;
+}
+"#;
     let branch = |id: &str, label: &str, items: UiValue| {
         record(&[("id", id.into()), ("label", label.into()), ("items", items)])
     };
@@ -2064,9 +1907,7 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
     for (imports, body) in [(imports, official), ("", minimal)] {
         let near_edge = format!(
             r#"
-        box {{
-            width: 430px
-            padding-start: 235px
+        col(w: 430px, pad_start: 235px) {{
             {body}
         }}
         "#
@@ -2164,12 +2005,12 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
 
 #[test]
 fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() {
-    let imports = r#"
-    @fret(1)
+    let imports = r#"@fret(1)
 
-    import "@fret-ui/app/components/menu.fret"
-    import "@fret-ui/app/themes/light.fret"
-    "#;
+import "@fret_ui/app/components/menu.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+"#;
     let branch = |id: &str, label: &str, items: UiValue| {
         record(&[("id", id.into()), ("label", label.into()), ("items", items)])
     };
@@ -2192,7 +2033,9 @@ fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() 
     )]);
     let mut ui = mount(
         imports,
-        r#"Menu(trigger_label: "Commands", items: items) { on select(id) => emit choose(id) }"#,
+        r#"Menu(trigger_label: "Commands", items: items) {
+    on select(id) => emit choose(id)
+}"#,
         store([("items", items)]),
         (700.0, 210.0),
     );
@@ -2292,13 +2135,13 @@ impl TransactionSink<DocumentEdit> for RejectBlendEdit {
 fn official_inspector_enum_paints_selection_separately_from_navigation_and_host_writeback() {
     let mut ui = mount(
         r#"
-        import "@fret-ui/studio/components/workbench_inspector.fret"
-        import "@fret-ui/studio/themes/dark.fret"
+        import "@fret_ui/studio/components/workbench_inspector.fret"
+        import "@fret_ui/studio/themes/dark.fret"
         action edit(InspectorEditRequest)
         "#,
-        r#"PropertyInspector(model: { document: 1u64, targets: [0u64] }, edit_request: edit) {
-            root { width: 370px; height: 390px; flex-shrink: 0 }
-        }"#,
+        r#"
+PropertyInspector(model: { document: 1u64, targets: [0u64] }, edit_request: edit, w: 370px, h: 390px)
+"#,
         DataStore::new(),
         (390.0, 480.0),
     );
@@ -2447,70 +2290,53 @@ fn official_inspector_enum_paints_selection_separately_from_navigation_and_host_
 
 #[test]
 fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
-    let minimal_inspector = r##"
-    @fret(1)
+    let minimal_inspector = r##"@fret(1)
 
-    template MinimalInspector {
-        state query: String = ""
-        state rows: Value = null
-        reflection_inspector &property_inspector {
-            key: "property-inspector"
-            flex-direction: "column"
-            text_input &filter @part(filter) {
-                value <=> query
-                aria-label: "Filter"
-                height: 30px
-            }
-            box @part(sections) {
-                flex-direction: "column"
-                for row in (rows) key (row.id) {
-                    if (row.kind == "enum") @key("field") {
-                        col &property {
-                          key: "property"
-                          select &select {
-                            key: "select"
-                            value <=> row.value
-                            button &select_trigger @part(trigger) {
-                                key: "select_trigger"
-                                width: 140px
-                                height: 32px
-                                aria-label: row.label
-                                disabled: row.read_only
-                                described-by: "#reason"
-                                text &select_placeholder {
-                                    key: "select_placeholder"
-                                    value: row.value ?? "Mixed"
+extern inspector_rows: List<InspectorFieldRow>
+
+export component MinimalInspector() {
+    state query: String = ""
+    reflection_inspector &property_inspector(key: "property-inspector", rows: inspector_rows) {
+        col {
+            text_input &filter(value <=> query, a11y_label: "Filter", h: 30px) as part filter
+            col as part sections {
+                for row, index in inspector_rows key row.id {
+                    if row.kind == "enum" {
+                        col &property(key: "property") {
+                            select &select(key: "select", value <=> inspector_rows[index].value) {
+                                button &select_trigger(
+                                    key: "select_trigger",
+                                    w: 140px,
+                                    h: 32px,
+                                    a11y_label: row.label,
+                                    disabled: row.read_only ?? false,
+                                    described_by: "#reason",
+                                ) as part trigger {
+                                    text(row.value ?? "Mixed", key: "select_placeholder")
                                 }
-                            }
-                            box @part(content) {
-                                width: 140px
-                                flex-direction: "column"
-                                for option in (row.options) key (option.self) {
-                                    box @part(option) {
-                                        item-key: option
-                                        aria-label: option
-                                        height: 26px
+                                col(w: 140px) as part content {
+                                    for option in (row.options ?? []) key option {
+                                        frame(item_key: option, a11y_label: option, h: 26px) as part option
                                     }
                                 }
                             }
-                        }
-                          text &reason {
-                              key: "reason"
-                              value: row.read_only_reason
-                          }
+                            text &reason(row.read_only_reason ?? "", key: "reason")
                         }
                     }
                 }
             }
         }
     }
-    "##;
-    let mut ui = mount(
-        minimal_inspector,
-        "MinimalInspector()",
-        DataStore::new(),
+}
+
+"##;
+    let mut ui = FretTester::mount(
+        parse_blueprint(minimal_inspector).unwrap(),
+        "MinimalInspector",
         (390.0, 480.0),
-    );
+        &tags(InspectorParts::TAG_SPEC),
+    )
+    .unwrap();
     let mut controller = InspectorController::default();
     let mut targets = EnumTargets::blend_modes(vec!["Opaque".into(), "Additive".into()]);
     controller.set_selection(DocumentId(1), [TargetId(0), TargetId(1)]);
@@ -2664,13 +2490,13 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
 fn official_inspector_enum_popup_keeps_the_tail_option_visible_and_clickable() {
     let mut ui = mount(
         r#"
-        import "@fret-ui/studio/components/workbench_inspector.fret"
-        import "@fret-ui/studio/themes/dark.fret"
+        import "@fret_ui/studio/components/workbench_inspector.fret"
+        import "@fret_ui/studio/themes/dark.fret"
         action edit(InspectorEditRequest)
         "#,
-        r#"PropertyInspector(model: { document: 1u64, targets: [0u64, 1u64] }, edit_request: edit) {
-            root { width: 370px; height: 390px; flex-shrink: 0 }
-        }"#,
+        r#"
+PropertyInspector(model: { document: 1u64, targets: [0u64, 1u64] }, edit_request: edit, w: 370px, h: 390px)
+"#,
         DataStore::new(),
         (390.0, 480.0),
     );
@@ -2913,11 +2739,11 @@ fn open_workbench_color_picker_locks_all_editors_when_props_change() {
     use fret_core::behaviors::Interaction;
 
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/workbench_color_picker.fret"
-        import "@fret-ui/studio/themes/dark.fret"
+        r#"import "@fret_ui/studio/components/workbench_color_picker.fret"
+        import "@fret_ui/studio/themes/dark.fret"
         extern readonly locked: Bool
         extern readonly disabled: Bool"#,
-        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", material: null, read_only: locked, disabled: disabled)"#,
+        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", read_only: locked, disabled: disabled)"#,
         store([("locked", false.into()), ("disabled", false.into())]),
         (540.0, 620.0),
     );
@@ -3021,15 +2847,7 @@ fn open_workbench_color_picker_locks_all_editors_when_props_change() {
 
 #[test]
 fn builtin_provider_loads_hud_index_directly() {
-    let mut builtin = BuiltinAssetProvider::new();
-    let uri = builtin
-        .package_roots()
-        .resolve("@fret-ui/hud/index.fret")
-        .unwrap();
-    let blueprint = match load_blueprint(&mut builtin, &uri).unwrap() {
-        LoadOutcome::Ready(blueprint) => blueprint,
-        LoadOutcome::Pending { uris, .. } => panic!("unexpected pending HUD assets: {uris:?}"),
-    };
+    let blueprint = crate::package_fixtures::load("@fret_ui/hud_recipes/src/index.fret");
     let manifest = blueprint
         .extract_manifest_with_tags(&tags(ModelInspectorParts::TAG_SPEC))
         .unwrap();
@@ -3062,9 +2880,9 @@ fn mounted_hdr_picker_routes_per_target_channels_and_retires_stale_gestures() {
     inspector.set_selection(DocumentId(1), [TargetId(0), TargetId(1)]);
     inspector.refresh(&targets);
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/workbench_color_picker.fret"
-        import "@fret-ui/studio/themes/dark.fret""#,
-        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", material: null, mixed: true)"#,
+        r#"import "@fret_ui/studio/components/workbench_color_picker.fret"
+        import "@fret_ui/studio/themes/dark.fret""#,
+        r#"WorkbenchColorPicker(color: #6dc9e0, label: "Tint", mixed: true)"#,
         DataStore::new(),
         (540.0, 620.0),
     );

@@ -1,3 +1,0 @@
-@fret(1)
-
-export import "@fret-ui/stories/studio/workspace.fret"

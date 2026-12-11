@@ -1,0 +1,105 @@
+// fret-story {"schema": 1, "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow", "DataTable"], "viewport": [720, 820]}
+@fret(1)
+@story("studio.editors")
+
+import "@fret_ui/studio" as studio
+
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
+
+const scene: List<studio::OutlinerItem> = [
+    { id: 1u64, label: "Scene", branch: true, expanded: true },
+    { id: 2u64, label: "HeroMesh", indent: 12dp },
+]
+
+export component Story() {
+    state picker_open: Bool = false
+    state color_open: Bool = false
+    state picker_hex: String = ""
+    state tint_hex: String = "#789E42"
+    state query: String = ""
+    state scale_linked: Bool = true
+    state scale: studio::Vec3 = { x: 1.0, y: 1.0, z: 1.0 }
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 16dp,
+        gap: 10dp,
+        bg: $studio::StudioTokens.surface.frame,
+    ) {
+        studio::AssetPickerPopover(open <=> picker_open, query <=> query, empty: true) {
+            on open => set picker_open = true
+            on dismiss => set picker_open = false
+            fill trigger {
+                text("Find an asset", selectable: false)
+            }
+        }
+        studio::AssetPickerRow()
+        studio::ColorPickerPopover(open <=> color_open, hex <=> picker_hex)
+        studio::ColorPickerPalette(
+            picker_view: { hue: 0.25, saturation: 0.5, tone: 0.8 },
+            swatches: {
+                saved: [
+                    { id: 3u64, label: "Fern", color: #789e42, display: #789e42 },
+                    { id: 4u64, label: "Iris", color: #4859a1, display: #4859a1 },
+                ],
+            },
+        )
+        studio::WorkbenchColorPicker(
+            color: #789e42,
+            label: "Tint",
+            hex <=> tint_hex,
+            read_only: true,
+        )
+        studio::PropertyGroup(label: "Transform") {
+            studio::Vec3Row(
+                label: "Scale",
+                value <=> scale,
+                step: 0.05,
+                proportional <=> scale_linked,
+                show_link: true,
+                keyframe_state: .Animated,
+                can_keyframe: true,
+            )
+            studio::PropertyRow(label: "Base Color", keyframe_state: .Driven) {
+                fill control(_, _, _, _) {
+                    studio::ColorField(
+                        label: "Base Color",
+                        swatch: $studio::StudioTokens.accent.primary,
+                        caption: "Warm ivory",
+                        hdr: true,
+                        exposure: "+1.50 EV",
+                    )
+                }
+            }
+        }
+        studio::PropertyGroup(label: "Material")
+        studio::PropertyInspector()
+        studio::PreviewInspector()
+        studio::PreviewAssetRow()
+        studio::WorkbenchOutliner(items: scene, query <=> query)
+        SceneRows()
+        studio::DataTable(
+            label: "Scene stats",
+            viewport_height: 28dp,
+            columns: [{ id: 7u64, label: "Object" }, { id: 8u64, label: "Tris" }],
+            rows: [
+                {
+                    id: 2u64,
+                    cells: [{ id: 7u64, label: "HeroMesh" }, { id: 8u64, label: "42,180" }],
+                },
+            ],
+        )
+    }
+}
+
+component SceneRows() wraps headless::TreeView {
+    col(w: 100%, gap: 2dp, a11y_label: "Scene row examples") {
+        studio::OutlinerRow(row_key: 1u64, label: "Scene") as part item = item
+        studio::TreeOutlinerRow(item: { id: 5u64, label: "Object" }) as part item = item
+        studio::WorkbenchOutlinerRow(item: { id: 6u64, label: "Object" }) as part item = item
+    }
+}

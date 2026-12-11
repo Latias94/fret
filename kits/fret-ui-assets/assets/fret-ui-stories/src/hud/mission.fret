@@ -1,0 +1,59 @@
+// fret-story {"schema": 1, "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel", "HoldAction", "InventoryTransfer", "KeybindCapture", "TypewriterDialog"], "viewport": [720, 920]}
+@fret(1)
+@story("hud.mission")
+
+import "@fret_ui/hud_recipes" as hud
+
+const loadout: List<hud::HotbarSlot> = [
+    { id: 1u64, label: "Scanner" },
+    { id: 2u64, label: "Beacon" },
+]
+
+const wheel_items: List<hud::RadialItem> = [
+    { id: "scanner", label: "Scanner" },
+    { id: "beacon", label: "Beacon" },
+]
+
+const transfer_slots: List<hud::TransferSlotItem> = [
+    { id: 3u64, label: "Medkit" },
+    { id: 4u64, label: "Empty" },
+]
+
+const replies: List<hud::DialogChoice> = [{ id: 5u64, label: "Ready" }, { id: 6u64, label: "Wait" }]
+
+action activate(RowKey) = "mission.activate"
+
+action confirm_hold() = "mission.confirm_hold"
+
+action rebind_key(String) = "mission.rebind_key"
+
+export component Story() {
+    col(w: 100%, h: clamp(100vh, .fit, .unbounded), pad: 24dp, gap: 16dp, bg: #131c2b) {
+        hud::Hotbar(slots: loadout, current: 1u64) {
+            on activate(key) => emit activate(key)
+        }
+        hud::DialogBox(speaker: "Scout", line: "Meet at the relay station.", choices: replies) {
+            on choose(key) => emit activate(key)
+        }
+        hud::TypewriterDialog(speaker: "Command", line: "Signal lock acquired.")
+        hud::QuestTracker(
+            quests: [
+                {
+                    id: 7u64,
+                    label: "Reach the relay",
+                    objectives: [{ id: 8u64, label: "Follow the service road", progress: 0.5 }],
+                },
+            ],
+        )
+        hud::RadialWheel(items: wheel_items) {
+            on select(key) => emit activate(key == "scanner" ? 1u64 : 2u64)
+        }
+        hud::HoldAction(label: "Hold to Extract") {
+            on press => emit confirm_hold()
+        }
+        hud::InventoryTransfer(slots: transfer_slots, label: "Field Pack")
+        hud::KeybindCapture(action_label: "Interact", binding: "Key(E)") {
+            on change(next) => emit rebind_key(next)
+        }
+    }
+}

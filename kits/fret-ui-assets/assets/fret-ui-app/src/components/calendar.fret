@@ -1,0 +1,244 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { AppControl, FocusSkin } from "./button.fret"
+
+// Records projected by fret-datetime into the skin.
+export struct CalendarDay {
+    date: String
+    column: Int
+    day: String
+    label: String
+    in_current_month: Bool = true
+    is_today: Bool = false
+    is_disabled: Bool = false
+    is_selected: Bool = false
+    is_range_start: Bool = false
+    is_range_end: Bool = false
+    is_in_range: Bool = false
+    is_in_preview_range: Bool = false
+    is_focused: Bool = false
+}
+
+export struct CalendarWeek {
+    key: String,
+    cells: List<CalendarDay>
+}
+
+export struct CalendarWeekday {
+    short: String,
+    full: String
+}
+
+export struct CalendarView {
+    month: String,
+    label: String,
+    weekdays: List<CalendarWeekday>,
+    rows: List<CalendarWeek>
+}
+
+skin CalendarDaySkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
+    pad: 2px
+    radius: $AppTokens.radius.xs
+    color: $AppTokens.text.primary
+    when .hover && !.selected && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+    when .selected { bg: $AppTokens.accent.selection; color: $AppTokens.text.on_selection }
+    when .disabled { color: $AppTokens.text.disabled }
+}
+
+skin CalendarNavSkin(high_contrast: Bool) {
+    ...AppControl
+    when .disabled {
+        opacity: high_contrast ? 1.0 : 0.6
+        border_width: high_contrast ? 1px : 0px
+        border_color: $AppTokens.border.default
+        border_style: .dashed
+        cursor: .auto
+    }
+}
+
+export component Calendar(
+    view: CalendarView,
+    embedded: Bool = false,
+    previous_year_label: String = "Previous year",
+    previous_month_label: String = "Previous month",
+    next_month_label: String = "Next month",
+    next_year_label: String = "Next year",
+    drill_up_label: String = "Choose month or year",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::Calendar {
+    col(
+        w: clamp(0dp, 100%, 352px),
+        gap: $AppTokens.space.sm,
+        pad: embedded ? 0px : $AppTokens.space.sm,
+        ...root,
+        a11y_label: view.label,
+    ) as export part root: Skin<Paint, Typography> {
+        row(gap: $AppTokens.space.xs) as export part presets: Skin<Paint> {
+            slot presets
+        }
+        CalendarBody(
+            view: view,
+            previous_year_label: previous_year_label,
+            previous_month_label: previous_month_label,
+            next_month_label: next_month_label,
+            next_year_label: next_year_label,
+            drill_up_label: drill_up_label,
+        ) {
+            export part grid = grid
+            export part week = week
+            export part day = day
+            export part previous_year = previous_year
+            export part previous_month = previous_month
+            export part next_year = next_year
+            export part next_month = next_month
+            export part drill_up = drill_up
+        }
+        row(gap: $AppTokens.space.xs) as export part footer: Skin<Paint> {
+            slot footer
+        }
+    }
+}
+
+export component CalendarBody(
+    view: CalendarView,
+    previous_year_label: String = "Previous year",
+    previous_month_label: String = "Previous month",
+    next_month_label: String = "Next month",
+    next_year_label: String = "Next year",
+    drill_up_label: String = "Choose month or year",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    // Period rows published by CalendarState use its view key as their prefix.
+    let first_row = len(view.rows) > 0 ? view.rows[0].key : ""
+    let months = first_row == "month|0"
+    let years = first_row == "year|0"
+    let high_contrast = $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
+    col(w: 100%, gap: $AppTokens.space.xs, ...root) {
+        row(w: 100%, gap: $AppTokens.space.xs, align_y: .center) {
+            row(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: previous_year_label,
+            ) as export part previous_year: Skin<Paint> {
+                icon($Icons.chevron_left, size: 12px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+                icon($Icons.chevron_left, size: 12px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+            frame(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: years ? "Previous decade" : months ? previous_year_label : previous_month_label,
+            ) as export part previous_month: Skin<Paint> {
+                icon($Icons.chevron_left, size: 14px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+            frame(
+                w: 1fr,
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                a11y_label: drill_up_label,
+            ) as export part drill_up: Skin<Paint, Typography> {
+                text(view.label, font_weight: 600, text_align: .center, selectable: false)
+            }
+            frame(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: years ? "Next decade" : months ? next_year_label : next_month_label,
+            ) as export part next_month: Skin<Paint> {
+                icon($Icons.chevron_right, size: 14px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+            row(
+                skin: CalendarNavSkin(high_contrast: high_contrast),
+                pad_x: 4px,
+                a11y_label: next_year_label,
+            ) as export part next_year: Skin<Paint> {
+                icon($Icons.chevron_right, size: 12px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+                icon($Icons.chevron_right, size: 12px, a11y: .decorative) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+        }
+        if len(view.weekdays) > 0 {
+            grid(w: 100%, cols: [1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr], gap: 2px) {
+                for weekday in view.weekdays key weekday.full {
+                    text(
+                        weekday.short,
+                        text_align: .center,
+                        font_size: $AppTokens.font.size_xs,
+                        color: $AppTokens.text.muted,
+                        a11y_label: weekday.full,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+        scroll_view(w: 100%, h: clamp(0dp, .fit, 288dp), axis: .y, focusable: false) {
+            col(w: 100%, gap: 2px, skin: FocusSkin, a11y_label: view.month)
+                as export part grid: Skin<Paint> {
+                for week in view.rows key week.key {
+                    grid(
+                        w: 100%,
+                        cols: len(view.weekdays) > 0 ? [1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr] : [
+                            1fr,
+                            1fr,
+                            1fr,
+                            1fr,
+                        ],
+                        gap: 2px,
+                        item_key: week.key,
+                    ) as export part week: Skin<Paint> {
+                        for day in week.cells key day.date {
+                            text(
+                                day.day,
+                                w: 100%,
+                                grid_col: day.column + 1,
+                                skin: CalendarDaySkin,
+                                text_align: .center,
+                                font_numeric: .tabular,
+                                item_key: day.date,
+                                a11y_label: day.label,
+                                disabled: day.is_disabled,
+                                selected: day.is_selected,
+                                selectable: false,
+                            ) as export part day: Skin<Paint, Typography> {
+                                when !day.in_current_month { color: $AppTokens.text.muted }
+                                when day.is_today {
+                                    border: { width: 1px, color: $AppTokens.accent.selection }
+                                }
+                                when day.is_in_range || day.is_in_preview_range {
+                                    bg: $AppTokens.accent.selection_subtle
+                                }
+                                when day.is_range_start || day.is_range_end || day.is_selected {
+                                    bg: $AppTokens.accent.selection;
+                                    color: $AppTokens.text.on_selection
+                                }
+                                when day.is_focused || .focus_visible {
+                                    outline: {
+                                        width: 2px,
+                                        offset: -2px,
+                                        color: $AppTokens.border.focus,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

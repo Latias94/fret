@@ -37,7 +37,7 @@ pub fn run_combobox_contract(session: &mut MatrixSession<'_>) -> Result<(), Step
     Ok(())
 }
 
-/// Filters the commands and selects a result, emitting precisely one `matrix.selected("pear")`.
+/// Filters the commands and selects a result, emitting precisely one `matrix.selected(2u64)`.
 /// Uses the same endpoints as the Combobox contract.
 pub fn run_command_palette_contract(session: &mut MatrixSession<'_>) -> Result<(), StepError> {
     filter_to_pear(session)?;
@@ -46,7 +46,7 @@ pub fn run_command_palette_contract(session: &mut MatrixSession<'_>) -> Result<(
         "command palette stayed open after running a command".into()
     })?;
     require(
-        trigger_count(session, "matrix.selected", Some(&"pear".into())) == 1,
+        trigger_count(session, "matrix.selected", Some(&2_u64.into())) == 1,
         || "command palette did not run the filtered command exactly once".into(),
     )
 }
@@ -150,7 +150,7 @@ pub fn run_context_menu_contract(session: &mut MatrixSession<'_>) -> Result<(), 
         "context menu stayed open after choice".into()
     })?;
     require(
-        trigger_count(session, "matrix.selected", Some(&"pear".into())) == 1,
+        trigger_count(session, "matrix.selected", Some(&2_u64.into())) == 1,
         || "context menu did not invoke the item exactly once".into(),
     )
 }

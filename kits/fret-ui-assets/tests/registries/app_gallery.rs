@@ -22,20 +22,18 @@ fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
         "app",
         "Main",
         format!(
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/app/themes/light.fret"
-            import "@fret-ui/app/gallery.fret"
-            template Main {{
-                box &viewport {{
-                    width: {width}px
-                    height: {height}px
-                    flex-direction: "column"
-                    Gallery()
-                }}
-            }}
-            "#
+import {{ light }} from "@fret_ui/app/themes/light.fret"
+
+import {{ Gallery }} from "@fret_ui/app/gallery.fret"
+
+export component Main() {{
+    col &viewport(w: {width}px, h: {height}px) {{
+        Gallery()
+    }}
+}}
+"#
         ),
         size,
         store,
@@ -125,16 +123,16 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
     let mut ui = mount_registry_fixture(
         "app",
         "Main",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/dark.fret"
-        state open: Bool = false
-        template Main {
-            Dialog(open <=> open, title: "Export preview")
-        }
-        "#
+import { Dialog, dark } from "@fret_ui/app/index.fret"
+
+state open: Bool = false
+
+export component Main() {
+    Dialog(open <=> open, title: "Export preview")
+}
+"#
         .into(),
         (720.0, 640.0),
         DataStore::new(),

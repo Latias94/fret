@@ -1,0 +1,8 @@
+@fret(1)
+export tokens GameViewportTokens as game_viewport {
+    scale: Number = 1.0
+    title_inset: Ratio = 0.0
+    action_inset: Ratio = 0.0
+}
+
+export theme desktop for GameViewportTokens {}

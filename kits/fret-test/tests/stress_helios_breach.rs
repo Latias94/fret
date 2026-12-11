@@ -258,44 +258,33 @@ fn project_targets(frame: u64) -> [Option<WorldMarkerProjection>; TARGETS] {
 fn hud_source() -> String {
     let mut source = String::from(
         r#"@fret(1)
-template Main {
-    box {
-        width: 640px; height: 360px
-        game_world_markers {
-            key: "markers"; position: "absolute"; width: 640px; height: 360px
-            pointer-filter: "ignore-tree"
+
+component Markers() wraps headless::GameWorldMarkers {
+    stack(key: "markers", w: 640px, h: 360px, hit: .ignore_tree, anchor: .top_start) {
 "#,
     );
     for index in 0..TARGETS {
         writeln!(
             source,
-            r#"            box @part(slot) {{
-                key: "m{index}"; item-key: "{index}"
-                position: "absolute"; inset-left: 0px; inset-top: 0px
-                width: 6px; height: 6px; bg: #36adc9
-            }}"#
+            r#"            frame(key: "m{index}", item_key: {index}u64, anchor: .top_start, w: 6px, h: 6px, bg: #36adc9) as part slot"#
         )
         .expect("write marker slot");
     }
     source.push_str(
-        r#"        }
-        game_damage_numbers {
-            key: "damage"; position: "absolute"; width: 640px; height: 360px
-            pointer-filter: "ignore-tree"
+        r#"    }
+}
+component Damage() wraps headless::GameDamageNumbers {
+    stack(key: "damage", anchor: .top_start, w: 640px, h: 360px, hit: .ignore_tree) {
 "#,
     );
     for index in 0..DAMAGE_SLOTS {
         writeln!(
             source,
-            r#"            text("0") @part(slot) {{
-                key: "d{index}"; item-key: "{index}"
-                position: "absolute"; inset-left: 0px; inset-top: 0px
-                width: 48px; height: 20px; clip-children: true; white-space: "nowrap"; color: #fff
-            }}"#
+            r#"            text("0", key: "d{index}", item_key: {index}u64, anchor: .top_start, w: 48px, h: 20px, overflow: .clip, wrap: false, color: #fff) as part slot"#
         )
         .expect("write damage slot");
     }
-    source.push_str("        }\n    }\n}\n");
+    source.push_str("    }\n}\nexport component Main() {\n    stack(w: 640px, h: 360px) {\n        Markers()\n        Damage()\n    }\n}\n");
     source
 }
 

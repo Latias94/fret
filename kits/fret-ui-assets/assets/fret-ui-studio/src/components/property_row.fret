@@ -1,0 +1,243 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { IconButton, StudioButtonSkin } from "./icon_button.fret"
+
+export enum KeyframeState { None, Keyed, Animated, Driven }
+
+export(package) context studio_aligned_labels: Bool = false
+
+export(package) skin InspectorSurfaceSkin {
+    bg: $StudioTokens.surface.panel
+    color: $StudioTokens.text.primary
+    text_style: $StudioTokens.font.body
+}
+
+skin PropertyLabelSkin(modified: Bool = false) {
+    color: $StudioTokens.text.secondary
+    when modified { color: $StudioTokens.text.primary }
+}
+
+fn keyframe_ink(keyframe_state: KeyframeState) -> Color {
+    match keyframe_state {
+        .Keyed => $StudioTokens.keyframe.keyed,
+        .Animated => $StudioTokens.keyframe.animated,
+        .Driven => $StudioTokens.keyframe.driven,
+        .None => $StudioTokens.keyframe.none,
+    }
+}
+
+export component PropertyGroup(
+    label: String,
+    label_ratio: Ratio = 0.34,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    col(
+        w: 1fr,
+        gap: $StudioTokens.space.xs,
+        skin: InspectorSurfaceSkin,
+        ...root,
+        split_scope: { ratio: label_ratio, min: 72dp, max: 220dp, min_field: 96dp },
+        a11y_label: label,
+    ) as export part group: Skin<Paint> {
+        provide studio_aligned_labels: true
+        text(
+            label,
+            w: 1fr,
+            pad_start: $StudioTokens.space.sm,
+            bg: $StudioTokens.surface.section,
+            font_weight: 600,
+            truncate: true,
+            selectable: false,
+        ) as export part group_label: Skin<Paint, Typography>
+        slot
+    }
+}
+
+export component PropertyRow(
+    label: String = "Property",
+    label_indent: Length = 0dp,
+    overridden: Bool = false,
+    modified: Bool = false,
+    keyframe_state: KeyframeState = .None,
+    read_only: Bool = false,
+    disabled: Bool = false,
+    reason: String = "",
+    mixed: Bool = false,
+    can_reset: Bool = false,
+    can_keyframe: Bool = false,
+    can_copy: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event reset()
+    event keyframe()
+    event copy()
+
+    consume studio_aligned_labels as aligned
+
+    let standalone_label_width: Size = clamp(72dp, 34%, 220dp)
+
+    col(w: 1fr, ...root) as export part property: Skin<Paint> {
+        row(
+            w: 1fr,
+            h: clamp($StudioDensityTokens.density.row, .fit, 64dp),
+            gap: $StudioTokens.space.sm,
+            align_y: .center,
+        ) {
+            row(
+                w: aligned ? .split_lead : standalone_label_width,
+                align_y: .center,
+                gap: $StudioTokens.space.sm,
+                pad_start: label_indent,
+                border_start_width: 2px,
+                border_start_color: overridden ? $StudioTokens.override.bar : #0000,
+            ) as export part label_column: Skin<Paint> {
+                slot label {
+                    text(
+                        label,
+                        w: 1fr,
+                        truncate: true,
+                        skin: PropertyLabelSkin(modified: modified),
+                        selectable: false,
+                    ) as export part label: Skin<Paint, Typography>
+                }
+            }
+            row(w: 1fr, align_y: .center) as export part control: Skin<Paint> {
+                slot control(
+                    field_label: label,
+                    field_reason: reason,
+                    field_disabled: disabled,
+                    field_readonly: read_only,
+                )
+            }
+            if overridden && can_reset {
+                IconButton(
+                    label: f"Revert {label}",
+                    icon: $Icons.reset,
+                    disabled: disabled || read_only,
+                ) {
+                    on activate => emit self::reset()
+                }
+            }
+            if read_only {
+                if can_copy {
+                    IconButton(label: f"Copy {label}", icon: $Icons.copy, disabled: disabled) {
+                        on activate => emit self::copy()
+                    }
+                } else {
+                    icon(
+                        $Icons.lock,
+                        size: 13dp,
+                        color: $StudioTokens.text.muted,
+                        a11y_label: "Read only",
+                    )
+                }
+            }
+            if can_keyframe {
+                IconButton(
+                    label: f"Keyframe {label}",
+                    icon: $Icons.keyframe,
+                    icon_color: keyframe_ink(keyframe_state),
+                    disabled: disabled || read_only || keyframe_state == .Driven,
+                ) {
+                    on activate => emit self::keyframe()
+                }
+            } else if keyframe_state != .None {
+                icon(
+                    $Icons.keyframe,
+                    size: 13dp,
+                    color: keyframe_ink(keyframe_state),
+                    a11y: .decorative,
+                )
+            }
+        }
+        if mixed || reason != "" || keyframe_state == .Driven {
+            row(w: 1fr, gap: $StudioTokens.space.sm, color: $StudioTokens.text.secondary) {
+                if mixed {
+                    text("Mixed", color: $StudioTokens.status.warning, selectable: false)
+                }
+                if keyframe_state == .Driven {
+                    text("Driven", color: $StudioTokens.keyframe.driven, selectable: false)
+                }
+                if reason != "" {
+                    text(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)
+                        as export part reason: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}
+
+export component ColorField(
+    label: String = "Color",
+    swatch: Color = $StudioTokens.accent.primary,
+    caption: String = "Edit color",
+    hdr: Bool = false,
+    exposure: String? = null,
+    disabled: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioButtonSkin,
+        ...root,
+        disabled: disabled,
+        a11y_label: f"{label}: {caption}",
+        a11y_description: reason,
+    ) as export part picker: Skin<Paint> {
+        on press => emit self::activate()
+        frame(
+            w: 24dp,
+            h: 14dp,
+            bg: swatch,
+            radius: 2px,
+            border: { width: 1px, color: $StudioTokens.border.control },
+            a11y: .decorative,
+            hit: .none,
+        ) as export part swatch: Skin<Paint> {}
+        text(caption, w: 1fr, truncate: true, selectable: false)
+            as export part caption: Skin<Paint, Typography>
+        if hdr {
+            text("HDR", color: $StudioTokens.signal.hdr.accent, selectable: false)
+        }
+        if let stops = exposure {
+            text(stops, direction: .ltr, font_numeric: .tabular, selectable: false)
+        }
+    }
+}
+
+export component AssetReferenceField(
+    label: String = "Asset",
+    reference: String = "",
+    placeholder: String = "Choose asset…",
+    disabled: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    let caption = reference == "" ? placeholder : reference
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioButtonSkin,
+        ...root,
+        disabled: disabled,
+        a11y_label: f"{label}: {caption}",
+        a11y_description: reason,
+    ) as export part picker: Skin<Paint> {
+        on press => emit self::activate()
+        icon($Icons.folder, size: 14dp, color: $StudioTokens.text.secondary, a11y: .decorative)
+        text(caption, w: 1fr, truncate: true, direction: .ltr, selectable: false)
+            as export part caption: Skin<Paint, Typography>
+    }
+}

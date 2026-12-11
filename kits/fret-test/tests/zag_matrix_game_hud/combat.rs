@@ -13,28 +13,44 @@ use super::{
 
 const SIZE: (f32, f32) = (680.0, 380.0);
 const BARS: &str = r#"@fret(1)
-import { Hotbar } from "@fret-ui/hud/hotbar.fret"
-import { CrossHotbar, CrossTrigger } from "@fret-ui/hud/cross_hotbar.fret"
+
+import { Hotbar } from "@fret_ui/hud_recipes/hotbar.fret"
+
+import { CrossHotbar, CrossTrigger } from "@fret_ui/hud_recipes/cross_hotbar.fret"
+
 extern cooldown: Number
+
 extern oom: Bool
+
 extern locked: Bool
+
 extern right_active: Bool
+
 extern queue_allowed: Bool
+
 action used(RowKey)
+
 action left_used(RowKey)
+
 action right_used(RowKey)
-template Scene {
-    col { width: 100%; height: 100%; gap: 12px; padding: 12px; align-items: "start"
-        Hotbar(current: 7, allow_cooldown_queue: queue_allowed, slots: [
+
+export component Scene() {
+    col(w: 100%, h: 100%, gap: 12px, pad: 12px, align_x: .start) {
+        Hotbar(
+            current: 7,
+            allow_cooldown_queue: queue_allowed,
+            slots: [
             { id: 7, label: "Dash", cooldown: cooldown, insufficient_resource: oom, disabled: locked },
-            { id: "7", label: "Guard" },
-        ]) {
+            { id: 8u64, label: "Guard" },
+        ],
+        ) {
             on activate(id) => emit used(id)
         }
-        CrossHotbar(active: right_active ? CrossTrigger::Right : CrossTrigger::Left,
+        CrossHotbar(
+            active: right_active ? CrossTrigger::Right : CrossTrigger::Left,
             allow_cooldown_queue: queue_allowed,
             left: { west: { id: 7, label: "Ward", cooldown: cooldown, insufficient_resource: oom, disabled: locked } },
-            right: { east: { id: "7", label: "Roll" } },
+            right: { east: { id: 8u64, label: "Roll" } },
         ) {
             on activate(trigger, ability) => {
                 if (trigger == CrossTrigger::Right) { emit right_used(ability) }
@@ -153,7 +169,7 @@ fn cross_hotbar_bank_switch_updates_current_while_rtl_preserves_physical_banks()
     assert_ne!(ui.tree.style(right).unwrap().background, inactive);
     silent(&mut ui);
     a11y.click(&mut ui, roll);
-    take_trigger(&mut ui, "right_used", P1, Some("7".into()));
+    take_trigger(&mut ui, "right_used", P1, Some(8_u64.into()));
 }
 
 #[test]
@@ -178,13 +194,15 @@ fn cooldown_queue_opt_in_keeps_feedback_and_respects_resource_priority() {
 }
 
 const VITALS: &str = r#"@fret(1)
-import { VitalBar } from "@fret-ui/game/components/combat_vitals.fret"
+
+import { VitalBar } from "@fret_ui/game/components/combat_vitals.fret"
+
 extern health: Number
+
 extern shield: Number
-template Scene {
-    VitalBar(current: health, shield: shield, segmented: true) {
-        root { width: 360px }
-    }
+
+export component Scene() {
+    VitalBar(current: health, shield: shield, segmented: true, w: 360px)
 }
 "#;
 
@@ -239,17 +257,26 @@ fn combat_vital_shield_adds_a_separate_fill_and_critical_health_clears_after_hea
 }
 
 const CAST: &str = r#"@fret(1)
-import { CastBar, CastStatus } from "@fret-ui/game/components/cast_bar.fret"
+
+import { CastBar, CastStatus } from "@fret_ui/game/components/cast_bar.fret"
+
 extern phase: Int
-template Scene {
+
+export component Scene() {
     let status = match (phase) {
         0 => CastStatus::Casting,
         1 => CastStatus::Interrupted,
         2 => CastStatus::Failed,
         _ => CastStatus::Completed,
     }
-    CastBar(spell: "Recall", status: status, progress: 0.25, remaining_seconds: 1.5,
-        channel_ticks: [{ id: 1, fraction: 0.5 }], interruptible: false)
+    CastBar(
+        spell: "Recall",
+        status: status,
+        progress: 0.25,
+        remaining_seconds: 1.5,
+        channel_ticks: [{ id: 1, fraction: 0.5 }],
+        interruptible: false,
+    )
 }
 "#;
 
@@ -296,14 +323,19 @@ fn cast_terminal_states_replace_progress_and_ticks_with_distinct_statuses() {
 }
 
 const AURAS: &str = r#"@fret(1)
-import { AuraStrip } from "@fret-ui/game/components/aura_strip.fret"
+
+import { AuraStrip } from "@fret_ui/game/components/aura_strip.fret"
+
 extern remaining: Number
+
 extern urgent: Bool
+
 extern stacks: Int
-template Scene {
+
+export component Scene() {
     AuraStrip(effects: [
-        { id: "haste", label: "Haste", stacks: stacks, remaining_seconds: remaining, expiring: urgent },
-        { id: "ward", label: "Ward" },
+        { id: 1u64, label: "Haste", stacks: stacks, remaining_seconds: remaining, expiring: urgent },
+        { id: 2u64, label: "Ward" },
     ])
 }
 "#;
@@ -320,8 +352,8 @@ fn aura_expiry_updates_duration_stacks_and_border_without_rekeying_effects() {
         SIZE,
         Default::default(),
     );
-    let haste = node(&ui, "haste");
-    let ward = node(&ui, "ward");
+    let haste = labelled(&ui, "Buff: Haste, 3 stacks, 5.0 seconds remaining");
+    let ward = labelled(&ui, "Buff: Ward, 1 stack");
     let strip = labelled(&ui, "Active effects");
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(strip).role(), Role::List);
@@ -362,10 +394,14 @@ fn aura_expiry_updates_duration_stacks_and_border_without_rekeying_effects() {
 }
 
 const REPLACE_SLOT: &str = r#"@fret(1)
-import { CrossHotbar, CrossHotbarAction, CrossTrigger } from "@fret-ui/hud/cross_hotbar.fret"
+
+import { CrossHotbar, CrossHotbarAction, CrossTrigger } from "@fret_ui/hud_recipes/cross_hotbar.fret"
+
 extern ability: CrossHotbarAction?
+
 action used(RowKey)
-template Scene {
+
+export component Scene() {
     CrossHotbar(left: { west: ability }, allow_cooldown_queue: true) {
         on activate(trigger, ability) => { if (trigger == CrossTrigger::Left) { emit used(ability) } }
     }

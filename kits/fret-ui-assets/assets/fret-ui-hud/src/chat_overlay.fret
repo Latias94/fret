@@ -1,0 +1,130 @@
+@fret(1)
+import {
+    GameTokens,
+    GameViewportTokens,
+    HudButton,
+    HudFocusSkin,
+    HudLabel,
+    HudPanelSkin,
+} from "@fret_ui/game"
+
+export struct ChatMessage {
+    id: RowKey
+    author: String
+    body: String
+}
+
+skin ChatInputSkin {
+    ...HudFocusSkin
+    h: clamp(40dp * $GameViewportTokens.scale, .fit, .unbounded)
+    pad: $GameTokens.space_sm * $GameViewportTokens.scale
+    bg: $GameTokens.curtain
+    border: { width: $GameTokens.outline_width, color: $GameTokens.outline }
+    radius: $GameTokens.radius / 2
+}
+
+component ChatInput(inout! value: String, label: String, placeholder: String) wraps headless::TextInput {
+    event submit()
+
+    frame &input(
+        w: 1fr,
+        skin: ChatInputSkin,
+        value <=> value,
+        role: .textbox,
+        a11y_label: label,
+        placeholder: placeholder,
+        max_length: 256,
+    ) as export part input: Skin<Paint, Typography, Motion> {
+        on submit => emit self::submit()
+        text(
+            value == "" ? placeholder : value,
+            w: .fill,
+            truncate: true,
+            color: value == "" ? $GameTokens.muted : $GameTokens.ink,
+        )
+    }
+}
+
+/// The host can supply its normalized draft and clears the bound draft after accepting a send.
+export component ChatOverlay(
+    messages: List<ChatMessage> = [],
+    inout! draft: String,
+    open: Bool = false,
+    opacity: Number = 1.0,
+    label: String = "Chat",
+    input_label: String = "Chat message",
+    placeholder: String = "Type a message…",
+    send_label: String = "Send",
+    normalized_draft: String? = null,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event send(String)
+
+    let message = normalized_draft ?? draft
+    col &chat(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 360dp * $GameViewportTokens.scale),
+        display: open || len(messages) > 0 ? .auto : .none,
+        hit: open ? .passthrough : .none,
+        opacity: $env.prefers_reduced_motion ? (open || opacity > 0.0 ? 1.0 : 0.0) : clamp(
+            0.0,
+            opacity,
+            1.0,
+        ),
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        if len(messages) > 0 {
+            scroll_view &log(
+                axis: .y,
+                w: .fill,
+                h: clamp(0dp, .fit, 132dp),
+                focusable: open,
+                gap: $GameTokens.space_xs,
+                role: .list,
+                a11y_label: label,
+            ) as export part log: Skin<Paint, Typography, Motion> {
+                when $GameViewportTokens.scale != 1.0 {
+                    h: clamp(0dp, .fit, 132dp * $GameViewportTokens.scale)
+                }
+                when .focus_visible {
+                    outline: {
+                        width: $GameTokens.focus_width,
+                        color: $GameTokens.accent,
+                        offset: -$GameTokens.focus_width,
+                    }
+                }
+                for entry in messages key entry.id {
+                    row(w: .fill, h: .fit, role: .listitem, gap: $GameTokens.space_xs) {
+                        if entry.author != "" {
+                            HudLabel(
+                                label: entry.author,
+                                w: clamp(0dp, .fit, 36%),
+                                color: $GameTokens.faction.friendly,
+                                font_weight: 700,
+                            )
+                        }
+                        text(entry.body, w: 1fr, overflow_wrap: .anywhere, selectable: true)
+                    }
+                }
+            }
+        }
+        if open {
+            row(w: .fill, gap: $GameTokens.space_xs, align_y: .center) {
+                ChatInput(value <=> draft, label: input_label, placeholder: placeholder)
+                    as export part input = input: Skin<Paint, Typography, Motion> {
+                    on submit => {
+                        if message != "" {
+                            emit self::send(message)
+                        }
+                    }
+                }
+                HudButton(label: send_label, disabled: message == "")
+                    as export part send = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::send(message)
+                }
+            }
+        }
+    }
+}

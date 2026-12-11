@@ -5,13 +5,7 @@ use fret_core::{
     input::PointerPhase, layout::ViewportMetrics, paint::PaintOverlay, semantics::SemanticsRole,
     text::TextContent,
 };
-use fret_data::{
-    DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
+use fret_data::{DataStore, UiValue};
 use fret_graph::{
     ConnectionRejectReason, EdgeDraft, GraphConfig, GraphController, GraphInput, GraphMount,
     GraphNode, GraphNodeId, GraphProjection, GraphSnapshot, GraphTransaction, GraphValidator,
@@ -26,22 +20,12 @@ use fret_tooling::{
     DocumentIndex, catalog::TagScope, source_diagnostics, standard_descriptor_catalog,
     standard_tags,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 fn mount(source: &str, theme: &str, size: (f32, f32), store: DataStore) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let uri = AssetUri::new("studio_canvas_fixture.fret").unwrap();
     let source = format!(
-        "@fret(1)\nimport \"@fret-ui/studio/index.fret\"\nimport \"@fret-ui/studio/themes/{theme}.fret\"\n{source}"
+        "@fret(1)\nimport \"@fret_ui/studio/index.fret\"\nimport \"@fret_ui/studio/themes/{theme}.fret\"\n{source}"
     );
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("studio canvas fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let mut ui =
         FretTester::mount_with_store(blueprint, "Fixture", size, &standard_tags(), store).unwrap();
     ui.pump(Duration::ZERO).unwrap();
@@ -115,9 +99,10 @@ fn node_graph_uses_live_graph_mount_projection() {
     let mut ui = mount(
         r#"
 extern readonly graph_view: GraphViewState = "graph.view"
-template Fixture {
-    NodeGraph(projection: graph_view) { root { height: 180px } }
-}"#,
+export component Fixture() {
+    NodeGraph(projection: graph_view, h: 180px)
+}
+"#,
         "dark",
         (480.0, 180.0),
         store,
@@ -202,15 +187,22 @@ extern readonly playhead: Number = "timeline.playhead"
 extern readonly selection_count: Number = "timeline.selection_count"
 extern readonly mode: RowKey = "timeline.mode"
 action change_mode(RowKey) = "timeline.change_mode"
-template Fixture {
+export component Fixture() {
     TimelineEditor(
-        rows: rows, ruler: ruler, loop_region: loop_region, mode: mode,
-        playhead: playhead, selection_count: selection_count, fps: 24, snap_enabled: true,
+        rows: rows,
+        ruler: ruler,
+        loop_region: loop_region,
+        mode: mode,
+        playhead: playhead,
+        selection_count: selection_count,
+        fps: 24,
+        snap_enabled: true,
+        h: 266px,
     ) {
-        root { height: 266px }
         on mode_change(next) => emit change_mode(next)
     }
-}"#,
+}
+"#,
         "dark",
         (520.0, 266.0),
         store,
@@ -335,15 +327,13 @@ extern readonly initial_offset: Vec2
 extern readonly initial_rotation: Vec4
 state offset: Vec2 = initial_offset
 state rotation: Vec4 = initial_rotation
-template Fixture {{
-    col {{
-        width: 100vw
-        direction: "{direction}"
-        gap: 8px
+export component Fixture() {{
+    col(w: 100vw, direction: "{direction}", gap: 8px) {{
         Vec2Row(value <=> offset, drag_speed: 0.125)
         Vec4Row(value <=> rotation, drag_speed: 0.125)
     }}
-}}"#,
+}}
+"#,
             );
             let mut ui = mount(&source, theme, (480.0, 124.0), store);
             let mounted = ui.mounted().unwrap();
@@ -434,23 +424,25 @@ fn studio_canvas_sources_have_no_diagnostics() {
     for (file, source) in [
         (
             "index.fret",
-            include_str!("../../../../registries/fret-ui-studio/index.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/index.fret"),
         ),
         (
             "node_graph.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/node_graph.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/components/node_graph.fret"),
         ),
         (
             "timeline_editor.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/timeline_editor.fret"),
+            include_str!(
+                "../../../../registries/fret-ui-studio/src/components/timeline_editor.fret"
+            ),
         ),
         (
             "vec_rows.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/vec_rows.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/components/vec_rows.fret"),
         ),
         (
             "canvas_workspace.fret",
-            include_str!("../../../../registries/stories/studio/canvas_workspace.fret"),
+            include_str!("../../../../registries/stories/src/studio/canvas_workspace.fret"),
         ),
     ] {
         let diagnostics = source_diagnostics(
@@ -515,8 +507,8 @@ fn graph_mount_retires_wire_preview_on_escape_and_port_removal() {
     let mut ui = mount(
         r#"
 extern readonly graph_view: GraphViewState = "graph.view"
-template Fixture {
-    NodeGraph(projection: graph_view) { root { height: 220px } }
+export component Fixture() {
+    NodeGraph(projection: graph_view, h: 220px)
 }
 "#,
         "dark",

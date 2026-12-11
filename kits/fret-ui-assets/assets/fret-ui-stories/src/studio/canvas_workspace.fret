@@ -1,0 +1,206 @@
+// fret-story {"schema": 1, "title": "Studio canvas workspace", "symbols": ["NodeGraph", "TimelineEditor", "DopeSheet", "CurveEditor", "Vec2Row", "Vec4Row"], "viewport": [720, 540]}
+@fret(1)
+@story("studio.canvas_workspace")
+
+import {
+    NodeGraph,
+    StudioDensityTokens,
+    StudioTokens,
+    TimelineEditor,
+    TimelineRulerTick,
+    TimelineTrackRow,
+    Vec2,
+    Vec2Row,
+    Vec4,
+    Vec4Row,
+} from "@fret_ui/studio"
+
+import { Icons } from "@fret_ui/icons"
+
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+    slate_dark,
+} from "@fret_ui/studio"
+
+const curve: AssetRef<Icon> = "assets/timeline_curve.svg"
+
+const tracks: List<TimelineTrackRow> = [
+    { id: 1u64, label: "Camera rig", top: 0dp, height: 24dp, group: true },
+    { id: 2u64, label: "Dolly", top: 24dp, height: 24dp, child: true, selected: true },
+    { id: 3u64, label: "Tilt", top: 48dp, height: 24dp, child: true },
+]
+
+const ticks: List<TimelineRulerTick> = [
+    { id: 0u64, x: 0dp, major: true, label: "00:00:00" },
+    { id: 12u64, x: 60dp },
+    { id: 24u64, x: 120dp, major: true, label: "00:01:00" },
+    { id: 36u64, x: 180dp },
+    { id: 48u64, x: 240dp, major: true, label: "00:02:00" },
+    { id: 60u64, x: 300dp },
+    { id: 72u64, x: 360dp, major: true, label: "00:03:00" },
+    { id: 84u64, x: 420dp },
+    { id: 96u64, x: 480dp, major: true, label: "00:04:00" },
+]
+
+skin GraphNodeSkin {
+    anchor: .top_start
+    offset_y: 34dp
+    w: 112dp
+    bg: $StudioTokens.surface.panel
+    border: { width: 1px, color: $StudioTokens.border.control }
+    radius: $StudioTokens.radius.sm
+    overflow: .clip
+    hit: .none
+}
+
+skin GraphCaptionSkin {
+    h: clamp($StudioDensityTokens.density.row, .fit, .unbounded)
+    pad_x: $StudioTokens.space.lg
+    text_style: $StudioTokens.font.body
+    font_size: $StudioTokens.font.size_sm
+    color: $StudioTokens.text.primary
+}
+
+skin GraphTitleSkin {
+    ...GraphCaptionSkin
+    w: 100%
+    bg: $StudioTokens.surface.control
+    border_bottom: { width: 1px, color: $StudioTokens.border.separator }
+    font_weight: 600
+}
+
+skin TimelineLineSkin {
+    anchor: .top_start
+    w: 1px
+    h: 100%
+    hit: .none
+    a11y: .decorative
+}
+
+component StoryGrid() {
+    for tick in ticks key tick.id {
+        frame(skin: TimelineLineSkin, offset_x: tick.x, bg: $StudioTokens.border.hairline)
+    }
+}
+
+export component Story() {
+    state mode: String = "Split"
+    state minimap: Bool = false
+    state offset: Vec2 = { x: 0.25, y: -0.1 }
+    state rotation: Vec4 = { x: 0.0, y: 0.38, z: 0.0, w: 0.92 }
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 12dp,
+        gap: 8dp,
+        bg: $StudioTokens.surface.frame,
+    ) {
+        NodeGraph(
+            title: "Material Graph",
+            projection: { zoom: 0.75, selection_count: 1u64 },
+            show_minimap_toggle: true,
+            minimap <=> minimap,
+            h: 166dp,
+        ) {
+            fill canvas {
+                stack(size: .fill, direction: .ltr, hit: .none) {
+                    frame(
+                        anchor: .top_start,
+                        offset_x: 132dp,
+                        offset_y: 71dp,
+                        w: 54dp,
+                        h: 1px,
+                        bg: $StudioTokens.axis.z.base,
+                        a11y: .decorative,
+                    )
+                    col(skin: GraphNodeSkin, offset_x: 20dp) {
+                        text("Image Texture", skin: GraphTitleSkin, selectable: false)
+                        text(
+                            "Color  ●",
+                            w: 100%,
+                            skin: GraphCaptionSkin,
+                            color: $StudioTokens.axis.z.ink,
+                            text_align: .end,
+                            selectable: false,
+                        )
+                    }
+                    col(
+                        skin: GraphNodeSkin,
+                        offset_x: 186dp,
+                        border_color: $StudioTokens.accent.text,
+                    ) {
+                        text("Material Output", skin: GraphTitleSkin, selectable: false)
+                        text(
+                            "●  Surface",
+                            skin: GraphCaptionSkin,
+                            color: $StudioTokens.axis.z.ink,
+                            selectable: false,
+                        )
+                    }
+                    if minimap {
+                        row(
+                            anchor: .bottom_end,
+                            margin: 6dp,
+                            pad: 6dp,
+                            gap: 4dp,
+                            bg: $StudioTokens.surface.panel,
+                            border: { width: 1px, color: $StudioTokens.border.control },
+                            a11y: .decorative,
+                        ) {
+                            frame(w: 14dp, h: 8dp, bg: $StudioTokens.border.control)
+                            frame(w: 14dp, h: 8dp, bg: $StudioTokens.accent.primary)
+                        }
+                    }
+                }
+            }
+        }
+        TimelineEditor(
+            mode <=> mode,
+            playhead: 1.75,
+            fps: 24.0,
+            snap_enabled: true,
+            selection_count: 1,
+            rows: tracks,
+            ruler: ticks,
+            h: 276dp,
+        ) {
+            fill dope_sheet {
+                stack(size: .fill, direction: .ltr, hit: .none) {
+                    StoryGrid()
+                    for tick in ticks key tick.id {
+                        if tick.major {
+                            icon(
+                                $Icons.keyframe,
+                                anchor: .top_start,
+                                offset_x: tick.x + 12dp,
+                                offset_y: 31dp,
+                                size: 10dp,
+                                color: tick.id == 48u64 ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                                a11y: .decorative,
+                            )
+                        }
+                    }
+                    frame(skin: TimelineLineSkin, offset_x: 210dp, bg: $StudioTokens.status.warning)
+                }
+            }
+            fill curve_editor {
+                stack(size: .fill, direction: .ltr, hit: .none) {
+                    StoryGrid()
+                    icon(
+                        curve,
+                        anchor: .top_start,
+                        w: 490dp,
+                        h: 72dp,
+                        color: $StudioTokens.axis.y.ink,
+                        a11y: .decorative,
+                    )
+                    frame(skin: TimelineLineSkin, offset_x: 210dp, bg: $StudioTokens.status.warning)
+                }
+            }
+        }
+        Vec2Row(value <=> offset)
+        Vec4Row(value <=> rotation, label: "Quaternion")
+    }
+}

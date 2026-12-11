@@ -1,0 +1,68 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudPanelSkin, HudProgress, hud_fade_in, hud_fade_out } from "./primitives.fret"
+
+export enum ObjectiveUrgency { Normal, Urgent, Complete }
+
+export component ObjectiveBanner(
+    title: String = "Objective",
+    progress: Number = 0.0,
+    urgency: ObjectiveUrgency = .Normal,
+    normal_label: String = "In progress",
+    urgent_label: String = "Urgent",
+    complete_label: String = "Complete",
+    shown: Bool = true,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let status = match urgency {
+        .Normal => normal_label,
+        .Urgent => urgent_label,
+        .Complete => complete_label,
+    }
+    let ink = match urgency {
+        .Normal => $GameTokens.faction.friendly,
+        .Urgent => $GameTokens.signal.warning,
+        .Complete => $GameTokens.resource.health,
+    }
+    col &objective(
+        w: clamp(0dp, 100%, $GameTokens.banner_width * $GameViewportTokens.scale),
+        hit: .none,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        if shown {
+            col &banner(
+                skin: HudPanelSkin,
+                w: .fill,
+                border_top_width: $GameTokens.track_height,
+                border_color: ink,
+                role: .group,
+                a11y_label: title,
+            )
+                @animation(frames: hud_fade_in, track: "arrival", duration: 140ms, phase: .enter)
+                @animation(
+                    frames: hud_fade_out,
+                    track: "departure",
+                    duration: 120ms,
+                    curve: .ease_in,
+                    phase: .exit,
+                )
+                as export part banner: Skin<Paint, Typography, Motion> {
+                row(w: .fill, align_y: .center, gap: $GameTokens.space_sm) {
+                    HudLabel(label: title, heading: true, role: .heading, w: 1fr)
+                    HudLabel(
+                        label: status,
+                        role: .status,
+                        aria_live: .polite,
+                        color: ink,
+                        font_weight: 700,
+                        w: clamp(0dp, .fit, 40%),
+                    )
+                }
+                HudProgress(label: title, progress: urgency == .Complete ? 1.0 : progress, ink: ink)
+            }
+        }
+    }
+}

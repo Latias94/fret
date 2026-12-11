@@ -20,51 +20,44 @@ use super::{
 };
 
 const FORM: &str = r#"@fret(1)
+
 extern title: String
+
 extern replacement: String
+
 action save(String) = "save"
-template Scene {
-    form &form {
-        key: "form"
-        width: 240px
-        flex-direction: "column"
+
+export component Scene() {
+    form &form(key: "form", w: 240px) {
         on submit => emit save(title)
-        field &field {
-            key: "field"
-            value <=> title using enter
-            required: true
-            flex-direction: "column"
-            text_area &editor @part(input) {
-                key: "editor"
-                primary-enter-submit: true
-                height: 48px
-            }
-            text &feedback @part(error) { key: "feedback"; value: ""; height: 24px }
+        field &field(key: "field", value <=> title using .enter, required: true) {
+            text_area &editor(key: "editor", primary_enter_submit: true, h: 48px) as part input
+            text &feedback("", key: "feedback", h: 24px) as part error
         }
-        box &save @part(trigger) { key: "save"; aria-label: "Save"; height: 32px }
+        frame &save(key: "save", a11y_label: "Save", h: 32px) as part trigger
     }
 }
 "#;
 
 const SLIDER: &str = r#"@fret(1)
-extern channels: Value
-template Scene {
-    slider &range {
-        key: "range"
-        value <=> channels
-        min: 0
-        max: 100
-        step: 5
-        min-steps-between-values: 2
-        collision: "none"
-        width: 250px
-        height: 32px
-        box &track @part(track) {
-            key: "track"
-            width: 250px
-            height: 32px
-            box &lower @part(thumb) { key: "lower"; width: 10px; height: 24px; aria-label: "Lower" }
-            box &upper @part(thumb) { key: "upper"; width: 10px; height: 24px; aria-label: "Upper" }
+
+extern channels: List<Number>
+
+export component Scene() {
+    slider &range(
+        key: "range",
+        value <=> channels,
+        min: 0,
+        max: 100,
+        step: 5,
+        min_steps_between_values: 2,
+        collision: "none",
+        w: 250px,
+        h: 32px,
+    ) {
+        row &track(key: "track", w: 250px, h: 32px) as part track {
+            frame &lower(key: "lower", w: 10px, h: 24px, a11y_label: "Lower") as part thumb
+            frame &upper(key: "upper", w: 10px, h: 24px, a11y_label: "Upper") as part thumb
         }
     }
 }
@@ -399,7 +392,7 @@ fn replay_form(mode: u8, frames: &mut FrameAudit<'_>, observed: &mut Observation
             let editor = ui.tree.occupant_id(form.editor).unwrap();
             let semantic_id = ui.tree.semantics_id(form.editor);
             let rebound = FORM
-                .replace("title using enter", "replacement using enter")
+                .replace("title using .enter", "replacement using .enter")
                 .replace("save(title)", "save(replacement)");
             ui.reload(parse_blueprint(&rebound).unwrap())
                 .expect("reload the Form binding");

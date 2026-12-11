@@ -1,0 +1,111 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioSelectionSkin } from "./icon_button.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+export struct OutlinerItem {
+    id: RowKey
+    label: String
+    glyph: AssetRef<Icon>? = null
+    indent: Length = 0dp
+    branch: Bool = false
+    expanded: Bool = false
+    selected: Bool = false
+    disabled: Bool = false
+    editing: Bool = false
+}
+
+skin OutlinerDisclosureSkin {
+    radius: $StudioTokens.radius.xs
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export component OutlinerRow(
+    label: String = "Object",
+    row_key: RowKey = 0u64,
+    compact: Bool = false,
+    indent: Length = 0dp,
+    branch: Bool = false,
+    expanded: Bool = false,
+    selected: Bool = false,
+    disabled: Bool = false,
+    editing: Bool = false,
+    pooled: Bool = false,
+    glyph: AssetRef<Icon>? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event expand(key: RowKey)
+    event rename(key: RowKey, label: String)
+    state draft: String = label
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioSelectionSkin(selected: selected),
+        ...root,
+        item_key: row_key,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part item: Skin<Paint> {
+        row(w: indent, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
+            slot guides
+        }
+        if pooled || branch {
+            row(
+                w: compact ? 16dp : 20dp,
+                h: 1fr,
+                align_x: .center,
+                align_y: .center,
+                skin: OutlinerDisclosureSkin,
+                a11y_label: f"{expanded ? "Collapse" : "Expand"} {label}",
+            ) as export part trigger: Skin<Paint> {
+                on press => {
+                    if !pooled {
+                        emit self::expand(row_key)
+                    }
+                }
+                icon(
+                    expanded ? $Icons.chevron_down : $Icons.chevron_right,
+                    size: compact ? 12dp : 14dp,
+                    mirror_rtl: !expanded,
+                    a11y: .decorative,
+                )
+            }
+        } else {
+            spacer(compact ? 16dp : 20dp)
+        }
+        if let icon = glyph {
+            Icon(glyph: icon, size: 14dp, a11y: .decorative)
+        }
+        stack(w: 1fr, h: .fit) {
+            text(label, w: 1fr, display: editing ? .none : .auto, truncate: true, selectable: false)
+                as export part label: Skin<Paint, Typography>
+            if pooled {
+                text_input(
+                    w: 1fr,
+                    h: 1fr,
+                    anchor: .top_start,
+                    skin: StudioInputSkin,
+                    a11y_label: "Object name",
+                ) as export part input: Skin<Paint, Typography>
+            } else {
+                text_input(
+                    w: 1fr,
+                    display: editing ? .auto : .none,
+                    skin: StudioInputSkin,
+                    value <=> draft using .change,
+                    a11y_label: "Object name",
+                    disabled: disabled,
+                ) as export part input: Skin<Paint, Typography> {
+                    on submit => emit self::rename(row_key, draft)
+                }
+            }
+        }
+        slot accessories
+    }
+}

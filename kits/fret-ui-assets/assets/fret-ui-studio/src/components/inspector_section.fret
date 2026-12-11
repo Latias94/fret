@@ -1,0 +1,70 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+skin DisclosureSkin {
+    h: clamp($StudioDensityTokens.density.section, .fit, 60dp)
+    gap: $StudioTokens.space.sm
+    bg: $StudioTokens.surface.section
+    color: $StudioTokens.text.primary
+    border: { width: 1px, color: $StudioTokens.surface.section }
+    @transition(prop: .bg, duration: 90ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export component InspectorSection(
+    label: String = "Inspector",
+    inout expanded: Bool = true,
+    reveal_duration: Duration = 0ms,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Collapsible {
+    col &section(
+        w: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        open <=>? expanded,
+        reveal_duration: $env.prefers_reduced_motion ? 0ms : reveal_duration,
+    ) as export part section: Skin<Paint> {
+        row(
+            w: 1fr,
+            align_y: .center,
+            pad_end: $StudioTokens.space.sm,
+            bg: $StudioTokens.surface.section,
+        ) {
+            row &trigger(
+                w: 1fr,
+                align_y: .center,
+                pad_start: $StudioTokens.space.sm,
+                skin: DisclosureSkin,
+                a11y_label: label,
+            ) as export part trigger: Skin<Paint> {
+                stack(w: 14dp, h: 14dp, hit: .none, a11y: .decorative) {
+                    icon($Icons.chevron_right, size: 14dp, a11y: .decorative)
+                        @visual_from(&trigger, .open) {
+                        when .open { opacity: 0.0 }
+                        when .rtl { scale_x: -1.0 }
+                    }
+                    icon($Icons.chevron_down, size: 14dp, opacity: 0.0, a11y: .decorative)
+                        @visual_from(&trigger, .open) {
+                        when .open { opacity: 1.0 }
+                    }
+                }
+                text(label, w: 1fr, truncate: true, font_weight: 600, selectable: false)
+            }
+            slot tools
+        }
+        col(w: 1fr, gap: $StudioTokens.space.xs) as export part content: Skin<Paint> {
+            slot
+        }
+    }
+}

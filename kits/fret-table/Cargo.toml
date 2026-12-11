@@ -21,4 +21,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 fret-test = { path = "../fret-test", default-features = false, features = ["surface-audit"] }
+fret-tooling.workspace = true
+fret-ui-assets.workspace = true
 serde_json = "1"

@@ -1,0 +1,26 @@
+// fret-story {"schema": 1, "title": "Project tags", "symbols": ["TagInput"], "viewport": [560, 420]}
+@fret(1)
+@story("app.tag-input")
+
+import { AppTokens, TagInput } from "@fret_ui/app"
+
+export import "./_themes.fret"
+
+export component Story() {
+    state tags: List<RowKey> = [1u64, 3u64]
+    col(w: 100%, h: clamp(100vh, .fit, .unbounded), pad: 24dp, bg: $AppTokens.surface.base) {
+        TagInput(
+            label: "Project tags",
+            placeholder: "Find a tag",
+            items: [
+                { id: 1u64, label: "Design" },
+                { id: 2u64, label: "Core" },
+                { id: 3u64, label: "QA" },
+                { id: 4u64, label: "Research" },
+                { id: 5u64, label: "Operations" },
+                { id: 6u64, label: "Support" },
+            ],
+            value <=> tags,
+        )
+    }
+}

@@ -39,7 +39,7 @@ fret-inspector.workspace = true
 fret-render = { path = "../../crates/fret-render" }
 fret-syntax.workspace = true
 fret-table = { path = "../fret-table" }
-fret-test = { workspace = true }
+fret-test = { workspace = true, features = ["surface-audit"] }
 fret-timeline = { path = "../fret-timeline" }
 fret-tooling.workspace = true
 swash = "0.2"

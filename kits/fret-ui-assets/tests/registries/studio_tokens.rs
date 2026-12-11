@@ -8,60 +8,21 @@ use fret_test::Finder;
 
 use super::{contrast_over, keyed, mount_registry_fixture, record, set_list, text, token};
 
-pub(super) const STUDIO_EXTRA_TOKENS: &[&str] = &[
-    "surface.viewport",
-    "surface.track",
-    "surface.frame",
-    "surface.panel",
-    "surface.section",
-    "surface.control",
-    "border.hairline",
-    "border.control",
-    "border.separator",
-    "accent.text",
-    "font.sans",
-    "font.size-2xs",
-    "rim.highlight",
-    "density.row",
-    "density.input",
-    "density.section",
-    "density.chrome",
-    "density.status",
-    "axis.x.base",
-    "axis.y.base",
-    "axis.z.base",
-    "axis.w.base",
-    "axis.x.ink",
-    "axis.y.ink",
-    "axis.z.ink",
-    "axis.w.ink",
-    "override.bar",
-    "keyframe.none",
-    "keyframe.keyed",
-    "keyframe.animated",
-    "keyframe.driven",
-    "dirty.indicator",
-    "radius.xs",
-    "picker.marker-light",
-    "picker.marker-dark",
-    "signal.hdr.accent",
-    "signal.hdr.warning",
-    "signal.hdr.clip",
-];
-
 #[test]
 fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
     let mut ui = mount_registry_fixture(
         "studio",
         "Fixture",
-        r#"
-        @fret(1)
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/components/inspector_section.fret"
-        template Fixture {
-            InspectorSection(label: "Transform", default_expanded: false)
-        }
-        "#
+        r#"@fret(1)
+
+import "@fret_ui/studio/themes/dark.fret"
+
+import { InspectorSection } from "@fret_ui/studio/components/inspector_section.fret"
+
+export component Fixture() {
+    InspectorSection(label: "Transform", expanded: false)
+}
+"#
         .into(),
         (280.0, 80.0),
         DataStore::new(),
@@ -94,84 +55,73 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
     set_list(
         &mut store,
         "breadcrumbs",
-        [("home", "Assets"), ("meshes", "Meshes")]
-            .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+        [(1_u64, "Assets"), (2, "Meshes")]
+            .map(|(id, label)| record([("id", id.into()), ("label", text(label))])),
     );
     let mut ui = mount_registry_fixture(
         "studio",
         "Fixture",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/themes/density.fret"
-        import "@fret-ui/studio/components/breadcrumb.fret"
-        import "@fret-ui/studio/index.fret" as studio
-        theme fixture_colors {
-            @tokens {
-                density.row: 34
-                surface.frame: #CCCCCC
-            }
+import { StudioTokens, studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+import { StudioDensityTokens, compact, studio_comfortable } from "@fret_ui/studio/themes/density.fret"
+
+import { BreadcrumbItem } from "@fret_ui/studio/components/breadcrumb.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import "@fret_ui/studio/index.fret" as studio
+
+extern readonly breadcrumbs: List<BreadcrumbItem>
+
+theme fixture_colors for StudioTokens {
+    surface { frame = #CCCCCC }
+}
+
+theme fixture_density for StudioDensityTokens {
+    density { row = 34px }
+}
+
+export component DensityProbe() {
+    frame(key: "input-section", w: $StudioDensityTokens.density.input, h: $StudioDensityTokens.density.section)
+    frame(key: "chrome-status", w: $StudioDensityTokens.density.chrome, h: $StudioDensityTokens.density.status)
+}
+
+export component Fixture() {
+    col(w: 260px) @theme(apply: studio_dark) {
+        frame &outer(key: "outer", h: $StudioDensityTokens.density.row, bg: $StudioTokens.surface.frame)
+            @theme(apply: [fixture_colors, fixture_density])
+        studio::MenuBar(key: "menu_bar")
+        frame &tools(key: "tools") {
+            studio::ToolStrip()
         }
-        template DensityProbe {
-            box {
-                key: "input-section"
-                width: $(density.input)
-                height: $(density.section)
-            }
-            box {
-                key: "chrome-status"
-                width: $(density.chrome)
-                height: $(density.status)
-            }
+        studio::InspectorSection()
+        frame &status(key: "status") {
+            studio::StatusBar()
         }
-        template Fixture {
-            box {
-                width: 260px
-                flex-direction: "column"
-                box &outer @theme(apply: fixture_colors) {
-                    key: "outer"
-                    height: $(density.row)
-                    bg: $(surface.frame)
-                }
-                studio::MenuBar()
-                box &tools {
-                    key: "tools"
-                    studio::ToolStrip()
-                }
-                studio::InspectorSection()
-                box &status {
-                    key: "status"
-                    studio::StatusBar()
-                }
-                studio::Breadcrumb(items: breadcrumbs) {
-                    slot separator {
-                        icon &custom_separator {
-                            key: "custom_separator"
-                            class: "studio-breadcrumb-chevron"
-                            path: "M9 6l6 6-6 6"
-                            stroke-width: 3
-                        }
-                    }
-                }
-                box &default_density {
-                    key: "default_density"
-                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
-                    DensityProbe()
-                }
-                box &compact @theme(apply: compact) {
-                    key: "compact"
-                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
-                    DensityProbe()
-                }
-                box &comfortable @theme(apply: comfortable) {
-                    key: "comfortable"
-                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
-                    DensityProbe()
+        studio::Breadcrumb(items: breadcrumbs) {
+            fill separator {
+                icon($Icons.chevron_right, key: "custom_separator", size: 12dp, color: $StudioTokens.text.muted) {
+                    when .rtl { scale_x: -1.0 }
                 }
             }
         }
-        "#
+        row &default_density(key: "default_density") {
+            studio::IconButton(key: "icon_button", label: "Reset", icon: $Icons.reset)
+            DensityProbe()
+        }
+        row &compact(key: "compact") @theme(apply: compact) {
+            studio::IconButton(key: "icon_button", label: "Reset", icon: $Icons.reset)
+            DensityProbe()
+        }
+        row &comfortable(key: "comfortable") @theme(apply: studio_comfortable) {
+            studio::IconButton(key: "icon_button", label: "Reset", icon: $Icons.reset)
+            DensityProbe()
+        }
+    }
+}
+"#
         .into(),
         (260.0, 260.0),
         store,
@@ -233,15 +183,16 @@ fn studio_split_divider_animates_only_the_hover_paint() {
     let mut ui = mount_registry_fixture(
         "studio",
         "Fixture",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/components/split_panel.fret"
-        template Fixture {
-            SplitPanel() { root { width: 240px; height: 100px } }
-        }
-        "#
+import "@fret_ui/studio/themes/dark.fret"
+
+import { SplitPanel } from "@fret_ui/studio/components/split_panel.fret"
+
+export component Fixture() {
+    SplitPanel(w: 240px, h: 100px)
+}
+"#
         .into(),
         (240.0, 100.0),
         DataStore::new(),

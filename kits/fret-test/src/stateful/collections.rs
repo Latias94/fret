@@ -1,8 +1,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use fret_base::{
-    BandInsert, ControlId, ScrollAnchor, SegmentTree, SizeModel, TreeRow, TreeView, TreeViewSkin,
-    VirtualAxis,
+    BandInsert, ControlId, ScrollAnchor, SegmentTree, SizeModel, TreeRow, TreeView, VirtualAxis,
 };
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId, UiAction,
@@ -54,13 +53,9 @@ impl VariableList {
         let segments = SegmentTree::new(model.iter().map(|row| row.size).collect()).unwrap();
         let source = r#"@fret(1)
 
-template ListRow {
+export component ListRow() {
     state label: String = ""
-    text {
-        key: "list_label"
-        text: label
-        font-size: 10px
-    }
+    text(label, key: "list_label", font_size: 10px)
 }
 "#;
         let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
@@ -571,30 +566,6 @@ pub(super) struct VirtualTree {
 
 impl VirtualTree {
     pub(super) fn new(ui: &mut FretTester) -> Self {
-        let source = r#"@fret(1)
-
-template TreeLine {
-    state row_key: String = ""
-    state label: String = ""
-    box &tree_item @part(item) {
-        key: "tree_item"
-        width: 164px
-        height: 20px
-        text {
-            key: "tree_label"
-            text: label
-            width: 90px
-            font-size: 12px
-        }
-        text_input &tree_editor @part(input) {
-            width: 70px
-            height: 20px
-            font-size: 12px
-        }
-    }
-}
-"#;
-        let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
         let control = ui.base.control(node(ui, "outline")).unwrap();
         let outline = Self {
             control,
@@ -605,17 +576,6 @@ template TreeLine {
             focus_result: None,
         };
         outline.publish(ui, None);
-        ui.with_mount(|tree, store, base, mount| {
-            base.set_tree_view_skin(
-                tree,
-                store,
-                mount,
-                control,
-                TreeViewSkin::new(module, "TreeLine", TREE_CAPACITY).with_overscan(OVERSCAN),
-            )
-            .unwrap();
-        })
-        .unwrap();
         ui.layout();
         outline.refresh(ui);
         outline

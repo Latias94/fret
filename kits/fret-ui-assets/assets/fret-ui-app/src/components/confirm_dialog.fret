@@ -1,0 +1,170 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppControl, Button, ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+
+import {
+    OverlaySurfaceSkin,
+    OverlayTitleSkin,
+    OverlayDescriptionSkin,
+    ModalMotionSkin,
+} from "./overlay_motion.fret"
+
+/// Confirmation of irreversible actions. The controller owns focus and dismissal.
+export component ConfirmDialog(
+    inout open: Bool = false,
+    title: String = "Confirm action",
+    description: String = "",
+    impact: String = "",
+    trigger_label: String = "Open confirmation",
+    cancel_label: String = "Cancel",
+    confirm_label: String = "Confirm",
+    destructive: Bool = false,
+    confirm_hold_ms: Int? = null,
+    request_open: Bool = false,
+    request_cancel: Bool = false,
+    dismiss_on_backdrop: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::AlertDialog {
+    event open()
+    event cancel()
+    event confirm()
+    event open_change()
+    col &host(
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        ...root,
+        open <=>? open,
+        delegate_open: request_open,
+        delegate_close: request_cancel,
+        delegate_dismiss: request_cancel,
+        allow_alert_backdrop: dismiss_on_backdrop,
+        scrim_color: $AppTokens.scrim.modal,
+        scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        on open_change => emit self::open_change()
+        row(skin: AppControl, w: .fit, a11y_label: trigger_label)
+            as export part trigger: Skin<Paint, Typography> {
+            on click => {
+                if !open {
+                    emit self::open()
+                }
+            }
+            slot trigger {
+                text(trigger_label, selectable: false)
+            }
+        }
+        col(
+            w: clamp(0dp, 416dp, 100vw),
+            skin: [OverlaySurfaceSkin, ModalMotionSkin],
+            pad: $AppTokens.space.xl,
+            anchor: .center,
+            a11y_label: title,
+        ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
+            on dismiss => emit self::cancel()
+            text(title, skin: OverlayTitleSkin, selectable: false)
+            scroll_view(w: 100%, h: clamp(0dp, .fit, 400dp), axis: .y, overscroll: .contain)
+                as export part body: Skin<Paint> {
+                if description != "" && description != title {
+                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                }
+                if impact != "" {
+                    frame(
+                        w: 100%,
+                        pad: $AppTokens.space.sm,
+                        bg: $AppTokens.status.danger_tint,
+                        border: { width: 1px, color: $AppTokens.status.danger_border },
+                        radius: $AppTokens.radius.sm,
+                    ) {
+                        text(
+                            impact,
+                            color: $AppTokens.status.danger_ink,
+                            text_style: $AppTokens.font.code,
+                            overflow_wrap: .anywhere,
+                            selectable: true,
+                        )
+                    }
+                }
+                slot body
+            }
+            flow(dir: .row, wrap: true, distribute: .end, gap: $AppTokens.space.sm)
+                as export part footer: Skin<Paint> {
+                slot footer {
+                    row(
+                        skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+                        a11y_label: cancel_label,
+                    ) as export part safe_action: Skin<Paint, Typography> {
+                        on click => {
+                            if request_cancel {
+                                emit self::cancel()
+                            }
+                        }
+                        text(cancel_label, selectable: false)
+                    }
+                    Button(
+                        label: confirm_label,
+                        variant: destructive ? .DestructiveSolid : .Solid,
+                        hold_ms: confirm_hold_ms,
+                    ) {
+                        on activate => emit self::confirm()
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AlertDialog(
+    inout open: Bool = false,
+    title: String = "Confirm action",
+    description: String = "",
+    trigger_label: String = "Open confirmation",
+    cancel_label: String = "Cancel",
+    confirm_label: String = "Confirm",
+    destructive: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event open_change()
+    event confirm()
+    ConfirmDialog(
+        open <=>? open,
+        title: title,
+        description: description,
+        trigger_label: trigger_label,
+        cancel_label: cancel_label,
+        confirm_label: confirm_label,
+        destructive: destructive,
+        ...root,
+    ) {
+        export part root = root
+        export part trigger = trigger
+        export part content = content
+        export part body = body
+        export part footer = footer
+        on open_change => emit self::open_change()
+        on confirm => emit self::confirm()
+        fill trigger(relay: true) {
+            slot trigger {
+                text(trigger_label, selectable: false)
+            }
+        }
+        fill body {
+            slot body
+        }
+        fill footer {
+            row(
+                skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+                a11y_label: cancel_label,
+            ) as export part safe_action: Skin<Paint, Typography> {
+                text(cancel_label, selectable: false)
+            }
+            slot actions {
+                Button(label: confirm_label, variant: destructive ? .DestructiveSolid : .Solid) {
+                    on activate => emit self::confirm()
+                }
+            }
+        }
+    }
+}

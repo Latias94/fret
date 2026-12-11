@@ -1,0 +1,14 @@
+// fret-story {"schema": 1, "title": "Vector scrubbing in a narrow inspector", "symbols": ["Vec3Row"], "viewport": [640, 320]}
+@fret(1)
+@story("studio.vector-scrub")
+
+import { StudioTokens, Vec3, Vec3Row } from "@fret_ui/studio"
+
+export { studio_dark as dark } from "@fret_ui/studio"
+
+export component Story() {
+    state position: Vec3 = { x: 1.0, y: 2.0, z: 3.0 }
+    col(w: 100%, h: 100vh, pad: 24dp, bg: $StudioTokens.surface.frame) {
+        Vec3Row(value <=> position, drag_speed: 0.1, w: 210dp)
+    }
+}

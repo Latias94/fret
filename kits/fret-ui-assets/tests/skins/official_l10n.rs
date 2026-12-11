@@ -8,36 +8,33 @@ use fret_base::TreeRow;
 use fret_core::{InputEvent, KeyCode, KeyStroke, NodeId, layout::Direction, text::TextLayoutCache};
 use fret_data::{
     DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     i18n::{L10nRequest, Localizer},
 };
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
-const SOURCE: &[u8] = br#"
-@fret(1)
-import "@fret-ui/app/components/field.fret" as app
-import "@fret-ui/studio/components/tree_outliner.fret" as studio
-import "@fret-ui/studio/themes/dark.fret"
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-}
+const SOURCE: &[u8] = br#"@fret(1)
+
+import "@fret_ui/app/components/field.fret" as app
+
+import "@fret_ui/studio/components/tree_outliner.fret" as studio
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
 
 extern field_label: String
-state samples: Int = 8
-state selection: String = "scene"
-action rename(Object) = "scene.rename"
 
-template Main {
-    box @theme(apply: dark) {
-        width: 400px
-        flex-direction: "column"
-        app::NumberField(label: field_label, value: samples)
-        studio::TreeOutliner(selection <=> selection, selection_mode: "single") {
-            on rename(request) => emit rename(request)
+state samples: Number? = 8.0
+
+state selection: List<RowKey> = [1u64]
+
+action rename(key: RowKey, label: String) = "scene.rename"
+
+export component Main() {
+    col(w: 400px) @theme(apply: dark) {
+        app::NumberField(label: field_label, value <=> samples)
+        studio::TreeOutliner(selection <=> selection, view_height: 144px) {
+            on rename(key: key, label: label) => emit rename(key, label)
         }
     }
 }
@@ -83,15 +80,7 @@ impl Localizer for Catalog {
 }
 
 fn mount_controls(store: DataStore) -> FretTester {
-    let uri = "official_l10n.fret";
-    let mut memory = MemoryAssetProvider::default();
-    memory.insert(uri, AssetBytes::Static(SOURCE)).unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new(uri).unwrap()).unwrap()
-    else {
-        panic!("official assets must be available synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(std::str::from_utf8(SOURCE).unwrap());
     FretTester::mount_with_store(
         blueprint,
         "Main",

@@ -6,45 +6,10 @@ use fret_core::{
     CommandDescriptor, InputEvent, KeyCode, NavDirection, NodeId, PseudoState, SeatId, UiAction,
     text::TextLayoutCache,
 };
-use fret_data::{
-    UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
-    },
-};
+use fret_data::UiValue;
 use fret_test::{FretTester, ddmin};
-use fret_ui_assets::BuiltinAssetProvider;
 
 use super::common::key;
-
-struct FixtureAssets {
-    source: Arc<[u8]>,
-    builtin: BuiltinAssetProvider,
-}
-
-impl AssetProvider for FixtureAssets {
-    fn package_roots(&self) -> &PackageRoots {
-        self.builtin.package_roots()
-    }
-
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if uri == "fixture.fret" {
-            return AssetStatus::Ready {
-                bytes: AssetBytes::Shared(self.source.clone()),
-                rev: 1,
-            };
-        }
-        self.builtin.fetch(uri)
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        if uri == "fixture.fret" {
-            Some(1)
-        } else {
-            self.builtin.revision(uri)
-        }
-    }
-}
 
 struct DiscardChanges;
 
@@ -66,247 +31,162 @@ enum Kind {
 }
 
 impl Kind {
-    fn parts(self, official: bool) -> (&'static str, &'static str) {
-        match (self, official) {
-            (Self::Listbox, _) => ("custom_list", "custom_list"),
-            (Self::Select, true) => ("select_trigger", "select_trigger"),
-            (Self::Combobox, true) => ("combobox_trigger", "combobox_search"),
-            (Self::Autocomplete, true) => ("autocomplete_input", "autocomplete_input"),
-            (Self::Palette, true) => ("command_palette_trigger", "command_palette_search"),
-            (Self::StudioPalette, true) => ("palette-open", "palette-query"),
-            (Self::Select, false) => ("launcher", "launcher"),
-            (Self::Palette | Self::StudioPalette, false) => ("launcher", "search"),
-            _ => ("search", "search"),
-        }
+    fn parts(self, ui: &FretTester) -> (NodeId, NodeId) {
+        let (tag, launcher, owner) = match self {
+            Self::Listbox => {
+                let node = node(ui, "custom_list");
+                return (node, node);
+            }
+            Self::Select => ("select", "trigger", "trigger"),
+            Self::Combobox => ("combobox", "trigger", "input"),
+            Self::Autocomplete => ("autocomplete", "input", "input"),
+            Self::Palette | Self::StudioPalette => ("command_palette", "trigger", "input"),
+        };
+        let state = ui
+            .tree
+            .node_ids()
+            .filter_map(|node| ui.base.control(node).and_then(|id| ui.base.state(id)))
+            .find(|state| state.spec().tag == tag)
+            .unwrap();
+        let part = |name| state.part(fret_base::PartId(name)).unwrap();
+        (
+            state
+                .part(fret_base::PartId(launcher))
+                .unwrap_or_else(|| part(owner)),
+            part(owner),
+        )
     }
 
     fn source(self, official: bool) -> String {
         if official && !matches!(self, Self::Listbox) {
-            let (package, module, template, params) = match self {
+            let (package, module, component, params, state) = match self {
                 Self::Select => (
                     "app",
                     "select",
                     "Select",
                     "options: options, value <=> selected",
+                    "state selected: RowKey? = null",
                 ),
                 Self::Combobox => (
                     "app",
                     "combobox",
                     "Combobox",
                     "items: options, value <=> selected",
+                    "state selected: RowKey? = null",
                 ),
                 Self::Autocomplete => (
                     "app",
                     "combobox",
                     "Autocomplete",
                     "items: options, value <=> selected",
+                    "state selected: RowKey? = null",
                 ),
-                Self::Palette => ("app", "command_palette", "CommandPalette", ""),
+                Self::Palette => ("app", "command_palette", "CommandPalette", "", ""),
                 Self::StudioPalette => (
                     "studio",
                     "command_palette",
                     "CommandPalette",
                     "open <=> open, query <=> query",
+                    "",
                 ),
                 Self::Listbox => unreachable!(),
             };
-            let options = if matches!(self, Self::Select) {
-                r#"extern options: List<ChoiceItem> = "options""#
-            } else if matches!(self, Self::Combobox | Self::Autocomplete) {
-                r#"import "@fret-ui/app/components/select.fret"
-                extern options: List<ChoiceItem> = "options""#
+            let options = if matches!(self, Self::Select | Self::Combobox | Self::Autocomplete) {
+                r#"import { ChoiceItem } from "@fret_ui/app/components/select.fret"
+extern readonly options: List<ChoiceItem>"#
             } else {
                 ""
             };
+            let theme = if package == "studio" {
+                "studio_dark"
+            } else {
+                "dark"
+            };
             return format!(
-                r#"
-                @fret(1)
-
-                import "@fret-ui/{package}/components/{module}.fret"
-                import "@fret-ui/{package}/themes/dark.fret"
-                {options}
-                template Main {{
-                    state selected: String = ""
-                    state query: String = ""
-                    state open: Bool = false
-                    box {{
-                        flex-direction: "column"
-                        width: 100%
-                        height: 100%
-                        {template} &widget({params})
-                        button &after {{
-                            key: "after"
-                            value: "After"
-                            height: 24px
-                        }}
-                    }}
-                }}
-                "#
+                r#"@fret(1)
+import {{ {component} }} from "@fret_ui/{package}/components/{module}.fret"
+import {{ {theme} }} from "@fret_ui/{package}/themes/dark.fret"
+{options}
+export component Main() {{
+    {state}
+    state query: String = ""
+    state open: Bool = false
+    col(w: 100%, h: 100%) @theme(apply: {theme}) {{
+        {component}({params})
+        button(key: "after", a11y_label: "After", h: 24px)
+    }}
+}}
+"#
             );
         }
         let rows = r#"
-        text &first @part(option) {
-            key: "first"
-            value: "Aster"
-            height: 24px
-        }
-        text &blocked @part(option) {
-            key: "blocked"
-            value: "Birch"
-            disabled: true
-            height: 24px
-        }
-        text &last @part(option) {
-            key: "last"
-            value: "Cedar"
-            height: 24px
-        }
+        text("Aster", key: "first", item_key: "first", h: 24px) as part option
+        text("Birch", key: "blocked", item_key: "blocked", disabled: true, h: 24px) as part option
+        text("Cedar", key: "last", item_key: "last", h: 24px) as part option
         "#;
-        let input = r#"
-        text_input &search @part(input) {
-            key: "search"
-            height: 24px
-            width: 140px
-        }
-        "#;
-        let trigger = r#"
-        box &launcher @part(trigger) {
-            key: "launcher"
-            height: 24px
-            width: 140px
-        }
-        "#;
+        let input =
+            r#"text_input(key: "search", a11y_label: "Search", h: 24px, w: 140px) as part input"#;
+        let trigger = r#"frame(key: "launcher", a11y_label: "Open choices", h: 24px, w: 140px) as part trigger"#;
         let control = match self {
             Self::Listbox if official => format!(
-                r#"
-                listbox &custom_list {{
-                    key: "custom_list"
-                    box @part(content) {{
-                        flex-direction: "column"
-                        {rows}
-                    }}
-                }}
-                "#
+                "listbox(key: \"custom_list\", a11y_label: \"Choices\") {{ col() as part content {{ {rows} }} }}"
             ),
-            Self::Listbox => format!(
-                r#"
-            listbox &custom_list {{
-                key: "custom_list"
-                flex-direction: "column"
-                {rows}
-            }}
-            "#
-            ),
-            Self::Select => format!(
-                r#"
-                select {{
-                    {trigger}
-                    box @part(content) {{
-                        flex-direction: "column"
-                        {rows}
-                    }}
-                }}
-                "#
-            ),
-            Self::Combobox => format!(
-                r#"
-                combobox {{
-                    {input}
-                    box @part(content) {{
-                        flex-direction: "column"
-                        {rows}
-                    }}
-                }}
-                "#
-            ),
-            Self::Autocomplete => format!(
-                r#"
-                autocomplete {{
-                    {input}
-                    box @part(content) {{
-                        flex-direction: "column"
-                        {rows}
-                    }}
-                }}
-                "#
-            ),
+            Self::Listbox => {
+                format!("listbox(key: \"custom_list\", a11y_label: \"Choices\") {{ {rows} }}")
+            }
+            Self::Select => {
+                format!("select() {{ {trigger}\n col() as part content {{ {rows} }} }}")
+            }
+            Self::Combobox => {
+                format!("combobox() {{ {input}\n col() as part content {{ {rows} }} }}")
+            }
+            Self::Autocomplete => {
+                format!("autocomplete() {{ {input}\n col() as part content {{ {rows} }} }}")
+            }
             Self::Palette | Self::StudioPalette => format!(
-                r#"
-                command_palette {{
-                    {trigger}
-                    box @part(content) {{
-                        flex-direction: "column"
-                        {input}
-                        box @part(results) {{
-                            flex-direction: "column"
-                            text @part(option) {{
-                                value: ""
-                                height: 24px
-                            }}
-                            text @part(option) {{
-                                value: ""
-                                height: 24px
-                            }}
-                            text @part(option) {{
-                                value: ""
-                                height: 24px
-                            }}
-                        }}
-                    }}
-                }}
-                "#
+                r#"command_palette() {{
+        {trigger}
+        col() as part content {{
+            {input}
+            col() as part results {{
+                text("", h: 24px) as part option
+                text("", h: 24px) as part option
+                text("", h: 24px) as part option
+            }}
+        }}
+    }}"#,
             ),
         };
         format!(
-            r#"
-            @fret(1)
-
-            template Main {{
-                box {{
-                    width: 100%
-                    height: 100%
-                    flex-direction: "column"
-                    {control}
-                    button &after {{
-                        key: "after"
-                        value: "After"
-                        height: 24px
-                    }}
-                }}
-            }}
-            "#
+            r#"@fret(1)
+export component Main() {{
+    col(w: 100%, h: 100%) {{
+        {control}
+        button(key: "after", a11y_label: "After", h: 24px)
+    }}
+}}
+"#
         )
     }
 }
 
 fn mount(kind: Kind, official: bool) -> FretTester {
-    let mut assets = FixtureAssets {
-        source: Arc::from(kind.source(official).into_bytes()),
-        builtin: BuiltinAssetProvider::new(),
-    };
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("fixture.fret").unwrap()).unwrap()
-    else {
-        panic!("missing fixture")
-    };
+    let blueprint = crate::package_fixtures::fixture(&kind.source(official));
     let mut store = fret_data::DataStore::new();
     let options = store.path("options");
-    let rows = [
-        ("aster", "Aster", false),
-        ("birch", "Birch", true),
-        ("cedar", "Cedar", false),
-    ]
-    .map(|(key, label, disabled)| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), key.into()),
-                ("label".into(), label.into()),
-                ("disabled".into(), UiValue::Bool(disabled)),
-            ]
-            .into_iter()
-            .collect(),
-        ))
-    });
+    let rows = [(1, "Aster", false), (2, "Birch", true), (3, "Cedar", false)].map(
+        |(key, label, disabled)| {
+            UiValue::Object(Arc::new(
+                [
+                    ("id".into(), UiValue::U64(key)),
+                    ("label".into(), label.into()),
+                    ("disabled".into(), UiValue::Bool(disabled)),
+                ]
+                .into_iter()
+                .collect(),
+            ))
+        },
+    );
     assert!(store.set(options, UiValue::List(rows.into())));
     let mut ui = FretTester::mount_with_store(
         blueprint,
@@ -371,9 +251,7 @@ fn replay(
     check_commit: bool,
 ) -> Result<(), &'static str> {
     let mut ui = mount(kind, official);
-    let (launcher, owner) = kind.parts(official);
-    let launcher = node(&ui, launcher);
-    let owner = node(&ui, owner);
+    let (launcher, owner) = kind.parts(&ui);
     let root = ui.root();
     assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, launcher));
     let mut bridge = Accessibility::default();
@@ -409,9 +287,9 @@ fn replay(
     let palette = matches!(kind, Kind::Palette | Kind::StudioPalette);
     let cedar_action = ui.store.action_interner_mut().intern("Cedar");
     let cedar_key = if palette {
-        cedar_action.0.to_string()
+        UiValue::from(cedar_action.0.to_string())
     } else if official && !matches!(kind, Kind::Listbox) {
-        "cedar".into()
+        UiValue::U64(3)
     } else {
         "last".into()
     };
@@ -493,10 +371,7 @@ fn replay(
                         }
                     } else {
                         assert!(output.actions.is_empty());
-                        assert_eq!(
-                            ui.base.state(control).unwrap().accepted_value().as_str(),
-                            Some(cedar_key.as_str())
-                        );
+                        assert_eq!(ui.base.state(control).unwrap().accepted_value(), &cedar_key);
                     }
                     assert!(
                         !ui.base
@@ -582,11 +457,16 @@ fn replay(
                     let active = active.unwrap_or_else(|| {
                         panic!("{kind:?} official={official} has no active descendant")
                     });
-                    assert_eq!(
-                        ui.tree.state_attr(active, "data-key"),
-                        Some(cedar_key.as_str()),
-                        "{kind:?} official={official}"
-                    );
+                    if let Some(key) = cedar_key.as_str() {
+                        assert_eq!(ui.tree.state_attr(active, "data-key"), Some(key));
+                    } else {
+                        assert_eq!(
+                            ui.mounted()
+                                .unwrap()
+                                .active_prop(&ui.store, active, "item-key"),
+                            Some(cedar_key.clone())
+                        );
+                    }
                     assert_eq!(active_label(&consumer, &bridge).as_deref(), Some("Cedar"));
                     assert_eq!(ui.tree.focused(), Some(owner));
                     assert_eq!(

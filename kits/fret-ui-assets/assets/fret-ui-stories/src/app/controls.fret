@@ -1,0 +1,55 @@
+// fret-story {"schema": 1, "title": "App input and choice controls", "symbols": ["Input", "InputGroup", "Autocomplete", "CheckboxGroup", "RangeSlider", "Stepper", "Toggle", "ToggleGroup", "ButtonGroup", "Button"], "viewport": [720, 760]}
+@fret(1)
+@story("app.controls")
+
+import "@fret_ui/app" as app
+
+export import "./_themes.fret"
+
+const choices: List<app::ChoiceItem> = [{ id: 1u64, label: "Atlas" }, { id: 2u64, label: "Orion" }]
+
+action save()
+
+export component Story() {
+    state name: String = "Atlas"
+    state workspace: RowKey = 1u64
+    state current_step: RowKey? = 1u64
+    state checked: List<RowKey> = [1u64]
+    state selected: List<RowKey> = [1u64]
+    state enabled: Bool = false
+    state range: List<Number> = [25.0, 75.0]
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 20dp,
+        gap: 12dp,
+        bg: $app::AppTokens.surface.base,
+    ) {
+        app::Input(label: "Project name", value <=> name)
+        app::InputGroup(prefix_text: "Workspace")
+        app::Autocomplete(items: choices, value <=> workspace, label: "Workspace")
+        app::CheckboxGroup(items: choices, selected <=> checked)
+        app::RangeSlider(value <=> range)
+        app::Stepper(
+            steps: [{ id: 1u64, label: "Atlas" }, { id: 2u64, label: "Orion" }],
+            current: current_step,
+        ) {
+            on request_step(step) => set current_step = step
+        }
+        app::Toggle(checked <=> enabled, label: "Show guides")
+        app::ToggleGroup::<List<RowKey>>(items: choices, selected <=> selected, multiple: true)
+        app::ButtonGroup() {
+            app::Button &save_button(label: "Save") {
+                override part caption {
+                    font_weight: 600
+                }
+                on activate => emit save()
+            }
+            app::Button(label: "Preview", variant: .Outline) {
+                override part caption {
+                    truncate: true
+                }
+            }
+        }
+    }
+}

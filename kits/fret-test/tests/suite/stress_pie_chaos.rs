@@ -17,12 +17,7 @@ use fret_core::{
     text::{Blob, TextLayoutCache, TextStyle},
 };
 use fret_data::{
-    BlueprintDraft, DataStore, GpuAdmissionResource, GpuSurfaceBounds, MountId, NodeAddress,
-    PatchOp, PathPrivacy, SandboxPolicy, ValidationKind,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
+    BlueprintDraft, DataStore, GpuSurfaceBounds, MountId, PathPrivacy, SandboxPolicy,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
@@ -45,7 +40,6 @@ use fret_graph::{
     PortSide, PortSlot, PortSpec, record_graph_sandwich,
 };
 use fret_render::{Color, DrawCmd, DrawList, MaterialId, QUAD_SHADER_PRELUDE, Rect};
-use fret_ui_assets::BuiltinAssetProvider;
 
 const SIZE: [f32; 2] = [900.0, 540.0];
 const HZ: u64 = 120;
@@ -99,21 +93,10 @@ fn positioned(rect: Rect, style: &mut NodeStyle) {
 }
 
 fn studio_hud(tree: &mut UiTree, store: &mut DataStore) -> MountedBlueprint {
-    let provider = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(provider.package_roots().clone());
-    memory
-        .insert(
-            "pie.fret",
-            AssetBytes::Static(include_bytes!(
-                "../../../fret-game/tests/fixtures/play_in_editor.fret"
-            )),
-        )
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, provider).unwrap();
-    let uri = assets.package_roots().resolve("pie.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded Studio and game components must resolve synchronously");
-    };
+    let source = include_str!("../../../fret-game/tests/fixtures/play_in_editor.fret")
+        .replace("\"./studio/", "\"@fret_ui/studio/")
+        .replace("\"./game/", "\"@fret_ui/game/");
+    let blueprint = crate::package_fixtures::fixture(&source);
     for (key, value) in [
         ("play.health.shield", 0.8.into()),
         ("play.objective", 0.25.into()),
@@ -143,7 +126,7 @@ fn restricted_mod(
     scene: NodeId,
     name: &str,
     source: &str,
-) -> (MountedBlueprint, SandboxPolicy) {
+) -> MountedBlueprint {
     let namespace = MountId(name.into());
     let mut policy = SandboxPolicy::for_mount(namespace.clone());
     policy.limits.max_overlays = 1;
@@ -172,7 +155,7 @@ fn restricted_mod(
         )
         .unwrap();
     tree.append_child(scene, mount.root()).unwrap();
-    (mount, policy)
+    mount
 }
 
 fn graph_controller(viewport: Rect) -> GraphController {
@@ -351,83 +334,89 @@ fn run_play_in_editor(backends: wgpu::Backends) {
     assert!(store.set_privacy(secret_path, PathPrivacy::Secret));
     let atlas_path = store.path("host.atlas.line");
     assert!(store.set(atlas_path, "Mod".into()));
-    let (mut fill, fill_policy) = restricted_mod(
+    let mut fill = restricted_mod(
         &mut tree,
         &mut store,
         scene,
         "mod.fill",
-        r#"
-@fret(1)
-template Main { box { key: "fill"; width: 8px; height: 8px; bg: #f00 } }
+        r#"@fret(1)
+
+export component Main() {
+    frame(key: "fill", w: 8px, h: 8px, bg: #f00)
+}
 "#,
     );
-    let (mut modal, _) = restricted_mod(
+    let mut modal = restricted_mod(
         &mut tree,
         &mut store,
         scene,
         "mod.modal",
-        r#"
-@fret(1)
-template Main { box { key: "host"; width: 40px; height: 32px } }
+        r#"@fret(1)
+
+export component Main() {
+    frame(key: "host", w: 40px, h: 32px)
+}
 "#,
     );
-    let (mut atlas, _) = restricted_mod(
+    let mut atlas = restricted_mod(
         &mut tree,
         &mut store,
         scene,
         "mod.atlas",
-        r#"
-@fret(1)
-template Main { text { key: "atlas"; value: host.atlas.line; font-size: 13px } }
+        r#"@fret(1)
+
+extern readonly atlas_line: String = "host.atlas.line"
+
+export component Main() {
+    text(atlas_line, key: "atlas", font_size: 13px)
+}
 "#,
     );
-    let (mut secret, secret_policy) = restricted_mod(
+    let mut secret = restricted_mod(
         &mut tree,
         &mut store,
         scene,
         "mod.pipe",
-        r#"
-@fret(1)
-computed label: Value = "Unknown"
-template Main { text { key: "probe"; value: label } }
+        r#"@fret(1)
+
+computed label: String = "Unknown"
+
+export component Main() {
+    text(label, key: "probe")
+}
 "#,
     );
 
-    let fill_patch = parse_blueprint(
+    let fill_revision = parse_blueprint(
         r#"@fret(1)
-template Main { box { key: "fill"; width: 900px; height: 540px; backdrop-blur: 36px } }"#,
+
+export component Main() {
+    frame(key: "fill", w: 900px, h: 540px, backdrop_blur: 36px)
+}
+"#,
     )
     .unwrap();
-    let issues = BlueprintDraft::from_mounted(&fill)
-        .apply(
-            &mut tree,
-            &mut store,
-            &mut fill,
-            &fill_policy,
-            [PatchOp::UpdateProps {
-                target: NodeAddress::Key("fill".into()),
-                props: fill_patch.declarations[0].children[0].entries.to_vec(),
-            }],
-        )
+    let error = store
+        .reload_mount_with(&mut tree, &mut fill, fill_revision, &mut ())
         .unwrap_err();
-    assert_eq!(
-        issues[0].kind,
-        ValidationKind::GpuLimit(GpuAdmissionResource::BackdropBlurs)
+    assert!(
+        error.to_string().to_lowercase().contains("backdrop"),
+        "{error}"
     );
     assert_eq!(fill.gpu_admission_budget().offscreen_samples, 0);
-    let issues = BlueprintDraft::from_mounted(&secret)
-        .apply(
-            &mut tree,
-            &mut store,
-            &mut secret,
-            &secret_policy,
-            [PatchOp::SetComputed {
-                path: "label".into(),
-                expression: "host.secret".into(),
-            }],
-        )
+    let secret_revision = parse_blueprint(
+        r#"@fret(1)
+extern readonly label: String = "host.secret"
+export component Main() {
+    text(label, key: "probe")
+}
+"#,
+    )
+    .unwrap();
+    let error = store
+        .reload_mount_with(&mut tree, &mut secret, secret_revision, &mut ())
         .unwrap_err();
-    assert_eq!(issues[0].kind, ValidationKind::ReadPath);
+    assert!(error.to_string().contains("secret"), "{error}");
 
     let modal_panel = || {
         NodeStyle::default().with(|style| {

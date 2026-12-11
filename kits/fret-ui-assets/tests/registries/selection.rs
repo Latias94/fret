@@ -1,9 +1,9 @@
-use std::{iter, time::Duration};
+use std::time::Duration;
 
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeReason, ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, PseudoState, UiAction, UiTree,
+    NodeId, NodeKind, PseudoState, UiAction,
     input::EditPhase,
     layout::Direction,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -11,47 +11,45 @@ use fret_core::{
 use fret_data::{DataStore, UiValue};
 use fret_test::{Finder, FretTester};
 
-use super::{ExpectedWrite, accept_write, mount_registry_fixture, token};
+use super::{ExpectedWrite, accept_write, mount_registry_fixture, package_fixtures::part};
 
-const SELECT: &str = r#"
-@fret(1)
+const SELECT: &str = r#"@fret(1)
 
-import "themes/light.fret"
-import "components/select.fret"
+import { Select, ChoiceItem } from "@fret_ui/app/components/select.fret"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+
+theme select_density for AppTokens {
+    space {
+        xs = 5px
+        sm = 13px
+        lg = 21px
+    }
+}
+
 extern chosen: RowKey?
+
 extern readonly presets: List<ChoiceItem>
-template Main {
-    box {
-        width: 200px
-        flex-direction: "column"
-        @tokens {
-            space.xs: 5
-            space.sm: 13
-            space.lg: 21
-        }
+
+export component Main() {
+    col(w: 200px) @theme(apply: select_density) {
+        frame(key: "active_option_border", w: 0px, h: 0px, bg: $AppTokens.border.strong)
         Select(label: "Quality", options: presets, value <=> chosen, max_popup_height: 112)
-        button &after {
-            key: "after"
-            width: 80px
-            height: 24px
-            label: "After"
-        }
+        button &after(key: "after", w: 80px, h: 24px, a11y_label: "After")
     }
 }
 "#;
 
-const COMBOBOX: &str = r#"
-@fret(1)
+const COMBOBOX: &str = r#"@fret(1)
 
-import "themes/light.fret"
-import "components/combobox.fret"
-import "components/select.fret"
+import { Combobox } from "@fret_ui/app/components/combobox.fret"
+import { ChoiceItem } from "@fret_ui/app/components/select.fret"
+
 extern chosen: RowKey?
+
 extern readonly presets: List<ChoiceItem>
-template Main {
-    box {
-        width: 200px
-        flex-direction: "column"
+
+export component Main() {
+    col(w: 200px) {
         Combobox(label: "Quality", items: presets, value <=> chosen)
     }
 }
@@ -65,7 +63,7 @@ fn mount(source: &str, store: DataStore) -> FretTester {
 
 fn set_presets<'a>(
     store: &mut DataStore,
-    rows: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    rows: impl IntoIterator<Item = (u64, &'a str, bool)>,
 ) {
     let list = rows
         .into_iter()
@@ -74,7 +72,7 @@ fn set_presets<'a>(
                 [
                     ("id".into(), id.into()),
                     ("label".into(), label.into()),
-                    ("disabled".into(), disabled.into()),
+                    (4u64.into(), disabled.into()),
                 ]
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>()
@@ -84,21 +82,6 @@ fn set_presets<'a>(
         .collect();
     let path = store.path("presets");
     assert!(store.set(path, UiValue::List(list)));
-}
-
-fn descendants(tree: &UiTree, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    let mut pending = vec![root];
-    iter::from_fn(move || {
-        let next = pending.pop()?;
-        pending.extend(tree.children(next).iter().rev().copied());
-        Some(next)
-    })
-}
-
-fn keyed(ui: &FretTester, key: &str) -> NodeId {
-    descendants(&ui.tree, ui.root())
-        .find(|&id| ui.tree.key(id) == Some(key))
-        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
 fn option(ui: &FretTester, label: &str) -> NodeId {
@@ -129,13 +112,17 @@ fn open_select(ui: &mut FretTester) {
 #[test]
 fn option_checkmarks_follow_the_receipt_before_host_readback() {
     for source in [SELECT, COMBOBOX] {
-        let source = source.replace("value <=> chosen", "open: true, value <=> chosen");
+        let source = source
+            .replace("extern chosen: RowKey?", "extern chosen: RowKey?\nextern open: Bool?")
+            .replace("value <=> chosen", "open <=> open, value <=> chosen");
         let mut store = DataStore::new();
+        let open = store.path("open");
+        assert!(store.set(open, true.into()));
         let chosen = store.path("chosen");
-        assert!(store.set(chosen, "draft".into()));
+        assert!(store.set(chosen, 1u64.into()));
         set_presets(
             &mut store,
-            [("draft", "Draft", false), ("high", "High", false)],
+            [(1u64, "Draft", false), (2u64, "High", false)],
         );
         let mut ui = mount(&source, store);
         ui.pump(Duration::from_millis(120)).unwrap();
@@ -160,21 +147,21 @@ fn option_checkmarks_follow_the_receipt_before_host_readback() {
             .find(|action| {
                 matches!(action, UiAction::SetPath {
             path, phase: EditPhase::Commit, mode: EditMode::Absolute(value), ..
-        } if *path == chosen && value.as_str() == Some("high"))
+        } if *path == chosen && value.as_u64() == Some(2u64))
             })
             .unwrap();
         let revision = ui.store.revision(chosen).unwrap() + 1;
         assert!(ui.acknowledge_base_write(
             write,
             WriteOutcome::Accepted {
-                canonical: "high".into(),
+                canonical: 2u64.into(),
                 revision,
             }
         ));
         ui.pump(Duration::ZERO).unwrap();
         assert_eq!(
-            ui.store.get(chosen).and_then(UiValue::as_str),
-            Some("draft")
+            ui.store.get(chosen).and_then(UiValue::as_u64),
+            Some(1u64)
         );
         assert_eq!((opacity(&ui, old), opacity(&ui, new)), (0.0, 1.0));
     }
@@ -206,23 +193,23 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         let mut store = DataStore::new();
         store.set_system_locale(Some(locale), direction);
         let chosen = store.path("chosen");
-        assert!(store.set(chosen, "balanced".into()));
+        assert!(store.set(chosen, 3u64.into()));
         set_presets(
             &mut store,
             [
-                ("balanced", "Balanced", false),
-                ("disabled", "Disabled", true),
-                ("draft", "Draft", false),
-                ("fast", "Fast", false),
-                ("slow", "Slow", false),
-                ("high", "High", false),
+                (3u64, "Balanced", false),
+                (4u64, "Disabled", true),
+                (1u64, "Draft", false),
+                (5u64, "Fast", false),
+                (6u64, "Slow", false),
+                (2u64, "High", false),
             ],
         );
         let mut ui = mount(SELECT, store);
-        let trigger = keyed(&ui, "select_trigger");
-        let caption = keyed(&ui, "select_value");
-        let popup = keyed(&ui, "select_options");
-        let viewport = keyed(&ui, "scroll_area_viewport");
+        let trigger = part(&ui, "trigger");
+        let caption = part(&ui, "value_label");
+        let popup = part(&ui, "content");
+        let [viewport] = *ui.tree.children(popup) else { panic!("select content must contain its viewport"); };
         assert!(ui.tree.set_focus_in(ui.root(), trigger));
         open_select(&mut ui);
         let balanced = option(&ui, "Balanced");
@@ -261,14 +248,10 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
                 .contains(SemanticsFlags::DISABLED)
         );
         let draft = option(&ui, "Draft");
-        let focus_shadow = |ui: &FretTester, node| {
-            ui.tree.style(node).unwrap().decoration.and_then(|d| {
-                d.shadows
-                    .into_iter()
-                    .find(|shadow| shadow.inset && shadow.spread == 2.0)
-            })
-        };
-        assert!(focus_shadow(&ui, draft).is_none());
+        let border = ui.tree.find_by_key(ui.root(), "active_option_border").unwrap();
+        let expected_border = ui.tree.style(border).unwrap().background;
+        let active_border = |ui: &FretTester, node| ui.tree.style(node).unwrap().border_color;
+        assert_ne!(active_border(&ui, draft), expected_border);
         key(
             &mut ui,
             KeyCode::Arrow(NavDirection::Down),
@@ -279,10 +262,7 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
             Some(draft)
         );
         ui.pump(Duration::ZERO).unwrap();
-        assert_eq!(
-            focus_shadow(&ui, draft).unwrap().color,
-            token(&ui, "$border.focus")
-        );
+        assert_eq!(active_border(&ui, draft), expected_border);
         key(
             &mut ui,
             KeyCode::Character("h".into()),
@@ -294,15 +274,12 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
             Some(high)
         );
         ui.pump(Duration::ZERO).unwrap();
-        assert!(focus_shadow(&ui, draft).is_none());
-        assert_eq!(
-            focus_shadow(&ui, high).unwrap().color,
-            token(&ui, "$border.focus")
-        );
+        assert_ne!(active_border(&ui, draft), expected_border);
+        assert_eq!(active_border(&ui, high), expected_border);
         assert_eq!(ui.tree.focused(), Some(trigger));
         assert_eq!(
-            ui.store.get(chosen).and_then(UiValue::as_str),
-            Some("balanced")
+            ui.store.get(chosen).and_then(UiValue::as_u64),
+            Some(3u64)
         );
         assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
         key(&mut ui, KeyCode::Escape, Modifiers::default());
@@ -319,7 +296,7 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         assert!(!ui.tree.layers().contains(popup));
         assert_eq!(ui.tree.focused(), Some(trigger));
         key(&mut ui, KeyCode::Tab, Modifiers::default());
-        assert_eq!(ui.tree.focused(), Some(keyed(&ui, "after")));
+        assert_eq!(ui.tree.focused(), Some(ui.tree.find_by_key(ui.root(), "after").unwrap()));
     }
 }
 
@@ -327,14 +304,14 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
 fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     let mut store = DataStore::new();
     let chosen = store.path("chosen");
-    assert!(store.set(chosen, "high".into()));
-    let blocked = ("blocked", "Blocked", true);
-    let fresh = ("balanced", "Balanced", false);
-    set_presets(&mut store, [blocked, fresh, ("high", "High", false)]);
+    assert!(store.set(chosen, 2u64.into()));
+    let blocked = (7u64, "Blocked", true);
+    let fresh = (3u64, "Balanced", false);
+    set_presets(&mut store, [blocked, fresh, (2u64, "High", false)]);
     let mut ui = mount(SELECT, store);
-    let trigger = keyed(&ui, "select_trigger");
-    let label = keyed(&ui, "select_value");
-    let popup = keyed(&ui, "select_options");
+    let trigger = part(&ui, "trigger");
+    let label = part(&ui, "value_label");
+    let popup = part(&ui, "content");
     assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("High".into())));
     assert_eq!(
         ui.tree.semantic_node(trigger).unwrap().described_by,
@@ -342,12 +319,12 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     );
     assert!(ui.tree.set_focus_in(ui.root(), trigger));
     for rows in [
-        vec![blocked, fresh, ("high", "High", true)],
+        vec![blocked, fresh, (2u64, "High", true)],
         vec![blocked, fresh],
     ] {
         set_presets(&mut ui.store, rows);
         ui.pump(Duration::ZERO).unwrap();
-        assert_eq!(ui.store.get(chosen).and_then(UiValue::as_str), Some("high"));
+        assert_eq!(ui.store.get(chosen).and_then(UiValue::as_u64), Some(2u64));
         open_select(&mut ui);
         let fallback = option(&ui, "Balanced");
         assert_eq!(ui.tree.focused(), Some(trigger));
@@ -367,13 +344,14 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     }
     open_select(&mut ui);
     key(&mut ui, KeyCode::Enter, Modifiers::default());
-    let control = keyed(&ui, "select");
+    let mount = ui.mounted().unwrap();
+    let control = mount.live_nodes().find(|&node| mount.tag(node) == Some("select")).unwrap();
     accept_write(
         &mut ui,
         control,
         chosen,
-        "balanced",
-        ExpectedWrite::Base("high".into()),
+        3u64,
+        ExpectedWrite::Base(2u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
     assert!(
@@ -395,12 +373,12 @@ fn select_projects_and_handles_native_accesskit_expansion() {
 
     let mut store = DataStore::new();
     let chosen = store.path("chosen");
-    assert!(store.set(chosen, "high".into()));
-    set_presets(&mut store, [("high", "High", false)]);
+    assert!(store.set(chosen, 2u64.into()));
+    set_presets(&mut store, [(2u64, "High", false)]);
     let mut ui = mount(SELECT, store);
     let root = ui.root();
-    let trigger = keyed(&ui, "select_trigger");
-    let popup = keyed(&ui, "select_options");
+    let trigger = part(&ui, "trigger");
+    let popup = part(&ui, "content");
     let mut a11y = Accessibility::default();
     a11y.set_active(true);
     let mut text = TextLayoutCache::new();
@@ -424,7 +402,7 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         assert_eq!(node.has_popup(), Some(HasPopup::Listbox));
         assert_eq!(
             node.described_by(),
-            &[a11y.published_id(keyed(&ui, "select_value")).unwrap()]
+            &[a11y.published_id(part(&ui, "value_label")).unwrap()]
         );
         assert_eq!(node.is_expanded(), Some(expanded));
         assert!(node.supports_action(action));
@@ -479,21 +457,21 @@ fn select_projects_and_handles_native_accesskit_expansion() {
 fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     let mut store = DataStore::new();
     let chosen = store.path("chosen");
-    assert!(store.set(chosen, "draft".into()));
+    assert!(store.set(chosen, 1u64.into()));
     set_presets(
         &mut store,
         [
-            ("draft", "Draft", false),
-            ("blocked", "High (unavailable)", true),
-            ("high", "High", false),
-            ("very-high", "Very high", false),
+            (1u64, "Draft", false),
+            (7u64, "High (unavailable)", true),
+            (2u64, "High", false),
+            (8u64, "Very high", false),
         ],
     );
     let mut ui = mount(COMBOBOX, store);
-    let popup = keyed(&ui, "combobox_popup");
-    let search = keyed(&ui, "combobox_search");
-    let trigger = keyed(&ui, "combobox_trigger");
-    ui.click(&Finder::Key("combobox_trigger"), true).unwrap();
+    let popup = part(&ui, "content");
+    let search = part(&ui, "input");
+    let trigger = part(&ui, "trigger");
+    ui.click(&Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)), true).unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
     assert_eq!(ui.tree.focused(), Some(search));
 
@@ -504,18 +482,15 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
             .find(&ui.snapshot())
             .is_empty()
     );
-    assert_eq!(Finder::Key("combobox_empty").find(&ui.snapshot()).len(), 1);
+    let empty = part(&ui, "empty");
+    assert!(ui.tree.is_painted(empty));
     assert!(ui.tree.set_text_selection_utf16(search, [0, 3]));
     assert!(
         ui.dispatch(InputEvent::TextCommit(" HIGH ".into()))
             .consumed
     );
     ui.pump(Duration::ZERO).unwrap();
-    assert!(
-        Finder::Key("combobox_empty")
-            .find(&ui.snapshot())
-            .is_empty()
-    );
+    assert!(!ui.tree.is_painted(empty));
     assert_eq!(
         Finder::Role(SemanticsRole::Option)
             .find(&ui.snapshot())
@@ -602,7 +577,7 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     else {
         panic!("expected a begin and commit on the host path");
     };
-    assert_eq!(value.as_str(), Some("high"));
+    assert_eq!(value.as_u64(), Some(2u64));
     assert!(ui.acknowledge_base_write(
         commit,
         WriteOutcome::Rejected(WriteRejection {
@@ -624,14 +599,14 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         .find(|action| {
             matches!(action, UiAction::SetPath {
         path, mode: EditMode::Absolute(value), phase: EditPhase::Commit, ..
-    } if *path == chosen && value.as_str() == Some("high"))
+    } if *path == chosen && value.as_u64() == Some(2u64))
         })
         .unwrap();
-    assert!(ui.store.set(chosen, "high".into()));
+    assert!(ui.store.set(chosen, 2u64.into()));
     assert!(ui.acknowledge_base_write(
         commit,
         WriteOutcome::Accepted {
-            canonical: "high".into(),
+            canonical: 2u64.into(),
             revision: 7
         }
     ));
@@ -648,9 +623,9 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
             .map(|label| (label.as_str(), label.as_str(), true)),
     );
     ui.pump(Duration::ZERO).unwrap();
-    ui.click(&Finder::Key("combobox_trigger"), true).unwrap();
+    ui.click(&Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)), true).unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
-    let viewport = keyed(&ui, "scroll_area_viewport");
+    let [viewport] = *ui.tree.children(popup) else { panic!("select content must contain its viewport"); };
     assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
     key(
         &mut ui,

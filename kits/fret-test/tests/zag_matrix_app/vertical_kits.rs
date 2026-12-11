@@ -11,10 +11,6 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SurfaceEnvironment, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_datetime::{
@@ -28,7 +24,6 @@ use fret_table::{
     WindowRequest,
 };
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
 use super::live_access::LiveAccess;
 
@@ -38,15 +33,7 @@ mod calendar_appearance;
 const SIZE: (f32, f32) = (480.0, 476.0);
 
 fn mount(source: &'static str, store: DataStore, high_contrast: bool) -> FretTester {
-    let uri = AssetUri::new("zag_app_vertical.fret").unwrap();
-    let mut fixture = MemoryAssetProvider::default();
-    fixture
-        .insert(uri.as_str(), AssetBytes::Static(source.as_bytes()))
-        .unwrap();
-    let mut provider = CompositeAssetProvider::new(fixture, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
-        panic!("embedded app fixture must load");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut env = SurfaceEnvironment::new(ViewportMetrics::new(SIZE.into()), 96.0, 1.0);
     env.high_contrast = high_contrast;
     env.reduced_motion = Some(true);
@@ -143,14 +130,21 @@ fn date_picker_keyboard_and_pointer_replay_navigation_veto_and_validation() {
     publish_date(&mut store, &picker, &labels);
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
-import "@fret-ui/app/components/date_picker.fret"
-import { CalendarView } from "@fret-ui/app/components/calendar.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { DatePicker, DatePickerView } from "@fret_ui/app/components/date_picker.fret"
+
+import { CalendarView } from "@fret_ui/app/components/calendar.fret"
+
 extern readonly date: DatePickerView = "date"
+
 extern readonly month: CalendarView = "month"
-template Main {
-    col { width: 100%; height: 100%; padding: 12px
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px) {
         DatePicker(view: date, calendar_view: month, label: "Visit date")
     }
 }
@@ -341,10 +335,13 @@ fn row_node(table: &MountedTable, index: usize) -> Option<NodeId> {
 fn official_data_table_skips_disabled_rows_cancels_marquee_and_retires_scrolled_ids() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/data_table.fret"
-template Main {
-    DataTable(columns: [{ id: "name", label: "Name" }], viewport_height: 120)
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { DataTable } from "@fret_ui/app/components/data_table.fret"
+
+export component Main() {
+    DataTable(columns: [{ id: 1u64, label: "Name" }], viewport_height: 120)
 }
 "#,
         DataStore::new(),
@@ -360,7 +357,10 @@ template Main {
     let table = tables.get_mut(viewport).unwrap();
     table
         .table
-        .set_columns(vec![ColumnDef::new("name", 180.0)])
+        .set_columns(vec![ColumnDef::new(
+            fret_base::RowKey::Uint(1).focus_key(),
+            180.0,
+        )])
         .unwrap();
     table
         .table
@@ -471,9 +471,14 @@ fn sync_grid(ui: &mut FretTester, grids: &mut GridMounts, viewport: NodeId) {
                 ..
             } = change
             {
-                let text = key.as_str().unwrap();
-                tree.node_mut(node).unwrap().set_text(text).unwrap();
-                tree.set_pseudo_state(node, fret_core::PseudoState::DISABLED, text == "row-01");
+                let fret_base::RowKey::Uint(index) = *key else {
+                    panic!("expected numeric grid key: {key:?}")
+                };
+                tree.node_mut(node)
+                    .unwrap()
+                    .set_text(format!("row-{index:02}"))
+                    .unwrap();
+                tree.set_pseudo_state(node, fret_core::PseudoState::DISABLED, index == 1);
             }
         })
         .unwrap();
@@ -484,16 +489,18 @@ fn sync_grid(ui: &mut FretTester, grids: &mut GridMounts, viewport: NodeId) {
 fn official_data_grid_skips_disabled_tiles_and_keeps_host_selection_after_veto() {
     let mut store = DataStore::new();
     let picked = store.path("picked");
-    assert!(store.set(picked, "row-00".into()));
+    assert!(store.set(picked, 0_u64.into()));
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/data_grid.fret"
-extern picked: Value
-template Main {
-    DataGrid(selection <=> picked, tile_width: 60, tile_height: 32, viewport_height: 96, overscan: 0) {
-        root { width: 94px }
-    }
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { DataGrid } from "@fret_ui/app/components/data_grid.fret"
+
+extern picked: RowKey?
+
+export component Main() {
+    DataGrid(selection <=> picked, tile_width: 60, tile_height: 32, viewport_height: 96, overscan: 0, w: 94px)
 }
 "#,
         store,
@@ -516,12 +523,9 @@ template Main {
     grid.set_sections(vec![GridSection {
         category: None,
         items: (0..80)
-            .map(|index| {
-                let name = row_key(index);
-                GridItem {
-                    key: name.as_str().into(),
-                    value: name.into(),
-                }
+            .map(|index| GridItem {
+                key: fret_base::RowKey::Uint(index),
+                value: UiValue::U64(index),
             })
             .collect(),
     }])
@@ -531,7 +535,7 @@ template Main {
         grids
             .get(viewport)
             .unwrap()
-            .node(&GridSlot::Item(row_key(index).as_str().into()))
+            .node(&GridSlot::Item(fret_base::RowKey::Uint(index)))
     };
     let [first, disabled, third] = [0, 1, 2].map(|index| tile(&grids, index).unwrap());
     let mut live = LiveAccess::new(&ui);
@@ -578,7 +582,7 @@ template Main {
         (
             UiAction::SetPath { path: baseline, phase: fret_core::EditPhase::Begin, tx: started, .. },
             UiAction::SetPath { path, phase: fret_core::EditPhase::Commit, mode: fret_core::EditMode::Absolute(value), tx, .. },
-        ) if *baseline == picked && *path == picked && tx == started && value.as_str() == Some("row-02")
+        ) if *baseline == picked && *path == picked && tx == started && *value == UiValue::U64(2)
     ));
     let edit = grids.selection_edit_key(&proposal).unwrap();
     assert!(grids.acknowledge_selection_write(
@@ -592,10 +596,7 @@ template Main {
     ));
     sync_grid(&mut ui, &mut grids, viewport);
     live.replay(&ui);
-    assert_eq!(
-        ui.store.get(picked).and_then(UiValue::as_str),
-        Some("row-00")
-    );
+    assert_eq!(ui.store.get(picked), Some(&UiValue::U64(0)));
     assert_eq!(live.node(first).data().is_selected(), Some(true));
     assert_eq!(live.node(third).data().is_selected(), Some(false));
     let end = Modifiers {

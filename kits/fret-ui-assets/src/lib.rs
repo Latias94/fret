@@ -14,7 +14,7 @@ pub mod app_core {
     };
 
     /// Canonical URI of the App core entry point.
-    pub const ENTRY: &str = "@fret-ui/app/core.fret";
+    pub const ENTRY: &str = "@fret_ui/app/src/core.fret";
 }
 
 /// Versioned catalog for a set of packages distributed together.
@@ -97,7 +97,7 @@ pub enum AssetKind {
     Other,
 }
 
-/// Serves the built-in `@fret-ui` packages from static embedded bytes.
+/// Serves the built-in `@fret_ui` packages from static embedded bytes.
 #[derive(Debug)]
 pub struct BuiltinAssetProvider {
     roots: &'static PackageRoots,
@@ -109,7 +109,9 @@ impl BuiltinAssetProvider {
         let roots = ROOTS.get_or_init(|| {
             let mut roots = PackageRoots::new();
             for package in PACKAGES {
-                roots.insert(package.id).expect("built-in package root");
+                roots
+                    .insert_library(package.id)
+                    .expect("built-in library root");
             }
             roots
         });
@@ -127,17 +129,18 @@ impl BuiltinAssetProvider {
         })
     }
 
-    /// Returns canonical catalog sources in URI order from `@fret-ui/stories`.
+    /// Returns canonical catalog sources in URI order from `@fret_ui/stories/src/`.
     /// The package index and underscore-prefixed support modules are excluded.
     pub fn story_sources(&self) -> impl Iterator<Item = (AssetUri, &'static str)> + use<> {
         let roots = self.roots;
         PACKAGES
             .iter()
-            .find(|package| package.id == "@fret-ui/stories")
+            .find(|package| package.id == "@fret_ui/stories")
             .into_iter()
             .flat_map(|package| package.assets)
             .filter_map(move |asset| {
-                let (_, name) = asset.uri.rsplit_once('/')?;
+                let relative = asset.uri.strip_prefix("@fret_ui/stories/src/")?;
+                let name = relative.rsplit('/').next()?;
                 if name == "index.fret" || !name.ends_with(".fret") || name.starts_with('_') {
                     return None;
                 }

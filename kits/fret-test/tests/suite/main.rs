@@ -20,3 +20,6 @@ mod stress_citadel_stash;
 mod stress_phantom_stage;
 mod stress_pie_chaos;
 mod tape;
+
+#[path = "../../../fret-ui-assets/tests/fixtures/packages.rs"]
+mod package_fixtures;

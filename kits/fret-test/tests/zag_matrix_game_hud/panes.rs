@@ -1,6 +1,6 @@
 use fret_a11y::accesskit::Role;
 use fret_core::{
-    KeyCode, NodeKind, PseudoState,
+    KeyCode, PseudoState,
     behaviors::{Interaction, Layer, LayerKind, PortalClip, PortalModal},
     layout::Direction,
     semantics::SemanticsRole,
@@ -28,10 +28,12 @@ fn stat_diff_card_keeps_complete_headers_and_deltas_when_text_scale_doubles() {
     let size = (600.0, 260.0);
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/game/components/stat_diff_card.fret"
-template Scene {
-    col { key: "stat-fixture"; width: 100vw; height: 100vh; padding: 10px; bg: #060b12
-        StatDiffCard(stats: [{ id: "damage", label: "Damage", equipped: 0, candidate: 123.45, unit: "%" }])
+
+import { StatDiffCard } from "@fret_ui/game/components/stat_diff_card.fret"
+
+export component Scene() {
+    col(key: "stat-fixture", w: 100vw, h: 100vh, pad: 10px, bg: #060b12) {
+        StatDiffCard(stats: [{ id: 1u64, label: "Damage", equipped: 0, candidate: 123.45, unit: "%" }])
     }
 }
 "#,
@@ -39,16 +41,21 @@ template Scene {
         size,
         MountOptions::default(),
     );
-    let expected =
-        [
-            "Equipped", "New", "Change", "Damage", "0%", "123.45%", "+123.45%",
-        ]
-        .map(|label| {
-            let node = ui.tree.node_ids().find(|&node| {
-                matches!(ui.tree.kind(node), Some(NodeKind::Text(value)) if value == label)
-            }).unwrap_or_else(|| panic!("missing comparison text {label}"));
-            (node, label)
-        });
+    let expected = [
+        "Equipped", "New", "Change", "Damage", "0%", "123.45%", "+123.45%",
+    ]
+    .map(|label| {
+        let node = ui
+            .tree
+            .node_ids()
+            .find(|&node| {
+                ui.tree
+                    .text_content(node)
+                    .is_some_and(|text| text.as_str() == label)
+            })
+            .unwrap_or_else(|| panic!("missing comparison text {label}"));
+        (node, label)
+    });
     let header = expected[0].0;
     let original = ui.tree.visual_bounds(header).unwrap().width;
     paint_probe::assert_full_ink(&mut ui, &expected, 1.0);
@@ -89,7 +96,7 @@ fn open_chat_history_takes_tab_and_page_down_then_hands_focus_back_on_close() {
         stack::{ActivatableStack, InputRoutePolicy},
     };
 
-    let messages = (0_i64..24)
+    let messages = (0_u64..24)
         .map(|index| {
             super::record([
                 ("id", index.into()),
@@ -100,17 +107,25 @@ fn open_chat_history_takes_tab_and_page_down_then_hands_focus_back_on_close() {
         .collect();
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/hud/chat_overlay.fret"
+
+import { ChatMessage, ChatOverlay } from "@fret_ui/hud_recipes/chat_overlay.fret"
+
 extern opened: Bool
+
 extern messages: List<ChatMessage>
+
 state draft: String = ""
+
 action behind()
-template Scene {
-    col { key: "hud"; width: 400px; height: 260px
-        button("Open chat") { key: "open-chat"; height: 32px }
-        box { position: "relative"; width: 360px; height: 192px
-            button("Behind chat") { key: "behind"; focusable: false; position: "absolute"; inset: 0px; on click => emit behind() }
-            ChatOverlay(messages: messages, draft <=> draft, open: opened)
+
+export component Scene() {
+    col(key: "hud", w: 400px, h: 260px) {
+        button(a11y_label: "Open chat", key: "open-chat", h: 32px)
+        stack(w: 360px, h: 192px) {
+            button(a11y_label: "Behind chat", key: "behind", focusable: false, inset: 0px, anchor: .top_start) {
+                on click => emit behind()
+            }
+            ChatOverlay(key: "hud-chat", messages: messages, draft <=> draft, open: opened)
         }
     }
 }
@@ -159,7 +174,10 @@ template Scene {
     ui.pump_until_settled().unwrap();
     assert!(ui.tree.scroll_offset(log)[1] > initial);
     super::key(&mut ui, KeyCode::Tab);
-    assert_eq!(ui.tree.focused(), Some(node(&ui, "hud-chat-input")));
+    assert_eq!(
+        ui.tree.focused(),
+        Some(crate::package_fixtures::part(&ui, "input"))
+    );
     assert!(
         controller
             .set_open(&mut ui.tree, &mut stack, false)
@@ -186,24 +204,26 @@ template Scene {
 
 const SIZE: (f32, f32) = (720.0, 300.0);
 const SEAT_REPLAY: &str = r#"@fret(1)
+
 action selected(String)
-template Scene {
-    row { width: 100%; height: 100%
-        col @input-seat(left_player) { key: "left"; width: 50%; height: 100%
-            button("Pilot") { key: "pilot"; height: 32px }
-            col { key: "left-modal"; width: 160px; height: 60px
-                base_button {
+
+export component Scene() {
+    row(w: 100%, h: 100%) {
+        col(key: "left", w: 50%, h: 100%) @input_seat(.left_player) {
+            button(a11y_label: "Pilot", key: "pilot", h: 32px)
+            col(key: "left-modal", w: 160px, h: 60px) {
+                base_button() {
                     on press => emit selected("Pilot")
-                    button @part(trigger) { key: "pilot-action"; height: 30px }
+                    button(key: "pilot-action", h: 30px) as part trigger
                 }
             }
         }
-        col @input-seat(right_player) { key: "right"; width: 50%; height: 100%
-            button("Navigator") { key: "navigator"; height: 32px }
-            col { key: "right-modal"; width: 160px; height: 60px
-                base_button {
+        col(key: "right", w: 50%, h: 100%) @input_seat(.right_player) {
+            button(a11y_label: "Navigator", key: "navigator", h: 32px)
+            col(key: "right-modal", w: 160px, h: 60px) {
+                base_button() {
                     on press => emit selected("Navigator")
-                    button @part(trigger) { key: "navigator-action"; height: 30px }
+                    button(key: "navigator-action", h: 30px) as part trigger
                 }
             }
         }
@@ -329,42 +349,52 @@ fn dual_seat_modal_oracle_replays_retirement_and_id_reuse_on_one_mount() {
 }
 
 const SPLIT_SCREEN: &str = r#"@fret(1)
-import "@fret-ui/game/components/pause_menu_shell.fret"
-import "@fret-ui/hud/seat_modal_host.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/game/themes/high_contrast.fret" }
+
+import { PauseMenuShell } from "@fret_ui/game/components/pause_menu_shell.fret"
+
+import { SeatModalHost } from "@fret_ui/hud_recipes/seat_modal_host.fret"
+
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
 extern left_open: Bool
+
 extern right_open: Bool
+
 state pages: List<String> = ["Audio", "Video", "Controls", "Network", "Accessibility", "Privacy", "Language", "Resume"]
+
 action selected(String)
-template Scene {
-    row { width: 100vw; height: 100vh
-        col @input-seat(left_player) { width: 50%; height: 100%; position: "relative"
+
+export component Scene() {
+    row(w: 100vw, h: 100vh) {
+        col(w: 50%, h: 100%) @input_seat(.left_player) {
             PauseMenuShell(open: left_open, title: "Pilot paused", status: "Connection stable") {
-                slot content { button("Pause pilot") { key: "pilot"; height: 40px } }
-                slot actions {
+                fill content {
+                    button(a11y_label: "Pause pilot", key: "pilot", h: 40px)
+                }
+                fill actions {
                     for page in (pages) key (page) {
-                        base_button {
+                        base_button() {
                             on press => emit selected(page)
-                            button @part(trigger) { key: page; value: page; font-size: 1rem; min-height: 2rem; flex-shrink: 0 }
+                            button(key: page, a11y_label: page, font_size: 1rem, h: clamp(2rem, .fit, .unbounded)) as part trigger
                         }
                     }
                 }
             }
         }
-        col @input-seat(right_player) { width: 50%; height: 100%
+        col(w: 50%, h: 100%) @input_seat(.right_player) {
             SeatModalHost(open: right_open, title: "Navigator paused") {
-                slot content {
-                    base_button {
+                fill content {
+                    base_button() {
                         on press => emit selected("Map")
-                        button @part(trigger) { key: "navigator"; value: "Map"; height: 40px }
+                        button(key: "navigator", a11y_label: "Map", h: 40px) as part trigger
                     }
                 }
-                slot modal {
-                    col { gap: 8px
-                        button("Tune radio") { key: "radio"; height: 40px; width: 200px }
-                        base_button {
+                fill modal {
+                    col(gap: 8px) {
+                        button(a11y_label: "Tune radio", key: "radio", h: 40px, w: 200px)
+                        base_button() {
                             on press => emit selected("Unpause navigator")
-                            button @part(trigger) { key: "resume-right"; value: "Unpause navigator"; height: 40px; width: 200px }
+                            button(key: "resume-right", a11y_label: "Unpause navigator", h: 40px, w: 200px) as part trigger
                         }
                     }
                 }

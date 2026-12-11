@@ -1,0 +1,112 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import {
+    HudButton,
+    HudLabel,
+    hud_fade_in,
+    hud_fade_out,
+} from "@fret_ui/game/components/primitives.fret"
+
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
+
+export struct DialogChoice {
+    id: RowKey;
+    label: String;
+    disabled: Bool = false
+}
+
+export component DialogBox(
+    speaker: String = "",
+    line: String = "",
+    reveal_progress: Number = 1.0,
+    choices: List<DialogChoice> = [],
+    label: String = "Dialogue",
+    advance_label: String = "Continue",
+    cancel_label: String = "Cancel",
+    show_advance: Bool = false,
+    show_cancel: Bool = false,
+    cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event choose(RowKey)
+    event advance()
+    event cancel()
+
+    col &dialog_box(
+        w: clamp(0dp, 100%, 560dp * $GameViewportTokens.scale),
+        pad: $GameTokens.space_md,
+        gap: $GameTokens.space_sm,
+        bg: $GameTokens.panel,
+        border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+        radius: $GameTokens.radius,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    )
+        @animation(frames: hud_fade_in, track: "dialog-arrival", duration: 150ms, phase: .enter)
+        @animation(
+            frames: hud_fade_out,
+            track: "dialog-departure",
+            duration: 120ms,
+            curve: .ease_in,
+            phase: .exit,
+        )
+        as export part root: Skin<Paint, Typography, Motion> {
+        if speaker != "" {
+            HudLabel(
+                label: speaker,
+                color: $GameTokens.accent,
+                font_size: 0.8125rem,
+                font_weight: 700,
+            ) as export part speaker: Skin<Paint, Typography>
+        }
+        text(
+            line,
+            w: .fill,
+            font_size: 0.9375rem,
+            overflow_wrap: .anywhere,
+            visible_ratio: $env.prefers_reduced_motion ? 1.0 : clamp(0.0, reveal_progress, 1.0),
+            selectable: false,
+        ) as export part line: Skin<Paint, Typography>
+        col(
+            w: .fill,
+            gap: $GameTokens.space_xs,
+            role: .status,
+            aria_live: .polite,
+            aria_label: line,
+        ) as export part announcement: Skin<A11y>
+        flow(dir: .row, wrap: true, gap: $GameTokens.space_xs) as export part actions: Skin<Paint> {
+            for choice in choices key choice.id {
+                HudButton(
+                    label: choice.label,
+                    disabled: choice.disabled,
+                    cue_asset: feedback?.asset,
+                    cue_haptic: feedback?.haptic ?? "light",
+                    color: !choice.disabled && cue == HudCueProfile::Click ? $HudCueTokens.click : $GameTokens.ink,
+                ) as export part choice = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::choose(choice.id)
+                }
+            }
+            if show_advance {
+                HudButton(
+                    label: advance_label,
+                    cue_asset: feedback?.asset,
+                    cue_haptic: feedback?.haptic ?? "light",
+                    color: cue == HudCueProfile::Click ? $HudCueTokens.click : $GameTokens.ink,
+                ) as export part advance = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::advance()
+                }
+            }
+            if show_cancel {
+                HudButton(label: cancel_label)
+                    as export part cancel = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::cancel()
+                }
+            }
+        }
+    }
+}

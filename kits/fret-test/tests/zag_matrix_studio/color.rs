@@ -9,7 +9,7 @@ use fret_test::FretTester;
 use super::{AccessFrame, click, keyed, labelled_role, mount, press, replace_text, tick};
 
 const WORKBENCH: &str = r#"
-import "@fret-ui/studio/components/workbench_color_picker.fret"
+import "@fret_ui/studio/components/workbench_color_picker.fret"
 extern readonly locked: Bool
 "#;
 
@@ -74,10 +74,14 @@ fn picker_view(invalid: Option<&str>, preview: bool) -> UiValue {
 #[test]
 fn workbench_color_default_and_custom_triggers_respect_read_only() {
     for body in [
-        r##"WorkbenchColorPicker(color: #26a, label: "Material tint", material: null, read_only: locked, row: "ink")"##,
-        r##"WorkbenchColorPicker(color: #26a, label: "Material tint", material: null, read_only: locked, row: "ink") {
-            slot trigger { button("Material tint") { width: 150px; height: 32px } }
-        }"##,
+        r##"WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: "ink")"##,
+        r##"
+WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: "ink") {
+    fill trigger {
+        button(a11y_label: "Material tint", w: 150px, h: 32px)
+    }
+}
+"##,
     ] {
         let mut ui = mount(WORKBENCH, body, &[("locked", true.into())]);
         let trigger = labelled_role(&ui, "Material tint", Some(SemanticsRole::Button));
@@ -113,7 +117,7 @@ fn workbench_color_default_and_custom_triggers_respect_read_only() {
 fn hdr_hex_error_is_related_to_the_focused_editor_and_escape_rolls_back_the_draft() {
     let mut ui = mount(
         WORKBENCH,
-        r##"WorkbenchColorPicker(color: #f84, label: "Emission", material: null, read_only: locked)"##,
+        r##"WorkbenchColorPicker(color: #f84, label: "Emission", read_only: locked)"##,
         &[("locked", false.into())],
     );
     let panel = keyed(&ui, "color-picker-panel");
@@ -157,7 +161,7 @@ fn hdr_hex_error_is_related_to_the_focused_editor_and_escape_rolls_back_the_draf
 fn sdr_picker_exposes_hex_only_after_the_host_unlocks_its_color_session() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/color_picker_popover.fret"
+import "@fret_ui/studio/components/color_picker_popover.fret"
 state opened: Bool = false
 "#,
         r#"ColorPickerPopover(open <=> opened, label: "Diffuse")"#,

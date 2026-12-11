@@ -5,10 +5,7 @@ use fret_core::{
     input::{GamepadAxis, PointerPhase},
     layout::{Length, ViewportMetrics},
 };
-use fret_data::{
-    BlueprintDraft, NodeAddress, PatchOp, SandboxPolicy, SurfaceEnvironment, ValidationKind,
-    i18n::document_direction, parse_blueprint,
-};
+use fret_data::{SurfaceEnvironment, i18n::document_direction, parse_blueprint};
 
 use super::{
     Observations, UiOp,
@@ -344,40 +341,18 @@ impl Oracle {
                 drafts(&self.ui.tree),
             )
         });
-        let source = parse_blueprint(&format!(
-            "@fret(1)\ntemplate Draft {{ box {{ width: {}px }} }}",
-            40 + width % 110
-        ))
-        .unwrap();
-        let mut ops = vec![PatchOp::UpdateProps {
-            target: NodeAddress::Key("panel".into()),
-            props: source.declarations[0].children[0].entries.to_vec(),
-        }];
+        let mut source = FIXTURE.replace("w: 70%", &format!("w: {}px", 40 + width % 110));
         if reject {
-            ops.push(PatchOp::RemoveNode {
-                target: NodeAddress::Key("editor".into()),
-            });
+            source = source
+                .lines()
+                .filter(|line| !line.contains("text_input &editor"))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        let result = self
-            .ui
-            .with_mount(|tree, store, _, mount| {
-                BlueprintDraft::from_mounted(mount).apply(
-                    tree,
-                    store,
-                    mount,
-                    &SandboxPolicy::trusted(),
-                    ops,
-                )
-            })
-            .unwrap();
+        let result = self.ui.reload(parse_blueprint(&source).unwrap());
         if let Some((snapshot, before_key, before_drafts)) = before {
-            assert!(
-                matches!(
-                    result.unwrap_err()[0].kind,
-                    ValidationKind::ControlAttachment(_)
-                ),
-                "invalid control patch was published"
-            );
+            let error = result.expect_err("invalid control reload was published");
+            assert!(error.to_string().contains("input"), "{error}");
             assert_eq!(
                 self.ui.snapshot(),
                 snapshot,

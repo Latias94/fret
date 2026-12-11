@@ -18,8 +18,8 @@ use super::{
 };
 
 const NUMBERS: &str = r#"
-import "@fret-ui/studio/components/scrub_number.fret"
-import "@fret-ui/studio/components/property_row.fret"
+import "@fret_ui/studio/components/scrub_number.fret"
+import "@fret_ui/studio/components/property_row.fret"
 extern gain: Number?
 "#;
 
@@ -61,12 +61,18 @@ fn scalar_scene(initial: UiValue) -> FretTester {
     mount(
         NUMBERS,
         r#"
-        ScrubNumber(target <=> gain, label: "Gain", accessible_name: "Gain value",
-            min: -100, max: 100, step: 1, drag_speed: 0.125) {
-            root { width: 160px }
-        }
-        button("Elsewhere") { key: "elsewhere"; width: 120px; height: 32px }
-        "#,
+ScrubNumber(
+    value <=> gain,
+    label: "Gain",
+    accessible_name: "Gain value",
+    min: -100,
+    max: 100,
+    step: 1,
+    drag_speed: 0.125,
+    w: 160px,
+)
+button(a11y_label: "Elsewhere", key: "elsewhere", w: 120px, h: 32px)
+"#,
         &[("gain", initial)],
     )
 }
@@ -341,10 +347,10 @@ fn typed_mixed_value_unifies_the_selection_only_after_the_host_receipt() {
 }
 
 const VECTORS: &str = r#"
-import "@fret-ui/studio/components/vec3_row.fret"
-import "@fret-ui/studio/components/vec_rows.fret"
-import "@fret-ui/studio/components/scrub_number.fret"
-import "@fret-ui/studio/components/property_row.fret"
+import "@fret_ui/studio/components/vec3_row.fret"
+import "@fret_ui/studio/components/vec_rows.fret"
+import "@fret_ui/studio/components/scrub_number.fret"
+import "@fret_ui/studio/components/property_row.fret"
 "#;
 
 fn values(ui: &FretTester, controls: &[ControlId], displayed: bool) -> Vec<f64> {
@@ -492,17 +498,44 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
         VectorCase {
             dimension: 4,
             body: r#"
-                PropertyRow(label: "Vector") {
-                    slot control {
-                        row {
-                            ScrubNumber(target <=> position.x, label: "X", accessible_name: "Vector X", proportional: true, scrub_group: "transform", drag_speed: 0.125)
-                            ScrubNumber(target <=> position.y, label: "Y", accessible_name: "Vector Y", proportional: true, scrub_group: "transform", read_only: true)
-                            ScrubNumber(target <=> position.z, label: "Z", accessible_name: "Vector Z", proportional: true, scrub_group: "transform", disabled: true)
-                            ScrubNumber(target <=> position.w, label: "W", accessible_name: "Vector W", proportional: true, scrub_group: "transform")
-                        }
-                    }
-                }
-            "#,
+PropertyRow(label: "Vector") {
+    fill control {
+        row() {
+            ScrubNumber(
+                target <=> position.x,
+                label: "X",
+                accessible_name: "Vector X",
+                proportional: true,
+                scrub_group: "transform",
+                drag_speed: 0.125,
+            )
+            ScrubNumber(
+                target <=> position.y,
+                label: "Y",
+                accessible_name: "Vector Y",
+                proportional: true,
+                scrub_group: "transform",
+                read_only: true,
+            )
+            ScrubNumber(
+                target <=> position.z,
+                label: "Z",
+                accessible_name: "Vector Z",
+                proportional: true,
+                scrub_group: "transform",
+                disabled: true,
+            )
+            ScrubNumber(
+                target <=> position.w,
+                label: "W",
+                accessible_name: "Vector W",
+                proportional: true,
+                scrub_group: "transform",
+            )
+        }
+    }
+}
+"#,
             initial: UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 4.0, 6.0, 16.0],
@@ -594,15 +627,26 @@ fn driven_property_keeps_copy_and_reason_accessible_while_blocking_numeric_edits
     let mut ui = mount(
         &format!("{NUMBERS}\naction copy_gain() = \"studio.copy-gain\""),
         r#"
-        PropertyRow(label: "Exposure", mixed: true, keyframe_state: Driven,
-            reason: "Driven by lighting rig", read_only: true, can_copy: true) {
-            on copy => emit copy_gain()
-            slot control(reason_ref) {
-                ScrubNumber(target <=> gain, label: "Gain", accessible_name: "Exposure gain",
-                    reason_ref: reason_ref, read_only: true)
-            }
-        }
-        "#,
+PropertyRow(
+    label: "Exposure",
+    mixed: true,
+    keyframe_state: .Driven,
+    reason: "Driven by lighting rig",
+    read_only: true,
+    can_copy: true,
+) {
+    on copy => emit copy_gain()
+    fill control(field_label: _, field_reason: reason, field_disabled: _, field_readonly: read_only) {
+        ScrubNumber(
+            value <=> gain,
+            label: "Gain",
+            accessible_name: "Exposure gain",
+            reason: reason,
+            read_only: read_only,
+        )
+    }
+}
+"#,
         &[("gain", UiValue::Null)],
     );
     let editor = labelled(&ui, "Exposure gain");

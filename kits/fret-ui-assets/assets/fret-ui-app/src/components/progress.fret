@@ -1,0 +1,266 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+skin ProgressTrackSkin {
+    h: 6px
+    radius: $AppTokens.radius.pill
+    bg: $AppTokens.surface.elevated
+    overflow: .clip
+}
+
+keyframes progress_pulse { from { opacity: 0.4 } to { opacity: 1.0 } }
+
+keyframes spin_icon { from { rotate: 0deg } to { rotate: 360deg } }
+
+export component ProgressBar(
+    value: Number? = null,
+    label: String = "Progress",
+    busy_label: String = "In progress",
+    show_value: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let fraction = clamp(0.0, (value ?? 0.0) / 100.0, 1.0)
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        text_style: $AppTokens.font.body,
+        ...root,
+        role: .progressbar,
+        a11y_label: label,
+        aria_valuenow: value,
+        aria_valuetext: value == null ? busy_label : f"{fraction * 100.0:.0}%",
+    ) as export part root: Skin<Paint, Typography> {
+        if label != "" || show_value {
+            row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
+                text(label, w: 1fr, selectable: false) as export part label: Skin<Paint, Typography>
+                if show_value {
+                    text(
+                        value == null ? busy_label : f"{fraction * 100.0:.0}%",
+                        color: $AppTokens.text.secondary,
+                        font_numeric: .tabular,
+                        selectable: false,
+                    ) as export part value: Skin<Paint, Typography>
+                }
+            }
+        }
+        row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative) as export part track: Skin<Paint> {
+            if value == null {
+                frame(
+                    w: 32%,
+                    h: 100%,
+                    radius: $AppTokens.radius.pill,
+                    bg: $AppTokens.accent.primary,
+                    a11y: .decorative,
+                )
+                    as export part fill: Skin<Paint>
+                    @animation(
+                        frames: progress_pulse,
+                        duration: 600ms,
+                        track: "indeterminate",
+                        iterations: .infinite,
+                        direction: .alternate,
+                    )
+            } else {
+                frame(
+                    w: pct(fraction * 100.0),
+                    h: 100%,
+                    radius: $AppTokens.radius.pill,
+                    bg: $AppTokens.accent.primary,
+                    a11y: .decorative,
+                ) as export part fill: Skin<Paint>
+            }
+        }
+    }
+}
+
+export component Progress(
+    value: Number? = null,
+    label: String = "Progress",
+    busy_label: String = "In progress",
+    show_value: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    ProgressBar(
+        value: value,
+        label: label,
+        busy_label: busy_label,
+        show_value: show_value,
+        ...root,
+    ) {
+        export part track = track
+        export part fill = fill
+    }
+}
+
+export component Spinner(
+    label: String = "Loading",
+    size: Length = 16px,
+    color: Color = $AppTokens.accent.brand,
+    show_label: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: .fit,
+        align_y: .center,
+        gap: $AppTokens.space.xs,
+        ...root,
+        role: .status,
+        a11y_label: label,
+    ) as export part root: Skin<Paint, Typography> {
+        icon($Icons.refresh, w: size, h: size, color: color, a11y: .decorative)
+            @animation(
+                frames: spin_icon,
+                duration: 800ms,
+                track: "spin",
+                iterations: .infinite,
+                curve: .linear,
+            )
+        if show_label {
+            text(label, color: $AppTokens.text.secondary, selectable: false)
+                as export part label: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component Meter(
+    value: Number,
+    label: String = "Meter",
+    min: Int = 0,
+    max: Int = 100,
+    low: Number = min,
+    high: Number = max,
+    optimum: Number? = null,
+    show_value: Bool = true,
+    invalid_reading: String = "Unavailable",
+    value_text: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Meter {
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        text_style: $AppTokens.font.body,
+        ...root,
+        value: value,
+        low: low,
+        high: high,
+        optimum: optimum,
+        invalid_reading: invalid_reading,
+        value_text: value_text,
+        a11y_label: label,
+    ) as export part root: Skin<Paint, Typography> {
+        row(w: 100%, gap: $AppTokens.space.sm, align_y: .center) {
+            text(label, w: 1fr, selectable: false)
+            if show_value {
+                text(
+                    value_text ?? f"{value:.0}",
+                    color: $AppTokens.text.secondary,
+                    font_numeric: .tabular,
+                    selectable: false,
+                ) as export part value: Skin<Paint, Typography>
+            }
+        }
+        row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative) as export part track: Skin<Paint> {
+            frame(
+                w: 100%,
+                h: 100%,
+                bg: $AppTokens.accent.primary,
+                radius: $AppTokens.radius.pill,
+                scale_x: 0.0,
+                origin_x: 0.0,
+                a11y: .decorative,
+            ) as export part fill: Skin<Paint> {
+                when .rtl { origin_x: 1.0 };
+                when .invalid { bg: $AppTokens.status.danger_solid }
+            }
+        }
+    }
+}
+
+export component SparkBar(
+    value: Number,
+    max: Number = 100.0,
+    label: String = "Metric",
+    tone: String = "neutral",
+    bar_width: Int = 72,
+    show_value: Bool = true,
+    value_text: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let fraction = max > 0.0 ? clamp(0.0, value / max, 1.0) : 0.0
+    let reading = value_text ?? f"{fraction * 100.0:.0}%"
+    let ink = tone == "accent" ? $AppTokens.accent.selection : tone == "success" ? $AppTokens.status.success_solid : tone == "warning" ? $AppTokens.status.warning_solid : tone == "danger" ? $AppTokens.status.danger_solid : $AppTokens.accent.primary
+    row(
+        w: .fit,
+        align_y: .center,
+        gap: $AppTokens.space.sm,
+        ...root,
+        role: .meter,
+        a11y_label: label,
+        aria_valuenow: fraction * 100.0,
+        aria_valuetext: reading,
+    ) as export part root: Skin<Paint, Typography> {
+        row(w: bar_width * 1px, skin: ProgressTrackSkin, a11y: .decorative)
+            as export part track: Skin<Paint> {
+            frame(
+                w: pct(fraction * 100.0),
+                h: 100%,
+                radius: $AppTokens.radius.pill,
+                bg: ink,
+                a11y: .decorative,
+            ) as export part fill: Skin<Paint>
+        }
+        if show_value {
+            text(
+                reading,
+                font_size: $AppTokens.font.size_xs,
+                font_numeric: .tabular,
+                selectable: false,
+            ) as export part value: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component CapacityMeter(
+    value: Number,
+    max: Number = 100.0,
+    label: String = "Capacity",
+    value_text: String? = null,
+    warn_at: Number = 0.7,
+    danger_at: Number = 0.9,
+    show_value: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let fraction = max > 0.0 ? clamp(0.0, value / max, 1.0) : 0.0
+    let reading = value_text ?? f"{fraction * 100.0:.0}%"
+    let ink = fraction >= danger_at ? $AppTokens.status.danger_solid : fraction >= warn_at ? $AppTokens.status.warning_solid : $AppTokens.status.success_solid
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        role: .meter,
+        a11y_label: label,
+        aria_valuenow: fraction * 100.0,
+        aria_valuetext: reading,
+    ) as export part root: Skin<Paint, Typography> {
+        row(w: 100%, gap: $AppTokens.space.sm) {
+            text(label, w: 1fr, selectable: false)
+            if show_value {
+                text(reading, font_numeric: .tabular, selectable: false)
+                    as export part value: Skin<Paint, Typography>
+            }
+        }
+        row(w: 100%, gap: 2px, a11y: .decorative) as export part track: Skin<Paint> {
+            for tick in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] key tick {
+                frame(
+                    w: 1fr,
+                    h: 12px,
+                    radius: 2px,
+                    bg: tick <= fraction * 20.0 ? ink : $AppTokens.surface.elevated,
+                    a11y: .decorative,
+                ) as export part tick: Skin<Paint>
+            }
+        }
+    }
+}

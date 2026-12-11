@@ -1,0 +1,66 @@
+@fret(1)
+export tokens GameTokens as hud {
+    panel: Color = #0B1420F5
+    band: Color = #172735
+    local_row: Color = #193748
+    track: Color = #293948
+    curtain: Color = #060B12
+    ink: Color = #F5FAFF
+    muted: Color = #C5D3DE
+    scrim: Color = #040A129E
+    outline: Color = #9DB3C5
+    accent: Color = #ADE8D9
+    focus_fill: Color = #ADE8D91C
+    damage_ghost: Color = #F9846B
+    halo: Color = #02050DEC
+    outline_width: Length = 1px
+    radius: Length = 8px
+    halo_blur: Length = 8px
+    focus_width: Length = 2px
+    disabled_opacity: Ratio = 0.65
+    font: String = "Inter, Noto Sans, system-ui, sans-serif"
+    label_size: Length = 0.875rem
+    title_size: Length = 1.25rem
+    fit_floor: Ratio = 0.8
+    label_budget: Int = 26
+    space_xs: Length = 4px
+    space_sm: Length = 8px
+    space_md: Length = 12px
+    space_lg: Length = 20px
+    track_height: Length = 4px
+    scoreboard_width: Length = 504px
+    rank_width: Length = 52px
+    kda_width: Length = 88px
+    ping_width: Length = 66px
+    recap_width: Length = 416px
+    menu_width: Length = 360px
+    banner_width: Length = 560px
+    faction {
+        // OKLab L, a, b swatches encoded as in-gamut sRGB literals for module tokens.
+        // Pair each faction and rarity with a visible name or symbol.
+        friendly: Color = #90CBFB // 0.82, -0.04, -0.082
+        enemy: Color = #FE9D8B // 0.79, 0.102, 0.062
+        neutral: Color = #B5BFC6 // 0.80, -0.008, -0.012
+        squad: Color = #E7E561 // 0.90, -0.048, 0.145
+    }
+    rarity {
+        common: Color = #AEB5BC // 0.77, -0.005, -0.012
+        uncommon: Color = #87D797 // 0.81, -0.103, 0.060
+        rare: Color = #88D8F1 // 0.84, -0.066, -0.055
+        epic: Color = #F0C7F7 // 0.88, 0.060, -0.048
+        legendary: Color = #FFE886 // 0.93, -0.015, 0.121
+    }
+    resource {
+        health: Color = #74DE99
+        shield: Color = #AACEF8
+        stamina: Color = #D7EF77
+        mana: Color = #E3B1F8
+    }
+    signal {
+        danger: Color = $hud.faction.enemy
+        warning: Color = #FCD17C
+    }
+    line_height: RatioScale = 1.4x
+    label: TextStyle = { font_size: $hud.label_size, line_height: $hud.line_height }
+    title: TextStyle = { font_size: $hud.title_size, line_height: $hud.line_height }
+}

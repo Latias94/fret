@@ -1,6 +1,6 @@
 #![cfg(feature = "manifest-json")]
 
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 use fret_core::{
     UiAction,
@@ -8,9 +8,10 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiBlueprint, UiValue,
-    asset::{LoadOutcome, load_blueprint},
+    asset::{AssetProvider, AssetStatus},
     parse_blueprint,
 };
+use fret_syntax::ast::{self, AstNode};
 use fret_test::{Finder, FretTester};
 use fret_tooling::{
     standard_descriptor_catalog, standard_tags,
@@ -18,14 +19,15 @@ use fret_tooling::{
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
-fn load(provider: &mut BuiltinAssetProvider, story: &Story<'_>) -> UiBlueprint {
-    let LoadOutcome::Ready(blueprint) = load_blueprint(provider, &story.uri).unwrap() else {
-        panic!("pending embedded story {}", story.uri);
-    };
-    let snapshot = blueprint.source_snapshot(0).unwrap();
-    assert_eq!(snapshot.uri(), Some(&story.uri));
-    assert_eq!(snapshot.bytes(), story.source.as_bytes());
-    blueprint
+#[path = "fixtures/packages.rs"]
+mod package_fixtures;
+
+fn load(story: &Story<'_>) -> UiBlueprint {
+    let project = package_fixtures::project(story.uri.as_str(), |_| None);
+    let entry = project.entry_source().unwrap();
+    assert_eq!(entry.uri(), story.uri.as_str());
+    assert_eq!(entry.text(), story.source);
+    package_fixtures::blueprint(&project)
 }
 
 fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
@@ -50,16 +52,7 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
     {
         let outline = ui.tree.find_by_key(ui.root(), "outline").unwrap();
         let control = ui.base.control(outline).unwrap();
-        ui.with_mount(|tree, store, controls, mounted| {
-            controls
-                .set_tree_view_skin(
-                    tree,
-                    store,
-                    mounted,
-                    control,
-                    fret_base::TreeViewSkin::new(mounted.module().clone(), "TreeOutlinerRow", 16),
-                )
-                .unwrap();
+        ui.with_mount(|tree, store, controls, _| {
             controls
                 .set_tree_view_rows(tree, store, control, rows)
                 .unwrap();
@@ -94,70 +87,52 @@ fn standard_registration_matches_the_optional_kit_runtime_contracts() {
 
 #[test]
 fn every_exported_component_has_a_runnable_catalog_story() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries");
-    let mut missing = BTreeSet::new();
-    for (package, folder, prefix) in [
-        ("app", "fret-ui-app/components", "components/"),
-        ("studio", "fret-ui-studio/components", "components/"),
-        ("game", "fret-ui-game/components", "components/"),
-        ("hud", "recipes/hud", ""),
-    ] {
-        for file in fs::read_dir(root.join(folder)).unwrap() {
-            let path = file.unwrap().path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("fret") {
-                continue;
-            }
-            let source = fs::read_to_string(&path).unwrap();
-            let blueprint = parse_blueprint(&source)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let uri = format!(
-                "@fret-ui/{package}/{prefix}{}",
-                path.file_name().unwrap().to_str().unwrap()
-            );
-            for template in blueprint
-                .declarations
-                .iter()
-                .filter(|node| node.tag == "template" && node.exported)
-            {
-                let name = template.arg(0).and_then(|entry| entry.as_str()).unwrap();
-                missing.insert((uri.clone(), format!("{package}::{name}")));
-            }
-        }
-    }
-
     let mut provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
-    for story in catalog.iter() {
-        let blueprint = load(&mut provider, story);
-        let ui = mount(blueprint.clone(), story);
-        let manifest = ui
-            .mounted()
-            .unwrap()
-            .module()
-            .manifest(STORY_ENTRY)
+    let mut missing = BTreeSet::new();
+    for (package, namespace, prefix) in [
+        ("@fret_ui/app", "app", "src/components/"),
+        ("@fret_ui/studio", "studio", "src/components/"),
+        ("@fret_ui/game", "game", "src/components/"),
+        ("@fret_ui/hud_recipes", "hud", "src/"),
+    ] {
+        let package = provider
+            .manifest()
+            .packages
+            .iter()
+            .find(|entry| entry.package_id == package)
             .unwrap();
-        missing.retain(|(uri, symbol)| {
-            let (package, name) = symbol.split_once("::").unwrap();
-            let listed = story.header.symbols.iter().any(|candidate| {
-                candidate == symbol
-                    || candidate == name && story.uri.rel_path().starts_with(package)
-            });
-            !listed
-                || !manifest.templates.iter().any(|entry| {
-                    entry.name.rsplit("::").next() == Some(name)
-                        && blueprint
-                            .source_snapshot(entry.span.file_id)
-                            .and_then(|source| source.uri())
-                            .is_some_and(|source| source.as_str() == uri)
-                })
-        });
+        for asset in &package.assets {
+            let relative = asset
+                .uri
+                .strip_prefix(&package.package_id)
+                .unwrap()
+                .trim_start_matches('/');
+            if !relative.starts_with(prefix) || !relative.ends_with(".fret") {
+                continue;
+            }
+            let AssetStatus::Ready { bytes, .. } = provider.fetch(&asset.uri) else {
+                panic!("missing {}", asset.uri);
+            };
+            let syntax = fret_syntax::parse_bytes(bytes.as_ref()).unwrap();
+            for component in syntax.root().children().filter_map(ast::Component::cast) {
+                if !component.syntax().text().starts_with("export component ") {
+                    continue;
+                }
+                let name = component.name().unwrap();
+                let symbol = format!("{namespace}::{}", name.syntax().text());
+                if catalog.for_symbol(&symbol).next().is_none() {
+                    missing.insert((asset.uri.clone(), symbol));
+                }
+            }
+        }
     }
     assert!(missing.is_empty(), "missing catalog coverage: {missing:#?}");
 }
 
 #[test]
 fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
-    let mut provider = BuiltinAssetProvider::new();
+    let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     for id in [
         "app.workspace",
@@ -175,13 +150,13 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
         assert!(catalog.get(id).is_some(), "missing {id}");
     }
     for story in catalog.iter() {
-        let mut ui = mount(load(&mut provider, story), story);
+        let mut ui = mount(load(story), story);
         if ui.draw_list().commands().is_empty() {
             // An entering surface can start fully transparent.
             ui.pump_until_settled()
                 .unwrap_or_else(|error| panic!("{}: {error}", story.uri));
         }
-        assert!(story.snippet().starts_with("export template Story"));
+        assert!(story.snippet().starts_with("export component Story()"));
         let snapshot = ui.snapshot();
         fret_test::check_a11y_invariants(&snapshot)
             .unwrap_or_else(|errors| panic!("{}: {errors:#?}", story.uri));
@@ -191,10 +166,10 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
 
 #[test]
 fn controls_story_drags_the_range_and_switches_palettes() {
-    let mut provider = BuiltinAssetProvider::new();
+    let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.controls").unwrap();
-    let mut ui = mount(load(&mut provider, story), story);
+    let mut ui = mount(load(story), story);
     let track = ui.tree.find_by_key(ui.root(), "slider_track").unwrap();
     let lower = ui.tree.find_by_key(track, "slider_thumb").unwrap();
     let before = ui.tree.bounds(lower).unwrap();
@@ -252,10 +227,10 @@ fn trigger(ui: &mut FretTester, finder: Finder<'_>) -> (fret_core::ActionId, Opt
 
 #[test]
 fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
-    let mut provider = BuiltinAssetProvider::new();
+    let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.workspace").unwrap();
-    let mut ui = mount(load(&mut provider, story), story);
+    let mut ui = mount(load(story), story);
     let fixture = story.header.fixture.unwrap();
     let namespace = ui.mounted().unwrap().namespace().clone();
     let open = ui
@@ -287,7 +262,7 @@ fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
     }
 
     let story = catalog.get("app.craft").unwrap();
-    let mut ui = mount(load(&mut provider, story), story);
+    let mut ui = mount(load(story), story);
     let mut motion = StoryMotion::default();
     motion.apply_action("gallery.motion.play", "");
     assert!(motion.playing());
@@ -394,7 +369,7 @@ fn replay_toggle(ui: &mut FretTester, finder: Finder<'_>, path: &str, role: Sema
 
 #[test]
 fn replays_workspace_checkbox_and_craft_switch_with_independent_skins() {
-    let mut provider = BuiltinAssetProvider::new();
+    let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     for (id, label, path, role, control) in [
         (
@@ -413,22 +388,21 @@ fn replays_workspace_checkbox_and_craft_switch_with_independent_skins() {
         ),
     ] {
         let story = catalog.get(id).unwrap();
-        let mut official = mount(load(&mut provider, story), story);
+        let mut official = mount(load(story), story);
         let minimal = format!(
             r#"@fret(1)
-state {path}: Bool = false
-export template Story {{
-    {control} {{
-        value <=> {path}
-        box &alternate_trigger @part(trigger) {{
-            key: "alternate_trigger"
-            width: 236px
-            height: 48px
-            aria-label: "{label}"
-        }}
-    }}
+export component Story() wraps headless::{controller} {{
+    state {path}: {value_type} = false
+    frame(key: "alternate_trigger", w: 236px, h: 48px, a11y_label: "{label}", value <=> {path})
+        as part trigger
 }}
-"#
+"#,
+            controller = if control == "switch" {
+                "Switch"
+            } else {
+                "Checkbox"
+            },
+            value_type = if control == "switch" { "Bool" } else { "Bool?" },
         );
         let mut independent = mount(parse_blueprint(&minimal).unwrap(), story);
         let finder = if control == "switch" {

@@ -1,0 +1,63 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+const damage_slots: List<Int> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+export enum DamageKind { Normal, Critical, Healing, Blocked }
+
+export struct DamageNumber {
+    id: RowKey
+    value: String
+    x: Number
+    y: Number
+    kind: DamageKind = .Normal
+}
+
+/// GameHudMount projects damage numbers into these fixed pane-local slots.
+export component DamageNumberPool(
+    values: List<DamageNumber> = [],
+    label: String = "Combat damage",
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::GameDamageNumbers {
+    stack &pool(
+        key: "hud-damage-numbers",
+        w: .fill,
+        h: .fill,
+        overflow: .clip,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        ...root,
+        direction: .ltr,
+    ) as export part root: Skin<Paint> {
+        for index in damage_slots key index {
+            let item: DamageNumber? = index < len(values) ? values[index] : null
+            let ink = match item?.kind ?? DamageKind::Normal {
+                .Normal => $GameTokens.ink,
+                .Critical => $GameTokens.signal.warning,
+                .Healing => $GameTokens.resource.health,
+                .Blocked => $GameTokens.resource.shield,
+            }
+            text(
+                item?.value ?? "",
+                item_key: index,
+                w: 136dp * $GameViewportTokens.scale,
+                h: 32dp * $GameViewportTokens.scale,
+                anchor: .top_start,
+                transform: { x: (item?.x ?? 0.0) * 1dp, y: (item?.y ?? 0.0) * 1dp },
+                opacity: item == null ? 0.0 : 1.0,
+                color: ink,
+                font_size: $GameTokens.title_size * $GameViewportTokens.scale,
+                font_weight: 700,
+                font_numeric: .tabular,
+                text_outline: { width: 1.5dp, color: $GameTokens.curtain },
+                truncate: true,
+                overflow: .clip,
+                selectable: false,
+                a11y: .decorative,
+            ) as export part slot: Skin<Paint, Typography, Motion>
+        }
+    }
+}

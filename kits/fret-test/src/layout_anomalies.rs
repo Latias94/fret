@@ -134,78 +134,51 @@ mod tests {
         let mut tester = mount(
             r#"@fret(1)
 
-template Test {
-    box {
-        width: 200px
-        height: 200px
-        flex-direction: "column"
-        text {
-            value: "A label"
-            width: 100px
+export component Test() {
+    col(w: 200px, h: 200px) {
+        text("A label", w: 100px)
+        button(a11y_label: "Continue", w: 100px)
+        frame(w: 0%, h: 8px)
+        frame(w: 16px, h: 0px)
+        frame(w: 16px, h: 0px, overflow: .clip) {
+            frame(w: 12px, h: 10px)
         }
-        button {
-            label: "Continue"
-            width: 100px
+        frame(display: .none) {
+            frame(self_align_x: .start)
         }
-        box {
-            width: 0%
-            height: 8px
+        frame(opacity: 0) {
+            frame(self_align_x: .start)
         }
-        box {
-            width: 16px
-            height: 0px
+        row(key: "vertical_reveal", w: 80px, h: 24px, overflow: .clip) {
+            frame(self_align_y: .start)
+            text("Covered by the reveal", w: 20px, h: 14px, wrap: false)
         }
-        box {
-            width: 16px
-            height: 0px
-            clip-children: true
-            box {
-                width: 12px
-                height: 10px
-                flex-shrink: 0
-            }
-        }
-        box {
-            display: "none"
-            box {
-                align-self: "start"
-            }
-        }
-        box {
-            opacity: 0
-            box {
-                align-self: "start"
-            }
-        }
-        box {
-            width: 80px
-            height: 24px
-            reveal-height: 0
-            clip-children: true
-            box {
-                align-self: "start"
-            }
-            text {
-                value: "Covered by the reveal"
-                width: 20px
-                height: 14px
-                wrap: false
-            }
-        }
-        box {
-            width: 80px
-            height: 24px
-            reveal-width: 0
-            clip-children: true
-            box {
-                align-self: "start"
-            }
+        frame(key: "horizontal_reveal", w: 80px, h: 24px, overflow: .clip) {
+            frame(self_align_x: .start)
         }
     }
 }
 "#,
             DataStore::new(),
         );
+        let vertical = node(&tester, "vertical_reveal");
+        let horizontal = node(&tester, "horizontal_reveal");
+        tester
+            .tree
+            .node_mut(vertical)
+            .unwrap()
+            .edit_style(|style| {
+                style.reveal_height = Some(0.0);
+            })
+            .unwrap();
+        tester
+            .tree
+            .node_mut(horizontal)
+            .unwrap()
+            .edit_style(|style| {
+                style.reveal_width = Some(0.0);
+            })
+            .unwrap();
         tester.layout();
         assert_eq!(tester.check_layout_anomalies(), []);
     }
@@ -215,24 +188,11 @@ template Test {
         let mut tester = mount(
             r#"@fret(1)
 
-template Test {
-    box {
-        width: 200px
-        height: 200px
-        flex-direction: "column"
-        box &no_width {
-            key: "no_width"
-            height: 20px
-            align-self: "start"
-        }
-        box &no_height {
-            key: "no_height"
-            width: 30px
-        }
-        box &only_width_zero {
-            key: "only_width_zero"
-            width: 0px
-        }
+export component Test() {
+    col(w: 200px, h: 200px) {
+        frame &no_width(key: "no_width", h: 20px, self_align_x: .start)
+        frame &no_height(key: "no_height", w: 30px)
+        frame &only_width_zero(key: "only_width_zero", w: 0px)
     }
 }
 "#,
@@ -263,35 +223,13 @@ template Test {
         let mut tester = mount(
             r#"@fret(1)
 
-template Test {
-    box &clip {
-        key: "clip"
-        width: 100px
-        height: 100px
-        border-width: 4
-        clip-children: true
-        flex-direction: "column"
-        box &scroller {
-            key: "scroller"
-            width: 92px
-            height: 32px
-            scroll-axis: "vertical"
-            box &scroll_content {
-                key: "scroll_content"
-                width: 80px
-                height: 160px
-                flex-shrink: 0
-            }
+export component Test() {
+    col &clip(key: "clip", w: 100px, h: 100px, border_width: 4px, overflow: .clip) {
+        scroll_view &scroller(key: "scroller", w: 92px, h: 32px, axis: .y) {
+            frame &scroll_content(key: "scroll_content", w: 80px, h: 160px)
         }
-        box {
-            width: 92px
-            height: 40px
-            box &protrudes {
-                key: "protrudes"
-                width: 94px
-                height: 20px
-                flex-shrink: 0
-            }
+        frame(w: 92px, h: 40px) {
+            frame &protrudes(key: "protrudes", w: 94px, h: 20px)
         }
     }
 }
@@ -345,73 +283,44 @@ template Test {
     fn reports_text_loss_only_without_an_active_overflow_policy() {
         let mut store = DataStore::new();
         let policy = store.path("policy");
-        assert!(store.set(policy, UiValue::from("clip")));
+        assert!(store.set(policy, true.into()));
         let mut tester = mount(
             r#"@fret(1)
 
-style (.clipped) {
-    text-overflow: "clip"
+skin ClippedSkin {
+    overflow: .clip
 }
-template Test {
-    box {
-        width: 200px
-        height: 200px
-        flex-direction: "column"
-        text &long {
-            key: "long"
-            value: "A label"
-            width: 100px
-            height: 24px
-            padding-x: 42px
-            wrap: false
-        }
-        text &lines {
-            key: "lines"
-            value: "Top\nBottom"
-            width: 100px
-            height: 56px
-            max-lines: 1
-        }
-        text &short {
-            key: "short"
-            value: "Tall"
-            width: 100px
-            height: 6px
-            wrap: false
-        }
-        text {
-            value: "A long unwrapped label"
-            class: "clipped"
-            width: 32px
-            height: 24px
-            wrap: false
-        }
-        text {
-            value: "A long unwrapped label"
-            text-overflow: "ellipsis"
-            width: 32px
-            height: 24px
-            wrap: false
-        }
-        text {
-            value: "A long unwrapped label"
-            text-overflow: "middle-ellipsis"
-            width: 32px
-            height: 24px
-            wrap: false
-        }
-        text &reactive {
-            key: "reactive"
-            value: "A long unwrapped label"
-            text-overflow: policy
-            width: 32px
-            height: 24px
-            wrap: false
-        }
+
+extern readonly policy: Bool
+
+export component Test() {
+    col(w: 200px, h: 200px) {
+        text &long("A label", key: "long", w: 100px, h: 24px, pad_x: 42px, wrap: false)
+        text &lines("Top\nBottom", key: "lines", w: 100px, h: 56px, max_lines: 1)
+        text &short("Tall", key: "short", w: 100px, h: 6px, wrap: false)
+        text("A long unwrapped label", w: 32px, h: 24px, wrap: false, skin: ClippedSkin)
+        text("A long unwrapped label", truncate: true, w: 32px, h: 24px, wrap: false)
+        text("A long unwrapped label", key: "middle_ellipsis", w: 32px, h: 24px, wrap: false)
+        text &reactive(
+            "A long unwrapped label",
+            key: "reactive",
+            overflow: policy ? .clip : .visible,
+            w: 32px,
+            h: 24px,
+            wrap: false,
+        )
     }
 }
 "#,
             store,
+        );
+        let middle = node(&tester, "middle_ellipsis");
+        assert!(
+            tester
+                .tree
+                .node_mut(middle)
+                .unwrap()
+                .apply_property("text-overflow", &UiValue::from("middle-ellipsis"),)
         );
         tester.pump(Duration::ZERO).unwrap();
         let expected = ["long", "lines", "short"].map(|key| LayoutAnomaly {
@@ -420,7 +329,7 @@ template Test {
         });
         assert_eq!(tester.check_layout_anomalies(), expected);
 
-        assert!(tester.store.set(policy, UiValue::Null));
+        assert!(tester.store.set(policy, false.into()));
         tester.pump(Duration::ZERO).unwrap();
         assert_eq!(
             tester.check_layout_anomalies(),

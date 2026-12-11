@@ -66,21 +66,20 @@ fn surface_routes_the_same_delta_to_tables_and_grids() {
     let blueprint = parse_blueprint(
         r#"@fret(1)
 
-template Main {
-    if (visible) {
-        data_table &table {
-            key: "table"
-            row-height: height
-            width: 120px
-            height: 60px
-        }
-        data_grid &grid {
-            tile-width: 24
-            tile-height: 24
-            overscan: overscan
-            width: 120px
-            height: 60px
-        }
+extern readonly visible: Bool
+extern readonly height: Int
+extern readonly overscan: Int
+
+component TableViewport() wraps headless::DataTable {
+    scroll_view(key: "table", row_height: height * 1px, w: 120px, h: 60px, axis: .y)
+}
+component GridViewport() wraps headless::DataGrid {
+    scroll_view(tile_width: 24px, tile_height: 24px, overscan: overscan, w: 120px, h: 60px, axis: .y)
+}
+export component Main() {
+    if visible {
+        TableViewport &table()
+        GridViewport &grid()
     }
 }
 "#,
@@ -153,21 +152,19 @@ template Main {
 }
 
 #[test]
-fn table_row_height_catches_up_when_a_later_mount_reveals_its_host_slot() {
+fn table_row_height_tracks_updates_across_host_slot_visibility() {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
     let display = store.path("display");
     let height = store.key::<i64>("height");
-    assert!(store.set(display, "flex".into()));
+    assert!(store.set(display, true.into()));
     assert!(store.set_typed(height, 22));
     let mut parent = parse_blueprint(
         r#"@fret(1)
 
-template Parent {
-    host_slot &table {
-        key: "table"
-        display: display
-    }
+extern readonly show_table: Bool = "display"
+export component Parent() {
+    host_slot &table(key: "table", display: show_table ? .auto : .none)
 }
 "#,
     )
@@ -179,12 +176,12 @@ template Parent {
     let mut child = parse_blueprint(
         r#"@fret(1)
 
-template Child {
-    data_table &rows {
-        row-height: height
-        width: 120px
-        height: 60px
-    }
+extern readonly height: Int
+component TableViewport() wraps headless::DataTable {
+    scroll_view(row_height: height * 1px, w: 120px, h: 60px, axis: .y)
+}
+export component Child() {
+    TableViewport &rows()
 }
 "#,
     )
@@ -221,11 +218,11 @@ template Child {
         tables.get(table).unwrap().table.row_height()
     };
     assert_eq!(step(&mut store), 22.);
-    assert!(store.set(display, "none".into()));
+    assert!(store.set(display, false.into()));
     assert_eq!(step(&mut store), 22.);
 
     assert!(store.set_typed(height, 36));
-    assert_eq!(step(&mut store), 22.);
-    assert!(store.set(display, "flex".into()));
+    assert_eq!(step(&mut store), 36.);
+    assert!(store.set(display, true.into()));
     assert_eq!(step(&mut store), 36.);
 }

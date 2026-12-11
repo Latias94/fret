@@ -1,0 +1,120 @@
+// fret-story {"schema": 1, "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 800]}
+@fret(1)
+@story("studio.tools")
+
+import "@fret_ui/studio" as studio
+
+import { Icons } from "@fret_ui/icons"
+
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
+
+const commands: List<studio::CommandItem> = [
+    { id: 1u64, label: "Save scene" },
+    { id: 2u64, label: "Export" },
+]
+
+const view_menu: studio::MenuItem = {
+    id: 6u64,
+    label: "View",
+    items: [{ id: 5u64, label: "Zoom" }],
+}
+
+fn action_label(key: RowKey) -> String {
+    match key {
+        1u64 => "save",
+        2u64 => "export",
+        3u64 => "duplicate",
+        4u64 => "remove",
+        5u64 => "zoom",
+        _ => "None",
+    }
+}
+
+export component Story() {
+    state selection: String = "None"
+    state palette_open: Bool = false
+    state snap: Bool = true
+    state query: String = ""
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 16dp,
+        gap: 10dp,
+        bg: $studio::StudioTokens.surface.frame,
+        text_style: $studio::StudioTokens.font.body,
+        color: $studio::StudioTokens.text.primary,
+    ) {
+        studio::MenuBar(
+            menus: [
+                {
+                    id: 7u64,
+                    label: "File",
+                    items: [{ id: 1u64, label: "Save scene" }, { id: 2u64, label: "Export" }],
+                },
+                {
+                    id: 8u64,
+                    label: "Edit",
+                    items: [
+                        { id: 3u64, label: "Duplicate" },
+                        { id: 4u64, label: "Remove", destructive: true },
+                    ],
+                },
+            ],
+        ) {
+            on select(key) => set selection = action_label(key)
+        }
+        studio::Breadcrumb(items: [{ id: 9u64, label: "Assets" }, { id: 10u64, label: "Models" }])
+        row(gap: 8dp) {
+            studio::IconButton(label: "Save", icon: $Icons.pin)
+            studio::ToggleButton(label: "Snap", icon: $Icons.pin, checked <=> snap)
+        }
+        studio::CommandPalette(open <=> palette_open, query <=> query, commands: commands) {
+            on open => set palette_open = true
+            on close => set palette_open = false
+            on select(key) => {
+                set selection = action_label(key)
+                set palette_open = false
+            }
+        }
+        studio::ContextMenu(
+            label: "Asset actions",
+            items: [
+                { id: 1u64, label: "Save scene" },
+                { id: 2u64, label: "Export" },
+                { id: 6u64, label: "View", items: [{ id: 5u64, label: "Zoom" }] },
+            ],
+        ) {
+            on select(key) => set selection = action_label(key)
+            fill target {
+                studio::IconButton(label: "Asset actions", icon: $Icons.pin)
+            }
+        }
+        studio::ContextMenu(label: "View submenu") {
+            on select(key) => set selection = action_label(key)
+            fill target {
+                text("View", font_size: $studio::StudioTokens.font.size_sm, selectable: false)
+            }
+            fill items {
+                studio::Submenu(item: view_menu) {
+                    on select(key) => set selection = action_label(key)
+                }
+            }
+        }
+        text(f"Last action: {selection}", role: .status, selectable: true)
+        studio::SplitPanel(h: 140dp) {
+            fill first {
+                studio::CanvasEditors()
+            }
+            fill second {
+                text("Preview", font_size: $studio::StudioTokens.font.size_sm, selectable: false)
+            }
+        }
+        studio::DevTools()
+        studio::DevToolsElement()
+        studio::LogRow(entry: { level: .Info, message: "Scene loaded", time: "00:00" })
+    }
+}

@@ -77,20 +77,23 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     let source = r#"@fret(1)
 
         extern snap: Bool = "editor.snap"
-        template Main {
-            box {
-                width: 144px
-                height: 116px
-                flex-direction: "column"
-                external_drag_number &number { key: "number"; caption: "Exposure"; width: 112px; height: 28px }
-                data_table &table { key: "table"; row-height: 20; width: 112px; height: 36px }
-                toggle &snap {
-                    key: "snap"
-                    value <=> snap
-                    width: 112px
-                    height: 24px
-                    box &snap_trigger @part(trigger) { key: "snap_trigger"; width: 100px; height: 24px; aria-label: "Snap" }
-                }
+        component Exposure() wraps headless::ExternalDragNumber {
+            frame(key: "number", caption: "Exposure", w: 112px, h: 28px)
+        }
+        component TableViewport() wraps headless::DataTable {
+            scroll_view(key: "table", row_height: 20px, w: 112px, h: 36px, axis: .y)
+        }
+        component SnapToggle(inout! checked: Bool) wraps headless::Toggle {
+            frame(key: "snap", value <=> checked, w: 112px, h: 24px) {
+                frame &snap_trigger(key: "snap_trigger", w: 100px, h: 24px, a11y_label: "Snap")
+                    as part trigger
+            }
+        }
+        export component Main() {
+            col(w: 144px, h: 116px) {
+                Exposure &number()
+                TableViewport &table()
+                SnapToggle(checked <=> snap)
             }
         }
     "#;

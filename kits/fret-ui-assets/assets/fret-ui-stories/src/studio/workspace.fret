@@ -1,0 +1,361 @@
+// fret-story {"schema": 1, "title": "Studio workspace", "symbols": ["DockTabBar", "ToolStrip", "TreeOutliner", "AssetGrid", "AssetTile", "InspectorSection", "Vec3Row", "PropertyRow", "ScrubNumber", "ColorField", "AssetReferenceField", "LogConsole", "StatusBar"], "viewport": [672, 560], "fixture": "studio.workspace"}
+@fret(1)
+@story("studio.workspace")
+
+import "@fret_ui/studio" as studio
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
+
+extern readonly dock_tabs: List<studio::DockTab>? = "gallery.dock_tabs"
+
+extern readonly tool_items: List<studio::ToolItem>? = "gallery.tools"
+
+extern readonly active_tool: RowKey? = "gallery.active_tool"
+
+extern outliner_selection: List<RowKey> = "gallery.outliner_selection"
+
+extern readonly tint_swatch: Color? = "gallery.tint"
+
+extern readonly tint_label: String? = "gallery.tint_label"
+
+extern readonly log_count: String? = "gallery.log_count"
+
+extern readonly log_entries: List<studio::LogEntry>? = "gallery.log"
+
+action fret_ui_studio_outliner_rename() = "fret-ui-studio.outliner.rename"
+
+action fret_ui_studio_dock_close(RowKey) = "fret-ui-studio.dock.close"
+
+action fret_ui_studio_tools_activate(RowKey) = "fret-ui-studio.tools.activate"
+
+action fret_ui_studio_assets_select(RowKey) = "fret-ui-studio.assets.select"
+
+action fret_ui_studio_property_reset(String) = "fret-ui-studio.property.reset"
+
+action fret_ui_studio_property_keyframe(String) = "fret-ui-studio.property.keyframe"
+
+action fret_ui_studio_property_copy(String) = "fret-ui-studio.property.copy"
+
+action fret_ui_studio_color_edit(String) = "fret-ui-studio.color.edit"
+
+action fret_ui_studio_asset_choose(String) = "fret-ui-studio.asset.choose"
+
+action fret_ui_studio_console_clear() = "fret-ui-studio.console.clear"
+
+keymap Outliner {
+    @shortcut("F2", fret_ui_studio_outliner_rename)
+}
+
+const assets: List<studio::AssetItem> = [
+    { id: 4u64, label: "Optics", kind_label: "Material" },
+    { id: 5u64, label: "Key light", kind_label: "Prefab" },
+    { id: 6u64, label: "Stage", kind_label: "Mesh" },
+]
+
+const default_exposure: Number = 0.8
+
+skin WorkspaceTitleSkin {
+    font_size: $studio::StudioTokens.font.size_lg
+    font_weight: 600
+    line_height: 1.25x
+    color: $studio::StudioTokens.text.primary
+}
+
+skin WorkspaceKickerSkin {
+    font_family: $studio::StudioTokens.font.mono
+    font_size: $studio::StudioTokens.font.size_sm
+    line_height: 1.6363636x
+    color: $studio::StudioTokens.text.secondary
+}
+
+skin WorkspaceValueSkin {
+    ...WorkspaceKickerSkin
+    color: $studio::StudioTokens.text.primary
+}
+
+export component Story() {
+    Gallery()
+}
+
+export component Gallery() {
+    state position: studio::Vec3 = { x: 1.25, y: 0.0, z: -4.5 }
+    state studio_exposure: Number? = default_exposure
+    state studio_roughness: Number? = null
+    state studio_tab: RowKey? = 1u64
+    state studio_selected_asset: RowKey? = 4u64
+    state inspector_section_open: Bool = true
+    state inspector_label_fraction: Number = 0.29
+    col &studio_gallery(
+        key: "studio_gallery",
+        w: 100%,
+        h: 100vh,
+        gap: $studio::StudioTokens.space.sm,
+        bg: $studio::StudioTokens.surface.base,
+        color: $studio::StudioTokens.text.primary,
+        text_style: $studio::StudioTokens.font.body,
+    ) as export part workspace: Skin<Paint, Typography> {
+        row &masthead(
+            w: 100%,
+            h: clamp(44dp, .fit, .unbounded),
+            align_y: .center,
+            gap: $studio::StudioTokens.space.lg,
+            pad_x: $studio::StudioTokens.space.lg,
+            border_bottom: { width: 1px, color: $studio::StudioTokens.border.subtle },
+            bg: $studio::StudioTokens.surface.raised,
+        ) as export part masthead: Skin<Paint> {
+            Icon &studio_mark(
+                glyph: $Icons.scene,
+                size: 18dp,
+                color: $studio::StudioTokens.accent.text,
+                a11y: .decorative,
+            )
+            col(w: 1fr) {
+                text &gallery_kicker(
+                    "FRET / STUDIO",
+                    key: "gallery_kicker",
+                    skin: WorkspaceKickerSkin,
+                    truncate: true,
+                    selectable: false,
+                )
+                text &gallery_title(
+                    "Lighting study",
+                    key: "gallery_title",
+                    skin: WorkspaceTitleSkin,
+                    truncate: true,
+                    role: .heading,
+                    selectable: false,
+                )
+            }
+            text &session(
+                "WORKSPACE 01",
+                skin: WorkspaceKickerSkin,
+                truncate: true,
+                selectable: false,
+            )
+        }
+        studio::DockTabBar &scene_tabs(
+            tabs: dock_tabs ?? [{ id: 1u64, label: "Scene" }],
+            active <=> studio_tab,
+        ) {
+            on close(key) => emit fret_ui_studio_dock_close(key)
+            fill tools {
+                row(align_y: .center) {
+                    text &active_dock(
+                        studio_tab == 2u64 ? "TIMELINE" : "SCENE",
+                        skin: WorkspaceKickerSkin,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+        studio::ToolStrip &scene_tools(tools: tool_items ?? [], active_key: active_tool ?? 3u64) {
+            on activate(key) => emit fret_ui_studio_tools_activate(key)
+            fill trailing {
+                Icon(
+                    glyph: $Icons.reset,
+                    size: 14dp,
+                    color: $studio::StudioTokens.text.secondary,
+                    a11y: .decorative,
+                )
+                text &coordinates("LOCAL", skin: WorkspaceKickerSkin, selectable: false)
+            }
+        }
+        row &workspace_columns(
+            w: 100%,
+            h: 1fr,
+            gap: $studio::StudioTokens.space.sm,
+            align_y: .stretch,
+        ) {
+            col &assets_column(w: 216dp, gap: $studio::StudioTokens.space.sm) {
+                studio::TreeOutliner &scene_objects(
+                    label: "Scene objects",
+                    selection <=> outliner_selection,
+                    view_height: 96dp,
+                )
+                studio::AssetGrid &asset_library(
+                    label: "Asset library",
+                    assets: assets,
+                    tile_width: 96dp,
+                    tile_height: 60dp,
+                    view_height: 132dp,
+                    selection <=> studio_selected_asset,
+                ) {
+                    on select(key) => {
+                        if let id = key {
+                            emit fret_ui_studio_assets_select(id)
+                        }
+                    }
+                    fill {
+                        for asset in assets key asset.id {
+                            studio::AssetTile(
+                                asset_key: asset.id,
+                                label: asset.label,
+                                kind_label: asset.kind_label,
+                                w: 96dp,
+                                h: 60dp,
+                                selected: studio_selected_asset == asset.id,
+                            ) as part item = option {
+                                on select(key) => {
+                                    set studio_selected_asset = key
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            col &details_column(w: 1fr, gap: $studio::StudioTokens.space.sm) {
+                studio::InspectorSection &scene_details(
+                    label: "Inspector",
+                    expanded <=> inspector_section_open,
+                ) {
+                    studio::SplitPanel &label_split(
+                        key: "label_split",
+                        value <=> inspector_label_fraction,
+                        reset_ratio: 0.29,
+                        min_first: 80.0,
+                        min_second: 160.0,
+                        h: 8dp,
+                        bg: $studio::StudioTokens.surface.panel,
+                        label: "Resize inspector label column",
+                    ) as export part label_split = handle: Skin<Paint>
+                    studio::PropertyGroup(
+                        label: "CAMERA RIG",
+                        label_ratio: ratio(inspector_label_fraction),
+                    ) {
+                        studio::Vec3Row &position_prop(
+                            label: "Local translation",
+                            value <=> position,
+                            step: 0.1,
+                        )
+                        ExposureRow &exposure_prop(value <=> studio_exposure)
+                        studio::PropertyRow &roughness_prop(label: "Surface roughness") {
+                            fill control(_, _, _, _) {
+                                studio::ScrubNumber &roughness_control(
+                                    label: "R",
+                                    accessible_name: "Surface roughness",
+                                    value <=> studio_roughness,
+                                    min: 0.0,
+                                    max: 1.0,
+                                    step: 0.01,
+                                )
+                            }
+                        }
+                        studio::PropertyRow &tint_prop(label: "Tint") {
+                            fill control(_, _, _, _) {
+                                studio::ColorField &tint_control(
+                                    label: "Tint",
+                                    swatch: tint_swatch ?? $studio::StudioTokens.accent.primary,
+                                    caption: tint_label ?? "Cool blue",
+                                ) {
+                                    on activate => emit fret_ui_studio_color_edit("tint")
+                                }
+                            }
+                        }
+                        studio::PropertyRow &mesh_prop(label: "Preview mesh") {
+                            fill control(_, _, _, _) {
+                                studio::AssetReferenceField &mesh_control(
+                                    label: "Preview mesh",
+                                    placeholder: "Choose mesh...",
+                                ) {
+                                    on activate => emit fret_ui_studio_asset_choose("preview_mesh")
+                                }
+                            }
+                        }
+                        studio::PropertyRow &entity_name(
+                            label: "Source",
+                            read_only: true,
+                            reason: "Imported file",
+                            can_copy: true,
+                        ) {
+                            on copy => emit fret_ui_studio_property_copy("source")
+                            fill control(_, _, _, _) {
+                                text &name(
+                                    "camera.fret",
+                                    key: "name",
+                                    skin: WorkspaceValueSkin,
+                                    direction: .ltr,
+                                    selectable: true,
+                                )
+                            }
+                        }
+                    }
+                }
+                row &preview_card(
+                    w: 100%,
+                    h: clamp(48dp, 1fr, .unbounded),
+                    align_y: .center,
+                    gap: $studio::StudioTokens.space.lg,
+                    pad: $studio::StudioTokens.space.lg,
+                    border: { width: 1px, color: $studio::StudioTokens.border.subtle },
+                    radius: $studio::StudioTokens.radius.sm,
+                    bg: $studio::StudioTokens.surface.viewport,
+                ) as export part preview: Skin<Paint> {
+                    Icon(
+                        glyph: $Icons.camera,
+                        size: 24dp,
+                        color: $studio::StudioTokens.status.info,
+                        a11y: .decorative,
+                    )
+                    col {
+                        text &preview_kicker(
+                            "ACTIVE CAMERA",
+                            skin: WorkspaceKickerSkin,
+                            selectable: false,
+                        )
+                        text &preview_name(
+                            "Camera Rig / 50 mm",
+                            skin: WorkspaceValueSkin,
+                            selectable: false,
+                        )
+                    }
+                }
+            }
+        }
+        studio::LogConsole &scene_log(
+            label: "Diagnostics",
+            count: log_count ?? "003",
+            rows: log_entries ?? [],
+            view_height: 72dp,
+            filters: false,
+        ) {
+            on clear => emit fret_ui_studio_console_clear()
+        }
+        studio::StatusBar &scene_status(
+            label: "Scene ready",
+            metric: "120 FPS  /  4.2 ms",
+            tone: .Success,
+        )
+    }
+}
+
+component ExposureRow(inout! value: Number?) {
+    studio::PropertyRow(
+        label: "Exposure",
+        overridden: true,
+        keyframe_state: .Keyed,
+        can_reset: true,
+        can_keyframe: true,
+    ) {
+        on reset => {
+            emit write_intent(value, default_exposure)
+            emit fret_ui_studio_property_reset("exposure")
+        }
+        on keyframe => emit fret_ui_studio_property_keyframe("exposure")
+        fill control(_, _, _, _) {
+            studio::ScrubNumber &exposure_control(
+                label: "EV",
+                accessible_name: "Exposure",
+                value <=> value,
+                min: -16.0,
+                max: 16.0,
+                step: 0.1,
+            )
+        }
+    }
+}

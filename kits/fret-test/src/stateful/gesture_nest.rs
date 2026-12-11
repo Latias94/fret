@@ -15,29 +15,25 @@ use super::{
 };
 
 const SOURCE: &str = r#"@fret(1)
+
 extern drawer_side: String
-template Scene {
-    col {
-        key: "surface"; width: 480px; height: 360px
-        drawer {
-            key: "drawer"; default-open: true; side: drawer_side; swipe: true
-            dismiss-on-backdrop: false; dismiss-on-escape: false
-            col @part(content) {
-                key: "panel"; width: 240px; height: 200px
-                scroll_area {
-                    key: "scroll-area"; width: 200px; height: 120px; flex-shrink: 0
-                    scroll_view @part(viewport) {
-                        key: "scroll"; width: 200px; height: 120px
-                        flex-shrink: 0; scroll-axis: "vertical"; flex-direction: "column"
-                        carousel {
-                            key: "carousel"; default-page: 1; width: 200px; height: 264px
-                            flex-shrink: 0; flex-direction: "column"
-                            box @part(slide) {
-                                key: "first"; width: 200px; height: 264px; flex-shrink: 0
-                            }
-                            box @part(slide) {
-                                key: "last"; width: 200px; height: 264px; flex-shrink: 0
-                            }
+
+export component Scene() {
+    col(key: "surface", w: 480px, h: 360px) {
+        drawer(
+            key: "drawer",
+            default_open: true,
+            side: drawer_side,
+            swipe: true,
+            dismiss_on_backdrop: false,
+            dismiss_on_escape: false,
+        ) {
+            col(key: "panel", w: 240px, h: 200px) as part content {
+                scroll_area(key: "scroll-area", w: 200px, h: 120px) {
+                    scroll_view(key: "scroll", w: 200px, h: 120px, axis: .y) as part viewport {
+                        carousel(key: "carousel", default_page: 1, w: 200px, h: 264px) {
+                            frame(key: "first", w: 200px, h: 264px) as part slide
+                            frame(key: "last", w: 200px, h: 264px) as part slide
                         }
                     }
                 }
@@ -72,7 +68,7 @@ impl Scene {
         let mut store = DataStore::new();
         let path = store.path("drawer_side");
         assert!(store.set(path, side.into()));
-        let source = SOURCE.replace("default-page: 1", &format!("default-page: {page}"));
+        let source = SOURCE.replace("default_page: 1", &format!("default_page: {page}"));
         let mut ui = mount_actor(&source, VIEWPORT, store);
         // Make the offset after cancellation and release independent of recovery and inertia.
         ui.tree.set_reduced_motion(true);

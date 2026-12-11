@@ -6,26 +6,15 @@ use fret_core::{
     layout::{Direction, ViewportMetrics},
     semantics::SemanticsRole,
 };
-use fret_data::{
-    DataStore, SurfaceEnvironment,
-    asset::{AssetUri, LoadOutcome, load_blueprint},
-};
+use fret_data::{DataStore, SurfaceEnvironment};
 use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_tooling::{
     DocumentIndex, catalog::TagScope, source_diagnostics, standard_descriptor_catalog,
     standard_tags,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 fn load_story(uri: &str) -> fret_data::UiBlueprint {
-    let LoadOutcome::Ready(blueprint) = load_blueprint(
-        &mut BuiltinAssetProvider::new(),
-        &AssetUri::new(uri).unwrap(),
-    )
-    .unwrap() else {
-        panic!("embedded story {uri} must load synchronously");
-    };
-    blueprint
+    crate::package_fixtures::load(uri)
 }
 
 #[test]
@@ -34,107 +23,109 @@ fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
     let files: &[(&str, &str)] = &[
         (
             "fret-ui-game/index.fret",
-            include_str!("../../../../registries/fret-ui-game/index.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/index.fret"),
         ),
         (
             "fret-ui-game/components/aura_strip.fret",
-            include_str!("../../../../registries/fret-ui-game/components/aura_strip.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/aura_strip.fret"),
         ),
         (
             "fret-ui-game/components/cast_bar.fret",
-            include_str!("../../../../registries/fret-ui-game/components/cast_bar.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/cast_bar.fret"),
         ),
         (
             "fret-ui-game/components/party_frame.fret",
-            include_str!("../../../../registries/fret-ui-game/components/party_frame.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/party_frame.fret"),
         ),
         (
             "fret-ui-game/components/perf_overlay.fret",
-            include_str!("../../../../registries/fret-ui-game/components/perf_overlay.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/perf_overlay.fret"),
         ),
         (
             "fret-ui-game/components/prompt_legend.fret",
-            include_str!("../../../../registries/fret-ui-game/components/prompt_legend.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/prompt_legend.fret"),
         ),
         (
             "fret-ui-game/components/stat_diff_card.fret",
-            include_str!("../../../../registries/fret-ui-game/components/stat_diff_card.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/stat_diff_card.fret"),
         ),
         (
             "fret-ui-game/components/subtitle_overlay.fret",
-            include_str!("../../../../registries/fret-ui-game/components/subtitle_overlay.fret"),
+            include_str!(
+                "../../../../registries/fret-ui-game/src/components/subtitle_overlay.fret"
+            ),
         ),
         (
             "fret-ui-game/components/toast_queue.fret",
-            include_str!("../../../../registries/fret-ui-game/components/toast_queue.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/toast_queue.fret"),
         ),
         (
             "fret-ui-game/components/turn_timeline.fret",
-            include_str!("../../../../registries/fret-ui-game/components/turn_timeline.fret"),
+            include_str!("../../../../registries/fret-ui-game/src/components/turn_timeline.fret"),
         ),
         (
             "recipes/hud/index.fret",
-            include_str!("../../../../registries/recipes/hud/index.fret"),
+            include_str!("../../../../registries/recipes/hud/src/index.fret"),
         ),
         (
             "recipes/hud/quest_tracker.fret",
-            include_str!("../../../../registries/recipes/hud/quest_tracker.fret"),
+            include_str!("../../../../registries/recipes/hud/src/quest_tracker.fret"),
         ),
         (
             "recipes/hud/resource_bar.fret",
-            include_str!("../../../../registries/recipes/hud/resource_bar.fret"),
+            include_str!("../../../../registries/recipes/hud/src/resource_bar.fret"),
         ),
         (
             "recipes/hud/compass_bar.fret",
-            include_str!("../../../../registries/recipes/hud/compass_bar.fret"),
+            include_str!("../../../../registries/recipes/hud/src/compass_bar.fret"),
         ),
         (
             "recipes/hud/threat_ring.fret",
-            include_str!("../../../../registries/recipes/hud/threat_ring.fret"),
+            include_str!("../../../../registries/recipes/hud/src/threat_ring.fret"),
         ),
         (
             "recipes/hud/damage_numbers.fret",
-            include_str!("../../../../registries/recipes/hud/damage_numbers.fret"),
+            include_str!("../../../../registries/recipes/hud/src/damage_numbers.fret"),
         ),
         (
             "recipes/hud/combat_feed.fret",
-            include_str!("../../../../registries/recipes/hud/combat_feed.fret"),
+            include_str!("../../../../registries/recipes/hud/src/combat_feed.fret"),
         ),
         (
             "recipes/hud/world_markers.fret",
-            include_str!("../../../../registries/recipes/hud/world_markers.fret"),
+            include_str!("../../../../registries/recipes/hud/src/world_markers.fret"),
         ),
         (
             "recipes/hud/minimap_frame.fret",
-            include_str!("../../../../registries/recipes/hud/minimap_frame.fret"),
+            include_str!("../../../../registries/recipes/hud/src/minimap_frame.fret"),
         ),
         (
             "recipes/hud/nameplate_pool.fret",
-            include_str!("../../../../registries/recipes/hud/nameplate_pool.fret"),
+            include_str!("../../../../registries/recipes/hud/src/nameplate_pool.fret"),
         ),
         (
             "recipes/hud/cross_hotbar.fret",
-            include_str!("../../../../registries/recipes/hud/cross_hotbar.fret"),
+            include_str!("../../../../registries/recipes/hud/src/cross_hotbar.fret"),
         ),
         (
             "recipes/hud/chat_overlay.fret",
-            include_str!("../../../../registries/recipes/hud/chat_overlay.fret"),
+            include_str!("../../../../registries/recipes/hud/src/chat_overlay.fret"),
         ),
         (
             "recipes/hud/seat_modal_host.fret",
-            include_str!("../../../../registries/recipes/hud/seat_modal_host.fret"),
+            include_str!("../../../../registries/recipes/hud/src/seat_modal_host.fret"),
         ),
         (
             "recipes/hud/touch_controls.fret",
-            include_str!("../../../../registries/recipes/hud/touch_controls.fret"),
+            include_str!("../../../../registries/recipes/hud/src/touch_controls.fret"),
         ),
         (
             "stories/game/combat_and_rpg.fret",
-            include_str!("../../../../registries/stories/game/combat_and_rpg.fret"),
+            include_str!("../../../../registries/stories/src/game/combat_and_rpg.fret"),
         ),
         (
             "stories/game/hud_kit_suite.fret",
-            include_str!("../../../../registries/stories/game/hud_kit_suite.fret"),
+            include_str!("../../../../registries/stories/src/game/hud_kit_suite.fret"),
         ),
     ];
 
@@ -147,7 +138,7 @@ fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
         assert!(diagnostics.is_empty(), "{name}: {diagnostics:#?}");
     }
 
-    let quest = include_str!("../../../../registries/recipes/hud/quest_tracker.fret");
+    let quest = include_str!("../../../../registries/recipes/hud/src/quest_tracker.fret");
     assert!(
         !quest.contains("#ade8d9"),
         "quest_tracker.fret must use game HUD semantic tokens instead of hardcoded #ade8d9"
@@ -156,7 +147,7 @@ fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
 
 #[test]
 fn combat_and_rpg_story_mounts_without_optional_kits_and_passes_a11y() {
-    let blueprint = load_story("@fret-ui/stories/game/combat_and_rpg.fret");
+    let blueprint = load_story("@fret_ui/stories/src/game/combat_and_rpg.fret");
     let mut ui = FretTester::mount_with_store(
         blueprint,
         "Story",
@@ -164,7 +155,7 @@ fn combat_and_rpg_story_mounts_without_optional_kits_and_passes_a11y() {
         CONTROL_TAGS,
         DataStore::new(),
     )
-    .expect("@fret-ui/game story must mount with CONTROL_TAGS alone (zero kits)");
+    .expect("@fret_ui/game story must mount with CONTROL_TAGS alone (zero kits)");
     ui.pump(Duration::from_millis(16)).unwrap();
     check_a11y_invariants(&ui.snapshot()).unwrap();
 
@@ -180,7 +171,7 @@ fn combat_and_rpg_story_mounts_without_optional_kits_and_passes_a11y() {
 
 #[test]
 fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
-    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
     let mut ui = FretTester::mount_with_store(
         blueprint,
         "Story",
@@ -188,7 +179,7 @@ fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
         &standard_tags(),
         DataStore::new(),
     )
-    .expect("@fret-ui/hud kit suite story must mount with standard_tags()");
+    .expect("@fret_ui/hud_recipes kit suite story must mount with standard_tags()");
     ui.pump(Duration::from_millis(16)).unwrap();
     check_a11y_invariants(&ui.snapshot()).unwrap();
 
@@ -228,7 +219,7 @@ fn game_stories_keep_party_members_and_touch_controls_reachable_at_double_text_s
     ] {
         let viewport = ViewportMetrics::new([720.0, 480.0]);
         let mut ui = FretTester::mount_with_store(
-            load_story(&format!("@fret-ui/stories/game/{story}.fret")),
+            load_story(&format!("@fret_ui/stories/src/game/{story}.fret")),
             "Story",
             viewport.size.into(),
             &standard_tags(),
@@ -298,7 +289,7 @@ fn game_stories_keep_party_members_and_touch_controls_reachable_at_double_text_s
 
 #[test]
 fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse() {
-    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
     let mut ui = FretTester::mount_with_store(
         blueprint,
         "Story",
@@ -306,7 +297,7 @@ fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse
         &standard_tags(),
         DataStore::new(),
     )
-    .expect("@fret-ui/hud kit suite story must mount on compact 960x640 viewport");
+    .expect("@fret_ui/hud_recipes kit suite story must mount on compact 960x640 viewport");
     ui.pump(Duration::from_millis(16)).unwrap();
 
     // Compact viewports must not flex-shrink the 316px HUD field down to 2px.
@@ -344,7 +335,7 @@ fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse
 
 #[test]
 fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
-    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let blueprint = load_story("@fret_ui/stories/src/game/hud_kit_suite.fret");
     let mut ui = FretTester::mount_with_store(
         blueprint,
         "Story",
@@ -352,7 +343,7 @@ fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
         &standard_tags(),
         DataStore::new(),
     )
-    .expect("@fret-ui/hud kit suite story must mount");
+    .expect("@fret_ui/hud_recipes kit suite story must mount");
     ui.tree.set_root_language(Direction::Rtl, None);
     ui.pump(Duration::from_millis(16)).unwrap();
 
@@ -389,7 +380,7 @@ fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
 
 #[test]
 fn inventory_slot_card_stacks_label_quantity_and_cooldown_vertically() {
-    let blueprint = load_story("@fret-ui/stories/game/tactical_hud.fret");
+    let blueprint = load_story("@fret_ui/stories/src/game/tactical_hud.fret");
     let mut ui = FretTester::mount_with_store(
         blueprint,
         "Story",

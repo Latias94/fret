@@ -103,40 +103,29 @@ fn action_payloads(ui: &mut FretTester, name: &str) -> Vec<Option<UiValue>> {
 }
 
 const NESTED: &str = r#"@fret(1)
-template Main {
-    scroll_area {
-        scroll_view @part(viewport) {
-            width: 480px; height: 320px; scroll-axis: "vertical"
-            OUTER {
-                OUTER_PROPS
-                button @part(trigger) {
-                    key: "opener"; value: "Edit project"; width: 140px; height: 32px
-                }
-                col @part(content) {
-                    key: "panel"; width: 300px; height: 244px; padding: 12px
-                    button @part(close) {
-                        key: "close"; value: "Close project"; width: 112px; height: 28px
-                        flex-shrink: 0; autofocus: true
-                    }
-                    scroll_area {
-                        scroll_view @part(viewport) {
-                            key: "scroll"; width: 256px; height: 188px; scroll-axis: "vertical"
-                            flex-direction: "column"
-                            box { height: 130px; flex-shrink: 0 }
-                            PICKER {
-                                width: 132px; height: 28px; flex-shrink: 0
-                                button @part(trigger) {
-                                    key: "picker"; value: "Choose region"; width: 132px; height: 28px
+
+export component Main() {
+    scroll_area() {
+        scroll_view(w: 480px, h: 320px, axis: .y) as part viewport {
+            OUTER(OUTER_PROPS) {
+                button(key: "opener", a11y_label: "Edit project", w: 140px, h: 32px) as part trigger
+                col(key: "panel", w: 300px, h: 244px, pad: 12px) as part content {
+                    button(key: "close", a11y_label: "Close project", w: 112px, h: 28px, autofocus: true) as part close
+                    scroll_area() {
+                        scroll_view(key: "scroll", w: 256px, h: 188px, axis: .y) as part viewport {
+                            col() {
+                                frame(h: 130px)
+                                PICKER(w: 132px, h: 28px) {
+                                    button(key: "picker", a11y_label: "Choose region", w: 132px, h: 28px) as part trigger
+                                    col(key: "popup", w: 132px, h: 144px) as part content {
+                                        QUERY()
+                                        text("Tokyo", key: "tokyo", item_key: "tokyo", h: 28px) as part option
+                                        text("Seoul", item_key: "seoul", h: 28px) as part option
+                                        text("Beijing", item_key: "beijing", h: 28px) as part option
+                                    }
                                 }
-                                col @part(content) {
-                                    key: "popup"; width: 132px; height: 144px
-                                    QUERY
-                                    text("Tokyo") @part(option) { key: "tokyo"; item-key: "tokyo"; height: 28px }
-                                    text("Seoul") @part(option) { item-key: "seoul"; height: 28px }
-                                    text("Beijing") @part(option) { item-key: "beijing"; height: 28px }
-                                }
+                                frame(h: 260px)
                             }
-                            box { height: 260px; flex-shrink: 0 }
                         }
                     }
                 }
@@ -164,12 +153,24 @@ fn scroll(ui: &mut FretTester, dy: f32) {
 
 fn nested_picker(outer: &str, picker: &str) -> FretTester {
     let source = NESTED
-        .replace("OUTER_PROPS", if outer == "drawer" { "side: \"bottom\"" } else { "" })
+        .replace(
+            "OUTER_PROPS",
+            if outer == "drawer" {
+                "side: .bottom"
+            } else {
+                ""
+            },
+        )
         .replace("OUTER", outer)
         .replace("PICKER", picker)
-        .replace("QUERY", if picker == "combobox" {
-            "text_input @part(input) { key: \"query\"; height: 26px; aria-label: \"Filter regions\" }"
-        } else { "" });
+        .replace(
+            "QUERY()",
+            if picker == "combobox" {
+                "text_input(key: \"query\", h: 26px, a11y_label: \"Filter regions\") as part input"
+            } else {
+                ""
+            },
+        );
     let mut ui = mount(&source);
     click(&mut ui, "opener");
     assert!(ui.tree.layers().contains(node(&ui, "panel")));
@@ -267,46 +268,41 @@ fn scrolling_a_drawer_flips_its_open_combobox() {
 }
 
 const ROW_MENU: &str = r#"@fret(1)
+
 action rename() = "row.rename"
-template Main {
-    col {
-        width: 480px; height: 320px; padding: 12px
-        button { key: "page"; value: "Projects"; width: 96px; height: 24px }
-        context_menu {
-            key: "menu"; width: 216px; height: 40px
+
+export component Main() {
+    col(w: 480px, h: 320px, pad: 12px) {
+        button(key: "page", a11y_label: "Projects", w: 96px, h: 24px)
+        context_menu(key: "menu", w: 216px, h: 40px) {
             COLLECTION
-            col @part(content) {
-                key: "menu-panel"; width: 112px; height: 28px
-                menu_item @part(entry) {
-                    key: "rename"; height: 28px; aria-label: "Rename"
+            col(key: "menu-panel", w: 112px, h: 28px) as part content {
+                menu_item(key: "rename", h: 28px, a11y_label: "Rename") as part entry {
                     on select => emit rename()
                 }
             }
         }
     }
 }
-template Row {
-    state row_key: RowKey = ""
+
+export component Row() {
+    state row_key: String = ""
     state label: String = ""
-    box @part(item) {
-        width: 216px; height: 20px
-        text(label) { pointer-filter: "ignore-tree" }
+    frame(w: 216px, h: 20px) as part item {
+        text(label, hit: .ignore_tree)
     }
 }
 "#;
 
 const TREE: &str = r#"
-tree_view {
-    key: "rows"; row-template: "Row"; row-overscan: 0; row-height: 20
-    width: 216px; height: 40px
-    scroll_view {
-        key: "tree-viewport"; width: 216px; height: 40px; scroll-axis: "vertical"
-        host_slot @part(content) { key: "tree-content" }
+tree_view(key: "rows", row_template: "Row", row_overscan: 0, row_height: 20, w: 216px, h: 40px) {
+    scroll_view(key: "tree-viewport", w: 216px, h: 40px, axis: .y) {
+        host_slot(key: "tree-content") as part content
     }
 }
 "#;
 
-const TABLE: &str = r#"data_table { key: "rows"; width: 216px; height: 40px; row-height: 20 }"#;
+const TABLE: &str = r#"data_table(key: "rows", w: 216px, h: 40px, row_height: 20px)"#;
 const ROWS: [&str; 8] = [
     "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
 ];
@@ -573,28 +569,19 @@ fn table_row_context_menu_retires_on_reload() {
 }
 
 const FEEDBACK: &str = r#"@fret(1)
-template Main {
-    col {
-        width: 480px; height: 320px; gap: 12px; padding: 12px
-        OVERLAY {
-            key: "overlay"; dismiss-on-backdrop: false
-            button @part(trigger) { key: "open"; value: "Review"; width: 94px; height: 32px }
-            col @part(content) {
-                key: "panel"; width: 160px; height: 96px; aria-label: "Review changes"
-                button @part(close) {
-                    key: "cancel"; value: "Cancel"; width: 82px; height: 28px; autofocus: true
-                }
-                button { key: "review"; value: "Review"; width: 82px; height: 28px }
+
+export component Main() {
+    col(w: 480px, h: 320px, gap: 12px, pad: 12px) {
+        OVERLAY(key: "overlay", dismiss_on_backdrop: false) {
+            button(key: "open", a11y_label: "Review", w: 94px, h: 32px) as part trigger
+            col(key: "panel", w: 160px, h: 96px, a11y_label: "Review changes") as part content {
+                button(key: "cancel", a11y_label: "Cancel", w: 82px, h: 28px, autofocus: true) as part close
+                button(key: "review", a11y_label: "Review", w: 82px, h: 28px)
             }
         }
-        toast_viewport {
-            key: "deck"; width: 145px; height: 38px
-            position: "absolute"; inset-left: 12px; inset-bottom: 16px
-            box @part(item) {
-                key: "toast"; width: 145px; height: 38px
-                button @part(dismiss) {
-                    key: "toast-dismiss"; width: 60px; height: 30px; aria-label: "Dismiss notification"
-                }
+        toast_viewport(key: "deck", w: 145px, h: 38px, offset_x: 12px, offset_y: 16px, anchor: .bottom_start) {
+            frame(key: "toast", w: 145px, h: 38px) as part item {
+                button(key: "toast-dismiss", w: 60px, h: 30px, a11y_label: "Dismiss notification") as part dismiss
             }
         }
     }
@@ -767,53 +754,46 @@ fn nonmodal_popover_allows_toast_hover_to_pause_the_countdown() {
 }
 
 const TABBED_FORM: &str = r#"@fret(1)
+
 action save(title: String, amount: Number) = "project.save"
+
 action other(String) = "other.save"
-template Main {
-    state active: RowKey? = "a"
+
+export component Main() {
+    state active: String? = "a"
     state title: String = "Published"
     state budget: Number = 20.0
     state note: String = "Independent"
-    tabs {
-        key: "tabs"; value <=> active; keep-lifecycle: "keep"; indicator-duration: 0
-        flex-direction: "column"; width: 320px
-        row @part(strip) {
-            box @part(tab) { key: "a-tab"; item-key: "a"; aria-label: "Project"; width: 100px; height: 32px }
-            box @part(tab) { key: "b-tab"; item-key: "b"; aria-label: "Notes"; width: 100px; height: 32px }
+    tabs(key: "tabs", value <=> active, keep_lifecycle: "keep", indicator_duration: 0, w: 320px) {
+        row() as part strip {
+            frame(key: "a-tab", item_key: "a", a11y_label: "Project", w: 100px, h: 32px) as part tab
+            frame(key: "b-tab", item_key: "b", a11y_label: "Notes", w: 100px, h: 32px) as part tab
         }
-        col @part(panel) {
-            key: "a-panel"; item-key: "a"
-            form {
-                key: "a-form"; flex-direction: "column"
+        col(key: "a-panel", item_key: "a") as part panel {
+            form(key: "a-form") {
                 on submit => emit save(title: title, amount: budget)
-                field {
-                    key: "title-field"; value <=> title using enter; required: true
-                    text_input @part(input) { key: "title"; width: 190px; height: 30px; aria-label: "Title" }
-                    text("") @part(error) { key: "title-error"; height: 20px; role: "alert" }
+                field(key: "title-field", value <=> title using .enter, required: true) {
+                    text_input(key: "title", w: 190px, h: 30px, a11y_label: "Title") as part input
+                    text("", key: "title-error", h: 20px, role: .alert) as part error
                 }
-                field {
-                    key: "budget-field"
-                    col @part(input) {
-                        drag_number {
-                            key: "budget"; value <=> budget; precision: 2; drag-speed: 1
-                            box @part(handle) { key: "scrub"; width: 44px; height: 28px; aria-label: "Scrub budget" }
-                            text_input @part(input) { key: "amount"; width: 120px; height: 28px; aria-label: "Budget" }
+                field(key: "budget-field") {
+                    col() as part input {
+                        drag_number(key: "budget", value <=> budget, precision: 2, drag_speed: 1) {
+                            frame(key: "scrub", w: 44px, h: 28px, a11y_label: "Scrub budget") as part handle
+                            text_input(key: "amount", w: 120px, h: 28px, a11y_label: "Budget") as part input
                         }
                     }
                 }
-                box @part(trigger) { key: "save"; height: 28px; aria-label: "Save project" }
+                frame(key: "save", h: 28px, a11y_label: "Save project") as part trigger
             }
         }
-        col @part(panel) {
-            key: "b-panel"; item-key: "b"
-            form {
-                key: "b-form"; flex-direction: "column"
+        col(key: "b-panel", item_key: "b") as part panel {
+            form(key: "b-form") {
                 on submit => emit other(note)
-                field {
-                    key: "note-field"; value <=> note using enter; required: true
-                    text_input @part(input) { key: "note"; width: 190px; height: 30px; aria-label: "Note" }
+                field(key: "note-field", value <=> note using .enter, required: true) {
+                    text_input(key: "note", w: 190px, h: 30px, a11y_label: "Note") as part input
                 }
-                box @part(trigger) { key: "save-note"; height: 28px; aria-label: "Save note" }
+                frame(key: "save-note", h: 28px, a11y_label: "Save note") as part trigger
             }
         }
     }
@@ -899,7 +879,7 @@ fn tabbed_forms_isolate_unsubmitted_values_and_validation_through_reload() {
         [Some("Independent".into())]
     );
 
-    let reloaded = TABBED_FORM.replace("width: 320px", "width: 352px");
+    let reloaded = TABBED_FORM.replace("w: 320px", "w: 352px");
     ui.reload(parse_blueprint(&reloaded).unwrap()).unwrap();
     frame(&mut ui);
     assert_eq!(node(&ui, "a-panel"), panel_a);
@@ -1024,26 +1004,26 @@ const DOCK_MAIN: SurfaceId = SurfaceId::new(1);
 const PROJECTS: ItemId = ItemId::new(1);
 const INSPECTOR: ItemId = ItemId::new(2);
 const DOCK_PANES: &str = r#"@fret(1)
+
 action recovered() = "dock.recovered"
-template Projects {
-    col {
-        button {
-            key: "projects"; value: "Projects"; width: 112px; height: 32px
+
+export component Projects() {
+    col() {
+        button(key: "projects", a11y_label: "Projects", w: 112px, h: 32px) {
             on click => emit recovered()
         }
     }
 }
-template Inspector {
-    col {
-        gap: 8px
-        drag_number {
-            key: "gain"; default-value: 20.0; drag-speed: 1
-            box @part(handle) { key: "gain-handle"; width: 120px; height: 32px; aria-label: "Gain" }
-            text_input @part(input) { key: "gain-editor"; width: 100px; height: 24px; aria-label: "Gain" }
+
+export component Inspector() {
+    state gain: Number = 20.0
+    col(gap: 8px) {
+        drag_number(key: "gain", value <=> gain, drag_speed: 1) {
+            frame(key: "gain-handle", w: 120px, h: 32px, a11y_label: "Gain") as part handle
+            text_input(key: "gain-editor", w: 100px, h: 24px, a11y_label: "Gain") as part input
         }
-        toast_viewport {
-            key: "notice"; width: 130px; height: 28px
-            box @part(item) { width: 130px; height: 28px }
+        toast_viewport(key: "notice", w: 130px, h: 28px) {
+            frame(w: 130px, h: 28px) as part item
         }
     }
 }

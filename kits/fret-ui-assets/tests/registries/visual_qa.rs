@@ -26,7 +26,8 @@ use swash::{
 };
 
 use super::{
-    Pack, cpu_preview, keyed, mount_registry_fixture, record, set_list, tags, text, token,
+    RegistryFixture, cpu_preview, keyed, mount_registry_fixture, record, set_list, tags, text,
+    token,
 };
 
 const SIZE: [u32; 2] = [512, 384];
@@ -36,32 +37,44 @@ const TICK: Duration = Duration::from_millis(16);
 fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> FretTester {
     let [width, height] = SIZE;
     let theme = theme.replace('-', "_");
+    let (theme_name, tokens) = match registry {
+        "studio" => (
+            match theme.as_str() {
+                "light" => "studio_light",
+                "dark" => "studio_dark",
+                "high_contrast" => "studio_high_contrast",
+                _ => &theme,
+            },
+            "StudioTokens",
+        ),
+        _ => (theme.as_str(), "AppTokens"),
+    };
     let source = format!(
         r#"
         @fret(1)
 
-        import "@fret-ui/{registry}/index.fret"
-        import "@fret-ui/{registry}/themes/{theme}.fret"
+        import "@fret_ui/{registry}"
+        import {{ {theme_name} }} from "@fret_ui/{registry}/themes/{theme}.fret"
+        import {{ {tokens} }} from "@fret_ui/{registry}/themes/{base_theme}.fret"
         action open_overlay() = "open.overlay"
         action login_submit() = "login.submit"
         extern overlay_open: Bool = "open"
         extern overlay_point: Vec2?
         extern checked: Bool
+        extern number: Number
         extern chosen: RowKey?
-        template Fixture {{
-            box &canvas {{
-                key: "canvas"
-                width: {width}px
-                height: {height}px
-                padding: 20px
-                gap: 12px
-                flex-direction: "column"
-                align-items: "start"
-                bg: $(surface.base)
+        export component Fixture() {{
+            col &canvas(key: "canvas", w: {width}px, h: {height}px, pad: 20px, gap: 12px, align_x: .start,
+                bg: ${tokens}.surface.base) @theme(apply: {theme_name}) {{
                 {body}
             }}
         }}
-        "#
+        "#,
+        base_theme = if registry == "studio" {
+            "dark"
+        } else {
+            "light"
+        },
     );
     mount_fixture(registry, source, store)
 }
@@ -315,45 +328,22 @@ fn contains_ink(cell: Rect, ink: Rect) -> bool {
 #[test]
 fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
     const BODY: &str = r#"
-    DataTable(viewport_height: 30, columns: columns, rows: rows) { root { width: 264px }
-        slot header {
-            text &table_title {
-                key: "table_title"
-                value: "Exports"
-                color: $(text.primary)
-                font-size: $(font.size-md)
-            }
+DataTable(viewport_height: 30, columns: columns, rows: rows, w: 264px) {
+    fill header {
+        text &table_title("Exports", key: "table_title", color: $text.primary, font_size: $font.size_md)
+    }
+}
+DataGrid(viewport_height: 56, tile_width: 106, w: 264px) {
+    fill tile {
+        frame &tile_a(key: "tile_a", w: 106px, h: 54px) {
+            text &atlas("Atlas", key: "atlas", color: $text.primary, font_size: $font.size_md)
+        }
+        frame &tile_b(key: "tile_b", w: 106px, h: 54px) {
+            text &meshes("Meshes", key: "meshes", color: $text.primary, font_size: $font.size_md)
         }
     }
-    DataGrid(viewport_height: 56, tile_width: 106) { root { width: 264px }
-        slot tile {
-            box &tile_a {
-                key: "tile_a"
-                class: "app-data-grid-tile"
-                width: 106px
-                height: 54px
-                text &atlas {
-                    key: "atlas"
-                    value: "Atlas"
-                    color: $(text.primary)
-                    font-size: $(font.size-md)
-                }
-            }
-            box &tile_b {
-                key: "tile_b"
-                class: "app-data-grid-tile"
-                width: 106px
-                height: 54px
-                text &meshes {
-                    key: "meshes"
-                    value: "Meshes"
-                    color: $(text.primary)
-                    font-size: $(font.size-md)
-                }
-            }
-        }
-    }
-    "#;
+}
+"#;
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for theme in ["light", "dark"] {
@@ -526,14 +516,19 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let number = store.path("number");
         assert!(store.set(number, 12.0.into()));
         let control = if registry == "app" {
-            r#"Button(label: "Apply", variant: Outline) { root { width: 136px } }"#
+            r#"Button(label: "Apply", variant: .Outline, w: 136px)"#
         } else {
-            r#"ScrubNumber(target: number) { root { width: 136px } }"#
+            r#"ScrubNumber(value <=> number, w: 136px)"#
+        };
+        let tokens = if registry == "app" {
+            "AppTokens"
+        } else {
+            "StudioTokens"
         };
         let body = SURFACES
             .map(|surface| {
                 format!(
-                    "box &{surface} {{ key: \"{surface}\"; bg: $(surface.{surface}); padding: 10px; width: 220px; {control}; }}"
+                    "frame &{surface}(key: \"{surface}\", bg: ${tokens}.surface.{surface}, pad: 10px, w: 220px) {{ {control} }}"
                 )
             })
             .join("\n");
@@ -760,7 +755,7 @@ fn visual_qa_disabled_button_contrast() {
     let body = VARIANTS
         .map(|variant| {
             format!(
-                r#"Button(label: "MMMM {variant}", variant: {variant}, disabled: true) {{ root {{ width: 172px }} }}"#,
+                r#"Button(label: "MMMM {variant}", variant: {variant}, disabled: true, w: 172px)"#,
             )
         })
         .join("\n");
@@ -839,12 +834,11 @@ fn visual_qa_keyboard_and_gamepad_focus_rings() {
         "app",
         "high-contrast",
         r#"
-        box {
-            gap: 24px
-            Button(label: "First", variant: Outline)
-            Button(label: "Second", variant: Outline)
-        }
-        "#,
+row(gap: 24px) {
+    Button(label: "First", variant: .Outline)
+    Button(label: "Second", variant: .Outline)
+}
+"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -936,25 +930,18 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
         "app",
         "dark",
         r#"
-        Switch(checked <=> checked)
-        Dialog(open <=> overlay_open, title: "Build settings")
-        text_input &edited {
-            key: "edited"
-            value: "A"
-            width: 150px
-            height: 32px
-            color: $(text.primary)
-            bg: $(surface.raised)
-        }
-        text_input &sibling {
-            key: "sibling"
-            value: "Neighbor"
-            width: 150px
-            height: 32px
-            color: $(text.primary)
-            bg: $(surface.raised)
-        }
-        "#,
+Switch(checked <=> checked)
+Dialog(open <=> overlay_open, title: "Build settings")
+text_input &edited(key: "edited", value: "A", w: 150px, h: 32px, color: $text.primary, bg: $surface.raised)
+text_input &sibling(
+    key: "sibling",
+    value: "Neighbor",
+    w: 150px,
+    h: 32px,
+    color: $text.primary,
+    bg: $surface.raised,
+)
+"#,
         store,
     );
     settle(&mut ui);
@@ -1129,12 +1116,11 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "app",
         "light",
         r#"
-        Switch(checked <=> checked) { root { width: 148px } }
-        box {
-            width: 220px
-            Select(options: options, value <=> chosen)
-        }
-        "#,
+Switch(checked <=> checked, w: 148px)
+frame(w: 220px) {
+    Select(options: options, value <=> chosen)
+}
+"#,
         store,
     );
     app.tree
@@ -1170,9 +1156,9 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "studio",
         "light",
         r#"
-        TreeOutliner(selection: gallery.outliner_selection) { root { width: 240px } }
-        Breadcrumb(items: breadcrumbs)
-        "#,
+TreeOutliner(selection: gallery.outliner_selection, w: 240px)
+Breadcrumb(items: breadcrumbs)
+"#,
         store,
     );
     studio
@@ -1302,9 +1288,13 @@ fn app_static_tab_panel_has_a_visible_keyboard_focus_stroke() {
         let mut ui = mount(
             "app",
             theme,
-            r#"Tabs(items: [{ id: "summary", label: "Summary", content: "Static tab content" }], selected: "summary") {
-                root { width: 280px }
-            }"#,
+            r#"
+Tabs(
+    items: [{ id: "summary", label: "Summary", content: "Static tab content" }],
+    selected: "summary",
+    w: 280px,
+)
+"#,
             DataStore::new(),
         );
         settle(&mut ui);
@@ -1337,10 +1327,11 @@ fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
     let mut ui = mount(
         "app",
         "light",
-        r#"InputGroup(prefix_text: "Ågj", suffix_text: "Hg") {
-            root { width: 340px }
-            text_input &editor { key: "editor"; class: "app-field-control"; value: "Name" }
-        }"#,
+        r#"
+InputGroup(prefix_text: "Ågj", suffix_text: "Hg", w: 340px) {
+    text_input &editor(key: "editor", value: "Name")
+}
+"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -1381,7 +1372,7 @@ fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
 
 #[test]
 fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scale() {
-    // 1. @fret-ui/app Avatar scales with root rem so two-letter initials do not truncate at 2x text scale.
+    // 1. @fret_ui/app Avatar scales with root rem so two-letter initials do not truncate at 2x text scale.
     let mut app_ui = mount(
         "app",
         "dark",
@@ -1418,7 +1409,7 @@ fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scal
         assert!(contains_ink(clip, ink), "ink {ink:?}, clip {clip:?}");
     }
 
-    // 2. @fret-ui/studio ScrubNumber handle and LogRow detail line-height scale proportionally at 2x text scale.
+    // 2. @fret_ui/studio ScrubNumber handle and LogRow detail line-height scale proportionally at 2x text scale.
     let mut store = DataStore::new();
     let exposure = store.path("exposure");
     assert!(store.set(exposure, 0.8_f64.into()));
@@ -1436,32 +1427,29 @@ fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scal
     let mut studio_ui = mount_fixture(
         "studio",
         format!(
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/studio/index.fret"
-            import "@fret-ui/studio/themes/dark.fret"
-            extern exposure: Number?
-            extern log_entry: LogEntry?
-            template Fixture {{
-                box &canvas {{
-                    key: "canvas"
-                    width: {}px
-                    height: {}px
-                    padding: 20px
-                    gap: 12px
-                    flex-direction: "column"
-                    align-items: "start"
-                    bg: $(surface.base)
-                    ScrubNumber(target <=> exposure, label: "EV", accessible_name: "Exposure") {{
-                        root {{ width: 220px }}
-                    }}
-                    LogRow(entry: log_entry) {{
-                        root {{ width: 420px }}
-                    }}
-                }}
-            }}
-            "#,
+import {{ LogEntry, LogRow, ScrubNumber, StudioTokens }} from "@fret_ui/studio/index.fret"
+
+extern exposure: Number?
+
+extern log_entry: LogEntry?
+
+export component Fixture() {{
+    col &canvas(
+        key: "canvas",
+        w: {}px,
+        h: {}px,
+        pad: 20px,
+        gap: 12px,
+        align_x: .start,
+        bg: $StudioTokens.surface.base,
+    ) {{
+        ScrubNumber(target <=> exposure, label: "EV", accessible_name: "Exposure", w: 220px)
+        LogRow(entry: log_entry, w: 420px)
+    }}
+}}
+"#,
             SIZE[0], SIZE[1]
         ),
         store,
@@ -1576,7 +1564,9 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "dialog_panel",
             "dialog_title",
             LayerKind::Modal,
-            r#"Dialog(open <=> overlay_open, title: "Export settings", show_cancel: true, request_open: true) { on open => emit open_overlay() }"#,
+            r#"Dialog(open <=> overlay_open, title: "Export settings", show_cancel: true, request_open: true) {
+    on open => emit open_overlay()
+}"#,
         ),
         (
             "app",
@@ -1591,11 +1581,10 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "select_option_label",
             LayerKind::Popover,
             r#"
-            box {
-                width: 220px
-                Select(label: "Profiles", options: options, value <=> chosen, max_popup_height: 112)
-            }
-            "#,
+frame(w: 220px) {
+    Select(label: "Profiles", options: options, value <=> chosen, max_popup_height: 112)
+}
+"#,
         ),
         (
             "studio",
@@ -1603,18 +1592,13 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "label",
             LayerKind::Menu,
             r#"
-            ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
-                on open => emit open_overlay()
-                slot target {
-                    button &context_source {
-                        key: "context_source"
-                        label: "Scene"
-                        width: 80px
-                        height: 28px
-                    }
-                }
-            }
-            "#,
+ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
+    on open => emit open_overlay()
+    fill target {
+        button &context_source(key: "context_source", a11y_label: "Scene", w: 80px, h: 28px)
+    }
+}
+"#,
         ),
         (
             "app",
@@ -1628,7 +1612,9 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "color-picker-panel",
             "hex_label",
             LayerKind::Popover,
-            r#"ColorPickerPopover(open <=> overlay_open, sv_material: sv_material, delegate_open: true) { on open => emit open_overlay() }"#,
+            r#"ColorPickerPopover(open <=> overlay_open, sv_material: sv_material, delegate_open: true) {
+    on open => emit open_overlay()
+}"#,
         ),
     ];
     #[cfg(feature = "registry-goldens")]
@@ -1636,7 +1622,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
     #[cfg(feature = "registry-goldens")]
     let material = gpu
         .register_quad_material(
-            "@fret-ui/studio/color-picker-sv",
+            "@fret_ui/studio/color-picker-sv",
             include_str!("../../../../crates/fret-host/examples/editor/color_picker.wgsl"),
         )
         .0;
@@ -1892,13 +1878,9 @@ fn gpu_app_modal_scrim_composites_in_linear_light() {
             "app",
             theme,
             r#"
-            box {
-                width: 128px
-                height: 128px
-                bg: #A0A0A0
-            }
-            Dialog(open <=> overlay_open, title: "Export settings")
-            "#,
+frame(w: 128px, h: 128px, bg: #A0A0A0)
+Dialog(open <=> overlay_open, title: "Export settings")
+"#,
             store,
         );
         settle(&mut ui);
@@ -1934,9 +1916,9 @@ fn gpu_app_empty_input_placeholder_glyphs_meet_contrast_targets() {
             "app",
             theme,
             r#"
-            Input(value: empty_value, placeholder: hint) { root { width: 260px } }
-            SearchInput(query: empty_value, placeholder: hint) { root { width: 260px } }
-            "#,
+Input(value: empty_value, placeholder: hint, w: 260px)
+SearchInput(query: empty_value, placeholder: hint, w: 260px)
+"#,
             store,
         );
         settle(&mut ui);
@@ -1966,36 +1948,18 @@ fn visual_qa_nested_scroll_area_isolated() {
         "app",
         "light",
         r#"
-        scroll_view &outer {
-            key: "outer"
-            width: 240px
-            height: 192px
-            flex-direction: "column"
-            scroll-axis: "vertical"
-            overscroll-behavior: "auto"
-            box {
-                height: 112px
-                flex-shrink: 0
-            }
-            box {
-                width: 200px
-                height: 80px
-                flex-shrink: 0
-                ScrollArea(overscroll: "contain") {
-                    box {
-                        width: 100%
-                        height: 240px
-                        flex-shrink: 0
-                        bg: $(surface.elevated)
-                    }
-                }
-            }
-            box {
-                height: 208px
-                flex-shrink: 0
+scroll_view &outer(key: "outer", w: 240px, h: 192px, axis: .y, overscroll_behavior: "auto") {
+    col() {
+        frame(h: 112px)
+        frame(w: 200px, h: 80px) {
+            ScrollArea(overscroll: .contain) {
+                frame(w: 100%, h: 240px, bg: $surface.elevated)
             }
         }
-        "#,
+        frame(h: 208px)
+    }
+}
+"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -2056,7 +2020,9 @@ fn visual_qa_password_input_symmetric_inset() {
         let mut ui = mount(
             "app",
             theme,
-            r#"PasswordInput(show_submit: true) { root { width: 260px }; on submit => emit login_submit() }"#,
+            r#"PasswordInput(show_submit: true, w: 260px) {
+    on submit => emit login_submit()
+}"#,
             DataStore::new(),
         );
         settle(&mut ui);
@@ -2171,31 +2137,24 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
     let mut gpu = pixels::renderer();
     let mut cpu = fret_test::golden::CpuGoldenRenderer::default();
     for theme in ["dark", "light"] {
-        let mut pack = Pack::read("studio");
+        let mut pack = RegistryFixture::read("studio");
         pack.replace(
             "fixture.fret",
             format!(
-                r#"
-                @fret(1)
+                r#"@fret(1)
 
-                import "@fret-ui/studio/components/workbench_inspector.fret"
-                import "@fret-ui/studio/themes/{theme}.fret"
-                template Fixture {{
-                    box {{
-                        width: 100%
-                        height: 100%
-                        padding: 20px
-                        align-items: "start"
-                        bg: $(surface.base)
-                        box {{
-                            width: 368px
-                            height: 344px
-                            flex-direction: "column"
-                            PropertyInspector(model: {{ document: 1u64, targets: [1u64] }})
-                        }}
-                    }}
-                }}
-                "#
+import {{ PropertyInspector }} from "@fret_ui/studio/components/workbench_inspector.fret"
+
+import "@fret_ui/studio/themes/{theme}.fret"
+
+export component Fixture() {{
+    frame(w: 100%, h: 100%, pad: 20px, align_y: .start, bg: $StudioTokens.surface.base) {{
+        col(w: 368px, h: 344px) {{
+            PropertyInspector(model: {{ document: 1u64, targets: [1u64] }})
+        }}
+    }}
+}}
+"#
             ),
         );
         let mut ui = configure(
@@ -2396,58 +2355,48 @@ fn legacy_inspector_projects_text_numeric_controls_and_a_checked_mark() {
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
     for theme in ["dark", "light"] {
-        let mut pack = Pack::read("studio");
+        let mut pack = RegistryFixture::read("studio");
         pack.replace(
             "legacy-inspector.fret",
             format!(
-                r#"
-                @fret(1)
+                r#"@fret(1)
 
-                import "@fret-ui/studio/components/scrub_number.fret"
-                import "@fret-ui/studio/themes/{theme}.fret"
-                template Fixture {{ LegacyInspector() }}
-                template LegacyInspector {{
-                    state query: String = ""
-                    state rows: List<Value> = []
-                    reflection_inspector {{
-                        key: "legacy-inspector"
-                        width: 368px
-                        flex-direction: "column"
-                        bg: $(surface.panel)
-                        padding: 16px
-                        text_input @part(filter) {{ value <=> query; aria-label: "Filter properties" }}
-                        col @part(sections) {{
-                            gap: 4px
-                            for property in (rows) key (property.id) {{
+import {{ ScrubNumber }} from "@fret_ui/studio/components/scrub_number.fret"
+
+import "@fret_ui/studio/themes/{theme}.fret"
+
+export component Fixture() {{
+    LegacyInspector()
+}}
+
+export component LegacyInspector() {{
+    state query: String = ""
+    state rows: List<Value> = []
+    reflection_inspector(key: "legacy-inspector", w: 368px, bg: $StudioTokens.surface.panel, pad: 16px) {{
+        text_input(value <=> query, a11y_label: "Filter properties") as part filter
+        col(gap: 4px) as part sections {{
+            for property in (rows) key (property.id) {{
                                 if (property.kind == "string") {{
-                                    text {{ key: "property_text"; value: property.editor }}
-                                }}
-                                if (property.kind == "float") {{
-                                    ScrubNumber(target: property.value, accessible_name: property.label, feedback: false)
-                                }}
-                                if (property.kind == "bool") {{
-                                    checkbox {{
-                                        value: property.value
-                                        box @part(trigger) {{
-                                            aria-label: property.label
-                                            width: 24px
-                                            height: 24px
-                                            icon {{
-                                                key: "legacy-checked-mark"
-                                                path: "M5 13l4 4L19 7"
-                                                width: 20px
-                                                height: 20px
-                                                stroke-width: 2
-                                                color: $(text.primary)
-                                            }}
-                                        }}
-                                    }}
-                                }}
-                            }}
+                                    text(property.editor, key: "property_text")
+                                }}                                if (property.kind == "float") {{
+                                    ScrubNumber(target: property.value, accessible_name: property.label, feedback: false)                                }}                                if (property.kind == "bool") {{
+                                    checkbox(value: property.value) {{
+                        frame(a11y_label: property.label, w: 24px, h: 24px) as part trigger {{
+                            icon(
+                                key: "legacy-checked-mark",
+                                path: "M5 13l4 4L19 7",
+                                w: 20px,
+                                h: 20px,
+                                stroke_width: 2,
+                                color: $StudioTokens.text.primary,
+                            )
                         }}
                     }}
-                }}
-                "#,
+                                }}                            }}
+        }}
+    }}
+}}
+"#,
             ),
         );
         let mut tags = tags();
@@ -2617,7 +2566,9 @@ fn typed_password(password: &str) -> (FretTester, NodeId) {
     let mut ui = mount(
         "app",
         "light",
-        r#"PasswordInput(label: "Account password", description: "Required to unlock", show_submit: true) { on submit => emit login_submit() }"#,
+        r#"PasswordInput(label: "Account password", description: "Required to unlock", show_submit: true) {
+    on submit => emit login_submit()
+}"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -2676,39 +2627,35 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     };
 
     const URI: &str = "visual-qa-reload.fret";
-    const GOOD: &str = r#"
-    @fret(1)
+    const GOOD: &str = r#"@fret(1)
 
-    import "@fret-ui/app/themes/light.fret"
-    template Fixture {
-        box &canvas {
-            key: "canvas"
-            width: 512px
-            height: 384px
-            bg: $(surface.base)
-            padding: 20px
-            padding-top: 210px
-            gap: 16px
-            flex-direction: "column"
-            text_input &editor {
-                key: "editor"
-                value: "Draft"
-                width: 200px
-                height: 32px
-                bg: $(surface.elevated)
-                color: $(text.primary)
-                commit: "enter"
-            }
-            text &status {
-                key: "status"
-                value: "Before"
-                color: $(text.primary)
-            }
-        }
+import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
+
+export component Fixture() {
+    col &canvas(
+        key: "canvas",
+        w: 512px,
+        h: 384px,
+        bg: $AppTokens.surface.base,
+        pad: 20px,
+        pad_top: 210px,
+        gap: 16px,
+    ) {
+        text_input &editor(
+            key: "editor",
+            value: "Draft",
+            w: 200px,
+            h: 32px,
+            bg: $AppTokens.surface.elevated,
+            color: $AppTokens.text.primary,
+            commit: "enter",
+        )
+        text &status("Before", key: "status", color: $AppTokens.text.primary)
     }
-    "#;
+}
+"#;
     const BAD_LINE: &str = "state : Bool = true";
-    let mut assets = super::Pack::read("app");
+    let mut assets = super::RegistryFixture::read("app");
     assets.replace(URI, GOOD.into());
     let blueprint = assets.load(URI);
     let mut live = LiveBlueprint::new(AssetUri::new(URI).unwrap(), &blueprint);
@@ -2839,22 +2786,18 @@ fn visual_qa_search_input_stretches_editor_without_clipping_descenders() {
     assert!(store.set(query, "png".into()));
     let mut ui = mount_fixture(
         "app",
-        r#"
-        @fret(1)
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/light.fret"
-        extern query: String = "query"
-        template Fixture {
-            box {
-                width: 320px
-                height: 120px
-                padding: 20px
-                flex-direction: "column"
-                bg: $(surface.base)
-                SearchInput(query <=> query, label: "Search exports", match_count: 1)
-            }
-        }
-        "#
+        r#"@fret(1)
+
+import { AppTokens, SearchInput, light } from "@fret_ui/app/index.fret"
+
+extern query: String = "query"
+
+export component Fixture() {
+    col(w: 320px, h: 120px, pad: 20px, bg: $AppTokens.surface.base) {
+        SearchInput(query <=> query, label: "Search exports", match_count: 1)
+    }
+}
+"#
         .into(),
         store,
     );

@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use fret_base::{CONTROL_TAGS, TreeRow, TreeViewSkin, WriteIssue, WriteOutcome, WriteRejection};
+use fret_base::{CONTROL_TAGS, TreeRow, WriteIssue, WriteOutcome, WriteRejection};
 use fret_core::{
     ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
     NavDirection, NodeId, PointerButton, PointerId, SeatId, UiAction,
@@ -65,38 +65,16 @@ fn assert_surface_clean(ui: &FretTester) {
 #[test]
 fn boss1_text_input_bidi_ime_undo_multiline_and_secret_zero_leakage() {
     let source = r#"@fret(1)
+
 extern bio: String
-template Main {
+
+export component Main() {
     state secret_val: String = "TopSecret42!"
     state notes: String = "line1"
-    col {
-        width: 420px
-        height: 300px
-        padding: 12px
-        gap: 10px
-        text_input {
-            key: "rich"
-            value <=> bio
-            aria-label: "Bio"
-            width: 320px
-            height: 32px
-        }
-        text_input {
-            key: "password"
-            value <=> secret_val
-            secret: true
-            aria-label: "Password"
-            width: 320px
-            height: 32px
-        }
-        text_input {
-            key: "multiline"
-            value <=> notes
-            multiline: true
-            aria-label: "Notes"
-            width: 320px
-            height: 80px
-        }
+    col(w: 420px, h: 300px, pad: 12px, gap: 10px) {
+        text_input(key: "rich", value <=> bio, a11y_label: "Bio", w: 320px, h: 32px)
+        text_input(key: "password", value <=> secret_val, a11y_label: "Password", w: 320px, h: 32px)
+        text_area(key: "multiline", value <=> notes, a11y_label: "Notes", w: 320px, h: 80px)
     }
 }
 "#;
@@ -283,57 +261,68 @@ template Main {
 #[test]
 fn boss2_overlay_four_corner_collision_scroll_reposition_and_nested_unwind() {
     let source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state tl_open: Bool = false
     state tr_open: Bool = false
     state bl_open: Bool = false
     state br_open: Bool = false
-    box {
-        width: 400px
-        height: 300px
-        popover {
-            key: "pop_tl"
-            open <=> tl_open
-            side: "top"
-            align: "end"
-            position: "absolute"
-            inset-left: 8px
-            inset-top: 8px
-            button @part(trigger) { key: "trig_tl"; width: 60px; height: 24px; aria-label: "TL" }
-            box @part(content) { key: "body_tl"; width: 140px; height: 90px; button { key: "tl_ok"; width: 60px; height: 24px; aria-label: "TL OK" } }
+    stack(w: 400px, h: 300px) {
+        popover(
+            key: "pop_tl",
+            open <=> tl_open,
+            side: .top,
+            align: .end,
+            offset_x: 8px,
+            offset_y: 8px,
+            anchor: .top_start,
+        ) {
+            button(key: "trig_tl", w: 60px, h: 24px, a11y_label: "TL") as part trigger
+            frame(key: "body_tl", w: 140px, h: 90px) as part content {
+                button(key: "tl_ok", w: 60px, h: 24px, a11y_label: "TL OK")
+            }
         }
-        popover {
-            key: "pop_tr"
-            open <=> tr_open
-            side: "right"
-            align: "start"
-            position: "absolute"
-            inset-left: 332px
-            inset-top: 8px
-            button @part(trigger) { key: "trig_tr"; width: 60px; height: 24px; aria-label: "TR" }
-            box @part(content) { key: "body_tr"; width: 140px; height: 90px; button { key: "tr_ok"; width: 60px; height: 24px; aria-label: "TR OK" } }
+        popover(
+            key: "pop_tr",
+            open <=> tr_open,
+            side: .right,
+            align: .start,
+            offset_x: 332px,
+            offset_y: 8px,
+            anchor: .top_start,
+        ) {
+            button(key: "trig_tr", w: 60px, h: 24px, a11y_label: "TR") as part trigger
+            frame(key: "body_tr", w: 140px, h: 90px) as part content {
+                button(key: "tr_ok", w: 60px, h: 24px, a11y_label: "TR OK")
+            }
         }
-        popover {
-            key: "pop_bl"
-            open <=> bl_open
-            side: "bottom"
-            align: "end"
-            position: "absolute"
-            inset-left: 8px
-            inset-top: 268px
-            button @part(trigger) { key: "trig_bl"; width: 60px; height: 24px; aria-label: "BL" }
-            box @part(content) { key: "body_bl"; width: 140px; height: 90px; button { key: "bl_ok"; width: 60px; height: 24px; aria-label: "BL OK" } }
+        popover(
+            key: "pop_bl",
+            open <=> bl_open,
+            side: .bottom,
+            align: .end,
+            offset_x: 8px,
+            offset_y: 268px,
+            anchor: .top_start,
+        ) {
+            button(key: "trig_bl", w: 60px, h: 24px, a11y_label: "BL") as part trigger
+            frame(key: "body_bl", w: 140px, h: 90px) as part content {
+                button(key: "bl_ok", w: 60px, h: 24px, a11y_label: "BL OK")
+            }
         }
-        popover {
-            key: "pop_br"
-            open <=> br_open
-            side: "bottom"
-            align: "start"
-            position: "absolute"
-            inset-left: 332px
-            inset-top: 268px
-            button @part(trigger) { key: "trig_br"; width: 60px; height: 24px; aria-label: "BR" }
-            box @part(content) { key: "body_br"; width: 140px; height: 90px; button { key: "br_ok"; width: 60px; height: 24px; aria-label: "BR OK" } }
+        popover(
+            key: "pop_br",
+            open <=> br_open,
+            side: .bottom,
+            align: .start,
+            offset_x: 332px,
+            offset_y: 268px,
+            anchor: .top_start,
+        ) {
+            button(key: "trig_br", w: 60px, h: 24px, a11y_label: "BR") as part trigger
+            frame(key: "body_br", w: 140px, h: 90px) as part content {
+                button(key: "br_ok", w: 60px, h: 24px, a11y_label: "BR OK")
+            }
         }
     }
 }
@@ -395,25 +384,17 @@ template Main {
 
     // Part B: Ancestor scroll repositions anchored popover and hides when anchor scrolls out of view.
     let scroll_source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state open: Bool = false
-    scroll_view {
-        key: "scroller"
-        width: 320px
-        height: 160px
-        scroll-axis: "vertical"
-        col {
-            width: 320px
-            height: 600px
-            padding: 16px
-            box { height: 24px }
-            popover {
-                key: "scroll_pop"
-                open <=> open
-                side: "bottom"
-                dismiss-on-wheel: false
-                button @part(trigger) { key: "scroll_trig"; width: 120px; height: 28px; aria-label: "Anchor" }
-                box @part(content) { key: "scroll_body"; width: 140px; height: 50px; button { key: "scroll_ok"; width: 80px; height: 24px; aria-label: "OK" } }
+    scroll_view(key: "scroller", w: 320px, h: 160px, axis: .y) {
+        col(w: 320px, h: 600px, pad: 16px) {
+            frame(h: 24px)
+            popover(key: "scroll_pop", open <=> open, side: .bottom, dismiss_on_wheel: false) {
+                button(key: "scroll_trig", w: 120px, h: 28px, a11y_label: "Anchor") as part trigger
+                frame(key: "scroll_body", w: 140px, h: 50px) as part content {
+                    button(key: "scroll_ok", w: 80px, h: 24px, a11y_label: "OK")
+                }
             }
         }
     }
@@ -463,41 +444,33 @@ template Main {
 fn boss4_virtual_tree_cross_viewport_shift_range_and_select_ctrl_a_guards() {
     // Part A: Virtual TreeView with 120 rows (viewport shows only 5 rows = 100px / 20px).
     let tree_source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state selected: List<RowKey> = []
-    col {
-        width: 260px
-        height: 140px
-        tree_view &outline {
-            key: "outline"
-            selection-mode: "multiple"
-            value <=> selected
-            row-height: 20
-            width: 240px
-            height: 100px
-            scroll_view &scroll {
-                key: "scroll"
-                width: 240px
-                height: 100px
-                scroll-axis: "vertical"
-                host_slot &content @part(content) {
-                    key: "content"
-                    width: 240px
-                }
+    col(w: 260px, h: 140px) {
+        tree_view &outline(
+            key: "outline",
+            selection_mode: "multiple",
+            value <=> selected,
+            row_height: 20,
+            row_template: "Row",
+            row_capacity: 16,
+            row_overscan: 2,
+            w: 240px,
+            h: 100px,
+        ) {
+            scroll_view &scroll(key: "scroll", w: 240px, h: 100px, axis: .y) {
+                host_slot &content(key: "content", w: 240px) as part content
             }
         }
     }
 }
-"#;
-    let row_skin_src = r#"@fret(1)
-template Row {
+
+export component Row() {
     state row_key: String = ""
     state label: String = ""
-    row @part(item) {
-        key: "item"
-        width: 240px
-        height: 20px
-        text { text: label; font-size: 12px }
+    row(key: "item", w: 240px, h: 20px) as part item {
+        text(label, font_size: 12px)
     }
 }
 "#;
@@ -524,18 +497,6 @@ template Row {
     ui.base
         .set_tree_view_rows(&mut ui.tree, &mut ui.store, control, rows)
         .unwrap();
-    let skin_mod = parse_blueprint(row_skin_src).unwrap().compile(&[]).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(skin_mod, "Row", 16).with_overscan(2),
-        )
-        .unwrap();
-    })
-    .unwrap();
     ui.pump(FRAME).unwrap();
     ui.base
         .refresh_tree_view(&mut ui.tree, &mut ui.store, control)
@@ -594,37 +555,31 @@ template Row {
     // Part B: Closed multi-select Select MUST NOT consume or mutate on Ctrl+A; Ctrl+C never selects all;
     // disabled multi-select Listbox MUST NOT consume Ctrl+A.
     let select_source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state picked: List<RowKey> = []
-    state locked: List<RowKey> = ["a"]
-    col {
-        width: 320px
-        height: 260px
-        gap: 12px
-        select {
-            key: "multi_select"
-            multiple: true
-            value <=> picked
-            button @part(trigger) { key: "sel_trig"; width: 160px; height: 28px; aria-label: "Tags" }
-            col @part(content) {
-                key: "sel_popup"
-                width: 160px
-                box @part(option) { key: "s1"; item-key: "one"; height: 24px; aria-label: "One" }
-                box @part(option) { key: "s2"; item-key: "two"; height: 24px; aria-label: "Two" }
-                box @part(option) { key: "s3"; item-key: "three"; disabled: true; height: 24px; aria-label: "Three" }
+    state locked: List<String> = ["a"]
+    col(w: 320px, h: 260px, gap: 12px) {
+        select(key: "multi_select", multiple: true, value <=> picked) {
+            button(key: "sel_trig", w: 160px, h: 28px, a11y_label: "Tags") as part trigger
+            col(key: "sel_popup", w: 160px) as part content {
+                frame(key: "s1", item_key: "one", h: 24px, a11y_label: "One") as part option
+                frame(key: "s2", item_key: "two", h: 24px, a11y_label: "Two") as part option
+                frame(key: "s3", item_key: "three", disabled: true, h: 24px, a11y_label: "Three") as part option
             }
         }
-        listbox {
-            key: "disabled_list"
-            multiple: true
-            disabled: true
-            value <=> locked
-            aria-label: "Disabled List"
-            width: 160px
-            height: 80px
-            col @part(content) {
-                box @part(option) { key: "la"; item-key: "a"; height: 24px; aria-label: "A" }
-                box @part(option) { key: "lb"; item-key: "b"; height: 24px; aria-label: "B" }
+        listbox(
+            key: "disabled_list",
+            multiple: true,
+            disabled: true,
+            value <=> locked,
+            a11y_label: "Disabled List",
+            w: 160px,
+            h: 80px,
+        ) {
+            col() as part content {
+                frame(key: "la", item_key: "a", h: 24px, a11y_label: "A") as part option
+                frame(key: "lb", item_key: "b", h: 24px, a11y_label: "B") as part option
             }
         }
     }
@@ -690,49 +645,39 @@ template Main {
 #[test]
 fn boss5_studio_mixed_scrub_group_escape_cancel_and_host_undo_recovery() {
     let source = r#"@fret(1)
-extern transform: Vec3
-template Main {
-    col {
-        width: 300px
-        height: 160px
-        padding: 10px
-        gap: 6px
-        drag_number {
-            key: "tx"
-            value <=> transform.x
-            scrub-group: "pos"
-            relative: true
-            step: 1
-            flex-direction: "row"
-            box @part(handle) { key: "hx"; width: 80px; height: 28px }
-            text_input @part(input) { key: "ix"; width: 80px; height: 28px; aria-label: "X" }
+
+struct Transform { x: Number; y: Number; z: Number }
+extern transform: Transform
+
+export component Main() {
+    col(w: 300px, h: 160px, pad: 10px, gap: 6px) {
+        drag_number(key: "tx", value <=> transform.x, scrub_group: "pos", relative: true, step: 1) {
+            frame(key: "hx", w: 80px, h: 28px) as part handle
+            text_input(key: "ix", w: 80px, h: 28px, a11y_label: "X") as part input
         }
-        drag_number {
-            key: "ty"
-            value <=> transform.y
-            scrub-group: "pos"
-            relative: true
-            step: 1
-            flex-direction: "row"
-            box @part(handle) { key: "hy"; width: 80px; height: 28px }
-            text_input @part(input) { key: "iy"; width: 80px; height: 28px; aria-label: "Y" }
+        drag_number(key: "ty", value <=> transform.y, scrub_group: "pos", relative: true, step: 1) {
+            frame(key: "hy", w: 80px, h: 28px) as part handle
+            text_input(key: "iy", w: 80px, h: 28px, a11y_label: "Y") as part input
         }
-        drag_number {
-            key: "tz"
-            value <=> transform.z
-            scrub-group: "pos"
-            relative: true
-            step: 1
-            flex-direction: "row"
-            box @part(handle) { key: "hz"; width: 80px; height: 28px }
-            text_input @part(input) { key: "iz"; width: 80px; height: 28px; aria-label: "Z" }
+        drag_number(key: "tz", value <=> transform.z, scrub_group: "pos", relative: true, step: 1) {
+            frame(key: "hz", w: 80px, h: 28px) as part handle
+            text_input(key: "iz", w: 80px, h: 28px, a11y_label: "Z") as part input
         }
     }
 }
 "#;
     let mut store = DataStore::new();
     let transform = store.path("transform");
-    let _ = store.set(transform, UiValue::Vec3([10.0, 20.0, 30.0]));
+    let axes = |values: [f64; 3]| {
+        UiValue::Object(std::sync::Arc::new(
+            ["x", "y", "z"]
+                .into_iter()
+                .zip(values)
+                .map(|(name, value)| (name.into(), UiValue::F64(value)))
+                .collect(),
+        ))
+    };
+    let _ = store.set(transform, axes([10.0, 20.0, 30.0]));
 
     let mut ui = FretTester::mount_with_store(
         parse_blueprint(source).unwrap(),
@@ -837,7 +782,7 @@ template Main {
     );
 
     // Simulate external host Undo/Redo updating the Vec3 store value -> clean sync & cleared issue!
-    assert!(ui.store.set(transform, UiValue::Vec3([42.0, 52.0, 62.0])));
+    assert!(ui.store.set(transform, axes([42.0, 52.0, 62.0])));
     ui.pump(FRAME).unwrap();
     assert_eq!(
         ui.base.state(cx).unwrap().accepted_value(),
@@ -878,56 +823,35 @@ template Main {
 #[test]
 fn boss6_gamepad_spatial_nav_dead_end_audit_device_switch_and_split_screen_isolation() {
     let source = r#"@fret(1)
-template Main {
-    row {
-        width: 640px
-        height: 240px
-        col {
-            key: "p1_pane"
-            width: 320px
-            height: 240px
-            padding: 12px
-            gap: 12px
-            row {
-                gap: 12px
-                button { key: "g00"; width: 72px; height: 36px; aria-label: "G00" }
-                button { key: "g01_disabled"; disabled: true; width: 72px; height: 36px; aria-label: "G01 Disabled" }
-                button { key: "g02"; width: 72px; height: 36px; aria-label: "G02" }
+
+export component Main() {
+    row(w: 640px, h: 240px) {
+        col(key: "p1_pane", w: 320px, h: 240px, pad: 12px, gap: 12px) {
+            row(gap: 12px) {
+                button(key: "g00", w: 72px, h: 36px, a11y_label: "G00")
+                button(key: "g01_disabled", disabled: true, w: 72px, h: 36px, a11y_label: "G01 Disabled")
+                button(key: "g02", w: 72px, h: 36px, a11y_label: "G02")
             }
-            row {
-                gap: 12px
-                box {
-                    width: 72px
-                    height: 36px
-                    button { key: "g10_hidden"; display: "none"; width: 72px; height: 36px; aria-label: "G10 Hidden" }
+            row(gap: 12px) {
+                frame(w: 72px, h: 36px) {
+                    button(key: "g10_hidden", display: .none, w: 72px, h: 36px, a11y_label: "G10 Hidden")
                 }
-                box {
-                    width: 72px
-                    height: 36px
-                    button { key: "g11_zero"; width: 0px; height: 0px; aria-label: "G11 Zero" }
+                frame(w: 72px, h: 36px) {
+                    button(key: "g11_zero", w: 0px, h: 0px, a11y_label: "G11 Zero")
                 }
-                button { key: "g12"; width: 72px; height: 36px; aria-label: "G12" }
+                button(key: "g12", w: 72px, h: 36px, a11y_label: "G12")
             }
-            row {
-                gap: 12px
-                button { key: "g20"; width: 72px; height: 36px; aria-label: "G20" }
-                button { key: "g22"; width: 72px; height: 36px; aria-label: "G22" }
+            row(gap: 12px) {
+                button(key: "g20", w: 72px, h: 36px, a11y_label: "G20")
+                button(key: "g22", w: 72px, h: 36px, a11y_label: "G22")
             }
-            box {
-                key: "p1_modal"
-                width: 180px
-                height: 90px
-                button { key: "p1_modal_ok"; width: 80px; height: 32px; aria-label: "P1 Confirm" }
+            frame(key: "p1_modal", w: 180px, h: 90px) {
+                button(key: "p1_modal_ok", w: 80px, h: 32px, a11y_label: "P1 Confirm")
             }
         }
-        col {
-            key: "p2_pane"
-            width: 320px
-            height: 240px
-            padding: 12px
-            gap: 12px
-            button { key: "p2_a"; width: 120px; height: 36px; aria-label: "P2 Ready" }
-            button { key: "p2_b"; width: 120px; height: 36px; aria-label: "P2 Loadout" }
+        col(key: "p2_pane", w: 320px, h: 240px, pad: 12px, gap: 12px) {
+            button(key: "p2_a", w: 120px, h: 36px, a11y_label: "P2 Ready")
+            button(key: "p2_b", w: 120px, h: 36px, a11y_label: "P2 Loadout")
         }
     }
 }
@@ -1072,31 +996,32 @@ template Main {
 #[test]
 fn boss3_submenu_safe_corridor_vertical_switch_and_keyboard_takeover() {
     let source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state open: Bool = false
-    col {
-        width: 480px
-        height: 260px
-        padding: 16px
-        menu {
-            key: "root_menu"
-            open <=> open
-            button @part(trigger) { key: "menu_trig"; width: 110px; height: 28px; aria-label: "File" }
-            col @part(content) {
-                key: "menu_panel"
-                width: 150px
-                menu_item @part(entry) { key: "item_new"; height: 28px; aria-label: "New"; text("New") }
-                menu @part(entry) {
-                    key: "sub_menu"
-                    box @part(trigger) { key: "sub_trig"; width: 100%; height: 28px; aria-label: "Export"; text("Export") }
-                    col @part(content) {
-                        key: "sub_panel"
-                        width: 140px
-                        menu_item @part(entry) { key: "sub_png"; height: 28px; aria-label: "PNG"; text("PNG") }
-                        menu_item @part(entry) { key: "sub_svg"; height: 28px; aria-label: "SVG"; text("SVG") }
+    col(w: 480px, h: 260px, pad: 16px) {
+        menu(key: "root_menu", open <=> open) {
+            button(key: "menu_trig", w: 110px, h: 28px, a11y_label: "File") as part trigger
+            col(key: "menu_panel", w: 150px) as part content {
+                menu_item(key: "item_new", h: 28px, a11y_label: "New") as part entry {
+                    text("New")
+                }
+                menu(key: "sub_menu") as part entry {
+                    frame(key: "sub_trig", w: 100%, h: 28px, a11y_label: "Export") as part trigger {
+                        text("Export")
+                    }
+                    col(key: "sub_panel", w: 140px) as part content {
+                        menu_item(key: "sub_png", h: 28px, a11y_label: "PNG") as part entry {
+                            text("PNG")
+                        }
+                        menu_item(key: "sub_svg", h: 28px, a11y_label: "SVG") as part entry {
+                            text("SVG")
+                        }
                     }
                 }
-                menu_item @part(entry) { key: "item_quit"; height: 28px; aria-label: "Quit"; text("Quit") }
+                menu_item(key: "item_quit", h: 28px, a11y_label: "Quit") as part entry {
+                    text("Quit")
+                }
             }
         }
     }

@@ -1,0 +1,157 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudPanelSkin } from "./primitives.fret"
+
+export enum Faction { Friendly, Enemy, Neutral, Squad }
+
+export struct ScoreboardPlayer {
+    id: RowKey
+    rank: Int
+    callsign: String
+    kills: Int
+    deaths: Int
+    assists: Int
+    ping_ms: Int
+}
+
+export struct ScoreboardTeam {
+    id: RowKey
+    label: String
+    faction: Faction
+    affiliation: String
+    players: List<ScoreboardPlayer>
+}
+
+export(package) fn faction_ink(faction: Faction) -> Color {
+    match faction {
+        .Friendly => $GameTokens.faction.friendly,
+        .Enemy => $GameTokens.faction.enemy,
+        .Neutral => $GameTokens.faction.neutral,
+        .Squad => $GameTokens.faction.squad,
+    }
+}
+
+component ScoreboardCells(
+    rank: String,
+    callsign: String,
+    kda: String,
+    ping: String,
+    header: Bool = false,
+    local: Bool = false,
+) {
+    let ink = header ? $GameTokens.muted : $GameTokens.ink
+    row &player_row(
+        w: .fill,
+        gap: $GameTokens.space_xs,
+        pad_y: $GameTokens.space_xs,
+        pad_x: $GameTokens.space_sm,
+        align_y: .center,
+        role: .row,
+        aria_current: local,
+        bg: local ? $GameTokens.local_row : null,
+        border_bottom_width: header ? $GameTokens.outline_width : 0dp,
+        border_color: $GameTokens.outline,
+    ) as export part row_ink: Skin<Paint, Typography> {
+        HudLabel(
+            label: rank,
+            w: clamp(
+                2.25rem * $GameViewportTokens.scale,
+                $GameTokens.rank_width * $GameViewportTokens.scale,
+                19%,
+            ),
+            color: ink,
+            role: header ? .columnheader : .cell,
+            font_numeric: .tabular,
+            text_align: .end,
+        )
+        HudLabel(label: callsign, w: 1fr, color: ink, role: header ? .columnheader : .cell)
+        HudLabel(
+            label: kda,
+            w: clamp(
+                4.5rem * $GameViewportTokens.scale,
+                $GameTokens.kda_width * $GameViewportTokens.scale,
+                35%,
+            ),
+            color: ink,
+            role: header ? .columnheader : .cell,
+            font_numeric: .tabular,
+            text_align: .end,
+            direction: .ltr,
+        )
+        HudLabel(
+            label: ping,
+            w: clamp(
+                3.5rem * $GameViewportTokens.scale,
+                $GameTokens.ping_width * $GameViewportTokens.scale,
+                32%,
+            ),
+            color: ink,
+            role: header ? .columnheader : .cell,
+            font_numeric: .tabular,
+            text_align: .end,
+        )
+    }
+}
+
+export component Scoreboard(
+    title: String = "Scoreboard",
+    teams: List<ScoreboardTeam> = [],
+    local_player: RowKey? = null,
+    local_label: String = "You",
+    rank_label: String = "Rank",
+    callsign_label: String = "Callsign",
+    kda_label: String = "K / D / A",
+    ping_label: String = "Ping (ms)",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &board(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, $GameTokens.scoreboard_width * $GameViewportTokens.scale),
+        hit: .none,
+        role: .table,
+        a11y_label: title,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        HudLabel(label: title, heading: true, role: .heading)
+            as export part heading: Skin<Paint, Typography>
+        ScoreboardCells(
+            rank: rank_label,
+            callsign: callsign_label,
+            kda: kda_label,
+            ping: ping_label,
+            header: true,
+        )
+        for team in teams key team.id {
+            col(w: .fill, role: .rowgroup) {
+                row &team_header(
+                    w: .fill,
+                    bg: $GameTokens.band,
+                    pad_x: $GameTokens.space_sm,
+                    pad_y: $GameTokens.space_xs,
+                    role: .row,
+                ) as export part team: Skin<Paint, Typography> {
+                    HudLabel(
+                        label: f"{team.affiliation} · {team.label}",
+                        w: 1fr,
+                        role: .cell,
+                        color: faction_ink(team.faction),
+                        font_weight: 700,
+                    )
+                }
+                for player in team.players key player.id {
+                    let local = player.id == local_player
+                    ScoreboardCells(
+                        rank: f"{player.rank}",
+                        callsign: local ? f"{local_label} · {player.callsign}" : player.callsign,
+                        kda: f"{player.kills} / {player.deaths} / {player.assists}",
+                        ping: f"{player.ping_ms}",
+                        local: local,
+                    ) as export part player = row_ink: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}

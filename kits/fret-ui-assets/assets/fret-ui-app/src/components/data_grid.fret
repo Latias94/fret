@@ -1,0 +1,118 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { FocusSkin } from "./button.fret"
+
+export skin GridTileSkin {
+    ...FocusSkin
+    pad: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    bg: $AppTokens.surface.raised
+    border: { width: 1px, color: $AppTokens.border.subtle }
+    when .hover && !.selected { bg: $AppTokens.surface.hover }
+    when .selected {
+        bg: $AppTokens.accent.selection_subtle;
+        border_color: $AppTokens.accent.selection
+    }
+    when .drop_target { border_color: $AppTokens.accent.selection }
+    when .active { outline: { width: 1px, offset: -1px, color: $AppTokens.border.strong } }
+}
+
+export skin GridCategorySkin {
+    bg: $AppTokens.surface.elevated
+    color: $AppTokens.text.secondary
+    font_weight: 600
+    pad_x: $AppTokens.space.sm
+}
+
+component GridViewport(
+    label: String,
+    viewport_height: Int,
+    tile_width: Int,
+    tile_height: Int,
+    header_height: Int,
+    row_heights: List<Number>?,
+    column_widths: List<Number>?,
+    overscan: Int,
+    sticky_headers: Bool,
+    anchor_end: Bool,
+    inout selection: RowKey? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::DataGrid {
+    scroll_view(
+        key: "data_grid_viewport",
+        w: 100%,
+        h: viewport_height * 1px,
+        ...root,
+        axis: .y,
+        overscroll: .contain,
+        a11y_label: label,
+        tile_width: tile_width * 1px,
+        tile_height: tile_height * 1px,
+        header_height: header_height * 1px,
+        row_heights: row_heights,
+        column_widths: column_widths,
+        overscan: overscan,
+        sticky_headers: sticky_headers,
+        anchor_end: anchor_end,
+        selection <=>? selection,
+    ) as export part viewport: Skin<Paint> {
+        slot
+    }
+}
+
+export component DataGrid(
+    label: String = "Data grid",
+    viewport_height: Int = 116,
+    tile_width: Int = 92,
+    tile_height: Int = 54,
+    header_height: Int = 24,
+    row_heights: List<Number>? = null,
+    column_widths: List<Number>? = null,
+    overscan: Int = 1,
+    sticky_headers: Bool = true,
+    anchor_end: Bool = false,
+    empty: Bool = false,
+    empty_label: String = "No items",
+    inout selection: RowKey? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(
+        w: 100%,
+        bg: $AppTokens.surface.base,
+        border: { width: 1px, color: $AppTokens.border.subtle },
+        radius: $AppTokens.radius.lg,
+        overflow: .clip,
+        gap: $AppTokens.space.xs,
+        ...root,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        row(w: 100%, bg: $AppTokens.surface.elevated, gap: $AppTokens.space.sm)
+            as export part header: Skin<Paint> {
+            slot header
+        }
+        GridViewport(
+            label: label,
+            viewport_height: viewport_height,
+            tile_width: tile_width,
+            tile_height: tile_height,
+            header_height: header_height,
+            row_heights: row_heights,
+            column_widths: column_widths,
+            overscan: overscan,
+            sticky_headers: sticky_headers,
+            anchor_end: anchor_end,
+            selection <=>? selection,
+            pad: $AppTokens.space.sm,
+        ) as export part viewport = viewport {
+            if empty {
+                slot empty {
+                    text(empty_label, color: $AppTokens.text.secondary, selectable: false)
+                        as export part empty: Skin<Paint, Typography>
+                }
+            }
+            slot category
+            slot tile
+        }
+    }
+}

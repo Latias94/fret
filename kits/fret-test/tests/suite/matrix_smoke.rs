@@ -1,14 +1,8 @@
 #![cfg(feature = "surface-audit")]
 
-use std::borrow::Cow;
-
 use fret_base::TreeRow;
 use fret_core::{EditPhase, SeatId, UiAction, WakeDemand, WakeReason};
-use fret_data::{
-    DataStore,
-    asset::{AssetBytes, AssetProvider, AssetStatus},
-    patch::CustomTagSpec,
-};
+use fret_data::{DataStore, patch::CustomTagSpec};
 use fret_render::Color;
 use fret_test::matrix::{
     Locator, MatrixConfig, MatrixRunner, MatrixSession, MemoryFixtureAssets, Modality, OracleMask,
@@ -24,7 +18,10 @@ fn continuous_wake_fails_with_the_matrix_coordinates() {
         "main.fret",
         "Main",
         (160.0, 120.0),
-        MemoryFixtureAssets::new(&[("main.fret", "@fret(1)\ntemplate Main { box {} }\n")]),
+        MemoryFixtureAssets::new(&[(
+            "main.fret",
+            "@fret(1)\nexport component Main() { frame() }\n",
+        )]),
         &[],
     );
     let runner = MatrixRunner::new(MatrixConfig {
@@ -63,12 +60,14 @@ fn continuous_wake_fails_with_the_matrix_coordinates() {
     }
 }
 
-const SURFACE: &str = "surface.fret";
-const REVISION: &str = "revision.fret";
-const ORIGINAL: &str = "@fret(1)\nexport style (.matrix-surface) { bg: #224466 }\n";
-const UPDATED: &str = "@fret(1)\nexport style (.matrix-surface) { bg: #552288 }\n";
+use crate::package_fixtures::{APP_MANIFEST, packages};
+
+const SURFACE: &str = "src/main.fret";
+const REVISION: &str = "src/revision.fret";
+const ORIGINAL: &str = "@fret(1)\nexport skin MatrixSurfaceSkin { bg: #224466 }\n";
+const UPDATED: &str = "@fret(1)\nexport skin MatrixSurfaceSkin { bg: #552288 }\n";
 const RELOAD: &[(&str, &str)] = &[(REVISION, UPDATED)];
-const SURFACE_LOCATOR: (&str, Locator<'_>) = ("fixture.surface", Locator::TestId("matrix-surface"));
+const SURFACE_LOCATOR: (&str, Locator<'_>) = ("fixture.surface", Locator::Key("matrix-surface"));
 const SIZE: (f32, f32) = (600.0, 420.0);
 const PREFERENCES: &[Perturbation] = &[
     Perturbation::Baseline,
@@ -80,57 +79,43 @@ const PREFERENCES: &[Perturbation] = &[
     Perturbation::MidGestureHotReload,
 ];
 
-macro_rules! app_asset {
-    ($path:literal) => {
-        (
-            concat!("@fret-ui/app/", $path),
-            include_str!(concat!("../../../../registries/fret-ui-app/", $path)),
-        )
-    };
-}
-
 const OFFICIAL_APP: &str = r#"@fret(1)
-import "revision.fret"
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/dialog.fret" as dialogs
-import "@fret-ui/app/components/select.fret" as choices
-import "@fret-ui/app/components/toggle.fret" as toggles
 
-export template Main {
-    state selected: RowKey? = "atlas"
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/dialog.fret" as dialogs
+
+import "@fret_ui/app/components/select.fret" as choices
+
+import "@fret_ui/app/components/toggle.fret" as toggles
+
+export component Main() {
+    state selected: String? = "atlas"
     state dialog_open: Bool = false
-    state select_open: Bool = false
-    state on: Bool = false
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
+    state select_open: Bool? = false
+    state enabled: Bool = false
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
         dialogs::Dialog(open <=> dialog_open, title: "Settings")
-        choices::Select(label: "Project", items: ["atlas", "birch"], value <=> selected, open <=> select_open)
-        toggles::Toggle(checked <=> on, label: "Grid")
+        choices::Select::<String>(label: "Project", items: ["atlas", "birch"], value <=> selected, open <=> select_open)
+        toggles::Toggle(checked <=> enabled, label: "Grid")
     }
 }
 "#;
 
 const APP_FILES: &[(&str, &str)] = &[
+    ("fret.toml", APP_MANIFEST),
     (SURFACE, OFFICIAL_APP),
     (REVISION, ORIGINAL),
-    app_asset!("components/dialog.fret"),
-    app_asset!("components/select.fret"),
-    app_asset!("components/toggle.fret"),
-    app_asset!("components/button.fret"),
-    app_asset!("components/field.fret"),
-    app_asset!("components/overlay_motion.fret"),
-    app_asset!("components/progress.fret"),
-    app_asset!("themes/light.fret"),
-    (
-        "@fret-ui/icons/index.fret",
-        include_str!("../../../../registries/fret-ui-icons/index.fret"),
-    ),
 ];
 
 const OFFICIAL_LOCATORS: &[(&str, Locator<'_>)] = &[
@@ -180,71 +165,39 @@ const OFFICIAL_LOCATORS: &[(&str, Locator<'_>)] = &[
             item_key: "birch",
         },
     ),
-    ("toggle.trigger", Locator::Key("toggle_trigger")),
+    ("toggle.trigger", part("toggle", "trigger")),
 ];
 
 const VENDOR_APP: &str = r#"@fret(1)
-import "revision.fret"
 
-template Sheet {
-    dialog &controller {
-        flex-direction: "column"
-        col {
-            button @part(trigger) {
-                test-id: "show-sheet"
-                value: "Open"
-                width: 100px
-                height: 34px
-            }
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+export component Sheet() {
+    dialog &controller() {
+        col() {
+            button(key: "show-sheet", a11y_label: "Open", w: 100px, h: 34px) as part trigger
         }
-        vendor_frame @part(content) {
-            test-id: "sheet"
-            role: "dialog"
-            aria-label: "Settings"
-            width: 260px
-            height: 112px
-            padding: 12px
-            col {
+        vendor_frame(key: "sheet", role: .dialog, a11y_label: "Settings", w: 260px, h: 112px, pad: 12px) as part content {
+            col() {
                 text("Settings")
-                button @part(close) {
-                    test-id: "leave-sheet"
-                    autofocus: true
-                    value: "Done"
-                    width: 80px
-                    height: 32px
-                }
+                button(key: "leave-sheet", autofocus: true, a11y_label: "Done", w: 80px, h: 32px) as part close
             }
         }
     }
 }
 
-template Picker {
-    state picked: RowKey? = "atlas"
-    select {
-        value <=> picked
-        box @part(trigger) {
-            test-id: "show-picker"
-            aria-label: "Project"
-            width: 140px
-            height: 34px
+export component Picker() {
+    state picked: String? = "atlas"
+    select(value <=> picked) {
+        frame(key: "show-picker", a11y_label: "Project", w: 140px, h: 34px) as part trigger {
             text("Project")
         }
-        vendor_frame @part(content) {
-            test-id: "picker-list"
-            width: 140px
-            col {
-                box @part(option) {
-                    item-key: "atlas"
-                    test-id: "tile-alpha"
-                    aria-label: "Atlas"
-                    height: 34px
+        vendor_frame(key: "picker-list", w: 140px) as part content {
+            col() {
+                frame(item_key: "atlas", key: "tile-alpha", a11y_label: "Atlas", h: 34px) as part option {
                     text("Atlas")
                 }
-                box @part(option) {
-                    item-key: "birch"
-                    test-id: "tile-beta"
-                    aria-label: "Birch"
-                    height: 34px
+                frame(item_key: "birch", key: "tile-beta", a11y_label: "Birch", h: 34px) as part option {
                     text("Birch")
                 }
             }
@@ -252,46 +205,42 @@ template Picker {
     }
 }
 
-template Latch {
+export component Latch() {
     state pressed: Bool = false
-    toggle {
-        value <=> pressed
-        vendor_frame @part(trigger) {
-            test-id: "latch"
-            aria-label: "Grid"
-            width: 88px
-            height: 34px
+    toggle(value <=> pressed) {
+        vendor_frame(key: "latch", a11y_label: "Grid", w: 88px, h: 34px) as part trigger {
             text("Grid")
         }
     }
 }
 
-export template Main {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        Sheet
-        Picker
-        Latch
+export component Main() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        Sheet()
+        Picker()
+        Latch()
     }
 }
 "#;
 
 const VENDOR_LOCATORS: &[(&str, Locator<'_>)] = &[
     SURFACE_LOCATOR,
-    ("dialog.trigger", Locator::TestId("show-sheet")),
-    ("dialog.panel", Locator::TestId("sheet")),
-    ("dialog.close", Locator::TestId("leave-sheet")),
-    ("collection.trigger", Locator::TestId("show-picker")),
-    ("collection.list", Locator::TestId("picker-list")),
-    ("collection.first", Locator::TestId("tile-alpha")),
-    ("collection.second", Locator::TestId("tile-beta")),
-    ("toggle.trigger", Locator::TestId("latch")),
+    ("dialog.trigger", Locator::Key("show-sheet")),
+    ("dialog.panel", Locator::Key("sheet")),
+    ("dialog.close", Locator::Key("leave-sheet")),
+    ("collection.trigger", Locator::Key("show-picker")),
+    ("collection.list", Locator::Key("picker-list")),
+    ("collection.first", Locator::Key("tile-alpha")),
+    ("collection.second", Locator::Key("tile-beta")),
+    ("toggle.trigger", Locator::Key("latch")),
 ];
 const VENDOR_TAGS: &[CustomTagSpec] = &[CustomTagSpec::new("vendor_frame", &[])];
 
@@ -302,7 +251,7 @@ fn app_fixtures() -> [SkinFixture<'static>; 2] {
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(APP_FILES).with_libraries(&["@fret-ui/app", "@fret-ui/icons"]),
+            MemoryFixtureAssets::new(APP_FILES).with_packages(packages()),
             OFFICIAL_LOCATORS,
         ),
         SkinFixture::new(
@@ -319,61 +268,44 @@ fn app_fixtures() -> [SkinFixture<'static>; 2] {
 }
 
 const OFFICIAL_STUDIO: &str = r#"@fret(1)
-import "revision.fret"
-import "@fret-ui/studio/themes/light.fret"
-import "@fret-ui/studio/components/scrub_number.fret" as studio
-extern amount: Number
-export template Main {
-    col {
-        width: 280px
-        height: 120px
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        padding: 10px
-        studio::ScrubNumber(target <=> amount, min: 0, max: 100, step: 1, drag_speed: 1)
+
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+import "@fret_ui/studio/themes/light.fret"
+
+import "@fret_ui/studio/components/scrub_number.fret" as studio
+
+extern amount: Number?
+
+export component Main() {
+    col(w: 280px, h: 120px, key: "matrix-surface", pad: 10px, skin: MatrixSurfaceSkin) {
+        studio::ScrubNumber(value <=> amount, label: "Amount", min: 0, max: 100, step: 1, drag_speed: 1)
     }
 }
 "#;
 
 const VENDOR_STUDIO: &str = r#"@fret(1)
-import "revision.fret"
+
+import { MatrixSurfaceSkin } from "./revision.fret"
+
 extern amount: Number
 
-template Dial {
-    drag_number {
-        value <=> amount
-        min: 0
-        max: 100
-        step: 1
-        drag-speed: 1
-        col {
-            row {
-                vendor_frame @part(handle) {
-                    test-id: "dial-face"
-                    width: 80px
-                    height: 32px
+export component Dial() {
+    drag_number(value <=> amount, min: 0, max: 100, step: 1, drag_speed: 1) {
+        col() {
+            row() {
+                vendor_frame(key: "dial-face", w: 80px, h: 32px) as part handle {
                     text("Scrub")
                 }
-                text_input @part(input) {
-                    test-id: "dial-number"
-                    aria-label: "Amount"
-                    width: 100px
-                    height: 32px
-                    caret-blink-ms: 0
-                }
+                text_input(key: "dial-number", a11y_label: "Amount", w: 100px, h: 32px, caret_blink_ms: 0) as part input
             }
         }
     }
 }
 
-export template Main {
-    col {
-        width: 280px
-        height: 120px
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        padding: 10px
-        Dial
+export component Main() {
+    col(w: 280px, h: 120px, key: "matrix-surface", pad: 10px, skin: MatrixSurfaceSkin) {
+        Dial()
     }
 }
 "#;
@@ -479,18 +411,21 @@ fn app_contracts_run_on_both_skins() {
 fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
     // The fixture parks the caret timer so this test can require a fully parked surface.
     let official =
-        include_str!("../../../../registries/fret-ui-studio/components/scrub_number.fret").replace(
-            "key: \"input\"",
-            "key: \"input\"\n                caret-blink-ms: 0",
-        );
+        include_str!("../../../../registries/fret-ui-studio/src/components/scrub_number.fret")
+            .replace("key: \"input\"", "key: \"input\", caret_blink_ms: 0");
     let files = [
+        ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_STUDIO),
         (REVISION, ORIGINAL),
-        ("@fret-ui/studio/components/scrub_number.fret", &official),
         (
-            "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
+            "@fret_ui/studio/src/components/scrub_number.fret",
+            official.as_str(),
         ),
+    ];
+    let official_locators = [
+        SURFACE_LOCATOR,
+        ("scrubber.handle", part("drag_number", "handle")),
+        ("scrubber.input", part("drag_number", "input")),
     ];
     let fixtures = [
         SkinFixture::new(
@@ -498,12 +433,8 @@ fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(&files).with_libraries(&["@fret-ui/studio"]),
-            &[
-                SURFACE_LOCATOR,
-                ("scrubber.handle", Locator::Key("scrub-handle")),
-                ("scrubber.input", Locator::Key("input")),
-            ],
+            MemoryFixtureAssets::new(&files).with_packages(packages()),
+            &official_locators,
         ),
         SkinFixture::new(
             SkinVariant::RenamedThirdParty,
@@ -513,8 +444,8 @@ fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
             MemoryFixtureAssets::new(&[(SURFACE, VENDOR_STUDIO), (REVISION, ORIGINAL)]),
             &[
                 SURFACE_LOCATOR,
-                ("scrubber.handle", Locator::TestId("dial-face")),
-                ("scrubber.input", Locator::TestId("dial-number")),
+                ("scrubber.handle", Locator::Key("dial-face")),
+                ("scrubber.input", Locator::Key("dial-number")),
             ],
         )
         .with_custom_tags(VENDOR_TAGS),
@@ -559,26 +490,15 @@ fn scrubber_contract_runs_on_both_skins_and_tracks_host_edits() {
 }
 
 const HUD: &str = r#"@fret(1)
-import "revision.fret"
+
+import { MatrixSurfaceSkin } from "./revision.fret"
+
 action show_map() = "matrix.show-map"
-export template Main {
-    col {
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 10px
-        button &first {
-            test-id: "upper"
-            value: "Inventory"
-            width: 100px
-            height: 30px
-            @focus { down: &next }
-        }
-        button &next {
-            test-id: "lower"
-            value: "Map"
-            width: 100px
-            height: 30px
-            @focus { up: &first }
+
+export component Main() {
+    col(key: "matrix-surface", gap: 10px, skin: MatrixSurfaceSkin) {
+        button &first(key: "upper", a11y_label: "Inventory", w: 100px, h: 30px) @focus(down: &next)
+        button &next(key: "lower", a11y_label: "Map", w: 100px, h: 30px) @focus(up: &first) {
             on click => emit show_map()
         }
     }
@@ -595,8 +515,8 @@ fn routed_gamepad_navigation_keeps_seat_focus_independent() {
         MemoryFixtureAssets::new(&[(SURFACE, HUD), (REVISION, ORIGINAL)]),
         &[
             SURFACE_LOCATOR,
-            ("seat.first", Locator::TestId("upper")),
-            ("seat.next", Locator::TestId("lower")),
+            ("seat.first", Locator::Key("upper")),
+            ("seat.next", Locator::Key("lower")),
         ],
     )
     .with_reload(RELOAD);
@@ -632,65 +552,58 @@ fn routed_gamepad_navigation_keeps_seat_focus_independent() {
 }
 
 const OFFICIAL_APP_EXTRA: &str = r#"@fret(1)
-import "revision.fret"
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/menu.fret" as menus
-import "@fret-ui/app/components/tabs.fret" as tabs
-import "@fret-ui/app/components/carousel.fret" as carousels
 
-export template Main {
-    state menu_open: Bool = false
-    state active_tab: RowKey? = "general"
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/menu.fret" as menus
+
+import "@fret_ui/app/components/tabs.fret" as tabs
+
+import "@fret_ui/app/components/carousel.fret" as carousels
+
+export component Main() {
+    state menu_open: Bool? = false
+    state active_tab: RowKey? = 1u64
     state slide_page: Int = 1
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
         menus::Menu(
             open <=> menu_open,
             trigger_label: "Actions",
             items: [
-                { id: "copy", label: "Copy" },
-                { id: "rename", label: "Rename" },
+                { id: 1u64, label: "Copy" },
+                { id: 2u64, label: "Rename" },
             ],
         )
         tabs::Tabs(
             selected <=> active_tab,
             indicator_duration: 0,
             items: [
-                { id: "general", label: "General", content: "General pane" },
-                { id: "advanced", label: "Advanced", content: "Advanced pane" },
+                { id: 1u64, label: "General", content: "General pane" },
+                { id: 2u64, label: "Advanced", content: "Advanced pane" },
             ],
         )
-        carousels::Carousel(
-            page <=> slide_page,
-            slides: [
-                { id: "one", label: "First slide" },
-                { id: "two", label: "Second slide" },
-            ],
-        )
+        carousels::Carousel(page <=> slide_page, slides: [
+                { id: 1u64, label: "First slide" },
+                { id: 2u64, label: "Second slide" },
+            ])
     }
 }
 "#;
 
 const APP_EXTRA_FILES: &[(&str, &str)] = &[
+    ("fret.toml", APP_MANIFEST),
     (SURFACE, OFFICIAL_APP_EXTRA),
     (REVISION, ORIGINAL),
-    app_asset!("components/menu.fret"),
-    app_asset!("components/tabs.fret"),
-    app_asset!("components/carousel.fret"),
-    app_asset!("components/button.fret"),
-    app_asset!("components/progress.fret"),
-    app_asset!("components/overlay_motion.fret"),
-    app_asset!("themes/light.fret"),
-    (
-        "@fret-ui/icons/index.fret",
-        include_str!("../../../../registries/fret-ui-icons/index.fret"),
-    ),
 ];
 
 const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
@@ -708,7 +621,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "menu",
             part: "entry",
-            item_key: "copy",
+            item_key: "\0u1",
         },
     ),
     (
@@ -716,7 +629,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "menu",
             part: "entry",
-            item_key: "rename",
+            item_key: "\0u2",
         },
     ),
     (
@@ -724,7 +637,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "tabs",
             part: "tab",
-            item_key: "general",
+            item_key: "\0u1",
         },
     ),
     (
@@ -732,7 +645,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "tabs",
             part: "tab",
-            item_key: "advanced",
+            item_key: "\0u2",
         },
     ),
     (
@@ -740,7 +653,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "tabs",
             part: "panel",
-            item_key: "general",
+            item_key: "\0u1",
         },
     ),
     (
@@ -748,7 +661,7 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
         Locator::ItemPart {
             owner_key: "tabs",
             part: "panel",
-            item_key: "advanced",
+            item_key: "\0u2",
         },
     ),
     ("carousel.previous", Locator::Key("carousel_previous")),
@@ -772,34 +685,19 @@ const OFFICIAL_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
 ];
 
 const VENDOR_APP_EXTRA: &str = r#"@fret(1)
-import "revision.fret"
 
-template VendorMenu {
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+export component VendorMenu() {
     state open: Bool = false
-    menu {
-        open <=> open
-        button @part(trigger) {
-            test-id: "v-menu-trigger"
-            value: "Actions"
-            width: 100px
-            height: 32px
-        }
-        vendor_frame @part(content) {
-            test-id: "v-menu-panel"
-            width: 160px
-            col {
-                menu_item @part(entry) {
-                    item-key: "copy"
-                    test-id: "v-menu-first"
-                    aria-label: "Copy"
-                    height: 30px
+    menu(open <=> open) {
+        button(key: "v-menu-trigger", a11y_label: "Actions", w: 100px, h: 32px) as part trigger
+        vendor_frame(key: "v-menu-panel", w: 160px) as part content {
+            col() {
+                menu_item(item_key: "copy", key: "v-menu-first", a11y_label: "Copy", h: 30px) as part entry {
                     text("Copy")
                 }
-                menu_item @part(entry) {
-                    item-key: "rename"
-                    test-id: "v-menu-second"
-                    aria-label: "Rename"
-                    height: 30px
+                menu_item(item_key: "rename", key: "v-menu-second", a11y_label: "Rename", h: 30px) as part entry {
                     text("Rename")
                 }
             }
@@ -807,102 +705,75 @@ template VendorMenu {
     }
 }
 
-template VendorTabs {
-    state tab: RowKey? = "general"
-    tabs {
-        value <=> tab
-        indicator-duration: 0
-        row @part(strip) {
-            gap: 6px
-            vendor_frame @part(tab) {
-                item-key: "general"
-                test-id: "v-tab-first"
-                aria-label: "General"
-                width: 90px
-                height: 30px
+export component VendorTabs() {
+    state tab: String? = "general"
+    tabs(value <=> tab, indicator_duration: 0) {
+        row(gap: 6px) as part strip {
+            vendor_frame(item_key: "general", key: "v-tab-first", a11y_label: "General", w: 90px, h: 30px) as part tab {
                 text("General")
             }
-            vendor_frame @part(tab) {
-                item-key: "advanced"
-                test-id: "v-tab-second"
-                aria-label: "Advanced"
-                width: 90px
-                height: 30px
+            vendor_frame(
+                item_key: "advanced",
+                key: "v-tab-second",
+                a11y_label: "Advanced",
+                w: 90px,
+                h: 30px,
+            ) as part tab {
                 text("Advanced")
             }
         }
-        vendor_frame @part(panel) {
-            item-key: "general"
-            test-id: "v-panel-first"
+        vendor_frame(item_key: "general", key: "v-panel-first") as part panel {
             text("General pane")
         }
-        vendor_frame @part(panel) {
-            item-key: "advanced"
-            test-id: "v-panel-second"
+        vendor_frame(item_key: "advanced", key: "v-panel-second") as part panel {
             text("Advanced pane")
         }
     }
 }
 
-template VendorCarousel {
+export component VendorCarousel() {
     state page: Int = 1
-    carousel {
-        page <=> page
-        col {
-            gap: 6px
-            vendor_frame @part(slide) {
-                test-id: "v-slide-first"
-                aria-label: "Slide one"
+    carousel(page <=> page) {
+        col(gap: 6px) {
+            vendor_frame(key: "v-slide-first", a11y_label: "Slide one") as part slide {
                 text("First")
             }
-            vendor_frame @part(slide) {
-                test-id: "v-slide-second"
-                aria-label: "Slide two"
+            vendor_frame(key: "v-slide-second", a11y_label: "Slide two") as part slide {
                 text("Second")
             }
-            row {
-                gap: 6px
-                button @part(previous) {
-                    test-id: "v-carousel-prev"
-                    value: "Prev"
-                    width: 64px
-                    height: 30px
-                }
-                button @part(next) {
-                    test-id: "v-carousel-next"
-                    value: "Next"
-                    width: 64px
-                    height: 30px
-                }
+            row(gap: 6px) {
+                button(key: "v-carousel-prev", a11y_label: "Prev", w: 64px, h: 30px) as part previous
+                button(key: "v-carousel-next", a11y_label: "Next", w: 64px, h: 30px) as part next
             }
         }
     }
 }
 
-export template Main {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        VendorMenu
-        VendorTabs
-        VendorCarousel
+export component Main() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        VendorMenu()
+        VendorTabs()
+        VendorCarousel()
     }
 }
 "#;
 
 const VENDOR_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
     SURFACE_LOCATOR,
-    ("menu.trigger", Locator::TestId("v-menu-trigger")),
-    ("menu.panel", Locator::TestId("v-menu-panel")),
-    ("menu.first", Locator::TestId("v-menu-first")),
-    ("menu.second", Locator::TestId("v-menu-second")),
-    ("tabs.first", Locator::TestId("v-tab-first")),
-    ("tabs.second", Locator::TestId("v-tab-second")),
+    ("menu.trigger", Locator::Key("v-menu-trigger")),
+    ("menu.panel", Locator::Key("v-menu-panel")),
+    ("menu.first", Locator::Key("v-menu-first")),
+    ("menu.second", Locator::Key("v-menu-second")),
+    ("tabs.first", Locator::Key("v-tab-first")),
+    ("tabs.second", Locator::Key("v-tab-second")),
     (
         "tabs.panel_first",
         Locator::ItemPart {
@@ -919,8 +790,8 @@ const VENDOR_APP_EXTRA_LOCATORS: &[(&str, Locator<'_>)] = &[
             item_key: "advanced",
         },
     ),
-    ("carousel.previous", Locator::TestId("v-carousel-prev")),
-    ("carousel.next", Locator::TestId("v-carousel-next")),
+    ("carousel.previous", Locator::Key("v-carousel-prev")),
+    ("carousel.next", Locator::Key("v-carousel-next")),
     (
         "carousel.slide_first",
         Locator::NthPart {
@@ -947,8 +818,7 @@ fn app_menu_tabs_and_carousel_contracts_run_on_both_skins() {
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(APP_EXTRA_FILES)
-                .with_libraries(&["@fret-ui/app", "@fret-ui/icons"]),
+            MemoryFixtureAssets::new(APP_EXTRA_FILES).with_packages(packages()),
             OFFICIAL_APP_EXTRA_LOCATORS,
         ),
         SkinFixture::new(
@@ -985,66 +855,51 @@ fn app_menu_tabs_and_carousel_contracts_run_on_both_skins() {
 }
 
 const OFFICIAL_TREE: &str = r#"@fret(1)
-import "revision.fret"
-import "@fret-ui/studio/themes/light.fret"
-import "@fret-ui/studio/components/tree_outliner.fret" as studio
 
-export template Main {
-    state selected: Value = null
-    col {
-        width: 320px
-        height: 220px
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        padding: 10px
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+import "@fret_ui/studio/themes/light.fret"
+
+import "@fret_ui/studio/components/tree_outliner.fret" as studio
+
+export component Main() {
+    state selected: List<RowKey> = []
+    col(w: 320px, h: 220px, key: "matrix-surface", pad: 10px, skin: MatrixSurfaceSkin) {
         studio::TreeOutliner(
             label: "Scene",
             selection <=> selected,
-            selection_mode: "single",
-            view_height: 140,
+            view_height: 140px,
         )
     }
 }
 "#;
 
 const VENDOR_TREE: &str = r#"@fret(1)
-import "revision.fret"
 
-export template VendorTreeRow {
-    state row_key: RowKey = ""
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+export component VendorTreeRow() {
+    state row_key: String = ""
     state label: String = ""
-    vendor_frame @part(item) {
-        width: 240px
-        height: 24px
-        focus-mode: "accessibility"
-        text(label) { pointer-filter: "ignore-tree" }
+    vendor_frame(w: 240px, h: 24px, focus_mode: .accessibility) as part item {
+        text(label, hit: .ignore_tree)
     }
 }
 
-export template Main {
-    state selected: Value = null
-    col {
-        width: 320px
-        height: 220px
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        padding: 10px
-        tree_view &outline {
-            key: "outline"
-            width: 240px
-            height: 140px
-            row-height: 24
-            selection-mode: "single"
-            row-template: "VendorTreeRow"
-            value <=> selected
-            scroll_view {
-                width: 240px
-                height: 140px
-                focusable: false
-                host_slot @part(content) {
-                    key: "v-content"
-                    width: 240px
-                }
+export component Main() {
+    state selected: String? = null
+    col(w: 320px, h: 220px, key: "matrix-surface", pad: 10px, skin: MatrixSurfaceSkin) {
+        tree_view &outline(
+            key: "outline",
+            w: 240px,
+            h: 140px,
+            row_height: 24,
+            selection_mode: .single,
+            row_template: "VendorTreeRow",
+            value <=> selected,
+        ) {
+            scroll_view(w: 240px, h: 140px, focusable: false, axis: .y) {
+                host_slot(key: "v-content", w: 240px) as part content
             }
         }
     }
@@ -1054,28 +909,9 @@ export template Main {
 #[test]
 fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
     let tree_files = [
+        ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_TREE),
         (REVISION, ORIGINAL),
-        (
-            "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
-        ),
-        (
-            "@fret-ui/studio/components/tree_outliner.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/tree_outliner.fret"),
-        ),
-        (
-            "@fret-ui/studio/components/inspector_section.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/inspector_section.fret"),
-        ),
-        (
-            "@fret-ui/studio/components/outliner_row.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/outliner_row.fret"),
-        ),
-        (
-            "@fret-ui/icons/index.fret",
-            include_str!("../../../../registries/fret-ui-icons/index.fret"),
-        ),
     ];
     let tree_locators: &[(&str, Locator<'_>)] = &[
         SURFACE_LOCATOR,
@@ -1101,8 +937,7 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(&tree_files)
-                .with_libraries(&["@fret-ui/studio", "@fret-ui/icons"]),
+            MemoryFixtureAssets::new(&tree_files).with_packages(packages()),
             tree_locators,
         ),
         SkinFixture::new(
@@ -1148,17 +983,15 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
     assert_eq!(passed, tree_fixtures.len() * 3 * PREFERENCES.len());
 
     let official =
-        include_str!("../../../../registries/fret-ui-studio/components/scrub_number.fret").replace(
-            "key: \"input\"",
-            "key: \"input\"\n                caret-blink-ms: 0",
-        );
+        include_str!("../../../../registries/fret-ui-studio/src/components/scrub_number.fret")
+            .replace("key: \"input\"", "key: \"input\", caret_blink_ms: 0");
     let scrub_files = [
+        ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_STUDIO),
         (REVISION, ORIGINAL),
-        ("@fret-ui/studio/components/scrub_number.fret", &official),
         (
-            "@fret-ui/studio/themes/light.fret",
-            include_str!("../../../../registries/fret-ui-studio/themes/light.fret"),
+            "@fret_ui/studio/src/components/scrub_number.fret",
+            official.as_str(),
         ),
     ];
     let scrub_fixtures = [
@@ -1167,7 +1000,7 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(&scrub_files).with_libraries(&["@fret-ui/studio"]),
+            MemoryFixtureAssets::new(&scrub_files).with_packages(packages()),
             &[
                 SURFACE_LOCATOR,
                 ("scrubber.handle", Locator::Key("scrub-handle")),
@@ -1182,8 +1015,8 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
             MemoryFixtureAssets::new(&[(SURFACE, VENDOR_STUDIO), (REVISION, ORIGINAL)]),
             &[
                 SURFACE_LOCATOR,
-                ("scrubber.handle", Locator::TestId("dial-face")),
-                ("scrubber.input", Locator::TestId("dial-number")),
+                ("scrubber.handle", Locator::Key("dial-face")),
+                ("scrubber.input", Locator::Key("dial-number")),
             ],
         )
         .with_custom_tags(VENDOR_TAGS),
@@ -1198,60 +1031,68 @@ fn studio_tree_view_and_relative_scrubber_contracts_run_on_both_skins() {
 }
 
 const OFFICIAL_HUD_CONTROLS: &str = r#"@fret(1)
-import "revision.fret"
-import "@fret-ui/hud/inventory_transfer.fret" as transfer
-import "@fret-ui/hud/keybind_capture.fret" as capture
-import "@fret-ui/hud/typewriter_dialog.fret" as dialogue
 
-action transferred(Object) = "matrix.transferred"
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+import "@fret_ui/hud_recipes/inventory_transfer.fret" as transfer
+
+import "@fret_ui/hud_recipes/keybind_capture.fret" as capture
+
+import "@fret_ui/hud_recipes/typewriter_dialog.fret" as dialogue
+
+action transferred(transfer::TransferIntent) = "matrix.transferred"
+
 action rebound(String) = "matrix.rebound"
+
 action tw_complete() = "matrix.tw-complete"
+
 action tw_advance() = "matrix.tw-advance"
 
-export template MainTransfer {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        transfer::InventoryTransfer(
-            slots: [
-                { id: "sword", label: "Sword" },
-                { id: "shield", label: "Shield" },
-            ],
-        ) {
+export component MainTransfer() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        transfer::InventoryTransfer(slots: [
+                { id: 1u64, label: "Sword" },
+                { id: 2u64, label: "Shield" },
+            ]) {
             on transfer(payload) => emit transferred(payload)
         }
     }
 }
 
-export template MainCapture {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
+export component MainCapture() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
         capture::KeybindCapture(action_label: "Interact", binding: "Key(E)") {
             on change(next) => emit rebound(next)
         }
     }
 }
 
-export template MainTypewriter {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
+export component MainTypewriter() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
         dialogue::TypewriterDialog(
             speaker: "Pilot",
             line: "Systems online. Ready for launch.",
@@ -1267,97 +1108,81 @@ export template MainTypewriter {
 "#;
 
 const VENDOR_HUD_CONTROLS: &str = r#"@fret(1)
-import "revision.fret"
 
-action transferred(Object) = "matrix.transferred"
+import { MatrixSurfaceSkin } from "./revision.fret"
+
+struct TransferIntent { from: RowKey; to: RowKey }
+action transferred(TransferIntent) = "matrix.transferred"
+
 action rebound(String) = "matrix.rebound"
+
 action tw_complete() = "matrix.tw-complete"
+
 action tw_advance() = "matrix.tw-advance"
 
-export template MainTransfer {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        slot_transfer {
-            test-id: "v-transfer"
-            flex-direction: "row"
-            gap: 8px
-            on transfer(payload) => emit transferred(payload)
-            vendor_frame @part(slot) {
-                item-key: "sword"
-                test-id: "v-slot-sword"
-                width: 68px
-                height: 68px
-                text("Sword") { pointer-filter: "ignore-tree" }
+export component MainTransfer() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        slot_transfer(key: "v-transfer", gap: 8px) {
+            on transfer(from: source, to: destination) => emit transferred({ from: source, to: destination })
+            vendor_frame(item_key: 1u64, key: "v-slot-sword", w: 68px, h: 68px) as part slot {
+                text("Sword", hit: .ignore_tree)
             }
-            vendor_frame @part(slot) {
-                item-key: "shield"
-                test-id: "v-slot-shield"
-                width: 68px
-                height: 68px
-                text("Shield") { pointer-filter: "ignore-tree" }
+            vendor_frame(item_key: 2u64, key: "v-slot-shield", w: 68px, h: 68px) as part slot {
+                text("Shield", hit: .ignore_tree)
             }
         }
     }
 }
 
-export template MainCapture {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        input_capture {
-            test-id: "v-capture"
-            value: "Key(E)"
+export component MainCapture() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        input_capture(key: "v-capture", value: "Key(E)") {
             on change(next) => emit rebound(next)
-            vendor_frame @part(trigger) {
-                test-id: "v-capture-trigger"
-                aria-label: "Interact: Key(E)"
-                width: 110px
-                height: 34px
-                text("Key(E)") { pointer-filter: "ignore-tree" }
+            vendor_frame(key: "v-capture-trigger", a11y_label: "Interact: Key(E)", w: 110px, h: 34px) as part trigger {
+                text("Key(E)", hit: .ignore_tree)
             }
         }
     }
 }
 
-export template MainTypewriter {
-    col {
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        gap: 12px
-        padding: 16px
-        align-items: "start"
-        typewriter {
-            test-id: "v-tw"
-            text: "Systems online. Ready for launch."
-            speed: 35
-            paused: true
-            reduced-motion: $(env.reduced-motion) == true
+export component MainTypewriter() {
+    col(
+        w: 100%,
+        h: 100%,
+        key: "matrix-surface",
+        gap: 12px,
+        pad: 16px,
+        align_x: .start,
+        skin: MatrixSurfaceSkin,
+    ) {
+        typewriter(
+            key: "v-tw",
+            text: "Systems online. Ready for launch.",
+            speed: 35,
+            paused: true,
+            reduced_motion: $env.prefers_reduced_motion == true,
+        ) {
             on complete => emit tw_complete()
             on advance => emit tw_advance()
-            col {
-                gap: 6px
-                text("Systems online. Ready for launch.") @part(text) {
-                    test-id: "v-tw-text"
-                }
-                button @part(advance) {
-                    test-id: "v-tw-advance"
-                    value: "Continue"
-                    width: 100px
-                    height: 32px
-                }
+            col(gap: 6px) {
+                text("Systems online. Ready for launch.", key: "v-tw-text") as part text
+                button(key: "v-tw-advance", a11y_label: "Continue", w: 100px, h: 32px) as part advance
             }
         }
     }
@@ -1367,24 +1192,9 @@ export template MainTypewriter {
 #[test]
 fn game_hud_contracts_run_on_both_skins() {
     let hud_files = [
+        ("fret.toml", APP_MANIFEST),
         (SURFACE, OFFICIAL_HUD_CONTROLS),
         (REVISION, ORIGINAL),
-        (
-            "@fret-ui/game/tokens.fret",
-            include_str!("../../../../registries/fret-ui-game/tokens.fret"),
-        ),
-        (
-            "@fret-ui/hud/inventory_transfer.fret",
-            include_str!("../../../../registries/recipes/hud/inventory_transfer.fret"),
-        ),
-        (
-            "@fret-ui/hud/keybind_capture.fret",
-            include_str!("../../../../registries/recipes/hud/keybind_capture.fret"),
-        ),
-        (
-            "@fret-ui/hud/typewriter_dialog.fret",
-            include_str!("../../../../registries/recipes/hud/typewriter_dialog.fret"),
-        ),
     ];
     let official_locators: &[(&str, Locator<'_>)] = &[
         SURFACE_LOCATOR,
@@ -1394,7 +1204,7 @@ fn game_hud_contracts_run_on_both_skins() {
             Locator::ItemPart {
                 owner_key: "slot_transfer",
                 part: "slot",
-                item_key: "sword",
+                item_key: "\0u1",
             },
         ),
         (
@@ -1402,7 +1212,7 @@ fn game_hud_contracts_run_on_both_skins() {
             Locator::ItemPart {
                 owner_key: "slot_transfer",
                 part: "slot",
-                item_key: "shield",
+                item_key: "\0u2",
             },
         ),
         ("capture.root", Locator::Control("input_capture")),
@@ -1414,19 +1224,19 @@ fn game_hud_contracts_run_on_both_skins() {
             },
         ),
         ("typewriter.root", Locator::Control("typewriter")),
-        ("typewriter.text", Locator::Key("tw-text")),
-        ("typewriter.advance", Locator::Key("tw-advance")),
+        ("typewriter.text", part("typewriter", "text")),
+        ("typewriter.advance", part("typewriter", "advance")),
     ];
     let vendor_locators: &[(&str, Locator<'_>)] = &[
         SURFACE_LOCATOR,
-        ("transfer.root", Locator::TestId("v-transfer")),
-        ("transfer.source", Locator::TestId("v-slot-sword")),
-        ("transfer.dest", Locator::TestId("v-slot-shield")),
-        ("capture.root", Locator::TestId("v-capture")),
-        ("capture.trigger", Locator::TestId("v-capture-trigger")),
-        ("typewriter.root", Locator::TestId("v-tw")),
-        ("typewriter.text", Locator::TestId("v-tw-text")),
-        ("typewriter.advance", Locator::TestId("v-tw-advance")),
+        ("transfer.root", Locator::Key("v-transfer")),
+        ("transfer.source", Locator::Key("v-slot-sword")),
+        ("transfer.dest", Locator::Key("v-slot-shield")),
+        ("capture.root", Locator::Key("v-capture")),
+        ("capture.trigger", Locator::Key("v-capture-trigger")),
+        ("typewriter.root", Locator::Key("v-tw")),
+        ("typewriter.text", Locator::Key("v-tw-text")),
+        ("typewriter.advance", Locator::Key("v-tw-advance")),
     ];
     let hud_fixtures = |template: &'static str| {
         [
@@ -1435,8 +1245,7 @@ fn game_hud_contracts_run_on_both_skins() {
                 SURFACE,
                 template,
                 SIZE,
-                MemoryFixtureAssets::new(&hud_files)
-                    .with_libraries(&["@fret-ui/game", "@fret-ui/hud"]),
+                MemoryFixtureAssets::new(&hud_files).with_packages(packages()),
                 official_locators,
             ),
             SkinFixture::new(
@@ -1506,37 +1315,31 @@ const STANDARD_INPUTS: &[Modality] = &[
     Modality::AccessKit,
 ];
 const HOVER_INPUTS: &[Modality] = &[Modality::Mouse, Modality::Keyboard, Modality::AccessKit];
-const APP_THEME: &str = "@fret-ui/app/themes/light.fret";
-const STUDIO_THEME: &str = "@fret-ui/studio/themes/light.fret";
-const ICONS: &str = "@fret-ui/icons/index.fret";
-const BUTTON: &str = "@fret-ui/app/components/button.fret";
-const PROGRESS: &str = "@fret-ui/app/components/progress.fret";
-const FIELD: &str = "@fret-ui/app/components/field.fret";
-const OVERLAY_MOTION: &str = "@fret-ui/app/components/overlay_motion.fret";
+const APP_THEME: &str = "@fret_ui/app/themes/light.fret";
+const STUDIO_THEME: &str = "@fret_ui/studio/themes/light.fret";
+const FIELD: &str = "@fret_ui/app/components/field.fret";
 
 struct OfficialSkin<'a> {
     component: &'a str,
     theme: Option<&'a str>,
-    imports: &'a [&'a str],
     specimen: &'a str,
     parked_editor: Option<&'a str>,
     extra_import: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> OfficialSkin<'a> {
-    fn app(component: &'a str, imports: &'a [&'a str], specimen: &'a str) -> Self {
+    fn app(component: &'a str, specimen: &'a str) -> Self {
         Self {
             component,
             theme: Some(APP_THEME),
-            imports,
             specimen,
             parked_editor: None,
             extra_import: None,
         }
     }
 
-    fn park_editor(mut self, key: &'a str) -> Self {
-        self.parked_editor = Some(key);
+    fn park_editor(mut self, editor_head: &'a str) -> Self {
+        self.parked_editor = Some(editor_head);
         self
     }
 }
@@ -1544,26 +1347,22 @@ impl<'a> OfficialSkin<'a> {
 fn fixture_source(imports: &str, specimen: &str) -> String {
     format!(
         r#"@fret(1)
-import "revision.fret"
+import {{ MatrixSurfaceSkin }} from "./revision.fret"
 {imports}
 
 action selected(RowKey) = "matrix.selected"
+action radial_selected(String) = "matrix.radial_selected"
 action submitted() = "matrix.submit"
 action complete(String) = "matrix.complete"
 action held() = "matrix.held"
 
-template Specimen {{
+component Specimen() {{
 {specimen}
 }}
 
-export template Main {{
-    col {{
-        width: 100%
-        height: 100%
-        class: "matrix-surface"
-        test-id: "matrix-surface"
-        padding: 24px
-        Specimen
+export component Main() {{
+    col(w: 100%, h: 100%, pad: 24px, key: "matrix-surface", skin: MatrixSurfaceSkin) {{
+        Specimen()
     }}
 }}
 "#
@@ -1587,57 +1386,39 @@ fn run_expanded_case(
     }
     let official_source = fixture_source(&imports, official.specimen);
     let minimal_source = fixture_source("", minimal);
-    let mut provider = fret_ui_assets::BuiltinAssetProvider::new();
-    let assets: Vec<_> = std::iter::once(official.component)
-        .chain(official.theme)
-        .chain(official.imports.iter().copied())
-        .chain(official.extra_import.map(|(uri, _)| uri))
-        .map(|uri| {
-            let AssetStatus::Ready {
-                bytes: AssetBytes::Static(bytes),
-                ..
-            } = provider.fetch(uri)
-            else {
-                panic!("missing official fixture asset {uri}");
-            };
-            let source = std::str::from_utf8(bytes).expect("embedded Fret source is UTF-8");
-            // The editor fixtures exercise input while the caret stays steady at rest.
-            let source = match official.parked_editor.filter(|_| uri == official.component) {
-                Some(key) => {
-                    let attribute = format!("key: \"{key}\"");
-                    assert_eq!(source.matches(&attribute).count(), 1);
-                    Cow::Owned(source.replace(
-                        &attribute,
-                        &format!("{attribute}\n                caret-blink-ms: 0"),
-                    ))
-                }
-                None => Cow::Borrowed(source),
-            };
-            (uri, source)
-        })
-        .collect();
     let locators: Vec<_> = std::iter::once(SURFACE_LOCATOR)
         .chain(locators.iter().copied())
         .collect();
-    let official_files: Vec<_> = [(SURFACE, official_source.as_str()), (REVISION, ORIGINAL)]
-        .into_iter()
-        .chain(assets.iter().map(|(uri, source)| (*uri, source.as_ref())))
-        .collect();
-    let minimal_files = [(SURFACE, minimal_source.as_str()), (REVISION, ORIGINAL)];
-    let libraries = [
-        "@fret-ui/app",
-        "@fret-ui/icons",
-        "@fret-ui/studio",
-        "@fret-ui/game",
-        "@fret-ui/hud",
+    let mut official_files = vec![
+        ("fret.toml", APP_MANIFEST),
+        (SURFACE, official_source.as_str()),
+        (REVISION, ORIGINAL),
     ];
+    let (uri, parked_source);
+    if let Some(editor_head) = official.parked_editor {
+        let (package, file) = official
+            .component
+            .rsplit_once("/components/")
+            .unwrap_or_else(|| official.component.rsplit_once('/').unwrap());
+        let module = if official.component.contains("/components/") {
+            format!("components/{file}")
+        } else {
+            file.to_owned()
+        };
+        uri = format!("{package}/src/{module}");
+        let source = crate::package_fixtures::source(&uri);
+        assert_eq!(source.matches(editor_head).count(), 1);
+        parked_source = source.replace(editor_head, &format!("{editor_head} caret_blink_ms: 0,"));
+        official_files.push((uri.as_str(), parked_source.as_str()));
+    }
+    let minimal_files = [(SURFACE, minimal_source.as_str()), (REVISION, ORIGINAL)];
     let fixtures = [
         SkinFixture::new(
             SkinVariant::Official,
             SURFACE,
             "Main",
             SIZE,
-            MemoryFixtureAssets::new(&official_files).with_libraries(&libraries),
+            MemoryFixtureAssets::new(&official_files).with_packages(packages()),
             &locators,
         ),
         SkinFixture::new(
@@ -1715,21 +1496,19 @@ fn run_slider_matrix(modalities: &[Modality]) {
     run_expanded_case(
         "Slider",
         OfficialSkin::app(
-            "@fret-ui/app/components/slider.fret",
-            &[FIELD],
+            "@fret_ui/app/components/slider.fret",
             r#"
-        state level: Value = 40
-        official::Slider(value <=> level, label: "Brightness", step: 5) { root { width: 240px } }
-    "#,
+state level: Number = 40
+official::Slider(value <=> level, label: "Brightness", step: 5, w: 240px)
+"#,
         ),
         r#"
-        slider {
-            width: 200px; default-value: 40; min: 0; max: 100; step: 5
-            box @part(track) { width: 200px; height: 24px
-                box @part(thumb) { width: 20px; height: 24px; aria-label: "Brightness" }
-            }
-        }
-    "#,
+slider(w: 200px, value: 40, min: 0, max: 100, step: 5) {
+    frame(w: 200px, h: 24px) as part track {
+        frame(w: 20px, h: 24px, a11y_label: "Brightness") as part thumb
+    }
+}
+"#,
         &[("range.handle", first_part("slider", "thumb"))],
         expanded_axes(modalities),
         app::run_slider_contract,
@@ -1741,27 +1520,33 @@ fn split_pane_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "SplitPane",
         OfficialSkin {
-            component: "@fret-ui/studio/components/split_panel.fret",
+            component: "@fret_ui/studio/components/split_panel.fret",
             theme: Some(STUDIO_THEME),
-            imports: &[],
+
             specimen: r#"
-            official::SplitPanel(min_first: 40, min_second: 40) {
-                root { width: 288px; height: 120px }
-                slot first { text("Outline") }
-                slot second { text("Inspector") }
-            }
-        "#,
+official::SplitPanel(min_first: 40, min_second: 40, w: 288px, h: 120px) {
+    fill first {
+        text("Outline")
+    }
+    fill second {
+        text("Inspector")
+    }
+}
+"#,
             parked_editor: None,
             extra_import: None,
         },
         r#"
-        split_pane {
-            width: 280px; height: 120px; min-first: 40; min-second: 40
-            col @part(first) { role: "group"; aria-label: "Outline"; text("Outline") }
-            box @part(handle) { width: 12px; height: 120px; aria-label: "Resize outline" }
-            col @part(second) { text("Inspector") }
-        }
-    "#,
+split_pane(w: 280px, h: 120px, min_first: 40, min_second: 40) {
+    col(role: .group, a11y_label: "Outline") as part first {
+        text("Outline")
+    }
+    frame(w: 12px, h: 120px, a11y_label: "Resize outline") as part handle
+    col() as part second {
+        text("Inspector")
+    }
+}
+"#,
         &[
             ("range.handle", part("split_pane", "handle")),
             ("range.first", part("split_pane", "first")),
@@ -1776,27 +1561,27 @@ fn scroll_area_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "ScrollArea",
         OfficialSkin::app(
-            "@fret-ui/app/components/scroll_area.fret",
-            &[],
+            "@fret_ui/app/components/scroll_area.fret",
             r#"
-        official::ScrollArea(visibility: "always") {
-            root { width: 220px; height: 120px }
-            box { height: 420px; flex-shrink: 0; text("Scrollable log") }
-        }
-    "#,
+official::ScrollArea(visibility: "always", w: 220px, h: 120px) {
+    frame(h: 420px) {
+        text("Scrollable log")
+    }
+}
+"#,
         ),
         r#"
-        scroll_area {
-            width: 210px; height: 116px; visibility: "always"
-            scroll_view @part(viewport) {
-                width: 100%; height: 100%; scroll-axis: "vertical"; focusable: false
-                box { height: 420px; flex-shrink: 0; text("Scrollable log") }
-            }
-            box @part(vertical-track) { width: 12px; height: 100%
-                box @part(vertical-thumb) { width: 12px; aria-label: "Scroll log" }
-            }
+scroll_area(w: 210px, h: 116px, visibility: "always") {
+    scroll_view(w: 100%, h: 100%, axis: .y, focusable: false) as part viewport {
+        frame(h: 420px) {
+            text("Scrollable log")
         }
-    "#,
+    }
+    frame(w: 12px, h: 100%) as part vertical_track {
+        frame(w: 12px, a11y_label: "Scroll log") as part vertical_thumb
+    }
+}
+"#,
         &[
             ("range.handle", part("scroll_area", "vertical-thumb")),
             ("range.viewport", part("scroll_area", "viewport")),
@@ -1811,90 +1596,84 @@ const fn filter_locators(tag: &'static str) -> [(&'static str, Locator<'static>)
         ("filter.trigger", part(tag, "trigger")),
         ("filter.panel", part(tag, "content")),
         ("filter.editor", part(tag, "input")),
-        ("filter.hidden", item(tag, "option", "apple")),
-        ("filter.match", item(tag, "option", "pear")),
+        ("filter.hidden", item(tag, "option", "\0u1")),
+        ("filter.match", item(tag, "option", "\0u2")),
     ]
 }
 
 #[test]
 fn combobox_contract_on_official_and_minimal_skins() {
-    run_expanded_case("Combobox", OfficialSkin::app("@fret-ui/app/components/combobox.fret", &[FIELD, OVERLAY_MOTION, ICONS, "@fret-ui/app/components/select.fret"], r#"
-        state fruit: RowKey? = null
-        official::Combobox(value <=> fruit, items: [{ id: "apple", label: "Apple" }, { id: "pear", label: "Pear" }]) {
-            root { width: 240px }
-        }
-    "#).park_editor("combobox_search"), r#"
-        combobox {
-            box @part(trigger) { width: 180px; height: 34px; aria-label: "Choose fruit" }
-            col @part(content) { width: 180px
-                text_input @part(input) { height: 32px; aria-label: "Filter fruit"; caret-blink-ms: 0 }
-                text("Apple") @part(option) { item-key: "apple"; height: 32px }
-                text("Pear") @part(option) { item-key: "pear"; height: 32px }
-            }
-        }
-    "#, &filter_locators("combobox"), expanded_axes(STANDARD_INPUTS), app::run_combobox_contract);
+    run_expanded_case("Combobox", OfficialSkin::app("@fret_ui/app/components/combobox.fret", r#"
+state fruit: RowKey? = null
+official::Combobox(value <=> fruit, w: 240px, items: [{ id: 1u64, label: "Apple" }, { id: 2u64, label: "Pear" }])
+"#).park_editor("text_input(\n                w: 100%,\n                skin: FieldSkin,"), r#"
+combobox() {
+    frame(w: 180px, h: 34px, a11y_label: "Choose fruit") as part trigger
+    col(w: 180px) as part content {
+        text_input(h: 32px, a11y_label: "Filter fruit", caret_blink_ms: 0) as part input
+        text("Apple", item_key: 1u64, h: 32px) as part option
+        text("Pear", item_key: 2u64, h: 32px) as part option
+    }
+}
+"#, &filter_locators("combobox"), expanded_axes(STANDARD_INPUTS), app::run_combobox_contract);
 }
 
 #[test]
 fn command_palette_contract_on_official_and_minimal_skins() {
-    run_expanded_case("CommandPalette", OfficialSkin::app("@fret-ui/app/components/command_palette.fret", &[BUTTON, PROGRESS, FIELD, OVERLAY_MOTION, ICONS], r#"
-        state open: Bool = false
-        official::CommandPalette(open <=> open, items: [{ id: "apple", label: "Apple" }, { id: "pear", label: "Pear" }]) {
+    run_expanded_case("CommandPalette", OfficialSkin::app("@fret_ui/app/components/command_palette.fret", r#"
+state open: Bool = false
+official::CommandPalette(open <=> open, items: [{ id: 1u64, label: "Apple" }, { id: 2u64, label: "Pear" }]) {
             on select(id) => { set open = false; emit selected(id) }
         }
-    "#).park_editor("command_palette_search"), r#"
-        state open: Bool = false
-        command_palette {
-            open <=> open
-            authored-results: true
-            button @part(trigger) { width: 140px; height: 34px; label: "Commands" }
-            col @part(content) { width: 220px; aria-label: "Commands"
-                text_input @part(input) { height: 32px; aria-label: "Filter commands"; caret-blink-ms: 0 }
-                col @part(results) {
-                    button @part(option) { item-key: "apple"; label: "Apple"; height: 32px }
-                    button @part(option) { item-key: "pear"; label: "Pear"; height: 32px
-                        on click => { set open = false; emit selected("pear") }
+"#).park_editor("key: \"command_palette_search\","), r#"
+state open: Bool = false
+command_palette(open <=> open, authored_results: true) {
+            button(w: 140px, h: 34px, a11y_label: "Commands") as part trigger
+            col(w: 220px, a11y_label: "Commands") as part content {
+                text_input(h: 32px, a11y_label: "Filter commands", caret_blink_ms: 0) as part input
+                col() as part results {
+                    button(item_key: 1u64, a11y_label: "Apple", h: 32px) as part option
+                    button(item_key: 2u64, a11y_label: "Pear", h: 32px) as part option {
+                        on click => { set open = false; emit selected(2u64) }
                     }
                 }
             }
         }
-    "#, &filter_locators("command_palette"), expanded_axes(STANDARD_INPUTS), app::run_command_palette_contract);
+"#, &filter_locators("command_palette"), expanded_axes(STANDARD_INPUTS), app::run_command_palette_contract);
 }
 
 #[test]
 fn form_and_field_contract_on_official_and_minimal_skins() {
     let mut skin = OfficialSkin::app(
-        "@fret-ui/app/components/form.fret",
-        &[BUTTON, PROGRESS, ICONS],
+        "@fret_ui/app/components/form.fret",
         r#"
-        state name: String = ""
-        official::Form(label: "Registration", show_submit: true) {
+state name: String = ""
+official::Form(label: "Registration", show_submit: true) {
             on submit => emit submitted()
             fields::Field(label: "Name", required: true, required_message: "Enter your name") {
-                slot default(label_ref) {
-                    text_input { key: "name"; height: 32px; labelled-by: label_ref; value <=> name using change; caret-blink-ms: 0 }
+                fill(label_ref, description_ref, invalid) {
+                    text_input(key: "name", h: 32px, labelled_by: label_ref, described_by: description_ref, value <=> name using .change, caret_blink_ms: 0)
                 }
             }
         }
-    "#,
+"#,
     );
     skin.extra_import = Some((FIELD, "fields"));
     run_expanded_case(
         "Form/Field",
         skin,
         r#"
-        state name: String = ""
-        form {
-            aria-label: "Registration"; flex-direction: "column"
+state name: String = ""
+form(a11y_label: "Registration") {
             on submit => emit submitted()
-            field { required: true; required-message: "Enter your name"; flex-direction: "column"
-                text("Name") @part(label)
-                text_input @part(input) { key: "name"; width: 164px; height: 32px; value <=> name using change; caret-blink-ms: 0 }
-                text("") @part(error)
+            field(required: true, required_message: "Enter your name") {
+                text("Name") as part label
+                text_input(key: "name", w: 164px, h: 32px, value <=> name using .change, caret_blink_ms: 0) as part input
+                text("") as part error
             }
-            button @part(trigger) { label: "Submit"; width: 120px; height: 32px }
+            button(a11y_label: "Submit", w: 120px, h: 32px) as part trigger
         }
-    "#,
+"#,
         &[
             ("form.root", Locator::Control("form")),
             ("form.editor", Locator::Key("name")),
@@ -1910,42 +1689,41 @@ fn accordion_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "Accordion",
         OfficialSkin::app(
-            "@fret-ui/app/components/accordion.fret",
-            &[ICONS],
+            "@fret_ui/app/components/accordion.fret",
             r#"
-        state expanded: Value = false
-        official::Accordion(expanded: expanded, items: [
-            { id: "overview", label: "Overview", content: "Project details" },
-            { id: "notes", label: "Notes", content: "Project notes" },
-        ]) {
-            root { width: 260px }
-            on toggle(next) => set expanded = next ?? false
-        }
-    "#,
+state expanded: RowKey? = null
+official::Accordion(expanded <=> expanded, w: 260px, items: [
+    { id: 1u64, label: "Overview", content: "Project details" },
+    { id: 2u64, label: "Notes", content: "Project notes" },
+])
+"#,
         ),
         r#"
-        accordion {
-            width: 220px; flex-direction: "column"
-            box @part(heading) {
-                box @part(trigger) { item-key: "overview"; aria-label: "Overview"; width: 220px; height: 32px }
-            }
-            col @part(content) { item-key: "overview"; text("Project details") }
-            box @part(heading) {
-                box @part(trigger) { item-key: "notes"; aria-label: "Notes"; width: 220px; height: 32px }
-            }
-            col @part(content) { item-key: "notes"; text("Project notes") }
-        }
-    "#,
+accordion(w: 220px) {
+    frame() as part heading {
+        frame(item_key: 1u64, a11y_label: "Overview", w: 220px, h: 32px) as part trigger
+    }
+    col(item_key: 1u64) as part content {
+        text("Project details")
+    }
+    frame() as part heading {
+        frame(item_key: 2u64, a11y_label: "Notes", w: 220px, h: 32px) as part trigger
+    }
+    col(item_key: 2u64) as part content {
+        text("Project notes")
+    }
+}
+"#,
         &[
-            ("accordion.first", item("accordion", "trigger", "overview")),
-            ("accordion.second", item("accordion", "trigger", "notes")),
+            ("accordion.first", item("accordion", "trigger", "\0u1")),
+            ("accordion.second", item("accordion", "trigger", "\0u2")),
             (
                 "accordion.panel_first",
-                item("accordion", "content", "overview"),
+                item("accordion", "content", "\0u1"),
             ),
             (
                 "accordion.panel_second",
-                item("accordion", "content", "notes"),
+                item("accordion", "content", "\0u2"),
             ),
         ],
         expanded_axes(STANDARD_INPUTS),
@@ -1958,27 +1736,25 @@ fn pin_input_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "PinInput",
         OfficialSkin::app(
-            "@fret-ui/app/components/pin_input.fret",
-            &[FIELD],
+            "@fret_ui/app/components/pin_input.fret",
             r#"
-        state code: String = ""
-        official::PinInput(value <=> code, length: 4) { on complete(next) => emit complete(next) }
-    "#,
+state code: String = ""
+official::PinInput(value <=> code, length: 4) { on complete(next) => emit complete(next) }
+"#,
         )
-        .park_editor("pin_editor"),
+        .park_editor("text_input &pin_editor("),
         r#"
-        pin_input {
-            length: 4; pattern: "numeric"; flex-direction: "column"
-            on complete(next) => emit complete(next)
-            text_input @part(input) { aria-label: "PIN"; width: 144px; height: 32px; caret-blink-ms: 0 }
-            row { gap: 4px
-                text("") @part(slot) { width: 24px; height: 24px }
-                text("") @part(slot) { width: 24px; height: 24px }
-                text("") @part(slot) { width: 24px; height: 24px }
-                text("") @part(slot) { width: 24px; height: 24px }
-            }
-        }
-    "#,
+pin_input(length: 4, pattern: "numeric") {
+    on complete(next) => emit complete(next)
+    text_input(a11y_label: "PIN", w: 144px, h: 32px, caret_blink_ms: 0) as part input
+    row(gap: 4px) {
+        text("", w: 24px, h: 24px) as part slot
+        text("", w: 24px, h: 24px) as part slot
+        text("", w: 24px, h: 24px) as part slot
+        text("", w: 24px, h: 24px) as part slot
+    }
+}
+"#,
         &[("pin.editor", part("pin_input", "input"))],
         expanded_axes(STANDARD_INPUTS),
         app::run_pin_input_contract,
@@ -1992,18 +1768,20 @@ fn hold_button_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "HoldButton",
         OfficialSkin::app(
-            BUTTON,
-            &[PROGRESS, ICONS],
+            "@fret_ui/app/components/button.fret",
             r#"
-        official::Button(label: "Confirm", hold_ms: 64) { on activate => emit held() }
-    "#,
+official::Button(label: "Confirm", hold_ms: 64) {
+    on activate => emit held()
+}
+"#,
         ),
         r#"
-        hold_button {
-            hold-ms: 64
-            box @part(trigger) { key: "hold_button"; width: 108px; height: 42px; aria-label: "Confirm"; on press => emit held() }
-        }
-    "#,
+hold_button(hold_ms: 64) {
+    frame(key: "hold_button", w: 108px, h: 42px, a11y_label: "Confirm") as part trigger {
+        on press => emit held()
+    }
+}
+"#,
         &[("hold.trigger", Locator::Key("hold_button"))],
         config,
         app::run_hold_button_contract,
@@ -2015,34 +1793,33 @@ fn menubar_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "MenuBar",
         OfficialSkin {
-            component: "@fret-ui/studio/components/menu_bar.fret",
+            component: "@fret_ui/studio/components/menu_bar.fret",
             theme: Some(STUDIO_THEME),
-            imports: &[ICONS, "@fret-ui/studio/components/context_menu.fret"],
+
             specimen: r#"
-            official::MenuBar(menus: [{ id: "file", label: "File", items: [
-                { id: "apple", label: "Open" }, { id: "pear", label: "Save" },
+official::MenuBar(menus: [{ id: 3u64, label: "File", items: [
+                { id: 1u64, label: "Open" }, { id: 2u64, label: "Save" },
             ] }])
-        "#,
+"#,
             parked_editor: None,
             extra_import: None,
         },
         r#"
-        menu_bar {
-            aria-label: "Main menu"
-            menu @part(entry) {
-                box @part(trigger) { aria-label: "File"; width: 100px; height: 36px }
-                col @part(content) { width: 144px
-                    menu_item @part(entry) { item-key: "apple"; aria-label: "Open"; height: 30px }
-                    menu_item @part(entry) { item-key: "pear"; aria-label: "Save"; height: 30px }
-                }
-            }
+menu_bar(a11y_label: "Main menu") {
+    menu() as part entry {
+        frame(a11y_label: "File", w: 100px, h: 36px) as part trigger
+        col(w: 144px) as part content {
+            menu_item(item_key: 1u64, a11y_label: "Open", h: 30px) as part entry
+            menu_item(item_key: 2u64, a11y_label: "Save", h: 30px) as part entry
         }
-    "#,
+    }
+}
+"#,
         &[
             ("menu.bar", Locator::Control("menu_bar")),
             ("menu.trigger", part("menu", "trigger")),
             ("menu.panel", part("menu", "content")),
-            ("menu.second", item("menu", "entry", "pear")),
+            ("menu.second", item("menu", "entry", "\0u2")),
         ],
         expanded_axes(STANDARD_INPUTS),
         app::run_menu_bar_contract,
@@ -2054,28 +1831,27 @@ fn context_menu_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "ContextMenu",
         OfficialSkin::app(
-            "@fret-ui/app/components/menu.fret",
-            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            "@fret_ui/app/components/menu.fret",
             r#"
-        official::ContextMenu(items: [{ id: "pear", label: "Rename" }]) {
-            on select(id) => emit selected(id)
-        }
-    "#,
+official::ContextMenu(items: [{ id: 2u64, label: "Rename" }]) {
+    on select(id) => emit selected(id)
+}
+"#,
         ),
         r#"
-        context_menu {
-            button @part(trigger) { label: "Actions"; width: 112px; height: 34px }
-            col @part(content) { width: 132px
-                menu_item @part(entry) { item-key: "pear"; aria-label: "Rename"; height: 34px
-                    on select => emit selected("pear")
-                }
-            }
+context_menu() {
+    button(a11y_label: "Actions", w: 112px, h: 34px) as part trigger
+    col(w: 132px) as part content {
+        menu_item(item_key: 2u64, a11y_label: "Rename", h: 34px) as part entry {
+            on select => emit selected(2u64)
         }
-    "#,
+    }
+}
+"#,
         &[
             ("menu.trigger", part("context_menu", "trigger")),
             ("menu.panel", part("context_menu", "content")),
-            ("menu.second", item("context_menu", "entry", "pear")),
+            ("menu.second", item("context_menu", "entry", "\0u2")),
         ],
         expanded_axes(STANDARD_INPUTS),
         app::run_context_menu_contract,
@@ -2087,23 +1863,22 @@ fn drawer_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "Drawer",
         OfficialSkin::app(
-            "@fret-ui/app/components/edge_overlays.fret",
-            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            "@fret_ui/app/components/edge_overlays.fret",
             r#"
-        state open: Bool = false
-        official::Drawer(open <=> open) { text("Project details") }
-    "#,
+state open: Bool = false
+official::Drawer(open <=> open) { text("Project details") }
+"#,
         ),
         r#"
-        drawer {
-            box @part(trigger) { aria-label: "Details"; width: 120px; height: 36px }
-            col @part(content) { width: 224px; height: 132px; aria-label: "Details"
-                box @part(handle) { height: 16px }
-                text("Project details")
-                box @part(close) { aria-label: "Close"; width: 100px; height: 36px }
-            }
-        }
-    "#,
+drawer() {
+    frame(a11y_label: "Details", w: 120px, h: 36px) as part trigger
+    col(w: 224px, h: 132px, a11y_label: "Details") as part content {
+        frame(h: 16px) as part handle
+        text("Project details")
+        frame(a11y_label: "Close", w: 100px, h: 36px) as part close
+    }
+}
+"#,
         &[
             ("dialog.trigger", part("drawer", "trigger")),
             ("dialog.panel", part("drawer", "content")),
@@ -2119,24 +1894,23 @@ fn popover_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "Popover",
         OfficialSkin::app(
-            "@fret-ui/app/components/popover.fret",
-            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            "@fret_ui/app/components/popover.fret",
             r#"
-        state open: Bool = false
-        official::Popover(open <=> open) {
-            slot footer { button @part(close) { label: "Close"; width: 100px; height: 34px } }
+state open: Bool = false
+official::Popover(open <=> open) {
+            fill footer { button(a11y_label: "Close", w: 100px, h: 34px) as part close }
         }
-    "#,
+"#,
         ),
         r#"
-        popover {
-            box @part(trigger) { aria-label: "Details"; width: 116px; height: 34px }
-            col @part(content) { width: 180px; aria-label: "Project details"
-                text("Project details")
-                box @part(close) { aria-label: "Close"; width: 100px; height: 34px }
-            }
-        }
-    "#,
+popover() {
+    frame(a11y_label: "Details", w: 116px, h: 34px) as part trigger
+    col(w: 180px, a11y_label: "Project details") as part content {
+        text("Project details")
+        frame(a11y_label: "Close", w: 100px, h: 34px) as part close
+    }
+}
+"#,
         &[
             ("overlay.trigger", part("popover", "trigger")),
             ("overlay.panel", part("popover", "content")),
@@ -2160,24 +1934,25 @@ fn hover_card_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "HoverCard",
         OfficialSkin::app(
-            "@fret-ui/app/components/tooltip.fret",
-            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            "@fret_ui/app/components/tooltip.fret",
             r#"
-        col { gap: 8px; align-items: "start"
-            official::HoverCard(title: "Project information", delay: 24ms)
-            button { key: "other"; label: "Other"; width: 80px; height: 34px }
-        }
-    "#,
+col(gap: 8px, align_x: .start) {
+    official::HoverCard(title: "Project information", delay: 24ms)
+    button(key: "other", a11y_label: "Other", w: 80px, h: 34px)
+}
+"#,
         ),
         r#"
-        col { gap: 8px; align-items: "start"
-            hover_card { delay: 24ms
-                box @part(trigger) { aria-label: "Preview"; width: 120px; height: 34px }
-                col @part(content) { width: 180px; aria-label: "Project information"; text("Project information") }
-            }
-            button { key: "other"; label: "Other"; width: 80px; height: 34px }
+col(gap: 8px, align_x: .start) {
+    hover_card(delay: 24ms) {
+        frame(a11y_label: "Preview", w: 120px, h: 34px) as part trigger
+        col(w: 180px, a11y_label: "Project information") as part content {
+            text("Project information")
         }
-    "#,
+    }
+    button(key: "other", a11y_label: "Other", w: 80px, h: 34px)
+}
+"#,
         &hover_locators("hover_card"),
         expanded_axes(HOVER_INPUTS),
         app::run_hover_card_contract,
@@ -2189,24 +1964,23 @@ fn tooltip_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "Tooltip",
         OfficialSkin::app(
-            "@fret-ui/app/components/tooltip.fret",
-            &[BUTTON, PROGRESS, OVERLAY_MOTION, ICONS],
+            "@fret_ui/app/components/tooltip.fret",
             r#"
-        col { gap: 8px; align-items: "start"
-            official::Tooltip(message: "Project help", delay: 24ms)
-            button { key: "other"; label: "Other"; width: 80px; height: 34px }
-        }
-    "#,
+col(gap: 8px, align_x: .start) {
+    official::Tooltip(message: "Project help", delay: 24ms)
+    button(key: "other", a11y_label: "Other", w: 80px, h: 34px)
+}
+"#,
         ),
         r#"
-        col { gap: 8px; align-items: "start"
-            tooltip { delay: 24ms
-                button @part(trigger) { label: "Help"; width: 108px; height: 34px }
-                text("Project help") @part(content)
-            }
-            button { key: "other"; label: "Other"; width: 80px; height: 34px }
-        }
-    "#,
+col(gap: 8px, align_x: .start) {
+    tooltip(delay: 24ms) {
+        button(a11y_label: "Help", w: 108px, h: 34px) as part trigger
+        text("Project help") as part content
+    }
+    button(key: "other", a11y_label: "Other", w: 80px, h: 34px)
+}
+"#,
         &hover_locators("tooltip"),
         expanded_axes(HOVER_INPUTS),
         app::run_tooltip_contract,
@@ -2218,26 +1992,17 @@ fn toast_viewport_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "ToastViewport",
         OfficialSkin::app(
-            "@fret-ui/app/components/toast.fret",
-            &[
-                BUTTON,
-                PROGRESS,
-                OVERLAY_MOTION,
-                ICONS,
-                "@fret-ui/app/components/badge.fret",
-                "@fret-ui/app/components/kbd.fret",
-            ],
+            "@fret_ui/app/components/toast.fret",
             "official::ToastViewport",
         ),
         r#"
-        toast_viewport {
-            width: 240px; visible-count: 1; pointer-filter: "ignore-self"
-            row @part(item) { height: 44px; gap: 8px
-                text("") @part(message)
-                button @part(toast-dismiss) { label: "Dismiss"; width: 96px; height: 36px }
-            }
-        }
-    "#,
+toast_viewport(w: 240px, visible_count: 1, hit: .ignore_self) {
+    row(h: 44px, gap: 8px) as part item {
+        text("") as part message
+        button(a11y_label: "Dismiss", w: 96px, h: 36px) as part toast_dismiss
+    }
+}
+"#,
         &[
             ("toast.root", Locator::Control("toast_viewport")),
             ("toast.item", first_part("toast_viewport", "item")),
@@ -2256,30 +2021,24 @@ fn radial_menu_contract_on_official_and_minimal_skins() {
     run_expanded_case(
         "RadialMenu",
         OfficialSkin {
-            component: "@fret-ui/hud/radial_wheel.fret",
+            component: "@fret_ui/hud_recipes/radial_wheel.fret",
             theme: None,
-            imports: &[
-                "@fret-ui/game/tokens.fret",
-                "@fret-ui/hud/cue_profiles.fret",
-            ],
+
             specimen: r#"
-            official::RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }], size: 200) {
-                on select(id) => emit selected(id)
-            }
-        "#,
+official::RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }], size: 200) {
+    on select(id) => emit radial_selected(id)
+}
+"#,
             parked_editor: None,
             extra_import: None,
         },
         r#"
-        radial_menu {
-            width: 190px; height: 190px; aria-label: "Action wheel"; deadzone: 20
-            pointer-filter: "stop"
-            value: null
-            on change(id) => { if (id != null) { emit selected(id ?? "") } }
-            text("East") @part(item) { item-key: "east"; pointer-filter: "ignore-tree"; position: "absolute"; inset-right: 8px; inset-top: 80px }
-            text("West") @part(item) { item-key: "west"; pointer-filter: "ignore-tree"; position: "absolute"; inset-left: 8px; inset-top: 80px }
-        }
-    "#,
+radial_menu(w: 190px, h: 190px, a11y_label: "Action wheel", deadzone: 20, hit: .stop, value: null) {
+    on change(id) => { if (id != null) { emit radial_selected(id ?? "") } }
+    text("East", item_key: "east", hit: .ignore_tree, offset_x: 8px, offset_y: 80px, anchor: .top_end) as part item
+    text("West", item_key: "west", hit: .ignore_tree, offset_x: 8px, offset_y: 80px, anchor: .top_start) as part item
+}
+"#,
         &[
             ("radial.root", Locator::Control("radial_menu")),
             ("radial.east", item("radial_menu", "item", "east")),

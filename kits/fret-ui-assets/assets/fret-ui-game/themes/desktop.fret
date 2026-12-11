@@ -1,5 +1,0 @@
-@fret(1)
-
-@tokens {
-    export view.scale: Number = 1.0
-}

@@ -102,30 +102,48 @@ impl OpenRequest {
 }
 
 const OVERLAY: &str = r##"@fret(1)
+
 extern shown: Bool
+
 extern with_opener: Bool
+
 extern with_description: Bool
+
 extern hide_description: Bool
-style (.panel) { opacity: 1; @transition(opacity, 200ms, "linear") }
-style (.panel:ending) { opacity: 0 }
-style (.panel) { border-color: $(env.high-contrast) == true ? #000000 : #888888; border-width: 1px }
-template Scene {
-    col { width: 100%; height: 100%; padding: 12px
-        button { key: "peer"; value: "Background"; width: 120px; height: 30px }
-        dialog {
-            key: "control"; open <=> shown
+
+skin PanelSkin {
+    opacity: 1.0
+    @transition(prop: .opacity, duration: 200ms, curve: .linear)
+    border_width: 1px
+}
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 12px) {
+        button(key: "peer", a11y_label: "Background", w: 120px, h: 30px)
+        dialog(key: "control", open <=> shown) {
             if (with_opener) {
-                button @part(trigger) { key: "opener"; value: "Open"; width: 100px; height: 30px }
+                button(key: "opener", a11y_label: "Open", w: 100px, h: 30px) as part trigger
             }
-            col @part(content) { key: "panel"; class: "panel"
-                aria-label: "Settings"; described-by: "#description #absent #fallback #description"
-                width: 240px; height: 154px; padding: 12px
+            col(
+                key: "panel",
+                a11y_label: "Settings",
+                described_by: "#description #absent #fallback #description",
+                w: 240px,
+                h: 154px,
+                pad: 12px,
+                border_color: $env.prefers_high_contrast ? #000000 : #888888,
+                skin: PanelSkin,
+            ) as part content {
                 if (with_description) {
-                    text &description { key: "description"; value: "Adjust the preferences"; aria-hidden: hide_description }
+                    text &description(
+                        "Adjust the preferences",
+                        key: "description",
+                        aria_hidden: hide_description,
+                    )
                 }
-                text &fallback { key: "fallback"; value: "Window settings" }
-                button { key: "first"; value: "Apply"; height: 32px; autofocus: true }
-                button @part(close) { key: "close"; value: "Close"; height: 32px }
+                text &fallback("Window settings", key: "fallback")
+                button(key: "first", a11y_label: "Apply", h: 32px, autofocus: true)
+                button(key: "close", a11y_label: "Close", h: 32px) as part close
             }
         }
     }
@@ -216,9 +234,9 @@ fn published(frame: &TreeUpdate, id: Option<AccessId>) -> Option<&Node> {
 #[test]
 fn dialog_receipts_survive_focus_data_and_preferences_then_reopen_during_exit() {
     let local = OVERLAY.replace(
-        "        dialog {",
-        "        box &pane @portal-host(space: local, clip: panel, modal: local) { width: 100%; height: 280px\n        box @portal(to: &pane) { dialog {",
-    ).replace("    }\n}\n", "        } }\n    }\n}\n");
+        "        dialog(key: \"control\", open <=> shown) {",
+        "        frame &pane(w: 100%, h: 280px) @portal_host(space: .local, clip: .surface, modal: .surface) {\n        dialog(key: \"control\", open <=> shown) @portal(to: &pane) {",
+    ).replace("    }\n}\n", "        }\n    }\n}\n");
     let mut ui = mount(&local, overlay_store());
     let root = ui.root();
     let shown = ui.store.path("shown");
@@ -339,9 +357,9 @@ fn dialog_receipts_survive_focus_data_and_preferences_then_reopen_during_exit() 
 fn dialog_and_popover_publish_only_live_description_targets_after_opener_removal() {
     for tag in ["dialog", "popover"] {
         let source = if tag == "popover" {
-            OVERLAY.replace("        dialog {", "        popover {").replace(
-                "            col @part(content)",
-                "            else { button @part(trigger) { key: \"replacement\"; value: \"New opener\"; width: 100px; height: 30px } }\n            col @part(content)",
+            OVERLAY.replace("        dialog(", "        popover(").replace(
+                "            }\n            col(",
+                "            } else {\n                button(key: \"replacement\", a11y_label: \"New opener\", w: 100px, h: 30px) as part trigger\n            }\n            col(",
             )
         } else {
             OVERLAY.to_owned()
@@ -419,16 +437,17 @@ fn drawer_cancel_and_veto_rebound_before_keyboard_resize_and_tail_scroll() {
     assert!(store.set(shown, true.into()));
     let mut ui = mount(
         r#"@fret(1)
+
 extern shown: Bool
-template Scene {
-    col { width: 100%; height: 100%
-        drawer { key: "control"; open <=> shown; side: "bottom"; swipe: true
-            col @part(content) { key: "panel"; width: 240px; height: 220px; max-height: 100vh
-                aria-label: "Filters"
-                box @part(handle) { key: "grip"; height: 28px; flex-shrink: 0 }
-                scroll_view { key: "scroll"; scroll-axis: "vertical"; scroll-mode: "auto"; height: 100%; min-height: 0px; flex-direction: "column"
+
+export component Scene() {
+    col(w: 100%, h: 100%) {
+        drawer(key: "control", open <=> shown, side: .bottom, swipe: true) {
+            col(key: "panel", w: 240px, a11y_label: "Filters", h: clamp(0px, 220px, 100vh)) as part content {
+                frame(key: "grip", h: 28px) as part handle
+        scroll_view(key: "scroll", axis: .y, w: 100%, h: clamp(0px, 100%, .unbounded)) {
                     for i in ([0, 1, 2, 3, 4, 5, 6, 7]) key (i) {
-                        button { key: f"item-{i}"; value: f"Filter {i}"; height: 40px; flex-shrink: 0 }
+                        button(key: f"item-{i}", a11y_label: f"Filter {i}", h: 40px)
                     }
                 }
             }
