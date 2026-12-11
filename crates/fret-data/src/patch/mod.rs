@@ -20,7 +20,7 @@ mod reconcile;
 mod row_pool;
 mod semantics;
 mod style;
-pub(crate) use style::valid_filter;
+pub(crate) use style::{text_effect::parse_str as parse_text_effect, valid_filter};
 #[cfg(test)]
 pub(crate) mod test_support;
 mod text_config;

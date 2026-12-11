@@ -287,8 +287,22 @@ impl MountedBundle {
     ) -> Result<(), BundleError> {
         for site_pos in 0..self.portal_sites.len() {
             let index = self.portal_sites[site_pos];
+            // Controller-managed overlay parts with a presence property (e.g. Dialog,
+            // AlertDialog, Popover, Tooltip, Select, Combobox, Menu) own their own
+            // open/close/park lifecycle in BaseRuntime.
+            if self
+                .layer_part_owner(index)
+                .and_then(|owner| self.presence_property(owner))
+                .is_some()
+            {
+                continue;
+            }
             let node_id = self.nodes[index].node;
-            let visible = self.nodes[index].visible;
+            let authored_open = self
+                .directive_property(&self.nodes[index], "open")
+                .and_then(|prop| self.evaluate_directive(prop, index, tree, store, |v| v.as_bool()))
+                .unwrap_or(true);
+            let visible = self.nodes[index].visible && authored_open;
             let exiting = self.nodes[index].exiting;
             let open = tree.layer_surface(node_id).is_some();
             if !visible {
@@ -380,7 +394,18 @@ impl MountedBundle {
             });
             let explicit_layer = self
                 .directive(node, index, "@portal:layer", tree, store)
+                .or_else(|| self.directive(node, index, "layer", tree, store))
                 .map(|(_, hash)| hash);
+            let dismiss_on_escape =
+                self.directive_property(node, "dismiss_on_escape")
+                    .and_then(|prop| {
+                        self.evaluate_directive(prop, index, tree, store, |v| v.as_bool())
+                    });
+            let dismiss_on_backdrop = self
+                .directive_property(node, "dismiss_on_backdrop")
+                .and_then(|prop| {
+                    self.evaluate_directive(prop, index, tree, store, |v| v.as_bool())
+                });
             let instance = &self.instances[node.instance];
             let owner = &self.rom.owners[&instance.owner];
             let is_modal = explicit_layer == selector("modal")
@@ -393,9 +418,10 @@ impl MountedBundle {
                                 Some("headless::AlertDialog" | "headless::Dialog")
                             )
                     }));
-            let layer = if is_modal {
+            let mut layer = if is_modal {
                 Layer::new(node_id, LayerKind::Modal).with(|layer| {
-                    layer.dismiss_on_escape = true;
+                    layer.dismiss_on_escape = dismiss_on_escape.unwrap_or(true);
+                    layer.dismiss_on_backdrop = dismiss_on_backdrop.unwrap_or(false);
                     layer.initial_focus = self.nodes.iter().find_map(|part| {
                         (part.instance == node.instance
                             && part.visible
@@ -407,9 +433,23 @@ impl MountedBundle {
                 })
             } else if explicit_layer == selector("popover") {
                 Layer::new(node_id, LayerKind::Popover)
+            } else if explicit_layer == selector("tooltip") {
+                Layer::new(node_id, LayerKind::Tooltip)
+            } else if explicit_layer == selector("hover_card") {
+                Layer::new(node_id, LayerKind::HoverCard)
+            } else if explicit_layer == selector("menu") {
+                Layer::new(node_id, LayerKind::Menu)
             } else {
                 Layer::new(node_id, LayerKind::Persistent)
             };
+            if !is_modal {
+                if let Some(escape) = dismiss_on_escape {
+                    layer.dismiss_on_escape = escape;
+                }
+                if let Some(backdrop) = dismiss_on_backdrop {
+                    layer.dismiss_on_backdrop = backdrop;
+                }
+            }
             if let Some(anchor) = anchor
                 && let Some(context) = tree.context_menu_command_context(surface, anchor.target)
             {

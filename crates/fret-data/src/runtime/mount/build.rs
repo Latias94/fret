@@ -1570,6 +1570,7 @@ impl Build<'_> {
             transform: false,
             gradient: false,
             material: false,
+            text_reveal_mask: 0,
             motion: None,
         });
         for part in parts {

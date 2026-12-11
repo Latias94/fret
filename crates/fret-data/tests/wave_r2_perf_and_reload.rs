@@ -830,6 +830,98 @@ export component Main() {
 }
 
 #[test]
+fn presentation_reload_stays_fast_when_solid_ink_pool_grows_shrinks_or_remaps() {
+    fn grid_bundle(first: &str, second: &str, rest: &str) -> FretBundle {
+        let mut source =
+            String::from("@fret(1)\nexport component Main() {\n    col(key: \"root\") {\n");
+        for i in 0..64 {
+            let color = match i {
+                0 => first,
+                1 => second,
+                _ => rest,
+            };
+            source.push_str(&format!(
+                "        frame(key: \"cell-{i}\", w: 8px, h: 8px, bg: {color})\n"
+            ));
+        }
+        source.push_str("    }\n}\n");
+        FretBundle::compile_single_module(&source).unwrap()
+    }
+
+    let base_hex = "#23324b";
+    let accent_hex = "#e77c95";
+    let alt_hex = "#3a6b8c";
+    let base_color = fret_render::Color::from_srgb8(0x23, 0x32, 0x4b, 0xff);
+    let accent_color = fret_render::Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff);
+    let alt_color = fret_render::Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff);
+
+    let b_uniform = grid_bundle(base_hex, base_hex, base_hex);
+    let b_first_accent = grid_bundle(accent_hex, base_hex, base_hex);
+    let b_two_accent = grid_bundle(accent_hex, accent_hex, base_hex);
+    let b_rest_alt = grid_bundle(accent_hex, accent_hex, alt_hex);
+
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = b_uniform
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let root = mount.root();
+    let cell0 = tree.find_by_key(root, "cell-0").unwrap();
+    let cell1 = tree.find_by_key(root, "cell-1").unwrap();
+    let cell2 = tree.find_by_key(root, "cell-2").unwrap();
+
+    // 1. Growing the deduplicated solid ink table (1 -> 2) shifts handles on 63 unchanged cells,
+    //    but only the 1 cell whose resolved RGBA actually changed should flush.
+    mount
+        .reload(&b_first_accent, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert_eq!(tree.find_by_key(root, "cell-0"), Some(cell0));
+    assert_eq!(tree.style(cell0).unwrap().background, accent_color);
+    assert_eq!(tree.style(cell1).unwrap().background, base_color);
+    assert_eq!(tree.style(cell2).unwrap().background, base_color);
+
+    // 2. Switching a second cell to an already-existing solid ink leaves InkAndGradient identical
+    //    while changing one TemplateRom handle — still flushes exactly 1 node.
+    mount
+        .reload(&b_two_accent, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert_eq!(tree.style(cell0).unwrap().background, accent_color);
+    assert_eq!(tree.style(cell1).unwrap().background, accent_color);
+    assert_eq!(tree.style(cell2).unwrap().background, base_color);
+
+    // 3. Editing the shared color in place after prior handle shifts must update all 62 cells.
+    mount
+        .reload(&b_rest_alt, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 62);
+    assert_eq!(tree.style(cell0).unwrap().background, accent_color);
+    assert_eq!(tree.style(cell1).unwrap().background, accent_color);
+    assert_eq!(tree.style(cell2).unwrap().background, alt_color);
+
+    // 4. Shrinking the solid ink table back to 1 entry must update all 64 cells cleanly and stay
+    //    on the fast path across repeated back-and-forth reloads.
+    mount
+        .reload(&b_uniform, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 64);
+    assert_eq!(tree.style(cell0).unwrap().background, base_color);
+    assert_eq!(tree.style(cell1).unwrap().background, base_color);
+    assert_eq!(tree.style(cell2).unwrap().background, base_color);
+
+    mount
+        .reload(&b_first_accent, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    mount
+        .reload(&b_uniform, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert_eq!(tree.style(cell0).unwrap().background, base_color);
+}
+
+#[test]
 fn package_blueprint_snapshots_retain_source_uris() {
     let blueprint = fret_data::UiBlueprint::from_package_files(
         "",

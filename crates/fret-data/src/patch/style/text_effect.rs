@@ -8,7 +8,11 @@ pub(super) fn parse(value: &UiValue) -> Option<Option<TextEffect>> {
     if *value == UiValue::Null {
         return Some(None);
     }
-    let source = value.as_str()?.trim();
+    parse_str(value.as_str()?)
+}
+
+pub(crate) fn parse_str(source: &str) -> Option<Option<TextEffect>> {
+    let source = source.trim();
     if source == "none" {
         return Some(None);
     }

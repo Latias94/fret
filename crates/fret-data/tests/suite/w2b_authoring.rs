@@ -185,6 +185,93 @@ export component Main() {
 }
 
 #[test]
+fn declarative_text_reveal_and_text_effect_project_and_reload_cleanly() {
+    let before = fret_data::runtime::FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly progress: Number = "progress"
+export component Main() {
+    col {
+        text &dialogue(
+            "Signal locked",
+            visible_chars: 4,
+            visible_chars_mode: .before_shaping,
+            text_effect: "wave(0.8, 0.5, 5)",
+        )
+        text &ratio_copy(
+            "Streaming",
+            visible_ratio: clamp(0.0, progress, 1.0),
+        )
+    }
+}
+"#,
+    )
+    .unwrap();
+    let after = fret_data::runtime::FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly progress: Number = "progress"
+export component Main() {
+    col {
+        text &dialogue(
+            "Signal locked",
+            visible_chars: 6,
+            visible_chars_mode: .after_shaping,
+            text_effect: "none",
+        )
+        text &ratio_copy(
+            "Streaming",
+            visible_ratio: clamp(0.0, progress, 1.0),
+        )
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let progress = store.path("progress");
+    assert!(store.set(progress, 0.25_f64.into()));
+    let options = fret_data::runtime::BundleMountOptions {
+        extern_paths: &[progress],
+        ..Default::default()
+    };
+    let mut mounted = before
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let dialogue = mounted.named_node("dialogue").unwrap();
+    let ratio_copy = mounted.named_node("ratio_copy").unwrap();
+    let style = tree.text_style(dialogue).unwrap();
+    assert_eq!(style.visible_chars, Some(4));
+    assert_eq!(style.visible_chars_mode, VisibleCharsMode::BeforeShaping);
+    assert_eq!(
+        style.text_effect,
+        Some(TextEffect::Wave {
+            amplitude: 0.8,
+            frequency: 0.5,
+            speed: 5.0,
+        })
+    );
+    assert_eq!(
+        tree.text_style(ratio_copy).unwrap().visible_ratio,
+        Some(0.25)
+    );
+
+    assert!(store.set(progress, 0.75_f64.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.text_style(ratio_copy).unwrap().visible_ratio,
+        Some(0.75)
+    );
+
+    mounted
+        .reload(&after, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    let updated = tree.text_style(dialogue).unwrap();
+    assert_eq!(updated.visible_chars, Some(6));
+    assert_eq!(updated.visible_chars_mode, VisibleCharsMode::AfterShaping);
+    assert_eq!(updated.text_effect, None);
+}
+
+#[test]
 fn invalid_editor_and_typography_values_have_source_spans() {
     for body in [
         "text_input(max_length: -1)",

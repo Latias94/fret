@@ -3020,14 +3020,14 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         "color" | "border_color" | "tint" => TY_COLOR_ID,
         "font_weight" | "max_lines" | "iterations_count" | "grid_col" | "grid_row" | "col_span"
         | "row_span" | "max_length" => TY_INT_ID,
-        "caret_blink_ms" => nullable(TY_INT_ID),
-        "aspect_ratio" => nullable(TY_NUMBER_ID),
+        "caret_blink_ms" | "visible_chars" => nullable(TY_INT_ID),
+        "aspect_ratio" | "visible_ratio" => nullable(TY_NUMBER_ID),
         "opacity" | "scale" | "scale_x" | "scale_y" => TY_NUMBER_ID,
         "ratio" => TY_RATIO_ID,
         "line_height" => TY_RATIO_SCALE_ID,
         "rotate" => TY_ANGLE_ID,
         "font_family" => TY_STRING_ID,
-        "lang" => nullable(TY_STRING_ID),
+        "lang" | "text_effect" => nullable(TY_STRING_ID),
         "duration" | "delay" => TY_DURATION_ID,
         "src" => TY_ASSET_IMAGE_ID,
         "truncate"
