@@ -933,10 +933,7 @@ fn studio_scrub_and_vec3_keep_invalid_borders_inside_keyboard_focus_rings() {
         let exposure = store.path("host.exposure");
         let position = store.path("host.position");
         assert!(store.set(exposure, 5.0.into()));
-        assert!(store.set(
-            position,
-            record([("x", 0.0.into()), ("y", 0.0.into()), ("z", 0.0.into())])
-        ));
+        assert!(store.set(position, UiValue::Vec3([0.0; 3])));
         let mut tester = mount(
             "studio",
             "dark",

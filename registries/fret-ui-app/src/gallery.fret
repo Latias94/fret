@@ -205,10 +205,12 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
     state file_search: String = ""
     col(key: "workspace_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Project workspace",
+            t("fret-ui-app-gallery-workspace"),
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -371,10 +373,12 @@ component GalleryCraft() {
     state include_metadata: Bool = true
     col(w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Control craft and overlays",
+            t("fret-ui-app-gallery-craft"),
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -385,7 +389,7 @@ component GalleryCraft() {
         flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
             col(w: clamp(280dp, 1fr, 640dp), gap: $AppTokens.space.lg) {
                 CardFrame(title: "Control states") {
-                    row(w: 100%, gap: $AppTokens.space.md) {
+                    flow(w: 100%, wrap: true, gap: $AppTokens.space.md) {
                         DensitySample(size: .Sm, label: "Small")
                         DensitySample(size: .Md, label: "Medium")
                         DensitySample(size: .Lg, label: "Large")
@@ -519,10 +523,12 @@ component GalleryCraft() {
 component GalleryCollections(hosted_collections: Bool) {
     col(key: "collections_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Exports and preview assets",
+            t("fret-ui-app-gallery-collections"),
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -592,7 +598,8 @@ component GalleryCommandPalette() {
     CommandPalette(
         query <=> query,
         open: palette_visible ?? false,
-        items: palette_results ?? default_commands,
+        items: default_commands,
+        matches: palette_results,
         results_height: 160,
         show_close: true,
         trigger_label: "Commands",

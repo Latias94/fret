@@ -10,7 +10,7 @@ use fret_core::{
     EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PseudoState, SeatId, UiAction,
     input::{KeyCode, NavDirection},
     layout::{Direction, ViewportMetrics},
-    semantics::SemanticActionRequest,
+    semantics::{SemanticActionRequest, SemanticsRole},
 };
 use fret_data::{DataStore, patch::MountOptions};
 use fret_datetime::{
@@ -536,7 +536,7 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     let combo = live.node(input).unwrap();
     assert_eq!(combo.data().invalid(), Some(Invalid::True));
     assert_eq!(combo.value().as_deref(), Some("2025-02-29"));
-    let error = part(&date, "error");
+    let error = crate::package_fixtures::part(&ui, "error");
     assert_eq!(live.node(error).unwrap().role(), Role::Alert);
     assert_eq!(
         combo.data().error_message(),
@@ -912,7 +912,11 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     ui.settle(FRAME, 60).unwrap();
     assert!(date_mount.bounds(&ui.tree, dialog).is_none());
 
-    ui.click(&Finder::Label("Suggested times"), true).unwrap();
+    ui.click(
+        &Finder::Label("Suggested times").and(Finder::Role(SemanticsRole::Button)),
+        true,
+    )
+    .unwrap();
     ui.settle(FRAME, 60).unwrap();
     ui.click(&Finder::Label("09:30"), true).unwrap();
     let output = ui.take_output();

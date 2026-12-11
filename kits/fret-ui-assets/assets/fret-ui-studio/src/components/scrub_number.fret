@@ -20,7 +20,10 @@ export(package) skin StudioInputSkin {
     radius: $StudioTokens.radius.sm
     when .hover && !.disabled { border_color: $StudioTokens.border.strong }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
-    when .invalid { color: $StudioTokens.status.danger }
+    when .invalid {
+        color: $StudioTokens.status.danger
+        border_color: $StudioTokens.status.danger
+    }
     when .disabled { color: $StudioTokens.text.disabled }
 }
 
@@ -30,8 +33,12 @@ skin ScrubInputSkin {
 }
 
 skin ScrubHandleSkin(axis: ScrubAxis = .None) {
-    w: 22dp
-    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    w: max(24dp, 1.5rem)
+    h: clamp(
+        max($StudioDensityTokens.density.input, $StudioTokens.font.size_md * 1.4 + 2px),
+        .fit,
+        60dp,
+    )
     text_align: .center
     color: $StudioTokens.text.secondary
     bg: $StudioTokens.surface.control

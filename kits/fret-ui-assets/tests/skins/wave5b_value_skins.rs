@@ -143,7 +143,14 @@ frame &raised(key: "raised", w: 320px, bg: $AppTokens.surface.raised) {
         settle(&mut ui);
         let hovered = style(&ui, thumb).background;
         let point = press(&mut ui, thumb);
-        assert_ne!(style(&ui, thumb).background, hovered, "{palette}");
+        assert_ne!(
+            style(&ui, thumb).background,
+            hovered,
+            "{palette}: {point:?}, hit={:?}, state={:?}, capture={:?}",
+            ui.tree.hit_test(ui.root(), point),
+            ui.tree.pseudo_state(thumb),
+            ui.tree.pointer_capture(PointerId::Mouse)
+        );
         if palette == "high-contrast" {
             assert!(contrast(style(&ui, thumb).border_color, style(&ui, fill).background) >= 3.0);
         }
@@ -596,7 +603,8 @@ col(w: 164px, gap: 8px, direction: .{direction}) {{
             let row_center = ui.tree.bounds(short).unwrap().height / 2.0;
             assert!(
                 (marker(short) - row_center).abs() <= 1.0,
-                "{direction}/{role:?}"
+                "{direction}/{role:?}, marker={}, row={row_center}",
+                marker(short)
             );
             assert!(
                 (marker(short) - marker(long)).abs() <= 1.0,

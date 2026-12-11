@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use fret_core::{layout::Direction, semantics::SemanticsRole};
-use fret_data::{
-    DataStore, SurfaceEnvironment,
-    i18n::{L10nRequest, Localizer, PseudoLocalizer},
-};
+use fret_data::{DataStore, SurfaceEnvironment, i18n::PseudoLocalizer};
 use fret_render::DrawCmd;
 use fret_test::{Finder, FretTester};
 
-use super::{gallery_data, gallery_section, mount_registry_fixture, mounted_path};
+use super::{
+    gallery_data, gallery_section, mount_registry_blueprint, mount_registry_fixture, mounted_path,
+    package_fixtures,
+};
 
 const SECTIONS: [u64; 3] = [1, 2, 3];
 
@@ -45,33 +45,42 @@ export component Main() {{
     )
 }
 
-struct MessageKeys;
-
-impl Localizer for MessageKeys {
-    fn revision(&self) -> u64 {
-        1
-    }
-    fn locale(&self) -> &str {
-        "en-US"
-    }
-    fn direction(&self) -> Direction {
-        Direction::Ltr
-    }
-    fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
-        out.push_str(request.key);
-        true
-    }
-}
-
 #[test]
 fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
+    const CATALOG: &str = "@fret_ui/app/locales/en.ftl";
+    // v1 reads translations from the compiled catalog. Expand the gallery's
+    // titles before compilation so the test lays out the localized glyphs.
+    let catalog = package_fixtures::source(CATALOG)
+        .lines()
+        .map(|line| {
+            if let Some((key, title)) = line.split_once(" = ")
+                && key.starts_with("fret-ui-app-gallery-")
+            {
+                return format!(
+                    "{key} = {}",
+                    PseudoLocalizer::transform(title, Direction::Rtl)
+                );
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let blueprint = package_fixtures::fixture_with_files(
+        r#"@fret(1)
+import { Gallery } from "@fret_ui/app/gallery.fret"
+
+export component Main() {
+    col(w: 100vw, h: 100vh) {
+        Gallery()
+    }
+}
+"#,
+        &[(CATALOG, &catalog)],
+    );
     for size in [(1220.0, 860.0), (960.0, 720.0), (720.0, 640.0)] {
         let mut store = gallery_data();
-        store.set_localizer(Some(Box::new(PseudoLocalizer::new(
-            MessageKeys,
-            Direction::Rtl,
-        ))));
-        let mut ui = mount_gallery(size, store);
+        store.set_system_locale(Some("en"), Direction::Rtl);
+        let mut ui = mount_registry_blueprint("app", "Main", blueprint.clone(), size, store);
         let selected = gallery_section(&ui);
         for section in SECTIONS {
             assert!(

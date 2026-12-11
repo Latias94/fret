@@ -48,6 +48,7 @@ export component Accordion<T>(
                             w: 100%,
                             skin: AppControl,
                             align_y: .center,
+                            hit: .opaque,
                             item_key: section.id,
                             disabled: section.disabled,
                             a11y_label: section.label,
@@ -107,6 +108,7 @@ export component Collapsible(
             w: 100%,
             skin: AppControl,
             align_y: .center,
+            hit: .opaque,
             a11y_label: label,
         ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {

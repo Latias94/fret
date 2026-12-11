@@ -392,7 +392,7 @@ export component Main() {
     col(w: 100%, h: 100%, pad: 12px, align_x: .start) {
         HoverCard(title: "Profile preview", description: detail, delay: 0ms) {
             frame(h: 210px)
-            text("End of profile", key: "tail")
+            text("End of profile", key: "tail", selectable: true)
         }
     }
 }

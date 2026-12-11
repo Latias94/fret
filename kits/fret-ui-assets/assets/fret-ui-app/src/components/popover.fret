@@ -33,6 +33,7 @@ export component Popover(
         delegate_dismiss: request_dismiss,
         placement_gap: 8,
         placement_margin: 4,
+        trigger_wrapper: attached,
     )
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {

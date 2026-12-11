@@ -3170,7 +3170,7 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "pad_bottom" | "gap" | "gap_x" | "gap_y" | "width" | "height" | "radius" | "offset"
         | "offset_x" | "offset_y" | "spread" | "font_size" | "letter_spacing" | "extent"
         | "min" | "max" | "blur" | "border_width" | "backdrop_blur" | "margin" | "margin_x"
-        | "margin_y" | "x" | "y" => TY_LENGTH_ID,
+        | "margin_y" | "hit_slop" | "x" | "y" => TY_LENGTH_ID,
         "color" | "border_color" | "tint" | "fill" => TY_COLOR_ID,
         "fallback_color" => nullable(TY_COLOR_ID),
         "font_weight" | "max_lines" | "iterations_count" | "grid_col" | "grid_row" | "col_span"
@@ -3217,7 +3217,9 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "aria_roledescription" => nullable(TY_STRING_ID),
         "aria_hidden" | "aria_invalid" | "a11y_invalid" | "aria_busy" => TY_BOOL_ID,
         "aria_expanded" | "aria_required" => nullable(TY_BOOL_ID),
-        "aria_errormessage" | "aria_orientation" | "aria_sort" => nullable(TY_U64_ID),
+        "aria_errormessage" | "aria_orientation" | "aria_sort" | "forward_focus" | "clear_text" => {
+            nullable(TY_U64_ID)
+        }
         "touch_action" | "safe_area" | "fill_rule" | "stroke_linecap" | "stroke_linejoin" => {
             TY_U64_ID
         }

@@ -76,6 +76,7 @@ export(package) component WorkbenchOutlinerPoolRow() {
     OutlinerPoolRow(row_key: row_key, label: label, compact: true)
         as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
+        export part guides = guides: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>
         export part label = label: Skin<Paint, Typography>

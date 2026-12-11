@@ -20,7 +20,7 @@ export enum ColorChannel { Hue, Saturation, Tone, Red, Green, Blue, Alpha, Expos
 export struct ColorPickerView {
     open: Bool = false
     linear: Color? = null
-    plane_color: Color = #FF0000
+    plane_color: Color = $StudioTokens.picker.hue_red
     hue: Number = 0.0
     saturation: Number = 0.0
     tone: Number = 1.0
@@ -57,18 +57,22 @@ export struct ColorPickerSwatches {
     recent: List<ColorPickerSwatch> = []
 }
 
-const hue_ramp: Gradient = linear_gradient(
-    0deg,
-    [
-        (#FF0000, 0.0),
-        (#FFFF00, 0.166667),
-        (#00FF00, 0.333333),
-        (#00FFFF, 0.5),
-        (#0000FF, 0.666667),
-        (#FF00FF, 0.833333),
-        (#FF0000, 1.0),
-    ],
-)
+fn hue_ramp() -> Gradient {
+    linear_gradient(
+        0deg,
+        [
+            ($StudioTokens.picker.hue_red, 0.0),
+            ($StudioTokens.picker.hue_yellow, 0.166667),
+            ($StudioTokens.picker.hue_green, 0.333333),
+            ($StudioTokens.picker.hue_cyan, 0.5),
+            ($StudioTokens.picker.hue_blue, 0.666667),
+            ($StudioTokens.picker.hue_magenta, 0.833333),
+            ($StudioTokens.picker.hue_red, 1.0),
+        ],
+    )
+}
+
+const hex_error: String = "Enter #RRGGBB or #RRGGBBAA."
 
 skin ColorMarkerSkin {
     border: { width: 2px, color: $StudioTokens.picker.marker_light }
@@ -239,7 +243,7 @@ component PickerHueSlider(hue: Number, disabled: Bool, shown: Bool) wraps headle
         disabled: disabled,
         display: shown ? .auto : .none,
     ) {
-        frame(w: 1fr, h: 12dp, bg: hue_ramp, radius: $StudioTokens.radius.pill) as part track {}
+        frame(w: 1fr, h: 12dp, bg: hue_ramp(), radius: $StudioTokens.radius.pill) as part track {}
         frame(w: 12dp, h: 12dp, anchor: .top_start, skin: ColorMarkerSkin, a11y_label: "Hue")
             as part thumb {
             when .focus_visible { outline: { width: 2px, color: $StudioTokens.border.focus } }
@@ -300,10 +304,10 @@ export component ColorPickerPopover(
             skin: StudioButtonSkin,
             a11y_label: label,
             a11y_description: reason,
-            disabled: locked,
+            disabled: locked && !open,
         ) as export part trigger: Skin<Paint> {
             on click => {
-                if !open {
+                if !open && !locked {
                     emit self::open()
                 }
             }
@@ -357,7 +361,10 @@ export component ColorPickerPopover(
                             w: 1fr,
                             h: 1fr,
                             radius: $StudioTokens.radius.sm,
-                            bg: linear_gradient(0deg, [(#FFFFFF, 0.0), (view.plane_color, 1.0)]),
+                            bg: linear_gradient(
+                                0deg,
+                                [($StudioTokens.picker.marker_light, 0.0), (view.plane_color, 1.0)],
+                            ),
                             hit: .none,
                             a11y: .decorative,
                         ) {}
@@ -365,7 +372,10 @@ export component ColorPickerPopover(
                             w: 1fr,
                             h: 1fr,
                             radius: $StudioTokens.radius.sm,
-                            bg: linear_gradient(90deg, [(#0000, 0.0), (#000000, 1.0)]),
+                            bg: linear_gradient(
+                                90deg,
+                                [(#0000, 0.0), ($StudioTokens.picker.marker_dark, 1.0)],
+                            ),
                             hit: .none,
                             a11y: .decorative,
                         ) {}
@@ -393,7 +403,7 @@ export component ColorPickerPopover(
                         h: 12dp,
                         display: has_projection ? .auto : .none,
                         direction: .ltr,
-                        bg: hue_ramp,
+                        bg: hue_ramp(),
                         radius: $StudioTokens.radius.pill,
                         focusable: !locked,
                         hit: locked ? .none : .opaque,
@@ -638,11 +648,12 @@ export component ColorPickerPopover(
                     }
                     if view.invalid_part == "hex" {
                         text &hex_feedback(
-                            "Enter #RRGGBB or #RRGGBBAA.",
+                            hex_error,
                             w: 1fr,
                             color: $StudioTokens.status.danger,
                             selectable: true,
                             a11y_role: .status,
+                            aria_valuetext: hex_error,
                         )
                     }
                     ColorPickerPalette(

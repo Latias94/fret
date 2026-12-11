@@ -88,7 +88,13 @@ fn load_with_cues(source: &str, cue: Option<&str>) -> UiBlueprint {
         assert_eq!(canonical, embedded, "HUD mirror differs: {name}");
     }
     if let Some(cue) = cue {
-        crate::package_fixtures::fixture_with_files(source, &[(cue, "test cue")])
+        // Four samples of silent, unsigned 8-bit mono PCM at 8 kHz.
+        const SILENT_WAV: &str = concat!(
+            "RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0",
+            "\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0",
+            "data\x04\0\0\0\x7f\x7f\x7f\x7f",
+        );
+        crate::package_fixtures::fixture_with_files(source, &[(cue, SILENT_WAV)])
     } else {
         crate::package_fixtures::fixture(source)
     }
@@ -516,9 +522,20 @@ action change_color_readout() = "color.readout"
 fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
     let minimal = r#"@fret(1)
 
-import { ColorPickerSwatches, ColorPickerView } from "@fret_ui/studio/components/color_picker_popover.fret"
+import { ColorPickerView } from "@fret_ui/studio/components/color_picker_popover.fret"
 
 import "@fret_ui/studio/themes/dark.fret"
+
+struct Swatch {
+    id: String
+    color: Color
+    label: String
+}
+
+struct Swatches {
+    saved: List<Swatch> = []
+    recent: List<Swatch> = []
+}
 
 action cancel() = "cancel"
 
@@ -530,31 +547,33 @@ action saved(Color) = "saved"
 
 export component MinimalPicker() {
     state picker_view: ColorPickerView = {}
-    state picker_swatches: ColorPickerSwatches = {}
+    state picker_swatches: Swatches = {}
     hdr_color_picker &color_picker_panel(
         key: "color-picker-panel",
-        picker_view: picker_view,
-        picker_swatches: picker_swatches,
+        picker_view <=> picker_view,
+        picker_swatches <=> picker_swatches,
     ) {
-        frame(w: 96px, h: 24px) as part plane
-        frame(w: 96px, h: 12px) as part hue_track
-        frame(w: 96px, h: 12px) as part alpha_track
-        button &save_swatch(a11y_label: "Save swatch", h: 24px) as part save_swatch {
-            on click => emit save()
-        }
-        button &eyedropper(a11y_label: "Eyedropper", h: 24px) as part eyedropper {
-            on click => emit sample()
-        }
-        if picker_view?.sampling == true {
-                button &cancel_eyedropper(a11y_label: "Cancel eyedropper", h: 24px) as part cancel_eyedropper {
-                on click => emit cancel()
+        col(w: 96px) {
+            frame(w: 1fr, h: 24px) as part plane
+            frame(w: 1fr, h: 12px) as part hue_track
+            frame(w: 1fr, h: 12px) as part alpha_track
+            button &save_swatch(a11y_label: "Save swatch", w: 1fr, h: 24px) as part save_swatch {
+                on click => emit save()
             }
+            button &eyedropper(a11y_label: "Eyedropper", w: 1fr, h: 24px) as part eyedropper {
+                on click => emit sample()
             }
-        for swatch in picker_swatches.saved key swatch.id {
+            if picker_view.sampling {
+                button &cancel_eyedropper(a11y_label: "Cancel eyedropper", w: 1fr, h: 24px) as part cancel_eyedropper {
+                    on click => emit cancel()
+                }
+            }
+            for swatch in picker_swatches.saved key swatch.id {
                 button &saved_swatch(w: 32px, h: 24px, a11y_label: swatch.label) as part saved_swatch {
-                on click => emit saved(swatch.color)
+                    on click => emit saved(swatch.color)
+                }
             }
-            }
+        }
     }
 }
 "#;
@@ -861,7 +880,7 @@ export component MinimalRow() {
     state label: String = ""
     row(h: 24px) as part item {
         frame() as part indent {
-            host_slot &indent_guides(key: "indent-guides") as part guides
+            frame &indent_guides(key: "indent-guides", w: 100%, h: 100%) as part guides
         }
         frame(w: 16px, h: 24px) as part trigger
         text(label)
@@ -945,6 +964,7 @@ export component MinimalRow() {
             let row = view.row_node(key).unwrap();
             let guide = ui.tree.find_by_key(row, "indent-guides").unwrap();
             assert!(ui.tree.is_available(guide));
+            assert!(ui.tree.is_painted(guide));
             let guides = view.indent_guides(key).unwrap();
             assert_eq!(guides.spans[0].span, 0.0..end);
             assert_eq!(guides.spans[0].ancestor.as_str(), "tail");
@@ -1154,10 +1174,15 @@ action pick() = "fret.devtools.pick"
         [("fret.devtools.pick".into(), None, SeatId::PRIMARY)]
     );
     let a11y = A11y::new(&ui);
-    let tablist = a11y.node(super::common::unique(
-        &ui,
-        Finder::Role(SemanticsRole::Tabs),
-    ));
+    let tablist = super::common::unique(&ui, Finder::Role(SemanticsRole::Tabs));
+    let tabs = node(&ui, "tabs");
+    let strip = ui
+        .base
+        .state(ui.base.control(tabs).unwrap())
+        .unwrap()
+        .part(fret_base::PartId("strip"));
+    assert_eq!(Some(tablist), strip, "tabs root: {tabs:?}");
+    let tablist = a11y.node(tablist);
     assert_eq!(tablist.role(), accesskit::Role::TabList);
     assert_eq!(
         tablist
@@ -1335,7 +1360,7 @@ fn radial_options() -> UiValue {
 fn radial_wheel(ui: &FretTester, label: &str) -> NodeId {
     unique(
         ui,
-        Finder::Role(SemanticsRole::ListBox).and(Finder::Label(label)),
+        Finder::Role(SemanticsRole::Menu).and(Finder::Label(label)),
     )
 }
 
@@ -1488,7 +1513,8 @@ row(gap: 16px) {
 
 #[test]
 fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
-    const CUE: &str = "menu_select.cue";
+    const CUE: &str = "menu_select.wav";
+    const CUE_ID: &str = "menu_select";
     for (item_type, call, event, label) in [
         (
             "HotbarSlot",
@@ -1521,11 +1547,9 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
         for configured in [false, true] {
             for gamepad in [false, true] {
                 let radial = label == "Action wheel";
-                let config = if configured {
-                    r#", feedback: { asset: "menu_select.cue", haptic: "light" }"#
-                } else {
-                    ""
-                };
+                let config = configured
+                    .then(|| format!(r#", feedback: {{ asset: "{CUE}", haptic: "light" }}"#))
+                    .unwrap_or_default();
                 let mut ui = mount_with_cues(
                     &imports,
                     &format!(
@@ -1582,7 +1606,7 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
                     let [cue] = output.cues.as_slice() else {
                         panic!("{label} gamepad={gamepad}: {:?}", output.cues);
                     };
-                    assert!(cue.cue.0.ends_with(CUE), "{}", cue.cue.0);
+                    assert_eq!(cue.cue.0.as_str(), CUE_ID);
                     assert_eq!(cue.haptic, fret_core::input::HapticKind::Light);
                     assert_eq!(cue.seat, seat);
                     assert_eq!(
@@ -3102,7 +3126,12 @@ fn open_workbench_color_picker_locks_all_editors_when_props_change() {
         assert!(ui.store.set(path, false.into()));
         pump(&mut ui);
         for part in tracks.into_iter().chain(numbers) {
-            assert!(ui.tree.can_interact_in(surface, part, Interaction::Edit));
+            assert!(
+                ui.tree.can_interact_in(surface, part, Interaction::Edit),
+                "{part:?} ({:?}) is still locked after resetting {path:?}: {:?}",
+                ui.mounted().unwrap().part(part),
+                ui.tree.pseudo_state(part),
+            );
         }
     }
 }

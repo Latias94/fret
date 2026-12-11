@@ -288,6 +288,7 @@ fn radial_stick_deadzones_recoil_dpad_skip_and_cancel_before_host_settlement() {
 #[test]
 fn radial_high_contrast_changes_the_same_disabled_sector_without_fading_it() {
     let mut ui = radial(false);
+    ui.pump_until_settled().unwrap();
     let west = labelled(&ui, "West");
     #[cfg(feature = "cpu-golden")]
     let (mut renderer, bounds, enabled_pixels) = {
@@ -442,7 +443,7 @@ action proposed(String)
 action cancelled()
 
 export component Scene() {
-    KeybindCapture(action_label: "Interact", binding: binding, conflict: conflict, capturing: capturing) {
+    KeybindCapture &capture(action_label: "Interact", binding: binding, conflict: conflict, capturing: capturing) {
         on change(next) => emit proposed(next)
         on cancel => emit cancelled()
     }
@@ -463,9 +464,11 @@ fn keybind() -> FretTester {
 }
 
 fn present_capture(ui: &mut FretTester) {
-    let capture = ui.base.control(part(ui, "root")).unwrap();
+    let root = ui.mounted().unwrap().named_node("capture").unwrap();
+    let capture = ui.base.control(root).unwrap();
     let path = ui.store.path("capturing");
-    let _ = ui.store
+    let _ = ui
+        .store
         .set(path, ui.base.input_capture_is_armed(capture).into());
     present(ui);
 }

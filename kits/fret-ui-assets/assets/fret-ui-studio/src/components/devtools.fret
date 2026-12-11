@@ -157,8 +157,8 @@ export component DevTools(
         ...root,
         a11y_label: "DevTools",
     ) as export part devtools: Skin<Paint> {
-        DockTabBar(label: "DevTools", tabs: devtools_tabs, active <=>? view ?? local_view, h: 1fr)
-            as export part tabs = strip: Skin<Paint> {
+        DockTabBar(label: "DevTools", tabs: devtools_tabs, active <=>? view ?? local_view, h: 1fr) {
+            export part tabs = strip: Skin<Paint>
             on change(key) => emit self::select_view(key)
             fill tools {
                 IconButton(label: "Pick an element", icon: $Icons.search) {

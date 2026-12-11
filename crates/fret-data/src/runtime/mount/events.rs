@@ -2236,32 +2236,7 @@ impl vm::VmInputs for Inputs<'_> {
 }
 
 fn event_pseudo_bits(tree: &UiTree, id: NodeId) -> u16 {
-    use PseudoState as P;
-    let state = tree.pseudo_state(id);
-    let order = [
-        P::HOVERED,
-        P::ACTIVE,
-        P::FOCUSED,
-        P::FOCUS_VISIBLE,
-        P::DISABLED,
-        P::INVALID,
-        P::empty(),
-        P::SELECTED,
-        P::CHECKED,
-        P::OPEN,
-        P::INDETERMINATE,
-        P::ACTIVE,
-        P::READ_ONLY,
-        P::EMPTY,
-        P::PLACEHOLDER_SHOWN,
-    ];
-    let mut mask = u16::from(tree.resolved_layout_direction(id) == Direction::Rtl) << 6;
-    for (bit, flag) in order.into_iter().enumerate() {
-        if !flag.is_empty() && state.contains(flag) {
-            mask |= 1 << bit;
-        }
-    }
-    mask
+    super::style::pseudo_bits_for_node(tree, id, PseudoState::empty())
 }
 
 #[cfg(all(test, feature = "source"))]

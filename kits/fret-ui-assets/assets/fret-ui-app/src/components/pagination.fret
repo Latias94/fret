@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icons } from "@fret_ui/icons"
 
-import { Button } from "./button.fret"
+import { Button, PressButton } from "./button.fret"
 
 export component Pagination(
     inout! page: Int,
@@ -65,11 +65,17 @@ export component Pagination(
         if show_pages && last_page > 1 {
             row(gap: $AppTokens.space.xs, align_y: .center) {
                 if current_page > 3 {
-                    Button(label: "1", variant: .Ghost, size: .Sm, disabled: disabled) {
+                    PressButton(
+                        label: "1",
+                        a11y_label: "Page 1",
+                        variant: .Ghost,
+                        size: .Sm,
+                        disabled: disabled,
+                    ) {
                         on activate => emit write_intent(page, 1)
                     }
                     if current_page > 4 {
-                        text("…", key: "pagination_ellipsis", selectable: false, a11y: .decorative)
+                        text("…", key: "pagination_ellipsis", selectable: false, aria_hidden: true)
                     }
                 }
                 for destination in [
@@ -80,8 +86,10 @@ export component Pagination(
                     current_page + 2,
                 ] key destination {
                     if destination >= 1 && destination <= last_page {
-                        Button(
+                        PressButton(
                             label: f"{destination}",
+                            a11y_label: f"Page {destination}",
+                            aria_current: destination == current_page ? .page : null,
                             variant: destination == current_page ? .Secondary : .Ghost,
                             size: .Sm,
                             selected: destination == current_page,
@@ -93,9 +101,15 @@ export component Pagination(
                 }
                 if current_page + 2 < last_page {
                     if current_page + 3 < last_page {
-                        text("…", key: "pagination_ellipsis", selectable: false, a11y: .decorative)
+                        text("…", key: "pagination_ellipsis", selectable: false, aria_hidden: true)
                     }
-                    Button(label: f"{last_page}", variant: .Ghost, size: .Sm, disabled: disabled) {
+                    PressButton(
+                        label: f"{last_page}",
+                        a11y_label: f"Page {last_page}",
+                        variant: .Ghost,
+                        size: .Sm,
+                        disabled: disabled,
+                    ) {
                         on activate => emit write_intent(page, last_page)
                     }
                 }

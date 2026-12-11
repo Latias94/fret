@@ -46,6 +46,9 @@ export component Stepper(
                 test_id: null,
             ) as export part step = trigger {
                 on activate => emit self::request_step(step.id)
+                override part caption {
+                    color: step.disabled ? $AppTokens.text.disabled : $AppTokens.text.primary
+                }
                 fill prefix {
                     if step.completed {
                         Icon(

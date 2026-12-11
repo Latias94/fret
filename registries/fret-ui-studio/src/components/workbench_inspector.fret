@@ -87,6 +87,7 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
     event change(value: Bool?)
 
     row(w: 1fr, value: value, disabled: disabled) {
+        on change(next) => emit self::change(next)
         row(
             w: $StudioDensityTokens.density.input,
             h: $StudioDensityTokens.density.input,
@@ -97,6 +98,14 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
             a11y_description: reason,
             border: { width: 1px, color: $StudioTokens.border.control },
         ) as part trigger {
+            when value == true { bg: $StudioTokens.accent.primary }
+            when .focus_visible {
+                outline: {
+                    width: 2px,
+                    offset: -2px,
+                    color: value == true ? $StudioTokens.text.on_accent : $StudioTokens.border.focus,
+                }
+            }
             if value == true {
                 icon($Icons.check, size: 14dp, a11y: .decorative) as part glyph
             } else if value == null {
@@ -132,6 +141,7 @@ component InspectorChoiceField(
     event change(value: RowKey?)
 
     col(w: 1fr, value: value, disabled: disabled) {
+        on change(next) => emit self::change(next)
         row(
             w: 1fr,
             align_y: .center,
@@ -176,6 +186,7 @@ component InspectorTextField(
     event change(value: String)
 
     col(w: 1fr, value: value, readonly: read_only) {
+        on change(next) => emit self::change(next)
         text_input(
             w: 1fr,
             skin: StudioInputSkin,
@@ -243,7 +254,7 @@ component InspectorFieldEditor(field: InspectorField) {
             .Color(color) => {
                 let default_picker_view: ColorPickerView = {
                     linear: color,
-                    plane_color: color ?? #FF0000,
+                    plane_color: color ?? $StudioTokens.picker.hue_red,
                 }
                 WorkbenchColorPicker(
                     label: field.label,

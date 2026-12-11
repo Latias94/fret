@@ -6,14 +6,13 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 import { FocusSkin } from "./button.fret"
 
 skin SliderThumbSkin {
-    ...FocusSkin
     bg: $AppTokens.surface.raised
     border: { width: 1px, color: $AppTokens.border.strong }
     radius: $AppTokens.radius.sm
     cursor: .pointer
     @transition(prop: .bg, duration: 80ms, curve: .ease_out)
     when .hover && !.disabled { bg: $AppTokens.accent.subtle }
-    when .pressed && !.disabled {
+    when (.pressed || .active) && !.disabled {
         bg: $AppTokens.accent.primary
         border_color: $AppTokens.accent.primary
         when $AppTokens.border.strong == $AppTokens.text.primary {
@@ -28,6 +27,7 @@ skin SliderThumbSkin {
         border_color: $AppTokens.border.default
         cursor: .auto
     }
+    ...FocusSkin
 }
 
 export component Slider<T>(
@@ -66,8 +66,12 @@ export component Slider<T>(
             h: vertical ? 160dp : $AppDensityTokens.control.height,
         ) {
             // Base uses the track's cross-axis size for the fill and centers thumbs on it.
-            stack(w: vertical ? 5px : 100%, h: vertical ? 100% : 5px, anchor: .center)
-                as export part track: Skin<Paint> {
+            stack(
+                w: vertical ? 5px : 100%,
+                h: vertical ? 100% : 5px,
+                hit_slop: 8px,
+                anchor: .center,
+            ) as export part track: Skin<Paint> {
                 frame(
                     key: "slider_track",
                     size: 100%,
@@ -97,6 +101,7 @@ export component Slider<T>(
                     w: 16px,
                     h: 20px,
                     skin: SliderThumbSkin,
+                    hit: .opaque,
                     anchor: .center,
                     a11y_label: range ? lower_label : label,
                     aria_invalid: aria_invalid,
@@ -107,6 +112,7 @@ export component Slider<T>(
                         w: 16px,
                         h: 20px,
                         skin: SliderThumbSkin,
+                        hit: .opaque,
                         anchor: .center,
                         a11y_label: upper_label,
                         aria_invalid: aria_invalid,

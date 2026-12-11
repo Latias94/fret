@@ -1161,7 +1161,12 @@ frame(w: 220px) {
     let label = bounds(&app, "select_value");
     let trigger_bounds = visual(&app, trigger);
     assert!(arrow.x + arrow.width <= label.x);
-    assert_eq!(center(arrow)[1], center(trigger_bounds)[1]);
+    let arrow_center = center(arrow)[1];
+    let trigger_center = center(trigger_bounds)[1];
+    assert!(
+        (arrow_center - trigger_center).abs() <= f32::EPSILON * trigger_center.abs(),
+        "arrow center {arrow_center} does not align with trigger center {trigger_center}"
+    );
     assert!(glyphs_in(&app, label).count() > 0);
 
     let mut studio = mount_with_declarations(
@@ -2706,7 +2711,7 @@ fn assert_password_accesskit(
 #[test]
 fn visual_qa_bad_reload_error_banner_and_recovery() {
     use fret_data::{
-        asset::AssetUri,
+        asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
         hot_reload::{LiveBlueprint, ReloadError, ReloadOutcome},
         patch::MountOptions,
     };
@@ -2714,14 +2719,12 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     const URI: &str = "visual-qa-reload.fret";
     const GOOD: &str = r#"@fret(1)
 
-import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
-
 export component Fixture() {
     col &canvas(
         key: "canvas",
         w: 512px,
         h: 384px,
-        bg: $AppTokens.surface.base,
+        bg: #FAFAFA,
         pad: 20px,
         pad_top: 210px,
         gap: 16px,
@@ -2731,19 +2734,24 @@ export component Fixture() {
             value: "Draft",
             w: 200px,
             h: 32px,
-            bg: $AppTokens.surface.elevated,
-            color: $AppTokens.text.primary,
+            bg: #F5F5F5,
+            color: #1F1F1F,
             commit: "enter",
         )
-        text &status("Before", key: "status", color: $AppTokens.text.primary)
+        text &status("Before", key: "status", color: #1F1F1F)
     }
 }
 "#;
     const BAD_LINE: &str = "state : Bool = true";
-    let mut assets = super::RegistryFixture::read("app");
-    assets.replace(URI, GOOD.into());
-    let blueprint = assets.load(URI);
-    let mut live = LiveBlueprint::new(AssetUri::new(URI).unwrap(), &blueprint);
+    let mut assets = MemoryAssetProvider::default();
+    assets
+        .insert(URI, AssetBytes::Static(GOOD.as_bytes()))
+        .unwrap();
+    let uri = AssetUri::new(URI).unwrap();
+    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
+        panic!("expected the complete reload fixture");
+    };
+    let mut live = LiveBlueprint::new(uri, &blueprint);
     let mut tree = fret_core::UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = blueprint
@@ -2768,7 +2776,10 @@ export component Fixture() {
     #[cfg(feature = "registry-goldens")]
     let good_image = pixels::capture(&mut gpu, &ui);
 
-    assets.replace(URI, format!("@fret(1)\n{BAD_LINE}\n"));
+    let invalid = format!("@fret(1)\n{BAD_LINE}\n");
+    assets
+        .insert(URI, AssetBytes::Shared(invalid.into_bytes().into()))
+        .unwrap();
     let ReloadError::Blueprint(error) = live
         .reload(&mut assets, &mut ui.tree, root, &mut ui.store, &mut mounted)
         .unwrap_err()
@@ -2822,7 +2833,10 @@ export component Fixture() {
         pixels::assert_same_region(&good_image, &broken, live_region);
     }
 
-    assets.replace(URI, GOOD.replace("Before", "After"));
+    let repaired = GOOD.replace("Before", "After");
+    assets
+        .insert(URI, AssetBytes::Shared(repaired.into_bytes().into()))
+        .unwrap();
     assert_eq!(
         live.reload(&mut assets, &mut ui.tree, root, &mut ui.store, &mut mounted)
             .unwrap(),

@@ -83,7 +83,7 @@ export component Main() {
             field &field(key: "field", error: issue, required: true) {
                 text("Title", h: 20px) as part label
                 frame(h: 30px) as part input {
-                    text_input &input(key: "input", value <=> title, described_by: "#help", w: 180px, h: 30px)
+                    text_input &input(key: "input", value <=> title, described_by: &help, w: 180px, h: 30px)
                 }
                 text &help("Public title", key: "help", h: 20px)
                 text &field_error("", key: "field_error", h: 20px) as part error
@@ -385,8 +385,9 @@ export component Main() {
     let text = ui.tree.bounds(custom).unwrap();
     assert!(
         bounds.height >= 18.0 && bounds.height <= 24.0,
-        "unexpected single-line feedback height: {}",
-        bounds.height
+        "unexpected single-line feedback height: {} {:?}",
+        bounds.height,
+        ui.tree.style(custom)
     );
     assert!(text.y >= bounds.y && text.y < bounds.y + bounds.height);
     assert_eq!(ui.tree.children(alert), [custom]);

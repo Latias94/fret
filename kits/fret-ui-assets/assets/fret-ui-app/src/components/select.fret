@@ -114,18 +114,25 @@ component SelectControl<K>(
             skin: FieldSkin,
             disabled: disabled || (!virtualized && len(options) + len(items) == 0),
             a11y_label: label,
+            described_by: &caption,
             placeholder: placeholder,
             aria_invalid: invalid,
         ) as export part trigger: Skin<Paint, Typography> {
-            text(placeholder, key: "select_value", w: 1fr, truncate: true, selectable: false)
-                as export part value_label: Skin<Paint, Typography>
+            text &caption(
+                placeholder,
+                key: "select_value",
+                w: 1fr,
+                truncate: true,
+                selectable: false,
+            ) as export part value_label: Skin<Paint, Typography>
             Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         col(
             key: "select_options",
             w: 272dp,
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
-            pad: $AppTokens.space.xs,
+            pad_y: $AppTokens.space.xs,
+            pad_x: 0dp,
         )
             as export part content: Skin<Paint, Typography>
             @portal(to: &host)

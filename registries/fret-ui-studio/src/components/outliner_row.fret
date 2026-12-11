@@ -27,6 +27,35 @@ skin OutlinerDisclosureSkin {
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
 }
 
+skin OutlinerRowSkin(selected: Bool = false) {
+    ...StudioSelectionSkin(selected: selected)
+    color: $StudioTokens.text.primary
+    border_top_width: 0px
+    border_bottom_width: 0px
+    when (.selected || selected) && !.drop_target {
+        bg: $StudioTokens.surface.selected_secondary
+        border_color: $StudioTokens.override.bar
+        when .hover {
+            bg: mix_color(
+                $StudioTokens.surface.selected_secondary,
+                $StudioTokens.surface.hover,
+                0.35,
+            )
+        }
+        when .focused {
+            bg: $StudioTokens.accent.subtle
+            border_color: $StudioTokens.accent.text
+            when .hover {
+                bg: mix_color(
+                    $StudioTokens.accent.subtle,
+                    $StudioTokens.surface.selected_secondary,
+                    0.35,
+                )
+            }
+        }
+    }
+}
+
 export component OutlinerRow(
     label: String = "Object",
     row_key: RowKey = 0u64,
@@ -47,7 +76,7 @@ export component OutlinerRow(
     row(
         w: 1fr,
         align_y: .center,
-        skin: StudioSelectionSkin(selected: selected),
+        skin: OutlinerRowSkin(selected: selected),
         ...root,
         item_key: row_key,
         a11y_label: label,
@@ -107,33 +136,41 @@ export(package) component OutlinerPoolRow(
         h: $StudioDensityTokens.density.row,
         overflow: .clip,
         align_y: .center,
-        skin: StudioSelectionSkin,
+        skin: OutlinerRowSkin,
         key: "row",
         item_key: row_key,
         a11y_label: label,
     ) as export part item: Skin<Paint> {
-        row(w: 0dp, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
-            host_slot(key: "indent-guides", w: 100%, h: 100%, hit: .none, a11y: .decorative)
+        row(h: 1fr, hit: .none) as export part indent: Skin<Paint> {
+            frame(key: "indent-guides", w: 100%, h: 100%, hit: .none)
                 as export part guides: Skin<Paint>
         }
-        row(
-            w: compact ? 16dp : 20dp,
-            h: 1fr,
-            align_x: .center,
-            align_y: .center,
-            skin: OutlinerDisclosureSkin,
-            a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
-        ) as export part trigger: Skin<Paint> {
-            icon(
-                $Icons.chevron_right,
-                size: compact ? 12dp : 14dp,
-                mirror_rtl: true,
-                a11y: .decorative,
-            )
+        frame(w: compact ? 16dp : 20dp, h: 1fr, hit: .passthrough) {
+            row(
+                w: 1fr,
+                h: 1fr,
+                align_x: .center,
+                align_y: .center,
+                skin: OutlinerDisclosureSkin,
+                a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
+            ) as export part trigger: Skin<Paint> {
+                icon(
+                    $Icons.chevron_right,
+                    size: compact ? 12dp : 14dp,
+                    mirror_rtl: true,
+                    a11y: .decorative,
+                )
+            }
         }
         stack(w: 1fr, h: .fit) {
-            text(label, key: "label", w: 1fr, truncate: true, selectable: false)
-                as export part label: Skin<Paint, Typography>
+            text(
+                label,
+                key: "label",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                truncate: true,
+                selectable: false,
+            ) as export part label: Skin<Paint, Typography>
             text_input(
                 w: 1fr,
                 h: 1fr,

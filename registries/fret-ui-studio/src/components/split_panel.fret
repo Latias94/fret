@@ -3,16 +3,20 @@ import { StudioTokens } from "../themes/dark.fret"
 
 export enum SplitOrientation { Horizontal, Vertical }
 
-skin SplitHandleSkin {
-    bg: $StudioTokens.border.separator
-    border: { width: 1px, color: $StudioTokens.border.separator }
-    @transition(prop: .bg, duration: 90ms, curve: .ease_out)
-    when .hover && !.disabled { bg: $StudioTokens.border.control }
-    when (.pressed || .active) && !.disabled {
-        bg: $StudioTokens.accent.active
-        @transition(prop: .bg, duration: 0ms, curve: .linear)
+skin SplitHandleSkin(vertical: Bool = false) {
+    border_color: $StudioTokens.border.separator
+    border_top_width: vertical ? 1px : 0px
+    border_start_width: vertical ? 0px : 1px
+    when .hover && !.disabled {
+        border_color: $StudioTokens.accent.text
+        @transition(prop: .border_color, duration: 90ms, curve: .ease_out)
     }
-    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when (.pressed || .active) && !.disabled {
+        border_color: $StudioTokens.border.focus
+        @transition(prop: .border_color, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: 1px, color: $StudioTokens.border.focus } }
+    when .disabled { border_color: $StudioTokens.border.subtle }
 }
 
 export component SplitPanel(
@@ -46,11 +50,12 @@ export component SplitPanel(
             slot first
         }
         frame(
-            w: vertical ? 1fr : 6dp,
-            h: vertical ? 6dp : 1fr,
+            w: vertical ? 1fr : 1px,
+            h: vertical ? 1px : 1fr,
+            hit_slop: 3.5px,
             cursor: vertical ? .row_resize : .col_resize,
             a11y_label: label,
-            skin: SplitHandleSkin,
+            skin: SplitHandleSkin(vertical: vertical),
         ) as export part handle: Skin<Paint> {}
         col(w: 1fr, h: 1fr, overflow: .clip) as export part second: Skin<Paint> {
             slot second

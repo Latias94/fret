@@ -58,9 +58,8 @@ skin LogTimeSkin {
 
 export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y>) {
     let meta_width = max(58dp, 3.625rem)
-    let full_width: Length = 100%
     col(w: 1fr, pad_x: $StudioTokens.space.sm, ...root) as export part entry: Skin<Paint> {
-        flow(w: 1fr, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+        flow(w: 1fr, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
             text &time(
                 entry.time,
                 w: clamp(0dp, max(64dp, 6.25rem), 100%),
@@ -78,11 +77,11 @@ export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y
                 overflow_wrap: .anywhere,
                 selectable: false,
             ) as export part severity: Skin<Paint, Typography>
-            col(w: clamp(min(full_width, 6rem), 1fr, 100%)) {
-                flow(w: 100%, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+            col(w: clamp(6rem, 1fr, 100%)) {
+                flow(w: 100%, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
                     text &message(
                         entry.message,
-                        w: clamp(min(full_width, 4rem), 1fr, 100%),
+                        w: clamp(4rem, 1fr, 100%),
                         h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                         line_height: 1.4x,
                         overflow_wrap: .anywhere,
@@ -105,7 +104,7 @@ export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y
                     text(
                         entry.detail,
                         w: 100%,
-                        pad_bottom: $StudioTokens.space.sm,
+                        line_height: 1.4x,
                         color: $StudioTokens.text.secondary,
                         overflow_wrap: .anywhere,
                         selectable: true,
@@ -167,10 +166,23 @@ export component LogConsole(
     event search(query: String)
     event filters_change()
 
-    let no_visible_levels = filters && (!info || severity_counts.info?.raw == 0) && (
-        !warning || severity_counts.warning?.raw == 0
-    ) && (!error || severity_counts.error?.raw == 0) && (
-        !success || severity_counts.success?.raw == 0
+    state local_search: String = search
+    state local_info: Bool = info
+    state local_warning: Bool = warning
+    state local_error: Bool = error
+    state local_success: Bool = success
+    state local_collapse: Bool = collapse
+
+    let query = is_provided(search) ? search : local_search
+    let show_info = is_provided(info) ? info : local_info
+    let show_warning = is_provided(warning) ? warning : local_warning
+    let show_error = is_provided(error) ? error : local_error
+    let show_success = is_provided(success) ? success : local_success
+    let collapsed = is_provided(collapse) ? collapse : local_collapse
+    let no_visible_levels = filters && (!show_info || severity_counts.info?.raw == 0) && (
+        !show_warning || severity_counts.warning?.raw == 0
+    ) && (!show_error || severity_counts.error?.raw == 0) && (
+        !show_success || severity_counts.success?.raw == 0
     )
 
     col(
@@ -223,7 +235,7 @@ export component LogConsole(
             ) as export part filters: Skin<Paint> {
                 text_input(
                     w: clamp(96dp, 1fr, 280dp),
-                    value <=>? search using .change,
+                    value <=>? search ?? local_search using .change,
                     skin: StudioInputSkin,
                     a11y_label: "Search log messages",
                     placeholder: "Search logs…",
@@ -232,38 +244,41 @@ export component LogConsole(
                 }
                 LogFilter(
                     label: "Info",
-                    checked <=>? info,
+                    checked <=>? info ?? local_info,
                     counts: severity_counts.info,
-                    collapse: collapse,
+                    collapse: collapsed,
                 ) {
                     on change => emit self::filters_change()
                 }
                 LogFilter(
                     label: "Warnings",
-                    checked <=>? warning,
+                    checked <=>? warning ?? local_warning,
                     counts: severity_counts.warning,
-                    collapse: collapse,
+                    collapse: collapsed,
                 ) {
                     on change => emit self::filters_change()
                 }
                 LogFilter(
                     label: "Errors",
-                    checked <=>? error,
+                    checked <=>? error ?? local_error,
                     counts: severity_counts.error,
-                    collapse: collapse,
+                    collapse: collapsed,
                 ) {
                     on change => emit self::filters_change()
                 }
                 LogFilter(
                     label: "Success",
-                    checked <=>? success,
+                    checked <=>? success ?? local_success,
                     counts: severity_counts.success,
-                    collapse: collapse,
+                    collapse: collapsed,
                 ) {
                     on change => emit self::filters_change()
                 }
                 if collapsible {
-                    LogFilter(label: "Collapse repeated messages", checked <=>? collapse) {
+                    LogFilter(
+                        label: "Collapse repeated messages",
+                        checked <=>? collapse ?? local_collapse,
+                    ) {
                         on change => emit self::filters_change()
                     }
                 }
@@ -278,12 +293,12 @@ export component LogConsole(
         ) as export part viewport: Skin<Layout, Paint> {
             col(w: 1fr) {
                 slot rows(
-                    query: search,
-                    info: info,
-                    warning: warning,
-                    error: error,
-                    success: success,
-                    collapse: collapse,
+                    query: query,
+                    info: show_info,
+                    warning: show_warning,
+                    error: show_error,
+                    success: show_success,
+                    collapse: collapsed,
                 ) {
                     if empty || len(rows) == 0 || no_visible_levels {
                         slot empty {
@@ -293,19 +308,23 @@ export component LogConsole(
                                 color: $StudioTokens.text.secondary,
                                 a11y_role: .status,
                                 a11y_live: .polite,
+                                aria_valuetext: empty_label,
                                 selectable: false,
                             )
                         }
                     } else {
                         for entry, index in rows key entry.id {
                             let show = match entry.level {
-                                .Info => info,
-                                .Warning => warning,
-                                .Error => error,
-                                .Success => success,
+                                .Info => show_info,
+                                .Warning => show_warning,
+                                .Error => show_error,
+                                .Success => show_success,
                             }
                             if (show || !filters) && (
-                                !collapse || index == 0 || !same_log_message(rows[index - 1], entry)
+                                !collapsed || index == 0 || !same_log_message(
+                                    rows[index - 1],
+                                    entry,
+                                )
                             ) {
                                 LogRow(entry: entry)
                             }

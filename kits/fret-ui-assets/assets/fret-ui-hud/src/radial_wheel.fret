@@ -48,7 +48,7 @@ component RadialMenuSurface(
         radius: 999dp,
         overflow: .clip,
         hit: .opaque,
-        role: .listbox,
+        role: .menu,
         a11y_label: label,
         value: value,
         deadzone: deadzone,
@@ -119,7 +119,7 @@ component RadialMenuView(
                             item_key: item.id,
                             disabled: item.disabled,
                             a11y_label: item.label,
-                            role: .option,
+                            role: .menu_item,
                             selectable: false,
                         ) as export part item: Skin<Paint, Typography, Motion>
                     }

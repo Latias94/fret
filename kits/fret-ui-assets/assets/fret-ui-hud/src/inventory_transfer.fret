@@ -16,6 +16,7 @@ skin TransferSlotSkin(targeted: Bool = false, rejected: Bool = false, high_contr
     bg: $GameTokens.panel
     when targeted && !.disabled {
         when rejected {
+            @transition(prop: .border_color, duration: 0ms, curve: .linear)
             border_color: $GameTokens.damage_ghost
             border_style: .dashed
         }

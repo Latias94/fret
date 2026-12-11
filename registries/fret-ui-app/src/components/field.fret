@@ -93,13 +93,20 @@ export component Field(
                 font_size: $AppTokens.font.size_sm,
                 overflow_wrap: .anywhere,
                 selectable: true,
-            ) as export part description: Skin<Paint, Typography>
+            )
+                as export part description: Skin<Paint, Typography>
+                @visual_from(&field, .invalid, .disabled) {
+                when .invalid { color: $AppTokens.status.danger_ink }
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
         col(
             key: "field_error",
             w: 100%,
+            h: clamp(1.375rem, .fit, .unbounded),
             color: $AppTokens.status.danger_ink,
             font_size: $AppTokens.font.size_sm,
+            line_height: 1.2x,
             role: .alert,
         ) as export part error: Skin<Paint, Typography> {
             slot error {
@@ -108,7 +115,8 @@ export component Field(
                     error,
                     key: description == "" ? "field_hint" : "field_error_text",
                     w: 100%,
-                    h: clamp($AppTokens.font.size_sm * 1.4, .fit, .unbounded),
+                    font_size: $AppTokens.font.size_sm,
+                    line_height: 1.2x,
                     overflow_wrap: .anywhere,
                     selectable: true,
                 ) as export part error_text: Skin<Paint, Typography>
@@ -176,6 +184,7 @@ export component Input(
                 align_y: .center,
                 gap: $AppTokens.space.xs,
                 skin: FieldSkin,
+                aria_invalid: invalid,
             )
                 as export part frame: Skin<Paint>
                 @visual_from(&editor, .focused, .invalid, .readonly, .disabled) {
@@ -183,6 +192,7 @@ export component Input(
                 text_input &editor(
                     key: "input",
                     w: 1fr,
+                    self_align_y: .stretch,
                     skin: EditorInk,
                     value <=>? value using .change,
                     placeholder: placeholder,
@@ -241,12 +251,14 @@ component NumberEditor(
             "",
             key: "number_input",
             w: 1fr,
+            self_align_y: .stretch,
             skin: EditorInk,
             font_numeric: .tabular,
             direction: .ltr,
             a11y_label: label,
             aria_invalid: invalid,
             selectable: false,
+            hit: .opaque,
         ) as export part input: Skin<Paint, Typography>
         row(
             key: "number_increase",

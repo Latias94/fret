@@ -630,7 +630,8 @@ col() {
     let indeterminate = published(&update, &a11y, bar);
     assert_eq!(indeterminate.role(), Role::ProgressIndicator);
     assert_eq!(indeterminate.numeric_value(), None);
-    assert_eq!(indeterminate.label(), Some("Export: In progress"));
+    assert_eq!(indeterminate.label(), Some("Export"));
+    assert_eq!(indeterminate.value(), Some("In progress"));
 }
 
 #[test]

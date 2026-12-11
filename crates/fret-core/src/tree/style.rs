@@ -1004,6 +1004,7 @@ impl UiTree {
 #[derive(PartialEq)]
 pub(super) struct StyleKeys {
     pub(super) order: (Display, i32, [bool; 2]),
+    pub(super) focus_mode: FocusMode,
     pub(super) hit: (
         PointerFilter,
         Corners,
@@ -1073,6 +1074,7 @@ impl StyleColumns {
         let flags = self.flags[id];
         StyleKeys {
             order: (flags.display(), flags.z_index, self.clip_axes(id)),
+            focus_mode: flags.focus_mode(),
             hit: (
                 flags.pointer_filter,
                 self.resolved_corners(id, direction),

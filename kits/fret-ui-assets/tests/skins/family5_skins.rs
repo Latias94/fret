@@ -235,9 +235,9 @@ export component TabsTest() {
     col(w: 320px) {
         button &before(key: "before", a11y_label: "Before", h: 24px)
         tabs &tabs(key: "tabs", value <=> tab_selection, activation: "manual", orientation: .vertical) {
-            on close(key) => emit close(key)
+            on close(key: key) => emit close(key)
             col &tabs_list(key: "tabs_list") as part strip {
-                text &tab_a("Alpha", key: "tab_a", item_key: first_key, h: 28px, w: 130px, closable: true) as part tab
+                text &tab_a("Alpha", key: "tab_a", item_key: first_key, h: 28px, w: 130px, closable: true, hit: .opaque) as part tab
                 if (middle) {
                     text &tab_b(
                         "Beta",
@@ -247,9 +247,10 @@ export component TabsTest() {
                         w: 130px,
                         closable: true,
                         disabled: blocked,
+                        hit: .opaque,
                     ) as part tab
                 }
-                text &tab_c("Gamma", key: "tab_c", item_key: 3u64, h: 28px, w: 130px, closable: true) as part tab
+                text &tab_c("Gamma", key: "tab_c", item_key: 3u64, h: 28px, w: 130px, closable: true, hit: .opaque) as part tab
             }
             text &panel_a("Alpha content", item_key: 1u64, h: 24px) as part panel
             text &panel_b("Beta content", item_key: 2u64, h: 24px) as part panel
@@ -275,7 +276,9 @@ export component DisclosureTest() {
                         frame() as part heading {
                             text &accordion_toggle(row.label, item_key: row.id, h: 32px) as part trigger
                         }
-                        frame &accordion_mark(key: "accordion_mark", w: 14px, h: 14px, hit: .none) @visual_from(&accordion_toggle, .open)
+                        frame &accordion_mark(key: "accordion_mark", w: 14px, h: 14px, hit: .none) @visual_from(&accordion_toggle, .open) {
+                            when .open { rotate: 180deg }
+                        }
                         text &accordion_body(row.content, item_key: row.id, h: 22px) as part content
                     }
                 }
@@ -493,7 +496,10 @@ fn button_gesture_targets(ui: &FretTester, source: &str) -> (NodeId, NodeId, Nod
     let commit = button(ui, "Commit");
     let caption = if source == OFFICIAL {
         let captions: Vec<_> = crate::package_fixtures::parts(ui, "caption")
-            .filter(|&node| ui.tree.parent(node) == Some(commit))
+            .filter(|&node| {
+                std::iter::successors(ui.tree.parent(node), |&ancestor| ui.tree.parent(ancestor))
+                    .any(|ancestor| ancestor == commit)
+            })
             .collect();
         let &[caption] = captions.as_slice() else {
             panic!("expected one Commit caption")
@@ -1211,20 +1217,13 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
                 let entry = native.node(trigger);
                 assert_eq!(entry.role(), Role::Button);
                 assert_eq!(entry.data().is_expanded(), Some(open));
-                if multiple || source == INDEPENDENT {
-                    assert_eq!(
-                        ui.tree.state_attr(mark, "data-visual-open"),
-                        open.then_some("true")
-                    );
-                } else {
-                    ui.pump(Duration::from_millis(250)).unwrap();
-                    let angle = ui.tree.transform(mark).map_or(0.0, |t| t.rotation);
-                    let expected = if open { std::f32::consts::PI } else { 0.0 };
-                    assert!(
-                        (angle - expected).abs() < 0.05,
-                        "angle={angle} expected={expected}"
-                    );
-                }
+                ui.pump_until_settled().unwrap();
+                let angle = ui.tree.transform(mark).map_or(0.0, |t| t.rotation);
+                let expected = if open { std::f32::consts::PI } else { 0.0 };
+                assert!(
+                    (angle - expected).abs() < 0.05,
+                    "angle={angle} expected={expected}"
+                );
                 if open {
                     let content = part(&ui, root, "content", key);
                     assert_eq!(entry.data().controls(), [native.id(content)]);

@@ -46,39 +46,29 @@ skin DockCloseSkin {
     when .disabled { color: $StudioTokens.text.disabled }
 }
 
-component DockTabs(label: String, inout active: RowKey? = null, ...root: Props<Layout, Paint, A11y>) wraps headless::Tabs {
-    event close(key: RowKey)
-    event change(key: RowKey?)
-
-    col &tabs(
-        w: 1fr,
-        bg: $StudioTokens.surface.frame,
-        text_style: $StudioTokens.font.body,
-        ...root,
-        value <=>? active,
-        selection_fallback: .recent,
-        a11y_label: label,
-        key: "tabs",
-    ) as export part dock: Skin<Paint> {
-        slot
-    }
-}
-
 export component DockTabBar(
     label: String = "Workspace",
     tabs: List<DockTab> = [],
     inout active: RowKey? = null,
     group_focused: Bool = true,
     ...root: Props<Layout, Paint, A11y>,
-) {
+) wraps headless::Tabs {
     event close(key: RowKey)
     event change(key: RowKey?)
 
-    state local_active: RowKey? = null
+    state local_active: RowKey? = active
     let selected = is_provided(active) ? active : local_active
 
-    DockTabs(label: label, active <=>? active ?? local_active, ...root)
-        as export part dock = dock: Skin<Paint> {
+    col &tabs(
+        w: 1fr,
+        bg: $StudioTokens.surface.frame,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        value <=>? active ?? local_active,
+        selection_fallback: .recent,
+        a11y_label: label,
+        key: "tabs",
+    ) as export part dock: Skin<Paint> {
         on close(key: key) => emit self::close(key)
         on change(key) => emit self::change(key)
         row(
@@ -89,10 +79,10 @@ export component DockTabBar(
             border_bottom_width: 1px,
             border_bottom_color: $StudioTokens.border.subtle,
         ) {
-            scroll_view(w: 1fr, h: 1fr, axis: .x, gap: $StudioTokens.space.xs, a11y_label: label)
+            row(w: 1fr, h: 1fr, overflow_x: .scroll, gap: $StudioTokens.space.xs, a11y_label: label)
                 as export part strip: Skin<Paint> {
                 for tab in tabs key tab.id {
-                    stack(
+                    stack &dock_tab(
                         w: clamp(48dp, .fit, 240dp),
                         h: 1fr,
                         skin: DockTabSkin(group_focused: group_focused),
@@ -125,7 +115,11 @@ export component DockTabBar(
                                     item_key: tab.id,
                                     hit: .none,
                                     a11y: .decorative,
-                                ) as part dirty_indicator {}
+                                )
+                                    as part dirty_indicator
+                                    @visual_from(&dock_tab, .hover, .focused) {
+                                    when tab.closable && (.hover || .focused) { opacity: 0.0 }
+                                }
                             }
                             if tab.closable {
                                 row(
@@ -137,7 +131,9 @@ export component DockTabBar(
                                     item_key: tab.id,
                                     disabled: tab.disabled,
                                     a11y_label: tab.close_label ?? f"Close {tab.label}",
-                                ) as export part close: Skin<Paint> {
+                                )
+                                    as export part close: Skin<Paint>
+                                    @visual_from(&dock_tab, .hover, .focused) {
                                     Icon(glyph: $Icons.dock_close, size: 14dp, a11y: .decorative)
                                 }
                             }

@@ -1335,15 +1335,35 @@ impl Invalidation {
         let exits = tree.has_pending_selector_changes(|node| {
             mount.node_index(*node).is_some() && tree.is_exiting_snapshot(*node)
         });
-        for node in tree.drain_pseudo_dirty(|node| {
+        let matches = |node: &NodeId| {
             self.readers.pseudo.contains_key(node) || mount.node_index(*node).is_some()
-        }) {
+        };
+        let mut mark = |node: NodeId| {
             if let Some(targets) = self.readers.pseudo.get(&node) {
                 self.work.extend(targets);
             }
             if exits && let Some(index) = mount.node_index(node) {
                 self.work.nodes.insert(index);
             }
+        };
+        for node in tree.drain_pseudo_dirty(matches) {
+            mark(node);
+        }
+        for node in tree.drain_state_attr_changes(matches) {
+            mark(node);
+        }
+    }
+
+    pub(super) fn watch_state_attrs(&self, tree: &mut UiTree) {
+        const ATTRS: [&str; 5] = [
+            "data-active",
+            "data-dragging",
+            "data-scrubbing",
+            "data-drop-target",
+            "data-invalid",
+        ];
+        for &node in self.readers.pseudo.keys() {
+            tree.watch_state_attrs(node, ATTRS);
         }
     }
 

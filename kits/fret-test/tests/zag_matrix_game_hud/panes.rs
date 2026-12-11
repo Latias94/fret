@@ -131,7 +131,7 @@ export component Scene() {
     col(key: "hud", w: 400px, h: 260px) {
         button(a11y_label: "Open chat", key: "open-chat", h: 32px)
         stack(w: 360px, h: 192px) {
-            button(a11y_label: "Behind chat", key: "behind", focusable: false, inset: 0px, anchor: .top_start) {
+            button(a11y_label: "Behind chat", key: "behind", focusable: false, w: 100%, h: 100%, inset: 0px, anchor: .top_start) {
                 on click => emit behind()
             }
             ChatOverlay(key: "hud-chat", messages: messages, draft <=> draft, open: opened)

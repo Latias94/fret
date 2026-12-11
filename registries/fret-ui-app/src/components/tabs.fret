@@ -16,7 +16,6 @@ export struct TabItem {
 }
 
 skin TabSkin {
-    ...FocusSkin
     h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
     pad_x: $AppTokens.space.sm
     pad_y: $AppTokens.space.xs
@@ -33,14 +32,13 @@ skin TabSkin {
         bg: $AppTokens.surface.raised
         border_color: $AppTokens.border.default
     }
-    when .hover && !.disabled {
-        bg: mix_color($AppTokens.surface.elevated, $AppTokens.accent.primary, 0.13)
-    }
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
     when .pressed && !.disabled {
-        bg: mix_color($AppTokens.surface.elevated, $AppTokens.accent.primary, 0.23)
+        bg: $AppTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
+    ...FocusSkin
 }
 
 export component Tabs(
@@ -67,6 +65,7 @@ export component Tabs(
         indicator_duration: $env.prefers_reduced_motion ? 0 : indicator_duration,
         a11y_label: label,
     ) as export part root: Skin<Paint> {
+        on close(key: key) => emit self::close(key)
         on change => {
             if let key = selected {
                 emit self::change(key)
@@ -96,10 +95,9 @@ export component Tabs(
                             item_key: tab.id,
                             closable: tab.closable,
                             disabled: tab.disabled,
+                            hit: .opaque,
                             a11y_label: tab.label,
                         ) as export part tab: Skin<Paint, Typography> {
-                            // Base routes close requests to the keyed tab or its close part.
-                            on close => emit self::close(tab.id)
                             text(tab.label, key: "tab_label", selectable: false)
                             if tab.closable {
                                 frame(
@@ -110,7 +108,6 @@ export component Tabs(
                                     item_key: tab.id,
                                     a11y_label: f"Close {tab.label}",
                                 ) as export part close: Skin<Paint> {
-                                    on close => emit self::close(tab.id)
                                     when .hover && !.disabled { bg: $AppTokens.surface.hover }
                                     when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
                                     icon(
@@ -141,6 +138,9 @@ export component Tabs(
                 item_key: tab.id,
                 a11y_label: tab.label,
             ) as export part panel: Skin<Paint, Typography> {
+                when .focus_visible {
+                    outline: { width: 2px, offset: -2px, color: $AppTokens.border.focus }
+                }
                 slot panel(tab: tab) {
                     text(tab.content, selectable: true)
                 }

@@ -661,3 +661,70 @@ fn decorative_fixed_text_updates_glyphs_and_semantics_without_taffy() {
         assert!(passes > 0, "layout fallback for {id:?} with {text:?}");
     }
 }
+
+#[test]
+fn decorative_fixed_text_accepts_v1_axis_sizing_and_overflow_clip() {
+    use std::sync::Mutex;
+
+    use fret_core::{
+        layout::{AxisSizing, Overflow},
+        observe::{CoreFrameStats, UiObserver},
+    };
+
+    #[derive(Default)]
+    struct LayoutCounts(Mutex<Vec<usize>>);
+    impl UiObserver for LayoutCounts {
+        fn on_frame(&self, stats: CoreFrameStats) {
+            self.0.lock().unwrap().push(stats.layout_passes);
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(160.0);
+            style.height = Length::Px(64.0);
+        }),
+    );
+    let slot = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("42".into()),
+            NodeStyle::default().with(|style| {
+                style.w = Some(AxisSizing::Fixed(Length::Px(72.0)));
+                style.h = Some(AxisSizing::Clamp {
+                    min: Length::Px(20.0),
+                    value: Length::Px(24.0),
+                    max: Length::Px(32.0),
+                });
+                style.overflow_x = Overflow::Clip;
+                style.overflow_y = Overflow::Clip;
+            }),
+        )
+        .unwrap();
+    style(
+        &mut tree,
+        slot,
+        TextStyle::default().with(|style| style.white_space = WhiteSpace::NoWrap),
+    );
+    let observer = Arc::new(LayoutCounts::default());
+    tree.set_observer(Some(observer.clone()));
+    let mut cache = cache(AHEM);
+    solve(&mut tree, &mut cache);
+    let _ = draw(&tree, slot, &mut cache);
+    let bounds = tree.bounds(slot);
+
+    tree.clear_dirty();
+    tree.set_text_decorative_fixed(slot, "999").unwrap();
+    assert!(
+        !tree.dirty_flags(slot).contains(DirtyFlags::LAYOUT),
+        "v1 AxisSizing + Overflow::Clip must use paint-only fast path"
+    );
+    assert!(tree.dirty_flags(slot).contains(DirtyFlags::PAINT));
+    solve(&mut tree, &mut cache);
+    let drawn = draw(&tree, slot, &mut cache);
+    assert_eq!(drawn.glyphs().len(), 3);
+    assert_eq!(observer.0.lock().unwrap().last().copied(), Some(0));
+    assert_eq!(tree.bounds(slot), bounds);
+}

@@ -244,7 +244,7 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
         "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot"
         | "origin_x" | "origin_y" | "mirror_rtl" => CAP_TRANSFORM,
         "a11y" | "role" | "tab_index" => CAP_A11Y,
-        "hit" | "touch_action" => CAP_HIT,
+        "hit" | "hit_slop" | "touch_action" | "forward_focus" | "clear_text" => CAP_HIT,
         "w" | "h" | "size" | "len" | "min" | "max" | "aspect_ratio" | "display" | "overflow"
         | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index" | "align_x"
         | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align" | "self_align_x"

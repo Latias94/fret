@@ -114,7 +114,7 @@ export component NodeGraph(
             }
             slot actions
         }
-        StudioCanvas(label: title, h: clamp(96dp, 1fr, .unbounded))
+        StudioCanvas(label: title, h: clamp(96dp, 1fr, .unbounded), feedback_key: "graph-feedback")
             as export part canvas = canvas: Skin<Paint> {
             fill render {
                 GraphSurface(

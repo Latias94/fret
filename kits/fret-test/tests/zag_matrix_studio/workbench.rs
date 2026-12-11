@@ -319,7 +319,7 @@ LogConsole(rows: rows, empty_label: "No matching log entries") {
 "#,
         &[("rows", log_rows(""))],
     );
-    let search = part(&ui, "search");
+    let search = labelled_role(&ui, "Search log messages", Some(SemanticsRole::TextInput));
     let query_logs = |ui: &mut FretTester, query| {
         replace_text(ui, search, query);
         let output = ui.take_output();
@@ -419,7 +419,12 @@ extern query: String
             .style(row)
             .unwrap()
             .decoration
-            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing result decoration in {:?}",
+                    ui.tree.pseudo_state(row)
+                )
+            })
             .shadows
             .into_iter()
             .find(|shadow| shadow.inset && shadow.spread == 2.0)

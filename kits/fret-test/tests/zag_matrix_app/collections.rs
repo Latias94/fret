@@ -348,9 +348,9 @@ export component Main() {
             value <=> picked,
             label: "Species",
             items: [
-            { id: 7, label: "Aster" },
-            { id: 8u64, label: "Birch", disabled: true },
-        ],
+                { id: "Aster", label: "Aster" },
+                { id: "Birch", label: "Birch", disabled: true },
+            ],
         )
     }
 }

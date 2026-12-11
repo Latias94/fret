@@ -28,6 +28,8 @@ extern title: String = "title"
 
 extern covered: Bool = "covered"
 
+extern readonly reduced_transparency: Bool
+
 extern urgency: hud::ObjectiveUrgency = "urgency"
 
 extern progress: Number = "progress"
@@ -59,10 +61,11 @@ export component Paused() {
                 status: "Round halted",
                 controller_hint: title,
                 keyboard_hint: "Esc  Resume",
+                reduced_transparency: reduced_transparency,
             ) {
                 fill actions {
-                    button(key: "resume", label: "Resume", h: 32px, bg: #D0E6F5, color: #111B26) {
-                        on click => emit resume()
+                    hud::HudButton(key: "resume", label: "Resume", w: .fill, h: 32px) {
+                        on press => emit resume()
                     }
                 }
             }
@@ -187,12 +190,13 @@ fn game_store(title: &str) -> DataStore {
     set(&mut store, "urgency", 1_u64);
     set(&mut store, "progress", 0.35);
     set(&mut store, "covered", true);
+    set(&mut store, "reduced_transparency", false);
     set(&mut store, "viewport", 0_u64);
     store
 }
 
 fn mount(blueprint: UiBlueprint, name: &str, size: (f32, f32), store: DataStore) -> FretTester {
-    FretTester::mount_with_store(blueprint, name, size, &[], store)
+    FretTester::mount_with_store(blueprint, name, size, fret_base::CONTROL_TAGS, store)
         .unwrap_or_else(|error| panic!("mount {name}: {error}"))
 }
 
@@ -293,22 +297,19 @@ fn all_recipes_fit_each_viewing_distance_and_long_locale() {
         (1_u64, "handheld", 1.25, (600., 400.)),
         (2_u64, "tv", 1.5, (1280., 720.)),
     ] {
-        for (locale, title, fit) in [
-            ("en-US", "Checkpoint", 1.0),
+        for (locale, title) in [
+            ("en-US", "Checkpoint"),
             (
                 "de-DE",
                 "Wiederherstellung der Verteidigungszentrale am Kontrollpunkt",
-                0.8,
             ),
             (
                 "ru",
                 "Сверхдальняя радиолокационная станция на северном направлении",
-                0.8,
             ),
             (
                 "zh-Hans",
                 "三千人上下一千人不下三千人上下一千人不下三千人上下一千人不下三千人上下一千人不下三千人上下一千人不下",
-                0.8,
             ),
         ] {
             for (name, key, base_width) in [
@@ -369,8 +370,8 @@ fn all_recipes_fit_each_viewing_distance_and_long_locale() {
                             .is_some_and(|node| node.role == role)
                     })
                     .unwrap_or_else(|| panic!("{context}: missing title"));
-                let expected = (if heading { 1.25 } else { 0.875 }) * scale * fit;
-                let Length::Rem(actual) = ui.tree.text_style(label).unwrap().font_size else {
+                let expected = (if heading { 1.25 } else { 0.875 }) * scale;
+                let Some(Length::Rem(actual)) = ui.tree.effective_font_size(label) else {
                     panic!("{context}: expected a scalable label");
                 };
                 assert!(
@@ -472,7 +473,7 @@ fn pause_projects_actions_and_honors_reduced_transparency() {
         size,
         game_store("Game paused"),
     );
-    pump(&mut ui);
+    ui.pump_until_settled().unwrap();
     let pause = node(&ui, "game-pause");
     assert!(ui.tree.style(pause).unwrap().background.a < 1.0);
     let status = text_node(&ui, "Round halted");
@@ -486,14 +487,23 @@ fn pause_projects_actions_and_honors_reduced_transparency() {
     );
     ui.click(&Finder::Key("resume"), true).unwrap();
     pump(&mut ui);
-    assert!(ui.take_output().actions.iter().any(|event| {
-        matches!(event, fret_core::UiAction::Trigger { action, .. }
-            if ui.store.action_interner().resolve(*action) == Some("game.resume"))
-    }));
+    let output = ui.take_output();
+    assert!(
+        output.actions.iter().any(|event| {
+            matches!(event, fret_core::UiAction::Trigger { action, .. }
+                if ui.store.action_interner().resolve(*action) == Some("game.resume"))
+        }),
+        "resume action: {output:?}"
+    );
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(size.into()), 1.0, 1.0);
     environment.reduced_transparency = true;
     ui.store
         .set_surface_environment(&ui.tree, ui.root(), environment);
+    set(
+        &mut ui.store,
+        "reduced_transparency",
+        environment.reduced_transparency,
+    );
     pump(&mut ui);
     assert_eq!(ui.tree.style(pause).unwrap().background.a, 1.0);
     assert_clean_layout(&ui, "reduced transparency pause");
@@ -633,9 +643,11 @@ fn curtain_fades_in_both_directions_and_snaps_with_reduced_motion() {
             assert_eq!(opacity(&ui, curtain), end);
             covered_pixel = sample(&ui);
         } else {
+            assert_eq!(sample(&ui), clear);
+            // A settled exit snapshot is reclaimed at the next frame boundary.
+            pump(&mut ui);
             assert_eq!(live_curtain(&ui), None);
             assert!(ui.tree.kind(curtain).is_none());
-            assert_eq!(sample(&ui), clear);
         }
         assert!(
             covered_pixel < midpoint && midpoint < clear,
@@ -686,7 +698,7 @@ export component PIE() {
         }
         col(w: 100%) @theme(apply: [tv_viewport ? tv : null, $env.prefers_high_contrast ? hud_high_contrast : null]) {
             hud::ObjectiveBanner(title: "Secure relay", progress: 0.4)
-            frame(key: "game-token-sample", h: 8px, bg: $GameTokens.panel)
+            frame(key: "game-token-sample", w: .fill, h: 8px, bg: $GameTokens.panel)
         }
     }
 }

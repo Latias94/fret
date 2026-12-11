@@ -86,6 +86,7 @@ component TooltipPopup(
         delay: delay,
         close_delay: close_delay,
         warm_group: warm_group,
+        trigger_wrapper: attached,
     ) @portal_host(space: .local, clip: .surface, modal: .surface) {
         TooltipTrigger &trigger(label: trigger_label, message: message, attached: attached)
             as export part trigger = trigger {
@@ -126,6 +127,7 @@ export component HoverCard(
         warm_group: warm_group,
         placement_gap: 8,
         placement_margin: 4,
+        trigger_wrapper: attached,
     )
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {

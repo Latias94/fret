@@ -11,10 +11,11 @@ skin StatusBarSkin(tone: StatusTone = .Neutral) {
     pad_start: $StudioTokens.space.md
     pad_end: $StudioTokens.space.md
     bg: $StudioTokens.surface.frame
+    border_top_width: 1px
+    border_color: $StudioTokens.border.hairline
     color: $StudioTokens.text.secondary
     text_style: $StudioTokens.font.body
     font_size: $StudioTokens.font.size_sm
-    border: { width: 1px, color: $StudioTokens.border.hairline }
     when tone == .Info { color: $StudioTokens.status.info }
     when tone == .Success { color: $StudioTokens.status.success }
     when tone == .Warning { color: $StudioTokens.status.warning }
@@ -29,7 +30,7 @@ export component StatusBar(
     tone: StatusTone = .Neutral,
     ...root: Props<Layout, Paint, A11y>,
 ) {
-    row &status_bar(w: 1fr, skin: StatusBarSkin(tone: tone), align_y: .center, ...root)
+    row &status_bar(w: 100%, skin: StatusBarSkin(tone: tone), align_y: .center, ...root)
         as export part status: Skin<Paint, Typography> {
         text(
             label,

@@ -65,10 +65,7 @@ skin MenuTriggerSkin {
 
 skin MenuRowSkin(destructive: Bool = false) {
     ...StudioSelectionSkin
-    when destructive && .hover && !.disabled {
-        bg: $StudioTokens.status.danger_tint
-        color: $StudioTokens.status.danger
-    }
+    when destructive && .hover && !.pressed && !.disabled { bg: $StudioTokens.status.danger_tint }
 }
 
 skin MenuCheckSkin {
@@ -83,12 +80,13 @@ component MenuCaption(
     shortcut: String? = null,
     nested: Bool = false,
     fit: Bool = false,
+    ink: Color = $StudioTokens.text.primary,
 ) {
     row(w: fit ? .fit : 1fr, align_y: .center, gap: $StudioTokens.space.sm, hit: .none) {
         if let icon = glyph {
             Icon(glyph: icon, size: 14dp, a11y: .decorative)
         }
-        text(label, w: fit ? .fit : 1fr, truncate: !fit, selectable: false)
+        text(label, w: fit ? .fit : 1fr, truncate: !fit, selectable: false, color: ink)
             as export part label: Skin<Paint, Typography>
         if let keys = shortcut {
             text(
@@ -113,6 +111,7 @@ component CheckMenuOption(
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::MenuItemCheckbox {
     event change(checked: Bool)
+    event select(key: RowKey)
 
     row(
         w: 1fr,
@@ -126,6 +125,8 @@ component CheckMenuOption(
         a11y_label: item.label,
         disabled: item.disabled,
     ) {
+        on change(value) => emit self::change(value == true)
+        on click => emit self::select(item.id)
         icon($Icons.check, size: 14dp, skin: MenuCheckSkin, a11y: .decorative) as part indicator
         MenuCaption(label: item.label, glyph: item.icon, shortcut: item.shortcut)
     }
@@ -138,6 +139,7 @@ component RadioMenuOption(
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::MenuItemRadio {
     event change(checked: Bool)
+    event select(key: RowKey)
 
     row(
         w: 1fr,
@@ -153,6 +155,8 @@ component RadioMenuOption(
         group: item.group,
         host_owned_group: item.checked != null,
     ) {
+        on change(value) => emit self::change(value == true)
+        on click => emit self::select(item.id)
         icon($Icons.check, size: 14dp, skin: MenuCheckSkin, a11y: .decorative) as part indicator
         MenuCaption(label: item.label, glyph: item.icon, shortcut: item.shortcut)
     }
@@ -169,18 +173,14 @@ component CheckableMenuOption(
     if item.kind == .Radio {
         RadioMenuOption(item: item, close_on_select: close_on_select, checked <=>? checked)
             as part entry {
-            on change(next) => {
-                emit self::check({ key: item.id, checked: next })
-                emit self::select(item.id)
-            }
+            on change(next) => emit self::check({ key: item.id, checked: next })
+            on select(key) => emit self::select(key)
         }
     } else {
         CheckMenuOption(item: item, close_on_select: close_on_select, checked <=>? checked)
             as part entry {
-            on change(next) => {
-                emit self::check({ key: item.id, checked: next })
-                emit self::select(item.id)
-            }
+            on change(next) => emit self::check({ key: item.id, checked: next })
+            on select(key) => emit self::select(key)
         }
     }
 }
@@ -203,7 +203,12 @@ component ActionMenuOption(
         disabled: item.disabled,
     ) {
         on select => emit self::select(item.id)
-        MenuCaption(label: item.label, glyph: item.icon, shortcut: item.shortcut)
+        MenuCaption(
+            label: item.label,
+            glyph: item.icon,
+            shortcut: item.shortcut,
+            ink: item.disabled ? $StudioTokens.text.disabled : item.destructive ? $StudioTokens.status.danger : $StudioTokens.text.primary,
+        )
     }
 }
 

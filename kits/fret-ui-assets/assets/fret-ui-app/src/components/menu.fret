@@ -293,7 +293,9 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             focusable: false,
             a11y_label: item.label,
         ) as export part content: Skin<Paint, Typography> {
-            slot items
+            col(w: 100%, align_x: .stretch) {
+                slot items
+            }
         }
     }
 }
@@ -519,13 +521,15 @@ export component Menu(
                     selectable: false,
                 ) as export part title: Skin<Paint, Typography>
             }
-            slot items {
-                MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
-                    on select(key) => emit self::select(key)
-                    on check_request(request) => emit self::check_request(request)
-                    export part entry = entry
-                    export part label = label
-                    export part indicator = indicator
+            col(w: 100%, align_x: .stretch) {
+                slot items {
+                    MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
+                        on select(key) => emit self::select(key)
+                        on check_request(request) => emit self::check_request(request)
+                        export part entry = entry
+                        export part label = label
+                        export part indicator = indicator
+                    }
                 }
             }
         }

@@ -134,11 +134,11 @@ export component Story() {
             selectable: false,
         )
         flow(wrap: true, w: 100%, gap: $AppTokens.space.xl, align_y: .start) {
-            col(w: clamp(0dp, 100%, 352dp), gap: $AppTokens.space.md) {
+            col(w: clamp(0dp, 352dp, 100%), gap: $AppTokens.space.md) {
                 Calendar(view: calendar_view ?? sample_month, w: 100%)
                 DateField(view: sample_date_field, label: "Appointment date")
             }
-            col(w: clamp(0dp, 100%, 320dp), gap: $AppTokens.space.md) {
+            col(w: clamp(0dp, 320dp, 100%), gap: $AppTokens.space.md) {
                 DatePicker(
                     view: date_view ?? {
                         open: false,

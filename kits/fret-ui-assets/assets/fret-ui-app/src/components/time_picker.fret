@@ -44,16 +44,16 @@ export(package) skin DateTimeSegmentSkin {
     when .invalid { color: $AppTokens.status.danger_ink }
 }
 
-component TimeSlotList(slots: List<TimePickerSlot>, inout selected: String = "", label: String) wraps headless::Listbox {
+skin TimeDigitSkin {
+    ...DateTimeSegmentSkin
+    w: clamp(2rem, .fit, .unbounded)
+}
+
+component TimeSlotList(slots: List<TimePickerSlot>, selected: String, label: String) wraps headless::Listbox {
     event change(String)
-    scroll_view(
-        w: 100%,
-        h: clamp(0dp, .fit, 200dp),
-        axis: .y,
-        value <=>? selected,
-        a11y_label: label,
-    ) as export part content: Skin<Paint> {
-        on change => emit self::change(selected)
+    scroll_view(w: 100%, h: clamp(0dp, .fit, 200dp), axis: .y, value: selected, a11y_label: label)
+        as export part content: Skin<Paint> {
+        on change(key: time) => emit self::change(time)
         for item in slots key item.time {
             text(
                 item.label,
@@ -80,7 +80,6 @@ export component TimePicker(
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) wraps headless::TimePicker {
     event select_slot(String)
-    state suggested: String = view.value
     col(w: 100%, gap: $AppTokens.space.xs, ...root, a11y_label: label)
         as export part root: Skin<Paint> {
         text(label, font_weight: 500, selectable: false)
@@ -97,7 +96,7 @@ export component TimePicker(
             export part meridiem = meridiem
         }
         if show_slots && len(view.slots) > 0 {
-            TimeSlotList(slots: view.slots, selected <=> suggested, label: slots_label) {
+            TimeSlotList(slots: view.slots, selected: view.value, label: slots_label) {
                 on change(time) => emit self::select_slot(time)
             }
         }
@@ -122,7 +121,7 @@ export component TimeSegments(
                 "hour" => {
                     text(
                         segment.text,
-                        skin: DateTimeSegmentSkin,
+                        skin: TimeDigitSkin,
                         a11y_label: hour_label,
                         selectable: false,
                     ) as export part hour: Skin<Paint, Typography> {
@@ -132,7 +131,7 @@ export component TimeSegments(
                 "minute" => {
                     text(
                         segment.text,
-                        skin: DateTimeSegmentSkin,
+                        skin: TimeDigitSkin,
                         a11y_label: minute_label,
                         selectable: false,
                     ) as export part minute: Skin<Paint, Typography> {
@@ -142,7 +141,7 @@ export component TimeSegments(
                 "second" => {
                     text(
                         segment.text,
-                        skin: DateTimeSegmentSkin,
+                        skin: TimeDigitSkin,
                         a11y_label: second_label,
                         selectable: false,
                     ) as export part second: Skin<Paint, Typography> {

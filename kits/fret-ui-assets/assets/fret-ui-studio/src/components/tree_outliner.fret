@@ -70,6 +70,7 @@ component OutlinerTree(
         selection_mode: .multiple,
         row_template: row_template,
         row_height: $StudioDensityTokens.density.row,
+        indentation: $StudioTokens.space.xl + $StudioTokens.space.sm,
         row_capacity: row_capacity,
         row_overscan: 2,
         drag_kind: drag_kind,

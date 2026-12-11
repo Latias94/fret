@@ -26,13 +26,16 @@ export component InspectorSection(
     reveal_duration: Duration = 0ms,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Collapsible {
+    state local_expanded: Bool = expanded
+
     col &section(
         w: 1fr,
         bg: $StudioTokens.surface.panel,
         color: $StudioTokens.text.primary,
         text_style: $StudioTokens.font.body,
         ...root,
-        open <=>? expanded,
+        open <=>? expanded ?? local_expanded,
+        atomic_change: true,
         reveal_duration: $env.prefers_reduced_motion ? 0ms : reveal_duration,
     ) as export part section: Skin<Paint> {
         row(
@@ -40,6 +43,7 @@ export component InspectorSection(
             align_y: .center,
             pad_end: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
+            border_color: $StudioTokens.border.default,
         ) {
             row &trigger(
                 w: 1fr,

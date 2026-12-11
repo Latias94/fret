@@ -1698,7 +1698,11 @@ impl UiTree {
         let changed = self.style_changed(id, flags, old.order != new.order, old.hit != new.hit);
         if old.order.0 != Display::None && new.order.0 == Display::None {
             self.on_lifecycle_transition(Transition::NodeHidden(id));
-        } else if old.order.0 != Display::Contents && new.order.0 == Display::Contents {
+        } else if (old.order.0 != Display::Contents && new.order.0 == Display::Contents)
+            || (old.focus_mode != FocusMode::None
+                && new.focus_mode == FocusMode::None
+                && self.focus_mode(id) == FocusMode::None)
+        {
             self.recover_focus_where(id, |_, focused| focused == id);
         }
         changed

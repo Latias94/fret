@@ -16,9 +16,7 @@ export struct CommandItem {
 
 skin CommandOptionSkin {
     ...StudioSelectionSkin
-    when .selected && !.disabled {
-        box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus }
-    }
+    when .selected { box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus } }
     when .pressed && !.disabled {
         bg: $StudioTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
@@ -36,11 +34,13 @@ export component CommandPalette(
     event select(key: RowKey)
     event submit()
 
+    state local_query: String = query
+
     col(
         w: .fit,
         ...root,
         open <=>? open,
-        query: query,
+        query: is_provided(query) ? query : local_query,
         authored_results: commands != null,
         placement_inset: 24dp,
         scrim_color: $StudioTokens.scrim.modal,
@@ -62,7 +62,7 @@ export component CommandPalette(
             text_input(
                 w: 1fr,
                 skin: StudioInputSkin,
-                value <=>? query using .change,
+                value <=>? query ?? local_query using .change,
                 a11y_label: "Search commands",
                 placeholder: "Type a command…",
             ) as export part input: Skin<Paint, Typography> {
@@ -81,8 +81,13 @@ export component CommandPalette(
                             disabled: command.disabled,
                         ) as part option {
                             on click => emit self::select(command.id)
-                            text(command.label, w: 1fr, truncate: true, selectable: false)
-                                as part option_label
+                            text(
+                                command.label,
+                                w: 1fr,
+                                hit: .none,
+                                truncate: true,
+                                selectable: false,
+                            ) as part option_label
                             if let shortcut = command.shortcut {
                                 text(
                                     shortcut,
@@ -90,6 +95,7 @@ export component CommandPalette(
                                     font_family: $StudioTokens.font.mono,
                                     font_numeric: .tabular,
                                     color: $StudioTokens.text.secondary,
+                                    hit: .none,
                                     selectable: false,
                                 ) as part shortcut
                             }
@@ -98,13 +104,17 @@ export component CommandPalette(
                 } else {
                     slot results {
                         for result_slot in [1u64, 2u64, 3u64, 4u64, 5u64] key result_slot {
-                            text(
-                                "",
-                                w: 1fr,
-                                skin: CommandOptionSkin,
-                                truncate: true,
-                                selectable: false,
-                            ) as part option
+                            row(w: 1fr, align_y: .center, skin: CommandOptionSkin) as part option {
+                                text("", w: 1fr, hit: .none, truncate: true, selectable: false)
+                                    as part option_label
+                                text(
+                                    "",
+                                    font_family: $StudioTokens.font.mono,
+                                    color: $StudioTokens.text.secondary,
+                                    hit: .none,
+                                    selectable: false,
+                                ) as part shortcut
+                            }
                         }
                     }
                 }

@@ -22,7 +22,7 @@ export component Form(
         labelled_by: labelled_by,
     ) as export part root: Skin<Layout, Paint> {
         on submit => emit self::submit()
-        col as part label {
+        col(display: .contents) as part label {
             slot label
         }
         slot

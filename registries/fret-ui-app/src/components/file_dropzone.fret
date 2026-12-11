@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { Button, FocusSkin } from "./button.fret"
+import { PressButton, FocusSkin } from "./button.fret"
 
 export component FileDropzone(
     label: String = "Drop files here",
@@ -28,6 +28,7 @@ export component FileDropzone(
             bg: $AppTokens.surface.elevated,
             radius: $AppTokens.radius.lg,
             border: { width: 1px, color: $AppTokens.border.default },
+            border_style: .dashed,
             skin: FocusSkin,
             drop_kinds: disabled ? null : "external-files",
             aria_invalid: invalid || error != "",
@@ -35,9 +36,11 @@ export component FileDropzone(
         ) as export part target: Skin<Paint> {
             when .drop_target {
                 bg: $AppTokens.accent.selection_subtle;
-                border_color: $AppTokens.accent.selection
+                border_color: $AppTokens.accent.selection;
+                border_style: .solid
             }
             when .invalid { border_color: $AppTokens.status.danger }
+            when .invalid && .drop_target { bg: $AppTokens.status.danger_tint }
             if show_icon {
                 Icon(
                     glyph: $Icons.folder_open,
@@ -57,8 +60,19 @@ export component FileDropzone(
                     as export part error: Skin<Paint, Typography>
             }
             if show_browse {
-                Button(label: browse_label, variant: .Outline, size: .Sm, disabled: disabled)
-                    as export part browse = trigger {
+                text &keyboard_hint(
+                    "Press Enter to browse for files.",
+                    key: "file_dropzone_keyboard_hint",
+                    color: $AppTokens.text.secondary,
+                    selectable: false,
+                )
+                PressButton(
+                    label: browse_label,
+                    variant: .Outline,
+                    size: .Sm,
+                    disabled: disabled,
+                    described_by: &keyboard_hint,
+                ) as export part browse = trigger {
                     on activate => emit self::browse()
                 }
             }

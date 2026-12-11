@@ -1401,7 +1401,12 @@ fn live_component_names<'a>(
                     && span.start >= declaration.start
                     && span.start + span.len <= declaration.start + declaration.len
             });
-            live.then(|| (path, component.arg(0).and_then(|entry| entry.as_str()).unwrap()))
+            live.then(|| {
+                (
+                    path,
+                    component.arg(0).and_then(|entry| entry.as_str()).unwrap(),
+                )
+            })
         })
         .collect()
 }
@@ -1533,27 +1538,79 @@ export component Story() {
         ),
     ];
     for (blueprint, size) in &stories {
-        let mut ui = mount_registry_blueprint(
-            "app",
-            "Story",
-            blueprint.clone(),
-            *size,
-            DataStore::new(),
-        );
+        let mut ui =
+            mount_registry_blueprint("app", "Story", blueprint.clone(), *size, DataStore::new());
         ui.pump(Duration::ZERO).unwrap();
         sources.extend(live_component_sources(&pack, &ui, blueprint));
         components.extend(live_component_names(&pack, &ui, blueprint));
     }
     all_components_are_live(pack.assets.keys().map(String::as_str), &sources);
 
+    // Delegating components may own no node spans. Check their mounted roots by handle.
+    let catalog = package_fixtures::fixture(
+        r#"@fret(1)
+import { Empty, HoldButton, NumberField, Progress, RangeSlider, Select, Submenu, light } from "@fret_ui/app"
+
+export component Story() {
+    state limits: List<Number> = [20.0, 80.0]
+    col(w: 640px, gap: 8px) @theme(apply: light) {
+        HoldButton(label: "Hold to export")
+        Empty &empty(title: "No exports")
+        NumberField &number(label: "Retries", value: 2)
+        Progress &progress(label: "Export progress", value: 40)
+        RangeSlider &range(label: "Export range", value <=> limits)
+        Select &select(label: "Format", items: ["PNG", "JPEG"], value: "PNG")
+        Submenu &submenu(item: { id: 1u64, label: "Export", items: [{ id: 2u64, label: "PNG" }] })
+    }
+}
+"#,
+    );
+    let mut ui = mount_registry_blueprint(
+        "app",
+        "Story",
+        catalog.clone(),
+        (720.0, 640.0),
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    components.extend(live_component_names(&pack, &ui, &catalog));
+    let mount = ui.mounted().unwrap();
+    for (path, name, handle) in [
+        ("components/empty_state.fret", "Empty", "empty"),
+        ("components/field.fret", "NumberField", "number"),
+        ("components/menu.fret", "Submenu", "submenu"),
+        ("components/progress.fret", "Progress", "progress"),
+        ("components/select.fret", "Select", "select"),
+        ("components/slider.fret", "RangeSlider", "range"),
+    ] {
+        let root = mount
+            .named_node(handle)
+            .unwrap_or_else(|| panic!("missing live {name}"));
+        assert!(ui.tree.eligibility(root).is_painted(), "{name} must paint");
+        let bounds = ui.tree.bounds(root).unwrap();
+        assert!(
+            bounds.width > 0.0 && bounds.height > 0.0,
+            "{name}: {bounds:?}"
+        );
+        components.insert((path, name));
+    }
+
     // Several exported components share a file, so also check that each is used.
-    let missing: Vec<_> = fixture.declarations("component").filter(|node| node.exported).filter_map(|component| {
-        let source = fixture.source_snapshot(component.span.file_id)?;
-        let path = pack.relative(source.uri()?.as_str())?;
-        let name = component.arg(0).and_then(|entry| entry.as_str()).unwrap();
-        (path.starts_with("components/") && !components.contains(&(path, name))).then_some((path, name))
-    }).collect();
-    assert!(missing.is_empty(), "missing live App components: {missing:?}");
+    let missing: Vec<_> = fixture
+        .declarations("component")
+        .filter(|node| node.exported)
+        .filter_map(|component| {
+            let source = fixture.source_snapshot(component.span.file_id)?;
+            let path = pack.relative(source.uri()?.as_str())?;
+            let name = component.arg(0).and_then(|entry| entry.as_str()).unwrap();
+            (path.starts_with("components/") && !components.contains(&(path, name)))
+                .then_some((path, name))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing live App components: {missing:?}"
+    );
 }
 
 fn mount_gallery(blueprint: UiBlueprint, size: [u32; 2], rtl: bool) -> FretTester {
@@ -1792,6 +1849,16 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
             .unwrap();
         check_registry_semantics(&tester);
         if kind == "studio" {
+            let mut sources = live_component_sources(&pack, &tester, &blueprint);
+            let graph = Finder::Role(SemanticsRole::Tab)
+                .and(Finder::Label("Material graph, unsaved changes"));
+            tester.click(&graph, true).unwrap();
+            tester.pump(Duration::ZERO).unwrap();
+            sources.extend(live_component_sources(&pack, &tester, &blueprint));
+            let viewport = Finder::Role(SemanticsRole::Tab).and(Finder::Label("Viewport"));
+            tester.click(&viewport, true).unwrap();
+            tester.pump(Duration::ZERO).unwrap();
+
             let gallery = std::str::from_utf8(&pack.assets["gallery.fret"].0).unwrap();
             let gallery = ast::Module::cast(fret_syntax::parse(gallery).root()).unwrap();
             let imports: Vec<_> = gallery
@@ -1804,10 +1871,7 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
                         .to_owned()
                 })
                 .collect();
-            all_components_are_live(
-                imports.iter().map(String::as_str),
-                &live_component_sources(&pack, &tester, &blueprint),
-            );
+            all_components_are_live(imports.iter().map(String::as_str), &sources);
             assert_registry_token_values("studio");
         }
         let root = keyed(&tester, "viewport");
@@ -4049,9 +4113,9 @@ export component Fixture() {
                 health: 0.4, ghost: 0.75, shield: 0.2, downed: downed }])
         TimelineEditor(
             rows: [
-                { id: 2u64, label: "Position", top: 0px, height: 28px, group: false,
+                { id: "position", label: "Position", top: 0px, height: 28px, group: false,
                   child: false, collapsed: false, muted: downed, locked: false, selected: false },
-                { id: 3u64, label: "Rotation", top: 28px, height: 28px, group: false,
+                { id: "rotation", label: "Rotation", top: 28px, height: 28px, group: false,
                   child: false, collapsed: false, muted: false, locked: downed, selected: false },
             ],
             w: 420px,
@@ -4573,10 +4637,7 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
 
     let mut store = DataStore::new();
     let position = store.path("position");
-    assert!(store.set(
-        position,
-        record([("x", 1.0.into()), ("y", 2.0.into()), ("z", 3.0.into())])
-    ));
+    assert!(store.set(position, UiValue::Vec3([1.0, 2.0, 3.0])));
     let explicit_x = store.path("explicit_x");
     assert!(store.set(explicit_x, 99.0.into()));
     let mut tester = mount_studio_component(
@@ -4882,7 +4943,7 @@ ContextMenu(key: "context", open <=> context_open, items: [
     assert!(tester.mounted().unwrap().live_nodes().any(|node| {
         std::iter::successors(Some(node), |&node| tester.tree.parent(node))
             .any(|node| node == rename_item)
-            && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Sprite { texture, .. }) if texture.0 != 0)
+            && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Icon(icon)) if !icon.paths().is_empty())
     }), "the Rename command must render its registered icon");
     assert!(
         matches!(tester.tree.text_content(package_fixtures::part(&tester, "shortcut")), Some(fret_core::text::TextContent::Plain(shortcut)) if shortcut == "F2")
@@ -5021,6 +5082,7 @@ SplitPanel(key: "split", value <=> split_ratio, label: "Resize views", reset_rat
 fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     use fret_core::NodeKind;
     use fret_data::runtime::FretBundle;
+    use fret_render::{Icon, IconStyle, StrokeLineCap, StrokeLineJoin};
 
     let mut store = DataStore::new();
     set_list(
@@ -5060,15 +5122,18 @@ ToggleButton(key: "toggle_button", label: "Snap orbit", icon: $Icons.pin, checke
             .expect("registered icon binding");
         let path = format!("assets/icons/{name}.svg");
         assert_eq!(bundle.string(asset.path_id), Some(path.as_str()));
-        assert!(
-            matches!(tester.tree.kind(node), Some(NodeKind::Sprite { texture, .. }) if texture.0 != 0),
-            "expected {name} to render its registered icon"
-        );
+        let Some(NodeKind::Icon(icon)) = tester.tree.kind(node) else {
+            panic!("expected {name} to render its registered vector icon");
+        };
+        assert_eq!(icon.view_box(), Icon::DEFAULT_VIEW_BOX, "{name}");
+        let [registered] = icon.paths() else {
+            panic!("{name} must render one path");
+        };
         let source = package_fixtures::source(&format!("@fret_ui/icons/{path}"));
-        assert_eq!(source.matches("<path d=\"").count(), 1);
-        assert!(source.contains(&format!("stroke-width=\"{width}\"")));
-        assert!(source.contains("stroke-linecap=\"round\""));
-        assert!(source.contains("stroke-linejoin=\"round\""));
+        assert!(source.contains(&format!("<path d=\"{}\"", registered.data)));
+        assert_eq!(registered.style, IconStyle::Stroke { width }, "{name}");
+        assert_eq!(registered.line_cap, StrokeLineCap::Round, "{name}");
+        assert_eq!(registered.line_join, StrokeLineJoin::Round, "{name}");
     };
     icon_path(
         &tester,

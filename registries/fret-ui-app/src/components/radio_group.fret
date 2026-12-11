@@ -29,13 +29,14 @@ export component RadioGroup(
         disabled: disabled,
         aria_invalid: aria_invalid,
         a11y_label: label,
+        labelled_by: &group_label,
     ) as export part root: Skin<Paint, Typography> {
         on change => {
             if let key = selected {
                 emit self::change(key)
             }
         }
-        text(label, font_weight: 500, selectable: false)
+        text &group_label(label, font_weight: 500, selectable: false)
             as export part label: Skin<Paint, Typography>
         flow(
             w: 100%,
@@ -53,8 +54,10 @@ export component RadioGroup(
                     disabled: item.disabled,
                     aria_invalid: aria_invalid,
                 ) as export part item: Skin<Paint, Typography> {
+                    when .pressed && !.disabled { bg: $AppTokens.accent.subtle }
                     frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
                         frame(
+                            key: "radio_indicator",
                             w: 16px,
                             h: 16px,
                             anchor: .center,

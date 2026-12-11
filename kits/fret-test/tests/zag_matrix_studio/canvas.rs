@@ -93,7 +93,10 @@ export component Main() {
         store,
     );
     let canvas = keyed(&ui, "graph-canvas");
-    let feedback = keyed(&ui, "graph-feedback");
+    let feedback = ui
+        .tree
+        .find_by_key(ui.root(), "graph-feedback")
+        .expect("decorative graph focus ring");
     let minimap = Finder::Label("Minimap").find(&ui.snapshot())[0];
     assert!(graph.set_viewport(ui.tree.bounds(canvas).unwrap()));
     assert!(graph.set_view([125.0, 28.0], 1.0));

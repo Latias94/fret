@@ -52,6 +52,7 @@ export component TransitionCurtain(
                     text(
                         loading_text ?? label,
                         key: "game-curtain-loading",
+                        color: $GameTokens.ink,
                         font_size: $GameTokens.title_size * $GameViewportTokens.scale,
                         font_weight: 600,
                         text_align: .center,

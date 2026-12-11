@@ -435,14 +435,33 @@ impl vm::VmInputs for Inputs<'_> {
     }
 }
 
+pub(super) fn pseudo_bits_for_node(tree: &UiTree, id: NodeId, forced: PseudoState) -> u16 {
+    let mut mask = (u16::from(layout_direction(tree, id).is_rtl()) << 6)
+        | pseudo_mask(tree.pseudo_state(id) | forced);
+    if tree.state_attr(id, "data-active") == Some("true") {
+        mask |= 1 << 11;
+    }
+    if tree.state_attr(id, "data-dragging") == Some("true")
+        || tree.state_attr(id, "data-scrubbing") == Some("true")
+    {
+        mask |= 1 << 12;
+    }
+    if tree.state_attr(id, "data-drop-target") == Some("true") {
+        mask |= 1 << 13;
+    }
+    if tree.state_attr(id, "data-invalid") == Some("true") {
+        mask |= 1 << 14;
+    }
+    mask
+}
+
 fn pseudo_bits(mount: &MountedBundle, tree: &UiTree, id: NodeId, preview: bool) -> u16 {
     let forced = if preview {
         mount.preview_pseudo(tree, id)
     } else {
         PseudoState::empty()
     };
-    (u16::from(layout_direction(tree, id).is_rtl()) << 6)
-        | pseudo_mask(tree.pseudo_state(id) | forced)
+    pseudo_bits_for_node(tree, id, forced)
 }
 
 fn projected_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview: bool) -> u16 {
@@ -1136,8 +1155,10 @@ impl MountedBundle {
         Ok(projection.staged_text.flatten().unwrap_or_default())
     }
 
-    pub(super) fn bind_invalidation(&mut self, tree: &UiTree, store: &mut DataStore) {
-        self.invalidation = Some(Invalidation::build(self, tree, store));
+    pub(super) fn bind_invalidation(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        let invalidation = Invalidation::build(self, tree, store);
+        invalidation.watch_state_attrs(tree);
+        self.invalidation = Some(invalidation);
         self.presentation_sites = super::presentation_reload::Sites::build(self);
     }
 
@@ -1642,6 +1663,7 @@ impl MountedBundle {
             if let Some(invalid) = owned(&self.bundle, property.binding, &input, tree)
                 .and_then(|value| value.as_bool())
             {
+                tree.set_pseudo_state(node.node, PseudoState::INVALID, invalid);
                 let mut semantics = tree
                     .authored_semantics(node.node)
                     .cloned()
@@ -2124,6 +2146,8 @@ struct Projection<'a> {
     semantic_range: [Option<Option<f64>>; 3],
     labelled_by: Option<Option<NodeId>>,
     described_by: Option<Option<NodeId>>,
+    forward_focus: Option<Option<NodeId>>,
+    clear_text: Option<Option<NodeId>>,
     semantic_hidden: bool,
     semantic_invalid: Option<bool>,
     semantic_busy: Option<bool>,
@@ -2632,6 +2656,8 @@ impl<'a> Projection<'a> {
             semantic_range: [None; 3],
             labelled_by: None,
             described_by: None,
+            forward_focus: None,
+            clear_text: None,
             semantic_hidden: false,
             semantic_invalid: None,
             semantic_busy: None,
@@ -3090,8 +3116,16 @@ impl<'a> Projection<'a> {
             "described_by" | "aria_described_by" | "aria_describedby" => {
                 self.described_by = Some(input.handle(value))
             }
+            "forward_focus" => self.forward_focus = Some(input.handle(value)),
+            "clear_text" => self.clear_text = Some(input.handle(value)),
             "aria_hidden" => self.semantic_hidden = value.as_bool().unwrap_or(false),
-            "aria_invalid" | "a11y_invalid" => self.semantic_invalid = value.as_bool(),
+            "aria_invalid" | "a11y_invalid" => {
+                self.semantic_invalid = value.as_bool();
+                if let Some(invalid) = value.as_bool() {
+                    self.local_pseudo_mask.insert(PseudoState::INVALID);
+                    self.local_pseudo_bits.set(PseudoState::INVALID, invalid);
+                }
+            }
             "color" => {
                 if let Some(color) = value.as_color() {
                     self.style.text_color = color;
@@ -4112,12 +4146,19 @@ impl<'a> Projection<'a> {
             PseudoState::READ_ONLY,
             PseudoState::SELECTED,
             PseudoState::CHECKED,
+            PseudoState::INVALID,
         ] {
             if self.local_pseudo_mask.contains(flag) {
                 tree.set_pseudo_state(node, flag, self.local_pseudo_bits.contains(flag));
             } else if cleared_pseudo.contains(flag) {
                 tree.set_pseudo_state(node, flag, false);
             }
+        }
+        if let Some(target) = self.forward_focus {
+            tree.set_forward_focus(node, target.map(fret_core::behaviors::NavTarget::Node));
+        }
+        if let Some(target) = self.clear_text {
+            tree.set_text_clear_target(node, target);
         }
         tree.set_aria_hidden(node, self.semantic_hidden);
         if self.semantic_role.is_some()
@@ -4670,7 +4711,7 @@ pub(super) fn project_layout_and_paint(
                 style.offset_y = value;
             }
         }
-        "padding" | "pad" | "margin" | "inset" => {
+        "padding" | "pad" | "margin" | "inset" | "hit_slop" => {
             let edges = if let Some(extent) = length(value) {
                 EdgeInsets::all(extent)
             } else {
@@ -4691,6 +4732,7 @@ pub(super) fn project_layout_and_paint(
             match name {
                 "padding" | "pad" => style.padding = edges,
                 "margin" => style.margin = edges,
+                "hit_slop" => style.hit_slop = edges,
                 _ => style.inset = edges,
             }
         }
@@ -4897,9 +4939,7 @@ pub(super) fn project_layout_and_paint(
                     if let Some(field) = value.field(ordinal) {
                         if let Some(width) = border_width(field) {
                             project_border_width(style, name, width);
-                        } else if name == "border"
-                            && let Some(color) = field.as_color()
-                        {
+                        } else if let Some(color) = field.as_color() {
                             style.border_color = color;
                         }
                     }

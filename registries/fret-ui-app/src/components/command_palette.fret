@@ -256,7 +256,7 @@ export component CommandPalette(
                 export part option_label = option_label
                 export part shortcut = shortcut
                 on select(key) => emit self::select(key)
-                fill results {
+                fill results(relay: true) {
                     slot results(search_query: query, matches: result_matches) {
                         for item in matches ?? rows key item.id {
                             CommandRow(item: item) as export part option = option {

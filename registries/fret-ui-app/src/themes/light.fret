@@ -8,7 +8,7 @@ export tokens AppTokens as app {
         elevated: Color = #F5F5F5
         overlay: Color = #FFFFFF
         input: Color = #FFFFFF
-        hover: Color = #F5F5F5
+        hover: Color = #EEEEEE
         pressed: Color = #EAEAEA
         clip: SurfaceClip = .PaddingBox
     }

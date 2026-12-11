@@ -302,6 +302,7 @@ export component TimelineEditor(
         ) as export part transport: Skin<Paint> {
             text(
                 timecode ?? f"Frame {round(playhead * fps):.0}",
+                key: "timeline-playhead",
                 skin: TimelineReadoutSkin(primary: true),
                 direction: .ltr,
                 selectable: false,

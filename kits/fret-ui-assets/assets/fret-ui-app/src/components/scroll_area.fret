@@ -15,7 +15,7 @@ skin ScrollThumbSkin {
     bg: $AppTokens.text.muted
     radius: $AppTokens.radius.pill
     when .hover { bg: $AppTokens.text.secondary }
-    when .pressed { bg: $AppTokens.text.primary }
+    when .pressed || .active { bg: $AppTokens.text.primary }
 }
 
 export component ScrollArea(
@@ -67,6 +67,7 @@ export component ScrollArea(
                     key: "scroll_area_thumb",
                     w: 6px,
                     h: 18px,
+                    hit_slop: 8px,
                     skin: ScrollThumbSkin,
                     a11y_label: label,
                 ) as export part vertical_thumb: Skin<Paint>
@@ -84,6 +85,7 @@ export component ScrollArea(
                     key: "scroll_area_horizontal_thumb",
                     w: 18px,
                     h: 6px,
+                    hit_slop: 8px,
                     skin: ScrollThumbSkin,
                     a11y_label: label,
                 ) as export part horizontal_thumb: Skin<Paint>

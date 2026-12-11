@@ -8,8 +8,8 @@ export theme high_contrast for AppTokens {
         elevated = #141414
         overlay = #000000
         input = #000000
-        hover = #141414
-        pressed = #0A0A0A
+        hover = #272727
+        pressed = #333333
         clip = .BorderBox
     }
     slider {

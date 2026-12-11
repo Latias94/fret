@@ -46,6 +46,12 @@ export tokens StudioTokens as studio {
         highlight: Color = #FFFFFF0F
     }
     picker {
+        hue_red: Color = #FF0000
+        hue_yellow: Color = #FFFF00
+        hue_green: Color = #00FF00
+        hue_cyan: Color = #00FFFF
+        hue_blue: Color = #0000FF
+        hue_magenta: Color = #FF00FF
         marker_light: Color = #FFFFFF
         marker_dark: Color = #111111
     }

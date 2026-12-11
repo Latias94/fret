@@ -359,8 +359,8 @@ fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
     );
 
     // Physical West face button (X / Ward) must stay left of East face button (B / Roll) under RTL.
-    let west = bounds_by_label("X, Ward");
-    let east = bounds_by_label("B, Roll");
+    let west = bounds_by_label("X, LT, Ward");
+    let east = bounds_by_label("B, LT, Roll");
     assert!(
         west.x < east.x,
         "West face button must remain physically left of East face button in RTL (west={west:?}, east={east:?})"

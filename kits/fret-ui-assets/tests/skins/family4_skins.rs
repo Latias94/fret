@@ -464,7 +464,7 @@ fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
             let actions = ui.take_output().actions;
             assert_eq!(actions.iter().filter(|action| matches!(action,
                 fret_core::UiAction::Trigger { action, payload: Some(payload), .. }
-                if ui.store.action_interner().resolve(*action) == Some("choose") && *payload == UiValue::U64(argument))).count(), 1);
+                if ui.store.action_interner().resolve(*action) == Some("choose") && *payload == UiValue::U64(argument))).count(), 1, "App={} {label} {actions:?}", source == APP);
         }
     }
 }
@@ -1025,7 +1025,12 @@ export component Main() {
     let l2 = find(&ui, SemanticsRole::MenuItem, "Level 2").unwrap();
     key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     ui.pump(Duration::from_millis(160)).unwrap();
-    assert!(ui.tree.pseudo_state(l2).contains(PseudoState::OPEN));
+    assert!(
+        ui.tree.pseudo_state(l2).contains(PseudoState::OPEN),
+        "focus={:?}, l2={l2:?}, rect={:?}",
+        ui.tree.focused(),
+        ui.tree.visual_bounds(l2)
+    );
     assert!(
         find(&ui, SemanticsRole::MenuItem, "Level 3 Leaf").is_some(),
         "App 3-level nested item must mount as a live menu item"

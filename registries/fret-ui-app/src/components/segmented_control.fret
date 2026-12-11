@@ -8,7 +8,6 @@ import { ChoiceItem } from "./select.fret"
 import { FocusSkin } from "./button.fret"
 
 skin SegmentSkin {
-    ...FocusSkin
     h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
     pad_x: $AppTokens.space.sm
     pad_y: $AppTokens.space.xs
@@ -33,7 +32,11 @@ skin SegmentSkin {
             bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.24)
         }
     }
-    when .disabled && !.checked { color: $AppTokens.text.disabled }
+    when .disabled && !.checked {
+        bg: $AppTokens.surface.elevated
+        color: $AppTokens.text.secondary
+    }
+    ...FocusSkin
 }
 
 export component SegmentedControl(
@@ -73,7 +76,11 @@ export component SegmentedControl(
                 disabled: item.disabled,
                 aria_invalid: aria_invalid,
             ) as export part item: Skin<Paint, Typography> {
-                text(item.label, selectable: false)
+                text(
+                    item.label,
+                    color: item.disabled ? $AppTokens.text.secondary : $AppTokens.text.primary,
+                    selectable: false,
+                )
             }
         }
     }

@@ -3,8 +3,6 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { Button } from "./button.fret"
-
 import { EditorInk, FieldSkin } from "./field.fret"
 
 export component SearchInput(
@@ -24,17 +22,22 @@ export component SearchInput(
         gap: $AppTokens.space.xs,
         align_y: .center,
         pad_end: $AppTokens.space.xs,
+        pad_y: 0dp,
+        focus_mode: .click,
+        forward_focus: &editor,
         ...root,
         disabled: disabled,
     ) as export part frame: Skin<Paint> @visual_from(&editor, .focused, .invalid, .disabled) {
         Icon(
             glyph: $Icons.search,
             color: disabled ? $AppTokens.text.disabled : $AppTokens.text.muted,
+            hit: .none,
             a11y: .decorative,
         )
         text_input &editor(
             key: "search_input",
             w: 1fr,
+            self_align_y: .stretch,
             skin: EditorInk,
             value <=>? query using .change,
             placeholder: placeholder,
@@ -55,17 +58,39 @@ export component SearchInput(
             ) as export part count: Skin<Paint, Typography>
         }
         if query != "" {
-            Button(label: clear_label, variant: .Ghost, size: .Icon, disabled: disabled)
-                as export part clear = trigger {
-                on activate => emit write_intent(query, "")
-                override part trigger {
-                    radius: $AppTokens.radius.xs
-                }
-                fill prefix {
+            row &clear_hit(
+                key: "search_clear_hit",
+                w: 24px,
+                h: 24px,
+                align_x: .center,
+                align_y: .center,
+                radius: $AppTokens.radius.xs,
+                cursor: disabled ? .auto : .pointer,
+                role: .box,
+                labelled_by: &clear_btn,
+                clear_text: &editor,
+            ) {
+                when .hover && !.disabled { bg: $AppTokens.surface.elevated }
+                when .pressed && !.disabled { bg: $AppTokens.accent.subtle }
+                button &clear_btn(
+                    key: "search_clear",
+                    w: 100%,
+                    h: 100%,
+                    align_x: .center,
+                    align_y: .center,
+                    radius: $AppTokens.radius.xs,
+                    hit: .none,
+                    a11y_label: clear_label,
+                    disabled: disabled,
+                    clear_text: &editor,
+                ) as export part clear: Skin<Paint> {
+                    when .focus_visible {
+                        box_shadow: { color: $AppTokens.border.focus, spread: 2px, inset: true }
+                    }
                     Icon(
                         glyph: $Icons.close,
                         size: 14px,
-                        color: $AppTokens.text.secondary,
+                        color: disabled ? $AppTokens.text.disabled : $AppTokens.text.secondary,
                         a11y: .decorative,
                     )
                 }

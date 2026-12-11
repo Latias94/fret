@@ -542,7 +542,11 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
         );
         let id = controller(&ui, controller_key);
         let trigger = part(&ui, id, "trigger");
-        assert_eq!(ui.tree.focus_mode(trigger), fret_core::FocusMode::None);
+        assert_eq!(
+            ui.tree.focus_mode(trigger),
+            fret_core::FocusMode::None,
+            "{component}"
+        );
         assert_eq!(
             ui.tree.semantic_node(trigger).unwrap().role,
             fret_core::semantics::SemanticsRole::Box
@@ -644,7 +648,7 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
                 r#"
                 {component} {{
                     fill body {{
-                        frame(key: "tall_body", h: 700px)
+                        frame(key: "tall_body", w: 100%, h: 700px)
                     }}
                     {footer_slot}
                 }}
@@ -659,7 +663,13 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
         let scroll = ui.tree.parent(body).unwrap();
         let footer = find(&ui, footer_key);
         let panel_bounds = ui.tree.visual_bounds(panel).unwrap();
-        assert!(ui.tree.scroll_limit(scroll)[1] > 0.0, "{component}");
+        assert!(
+            ui.tree.scroll_limit(scroll)[1] > 0.0,
+            "{component}: body={:?} scroll={:?} tag={:?} panel={panel_bounds:?}",
+            ui.tree.bounds(body),
+            ui.tree.bounds(scroll),
+            ui.mounted().unwrap().tag(scroll)
+        );
         assert!(panel_bounds.y >= 0.0 && panel_bounds.y + panel_bounds.height <= 400.0);
         if controller_key == "popover" {
             let placement = ui.tree.layer_placement(panel).unwrap();
@@ -758,14 +768,18 @@ ConfirmDialog(open <=> shown) {
     ] {
         let mut ui = mount(source, true);
         set(&mut ui, "shown", UiValue::Bool(true));
-        pump(&mut ui, 150);
+        ui.pump_until_settled().unwrap();
         let content = part(&ui, controller(&ui, id), "content");
         assert_eq!(
             ui.tree.semantic_node(content).unwrap().role,
             fret_core::semantics::SemanticsRole::AlertDialog
         );
         let panel = crate::package_fixtures::part(&ui, panel);
-        assert_eq!(ui.tree.style(panel).unwrap().opacity, 0.5);
+        assert_eq!(
+            ui.tree.style(panel).unwrap().opacity,
+            0.5,
+            "{id}: node={panel:?} content={content:?}"
+        );
         if id == "confirm_dialog" {
             find(&ui, "custom");
             assert!(
@@ -1080,7 +1094,7 @@ fn app_toast_gap_pauses_timers_and_reused_cards_fade_in() {
 fn app_expanded_toast_viewport_releases_the_underlying_hit_target_after_exit() {
     let mut ui = mount(
         r#"
-button(key: "under_toasts", inset: 0px, anchor: .top_start) {
+button(key: "under_toasts", w: 100%, h: 100%, inset: 0px, anchor: .top_start) {
     on click => emit closed()
 }
 ToastViewport()
@@ -1140,17 +1154,17 @@ ToastViewport()
 
 #[test]
 fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
-    let raw = r##"
+    let raw = r#"
 meter &meter(
     key: "meter",
-    min: 0,
-    max: maximum,
+    minimum: 0,
+    maximum: maximum,
     value: level,
     low: 20,
     high: 60,
     optimum: 10,
     aria_valuetext: "72%",
-    labelled_by: "#label",
+    labelled_by: &label,
 ) {
     row() {
         text &label("Limit")
@@ -1160,7 +1174,7 @@ meter &meter(
         frame(w: 120px, h: 10px) as part fill
     }
 }
-"##;
+"#;
     for (source, official) in [
         (
             r#"Meter(key: "meter", label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
@@ -1243,7 +1257,7 @@ toast_viewport &toast_viewport(key: "toast_viewport") {
         }
     }
 }
-meter &meter(key: "meter", value: level, max: maximum) {
+meter &meter(key: "meter", value: level, maximum: maximum) {
     frame() {
         text("") as part value
     }

@@ -408,10 +408,10 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
                 .unwrap()
         );
         scene.settle();
-        let control = scene.base.state(id).unwrap().node();
+        let viewport = scene.tree.parent(scene.active_row(owner)).unwrap();
         let snapshot = scene
             .mount
-            .virtual_viewport_snapshot(control)
+            .virtual_viewport_snapshot(viewport)
             .unwrap()
             .as_window()
             .unwrap();
@@ -460,8 +460,12 @@ fn app_collections_keep_working_without_virtual_adapters() {
     for specimen in &SPECIMENS {
         let mut scene = Scene::new(&blueprint, false);
         let id = scene.control(specimen);
-        let control = scene.base.state(id).unwrap().node();
-        assert!(scene.mount.virtual_viewport_snapshot(control).is_none());
+        assert!(
+            scene
+                .mount
+                .live_nodes()
+                .all(|node| scene.mount.virtual_viewport_snapshot(node).is_none())
+        );
         assert_eq!(scene.virtual_rows(id), 0);
         scene.open(specimen);
         scene.press(KeyCode::Arrow(NavDirection::Down));
@@ -469,8 +473,10 @@ fn app_collections_keep_working_without_virtual_adapters() {
         assert_eq!(
             scene.selection(specimen),
             &UiValue::U64(3),
-            "{}",
-            specimen.adapter
+            "{}: accepted={:?}, focus={:?}",
+            specimen.adapter,
+            scene.base.state(id).unwrap().accepted_value(),
+            scene.tree.focused()
         );
     }
 }

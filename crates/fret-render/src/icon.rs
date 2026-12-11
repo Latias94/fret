@@ -370,27 +370,15 @@ impl Icon {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
-        let svg_start = text.find("<svg")?;
-        let svg_rest = text.get(svg_start + 4..)?;
-        let svg_end = svg_rest.find('>')?;
-        let svg_attrs = svg_rest.get(..svg_end)?;
+        let (svg_attrs, mut cursor) = find_svg_tag(text, "<svg")?;
         let view_box = svg_attr(svg_attrs, "viewBox")
             .and_then(parse_svg_view_box)
             .unwrap_or(Self::DEFAULT_VIEW_BOX);
         let root_style = SvgPaintAttrs::parse(svg_attrs, SvgPaintAttrs::default());
 
         let mut paths = Vec::new();
-        let mut cursor = svg_rest.get(svg_end + 1..)?;
-        while let Some(pos) = cursor.find("<path") {
-            let after = cursor.get(pos + 5..)?;
-            let next = after.as_bytes().first().copied()?;
-            if !next.is_ascii_whitespace() && next != b'>' && next != b'/' {
-                cursor = after;
-                continue;
-            }
-            let close = after.find('>')?;
-            let attrs = after.get(..close)?;
-            cursor = after.get(close + 1..)?;
+        while let Some((attrs, rest)) = find_svg_tag(cursor, "<path") {
+            cursor = rest;
             let Some(data) = svg_attr(attrs, "d").filter(|d| !d.trim().is_empty()) else {
                 continue;
             };
@@ -406,7 +394,32 @@ impl Icon {
         if paths.is_empty() {
             return None;
         }
-        Some(Self::new(paths).with_view_box(view_box))
+        let uniform_paint = paths.first().and_then(|first| {
+            paths
+                .iter()
+                .all(|path| {
+                    path.style == first.style
+                        && path.line_cap == first.line_cap
+                        && path.line_join == first.line_join
+                })
+                .then(|| PathPaint {
+                    stroke_width: match first.style {
+                        IconStyle::Stroke { width } => {
+                            Some(if width.is_finite() { width } else { 0.0 })
+                        }
+                        _ => None,
+                    },
+                    even_odd_fill: first.style == IconStyle::EvenOddFill,
+                    line_cap: first.line_cap,
+                    line_join: first.line_join,
+                    property_paths: true,
+                })
+        });
+        let mut icon = Self::new(paths).with_view_box(view_box);
+        if let Some(paint) = uniform_paint {
+            icon.paint = paint;
+        }
+        Some(icon)
     }
 
     /// Returns the cache identity of the current mask geometry.
@@ -502,6 +515,46 @@ impl<'a> SvgPaintAttrs<'a> {
     }
 }
 
+fn find_svg_tag<'a>(mut cursor: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let tag_bytes = tag.as_bytes();
+    while !cursor.is_empty() {
+        let lt = cursor.find('<')?;
+        let rest = cursor.get(lt..)?;
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            cursor = after_comment.get(end + 3..)?;
+            continue;
+        }
+        if rest.as_bytes().starts_with(tag_bytes) {
+            let after_tag = rest.get(tag.len()..)?;
+            let next = after_tag.as_bytes().first().copied()?;
+            if next.is_ascii_whitespace() || next == b'>' || next == b'/' {
+                let close = find_tag_close(after_tag)?;
+                let attrs = after_tag.get(..close)?;
+                let tail = after_tag.get(close + 1..)?;
+                return Some((attrs, tail));
+            }
+        }
+        cursor = rest.get(1..)?;
+    }
+    None
+}
+
+fn find_tag_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
 fn svg_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     let bytes = attrs.as_bytes();
     let name_bytes = name.as_bytes();
@@ -580,5 +633,64 @@ fn positive_width(width: f32) -> f32 {
         width.max(0.0)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_svg_bytes_decodes_view_box_stroke_fill_rule_and_overrides() {
+        let svg = br#"<!-- <svg viewBox="0 0 1 1"><path d="M0 0"/></svg> -->
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5px" stroke-linecap="square" stroke-linejoin="bevel">
+                <path d="M2 2 L18 18"/>
+                <path d="M4 16 L16 4" stroke="none" fill="currentColor" fill-rule="evenodd"/>
+            </svg>"#;
+        let icon = Icon::from_svg_bytes(svg).expect("valid SVG icon");
+        assert_eq!(icon.view_box(), Rect::new(0.0, 0.0, 20.0, 20.0));
+        assert_eq!(icon.paths().len(), 2);
+        assert_eq!(icon.paths()[0].data, "M2 2 L18 18");
+        assert_eq!(icon.paths()[0].style, IconStyle::Stroke { width: 1.5 });
+        assert_eq!(icon.paths()[0].line_cap, StrokeLineCap::Square);
+        assert_eq!(icon.paths()[0].line_join, StrokeLineJoin::Bevel);
+        assert_eq!(icon.paths()[1].data, "M4 16 L16 4");
+        assert_eq!(icon.paths()[1].style, IconStyle::EvenOddFill);
+    }
+
+    #[test]
+    fn from_svg_bytes_multi_path_uniform_supports_override_and_mixed_preserves_paths() {
+        let uniform = br#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M4 12 H20"/><path d="M12 4 V20"/>
+        </svg>"#;
+        let mut icon = Icon::from_svg_bytes(uniform).expect("uniform multi-path icon");
+        assert!(icon.set_stroke_width(2.25));
+        assert!(icon
+            .paths()
+            .iter()
+            .all(|path| path.style == IconStyle::Stroke { width: 2.25 }));
+
+        let mixed = br#"<svg viewBox="0 0 24 24" fill="currentColor">
+            <path d="M4 4 H10 V10 H4 Z"/>
+            <path d="M12 12 L20 20" fill="none" stroke="currentColor" stroke-width="2"/>
+        </svg>"#;
+        let mut mixed_icon = Icon::from_svg_bytes(mixed).expect("mixed multi-path icon");
+        assert!(!mixed_icon.set_stroke_width(3.0));
+        assert_eq!(mixed_icon.paths()[0].style, IconStyle::Fill);
+        assert_eq!(
+            mixed_icon.paths()[1].style,
+            IconStyle::Stroke { width: 2.0 }
+        );
+    }
+
+    #[test]
+    fn from_svg_bytes_rejects_malformed_empty_commented_and_oversized() {
+        assert!(Icon::from_svg_bytes(b"").is_none());
+        assert!(Icon::from_svg_bytes(b"\xff\xfe").is_none());
+        assert!(Icon::from_svg_bytes(b"<svgx><path d='M0 0'/></svgx>").is_none());
+        assert!(Icon::from_svg_bytes(b"<svg><!-- <path d='M0 0'/> --></svg>").is_none());
+        assert!(Icon::from_svg_bytes(b"<svg><path fill='none' stroke='none' d='M0 0'/></svg>").is_none());
+        let oversized = vec![b' '; 256 * 1024 + 1];
+        assert!(Icon::from_svg_bytes(&oversized).is_none());
     }
 }

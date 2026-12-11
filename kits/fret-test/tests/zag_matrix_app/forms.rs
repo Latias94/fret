@@ -109,7 +109,8 @@ export component Main() {
     frame(&mut ui);
     assert_eq!(ui.tree.copy_selection(ui.root()), Some("Selected text"));
 
-    let bg = ui.tree.style(input).unwrap().background;
+    let frame = one(&ui, Finder::Key("input_frame"));
+    let bg = ui.tree.style(frame).unwrap().background;
     assert_eq!(bg, Color::BLACK);
     let fill = ui.tree.text_style(input).unwrap().selection_color.unwrap();
     let ink = ui.tree.style(input).unwrap().text_color;

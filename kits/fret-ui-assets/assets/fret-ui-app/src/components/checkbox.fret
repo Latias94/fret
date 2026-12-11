@@ -1,15 +1,11 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
-
 import { Icons } from "@fret_ui/icons"
 
 import { FocusSkin } from "./button.fret"
 
 export(package) skin ChoiceControlSkin {
-    ...FocusSkin
-    h: clamp($AppDensityTokens.control.row_height, .fit, .unbounded)
     pad_x: $AppTokens.space.xs
     pad_y: $AppTokens.space.xs
     align_y: .start
@@ -17,6 +13,7 @@ export(package) skin ChoiceControlSkin {
     radius: $AppTokens.radius.sm
     border: { width: 1px, color: #00000000 }
     text_style: $AppTokens.font.body
+    line_height: 1.0x
     color: $AppTokens.text.primary
     cursor: .pointer
     @transition(prop: .bg, duration: 80ms, curve: .ease_out)
@@ -26,6 +23,7 @@ export(package) skin ChoiceControlSkin {
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
+    ...FocusSkin
 }
 
 export component Checkbox(

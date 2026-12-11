@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use fret_a11y::accesskit::{Action, Role};
 use fret_base::{ControlId, PartId};
 use fret_core::{
     ChangeReason, EditMode, EditPhase, InputEvent, KeyCode, Modifiers, NavDirection, NodeId,
-    PointerId, SeatId, UiAction,
+    PointerId, PseudoState, SeatId, UiAction,
     semantics::{SemanticsFlags, SemanticsRole},
 };
 use fret_data::{UiValue, expr::VectorChannel};
@@ -351,8 +349,6 @@ fn typed_mixed_value_unifies_the_selection_only_after_the_host_receipt() {
 const VECTORS: &str = r#"
 import "@fret_ui/studio/components/vec3_row.fret"
 import "@fret_ui/studio/components/vec_rows.fret"
-import "@fret_ui/studio/components/scrub_number.fret"
-import "@fret_ui/studio/components/property_row.fret"
 "#;
 
 fn values(ui: &FretTester, controls: &[ControlId], displayed: bool) -> Vec<f64> {
@@ -376,19 +372,19 @@ struct VectorCase<'a> {
     before: &'a [f64],
     after: &'a [f64],
     channels: &'a [VectorChannel],
+    locked: &'a [(usize, PseudoState)],
 }
 
 impl VectorCase<'_> {
     fn start(&self) -> (FretTester, Vec<ControlId>, [f32; 2]) {
         let dimension = self.before.len();
         let declarations = format!("{VECTORS}\nextern position: Vec{dimension}");
-        let position = UiValue::Object(Arc::new(
-            ["x", "y", "z", "w"]
-                .into_iter()
-                .zip(self.before)
-                .map(|(axis, &value)| (axis.into(), value.into()))
-                .collect(),
-        ));
+        let position = match self.before {
+            &[x, y] => UiValue::Vec2([x as f32, y as f32]),
+            &[x, y, z] => UiValue::Vec3([x as f32, y as f32, z as f32]),
+            &[x, y, z, w] => UiValue::Vec4([x as f32, y as f32, z as f32, w as f32]),
+            _ => unreachable!("unsupported vector dimension {dimension}"),
+        };
         let mut ui = mount(&declarations, self.body, &[("position", position)]);
         let editors: Vec<_> = ["Vector X", "Vector Y", "Vector Z", "Vector W"]
             .into_iter()
@@ -399,6 +395,10 @@ impl VectorCase<'_> {
             .iter()
             .map(|&editor| scrubber(&ui, editor))
             .collect();
+        for &(index, state) in self.locked {
+            let field = ui.base.state(controls[index]).unwrap().node();
+            ui.tree.set_pseudo_state(field, state, true);
+        }
         let start = center(&ui, handle(&ui, editors[0]));
         let end = [start[0] + 8.0, start[1]];
         assert_eq!(values(&ui, &controls, false), self.before);
@@ -480,62 +480,28 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
             before: &[2.0, 5.0],
             after: &[4.0, 10.0],
             channels: &[X, Y],
+            locked: &[],
         },
         VectorCase {
             body: r#"Vec3Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125, max: 6)"#,
             before: &[0.0, -3.0, 4.0],
             after: &[0.0, -6.0, 6.0],
             channels: &[X, Y, Z],
+            locked: &[],
         },
         VectorCase {
             body: r#"Vec4Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 8.0, 12.0, 16.0],
             channels: &[X, Y, Z, W],
+            locked: &[],
         },
         VectorCase {
-            body: r#"
-PropertyRow(label: "Vector") {
-    fill control(_, _, _, _) {
-        row() {
-            ScrubNumber(
-                value <=> position.x,
-                label: "X",
-                accessible_name: "Vector X",
-                proportional: true,
-                scrub_group: "transform",
-                drag_speed: 0.125,
-            )
-            ScrubNumber(
-                value <=> position.y,
-                label: "Y",
-                accessible_name: "Vector Y",
-                proportional: true,
-                scrub_group: "transform",
-                read_only: true,
-            )
-            ScrubNumber(
-                value <=> position.z,
-                label: "Z",
-                accessible_name: "Vector Z",
-                proportional: true,
-                scrub_group: "transform",
-                disabled: true,
-            )
-            ScrubNumber(
-                value <=> position.w,
-                label: "W",
-                accessible_name: "Vector W",
-                proportional: true,
-                scrub_group: "transform",
-            )
-        }
-    }
-}
-"#,
+            body: r#"Vec4Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 4.0, 6.0, 16.0],
             channels: &[X, W],
+            locked: &[(1, PseudoState::READ_ONLY), (2, PseudoState::DISABLED)],
         },
     ];
     for case in cases {
@@ -569,6 +535,7 @@ fn proportional_host_rejection_rolls_back_even_after_one_axis_is_acknowledged() 
         before: &[2.0, 5.0, 8.0],
         after: &[4.0, 10.0, 16.0],
         channels: &[VectorChannel::X, VectorChannel::Y, VectorChannel::Z],
+        locked: &[],
     };
     let (mut ui, controls, end) = case.start();
     let preview = values(&ui, &controls, true);

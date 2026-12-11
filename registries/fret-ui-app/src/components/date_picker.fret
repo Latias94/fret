@@ -41,6 +41,7 @@ export component DatePicker(
                 placeholder: placeholder,
                 a11y_label: label,
                 aria_invalid: view.invalid,
+                aria_errormessage: &date_error,
                 font_numeric: .tabular,
                 direction: .ltr,
             ) as export part input: Skin<Paint, Typography>
@@ -55,8 +56,9 @@ export component DatePicker(
             }
         }
         if view.invalid && view.error != null {
-            text(
+            text &date_error(
                 view.error ?? "",
+                key: "date_picker_error",
                 color: $AppTokens.status.danger_ink,
                 role: .alert,
                 overflow_wrap: .anywhere,
@@ -67,6 +69,7 @@ export component DatePicker(
             w: clamp(0dp, 352px, 100vw),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             open: view.open,
+            layer: .popover,
             dismiss_on_escape: true,
             a11y_label: dialog_label,
         )

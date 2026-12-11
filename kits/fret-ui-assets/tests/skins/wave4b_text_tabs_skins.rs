@@ -10,14 +10,24 @@ use fret_core::{
     semantics::SemanticsRole,
     text::TextLayoutCache,
 };
-use fret_data::SurfaceEnvironment;
 use fret_data::frame::{SettlementOutcome, SurfaceFrame};
+use fret_data::{DataStore, SurfaceEnvironment, UiValue};
 use fret_render::{Color, Corners};
 use fret_test::{Finder, FretTester};
 
 use super::common::unique;
 
 fn mount(palette: &str, declarations: &str, body: &str, width: f32) -> FretTester {
+    mount_with_store(palette, declarations, body, width, DataStore::new())
+}
+
+fn mount_with_store(
+    palette: &str,
+    declarations: &str,
+    body: &str,
+    width: f32,
+    store: DataStore,
+) -> FretTester {
     let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
@@ -33,11 +43,13 @@ export component Fixture() {{
 "#
     );
     let blueprint = crate::package_fixtures::fixture(&source);
-    let mut ui = FretTester::mount(
+    let mut ui = FretTester::mount_with_options(
         blueprint,
         "Fixture",
         (width, 720.0),
         fret_base::CONTROL_TAGS,
+        store,
+        Default::default(),
     )
     .unwrap();
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([width, 720.0]), 1.0, 1.0);
@@ -404,15 +416,16 @@ NumberField(value <=> high)
 
 #[test]
 fn number_field_renders_one_selectable_rejection_message() {
-    let mut ui = mount(
+    let mut store = DataStore::new();
+    let amount = store.path("amount");
+    assert!(store.set(amount, 5.0.into()));
+    let mut ui = mount_with_store(
         "dark",
         "extern amount: Number?",
         "NumberField(value <=> amount)",
         240.0,
+        store,
     );
-    let amount = ui.store.find_path("amount").unwrap();
-    assert!(ui.store.set(amount, 5.0.into()));
-    ui.pump(Duration::ZERO).unwrap();
     ui.click(&Finder::Key("number_increase"), true).unwrap();
     let output = ui.take_output();
     let write = output.actions.iter().find(|action| {
@@ -504,10 +517,12 @@ Input(read_only: true, value: "Read only")
         ("Projects", "input_group"),
         ("Setup", "stepper"),
     ] {
-        let text = ui.tree.children(keyed(&ui, frame)).iter().copied()
-            .flat_map(|node| std::iter::once(node).chain(ui.tree.children(node).iter().copied()))
-            .find(|&node| matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(value)) if value == label))
-            .unwrap();
+        let frame = keyed(&ui, frame);
+        let text = ui.tree.node_ids().find(|&node| {
+            matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(value)) if value == label)
+                && std::iter::successors(ui.tree.parent(node), |&parent| ui.tree.parent(parent))
+                    .any(|parent| parent == frame)
+        }).unwrap();
         assert!(
             luminance(ui.tree.style(text).unwrap().text_color) > 0.5,
             "{label}"
@@ -626,13 +641,20 @@ fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
         ),
     ] {
         for reduced_motion in [false, true] {
-            let mut ui = mount("light", declaration, body, 300.0);
+            let mut store = DataStore::new();
+            let opened = store.path(path);
+            let closed = if matches!(value, UiValue::Bool(_)) {
+                false.into()
+            } else {
+                UiValue::Null
+            };
+            let _ = store.set(opened, closed);
+            let mut ui = mount_with_store("light", declaration, body, 300.0, store);
             let glyph = keyed(&ui, glyph_key);
             let angle =
                 |ui: &FretTester| ui.tree.transform(glyph).map_or(0.0, |value| value.rotation);
             assert_eq!(angle(&ui), 0.0);
             ui.tree.set_reduced_motion(reduced_motion);
-            let opened = ui.store.find_path(path).unwrap();
             assert!(ui.store.set(opened, value.clone()));
             ui.pump(Duration::ZERO).unwrap();
             ui.pump(Duration::from_millis(80)).unwrap();

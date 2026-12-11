@@ -8,7 +8,10 @@ export component Separator(
 ) {
     flow(
         dir: orientation == "vertical" ? .col : .row,
+        w: orientation == "vertical" ? .fit : 100%,
+        h: orientation == "vertical" ? 100% : .fit,
         distribute: .center,
+        align_y: .center,
         gap: $AppTokens.space.sm,
         ...root,
         role: .separator,
