@@ -1,33 +1,13 @@
-use fret_base::CONTROL_TAGS;
 use fret_core::{
     NodeId, UiTree,
     paint::{PaintOverlay, PaintOverlayContext},
 };
-use fret_data::{BlueprintError, DataStore, UiValue, parse_blueprint};
-use fret_devtools::{DevToolsParts, DevToolsSkin, OverlayDescriptor};
+use fret_devtools::OverlayDescriptor;
 use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, Rect};
 
-pub(crate) fn skin() -> Result<DevToolsSkin, BlueprintError> {
-    let tags = [DevToolsParts::TAGS, CONTROL_TAGS].concat();
-    let module = parse_blueprint(include_str!("../session/devtools.fret"))?.compile(&tags)?;
-    Ok(DevToolsSkin::new(
-        module,
-        "HostDevTools",
-        "HostDevToolsRow",
-        24.0,
-        32,
-    ))
-}
-
-pub(crate) fn sync_appearance(tree: &UiTree, store: &mut DataStore, root: NodeId) {
-    let light = store
-        .surface_environment_path(tree.id(), root, "$env.color-scheme")
-        .and_then(|path| store.get(path))
-        .and_then(UiValue::as_str)
-        == Some("light");
-    let path = store.path("host.devtools.light");
-    let _ = store.set(path, light.into());
-}
+#[path = "../session/devtools_skin.rs"]
+mod skin;
+pub(crate) use skin::Appearance;
 
 pub(crate) struct DiagnosticOverlay<'a> {
     pub root: NodeId,

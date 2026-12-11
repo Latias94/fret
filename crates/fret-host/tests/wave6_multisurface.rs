@@ -14,6 +14,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
+    asset::AssetUri,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{CompiledModule, MountOptions, MountedBlueprint},
@@ -95,16 +96,24 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     let mut wide = MountedSurface::new(&program, &mut store, "Hud", screen(WIDE));
     let mut studio = MountedSurface::new(&program, &mut store, "Studio", studio_surface());
     let viewport = studio.node("scene");
-    studio
-        .tree
-        .set_texture_resource(
-            viewport,
-            fret_core::TextureResource {
-                resolution: Some(fret_core::TextureResolution::Ready(SCENE_TEXTURE)),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let scene = AssetUri::new("scene://studio").unwrap();
+    assert_eq!(
+        store.set_render_target_resolution(
+            &scene,
+            fret_core::TextureResolution::Ready(SCENE_TEXTURE)
+        ),
+        Some(true),
+    );
+    let texture_path = store.find_path("$asset::scene://studio").unwrap();
+    assert_eq!(
+        store.origin(texture_path),
+        Some(fret_data::PathOrigin::Asset)
+    );
+    store.replace_bindings(
+        &studio.tree,
+        viewport,
+        [("texture".into(), texture_path, None)],
+    );
     let mut app = MountedSurface::new(&program, &mut store, "App", screen(APP));
     let mut lists: [DrawList; 4] = Default::default();
     for (surface, list) in [&mut narrow, &mut wide, &mut studio, &mut app]
@@ -114,6 +123,11 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
         surface.frame(&mut store, list, 1);
         assert_tint(list, TINTS[0]);
     }
+    let viewport_bounds = studio.tree.bounds(viewport).unwrap();
+    assert!(lists[2].commands().iter().any(|draw| matches!(
+        draw,
+        DrawCmd::ExternalTexture { texture: SCENE_TEXTURE, bounds, .. } if *bounds == viewport_bounds
+    )));
 
     let narrow_button = narrow.node("fire");
     let wide_button = wide.node("fire");

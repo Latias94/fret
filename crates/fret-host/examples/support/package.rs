@@ -1,9 +1,17 @@
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use fret_data::UiBlueprint;
 
 pub(super) fn repository() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+pub(super) fn registries_dir() -> PathBuf {
+    std::env::var_os("FRET_REGISTRIES_DIR")
+        .map_or_else(|| repository().join("registries"), PathBuf::from)
 }
 
 pub(super) fn read_package(
@@ -29,6 +37,15 @@ pub(super) fn compile(
     modules: &[(&str, &str)],
     registries: &[(&str, &str)],
 ) -> Result<UiBlueprint, Box<dyn std::error::Error>> {
+    compile_with_sources(entry, modules, registries, |_| Ok(()))
+}
+
+pub(super) fn compile_with_sources(
+    entry: &str,
+    modules: &[(&str, &str)],
+    registries: &[(&str, &str)],
+    project: impl FnOnce(&mut [(String, Vec<u8>)]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<UiBlueprint, Box<dyn std::error::Error>> {
     let mut manifest = format!(
         "[package]\nname = \"host_example\"\nversion = \"1.0.0\"\nrole = \"app\"\nentry = \"src/{entry}\"\n\n[dependencies]\n"
     );
@@ -46,7 +63,7 @@ pub(super) fn compile(
             source.as_bytes().to_vec(),
         )
     }));
-    let root = repository().join("registries");
+    let root = registries_dir();
     for directory in [
         "fret-ui-app",
         "fret-ui-studio",
@@ -67,5 +84,6 @@ pub(super) fn compile(
             )?;
         }
     }
+    project(&mut files)?;
     Ok(UiBlueprint::from_package_files("host-example", files)?)
 }

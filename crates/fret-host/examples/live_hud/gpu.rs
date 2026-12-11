@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fret_data::asset::AssetBytes;
-use fret_data::atlas::AtlasPage;
+use fret_data::atlas::{AtlasPage, AtlasRect};
 use fret_host::hot_reload::FsAssetProvider;
 use fret_host::session::DeviceErrorState;
 use fret_render::{ColorTransfer, MaterialId, TextureId, UiSurface};
@@ -58,6 +58,7 @@ pub(super) struct PreparedPage {
     texture: ExternalTextureDesc,
     page: AtlasPage,
     bytes: AssetBytes,
+    frame: AtlasRect,
 }
 
 pub(super) struct Gpu {
@@ -71,7 +72,7 @@ pub(super) struct Gpu {
     material_layout: wgpu::PipelineLayout,
     reusable_shader: Option<(MaterialId, String)>,
     shader_source: Option<String>,
-    sprite_source: Option<(NonZeroU32, AtlasPage, AssetBytes)>,
+    sprite_source: Option<(NonZeroU32, AtlasPage, AssetBytes, AtlasRect)>,
 }
 
 pub(super) fn adapter(
@@ -137,8 +138,8 @@ impl Gpu {
             let shader = gpu.prepare_shader_source(source.clone())?;
             gpu.install_shader(shader);
         }
-        if let Some((id, page, bytes)) = &self.sprite_source {
-            let sprite = gpu.prepare_page(page.clone(), bytes.clone())?;
+        if let Some((id, page, bytes, frame)) = &self.sprite_source {
+            let sprite = gpu.prepare_page(page.clone(), bytes.clone(), *frame)?;
             gpu.install_page(*id, sprite)?;
         }
         Ok(gpu)
@@ -256,12 +257,12 @@ impl Gpu {
         }
     }
 
-    pub fn load_page(&self, assets: &mut FsAssetProvider, page: AtlasPage) -> Result<PreparedPage> {
-        let bytes = read_asset(assets, page.image.as_str())?;
-        self.prepare_page(page, bytes)
-    }
-
-    fn prepare_page(&self, page: AtlasPage, bytes: AssetBytes) -> Result<PreparedPage> {
+    pub fn prepare_page(
+        &self,
+        page: AtlasPage,
+        bytes: AssetBytes,
+        frame: AtlasRect,
+    ) -> Result<PreparedPage> {
         let mut decoder = png::Decoder::new(Cursor::new(bytes.as_ref()));
         decoder.set_transformations(
             png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
@@ -288,25 +289,37 @@ impl Gpu {
             )
             .into());
         }
+        // Background-image sampling addresses the entire registered image.
+        let stride = width as usize * 4;
+        let start = frame.x as usize * 4;
+        let end = start + frame.width as usize * 4;
+        let region: Vec<_> = pixels
+            .chunks_exact(stride)
+            .skip(frame.y as usize)
+            .take(frame.height as usize)
+            .flat_map(|row| &row[start..end])
+            .copied()
+            .collect();
         let texture = upload_srgb_sprite(
             &self.device,
             &self.queue,
-            Some("HUD atlas page"),
-            [width, height],
-            &[&pixels[..info.buffer_size()]],
+            Some("HUD panel atlas region"),
+            [frame.width, frame.height],
+            &[&region],
             TextureSamplerDesc::LINEAR,
         )?;
         Ok(PreparedPage {
             texture,
             page,
             bytes,
+            frame,
         })
     }
 
     pub fn install_page(&mut self, id: NonZeroU32, page: PreparedPage) -> Result<()> {
         self.renderer
             .register_external_texture(TextureId(id.get()), page.texture)?;
-        self.sprite_source = Some((id, page.page, page.bytes));
+        self.sprite_source = Some((id, page.page, page.bytes, page.frame));
         Ok(())
     }
 

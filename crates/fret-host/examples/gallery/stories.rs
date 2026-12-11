@@ -1,9 +1,18 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-use fret_base::TreeRow;
+use fret_base::{RowKey, TreeRow};
 use fret_data::{DataStore, UiValue, asset::AssetUri, blueprint::parse_story_id};
+use fret_datetime::{
+    CalendarLocaleLabels, CalendarOptions, CalendarState, Date, DateFormatSpec, DatePickerState,
+    Time, TimePickerOptions, TimePickerState,
+    mount::{publish_calendar, publish_date_picker, publish_time_picker},
+};
 
-use super::{Result, package, record, set_list, text};
+use super::{Result, package, record, set_list, set_str, text};
+
+const SCENE: u64 = 1;
+pub(super) const CAMERA: u64 = 2;
+pub(super) const KEY_LIGHT: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StoryFixture {
@@ -25,41 +34,129 @@ impl StoryFixture {
     }
 
     pub(super) fn seed(self, store: &mut DataStore) {
+        if self == Self::AppCraft {
+            seed_disclosure(
+                store,
+                [
+                    ("Overview", "Review workspace settings."),
+                    ("Output", "Review export options."),
+                ],
+                [
+                    (3, "Preview", "Export the approved preview."),
+                    (4, "Metadata", "Include the current project metadata."),
+                ],
+            );
+        }
         if self == Self::StudioWorkspace {
-            set_list(store, "gallery.outliner_selection", [text("camera")]);
+            set_list(
+                store,
+                "gallery.dock_tabs",
+                [(1u64, "Scene"), (2, "Timeline")].map(|(id, label)| {
+                    record([
+                        ("id", id.into()),
+                        ("label", text(label)),
+                        ("dirty", false.into()),
+                        ("closable", false.into()),
+                        ("close_label", UiValue::Null),
+                        ("disabled", false.into()),
+                        ("reorder_target", UiValue::Null),
+                    ])
+                }),
+            );
+            set_list(
+                store,
+                "gallery.tools",
+                [(1u64, "Select", "Q"), (2, "Move", "W"), (3, "Rotate", "E")].map(
+                    |(id, label, shortcut)| {
+                        record([
+                            ("id", id.into()),
+                            ("label", text(label)),
+                            ("icon", UiValue::Null),
+                            ("shortcut", text(shortcut)),
+                            ("checked", UiValue::Null),
+                            ("disabled", false.into()),
+                        ])
+                    },
+                ),
+            );
+            let tool = store.path("gallery.active_tool");
+            assert!(store.set(tool, 3u64.into()));
+            store.path("gallery.tint");
+            set_str(store, "gallery.tint_label", "Cool blue");
+            set_str(store, "gallery.log_count", "003");
+            set_list(store, "gallery.outliner_selection", [CAMERA.into()]);
             set_list(store, "gallery.log", Self::log_rows());
         }
     }
 
-    pub(super) fn outliner_rows() -> [TreeRow; 4] {
+    pub(super) fn outliner_rows() -> [TreeRow<RowKey>; 4] {
         [
-            ("scene", "Scene root", None),
-            ("camera", "Camera Rig", Some("scene")),
-            ("key", "Key light", Some("scene")),
-            ("stage", "Stage", Some("scene")),
+            (SCENE, "Scene root", None),
+            (CAMERA, "Camera Rig", Some(SCENE)),
+            (KEY_LIGHT, "Key light", Some(SCENE)),
+            (4, "Stage", Some(SCENE)),
         ]
         .map(|(key, label, parent)| {
-            let mut row = TreeRow::new(key, label);
-            row.expanded = key == "scene";
-            row.parent = parent.map(Into::into);
+            let mut row = TreeRow::new_typed(RowKey::Uint(key), label);
+            row.expanded = key == SCENE;
+            row.parent = parent.map(RowKey::Uint);
             row
         })
     }
 
     pub(super) fn log_rows() -> [UiValue; 3] {
         [
-            ("09:41:02", "Info", "Scene loaded"),
-            ("09:41:03", "Warning", "Texture pack offline"),
-            ("09:41:04", "Info", "Using local preview"),
+            (1u64, "09:41:02", 0u64, "Scene loaded"),
+            (2u64, "09:41:03", 1u64, "Texture pack offline"),
+            (3u64, "09:41:04", 0u64, "Using local preview"),
         ]
-        .map(|(time, level, message)| {
+        .map(|(id, time, level, message)| {
             record([
+                ("id", id.into()),
                 ("time", text(time)),
-                ("level", text(level)),
+                ("level", level.into()),
+                ("level_label", UiValue::Null),
                 ("message", text(message)),
+                ("repeats", 1i64.into()),
+                ("detail", text("")),
             ])
         })
     }
+}
+
+pub(super) fn seed_disclosure(
+    store: &mut DataStore,
+    tabs: [(&str, &str); 2],
+    accordion: [(u64, &str, &str); 2],
+) {
+    set_list(
+        store,
+        "gallery.tabs",
+        [1u64, 2]
+            .into_iter()
+            .zip(tabs)
+            .map(|(id, (label, content))| {
+                record([
+                    ("id", id.into()),
+                    ("label", text(label)),
+                    ("content", text(content)),
+                    ("disabled", false.into()),
+                    ("closable", false.into()),
+                ])
+            }),
+    );
+    set_list(
+        store,
+        "gallery.accordion",
+        accordion.map(|(id, label, content)| {
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("content", text(content)),
+                ("disabled", false.into()),
+            ])
+        }),
+    );
 }
 
 pub(super) struct StoryHeader {
@@ -74,11 +171,38 @@ pub(super) struct Story {
     pub header: StoryHeader,
 }
 
+impl Story {
+    pub(super) fn seed(&self, store: &mut DataStore) -> Result<()> {
+        if let Some(fixture) = self.header.fixture {
+            fixture.seed(store);
+        }
+        if self.header.id == "app.datetime" {
+            let day = Date::new(2026, 2, 14)?;
+            let labels = CalendarLocaleLabels::default();
+            let month = CalendarState::new(day, CalendarOptions::default());
+            let date = DatePickerState::new(
+                CalendarState::new(day, CalendarOptions::default()),
+                DateFormatSpec::ISO,
+            );
+            let time = TimePickerState::new(Time::new(9, 30, 0, 0)?, TimePickerOptions::default())?;
+            let calendar = store.path("datetime.story.calendar");
+            let popup = store.path("datetime.story.popup");
+            let date_field = store.path("datetime.story.date");
+            let time_field = store.path("datetime.story.time");
+            publish_calendar(store, calendar, &month, &labels);
+            publish_calendar(store, popup, date.calendar(), &labels);
+            publish_date_picker(store, date_field, &date);
+            publish_time_picker(store, time_field, &time);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct StoryCatalog(BTreeMap<String, Story>);
 
 impl StoryCatalog {
     pub(super) fn discover() -> Result<Self> {
-        let root = package::repository().join("registries/stories/src");
+        let root = package::registries_dir().join("stories/src");
         let mut catalog = Self(BTreeMap::new());
         catalog.visit(&root, &root)?;
         Ok(catalog)

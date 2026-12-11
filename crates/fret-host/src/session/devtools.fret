@@ -121,7 +121,7 @@ component ToolButton(
         focus_mode: .all,
     ) as export part trigger: Skin<Paint, Typography> {
         on click => emit self::activate()
-        text(label, selectable: false, hit: .none)
+        text(label, color: $tools.ink, selectable: false, hit: .none)
     }
 }
 
@@ -221,7 +221,9 @@ struct PerfModel {
     counters: PerfCounters?
 }
 
-extern readonly tools_light_mode: Bool? = "host.devtools.light"
+extern readonly tools_theme: String = "host.devtools.theme"
+
+extern readonly tools_row_height: Length = "host.devtools.row_height"
 
 export component HostDevTools() {
     state view: String = "elements"
@@ -247,7 +249,7 @@ export component HostDevTools() {
         gpu_color: $tools.padding,
     )
         @theme(
-            apply: $env.prefers_high_contrast ? tools_high_contrast : tools_light_mode == true ? tools_light : null,
+            apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens,
         ) {
         col(w: .fill, h: .fill, pad: 10dp, gap: 6dp) {
             row(w: .fill, gap: 4dp, align_y: .center) {
@@ -508,8 +510,9 @@ export component HostDevToolsRow() {
     state expanded: Bool = false
     state selected: Bool = false
 
-    devtools_element(w: .fill, h: 24dp) {
-        row(w: .fill, h: 24dp, gap: 3dp, pad_start: min(depth, 12) * 8dp) as part item {
+    devtools_element(w: .fill, h: tools_row_height)
+        @theme(apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens) {
+        row(w: .fill, h: tools_row_height, gap: 3dp, pad_start: min(depth, 12) * 8dp) as part item {
             ToolButton(label: expanded ? "−" : "+", w: 24dp, disabled: !branch) {
                 on activate => emit toggle_branch()
             }

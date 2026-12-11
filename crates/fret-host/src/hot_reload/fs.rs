@@ -550,7 +550,7 @@ impl FsAssetProvider {
 
     /// Invokes `wake` when a poll is needed. The callback may run on a background thread.
     /// Call [`Self::poll_changes`] to consume the wake and rearm notifications.
-    /// On macOS, failure to start the native event stream uses a polling watcher.
+    /// On macOS, failure to start native file watches uses a polling watcher.
     pub fn with_wakeup(
         root: impl AsRef<Path>,
         wake: impl Fn() + Send + 'static,
@@ -565,9 +565,9 @@ impl FsAssetProvider {
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
         let root = root.as_ref();
+        let wake = Arc::new(Wake::new(wake));
         #[cfg(target_os = "macos")]
         {
-            let wake = Arc::new(Wake::new(wake));
             match Self::with_watch_config::<RecommendedWatcher>(
                 root,
                 unmapped_packages,
@@ -575,7 +575,10 @@ impl FsAssetProvider {
                 Config::default(),
             ) {
                 Err(FsAssetError::Watch(error))
-                    if matches!(error.kind, notify::ErrorKind::WatchStartFailed) =>
+                    if matches!(
+                        error.kind,
+                        notify::ErrorKind::WatchStartFailed | notify::ErrorKind::MaxFilesWatch
+                    ) =>
                 {
                     let config = Config::default()
                         .with_poll_interval(Duration::from_millis(500))
@@ -594,7 +597,7 @@ impl FsAssetProvider {
         Self::with_watch_config::<RecommendedWatcher>(
             root,
             unmapped_packages,
-            Arc::new(Wake::new(wake)),
+            wake,
             Config::default(),
         )
     }

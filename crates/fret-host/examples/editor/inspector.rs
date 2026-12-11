@@ -957,15 +957,16 @@ mod tests {
     use fret_data::UiReflect;
 
     impl WorkbenchInspector {
-        fn drain_actions(
+        fn drain_actions<const N: usize>(
             &mut self,
             ui: &mut HostedSurface,
             document: &mut Document,
+            mut peers: [&mut MountedBlueprint; N],
         ) -> Result<(bool, Vec<UiAction>)> {
             self.capture_color_text_commits(&ui.tree, &ui.store);
             let batch = ui.publish_with_mount_deltas(
                 &mut Default::default(),
-                [&mut self.mount],
+                std::iter::once(&mut self.mount).chain(peers.iter_mut().map(|peer| &mut **peer)),
                 |_, _, _, _| {},
             )?;
             self.apply_actions(ui, document, batch.actions)
@@ -997,7 +998,7 @@ mod tests {
             &mut inspector,
             InputEvent::PointerUp { id, button, point },
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         ui.layout(super::super::screen(super::super::SIZE), &mut text);
         assert!(
             inspector.color_is_current(&ui.tree, &ui.store),
@@ -1173,19 +1174,20 @@ export component Bounded() {
                     ui.store
                         .enable_ingress()
                         .submit(items, UiValue::List([1.into(), 2.into()].into()));
-                    let error = ui
-                        .publish_with_mount_deltas(
-                            &mut text,
-                            [&mut inspector.mount, &mut bounded],
-                            |_, _, _, _| {},
-                        )
+                    let error = inspector
+                        .drain_actions(&mut ui, &mut document, [&mut bounded])
                         .unwrap_err();
                     assert!(error.to_string().contains("loop exceeds"), "{error}");
+                    assert_eq!(
+                        ui.store.get(items).and_then(UiValue::as_list),
+                        Some([1.into()].as_slice())
+                    );
+                    assert!(ui.take_published_actions().is_empty());
                     assert_eq!(values(&document), [10.0, 30.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else if external_change {
                     assert!(commit.is_none(), "A superseded scrub emitted a commit");
-                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(!inspector.drain_actions(&mut ui, &mut document, [])?.0);
                     assert_eq!(values(&document), [10.0, 40.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else {
@@ -1199,7 +1201,7 @@ export component Bounded() {
                     assert_eq!(values(&document), [15.0, 35.0]);
                     assert_eq!(document.history.undo_len(), 1);
                     ui.tree.emit_action(commit);
-                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(!inspector.drain_actions(&mut ui, &mut document, [])?.0);
                     assert_eq!(values(&document), [15.0, 35.0]);
                     assert_eq!(document.history.undo_len(), 1);
                 }
@@ -1298,7 +1300,12 @@ export component Bounded() {
                 ui.tree
                     .trigger(eyedropper, &EventKind::Click, ChangeSource::Mouse)
             );
-            assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+            assert!(
+                !inspector
+                    .drain_actions(&mut ui, &mut document, [])
+                    .unwrap()
+                    .0
+            );
             assert!(inspector.color.as_ref().unwrap().sample.is_some());
             assert!(inspector.controller.draft(TINT, None).is_some());
             let id = PointerId::Mouse;
@@ -1312,7 +1319,12 @@ export component Bounded() {
             assert!(inspector.sampling_press.is_some());
             if unmount {
                 assert!(ui.tree.remove_subtree(popup));
-                assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+                assert!(
+                    !inspector
+                        .drain_actions(&mut ui, &mut document, [])
+                        .unwrap()
+                        .0
+                );
             } else {
                 assert!(ui.tree.close_layer(popup));
                 inspector.flush(&mut ui).unwrap();
@@ -1326,7 +1338,12 @@ export component Bounded() {
                 &mut inspector,
                 InputEvent::PointerUp { id, button, point },
             );
-            assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+            assert!(
+                !inspector
+                    .drain_actions(&mut ui, &mut document, [])
+                    .unwrap()
+                    .0
+            );
             assert_eq!(document.targets.objects[0].tint, baseline);
             assert_eq!(document.history.undo_len(), 0);
         }
@@ -1346,7 +1363,7 @@ export component Bounded() {
             ui.tree
                 .trigger(swatch, &EventKind::Click, ChangeSource::Mouse)
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         let saved = inspector
             .color
             .as_ref()
@@ -1364,13 +1381,23 @@ export component Bounded() {
             &mut inspector,
             InputEvent::PointerDown { id, button, point },
         );
-        assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            !inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         assert!(inspector.color.as_ref().unwrap().active);
         let external = Color::from_linear(0.11, 0.28, 0.49, 0.84);
         document.targets.objects[0].tint = external;
         inspector.refresh(&mut ui, &document).unwrap();
         pointer(&mut ui, &mut inspector, InputEvent::PointerCancel { id });
-        assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            !inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         let picker = inspector.color.as_ref().unwrap().controller.picker();
         assert_eq!(picker.linear(), external);
         assert_eq!(picker.saved_swatches(), saved);
@@ -1383,13 +1410,18 @@ export component Bounded() {
             &mut inspector,
             InputEvent::PointerDown { id, button, point },
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         pointer(
             &mut ui,
             &mut inspector,
             InputEvent::PointerUp { id, button, point },
         );
-        assert!(inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         let applied = document.targets.objects[0].tint;
         assert_ne!(applied.a, external.a);
         assert_eq!(

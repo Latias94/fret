@@ -293,6 +293,7 @@ impl Gpu {
             SCENE => {
                 app.workspace.sync_preview_history(ui)?;
                 app.prepare_scene(ui, input, text)?;
+                super::trace_repaint(&ui.tree, ui.root, "prepare scene");
                 app.workspace.draw_scene(
                     ui,
                     &self.device,
@@ -300,6 +301,7 @@ impl Gpu {
                     &mut self.renderer,
                     encoder,
                 );
+                super::trace_repaint(&ui.tree, ui.root, "scene material");
             }
             CONSOLE => app.prepare_console(ui)?,
             PREVIEW => app.prepare_preview(ui)?,
@@ -499,11 +501,46 @@ fn check_scene_update(
     phase: &str,
     replace_view: bool,
 ) -> Result<FrameStats> {
+    if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct InvalidationTrace(AtomicUsize);
+        impl fret_core::observe::UiObserver for InvalidationTrace {
+            fn on_frame(&self, _: fret_core::observe::CoreFrameStats) {}
+            fn on_invalidation(
+                &self,
+                node: NodeId,
+                flags: fret_core::DirtyFlags,
+                cause: fret_core::observe::InvalidationCause,
+            ) {
+                if format!("{node:?}").starts_with("NodeId(76v1)")
+                    && self.0.fetch_add(1, Ordering::Relaxed) < 2
+                {
+                    eprintln!("{node:?} {flags:?} {cause:?}\n{}", std::backtrace::Backtrace::force_capture());
+                }
+            }
+        }
+        for node in ui.tree.node_ids().filter(|node| {
+            matches!(format!("{node:?}").as_str(), "NodeId(76v1)" | "NodeId(129v1)")
+        }) {
+            eprintln!("{node:?} {:?} {:?}", ui.tree.kind(node), ui.tree.style(node));
+        }
+        ui.tree.set_observer(Some(std::sync::Arc::new(InvalidationTrace(AtomicUsize::new(0)))));
+    }
     let mut warm = false;
     for _ in 0..16 {
         let before = ui.draw_list().cache_key();
         let (stats, submission) = gpu.frame(editor, SCENE, ui, size)?;
         gpu.wait(submission)?;
+        if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
+            eprintln!(
+                "{phase}: {:?} -> {:?}, motion={}, uploads={} / {}",
+                before,
+                ui.draw_list().cache_key(),
+                ui.tree.has_active_animations(),
+                stats.instance_upload_bytes,
+                stats.atlas_upload_bytes,
+            );
+        }
         if ui.draw_list().cache_key() == before
             && stats.external_textures == SCENE_TEXTURES
             && stats.glyph_instances != 0
@@ -2544,8 +2581,13 @@ mod tests {
     }
 
     #[test]
-    fn workbench_pseudo_localization_and_accessibility() -> Result<()> {
+    fn workbench_pseudo_localization() -> Result<()> {
         with_workbench_stack(check_localized_workbench)
+    }
+
+    #[test]
+    fn workbench_outliner_accessibility() -> Result<()> {
+        with_workbench_stack(check_outliner_accessibility)
     }
 
     #[test]
@@ -2681,7 +2723,7 @@ mod tests {
         Ok(())
     }
 
-    fn check_localized_workbench() -> Result<()> {
+    fn check_outliner_accessibility() -> Result<()> {
         use fret_a11y::{Accessibility, GraftTarget};
 
         let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
@@ -2730,7 +2772,19 @@ mod tests {
                 }
             )
         );
+        Ok(())
+    }
 
+    fn check_localized_workbench() -> Result<()> {
+        let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+        let outline = editor.app.workspace.hierarchy.outline;
+        let row = editor
+            .app
+            .workspace
+            .hierarchy
+            .row(0)
+            .ok_or("Outliner row is missing")?;
+        click(&mut editor, SCENE, &mut scene, row)?;
         scene
             .store
             .set_localizer(Some(Box::new(PseudoLocalizer::new(
@@ -2738,7 +2792,7 @@ mod tests {
                 Direction::Rtl,
             ))));
         let status = PseudoLocalizer::transform("Scene is ready", Direction::Rtl);
-        super::super::set_label(&mut scene.store, "editor.status", status);
+        super::super::set_label(&mut scene.store, "editor.status", &status);
         let rename = PseudoLocalizer::transform("Sector component", Direction::Rtl);
         assert!(
             editor
@@ -2749,10 +2803,16 @@ mod tests {
         );
         editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(200))?;
         assert_eq!(scene.tree.root_direction(), Direction::Rtl);
-        let label = labelled(
-            &scene,
-            &PseudoLocalizer::transform("Command palette", Direction::Rtl),
-        )?;
+        assert!(scene.tree.node_ids().any(|node| {
+            scene.tree.eligibility(node).is_painted()
+                && scene.tree.text_content(node).is_some_and(|text| text.as_str() == status)
+        }));
+        assert!(scene.tree.node_ids().any(|node| {
+            scene.tree.text_content(node).is_some_and(|text| text.as_str() == rename)
+                && std::iter::successors(Some(node), |&node| scene.tree.parent(node))
+                    .any(|node| node == row)
+        }));
+        let label = labelled(&scene, "Command palette")?;
         let root = scene.tree.bounds(scene.root).unwrap();
         for node in [label, outline, row] {
             let rect = scene.tree.visual_bounds(node).unwrap();
@@ -2760,7 +2820,45 @@ mod tests {
             assert!(root.contains(rect.x, rect.y));
             assert!(root.contains(rect.x + rect.width, rect.y + rect.height));
         }
+        check_layout_anomalies(&scene, &mut editor.text);
         Ok(())
+    }
+
+    fn check_layout_anomalies(scene: &HostedSurface, text: &mut TextLayoutCache) {
+        use fret_tooling::oracle::{
+            LayoutInput, LayoutIssueKind, LayoutPolicy, OracleVerdict, inspect_layout,
+        };
+
+        let anomalies: Vec<_> = inspect_layout(LayoutInput {
+            tree: &scene.tree,
+            root: scene.root,
+            source: None,
+            text,
+            root_font_size: frame_input(scene.root, SIZE).viewport.root_font_size,
+            scale_factor: 1.0,
+            text_scale: 1.0,
+            policy: LayoutPolicy::AllBoxes,
+        })
+        .issues
+        .into_iter()
+        .filter(|issue| {
+            issue.finding.verdict == OracleVerdict::Fail
+                && matches!(
+                    issue.kind,
+                    LayoutIssueKind::ZeroWidth
+                        | LayoutIssueKind::ZeroHeight
+                        | LayoutIssueKind::ChildOverflow { .. }
+                        | LayoutIssueKind::TextTruncation
+                )
+        })
+        .collect();
+        assert!(anomalies.is_empty(), "{:#?}", anomalies.into_iter().map(|issue| {
+            let node = issue.node;
+            let ancestry: Vec<_> = std::iter::successors(Some(node), |&node| scene.tree.parent(node))
+                .take(5).filter_map(|node| scene.tree.key(node)).collect();
+            let style = scene.tree.style(node).unwrap();
+            (node, ancestry, scene.tree.kind(node), scene.tree.text_content(node).map(|text| text.as_str().to_owned()), (style.width, style.height, style.display), issue.kind, issue.finding.measurements)
+        }).collect::<Vec<_>>());
     }
 
     #[test]

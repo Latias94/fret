@@ -1,15 +1,54 @@
 @fret(1)
-import { AppTokens, Button } from "@fret_ui/app"
+import { AppDensityTokens, AppTokens } from "@fret_ui/app"
 
 extern readonly status: String? = "showcase.status"
 
 export(package) extern readonly current_theme: String? = "showcase.theme"
 
-action change_view(view: String) = "showcase.view"
+action change_view(String) = "showcase.view"
 
 action change_direction() = "showcase.dir"
 
-action change_theme(theme: String) = "showcase.theme"
+action change_theme(String) = "showcase.theme"
+
+skin ShowcaseButtonSkin(selected: Bool, highlighted: Bool) {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_sm
+    font_weight: 500
+    color: $AppTokens.text.primary
+    bg: highlighted ? $AppTokens.surface.elevated : #00000000
+    border: { width: 1px, color: selected ? $AppTokens.accent.selection : highlighted ? $AppTokens.border.default : #00000000 }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover { bg: $AppTokens.surface.hover }
+    when .pressed {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible {
+        outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
+    }
+}
+
+component ShowcaseButton(label: String, test_id: String, selected: Bool = false, highlighted: Bool = false)
+    wraps headless::Button {
+    event activate()
+    row(
+        w: .fit,
+        align_x: .center,
+        align_y: .center,
+        skin: ShowcaseButtonSkin(selected: selected, highlighted: highlighted),
+        a11y_label: label,
+        selected: selected,
+        test_id: test_id,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        text(label, selectable: false)
+    }
+}
 
 export component ShowcaseBar(view: String) {
     row &showcase_bar(
@@ -29,30 +68,27 @@ export component ShowcaseBar(view: String) {
             role: .navigation,
             a11y_label: "Registry view",
         ) {
-            Button(
+            ShowcaseButton(
                 test_id: "nav-app",
-                size: .Sm,
                 label: "App",
                 selected: view == "app",
-                variant: view == "app" ? .Secondary : .Ghost,
+                highlighted: view == "app",
             ) {
                 on activate => emit change_view("app")
             }
-            Button(
+            ShowcaseButton(
                 test_id: "nav-studio",
-                size: .Sm,
                 label: "Studio",
                 selected: view == "studio",
-                variant: view == "studio" ? .Secondary : .Ghost,
+                highlighted: view == "studio",
             ) {
                 on activate => emit change_view("studio")
             }
-            Button(
+            ShowcaseButton(
                 test_id: "nav-dual",
-                size: .Sm,
                 label: "Dual",
                 selected: view == "dual",
-                variant: view == "dual" ? .Secondary : .Ghost,
+                highlighted: view == "dual",
             ) {
                 on activate => emit change_view("dual")
             }
@@ -69,35 +105,30 @@ export component ShowcaseBar(view: String) {
             aria_live: .polite,
         )
         row(align_y: .center, gap: $AppTokens.space.xs, role: .group, a11y_label: "Appearance") {
-            Button(
+            ShowcaseButton(
                 test_id: "dir-toggle",
-                size: .Sm,
                 label: $view.is_rtl ? "RTL" : "LTR",
-                variant: .Ghost,
             ) {
                 on activate => emit change_direction()
             }
-            Button(
+            ShowcaseButton(
                 test_id: "theme-dark",
-                size: .Sm,
                 label: "Dark",
-                variant: current_theme == "dark" ? .Secondary : .Ghost,
+                highlighted: current_theme == "dark",
             ) {
                 on activate => emit change_theme("dark")
             }
-            Button(
+            ShowcaseButton(
                 test_id: "theme-light",
-                size: .Sm,
                 label: "Light",
-                variant: current_theme == "light" ? .Secondary : .Ghost,
+                highlighted: current_theme == "light",
             ) {
                 on activate => emit change_theme("light")
             }
-            Button(
+            ShowcaseButton(
                 test_id: "theme-hc",
-                size: .Sm,
                 label: "High contrast",
-                variant: current_theme == "high-contrast" ? .Secondary : .Ghost,
+                highlighted: current_theme == "high-contrast",
             ) {
                 on activate => emit change_theme("high-contrast")
             }

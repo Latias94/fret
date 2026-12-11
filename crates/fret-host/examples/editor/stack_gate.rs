@@ -60,10 +60,13 @@ fn check_workbench() -> Result<()> {
     assert_ne!(reloaded, original);
     assert_eq!(find(&ui, "viewport")?, viewport);
     let bounds = ui.tree.bounds(viewport).unwrap();
+    let nodes = ui.tree.len();
 
-    let rejected = source
-        .replace("#102030", "#304050")
-        .replace("component EditorWorkspace(", "component OtherWorkspace(");
+    let rejected = budget_candidate(
+        &source.replace("#102030", "#304050"),
+        "studio::CanvasEditors()",
+    );
+    seed_over_budget_rows(&mut ui.store);
     eprintln!("2 MiB stack: rolling back editor workbench");
     let error = ui
         .controls
@@ -74,8 +77,14 @@ fn check_workbench() -> Result<()> {
             compile_editor(&rejected)?,
         )
         .unwrap_err();
-    assert!(error.to_string().contains("EditorWorkspace"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("loop exceeds its @bounded maximum"),
+        "{error}"
+    );
     ui.layout(screen(SIZE), &mut text);
+    assert_eq!(ui.tree.len(), nodes);
     assert_eq!(find(&ui, "viewport")?, viewport);
     assert_eq!(ui.tree.bounds(viewport), Some(bounds));
     assert_eq!(ui.tree.style(workspace).unwrap().background, reloaded);
@@ -129,9 +138,9 @@ fn check_max_depth() -> Result<()> {
     )?;
     assert_eq!(ui.tree.text_content(leaf).unwrap().as_str(), "new");
 
-    let rejected = reloaded
-        .replace("\"new\"", "\"rejected\"")
-        .replace("component Main(", "component Other(");
+    let rejected = budget_candidate(&reloaded.replace("\"new\"", "\"rejected\""), "col {\n");
+    seed_over_budget_rows(&mut ui.store);
+    let nodes = ui.tree.len();
     eprintln!("2 MiB stack: rolling back max-depth blueprint");
     let error = ui
         .controls
@@ -142,7 +151,13 @@ fn check_max_depth() -> Result<()> {
             parse_blueprint(&rejected)?,
         )
         .unwrap_err();
-    assert!(error.to_string().contains("Main"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("loop exceeds its @bounded maximum"),
+        "{error}"
+    );
+    assert_eq!(ui.tree.len(), nodes);
     assert_eq!(find(&ui, "deep")?, leaf);
     assert_eq!(ui.tree.text_content(leaf).unwrap().as_str(), "new");
     assert!(
@@ -154,6 +169,31 @@ fn check_max_depth() -> Result<()> {
     drop((mount, ui));
     println!("2 MiB stack: max-depth teardown complete ({depth} nested boxes)");
     Ok(())
+}
+
+fn budget_candidate(source: &str, after: &str) -> String {
+    assert!(source.contains(after));
+    source
+        .replacen(
+            "@fret(1)",
+            "@fret(1)\nextern readonly stack_rows: List<Int>",
+            1,
+        )
+        .replacen(
+            after,
+            &format!(
+                r#"{after}
+for group in [0] key group {{
+    for item in stack_rows key item @bounded(max: 1) {{ text(f"{{item}}") }}
+}}"#
+            ),
+            1,
+        )
+}
+
+fn seed_over_budget_rows(store: &mut DataStore) {
+    let path = store.path("stack_rows");
+    assert!(store.set(path, UiValue::List([1.into(), 2.into()].into())));
 }
 
 fn depth_rejected(error: &dyn std::error::Error) -> bool {

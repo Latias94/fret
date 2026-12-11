@@ -200,7 +200,7 @@ impl AssetBrowser {
                     .as_ref()
                     .is_none_or(|old| !Arc::ptr_eq(old, rows)) =>
             {
-                Some(rows)
+                Some(Arc::clone(rows))
             }
             _ => None,
         };
@@ -217,7 +217,7 @@ impl AssetBrowser {
                 self.viewport = viewport;
             }
             if let Some(rows) = replacement {
-                self.replace_inventory(rows, anchor)?;
+                self.replace_inventory(rows, anchor, store)?;
             } else {
                 self.restore_anchor(anchor, &[]);
             }
@@ -301,8 +301,9 @@ impl AssetBrowser {
 
     fn replace_inventory(
         &mut self,
-        rows: &Arc<[UiValue]>,
+        rows: Arc<[UiValue]>,
         anchor: Option<ReadingAnchor<RowKey>>,
+        store: &mut DataStore,
     ) -> Result<()> {
         self.grid.set_sections(vec![GridSection {
             category: None,
@@ -316,7 +317,8 @@ impl AssetBrowser {
                 })
                 .collect(),
         }])?;
-        let previous = self.inventory.replace(Arc::clone(rows));
+        set_value(store, "editor.grid_selection", self.selection_value());
+        let previous = self.inventory.replace(rows);
         self.restore_anchor(anchor, previous.as_deref().unwrap_or_default());
         Ok(())
     }
@@ -472,17 +474,36 @@ mod tests {
     fn asset_inventory_keeps_the_reading_key_or_its_nearest_old_neighbor() -> Result<()> {
         let mut browser =
             AssetBrowser::new(NodeId::default(), NodeId::default(), NodeId::default())?;
+        let mut store = DataStore::new();
         browser.viewport = [99.0, 100.0];
         browser.grid.set_viewport(browser.viewport)?;
-        browser.replace_inventory(&inventory(0..20), None)?;
+        browser.replace_inventory(inventory(0..20), None, &mut store)?;
+        browser.select(&RowKey::Uint(6), Modifiers::default());
         let row = tile_height(browser.zoom);
         browser.grid.scroll_to([0.0, row * 6.0 + 10.0]);
         let anchor = browser.scroll_anchor();
-        browser.replace_inventory(&inventory([20, 21].into_iter().chain(0..20)), anchor)?;
+        browser.replace_inventory(
+            inventory([20, 21].into_iter().chain(0..20)),
+            anchor,
+            &mut store,
+        )?;
+        let selection = store.find_path("editor.grid_selection").unwrap();
+        assert_eq!(
+            store.get(selection).and_then(UiValue::as_list),
+            Some([6u64.into()].as_slice())
+        );
         assert_eq!(browser.grid.scroll_offset()[1], row * 8.0 + 10.0);
 
         let anchor = browser.scroll_anchor();
-        browser.replace_inventory(&inventory([21, 20, 7].into_iter().chain(8..20)), anchor)?;
+        browser.replace_inventory(
+            inventory([21, 20, 7].into_iter().chain(8..20)),
+            anchor,
+            &mut store,
+        )?;
+        assert_eq!(
+            store.get(selection).and_then(UiValue::as_list),
+            Some([].as_slice())
+        );
         assert_eq!(browser.grid.scroll_offset()[1], row * 2.0 + 10.0);
         Ok(())
     }

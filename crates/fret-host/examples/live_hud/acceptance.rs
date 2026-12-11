@@ -24,7 +24,7 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::gpu::{Gpu, ShaderChange, adapter};
 use super::hud::{self, ATLAS, BLUEPRINT, FONT_FILES, Hud, Pad, SHADER, THEME};
-use super::{Live, Reload, Result, THEMED_HUD};
+use super::{HudAssets, Live, Reload, Result, THEMED_HUD, initial_blueprint};
 
 const SIZE: wgpu::Extent3d = wgpu::Extent3d {
     width: 768,
@@ -51,18 +51,89 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         };
     }
-    let mut hud = Hud::new(
-        hud::blueprint(&mut assets)?,
-        hud::fonts(&mut assets)?,
-        MaterialId::default(),
-        hud::atlas(&mut assets)?.0,
-    )?;
+    let (sprite, page) = hud::atlas(&mut assets)?;
+    let atlas = AssetBytes::Shared(fs::read(root.join(page.image.as_str()))?.into());
+    let (mut sources, blueprint) = initial_blueprint(&mut assets, &atlas)?;
+    let mut hud = Hud::new(blueprint, hud::fonts(&mut assets)?, MaterialId(1), sprite)?;
     let now = Instant::now();
     let focus = navigate(&mut hud, now)?;
     verify_amber_theme(&mut hud, focus, now)?;
     verify_inspector(&mut hud, now, |hud| hud.extract(SURFACE, now))?;
+    let panel = hud.node("panel").ok_or("missing HUD panel")?;
+    hud.extract(SURFACE, now)?;
+    assert_eq!(panel_insets(&hud), Some([18.0; 4]));
+    assert!(has_cooldown_paint(&hud));
+    let source = fs::read_to_string(root.join(BLUEPRINT))?;
+    let (before, background) = source
+        .split_once("            bg_image: {")
+        .ok_or("missing HUD background")?;
+    let (_, after) = background
+        .split_once("\n            },")
+        .ok_or("missing end of HUD background")?;
+    assets.insert(
+        BLUEPRINT,
+        AssetBytes::Shared(format!("{before}{after}").into_bytes().into()),
+    )?;
+    hud.patch(
+        sources
+            .load(&mut HudAssets(&mut assets), Some(&atlas))?
+            .ok_or("HUD imports pending")?,
+    )?;
+    hud.extract(SURFACE, now)?;
+    assert_eq!(hud.node("panel"), Some(panel));
+    assert_eq!(hud.tree.kind(panel), Some(&fret_core::NodeKind::Box));
+    assert_eq!(panel_insets(&hud), None);
+    assert!(has_cooldown_paint(&hud));
+
+    let unavailable = source.replace(SHADER, "unknown.wgsl");
+    assets.insert(
+        BLUEPRINT,
+        AssetBytes::Shared(unavailable.into_bytes().into()),
+    )?;
+    let rejected = sources.load(&mut HudAssets(&mut assets), Some(&atlas));
+    assert!(
+        matches!(rejected, Err(error) if error.to_string().contains("HUD material `unknown.wgsl` is unavailable"))
+    );
+    let no_material = source.replace("@material(\"hud_glow.wgsl\")", "");
+    assets.insert(
+        BLUEPRINT,
+        AssetBytes::Shared(no_material.into_bytes().into()),
+    )?;
+    hud.patch(
+        sources
+            .load(&mut HudAssets(&mut assets), Some(&atlas))?
+            .ok_or("HUD imports pending")?,
+    )?;
+    hud.extract(SURFACE, now)?;
+    assert!(!has_cooldown_paint(&hud));
+    assert_eq!(panel_insets(&hud), Some([18.0; 4]));
     println!("HUD gamepad navigation and DevTools acceptance passed without a window or GPU.");
     Ok(())
+}
+
+fn has_cooldown_paint(hud: &Hud) -> bool {
+    hud.list
+        .commands()
+        .iter()
+        .any(|draw| matches!(draw, DrawCmd::CustomMaterial { .. }))
+}
+
+fn panel_insets(hud: &Hud) -> Option<[f32; 4]> {
+    hud.list.commands().iter().find_map(|cmd| {
+        let DrawCmd::Sprite {
+            paint: Some(paint), ..
+        } = cmd
+        else {
+            return None;
+        };
+        let image = hud.list.texture_bg_image(*paint)?;
+        Some(
+            hud.list
+                .paint_payloads()?
+                .bg_image(image.index)?
+                .slice_insets,
+        )
+    })
 }
 
 fn navigate(hud: &mut Hud, now: Instant) -> Result<NodeId> {
@@ -112,13 +183,12 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
     let mut original = FsAssetProvider::new(repository)?;
-    let blueprint = hud::blueprint(&mut original)?;
     let (_, atlas_page) = hud::atlas(&mut original)?;
-    drop(original);
-    for asset in blueprint
-        .dependencies
-        .iter()
-        .map(|dep| dep.uri.as_str())
+    let atlas = hud::read_asset(&mut original, atlas_page.image.as_str())?;
+    let (sources, _) = initial_blueprint(&mut original, &atlas)?;
+    for asset in sources
+        .mounted_uris()
+        .map(|uri| uri.as_str())
         .filter(|&uri| uri != THEMED_HUD)
         .chain([SHADER, ATLAS, atlas_page.image.as_str()])
     {
@@ -342,9 +412,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         return Err("headless acceptance needs the original nine-slice insets".into());
     }
     apply(&mut live, &atlas_file, edited_atlas.as_bytes(), None)?;
-    if !live.hud.list.commands().iter().any(|cmd| {
-        matches!(cmd, DrawCmd::Sprite { paint: Some(id), .. } if live.hud.list.texture_paint(*id).and_then(|paint| paint.nine_slice).is_some_and(|insets| insets.left == 14.0))
-    }) {
+    if panel_insets(&live.hud) != Some([18.0, 18.0, 14.0, 18.0]) {
         return Err("atlas JSON reload did not update the drawn nine-slice".into());
     }
     let atlas_pixels = output.pixels(&live.gpu)?;

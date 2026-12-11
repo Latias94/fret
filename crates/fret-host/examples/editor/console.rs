@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, iter::successors, ops::Range, sync::Arc};
 
 use fret_base::{BandInsert, ReadingAnchor, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use fret_core::behaviors::Interaction;
-use fret_core::layout::{Length, OverflowAnchor, Position};
+use fret_core::layout::{AxisSizing, Length, OverflowAnchor, Position};
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, UiTree, UiValue};
 use fret_data::{DataStore, VirtualRowPool, patch::MountedBlueprint};
 use fret_host::session::HostedSurface;
@@ -10,7 +10,7 @@ use fret_host::session::HostedSurface;
 use super::{Result, STUDIO_REGISTRY, package, set_label, set_value};
 
 pub(super) const LOG_COUNT: usize = 100_000;
-const ROW_HEIGHT: f64 = 22.0;
+const ROW_HEIGHT: f64 = 24.0;
 const DETAIL_HEIGHT: f64 = 16.0;
 const ROW_CAPACITY: usize = 512;
 const ROW_FIELDS: [&str; 5] = ["time", "level", "message", "repeats", "detail"];
@@ -234,10 +234,13 @@ impl ConsoleRows {
     fn projected_row_height(&self, tree: &UiTree) -> Option<f64> {
         let root = *tree.children(self.canvas?).first()?;
         let time = tree.find_by_key(root, "time")?;
-        match tree.style(time)?.height {
-            Length::Px(height) if height.is_finite() && height > 0.0 => Some(f64::from(height)),
-            _ => None,
-        }
+        let height = match tree.style(time)?.h {
+            Some(
+                AxisSizing::Fixed(Length::Px(height)) | AxisSizing::Length(Length::Px(height)),
+            ) => height,
+            _ => tree.bounds(time)?.height,
+        };
+        (height.is_finite() && height > 0.0).then_some(f64::from(height))
     }
 
     pub fn limit(&self) -> f64 {

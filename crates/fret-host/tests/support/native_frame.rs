@@ -1211,6 +1211,65 @@ export component Main() {
 }
 
 #[test]
+fn on_demand_resize_updates_a_pooled_tree_window_after_layout() {
+    use fret_base::{RowKey, TreeRow};
+
+    let (mut ui, mut app, _) = mount_controls(
+        r#"@fret(1)
+export component Main() {
+    tree_view(key: "outline", w: 120px, h: 100vh, row_height: 20, row_template: "Entry", row_capacity: 32, row_overscan: 0) {
+        scroll_view(w: 120px, h: 100vh, axis: .y) as part viewport {
+            host_slot(key: "rows", w: 120px, h: .fit) as part content
+        }
+    }
+}
+export component Entry() {
+    state row_key: RowKey = 0u64
+    state label: String = ""
+    row(w: 120px, h: 20px, item_key: row_key) as export part item: Skin<Paint> { text(label) }
+}
+"#,
+    );
+    let outline = ui.tree.find_by_key(ui.root, "outline").unwrap();
+    let control = ui.controls.control(outline).unwrap();
+    ui.controls
+        .set_tree_view_rows_by_key(
+            &mut ui.tree,
+            &mut ui.store,
+            control,
+            (0..24).map(|index| TreeRow::new_typed(RowKey::Uint(index), format!("Entry {index}"))),
+        )
+        .unwrap();
+    let root = ui.root;
+    let mut text = TextLayoutCache::new();
+    let input =
+        |height| SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, height]), 1.0, 0.0);
+    let row = |ui: &HostedSurface, key| {
+        ui.controls
+            .tree_view(control)
+            .unwrap()
+            .row_node_by_key(&RowKey::Uint(key))
+    };
+    let mut step = |ui: &mut HostedSurface, height| {
+        let result = ui
+            .step_with_app(SURFACE, input(height), &mut text, &mut app)
+            .unwrap();
+        redraw_after_frame(ui, RedrawPolicy::OnDemand, result)
+    };
+
+    step(&mut ui, 40.0);
+    assert!(!step(&mut ui, 40.0));
+    let first = row(&ui, 0).unwrap();
+    assert!(row(&ui, 4).is_none());
+    assert!(step(&mut ui, 120.0));
+    assert!(row(&ui, 4).is_none());
+    assert!(!step(&mut ui, 120.0));
+    assert_eq!(row(&ui, 0), Some(first));
+    assert!(row(&ui, 4).is_some());
+    assert!(!step(&mut ui, 120.0));
+}
+
+#[test]
 fn hosted_cursor_uses_application_coordinates_after_synthetic_hover() {
     let (mut ui, mut app, input) = fixture();
     let mut text = TextLayoutCache::new();
@@ -1331,12 +1390,10 @@ mod live {
     const CLICK: ActionId = ActionId(7);
 
     // A winit process permits only one event loop. Run the scenarios in separate sessions.
+    #[cfg_attr(any(target_os = "linux", target_os = "windows"), test)]
     #[cfg_attr(
-        all(
-            feature = "desktop-tests",
-            any(target_os = "linux", target_os = "windows")
-        ),
-        test
+        any(target_os = "linux", target_os = "windows"),
+        ignore = "requires a native desktop session"
     )]
     fn native_window_driver_regressions() {
         struct Suite(Option<HostEventProxy>);
@@ -1393,10 +1450,7 @@ mod live {
     }
 
     // Compile the scenarios on macOS too. AppKit requires an event loop on the process main thread.
-    #[cfg(not(all(
-        feature = "desktop-tests",
-        any(target_os = "linux", target_os = "windows")
-    )))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     const _: fn() = native_window_driver_regressions;
 
     #[cfg(target_os = "windows")]

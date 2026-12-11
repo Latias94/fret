@@ -19,6 +19,7 @@ use crate::SurfaceId;
 #[derive(Debug, Default)]
 pub(super) struct HostInspector {
     tools: DevTools,
+    appearance: devtools_skin::Appearance,
     owner: Option<InspectorOwner>,
     pub marks: Vec<OverlayDescriptor>,
     batches: Vec<BatchTrace>,
@@ -243,9 +244,8 @@ impl HostInspector {
     ) -> Result<(), DevToolsError> {
         let occupant = tree.occupant_id(root).ok_or(TreeError::MissingNode)?;
         let previous = tree.observer().cloned();
-        devtools_skin::sync_appearance(tree, store, root);
-        self.tools
-            .open(tree, store, root, root, &devtools_skin::skin()?)?;
+        self.appearance
+            .open(&mut self.tools, tree, store, root, root)?;
         self.owner = Some(InspectorOwner {
             root: occupant,
             store: store.id(),
@@ -328,7 +328,9 @@ impl HostInspector {
         layout_start: Instant,
     ) -> Result<(), DevToolsError> {
         if self.tools.is_open() {
-            super::devtools_skin::sync_appearance(frame.tree, frame.store, root);
+            self.appearance
+                .refresh(&mut self.tools, frame.tree, frame.store, root, mounts)?;
+            self.present(frame.tree, root)?;
         }
         if let Some(tap) = self.tools.perf_tap() {
             let ordinal = tap.frames().next_back().map_or(0, |frame| frame.frame + 1);

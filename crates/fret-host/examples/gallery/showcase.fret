@@ -1,21 +1,21 @@
 @fret(1)
 import { AppTokens, Badge, Button, CardFrame, Dialog, Input, Switch } from "@fret_ui/app"
 
-import { Gallery as StudioGallery } from "@fret_ui/studio/gallery.fret"
+import { Gallery as StudioGallery } from "@fret_ui/stories/studio/workspace.fret"
 
-import { StudioTokens } from "@fret_ui/studio"
+import { StudioTokens, studio_dark, studio_high_contrast, studio_light } from "@fret_ui/studio"
 
 import { GalleryCommandPalette } from "@fret_ui/stories/app/_command_palette.fret"
 
 import { ShowcaseBar, current_theme } from "./chrome.fret"
 
-export {
+export import { GalleryOutlinerRow } from "./outliner_row.fret"
+
+import {
     dark as app_dark,
     light as app_light,
     high_contrast as app_high_contrast,
 } from "@fret_ui/app"
-
-export { studio_dark, studio_light, studio_high_contrast } from "@fret_ui/studio"
 
 struct ShowcaseSettings {
     name: String
@@ -37,12 +37,14 @@ action settings_saved() = "preview.settings.save"
 action settings_undone() = "preview.settings.undo"
 
 export component StudioShowcase() {
-    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base) {
+    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
+        @theme(apply: [
+            current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+            current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+        ]) {
         ShowcaseBar(view: "studio")
         col(w: .fill, h: 1fr, pad: 8dp) {
-            StudioGallery(
-                palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark,
-            )
+            StudioGallery()
         }
         GalleryCommandPalette()
     }
@@ -57,7 +59,11 @@ export component DualShowcase() {
     state draft_samples: String = ""
     state live_sync: Bool = true
 
-    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base) {
+    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
+        @theme(apply: [
+            current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+            current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+        ]) {
         ShowcaseBar(view: "dual")
         row(w: .fill, h: 1fr, pad: 12dp, gap: 12dp, align_y: .stretch) {
             col(
@@ -88,12 +94,9 @@ export component DualShowcase() {
                             open <=> settings_open,
                             title: "Project settings",
                             trigger_label: "Edit project settings",
-                            confirm_label: "Save",
                             request_open: true,
                             request_close: true,
                             request_dismiss: true,
-                            show_cancel: true,
-                            show_confirm: true,
                         ) {
                             on open => emit settings_opened()
                             on close => emit settings_closed()
@@ -139,6 +142,14 @@ export component DualShowcase() {
                                     }
                                 }
                             }
+                            fill footer {
+                                Button(label: "Cancel", variant: .Outline) {
+                                    on activate => emit settings_closed()
+                                }
+                                Button(label: "Save") {
+                                    on activate => emit settings_saved()
+                                }
+                            }
                         }
                         Button(
                             label: "Undo settings change",
@@ -159,9 +170,7 @@ export component DualShowcase() {
                 border: { width: 1dp, color: $StudioTokens.border.subtle },
                 radius: $StudioTokens.radius.sm,
             ) {
-                StudioGallery(
-                    palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark,
-                )
+                StudioGallery()
             }
         }
         GalleryCommandPalette()
