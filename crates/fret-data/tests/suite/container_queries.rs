@@ -258,7 +258,7 @@ export component DescendantQuery() {
 fn query_styles_project_paint_padding_grid_tracks_and_single_pass_sizing() {
     let bundle = app(r##"@fret(1)
 export component Main() {
-    col(w: 100vw, h: 160px) @container(axis: .size) {
+    col(w: 100vw, h: 160px) @container(axis: .both) {
         grid &tiles(w: 80px, h: 60px, cols: [16px], pad_x: 2px, pad_y: 3px, bg: #000, color: #fff) {
             when container.w >= 160px && container.h >= 120px {
                 w: 140px

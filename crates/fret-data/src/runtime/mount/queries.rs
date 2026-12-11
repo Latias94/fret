@@ -584,7 +584,7 @@ impl MountedBundle {
                     tree,
                     |output, _| {
                         let value = output.value();
-                        style::variant(value, "size")
+                        style::variant(value, "both")
                             || style::variant(value, ["inline", "block"][axis])
                     },
                 );
