@@ -182,9 +182,12 @@ impl Branch {
             let input =
                 style::Inputs::app(mount, store, Some(self.instance), self.parent, Some(tree))
                     .with_structure_inputs(environment, values);
-            Ok(super::vm::evaluate(&mount.bundle, dag, &input, tree)
-                .ok()
-                .map(|result| result.value().as_bool().unwrap_or(false)))
+            Ok(
+                super::vm::evaluate_with(&mount.bundle, dag, &input, tree, |result, _| {
+                    result.value().as_bool().unwrap_or(false)
+                })
+                .ok(),
+            )
         })
     }
 }
@@ -881,9 +884,10 @@ impl Build<'_> {
             Some(self.tree),
         );
         Ok(
-            super::vm::evaluate(&self.mount.bundle, dag, &inputs, self.tree)
-                .ok()
-                .map(|result| result.value().as_bool().unwrap_or(false)),
+            super::vm::evaluate_with(&self.mount.bundle, dag, &inputs, self.tree, |result, _| {
+                result.value().as_bool().unwrap_or(false)
+            })
+            .ok(),
         )
     }
 
@@ -1923,15 +1927,22 @@ impl Build<'_> {
                 OP_INDEX_LIST if op[1] & 7 == 3 => {
                     let inputs =
                         style::Inputs::app(self.mount, self.store, Some(instance), None, None);
-                    let result =
-                        super::vm::evaluate(&self.mount.bundle, binding.dag, &inputs, self.tree)
-                            .ok()?;
-                    let value = result.register_value(b)?;
-                    let ordinal = if let Some(value) = value.as_u64() {
-                        usize::try_from(value).ok()?
-                    } else {
-                        usize::try_from(value.as_i64()?).ok()?
-                    };
+                    let ordinal = super::vm::evaluate_with(
+                        &self.mount.bundle,
+                        binding.dag,
+                        &inputs,
+                        self.tree,
+                        |result, _| {
+                            let value = result.register_value(b)?;
+                            if let Some(value) = value.as_u64() {
+                                usize::try_from(value).ok()
+                            } else {
+                                usize::try_from(value.as_i64()?).ok()
+                            }
+                        },
+                    )
+                    .ok()
+                    .flatten()?;
                     fields.push(ValueField {
                         ordinal,
                         name: None,

@@ -29,10 +29,17 @@ impl MountedBundle {
                     }
                     let name = self.bundle.string(binding.name).ok_or(rom::INVALID)?;
                     let input = style::Inputs::app(self, store, None, None, None);
-                    let result = vm::evaluate(&self.bundle, binding.dag, &input, tree)
-                        .map_err(|_| rom::INVALID)?;
-                    let value = events::host_value(result.value(), &self.record_fields, tree, 0)
-                        .ok_or(rom::INVALID)?;
+                    let value = vm::evaluate_with(
+                        &self.bundle,
+                        binding.dag,
+                        &input,
+                        tree,
+                        |result, tree| {
+                            events::host_value(result.value(), &self.record_fields, tree, 0)
+                        },
+                    )
+                    .map_err(|_| rom::INVALID)?
+                    .ok_or(rom::INVALID)?;
                     if let Some(field) = name.strip_prefix("argument:") {
                         fields.insert(SmolStr::new(field), value);
                     } else {

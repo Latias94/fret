@@ -1573,6 +1573,15 @@ pub struct DispatchOptions<'a> {
     pub hit_filter: Option<&'a HitFilter<'a>>,
 }
 
+fn find_write_binding(
+    bindings: &[(SmolStr, WriteBinding)],
+    property: &str,
+) -> Option<WriteBinding> {
+    bindings
+        .iter()
+        .find_map(|(name, binding)| (name == property).then_some(*binding))
+}
+
 impl std::fmt::Debug for DispatchOptions<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1588,6 +1597,7 @@ records! {
     struct NodeInput {
         cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
+        open_binding_generation: u64,
         event_argument: Option<Box<UiValue>>,
         capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, touch_drag: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
@@ -1908,8 +1918,25 @@ impl UiTree {
         /// Takes the pending platform request to acquire (`true`) or release (`false`) pointer lock.
         pub fn take_pointer_lock_request(&mut self) -> Option<bool> = self.input.pointer_lock.take();
         /// Replaces this node's two-way property bindings.
-        pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () =
-            self.set_node_list(id, bindings, |node| &mut node.bindings);
+        pub fn set_write_bindings(&mut self, id: NodeId, bindings: &[(SmolStr, WriteBinding)]) -> () = {
+            if self
+                .input
+                .nodes
+                .get(id)
+                .map_or(&[][..], |node| node.bindings.as_slice())
+                == bindings
+            {
+                return;
+            }
+            if let Some(node) = self.input_node(id, !bindings.is_empty()) {
+                if find_write_binding(&node.bindings, "open") != find_write_binding(bindings, "open") {
+                    node.open_binding_generation = crate::tree::next_identity();
+                }
+                node.bindings.clear();
+                node.bindings.extend(bindings.iter().cloned());
+            }
+            self.prune_input_node(id);
+        };
         /// Supplies the value copied into events emitted by this node's authored actions.
         pub fn set_event_argument(&mut self, id: NodeId, payload: Option<UiValue>) -> () = {
             if let Some(node) = self.input_node(id, payload.is_some()) {
@@ -1976,7 +2003,11 @@ impl UiTree {
         pub(crate) fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
             Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
         pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
-            Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
+            find_write_binding(&self.input.nodes.get(id)?.bindings, property);
+        pub(crate) fn open_binding_with_generation(&self, id: NodeId) -> Option<(WriteBinding, u64)> = {
+            let node = self.input.nodes.get(id)?;
+            Some((find_write_binding(&node.bindings, "open")?, node.open_binding_generation))
+        };
         /// Invokes a configured node event using the current dispatch seat.
         #[must_use]
         pub fn trigger(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource) -> bool =

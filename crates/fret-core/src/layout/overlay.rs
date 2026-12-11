@@ -1,18 +1,11 @@
 //! Portal overlay roots are laid out after their host and placed from settled geometry.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use fret_render::{Homography2d, Rect};
-use rustc_hash::FxHashSet;
-use slotmap::SparseSecondaryMap;
-use smallvec::SmallVec;
+use rustc_hash::FxHashMap;
 
-use crate::behaviors::{
-    Layer, PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide,
-    PlacementTarget, PortalHost, compute_placement,
-};
-use crate::runtime::finite_or_zero;
-use crate::tree::{LayerProjection, release_column};
-use crate::{NodeId, SeatId, TreeError, UiTree};
+use crate::behaviors::{PlacementAlign, PlacementSide};
+use crate::tree::release_column;
+use crate::{NodeId, TreeError, UiTree};
 
 /// Logical attachment of a portal to its anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,10 +22,99 @@ pub enum AnchorPlacement {
     Bottom,
     /// Below the anchor at inline end.
     BottomEnd,
+    /// On the anchor's inline-start side, aligned at block start.
+    StartStart,
     /// Centered on the anchor's inline-start side.
     Start,
+    /// On the anchor's inline-start side, aligned at block end.
+    StartEnd,
+    /// On the anchor's inline-end side, aligned at block start.
+    EndStart,
     /// Centered on the anchor's inline-end side.
     End,
+    /// On the anchor's inline-end side, aligned at block end.
+    EndEnd,
+}
+
+impl AnchorPlacement {
+    /// All placements in logical order, from block start through inline end.
+    pub const ALL: [Self; 12] = [
+        Self::TopStart,
+        Self::Top,
+        Self::TopEnd,
+        Self::BottomStart,
+        Self::Bottom,
+        Self::BottomEnd,
+        Self::StartStart,
+        Self::Start,
+        Self::StartEnd,
+        Self::EndStart,
+        Self::End,
+        Self::EndEnd,
+    ];
+
+    /// Projects the logical side and alignment into physical edges.
+    pub fn resolve_side_align(self, rtl: bool) -> (PlacementSide, PlacementAlign) {
+        let (side, align) = self.logical_side_align();
+        if !rtl {
+            return (side, align);
+        }
+        match side {
+            PlacementSide::Above | PlacementSide::Below => (side, align.mirrored()),
+            PlacementSide::Left => (PlacementSide::Right, align),
+            PlacementSide::Right => (PlacementSide::Left, align),
+        }
+    }
+
+    /// Converts physical edges back to the equivalent logical placement.
+    pub fn from_side_align(side: PlacementSide, align: PlacementAlign, rtl: bool) -> Self {
+        use PlacementAlign::{Center, End, Start};
+        use PlacementSide::{Above, Below, Left, Right};
+        let (side, align) = match (side, rtl) {
+            (Above | Below, true) => (side, align.mirrored()),
+            (Left, true) => (Right, align),
+            (Right, true) => (Left, align),
+            (_, false) => (side, align),
+        };
+        match (side, align) {
+            (Above, Start) => Self::TopStart,
+            (Above, Center) => Self::Top,
+            (Above, End) => Self::TopEnd,
+            (Below, Start) => Self::BottomStart,
+            (Below, Center) => Self::Bottom,
+            (Below, End) => Self::BottomEnd,
+            (Left, Start) => Self::StartStart,
+            (Left, Center) => Self::Start,
+            (Left, End) => Self::StartEnd,
+            (Right, Start) => Self::EndStart,
+            (Right, Center) => Self::End,
+            (Right, End) => Self::EndEnd,
+        }
+    }
+
+    /// The published alignment, independent of layout direction.
+    pub fn logical_align(self) -> PlacementAlign {
+        self.logical_side_align().1
+    }
+
+    fn logical_side_align(self) -> (PlacementSide, PlacementAlign) {
+        use PlacementAlign::{Center, End, Start};
+        use PlacementSide::{Above, Below, Left, Right};
+        match self {
+            Self::TopStart => (Above, Start),
+            Self::Top => (Above, Center),
+            Self::TopEnd => (Above, End),
+            Self::BottomStart => (Below, Start),
+            Self::Bottom => (Below, Center),
+            Self::BottomEnd => (Below, End),
+            Self::StartStart => (Left, Start),
+            Self::Start => (Left, Center),
+            Self::StartEnd => (Left, End),
+            Self::EndStart => (Right, Start),
+            Self::End => (Right, Center),
+            Self::EndEnd => (Right, End),
+        }
+    }
 }
 
 /// Placement of a retained `@portal` root relative to an anchor on the same surface.
@@ -42,7 +124,7 @@ pub struct AnchorPlacementSpec {
     pub target: NodeId,
     /// Preferred logical attachment.
     pub placement: AnchorPlacement,
-    /// Translation in logical inline and block viewport pixels.
+    /// Pre-placement reference translation in logical `[inline, block]` viewport pixels.
     pub offset: [f32; 2],
     /// Use the opposite side when it has less primary-axis overflow.
     pub flip: bool,
@@ -50,351 +132,203 @@ pub struct AnchorPlacementSpec {
     pub clamp_to_viewport: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Overlay {
-    pub(super) panel: NodeId,
-    pub(super) anchor: Option<AnchorPlacementSpec>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementDependencies {
+    pub(crate) surface: Option<NodeId>,
+    pub(crate) panel: Option<NodeId>,
+    pub(crate) anchor: Option<NodeId>,
+    pub(crate) mount: Option<NodeId>,
+    pub(crate) detach_anchor: Option<NodeId>,
+    pub(crate) positioned: bool,
+}
+
+impl PlacementDependencies {
+    pub(crate) fn geometry_nodes(self) -> impl Iterator<Item = NodeId> {
+        [self.surface, self.panel, self.anchor, self.mount]
+            .into_iter()
+            .flatten()
+    }
+
+    pub(crate) fn nodes(self) -> impl Iterator<Item = NodeId> {
+        self.geometry_nodes().chain(
+            self.detach_anchor
+                .filter(|&anchor| Some(anchor) != self.anchor),
+        )
+    }
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Overlays {
-    entries: SparseSecondaryMap<NodeId, Overlay>,
-    pub(super) pending: Vec<(NodeId, Overlay)>,
+pub(super) struct PlacementGraph {
+    indices: FxHashMap<NodeId, usize>,
+    nodes: Vec<PendingPlacement>,
+    edges: Vec<Dependent>,
+    ordered: Vec<usize>,
+    #[cfg(test)]
+    pub(super) order_count: usize,
 }
 
-impl Overlays {
+#[derive(Debug)]
+struct PendingPlacement {
+    root: NodeId,
+    dependencies: PlacementDependencies,
+    incoming: usize,
+    first_dependent: Option<usize>,
+    blocked: bool,
+}
+
+#[derive(Debug)]
+struct Dependent {
+    index: usize,
+    next: Option<usize>,
+}
+
+impl PlacementGraph {
+    pub(super) fn insert(&mut self, root: NodeId, dependencies: PlacementDependencies) {
+        self.indices.insert(root, self.nodes.len());
+        self.nodes.push(PendingPlacement {
+            root,
+            dependencies,
+            incoming: 0,
+            first_dependent: None,
+            blocked: false,
+        });
+    }
+
+    pub(super) fn order(&mut self, tree: &UiTree, proposed: Option<NodeId>) {
+        #[cfg(test)]
+        {
+            self.order_count += 1;
+        }
+        for index in 0..self.nodes.len() {
+            for target in self.nodes[index].dependencies.nodes() {
+                // The proposal establishes a routing boundary before its first commit.
+                let dependency = std::iter::successors(Some(target), |&id| tree.parent(id))
+                    .find(|&id| tree.layers.is_layer_root(id) || proposed == Some(id));
+                let Some(dependency) = dependency
+                    .and_then(|node| self.indices.get(&node).copied())
+                    .filter(|&index| self.nodes[index].dependencies.positioned)
+                else {
+                    continue;
+                };
+                self.edges.push(Dependent {
+                    index,
+                    next: self.nodes[dependency].first_dependent,
+                });
+                self.nodes[dependency].first_dependent = Some(self.edges.len() - 1);
+                self.nodes[index].incoming += 1;
+            }
+        }
+        self.ordered.extend(
+            self.nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, node)| (node.incoming == 0).then_some(i)),
+        );
+        let mut cursor = 0;
+        while let Some(&index) = self.ordered.get(cursor) {
+            let mut dependent = self.nodes[index].first_dependent;
+            while let Some(edge) = dependent.map(|edge| &self.edges[edge]) {
+                let unresolved = &mut self.nodes[edge.index].incoming;
+                *unresolved -= 1;
+                if *unresolved == 0 {
+                    self.ordered.push(edge.index);
+                }
+                dependent = edge.next;
+            }
+            cursor += 1;
+        }
+    }
+
+    /// A failed visit defers every dependent until an upstream result is available.
+    pub(super) fn visit_ready(&mut self, mut visit: impl FnMut(NodeId) -> bool) {
+        for &index in &self.ordered {
+            let node = &mut self.nodes[index];
+            if node.blocked || !visit(node.root) {
+                node.blocked = true;
+                let mut dependent = node.first_dependent;
+                while let Some(edge) = dependent.map(|edge| &self.edges[edge]) {
+                    self.nodes[edge.index].blocked = true;
+                    dependent = edge.next;
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn ready(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.ordered.iter().filter_map(|&index| {
+            let node = &self.nodes[index];
+            (!node.blocked).then_some(node.root)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.iter().map(|node| node.root)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn is_unavailable(&self, root: NodeId) -> bool {
+        self.indices.get(&root).is_some_and(|&index| {
+            let node = &self.nodes[index];
+            node.blocked || node.incoming != 0
+        })
+    }
+
+    pub(super) fn unresolved(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes
+            .iter()
+            .filter(|node| node.incoming != 0)
+            .map(|node| node.root)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.indices.clear();
+        self.nodes.clear();
+        self.edges.clear();
+        self.ordered.clear();
+    }
+
     pub(super) fn release_heap_columns(
         self,
         record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
     ) {
-        release_column(record, "layout.overlays.entries", self.entries);
-        release_column(record, "layout.overlays.pending", self.pending);
+        release_column(record, "layout.placement.indices", self.indices);
+        release_column(record, "layout.placement.nodes", self.nodes);
+        release_column(record, "layout.placement.edges", self.edges);
+        release_column(record, "layout.placement.ordered", self.ordered);
     }
+}
 
-    pub(super) fn get(&self, root: NodeId) -> Option<Overlay> {
-        self.entries.get(root).copied()
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(super) fn remove(&mut self, root: NodeId) {
-        self.entries.remove(root);
-    }
+pub(crate) fn normalize_anchor_offset(value: f32) -> f32 {
+    super::node::solver_length(value, false)
 }
 
 impl UiTree {
-    /// Opens an overlay on a portal host. Its available space comes from the panel's
-    /// content box. An unanchored overlay starts at the panel's logical start and top edges.
-    pub fn open_portal_overlay(
-        &mut self,
-        host: PortalHost,
-        layer: Layer,
-        anchor: Option<AnchorPlacementSpec>,
-    ) -> Result<(), TreeError> {
-        self.open_portal_overlay_for_seat(host, layer, anchor, SeatId::PRIMARY)
-    }
-
-    /// Opens an overlay portal owned by a specific input seat so seat retirement
-    /// closes only that seat's layers.
-    pub fn open_portal_overlay_for_seat(
-        &mut self,
-        host: PortalHost,
-        layer: Layer,
-        anchor: Option<AnchorPlacementSpec>,
-        seat: SeatId,
-    ) -> Result<(), TreeError> {
-        let root = layer.root;
-        let overlay = Overlay {
-            panel: host.panel(),
-            anchor,
-        };
-        self.validate_overlay(root, overlay)?;
-        // Use the existing layer lifecycle, paint order, focus routing, and clip host.
-        self.open_portal(host, layer, None, None, seat)?;
-        self.set_anchor_placement(root, anchor)
-    }
-
-    /// Applies or clears an anchor on an open portal. The portal uses the single-pass
-    /// overlay plane after calling this method, including when the anchor is absent.
-    pub fn set_anchor_placement(
+    pub(crate) fn validate_placement_graph(
         &mut self,
         root: NodeId,
-        mut anchor: Option<AnchorPlacementSpec>,
+        dependencies: PlacementDependencies,
+        evicted: &[NodeId],
     ) -> Result<(), TreeError> {
-        let panel = self.portal_parent(root).ok_or(TreeError::InvalidLayer)?;
-        if let Some(anchor) = &mut anchor {
-            anchor.offset = anchor
-                .offset
-                .map(|value| super::node::solver_length(value, false));
-        }
-        let overlay = Overlay { panel, anchor };
-        self.validate_overlay(root, overlay)?;
-        if self.layout.overlays.get(root) != Some(overlay) {
-            self.layout.overlays.entries.insert(root, overlay);
-            self.mark_dirty(root, crate::DirtyFlags::STYLE | crate::DirtyFlags::LAYOUT);
-        }
-        Ok(())
-    }
-
-    fn validate_overlay(&self, root: NodeId, overlay: Overlay) -> Result<(), TreeError> {
-        use std::iter::successors;
-        self.kind(root).ok_or(TreeError::MissingNode)?;
-        let surface = self
-            .layer_surface(root)
-            .unwrap_or_else(|| self.interaction_root(overlay.panel));
-        if overlay.anchor.is_some_and(|anchor| {
-            self.kind(anchor.target).is_none() || !self.anchor_presents_on(surface, anchor.target)
-        }) {
-            return Err(TreeError::InvalidLayer);
-        }
-        let dependencies = |overlay: Overlay| {
-            [
-                Some(overlay.panel),
-                overlay.anchor.map(|anchor| anchor.target),
-            ]
-        };
-        let mut visited = FxHashSet::default();
-        let mut next: SmallVec<[NodeId; 8]> = dependencies(overlay).into_iter().flatten().collect();
-        while let Some(node) = next.pop() {
-            for id in successors(Some(node), |&id| self.parent(id)) {
-                if id == root {
-                    return Err(TreeError::InvalidLayer);
-                }
-                if !visited.insert(id) {
-                    break;
-                }
-                if let Some(overlay) = self.layout.overlays.get(id) {
-                    next.extend(dependencies(overlay).into_iter().flatten());
-                } else if let Some(panel) = self.portal_parent(id) {
-                    next.push(panel);
-                }
+        let mut graph = std::mem::take(&mut self.layout.placement_graph);
+        for (candidate, dependencies) in self.layer_placement_dependencies(true) {
+            if candidate != root
+                && !evicted.contains(&candidate)
+                && !self.layout.is_exiting(candidate)
+            {
+                graph.insert(candidate, dependencies);
             }
         }
-        Ok(())
-    }
-
-    pub(crate) fn has_portal_overlay(&self, root: NodeId) -> bool {
-        self.layout.overlays.get(root).is_some()
-    }
-
-    pub(crate) fn has_anchored_portal_overlay(&self, root: NodeId) -> bool {
-        self.portal_anchor_target(root).is_some()
-    }
-
-    pub(crate) fn portal_anchor_target(&self, root: NodeId) -> Option<NodeId> {
-        Some(self.layout.overlays.get(root)?.anchor?.target)
-    }
-
-    pub(crate) fn portal_anchor_is_live(&self, root: NodeId) -> bool {
-        self.layout
-            .overlays
-            .get(root)
-            .and_then(|overlay| overlay.anchor)
-            .is_none_or(|anchor| {
-                self.is_available(anchor.target)
-                    && self
-                        .layer_surface(root)
-                        .is_some_and(|surface| self.anchor_presents_on(surface, anchor.target))
-            })
-    }
-
-    pub(crate) fn forget_portal_overlay(&mut self, root: NodeId) {
-        self.layout.overlays.remove(root);
-    }
-
-    pub(super) fn place_portal_overlay(
-        &mut self,
-        root: NodeId,
-        overlay: Overlay,
-        viewport: Rect,
-    ) -> Option<()> {
-        let surface = self.layer_surface(root)?;
-        let panel = overlay.panel;
-        let inner = self.local_content_bounds(panel)?;
-        let bounds = self.local_bounds(root)?;
-        let panel_world = self.world_homography(panel)?;
-        let rtl = self.resolved_layout_direction(panel).is_rtl();
-        let local_x = if rtl {
-            inner.x + inner.width - bounds.width
+        graph.insert(root, dependencies);
+        graph.order(self, Some(root));
+        let cyclic = graph.unresolved().any(|candidate| candidate == root);
+        graph.clear();
+        self.layout.placement_graph = graph;
+        if cyclic {
+            Err(TreeError::InvalidLayer)
         } else {
-            inner.x
-        };
-        let local = [local_x, inner.y];
-        let local_box = Rect::new(local[0], local[1], bounds.width, bounds.height);
-        let panel_box = panel_world.bounds(local_box)?;
-        let (target, anchor_point, side, align, placed, local) = if let Some(spec) = overlay.anchor
-        {
-            use AnchorPlacement as A;
-            use PlacementAlign::{Center, End, Start};
-            use PlacementSide::{Above, Below, Left, Right};
-            let rect = self
-                .is_available(spec.target)
-                .then(|| self.visual_bounds(spec.target))
-                .flatten()?;
-            let rtl = self.resolved_layout_direction(spec.target).is_rtl();
-            let start = if rtl { End } else { Start };
-            let end = if rtl { Start } else { End };
-            let (side, align) = match spec.placement {
-                A::TopStart => (Above, start),
-                A::Top => (Above, Center),
-                A::TopEnd => (Above, end),
-                A::BottomStart => (Below, start),
-                A::Bottom => (Below, Center),
-                A::BottomEnd => (Below, end),
-                A::Start => (if rtl { Right } else { Left }, Center),
-                A::End => (if rtl { Left } else { Right }, Center),
-            };
-            let reference = Rect::new(
-                rect.x + if rtl { -spec.offset[0] } else { spec.offset[0] },
-                rect.y + spec.offset[1],
-                rect.width,
-                rect.height,
-            );
-            let mut adjustments = PlacementAdjustments::empty();
-            let flip = match side {
-                Above | Below => PlacementAdjustments::FLIP_Y,
-                Left | Right => PlacementAdjustments::FLIP_X,
-            };
-            adjustments.set(flip, spec.flip);
-            adjustments.set(
-                PlacementAdjustments::SLIDE_X | PlacementAdjustments::SLIDE_Y,
-                spec.clamp_to_viewport,
-            );
-            let (placed, side) = compute_placement(
-                reference,
-                [panel_box.width, panel_box.height],
-                viewport,
-                Placement {
-                    side,
-                    align,
-                    adjustments,
-                    gap: 0.0,
-                    margin: 0.0,
-                },
-            );
-            let origin = panel_world.point(local)?;
-            let local = panel_world.unproject([
-                origin[0] + (placed.x - panel_box.x),
-                origin[1] + (placed.y - panel_box.y),
-            ])?;
-            let (local, placed) = if spec.clamp_to_viewport {
-                clamp_projective_rect(panel_world, local, [bounds.width, bounds.height], viewport)?
-            } else {
-                (
-                    local,
-                    panel_world.bounds(Rect::new(
-                        local[0],
-                        local[1],
-                        bounds.width,
-                        bounds.height,
-                    ))?,
-                )
-            };
-            (
-                PlacementTarget::Anchor(spec.target),
-                [
-                    reference.x + reference.width * 0.5,
-                    reference.y + reference.height * 0.5,
-                ],
-                side,
-                align,
-                placed,
-                local,
-            )
-        } else {
-            (
-                PlacementTarget::Point(local),
-                [panel_box.x, panel_box.y],
-                PlacementSide::Below,
-                PlacementAlign::Start,
-                panel_box,
-                local,
-            )
-        };
-        let projection = LayerProjection {
-            offset: [local[0] - bounds.x, local[1] - bounds.y].map(finite_or_zero),
-            origin: [0.5; 2],
-        };
-        self.publish_overlay_placement(
-            root,
-            PlacedLayer {
-                target,
-                surface,
-                anchor_point,
-                side,
-                align,
-                available_size: [inner.width, inner.height],
-                arrow: None,
-                bounds: placed,
-            },
-            projection,
-        );
-        Some(())
-    }
-}
-
-fn clamp_projective_rect(
-    transform: Homography2d,
-    mut origin: [f32; 2],
-    size: [f32; 2],
-    viewport: Rect,
-) -> Option<([f32; 2], Rect)> {
-    let projective = transform.0[0][2] != 0.0 || transform.0[1][2] != 0.0;
-    let mut projected = transform.bounds(Rect::new(origin[0], origin[1], size[0], size[1]))?;
-    if !projective {
-        return Some((origin, projected));
-    }
-    for _ in 0..4 {
-        let mut adjusted = false;
-        for axis in 0..2 {
-            let start = [projected.x, projected.y][axis];
-            let end = [
-                projected.x + projected.width,
-                projected.y + projected.height,
-            ][axis];
-            let view_start = [viewport.x, viewport.y][axis];
-            let view_end = [viewport.x + viewport.width, viewport.y + viewport.height][axis];
-            if start >= view_start && end <= view_end {
-                continue;
-            }
-            let current = transform.point(origin)?;
-            let mut edge = origin;
-            let step = 1.0_f32;
-            let next = transform.point(if axis == 0 {
-                [origin[0] + step, origin[1]]
-            } else {
-                [origin[0], origin[1] + step]
-            })?;
-            let positive = next[axis] > current[axis];
-            let extent = size[axis];
-            let toward_end = if end > view_end { positive } else { !positive };
-            if toward_end {
-                edge[axis] += extent;
-            }
-            let boundary = if end > view_end {
-                view_end - 0.25
-            } else {
-                view_start + 0.25
-            };
-            let target = if axis == 0 {
-                transform.unproject([boundary, current[1]])?
-            } else {
-                transform.unproject([current[0], boundary])?
-            };
-            origin[0] += target[0] - edge[0];
-            origin[1] += target[1] - edge[1];
-            projected = transform.bounds(Rect::new(origin[0], origin[1], size[0], size[1]))?;
-            adjusted = true;
-        }
-        if !adjusted {
-            break;
+            Ok(())
         }
     }
-    (projected.x >= viewport.x - 0.01
-        && projected.y >= viewport.y - 0.01
-        && projected.x + projected.width <= viewport.x + viewport.width + 0.01
-        && projected.y + projected.height <= viewport.y + viewport.height + 0.01)
-        .then_some((origin, projected))
 }

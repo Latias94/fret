@@ -1314,16 +1314,23 @@ impl<'a> Script<'a> {
             locals: &self.locals,
             cache,
         };
-        let result = vm::evaluate(&self.image.bundle, id, &input, &mut self.scratch).ok()?;
-        match projection {
-            Projection::Local => result.value().to_owned_value(&self.scratch, false).ok(),
-            Projection::Host => host_value(result.value(), &self.image.fields, &self.scratch, 0),
-            Projection::Index(register) => result
-                .register_value(register)?
-                .as_u64()
-                .map(UiValue::U64)
-                .or_else(|| result.register_value(register)?.as_i64().map(UiValue::I64)),
-        }
+        vm::evaluate_with(
+            &self.image.bundle,
+            id,
+            &input,
+            &mut self.scratch,
+            |result, scratch| match projection {
+                Projection::Local => result.value().to_owned_value(scratch, false).ok(),
+                Projection::Host => host_value(result.value(), &self.image.fields, scratch, 0),
+                Projection::Index(register) => result
+                    .register_value(register)?
+                    .as_u64()
+                    .map(UiValue::U64)
+                    .or_else(|| result.register_value(register)?.as_i64().map(UiValue::I64)),
+            },
+        )
+        .ok()
+        .flatten()
     }
 }
 

@@ -760,6 +760,14 @@ fn extract_impl<const PUBLIC: bool>(
             continue;
         }
         if preview.is_none()
+            && tree.layers().contains(id)
+            && tree.layers().is_unprojectable_non_modal(id)
+            && !tree.is_exiting_snapshot(id)
+        {
+            index = end;
+            continue;
+        }
+        if preview.is_none()
             && let Some(index) = scrims.iter().position(|scrim| scrim.layer.root == id)
             && paint_modal_scrim(tree, &scrims[index..], out)
             && let Some(damage) = damage.as_mut()

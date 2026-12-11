@@ -560,7 +560,7 @@ impl UiTree {
         if !self.defer_nav_continuation(surface, seat, boundary, direction) {
             return false;
         }
-        if self.has_pending_nav_layout(surface) {
+        if !self.has_settled_surface_layout(surface) {
             return true;
         }
         self.resume_nav_continuation(surface, seat)
@@ -614,7 +614,10 @@ impl UiTree {
             .continuations
             .keys()
             .copied()
-            .filter(|(root, _)| surface.is_none_or(|surface| surface == *root))
+            .filter(|&(root, _)| {
+                surface.is_none_or(|surface| surface == self.layout_surface_root(root))
+                    && self.has_settled_surface_layout(root)
+            })
             .collect();
         for (root, seat) in keys {
             let _ = self.resume_nav_continuation(root, seat);
