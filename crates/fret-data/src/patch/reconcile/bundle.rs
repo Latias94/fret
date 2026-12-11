@@ -738,10 +738,45 @@ pub(super) fn with_options<T>(
             .filter_map(|node| node.name().ok())
             .collect::<Vec<_>>()
     };
-    let extern_paths: Vec<_> = names("extern")
-        .into_iter()
-        .filter_map(|name| store.find_path(name))
-        .collect();
+    let bus = program.bundle().and_then(|bundle| bundle.host_bus());
+    let mut extern_paths = Vec::new();
+    for name in names("extern") {
+        if let Some(path) = store.find_path(name) {
+            extern_paths.push(path);
+            continue;
+        }
+        let Some(bus) = bus else {
+            continue;
+        };
+        let hash = fret_loader::blake3_64(name.as_bytes());
+        let Some(descriptor) = (0..bus.header.extern_count as usize)
+            .find_map(|index| bus.extern_slot(index).filter(|desc| desc.key_hash == hash))
+        else {
+            continue;
+        };
+        let is_secret = descriptor.flags
+            & (fret_loader::EXTERN_FLAG_IS_OUTER_SECRET
+                | fret_loader::EXTERN_FLAG_CONTAINS_SECRET)
+            != 0;
+        if is_secret {
+            continue;
+        }
+        let read_only = descriptor.flags & fret_loader::EXTERN_FLAG_READONLY != 0;
+        if let Some(sandbox) = program.sandbox.as_ref()
+            && sandbox
+                .access(
+                    store,
+                    name,
+                    crate::PathOrigin::Host,
+                    !read_only,
+                    crate::SourceSpan::default(),
+                )
+                .is_err()
+        {
+            continue;
+        }
+        extern_paths.push(store.path(name));
+    }
     let fields: Vec<_> = program
         .source
         .compilation

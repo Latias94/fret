@@ -379,20 +379,14 @@ DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
             assert_eq!(radius, 10.0, "{theme}");
             (panel, corners(panel, radius))
         });
-        // Distinct ink identifies each complete run regardless of where it lands.
         let labels = [
-            (
-                keyed(&ui, "table_title"),
-                "Exports",
-                Color::from_srgb8(16, 114, 236, 255),
-            ),
+            (keyed(&ui, "table_title"), "Exports"),
             (
                 only(
                     &ui,
                     Finder::Role(SemanticsRole::ColumnHeader).within(Finder::Key("data_table")),
                 ),
                 "File",
-                Color::from_srgb8(216, 70, 32, 255),
             ),
             (
                 only(
@@ -400,29 +394,13 @@ DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
                     Finder::Role(SemanticsRole::Cell).within(Finder::Key("data_table")),
                 ),
                 "AtlasPreview",
-                Color::from_srgb8(24, 142, 78, 255),
             ),
-            (
-                keyed(&ui, "atlas"),
-                "Atlas",
-                Color::from_srgb8(167, 58, 199, 255),
-            ),
-            (
-                keyed(&ui, "meshes"),
-                "Meshes",
-                Color::from_srgb8(11, 147, 158, 255),
-            ),
+            (keyed(&ui, "atlas"), "Atlas"),
+            (keyed(&ui, "meshes"), "Meshes"),
         ];
-        let label_nodes = labels.map(|(node, _, color)| (node, color));
-        for (node, color) in label_nodes {
-            set_text_ink(&mut ui, node, color);
-        }
-        settle(&mut ui);
         let mut outlines = ScaleContext::new();
-        let glyph_ink = labels.map(|(_, expected, color)| {
-            let glyphs = text_glyphs(&ui)
-                .filter_map(|(ink, glyph)| (ink == color).then_some(glyph))
-                .collect::<Vec<_>>();
+        let glyph_ink = labels.map(|(node, expected)| {
+            let glyphs = glyphs_in(&ui, visual(&ui, node)).collect::<Vec<_>>();
             assert_glyph_text(&ui, &glyphs, expected);
             (
                 expected,
@@ -461,10 +439,17 @@ DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
         #[cfg(feature = "registry-goldens")]
         {
             let drawn = pixels::capture(&mut gpu, &ui);
-            for (node, _) in label_nodes {
-                set_text_ink(&mut ui, node, Color::TRANSPARENT);
-            }
-            settle(&mut ui);
+            let set_labels_opacity = |ui: &mut FretTester, opacity| {
+                for (node, _) in labels {
+                    ui.tree
+                        .node_mut(node)
+                        .unwrap()
+                        .set_opacity(opacity)
+                        .unwrap();
+                }
+                settle(ui);
+            };
+            set_labels_opacity(&mut ui, 0.0);
             let clipped_blank = pixels::capture(&mut gpu, &ui);
             for key in [
                 "data_table",
@@ -487,10 +472,7 @@ DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
             }
             settle(&mut ui);
             let unclipped_blank = pixels::capture(&mut gpu, &ui);
-            for (node, color) in label_nodes {
-                set_text_ink(&mut ui, node, color);
-            }
-            settle(&mut ui);
+            set_labels_opacity(&mut ui, 1.0);
             let reference = pixels::capture(&mut gpu, &ui);
             for (key, outlines) in &glyph_ink {
                 for &ink in outlines {
@@ -826,7 +808,11 @@ fn visual_qa_disabled_button_contrast() {
                 ui.tree.style(caption).unwrap().text_color
             );
             let minimum = if theme == "high-contrast" { 7.0 } else { 3.0 };
-            assert!(linear_contrast(ink, fill) >= minimum, "{theme}/{variant}");
+            assert!(
+                linear_contrast(ink, fill) >= minimum,
+                "{theme}/{variant} ink {ink:?}, fill {fill:?}, ratio {:.2}",
+                linear_contrast(ink, fill)
+            );
 
             #[cfg(feature = "registry-goldens")]
             {
@@ -1999,7 +1985,7 @@ scroll_view &outer(key: "outer", w: 240px, h: 192px, axis: .y, overscroll: .prop
         frame(h: 112px)
         frame(w: 200px, h: 80px) {
             ScrollArea(w: 200px, h: 80px, overscroll: "contain") {
-                fill { frame(w: 100%, h: 240px, bg: $AppTokens.surface.elevated) }
+                fill { frame(w: 200px, h: 240px, bg: $AppTokens.surface.elevated) }
             }
         }
         frame(h: 208px)
@@ -2513,16 +2499,14 @@ export component Fixture() {{
         );
         let values = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
         assert_eq!(values.len(), 4, "{theme}");
-        for (index, value) in ["-1.25", "0.20", "2.75", "1.40"].into_iter().enumerate() {
+        for value in ["-1.25", "0.20", "2.75", "1.40"] {
             let node = *values
                 .iter()
                 .find(|&&node| ui.tree.text_content(node).map(|text| text.as_str()) == Some(value))
                 .unwrap_or_else(|| panic!("{theme}: missing numeric value {value}"));
-            let marker = Color::from_srgb8(index as u8 + 1, 71, 237, 255);
-            set_text_ink(&mut ui, node, marker);
-            settle(&mut ui);
+            let bounds = visual(&ui, node);
             let glyphs = text_glyphs_with_clip(&ui)
-                .filter(|(ink, _, _)| *ink == marker)
+                .filter(|(_, glyph, _)| bounds.contains(glyph.x, glyph.y))
                 .collect::<Vec<_>>();
             assert_eq!(glyphs.len(), value.chars().count(), "{theme}/{value}");
             let mut outlines = ScaleContext::new();
@@ -2719,12 +2703,16 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     const URI: &str = "visual-qa-reload.fret";
     const GOOD: &str = r#"@fret(1)
 
+extern readonly canvas_color: Color
+extern readonly editor_color: Color
+extern readonly text_color: Color
+
 export component Fixture() {
     col &canvas(
         key: "canvas",
         w: 512px,
         h: 384px,
-        bg: #FAFAFA,
+        bg: canvas_color,
         pad: 20px,
         pad_top: 210px,
         gap: 16px,
@@ -2734,11 +2722,11 @@ export component Fixture() {
             value: "Draft",
             w: 200px,
             h: 32px,
-            bg: #F5F5F5,
-            color: #1F1F1F,
+            bg: editor_color,
+            color: text_color,
             commit: "enter",
         )
-        text &status("Before", key: "status", color: #1F1F1F)
+        text &status("Before", key: "status", color: text_color)
     }
 }
 "#;
@@ -2754,6 +2742,15 @@ export component Fixture() {
     let mut live = LiveBlueprint::new(uri, &blueprint);
     let mut tree = fret_core::UiTree::new();
     let mut store = DataStore::new();
+    let palette = registry_palette("app", "light");
+    for (name, token) in [
+        ("canvas_color", "$surface.base"),
+        ("editor_color", "$surface.elevated"),
+        ("text_color", "$text.primary"),
+    ] {
+        let path = store.path(name);
+        assert!(store.set(path, UiValue::Color(palette(token))));
+    }
     let mut mounted = blueprint
         .compile(&[])
         .unwrap()

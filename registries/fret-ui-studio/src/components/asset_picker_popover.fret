@@ -25,6 +25,14 @@ export struct AssetPickerItem {
     disabled: Bool = false
 }
 
+skin AssetPickerOptionSkin {
+    ...StudioSelectionSkin
+    when .active && !.disabled {
+        box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus }
+    }
+    when .disabled { bg: $StudioTokens.surface.input }
+}
+
 export component AssetPickerRow(
     row_key: RowKey = 0u64,
     label: String = "Asset",
@@ -34,13 +42,12 @@ export component AssetPickerRow(
     row(
         w: 1fr,
         align_y: .center,
-        skin: StudioSelectionSkin,
+        skin: AssetPickerOptionSkin,
         ...root,
         item_key: row_key,
         disabled: disabled,
         a11y_label: label,
     ) as export part item: Skin<Paint> {
-        when .disabled { bg: $StudioTokens.surface.input }
         text(label, w: 1fr, truncate: true, selectable: false)
             as export part label: Skin<Paint, Typography> {
             when .disabled { color: $StudioTokens.text.disabled }
@@ -52,9 +59,8 @@ export(package) component AssetPickerPoolRow() {
     state row_key: String = ""
     state label: String = ""
 
-    row(w: 1fr, align_y: .center, skin: StudioSelectionSkin, item_key: row_key, a11y_label: label)
+    row(w: 1fr, align_y: .center, skin: AssetPickerOptionSkin, item_key: row_key, a11y_label: label)
         as export part item: Skin<Paint> {
-        when .disabled { bg: $StudioTokens.surface.input }
         text(label, w: 1fr, truncate: true, selectable: false)
             as export part label: Skin<Paint, Typography> {
             when .disabled { color: $StudioTokens.text.disabled }

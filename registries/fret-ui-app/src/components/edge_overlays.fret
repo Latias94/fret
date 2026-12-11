@@ -161,31 +161,37 @@ export component Sheet(
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open sheet",
+    attached: Bool = false,
     close_label: String = "Close",
     side: String = "end",
     swipe: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Sheet {
     event open_change()
-    col &host(
+    col(
         key: "sheet",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
         open <=>? open,
+        trigger_wrapper: attached,
         side: side == "start" ? "left" : side == "end" ? "right" : side,
         swipe: swipe,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) as export part root: Skin<Paint> {
         on open_change => emit self::open_change()
         when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
-        row(w: .fit, skin: AppControl, a11y_label: trigger_label)
-            as export part trigger: Skin<Paint, Typography> {
+        row(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
-                text(trigger_label, selectable: false)
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
         EdgePanel(
@@ -194,7 +200,7 @@ export component Sheet(
             close_label: close_label,
             swipe: swipe,
             side: side,
-        ) as export part content = content @portal(to: &host) {
+        ) as export part content = content {
             export part handle = handle
             export part close = close
             fill {
@@ -209,30 +215,36 @@ export component Drawer(
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open drawer",
+    attached: Bool = false,
     close_label: String = "Close",
     side: String = "bottom",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Drawer {
     event open_change()
-    col &host(
+    col(
         key: "drawer",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
         open <=>? open,
+        trigger_wrapper: attached,
         side: side == "start" ? "left" : side == "end" ? "right" : side,
         swipe: true,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) as export part root: Skin<Paint> {
         on open_change => emit self::open_change()
         when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
-        row(w: .fit, skin: AppControl, a11y_label: trigger_label)
-            as export part trigger: Skin<Paint, Typography> {
+        row(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
-                text(trigger_label, selectable: false)
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
         EdgePanel(
@@ -241,7 +253,7 @@ export component Drawer(
             close_label: close_label,
             swipe: true,
             side: side,
-        ) as export part content = content @portal(to: &host) {
+        ) as export part content = content {
             export part handle = handle
             export part close = close
             fill {

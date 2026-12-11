@@ -33,7 +33,8 @@ use super::{
 };
 
 pub(super) const MAX_MOUNT_NODES: usize = 32_768;
-const MAX_EXPANSION_DEPTH: usize = 96;
+const MAX_SETTLE_PASSES: usize = 96;
+const MAX_EXPANSION_DEPTH: usize = 256;
 
 pub(super) struct VirtualSource {
     pub(super) name: SmolStr,
@@ -360,7 +361,7 @@ impl MountedBundle {
         }) {
             build.validate_input_roles(entry)?;
         }
-        for pass in 0..MAX_EXPANSION_DEPTH {
+        for pass in 0..MAX_SETTLE_PASSES {
             let instance = build.instance(entry, None, None, parameters)?;
             let site = Site {
                 instance,
@@ -386,7 +387,7 @@ impl MountedBundle {
             if !build.settle_branches()? {
                 break;
             }
-            if pass + 1 == MAX_EXPANSION_DEPTH {
+            if pass + 1 == MAX_SETTLE_PASSES {
                 return Err(super::mount_error(
                     "E216",
                     "structural output dependencies did not settle",
@@ -1202,7 +1203,18 @@ impl Build<'_> {
             (record.tag == rom::DIRECTIVE_ATTACHMENT
                 && matches!(
                     self.mount.bundle.string(record.symbol),
-                    Some("attach_to" | "input_seat" | "theme" | "portal" | "anchor_to")
+                    Some(
+                        "attach_to"
+                            | "input_seat"
+                            | "theme"
+                            | "portal"
+                            | "portal_host"
+                            | "anchor_to"
+                            | "visual_from"
+                            | "focus"
+                            | "focus_scope"
+                            | "container"
+                    )
                 ))
             .then_some((site.instance, index))
         }));

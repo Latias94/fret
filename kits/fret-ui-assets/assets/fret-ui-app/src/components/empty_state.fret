@@ -11,6 +11,7 @@ export component EmptyState(
     icon: AssetRef<Icon>? = $Icons.folder_open,
     compact: Bool = false,
     shortcut: String? = null,
+    show_actions: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     col(
@@ -45,12 +46,14 @@ export component EmptyState(
                 selectable: true,
             ) as export part description: Skin<Paint, Typography>
         }
-        row(gap: $AppTokens.space.sm, align_y: .center) as export part actions: Skin<Paint> {
-            slot actions {
-                slot
-            }
-            if let hint = shortcut {
-                Kbd(label: hint)
+        if show_actions {
+            row(gap: $AppTokens.space.sm, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions {
+                    slot
+                }
+                if let hint = shortcut {
+                    Kbd(label: hint)
+                }
             }
         }
     }
@@ -62,6 +65,7 @@ export component Empty(
     icon: AssetRef<Icon>? = $Icons.folder_open,
     compact: Bool = false,
     shortcut: String? = null,
+    show_actions: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     EmptyState(
@@ -70,6 +74,7 @@ export component Empty(
         icon: icon,
         compact: compact,
         shortcut: shortcut,
+        show_actions: show_actions,
         ...root,
     ) {
         fill actions {

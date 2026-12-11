@@ -20,6 +20,7 @@ export component Story() {
                 { id: 5u64, label: "Operations" },
                 { id: 6u64, label: "Support" },
             ],
+            results_height: 6 * 3rem,
             value <=> tags,
         )
     }

@@ -16,7 +16,6 @@ export struct CommandItem {
 
 skin CommandOptionSkin {
     ...StudioSelectionSkin
-    when .selected { box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus } }
     when .pressed && !.disabled {
         bg: $StudioTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
@@ -80,6 +79,13 @@ export component CommandPalette(
                             a11y_label: command.label,
                             disabled: command.disabled,
                         ) as part option {
+                            when .selected {
+                                box_shadow: {
+                                    inset: true,
+                                    spread: 2px,
+                                    color: $StudioTokens.border.focus,
+                                }
+                            }
                             on click => emit self::select(command.id)
                             text(
                                 command.label,
@@ -105,6 +111,13 @@ export component CommandPalette(
                     slot results {
                         for result_slot in [1u64, 2u64, 3u64, 4u64, 5u64] key result_slot {
                             row(w: 1fr, align_y: .center, skin: CommandOptionSkin) as part option {
+                                when .selected {
+                                    box_shadow: {
+                                        inset: true,
+                                        spread: 2px,
+                                        color: $StudioTokens.border.focus,
+                                    }
+                                }
                                 text("", w: 1fr, hit: .none, truncate: true, selectable: false)
                                     as part option_label
                                 text(

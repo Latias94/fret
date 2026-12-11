@@ -3,7 +3,7 @@ import { StudioTokens } from "../themes/dark.fret"
 
 import { PropertyRow } from "./property_row.fret"
 
-import { ScrubAxis, ScrubField, ScrubSettings } from "./scrub_number.fret"
+import { ScrubAxis, ScrubEditor, ScrubField, ScrubSettings } from "./scrub_number.fret"
 
 export struct Vec2 {
     x: Number = 0.0
@@ -25,6 +25,7 @@ export(package) component VectorAxisField(
     settings: ScrubSettings,
 ) {
     let accessible_name = f"{settings.label} {axis_label}"
+
     if is_provided(value) {
         ScrubField(
             value <=>? value,
@@ -35,7 +36,17 @@ export(package) component VectorAxisField(
             scrub_group: settings.label,
             allow_empty: true,
             w: clamp(76dp, 1fr, .unbounded),
-        )
+        ) {
+            fill editor(relay: true) {
+                slot editor {
+                    ScrubEditor(
+                        label: accessible_name,
+                        reason: settings.reason,
+                        placeholder: settings.placeholder,
+                    )
+                }
+            }
+        }
     } else {
         ScrubField(
             value <=>? coordinate,
@@ -46,7 +57,17 @@ export(package) component VectorAxisField(
             scrub_group: settings.label,
             allow_empty: false,
             w: clamp(76dp, 1fr, .unbounded),
-        )
+        ) {
+            fill editor(relay: true) {
+                slot editor {
+                    ScrubEditor(
+                        label: accessible_name,
+                        reason: settings.reason,
+                        placeholder: settings.placeholder,
+                    )
+                }
+            }
+        }
     }
 }
 

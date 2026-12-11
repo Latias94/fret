@@ -347,9 +347,9 @@ export component Main() {
         Autocomplete(
             value <=> picked,
             label: "Species",
-            items: [
-                { id: "Aster", label: "Aster" },
-                { id: "Birch", label: "Birch", disabled: true },
+            options: [
+                { id: 1u64, label: "Aster", value: "Aster" },
+                { id: 2u64, label: "Birch", value: "Birch", disabled: true },
             ],
         )
     }
@@ -540,7 +540,15 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     assert_eq!(ui.tree.style(aster_check).unwrap().opacity, 0.0);
 
     set(&mut ui, "locked", true);
-    assert_eq!(option(&ui, "Birch"), birch);
+    assert!(
+        ui.tree.is_painted(birch),
+        "disabling the selected row hid it: row={:?}, trigger={:?}, overlay={:?}",
+        ui.tree.semantic_flags(birch),
+        ui.tree.semantic_flags(trigger),
+        collection(&ui, trigger).open_state(&ui.tree)
+    );
+    let found = Finder::Role(SemanticsRole::Option).and(Finder::Label("Birch")).find(&ui.snapshot());
+    assert_eq!(found, [birch], "selected option semantics after the change: {:?}", ui.tree.semantic_node(birch));
     assert_eq!(ui.tree.children(birch), contents);
     assert!(
         ui.tree

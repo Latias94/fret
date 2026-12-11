@@ -133,6 +133,15 @@ fn app_select_and_command_results_keep_their_chrome() {
     );
     assert!(tester.store.set(open, true.into()));
     tester.pump_until_settled().unwrap();
+    let palette_panel = tester.tree.find_by_key(tester.root(), "command_palette_panel");
+    assert!(palette_panel.is_some(), "expected a command results panel");
+    let panel = palette_panel.unwrap();
+    let mount = tester.mounted().unwrap();
+    let host = mount.live_nodes().find(|&node| mount.tag(node) == Some("command_palette")).unwrap();
+    assert!(tester.tree.is_painted(panel), "expected the command results panel to open: open={:?}, presentation={:?}, request={:?}",
+        mount.active_prop(&tester.store, host, "open"),
+        tester.base.collection(tester.base.control(host).unwrap()).unwrap().open_state(&tester.tree),
+        tester.store.has_deliverable_event(&tester.tree, panel, &fret_core::EventKind::Dismiss));
     let snapshot = tester.snapshot();
     let tree = &tester.tree;
     for label in ["Export PNG", "Export JPEG"] {
@@ -140,7 +149,7 @@ fn app_select_and_command_results_keep_their_chrome() {
             .and(Finder::Role(fret_core::semantics::SemanticsRole::Option))
             .find(&snapshot)
             .try_into()
-            .unwrap();
+            .unwrap_or_else(|nodes: Vec<_>| panic!("expected an option named {label}, got {nodes:?}"));
         let style = tree.style(result).unwrap();
         assert!(
             matches!(

@@ -187,9 +187,12 @@ pub(super) fn set_text(
         if tree.text_edit(node).is_some() {
             if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
                 let (hash, next) = changed_editor_text(tree, node, resolved, previous_hash);
-                *projected_hash = Some(hash);
                 if let Some(text) = next {
-                    return set_editor_text(tree, node, text);
+                    if set_editor_text(tree, node, text)? {
+                        *projected_hash = Some(hash);
+                    }
+                } else {
+                    *projected_hash = Some(hash);
                 }
             }
             return Ok(());
@@ -295,7 +298,7 @@ pub(super) fn changed_editor_text(
     previous_hash: Option<u64>,
 ) -> (u64, Option<smol_str::SmolStr>) {
     let hash = fret_loader::blake3_64(text.as_bytes());
-    if tree.is_text_editing(node) && previous_hash == Some(hash) {
+    if previous_hash == Some(hash) {
         return (hash, None);
     }
     let next = tree
@@ -309,16 +312,17 @@ pub(super) fn set_editor_text(
     tree: &mut UiTree,
     node: NodeId,
     text: smol_str::SmolStr,
-) -> Result<(), BundleError> {
+) -> Result<bool, BundleError> {
     if tree.text_edit(node).is_none() {
-        return tree.set_text_authoritative(node, text).map_err(tree_error);
+        tree.set_text_authoritative(node, text).map_err(tree_error)?;
+        return Ok(true);
     }
     // The editor owns its draft, including deferred commits and IME composition.
-    let _ = tree
+    let applied = tree
         .node_mut(node)
         .map_err(tree_error)?
         .apply_property("value", &fret_core::UiValue::from(text.as_str()));
-    Ok(())
+    Ok(applied)
 }
 
 fn matches_rich<'a>(

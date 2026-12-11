@@ -298,6 +298,7 @@ PasswordInput(value <=> password, label: "Preview password", error: "Password is
 
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let keyboard = ui.take_output();
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), SECRET);
     ui.click(&Finder::Id(button), true).unwrap();
     let pointer = ui.take_output();
     for (output, node, kind) in [
@@ -333,7 +334,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
 
     ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
-    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "", "{:?}", ui.tree.pending_actions());
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
     accept_write(
         &mut ui,

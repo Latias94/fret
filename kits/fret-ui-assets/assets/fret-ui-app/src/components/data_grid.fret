@@ -73,6 +73,7 @@ export component DataGrid(
     sticky_headers: Bool = true,
     anchor_end: Bool = false,
     empty: Bool = false,
+    show_header: Bool = true,
     empty_label: String = "No items",
     inout selection: RowKey? = null,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
@@ -87,9 +88,11 @@ export component DataGrid(
         ...root,
         a11y_label: label,
     ) as export part root: Skin<Paint> {
-        row(w: 100%, bg: $AppTokens.surface.elevated, gap: $AppTokens.space.sm)
-            as export part header: Skin<Paint> {
-            slot header
+        if show_header {
+            row(w: 100%, bg: $AppTokens.surface.elevated, gap: $AppTokens.space.sm)
+                as export part header: Skin<Paint> {
+                slot header
+            }
         }
         GridViewport(
             label: label,

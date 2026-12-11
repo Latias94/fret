@@ -7,6 +7,7 @@ export component Alert(
     title: String = "Notice",
     description: String = "",
     tone: StatusTone = .Info,
+    show_actions: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
@@ -34,8 +35,10 @@ export component Alert(
             }
             slot
         }
-        row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
-            slot actions
+        if show_actions {
+            row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions
+            }
         }
     }
 }

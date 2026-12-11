@@ -586,7 +586,7 @@ export component Main() {
             Finder::Role(SemanticsRole::Button).and(Finder::Label(label)),
         )
     };
-    let removed = page(&ui, "6");
+    let removed = page(&ui, "Page 6");
     focus(&mut ui, removed);
     set(&mut ui, "count", 2_i64);
     assert!(ui.tree.kind(removed).is_none());
@@ -594,7 +594,7 @@ export component Main() {
     let status = one(&ui, Finder::Role(SemanticsRole::Status));
     assert_eq!(ui.tree.text_content(status).unwrap().as_str(), "2 / 2");
     assert_eq!(
-        Projection::new(&ui).node(page(&ui, "2")).is_selected(),
+        Projection::new(&ui).node(page(&ui, "Page 2")).is_selected(),
         Some(true)
     );
     press(&mut ui, KeyCode::Tab);

@@ -79,74 +79,81 @@ export component DockTabBar(
             border_bottom_width: 1px,
             border_bottom_color: $StudioTokens.border.subtle,
         ) {
-            row(w: 1fr, h: 1fr, overflow_x: .scroll, gap: $StudioTokens.space.xs, a11y_label: label)
-                as export part strip: Skin<Paint> {
-                for tab in tabs key tab.id {
-                    stack &dock_tab(
-                        w: clamp(48dp, .fit, 240dp),
-                        h: 1fr,
-                        skin: DockTabSkin(group_focused: group_focused),
-                        item_key: tab.id,
-                        dirty: tab.dirty,
-                        closable: tab.closable,
-                        disabled: tab.disabled,
-                        a11y_label: tab.dirty ? f"{tab.label}, unsaved changes" : tab.label,
-                    ) as export part tab: Skin<Paint> {
-                        row(
-                            w: .fit,
+            scroll_view(w: 1fr, h: 100%, axis: .x, focusable: false, key: "dock_strip")
+                as export part viewport: Skin<Paint> {
+                row(w: .fit, h: 100%, gap: $StudioTokens.space.xs, a11y_label: label)
+                    as export part strip: Skin<Paint> {
+                    for tab in tabs key tab.id {
+                        stack &dock_tab(
+                            w: clamp(48dp, .fit, 240dp),
                             h: 1fr,
-                            align_y: .center,
-                            pad_x: $StudioTokens.space.lg,
-                            gap: $StudioTokens.space.sm,
-                        ) {
-                            text(
-                                tab.label,
+                            skin: DockTabSkin(group_focused: group_focused),
+                            item_key: tab.id,
+                            dirty: tab.dirty,
+                            closable: tab.closable,
+                            disabled: tab.disabled,
+                            a11y_label: tab.dirty ? f"{tab.label}, unsaved changes" : tab.label,
+                        ) as export part tab: Skin<Paint> {
+                            row(
                                 w: .fit,
-                                font_weight: 500,
-                                truncate: true,
-                                selectable: false,
-                            )
-                            if tab.dirty {
+                                h: 1fr,
+                                align_y: .center,
+                                pad_x: $StudioTokens.space.lg,
+                                gap: $StudioTokens.space.sm,
+                            ) {
+                                text(
+                                    tab.label,
+                                    w: .fit,
+                                    font_weight: 500,
+                                    truncate: true,
+                                    selectable: false,
+                                )
+                                if tab.dirty {
+                                    frame(
+                                        w: 6dp,
+                                        h: 6dp,
+                                        radius: $StudioTokens.radius.pill,
+                                        bg: $StudioTokens.dirty.indicator,
+                                        item_key: tab.id,
+                                        hit: .none,
+                                        a11y: .decorative,
+                                    )
+                                        as part dirty_indicator
+                                        @visual_from(&dock_tab, .hover, .focused) {
+                                        when tab.closable && (.hover || .focused) { opacity: 0.0 }
+                                    }
+                                }
+                                if tab.closable {
+                                    row(
+                                        w: $StudioDensityTokens.density.input,
+                                        h: $StudioDensityTokens.density.input,
+                                        align_x: .center,
+                                        align_y: .center,
+                                        skin: DockCloseSkin,
+                                        item_key: tab.id,
+                                        disabled: tab.disabled,
+                                        a11y_label: tab.close_label ?? f"Close {tab.label}",
+                                    )
+                                        as export part close: Skin<Paint>
+                                        @visual_from(&dock_tab, .hover, .focused) {
+                                        Icon(
+                                            glyph: $Icons.dock_close,
+                                            size: 14dp,
+                                            a11y: .decorative,
+                                        )
+                                    }
+                                }
+                            }
+                            if tab.reorder_target != null && !tab.disabled {
                                 frame(
-                                    w: 6dp,
-                                    h: 6dp,
-                                    radius: $StudioTokens.radius.pill,
-                                    bg: $StudioTokens.dirty.indicator,
-                                    item_key: tab.id,
+                                    w: 2px,
+                                    h: 1fr,
+                                    anchor: tab.reorder_target == .Before ? .top_start : .top_end,
+                                    bg: $StudioTokens.accent.text,
                                     hit: .none,
                                     a11y: .decorative,
-                                )
-                                    as part dirty_indicator
-                                    @visual_from(&dock_tab, .hover, .focused) {
-                                    when tab.closable && (.hover || .focused) { opacity: 0.0 }
-                                }
+                                ) {}
                             }
-                            if tab.closable {
-                                row(
-                                    w: $StudioDensityTokens.density.input,
-                                    h: $StudioDensityTokens.density.input,
-                                    align_x: .center,
-                                    align_y: .center,
-                                    skin: DockCloseSkin,
-                                    item_key: tab.id,
-                                    disabled: tab.disabled,
-                                    a11y_label: tab.close_label ?? f"Close {tab.label}",
-                                )
-                                    as export part close: Skin<Paint>
-                                    @visual_from(&dock_tab, .hover, .focused) {
-                                    Icon(glyph: $Icons.dock_close, size: 14dp, a11y: .decorative)
-                                }
-                            }
-                        }
-                        if tab.reorder_target != null && !tab.disabled {
-                            frame(
-                                w: 2px,
-                                h: 1fr,
-                                anchor: tab.reorder_target == .Before ? .top_start : .top_end,
-                                bg: $StudioTokens.accent.text,
-                                hit: .none,
-                                a11y: .decorative,
-                            ) {}
                         }
                     }
                 }

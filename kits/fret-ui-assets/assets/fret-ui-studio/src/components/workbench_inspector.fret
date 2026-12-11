@@ -13,7 +13,7 @@ import { ColorPickerView } from "./color_picker_popover.fret"
 
 import { PropertyRow, studio_aligned_labels } from "./property_row.fret"
 
-import { ScrubAxis, ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
+import { ScrubAxis, ScrubField, ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
 
 import { WorkbenchColorPicker } from "./workbench_color_picker.fret"
 
@@ -117,17 +117,12 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
 
 skin InspectorOptionSkin(high_contrast: Bool) {
     ...StudioSelectionSkin
-    when .selected { box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus } }
-    when high_contrast {
-        border_width: 0px
-        border_color: #0000
-        when .active {
-            bg: $StudioTokens.surface.hover
-            border_width: 0px
-            border_start_width: 4px
-            border_color: $StudioTokens.border.focus
-            when .selected { bg: $StudioTokens.accent.subtle }
-        }
+    border: { width: 0px, color: #0000 }
+    border_start_width: high_contrast ? 4px : 0px
+    when .selected { box_shadow: { inset: true, spread: 2px, color: $StudioTokens.accent.primary } }
+    when .active {
+        bg: $StudioTokens.surface.hover
+        border_color: $StudioTokens.border.focus
     }
 }
 
@@ -285,15 +280,19 @@ component InspectorFieldEditor(field: InspectorField) {
                 }
             }
         }
-        for channel in field.channels key channel.id {
-            InspectorChannelField(
-                channel: channel,
-                field_label: field.label,
-                read_only: read_only,
-            ) {
-                on change(value) => emit self::edit(
-                    { field: field.id, channel: channel.id, value: .Number(value) },
-                )
+        if len(field.channels) > 0 {
+            flow(w: 100%, wrap: true, gap: $StudioTokens.space.xs) {
+                for channel in field.channels key channel.id {
+                    InspectorChannelField(
+                        channel: channel,
+                        field_label: field.label,
+                        read_only: read_only,
+                    ) {
+                        on change(value) => emit self::edit(
+                            { field: field.id, channel: channel.id, value: .Number(value) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -302,14 +301,19 @@ component InspectorFieldEditor(field: InspectorField) {
 component InspectorChannelField(channel: InspectorChannel, field_label: String, read_only: Bool) {
     event change(value: Number?)
 
-    ScrubNumber(
+    ScrubField(
         value: channel.value,
-        label: channel.label,
-        axis: channel.axis,
-        accessible_name: channel.label == "" ? field_label : f"{field_label} {channel.label}",
-        reason: channel.reason,
-        read_only: read_only || channel.read_only,
-        scrub_group: field_label,
+        allow_empty: true,
+        settings: {
+            label: channel.label,
+            axis: channel.axis,
+            accessible_name: channel.label == "" ? field_label : f"{field_label} {channel.label}",
+            reason: channel.reason,
+            read_only: read_only || channel.read_only,
+            scrub_group: field_label,
+            compact: true,
+        },
+        w: clamp(max(54dp, 3.375rem), 1fr, .unbounded),
     ) {
         on change(value) => emit self::change(value)
     }
@@ -364,7 +368,13 @@ export component WorkbenchInspector(
                 w: 1fr,
                 gap: $StudioTokens.space.sm,
                 pad_x: $StudioTokens.space.sm,
-                split_scope: { ratio: label_ratio, min: 72dp, max: 180dp, min_field: 112dp },
+                split_scope: {
+                    ratio: label_ratio,
+                    min: 72dp,
+                    max: 180dp,
+                    min_field: 112dp,
+                    leaf_min: 0dp,
+                },
             ) as export part sections: Skin<Paint> {
                 provide studio_aligned_labels: true
                 if len(model.groups) == 0 {

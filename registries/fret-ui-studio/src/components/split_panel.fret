@@ -27,6 +27,7 @@ export component SplitPanel(
     min_second: Number = 0,
     max_first: Number? = null,
     max_second: Number? = null,
+    handle_hit_slop: Length = 3.5px,
     label: String = "Resize panes",
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::SplitPane {
@@ -46,18 +47,18 @@ export component SplitPanel(
         max_first: max_first,
         max_second: max_second,
     ) {
-        col(w: 1fr, h: 1fr, overflow: .clip) as export part first: Skin<Paint> {
+        col(w: 1fr, h: 1fr, overflow: .clip, hit: .passthrough) as export part first: Skin<Paint> {
             slot first
         }
         frame(
             w: vertical ? 1fr : 1px,
             h: vertical ? 1px : 1fr,
-            hit_slop: 3.5px,
+            hit_slop: handle_hit_slop,
             cursor: vertical ? .row_resize : .col_resize,
             a11y_label: label,
             skin: SplitHandleSkin(vertical: vertical),
         ) as export part handle: Skin<Paint> {}
-        col(w: 1fr, h: 1fr, overflow: .clip) as export part second: Skin<Paint> {
+        col(w: 1fr, h: 1fr, overflow: .clip, hit: .passthrough) as export part second: Skin<Paint> {
             slot second
         }
     }

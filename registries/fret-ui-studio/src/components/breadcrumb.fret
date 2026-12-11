@@ -62,10 +62,10 @@ export component Breadcrumb(
                     color: $StudioTokens.text.primary,
                 ) as export part current: Skin<Paint, Typography>
             } else {
-                row(w: .fit, skin: BreadcrumbButtonSkin, a11y_label: item.label)
+                button(w: .fit, skin: BreadcrumbButtonSkin, a11y_label: item.label)
                     as part segment: Skin<Paint> {
-                    on press => emit self::select(item.id)
-                    text(item.label, truncate: true, selectable: false)
+                    on click => emit self::select(item.id)
+                    text(item.label, truncate: true, selectable: false, hit: .none)
                 }
             }
         }

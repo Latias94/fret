@@ -23,7 +23,7 @@ export component Popover(
 ) wraps headless::Popover {
     event open()
     event dismiss()
-    col &host(
+    col(
         key: "popover",
         w: .fit,
         ...root,
@@ -34,10 +34,8 @@ export component Popover(
         placement_gap: 8,
         placement_margin: 4,
         trigger_wrapper: attached,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
-        row &trigger(
+    ) as export part root: Skin<Paint> {
+        row(
             w: .fit,
             skin: AppControl,
             display: attached ? .contents : .auto,
@@ -59,10 +57,7 @@ export component Popover(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             labelled_by: &popover_title,
             described_by: &popover_description,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+        ) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::dismiss()
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
                 when 100vh < 440dp { h: clamp(0dp, .fit, max(0px, 100vh - 120dp)) }

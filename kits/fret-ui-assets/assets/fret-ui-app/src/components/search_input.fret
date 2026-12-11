@@ -58,42 +58,30 @@ export component SearchInput(
             ) as export part count: Skin<Paint, Typography>
         }
         if query != "" {
-            row &clear_hit(
-                key: "search_clear_hit",
+            button(
+                key: "search_clear",
                 w: 24px,
                 h: 24px,
                 align_x: .center,
                 align_y: .center,
                 radius: $AppTokens.radius.xs,
                 cursor: disabled ? .auto : .pointer,
-                role: .box,
-                labelled_by: &clear_btn,
+                hit: .opaque,
+                a11y_label: clear_label,
+                disabled: disabled,
                 clear_text: &editor,
-            ) {
+            ) as export part clear: Skin<Paint> {
                 when .hover && !.disabled { bg: $AppTokens.surface.elevated }
                 when .pressed && !.disabled { bg: $AppTokens.accent.subtle }
-                button &clear_btn(
-                    key: "search_clear",
-                    w: 100%,
-                    h: 100%,
-                    align_x: .center,
-                    align_y: .center,
-                    radius: $AppTokens.radius.xs,
-                    hit: .none,
-                    a11y_label: clear_label,
-                    disabled: disabled,
-                    clear_text: &editor,
-                ) as export part clear: Skin<Paint> {
-                    when .focus_visible {
-                        box_shadow: { color: $AppTokens.border.focus, spread: 2px, inset: true }
-                    }
-                    Icon(
-                        glyph: $Icons.close,
-                        size: 14px,
-                        color: disabled ? $AppTokens.text.disabled : $AppTokens.text.secondary,
-                        a11y: .decorative,
-                    )
+                when .focus_visible {
+                    box_shadow: { color: $AppTokens.border.focus, spread: 2px, inset: true }
                 }
+                Icon(
+                    glyph: $Icons.close,
+                    size: 14px,
+                    color: disabled ? $AppTokens.text.disabled : $AppTokens.text.secondary,
+                    a11y: .decorative,
+                )
             }
         }
     }

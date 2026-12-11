@@ -3036,10 +3036,13 @@ fn open_workbench_color_picker_locks_all_editors_when_props_change() {
             "{COLOR_PICKER_IMPORTS}\n{}",
             r#"
         extern readonly locked: Bool
-        extern readonly disabled: Bool"#
+        extern readonly disabled: Bool
+        action change_channel(channel: studio::ColorChannel, value: Number)"#
         ),
         r#"workbench::WorkbenchColorPicker(color: #6dc9e0, label: "Tint", open <=> open,
-    picker_view <=> picker_view, swatches <=> swatches, hex <=> hex, read_only: locked, disabled: disabled)"#,
+    picker_view <=> picker_view, swatches <=> swatches, hex <=> hex, read_only: locked, disabled: disabled) {
+    on channel_change(channel, value) => emit change_channel(channel, value)
+}"#,
         store([("locked", false.into()), ("disabled", false.into())]),
         (540.0, 620.0),
     );
@@ -3075,6 +3078,9 @@ fn open_workbench_color_picker_locks_all_editors_when_props_change() {
     });
     let hex = labelled(&ui, "Hex color");
     let surface = ui.root();
+    for part in tracks.into_iter().chain(numbers).chain([hex]) {
+        assert!(ui.tree.can_interact_in(surface, part, Interaction::Edit));
+    }
     let drive = |ui: &mut FretTester, picker: &mut ColorPickerController, event: InputEvent| {
         let mut response = ui.dispatch(event.clone());
         picker

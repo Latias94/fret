@@ -5,7 +5,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { AppControl, FocusSkin } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
 import { Field, FieldSkin } from "./field.fret"
 
@@ -98,7 +98,7 @@ component SelectControl<K>(
     max_popup_height: Int,
     empty_label: String,
 ) wraps headless::Select {
-    col &host(
+    col(
         key: "select",
         w: 100%,
         value <=>? value,
@@ -106,7 +106,7 @@ component SelectControl<K>(
         close_on_select: close_on_select,
         disabled: disabled,
         a11y_label: label,
-    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) {
         row &trigger(
             key: "select_trigger",
             w: 100%,
@@ -133,10 +133,7 @@ component SelectControl<K>(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad_y: $AppTokens.space.xs,
             pad_x: 0dp,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+        ) as export part content: Skin<Paint, Typography> {
             scroll_view(
                 key: "scroll_area_viewport",
                 w: 100%,

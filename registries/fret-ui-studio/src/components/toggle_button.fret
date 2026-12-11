@@ -37,10 +37,8 @@ export component ToggleButton(
         disabled: disabled,
         a11y_label: label,
     ) as export part trigger: Skin<Paint> {
-        on change(value) => {
-            emit self::activate()
-            emit self::change(value)
-        }
+        on click => emit self::activate()
+        on change(value) => emit self::change(value)
         slot {
             Icon(
                 glyph: icon,

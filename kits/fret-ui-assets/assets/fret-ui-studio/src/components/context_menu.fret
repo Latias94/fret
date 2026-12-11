@@ -55,6 +55,8 @@ export struct MenuCheckRequest {
     checked: Bool
 }
 
+keyframes context_menu_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
 skin MenuTriggerSkin {
     ...StudioButtonSkin
     when .open && !.disabled {
@@ -417,7 +419,9 @@ export component ContextMenu(
         row(skin: StudioButtonSkin, align_y: .center, a11y_label: label, disabled: disabled)
             as export part trigger: Skin<Paint> {
             slot target {
-                text(label, selectable: false)
+                text(label, color: $StudioTokens.text.primary, selectable: false) {
+                    when .disabled { color: $StudioTokens.text.disabled }
+                }
             }
         }
         scroll_view(
@@ -426,7 +430,15 @@ export component ContextMenu(
             axis: .y,
             skin: StudioPopupSkin,
             a11y_label: label,
-        ) as export part content: Skin<Paint> {
+        )
+            as export part content: Skin<Paint>
+            @animation(
+                frames: context_menu_exit,
+                duration: 100ms,
+                track: "studio.context_menu.exit",
+                curve: .ease_in,
+                phase: .exit,
+            ) {
             on dismiss => emit self::dismiss()
             slot items {
                 MenuItems(items: items, close_on_select: close_on_select) {

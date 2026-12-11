@@ -103,6 +103,7 @@ export component DataTable(
     selected: RowKey? = null,
     loading: Bool = false,
     empty: Bool = false,
+    show_header: Bool = true,
     empty_label: String = "No rows",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
@@ -118,8 +119,10 @@ export component DataTable(
         a11y_label: label,
     ) as export part root: Skin<Paint> {
         when variant == .Card { border_width: 0px; radius: 0px }
-        row(w: 100%, align_y: .center) as export part header: Skin<Paint> {
-            slot header
+        if show_header {
+            row(w: 100%, align_y: .center) as export part header: Skin<Paint> {
+                slot header
+            }
         }
         row(
             key: "data_table_columns",

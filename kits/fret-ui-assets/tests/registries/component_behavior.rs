@@ -453,11 +453,31 @@ extern readonly active: RowKey?
     let tab = part(&ui, "tab");
     let dot = part(&ui, "dirty_indicator");
     let close = part(&ui, "close");
+    let [close_icon] = *ui.tree.children(close) else {
+        panic!("expected a close glyph");
+    };
+    let close_painted = |ui: &FretTester| {
+        let icon = ui.tree.content_bounds(close_icon).unwrap();
+        ui.draw_list().commands().iter().any(|cmd| {
+            matches!(
+                cmd,
+                DrawCmd::GlyphRun {
+                    source: fret_render::GlyphRunSource::Icon { bounds, .. },
+                    color,
+                    ..
+                } if *bounds == icon && color.a > 0.0
+            )
+        })
+    };
     assert_eq!(ui.tree.style(dot).unwrap().opacity, 1.0);
+    assert!(
+        !close_painted(&ui),
+        "dirty tabs show their indicator at rest"
+    );
     capture_projection(&ui, "studio-dock-dirty.png");
     ui.hover(&Finder::Id(tab), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(ui.tree.state_attr(close, "data-visual-hover"), Some("true"));
+    assert!(close_painted(&ui), "hover reveals the close glyph");
     assert_eq!(ui.tree.style(dot).unwrap().opacity, 0.0);
     assert_ne!(ui.tree.focused(), Some(close));
     capture_projection(&ui, "studio-dock-close.png");
@@ -466,10 +486,7 @@ extern readonly active: RowKey?
     });
     ui.tree.set_focus(Some(tab));
     ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(
-        ui.tree.state_attr(close, "data-visual-focus-within"),
-        Some("true")
-    );
+    assert!(close_painted(&ui), "focus reveals the close glyph");
     assert_eq!(ui.tree.style(dot).unwrap().opacity, 0.0);
     assert_eq!(ui.tree.focused(), Some(tab));
     assert!(
@@ -1113,8 +1130,8 @@ DataGrid() {
     let palette = registry_palette("app", "light");
     let assert_selected_paint = |tester: &FretTester| {
         let (fill, _, paint) = quad(tester, tester.tree.visual_bounds(tile).unwrap());
-        assert_eq!(fill, palette("$accent.subtle"));
-        assert_eq!(paint.unwrap().border_color, palette("$border.focus"));
+        assert_eq!(fill, palette("$accent.selection_subtle"));
+        assert_eq!(paint.unwrap().border_color, palette("$accent.selection"));
     };
     assert_selected_paint(&tester);
 
@@ -1419,7 +1436,11 @@ extern readonly matches: List<CommandItem> = "host.matches"
     );
     tester.pump(Duration::ZERO).unwrap();
     let results = |ui: &FretTester| parts(ui, "option").collect::<Vec<_>>();
-    let empty = |ui: &FretTester| parts(ui, "empty").collect::<Vec<_>>();
+    let empty = |ui: &FretTester| {
+        parts(ui, "empty")
+            .filter(|&node| ui.tree.eligibility(node).is_painted())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(results(&tester).len(), 2);
     assert!(empty(&tester).is_empty());
 
@@ -1729,7 +1750,11 @@ import "@fret_ui/app/components/button.fret"
                 let ink = tester.tree.style(caption).unwrap().text_color;
                 let raised = palette("$surface.raised");
                 let fill = super::composite_over(style.background, raised);
-                assert!(contrast_over(ink, fill) >= 4.5, "{theme}/{which}");
+                assert!(
+                    contrast_over(ink, fill) >= 4.5,
+                    "{theme}/{which} state {:?} ink {ink:?} over {fill:?}",
+                    tester.tree.pseudo_state(id)
+                );
                 match which {
                     "ghost" => assert_eq!(style.border_color.a, 0.0),
                     "solid" | "danger_solid" => {
@@ -1833,8 +1858,11 @@ ConfirmDialog(open <=> confirm_open, title: "Archive project")
         panel_bounds.width > 100.0 && panel_bounds.height > 40.0,
         "embedded Dialog panel must have visible inline bounds: {panel_bounds:?}"
     );
-    let confirm_btn = keyed(&ui, "dialog_confirm");
-    ui.click(&Finder::Key("dialog_confirm"), true).unwrap();
+    let confirm = Finder::Label("Save changes")
+        .and(Finder::Role(SemanticsRole::Button))
+        .within(Finder::Id(panel));
+    let confirm_btn = only(&ui, &confirm);
+    ui.click(&confirm, true).unwrap();
     let actions = ui.take_output().actions;
     assert!(
         actions.iter().any(

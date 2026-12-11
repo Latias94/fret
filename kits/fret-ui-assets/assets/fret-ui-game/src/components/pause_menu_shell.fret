@@ -31,6 +31,7 @@ export component PauseMenuShell(
                 key: "game-pause",
                 size: .fill,
                 pad: $GameTokens.space_lg * $GameViewportTokens.scale,
+                pad_y: $GameTokens.space_md * $GameViewportTokens.scale,
                 align_x: .center,
                 align_y: .center,
                 bg: reduced_transparency ? $GameTokens.curtain : $GameTokens.scrim,
@@ -52,8 +53,11 @@ export component PauseMenuShell(
                     axis: .y,
                     w: clamp(0dp, 100%, $GameTokens.menu_width * $GameViewportTokens.scale),
                     h: clamp(0dp, .fit, 100%),
+                    pad_x: $GameTokens.space_sm * $GameViewportTokens.scale,
+                    pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+                    line_height: 1.2x,
                 ) @focus(remember: true) as export part panel: Skin<Paint, Typography, Motion> {
-                    col(w: .fill, h: .fit, gap: $GameTokens.space_sm * $GameViewportTokens.scale) {
+                    col(w: .fill, h: .fit, gap: $GameTokens.space_xs * $GameViewportTokens.scale) {
                         HudLabel(label: title, heading: true, role: .heading)
                         if status != "" {
                             frame &pause_status(
@@ -68,13 +72,19 @@ export component PauseMenuShell(
                         slot actions {}
                         if controller_hint != "" || keyboard_hint != "" {
                             col &pause_hints(
+                                w: 100%,
                                 gap: $GameTokens.space_xs,
                                 pad_top: $GameTokens.space_sm,
                                 border_top_width: $GameTokens.outline_width,
                                 border_color: $GameTokens.outline,
                             ) as export part hints: Skin<Paint, Typography> {
                                 if controller_hint != "" {
-                                    HudLabel(label: controller_hint, color: $GameTokens.muted)
+                                    HudLabel(
+                                        label: controller_hint,
+                                        w: 100%,
+                                        truncate: false,
+                                        color: $GameTokens.muted,
+                                    )
                                 }
                                 if keyboard_hint != "" {
                                     HudLabel(label: keyboard_hint, color: $GameTokens.muted)

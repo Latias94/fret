@@ -9,7 +9,7 @@ import { StudioPopupSkin } from "./asset_picker_popover.fret"
 
 import { StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
 
-import { ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
+import { ScrubField, StudioInputSkin } from "./scrub_number.fret"
 
 export enum ColorPlaneMode { Hsv, Okhsl }
 
@@ -186,19 +186,26 @@ component ColorChannelField(
     minimum: Number = 0.0,
     step: Number = 0.01,
     disabled: Bool,
+    read_only: Bool,
 ) {
     event change(channel: ColorChannel, value: Number)
 
-    ScrubNumber(
+    ScrubField(
         value: value,
-        label: label,
-        accessible_name: accessible_name,
-        min: minimum,
-        max: maximum,
-        step: step,
-        drag_speed: step,
-        precision: step == 1.0 ? 0 : 2,
-        disabled: disabled,
+        allow_empty: false,
+        settings: {
+            label: label,
+            accessible_name: accessible_name,
+            min: minimum,
+            max: maximum,
+            soft_min: minimum,
+            soft_max: maximum,
+            step: step,
+            drag_speed: step,
+            precision: step == 1.0 ? 0 : 2,
+            disabled: disabled,
+            read_only: read_only,
+        },
         w: clamp(82dp, 1fr, .unbounded),
     ) {
         on change(value) => {
@@ -505,7 +512,8 @@ export component ColorPickerPopover(
                                 value: view.hue,
                                 maximum: 360.0,
                                 step: 1.0,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -517,7 +525,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Saturation",
                                 channel: .Saturation,
                                 value: view.saturation,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -529,7 +538,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Tone",
                                 channel: .Tone,
                                 value: view.tone,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -541,7 +551,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Red",
                                 channel: .Red,
                                 value: view.red,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -553,7 +564,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Green",
                                 channel: .Green,
                                 value: view.green,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -565,7 +577,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Blue",
                                 channel: .Blue,
                                 value: view.blue,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -579,7 +592,8 @@ export component ColorPickerPopover(
                                 accessible_name: "Opacity",
                                 channel: .Alpha,
                                 value: view.alpha,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,
@@ -596,7 +610,8 @@ export component ColorPickerPopover(
                                 minimum: view.ev_min,
                                 maximum: view.ev_max,
                                 step: view.ev_step,
-                                disabled: locked,
+                                disabled: disabled,
+                                read_only: read_only,
                             ) {
                                 on change(channel, value) => emit self::channel_change(
                                     channel,

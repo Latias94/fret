@@ -1775,8 +1775,84 @@ export component Main() {
         "@fret_ui/app/components/overlay_motion.fret",
         "@fret_ui/app/components/field.fret",
         "@fret_ui/icons/index.fret",
+        "fonts/InterVariable.ttf",
+        "fonts/JetBrainsMonoVariable.ttf",
     ] {
         policy.allow_asset(asset);
+    }
+    // The bundle carries every asset in the imported Icons token schema.
+    for icon in [
+        "arrow_down",
+        "arrow_left",
+        "arrow_right",
+        "arrow_up",
+        "camera",
+        "check",
+        "chevron_down",
+        "chevron_left",
+        "chevron_right",
+        "chevron_up",
+        "close",
+        "copy",
+        "dock_close",
+        "dock_float",
+        "edit",
+        "error",
+        "external_link",
+        "eye",
+        "eye_off",
+        "file",
+        "filter",
+        "folder",
+        "folder_open",
+        "home",
+        "info",
+        "key_backspace",
+        "key_caps_lock",
+        "key_command",
+        "key_control",
+        "key_enter",
+        "key_escape",
+        "key_option",
+        "key_shift",
+        "key_space",
+        "key_tab",
+        "keyframe",
+        "layers",
+        "light",
+        "lock",
+        "material",
+        "menu",
+        "mesh",
+        "minus",
+        "more_horizontal",
+        "more_vertical",
+        "palette",
+        "paste",
+        "pause",
+        "pin",
+        "play",
+        "plus",
+        "redo",
+        "refresh",
+        "reset",
+        "scene",
+        "search",
+        "settings",
+        "sliders",
+        "sort",
+        "sparkles",
+        "stop",
+        "success",
+        "terminal",
+        "texture",
+        "trash",
+        "undo",
+        "unlock",
+        "volume_off",
+        "warning",
+    ] {
+        policy.allow_asset(format!("assets/icons/{icon}.svg"));
     }
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -2356,17 +2432,16 @@ import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
 
 import { ScrubNumber } from "@fret_ui/studio/components/scrub_number.fret"
 
-import "@fret_ui/studio/components/property_row.fret"
+import { PropertyRow } from "@fret_ui/studio/components/property_row.fret"
 
 extern value: Number?
 
 export component Fixture() {
-    col(gap: 8px) @theme(apply: studio_high_contrast) {
+    col(w: 100%, gap: 8px) @theme(apply: studio_high_contrast) {
         ScrubNumber(key: "scrub", label: "", value <=> value, min: 0, max: 100)
-        drag_number &inspector(value <=> value, min: 0, max: 100, focusable: false) {
-            row &inspector_frame(key: "inspector_frame", w: 100%) {
-                frame &inspector_fill(key: "inspector_fill") as part fill
-                text &inspector_input(key: "inspector_input") as part input
+        PropertyRow(label: "Exposure") {
+            fill control(field_label, field_reason, field_disabled, field_readonly) {
+                ScrubNumber(key: "inspector_scrub", accessible_name: field_label, value <=> value, min: 0, max: 100)
             }
         }
     }
@@ -2377,24 +2452,13 @@ export component Fixture() {
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
-    let scrub = keyed(&tester, "scrub");
-    let scrub_input = controller_part(&tester, scrub, "input");
     let bounds = |node| tester.tree.visual_bounds(node).unwrap();
     let paint = registry_palette("studio", "high-contrast");
-    for (frame, fill, input, label) in [
-        (
-            tester.tree.parent(scrub_input).unwrap(),
-            controller_part(&tester, scrub, "fill"),
-            scrub_input,
-            "ScrubNumber",
-        ),
-        (
-            keyed(&tester, "inspector_frame"),
-            keyed(&tester, "inspector_fill"),
-            keyed(&tester, "inspector_input"),
-            "Inspector",
-        ),
-    ] {
+    for (key, label) in [("scrub", "ScrubNumber"), ("inspector_scrub", "Inspector")] {
+        let scrub = keyed(&tester, key);
+        let input = controller_part(&tester, scrub, "input");
+        let fill = controller_part(&tester, scrub, "fill");
+        let frame = tester.tree.parent(input).unwrap();
         let fill_bounds = bounds(fill);
         let input_bounds = bounds(input);
         assert!(
@@ -2525,8 +2589,8 @@ export component Fixture() {
     tester.pump(Duration::ZERO).unwrap();
     let checkbox = keyed(&tester, "checkbox");
     let switch = keyed(&tester, "switch");
-    let indicator = keyed(&tester, "checkbox_mark");
-    let thumb = keyed(&tester, "switch_thumb");
+    let indicator = package_fixtures::part(&tester, "indicator");
+    let thumb = package_fixtures::part(&tester, "thumb");
     let paint = registry_palette("app", "light");
     let rest_x = tester.tree.bounds(thumb).unwrap().x;
     let checked_x = tester.tree.visual_bounds(thumb).unwrap().x;
@@ -2539,7 +2603,14 @@ export component Fixture() {
         tester.tree.style(thumb).unwrap().background,
         paint("$text.on-selection")
     );
-    let glyph = keyed(&tester, "checkbox_glyph");
+    let glyph = tester
+        .tree
+        .find_by_key(indicator, "checkbox_glyph")
+        .unwrap();
+    assert!(matches!(
+        tester.tree.kind(glyph),
+        Some(fret_core::NodeKind::Icon(_))
+    ));
     assert_eq!(tester.tree.style(glyph).unwrap().opacity, 1.0);
     for (control, path) in [(checkbox, check_value), (switch, switch_value)] {
         assert!(
@@ -2571,8 +2642,12 @@ export component Fixture() {
     // Publish the accepted setting on the checkbox's nullable channel as well.
     let accepted = tester.store.get(switch_value).unwrap().clone();
     assert!(tester.store.set(check_value, accepted));
+    tester.pump(Duration::ZERO).unwrap();
     tester.pump(Duration::from_millis(60)).unwrap();
-    assert_eq!(keyed(&tester, "checkbox_glyph"), glyph);
+    assert_eq!(
+        tester.tree.find_by_key(indicator, "checkbox_glyph"),
+        Some(glyph)
+    );
     assert_eq!(tester.tree.style(glyph).unwrap().opacity, 0.0);
     let in_flight = tester.tree.visual_bounds(thumb).unwrap().x;
     assert!(in_flight > rest_x && in_flight < checked_x);
@@ -3025,6 +3100,7 @@ export component Fixture() {
     );
     let error = mounted_path(&tester, "error");
     assert!(tester.store.set(error, text("Host name is missing")));
+    tester.pump(Duration::ZERO).unwrap();
     tester.click(&Finder::Key("input"), true).unwrap();
     tester.pump(Duration::ZERO).unwrap();
     let semantic = tester.tree.semantic_node(editor).unwrap();
@@ -3167,8 +3243,8 @@ import { light } from "@fret_ui/app/themes/light.fret"
 
 import { DataGrid } from "@fret_ui/app/components/data_grid.fret"
 
-extern readonly rows: List<Number>?
-extern readonly columns: List<Number>?
+extern readonly rows: List<Number>? = "host.rows"
+extern readonly columns: List<Number>? = "host.columns"
 
 export component Main() {
     DataGrid(viewport_height: 40, row_heights: rows, column_widths: columns)
@@ -3176,12 +3252,17 @@ export component Main() {
 "#
         .into(),
     );
+    let mut store = DataStore::new();
+    for name in ["host.rows", "host.columns"] {
+        let path = store.path(name);
+        store.set_default(path, UiValue::Null);
+    }
     let mut tester = FretTester::mount_with_options(
         pack.load("matrix.fret"),
         "Main",
         (120.0, 48.0),
         &[DATA_GRID_TAG],
-        DataStore::new(),
+        store,
         MountOptions {
             track_changes: true,
             ..Default::default()
@@ -3201,10 +3282,14 @@ export component Main() {
         .unwrap();
     let viewport = keyed(&tester, "data_grid_viewport");
     assert!(grids.get(viewport).is_some());
-    set_list(&mut tester.store, "rows", [12.0, 18.0].map(UiValue::F64));
     set_list(
         &mut tester.store,
-        "columns",
+        "host.rows",
+        [12.0, 18.0].map(UiValue::F64),
+    );
+    set_list(
+        &mut tester.store,
+        "host.columns",
         [24.0, 32.0, 40.0].map(UiValue::F64),
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -3567,6 +3652,7 @@ fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
             extern readonly command_label: String
             extern readonly path: List<BreadcrumbItem>
             extern readonly log: List<LogEntry> = "gallery.log"
+            extern log_query: String = "log.query"
             extern readonly entry: LogEntry?
             extern checked: Bool
             extern snap_enabled: Bool
@@ -3763,9 +3849,14 @@ export component Fixture() {
         );
     };
     let ellipses = |ui: &FretTester| {
-        Finder::Key("pagination_ellipsis")
-            .find(&ui.snapshot())
-            .len()
+        ui.mounted()
+            .unwrap()
+            .live_nodes()
+            .filter(|&node| {
+                ui.tree.key(node) == Some("pagination_ellipsis")
+                    && ui.tree.eligibility(node).is_painted()
+            })
+            .count()
     };
     let assert_disabled = |ui: &FretTester, label| {
         let [arrow] = button(label).find(&ui.snapshot()).try_into().unwrap();
@@ -4722,13 +4813,20 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
             "{label}"
         );
     }
-    assert!(tester.tree.semantic_node(keyed(&tester, "mixed")).is_some());
-    for (node, action) in [
-        ("reset", "position.reset"),
-        ("keyframe", "position.keyframe"),
-        ("copy", "position.copy"),
+    assert_eq!(
+        Finder::Label("Translation: Mixed values")
+            .and(Finder::Role(SemanticsRole::Status))
+            .find(&tester.snapshot())
+            .len(),
+        1,
+    );
+    for (label, action) in [
+        ("Revert Translation", "position.reset"),
+        ("Keyframe Translation", "position.keyframe"),
+        ("Copy Position", "position.copy"),
     ] {
-        let button = keyed(&tester, node);
+        let target = Finder::Label(label).and(Finder::Role(SemanticsRole::Button));
+        let [button] = target.find(&tester.snapshot()).try_into().unwrap();
         let bounds = tester.tree.visual_bounds(button).unwrap();
         let point = [
             bounds.x + bounds.width * 0.5,
@@ -4736,7 +4834,7 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
         ];
         tester.dispatch(PointerPhase::Move([8.0, 0.0]).at(PointerId::Mouse, point));
         tester.pump(Duration::ZERO).unwrap();
-        tester.click(&Finder::Key(node), true).unwrap();
+        tester.click(&target, true).unwrap();
         let output = tester.take_output();
         assert_trigger(&tester, &output.actions, button, action);
     }
@@ -4744,17 +4842,25 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
 
 #[test]
 fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
+    let mut store = gallery_data();
+    let log = store.path("gallery.log");
+    let rows = store.get(log).unwrap().as_list().unwrap().to_vec();
+    let search = store.path("log.query");
+    assert!(store.set(search, text("")));
     let mut tester = mount_studio_component(
         r#"
-        LogConsole &authored(rows: log, can_clear: false, view_height: 72px,
-            severity_counts: { info: { raw: 2 }, warning: { raw: 1 } })
+        LogConsole &authored(rows: log, search <=> log_query, can_clear: false, view_height: 72px,
+            severity_counts: {
+                info: { raw: len(log) - 1 }, warning: { raw: 1 },
+                error: { raw: 0 }, success: { raw: 0 },
+            })
         LogConsole &external(can_clear: false, view_height: 50px) {
             fill rows(query: search, info: info, warning: warning, error: error, success: success, collapse: _) {
                 text(f"{search}|{info}|{warning}|{error}|{success}", key: "projection")
             }
         }
         "#,
-        gallery_data(),
+        store,
     );
     let [authored, external] = tester
         .tree
@@ -4771,7 +4877,39 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     };
     let authored_search = search_of(&tester, authored);
     assert!(tester.tree.set_focus_in(tester.root(), authored_search));
-    tester.dispatch(InputEvent::TextCommit("  TEXTURE PACK  ".into()));
+    let query = "  TEXTURE PACK  ";
+    assert!(
+        tester
+            .dispatch(InputEvent::TextCommit(query.into()))
+            .consumed
+    );
+    tester.pump(Duration::ZERO).unwrap();
+    accept_write(
+        &mut tester,
+        authored_search,
+        search,
+        text(query),
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
+    let needle = query.trim().to_ascii_lowercase();
+    // The host publishes matches before the console applies its severity toggles.
+    assert!(
+        tester.store.set(
+            log,
+            UiValue::List(
+                rows.into_iter()
+                    .filter(|row| {
+                        row.as_object().unwrap()["message"]
+                            .as_str()
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                    })
+                    .collect(),
+            ),
+        )
+    );
     tester.pump(Duration::ZERO).unwrap();
     let [message] = package_fixtures::parts(&tester, "message")
         .collect::<Vec<_>>()
@@ -4780,10 +4918,20 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     assert!(
         matches!(tester.tree.text_content(message), Some(fret_core::text::TextContent::Plain(message)) if message == "Texture pack offline")
     );
-    let warnings = Finder::Role(SemanticsRole::CheckBox)
-        .and(Finder::Label("Show Warnings"))
-        .find(&tester.snapshot());
-    assert!(tester.tree.set_focus_in(tester.root(), warnings[0]));
+    let warnings = |ui: &FretTester, console| {
+        let [warning] = Finder::Role(SemanticsRole::CheckBox)
+            .and(Finder::Label("Show Warnings"))
+            .within(Finder::Id(console))
+            .find(&ui.snapshot())
+            .try_into()
+            .unwrap();
+        warning
+    };
+    assert!(
+        tester
+            .tree
+            .set_focus_in(tester.root(), warnings(&tester, authored))
+    );
     key(&mut tester, KeyCode::Space);
     tester.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke {
@@ -4805,7 +4953,11 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let search = search_of(&tester, external);
     assert!(tester.tree.set_focus_in(tester.root(), search));
     tester.dispatch(InputEvent::TextCommit("Active".into()));
-    assert!(tester.tree.set_focus_in(tester.root(), warnings[1]));
+    assert!(
+        tester
+            .tree
+            .set_focus_in(tester.root(), warnings(&tester, external))
+    );
     key(&mut tester, KeyCode::Space);
     tester.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke {

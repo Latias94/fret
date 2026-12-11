@@ -5,6 +5,7 @@ import { ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
 export component Form(
     label: String = "",
+    show_label: Bool = true,
     labelled_by: String? = null,
     show_submit: Bool = false,
     submit_label: String = "Submit",
@@ -22,8 +23,10 @@ export component Form(
         labelled_by: labelled_by,
     ) as export part root: Skin<Layout, Paint> {
         on submit => emit self::submit()
-        col(display: .contents) as part label {
-            slot label
+        if show_label {
+            col(display: .contents) as part label {
+                slot label
+            }
         }
         slot
         slot submit {

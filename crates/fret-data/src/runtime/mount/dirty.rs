@@ -1014,7 +1014,12 @@ impl Invalidation {
                         target,
                     );
                 }
-                if prop.binding.pool != 0 {
+                if prop.binding.pool != 0
+                    || matches!(
+                        mount.bundle.string(prop.binding.name),
+                        Some("backdrop_blur" | "scrim_blur")
+                    )
+                {
                     push(&mut link.readers.env, target);
                 }
                 if typography::metric_tokens(&mount.bundle, prop.binding)
@@ -1042,7 +1047,7 @@ impl Invalidation {
                         link.dag(dag, Some(caller.instance), caller.theme_parent, target);
                     }
                 }
-                link.pseudo(index, target, false);
+                link.pseudo(index, target, true);
                 link.theme(caller.theme_parent, target);
                 link.direction(Some(index), target);
                 push(&mut link.readers.env, target);

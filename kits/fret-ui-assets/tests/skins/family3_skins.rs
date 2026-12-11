@@ -516,20 +516,25 @@ Dialog(open: shown, request_close: false, request_dismiss: false) {
 #[test]
 fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
-        ("Dialog(open <=> shown)", "dialog"),
-        ("ConfirmDialog(open <=> shown)", "confirm_dialog"),
-        ("Sheet(open <=> shown)", "sheet"),
-        ("Drawer(open <=> shown)", "drawer"),
-        ("Popover(open <=> shown)", "popover"),
-        (r#"Tooltip(message: "Helpful")"#, "tooltip"),
-        ("HoverCard()", "hover_card"),
+        ("Dialog(open <=> shown, attached: true)", "dialog"),
+        ("ConfirmDialog(open <=> shown, attached: true)", "confirm_dialog"),
+        ("Sheet(open <=> shown, attached: true)", "sheet"),
+        ("Drawer(open <=> shown, attached: true)", "drawer"),
+        ("Popover(open <=> shown, attached: true)", "popover"),
+        (r#"Tooltip(message: "Helpful", attached: true)"#, "tooltip"),
+        ("HoverCard(attached: true)", "hover_card"),
         ("studio::ColorPickerPopover(open <=> shown)", "color-picker"),
     ] {
+        let trigger_fill = if controller_key == "tooltip" {
+            "fill trigger(tooltip_text: tooltip_text) {"
+        } else {
+            "fill trigger {"
+        };
         let mut ui = mount(
             &format!(
                 r#"
                 {component} {{
-                    fill trigger {{
+                    {trigger_fill}
                         button &first(key: "first", label: "First")
                         if extra {{
                             button &second(key: "second", label: "Second")
@@ -1094,10 +1099,12 @@ fn app_toast_gap_pauses_timers_and_reused_cards_fade_in() {
 fn app_expanded_toast_viewport_releases_the_underlying_hit_target_after_exit() {
     let mut ui = mount(
         r#"
-button(key: "under_toasts", w: 100%, h: 100%, inset: 0px, anchor: .top_start) {
-    on click => emit closed()
+stack(w: 100%, h: 1fr) {
+    button(key: "under_toasts", w: 100%, h: 100%) {
+        on click => emit closed()
+    }
+    ToastViewport()
 }
-ToastViewport()
 "#,
         true,
     );

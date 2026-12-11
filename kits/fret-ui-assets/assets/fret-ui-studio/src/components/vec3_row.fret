@@ -7,7 +7,7 @@ import { ToggleButton } from "./toggle_button.fret"
 
 import { KeyframeState, PropertyRow } from "./property_row.fret"
 
-import { ScrubSettings } from "./scrub_number.fret"
+import { ScrubEditor, ScrubSettings } from "./scrub_number.fret"
 
 import { VectorAxisField } from "./vec_rows.fret"
 
@@ -85,6 +85,9 @@ export component Vec3Row(
         on reset => emit self::reset()
         on keyframe => emit self::keyframe()
         on copy => emit self::copy()
+        fill reason {
+            text &vector_reason(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)
+        }
         fill control(_, _, _, _) {
             flow(
                 w: 1fr,
@@ -100,21 +103,48 @@ export component Vec3Row(
                     value <=>? x,
                     coordinate <=>? value.x ?? coordinates.x,
                     settings: settings,
-                )
+                ) {
+                    fill editor {
+                        ScrubEditor(
+                            label: f"{label} X",
+                            reason: reason,
+                            placeholder: settings.placeholder,
+                            described_by: reason != "" ? &vector_reason : null,
+                        )
+                    }
+                }
                 VectorAxisField(
                     axis_label: "Y",
                     axis: .Y,
                     value <=>? y,
                     coordinate <=>? value.y ?? coordinates.y,
                     settings: settings,
-                )
+                ) {
+                    fill editor {
+                        ScrubEditor(
+                            label: f"{label} Y",
+                            reason: reason,
+                            placeholder: settings.placeholder,
+                            described_by: reason != "" ? &vector_reason : null,
+                        )
+                    }
+                }
                 VectorAxisField(
                     axis_label: "Z",
                     axis: .Z,
                     value <=>? z,
                     coordinate <=>? value.z ?? coordinates.z,
                     settings: settings,
-                )
+                ) {
+                    fill editor {
+                        ScrubEditor(
+                            label: f"{label} Z",
+                            reason: reason,
+                            placeholder: settings.placeholder,
+                            described_by: reason != "" ? &vector_reason : null,
+                        )
+                    }
+                }
                 if show_link {
                     ToggleButton(
                         label: f"Link {label} axes",

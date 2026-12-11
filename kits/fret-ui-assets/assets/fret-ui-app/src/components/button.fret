@@ -155,6 +155,7 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
         )
         color: $AppTokens.text.primary
         border_color: $AppTokens.border.default
+        border_style: .dashed
         when variant == .Ghost { bg: #00000000; border_color: #00000000 }
     }
     when .focus_visible && !.disabled {

@@ -44,6 +44,7 @@ export component ScrollArea(
             skin: FocusSkin,
             axis: orientation == "both" ? .both : orientation == "horizontal" ? .x : .y,
             overscroll: overscroll == "contain" ? .contain : .propagate,
+            align_x: .stretch,
             pad: padding,
             a11y_label: label,
         ) as export part viewport: Skin<Paint> {
@@ -61,6 +62,7 @@ export component ScrollArea(
                 w: 8px,
                 h: 100%,
                 anchor: .end,
+                hit: .opaque,
                 skin: ScrollTrackSkin(high_contrast: high_contrast),
             ) as export part vertical_track: Skin<Paint> {
                 frame(
@@ -79,6 +81,7 @@ export component ScrollArea(
                 w: 100%,
                 h: 8px,
                 anchor: .bottom,
+                hit: .opaque,
                 skin: ScrollTrackSkin(high_contrast: high_contrast),
             ) as export part horizontal_track: Skin<Paint> {
                 frame(

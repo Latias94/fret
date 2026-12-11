@@ -321,7 +321,13 @@ impl vm::VmInputs for Inputs<'_> {
                 {
                     return None;
                 }
-                vm::Input::Ui(self.store.get(external.path)?)
+                match self.store.get(external.path) {
+                    Some(value) => vm::Input::Ui(value),
+                    None if ty & fret_loader::NULLABLE_TYPE_BIT != 0 && expected == TAINT_PUBLIC => {
+                        vm::Input::Ui(&UiValue::Null)
+                    }
+                    None => return None,
+                }
             }
             OP_LOAD_PARAM => {
                 if let Some(params) = self.skin_params {
@@ -1802,7 +1808,7 @@ impl MountedBundle {
             );
             input.image = image;
             input.probe = projection.probe;
-            input.pseudo = pseudo_bits(self, tree.tree(), node.node, preview);
+            input.pseudo = projected_pseudo(self, tree.tree(), node, preview);
             match projection.style.direction {
                 LayoutDirection::Rtl => input.pseudo |= 1u16 << 6,
                 LayoutDirection::Ltr => input.pseudo &= !(1u16 << 6),
@@ -2118,6 +2124,7 @@ struct Projection<'a> {
     typography_reset: bool,
     density: f32,
     root_font: f32,
+    reduced_transparency: bool,
     split: Option<fret_core::runtime::SplitScopeConfig>,
     editor: Option<TextEditConfig>,
     max_lines: Option<std::num::NonZeroU16>,
@@ -2626,6 +2633,9 @@ impl<'a> Projection<'a> {
             root_font: mount
                 .environment
                 .map_or(16.0, |env| env.viewport.root_font_size),
+            reduced_transparency: mount
+                .environment
+                .is_some_and(|env| env.reduced_transparency),
             split: None,
             editor: node.defaults.editor,
             max_lines: None,
@@ -2716,11 +2726,18 @@ impl<'a> Projection<'a> {
                             resolved,
                             node.projected_text_hash,
                         );
-                        next_hash = Some(hash);
-                        let Some(text) = next else {
-                            return Ok(());
-                        };
-                        paint::set_editor_text(tree.live().ok_or(rom::INVALID)?, node.node, text)
+                        if let Some(text) = next {
+                            if paint::set_editor_text(
+                                tree.live().ok_or(rom::INVALID)?,
+                                node.node,
+                                text,
+                            )? {
+                                next_hash = Some(hash);
+                            }
+                        } else {
+                            next_hash = Some(hash);
+                        }
+                        Ok::<(), BundleError>(())
                     })
                     .unwrap_or(Ok(()))?;
                     self.projected_text_hash = next_hash;
@@ -2803,15 +2820,19 @@ impl<'a> Projection<'a> {
             });
             let public_value = (!node.secret)
                 .then(|| {
-                    control_keyword_value(name, value).or_else(|| {
-                        super::events::host_value_reusing(
-                            value,
-                            &input.mount.record_fields,
-                            tree,
-                            0,
-                            previous,
-                        )
-                    })
+                    if self.reduced_transparency && name == "scrim_blur" {
+                        Some(UiValue::F64(0.0))
+                    } else {
+                        control_keyword_value(name, value).or_else(|| {
+                            super::events::host_value_reusing(
+                                value,
+                                &input.mount.record_fields,
+                                tree,
+                                0,
+                                previous,
+                            )
+                        })
+                    }
                 })
                 .flatten();
             self.sample_property(name, binding, input, node, public_value);
@@ -4026,6 +4047,9 @@ impl<'a> Projection<'a> {
         }
         if self.selectable && self.style.focus_mode == fret_core::FocusMode::None {
             self.style.focus_mode = fret_core::FocusMode::Click;
+        }
+        if self.reduced_transparency {
+            self.style.backdrop_blur = 0.0;
         }
     }
 

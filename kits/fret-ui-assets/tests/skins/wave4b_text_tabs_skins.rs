@@ -677,12 +677,12 @@ fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
 fn high_contrast_press_and_hover_differ_from_the_strip_and_card() {
     let mut ui = mount(
         "high-contrast",
-        "",
+        "state details_open: Bool = false",
         r#"
 Tabs(selected: 1u64, items: [{ id: 1u64, label: "One" }, { id: 2u64, label: "Two" }])
 Card() {
     Accordion::<RowKey>(items: [{ id: 1u64, label: "Details" }])
-    Collapsible(open: false) {
+    Collapsible(open <=> details_open) {
         text("Details")
     }
 }
@@ -720,8 +720,8 @@ Card() {
         ui.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
         ui.pump(Duration::ZERO).unwrap();
         let pressed = ui.tree.style(target).unwrap().background;
-        assert_ne!(pressed, container);
-        assert_ne!(pressed, resting);
+        assert_ne!(pressed, container, "{}: {:?}, bounds={:?}, hit={:?}", ui.tree.key(target).unwrap(), ui.tree.pseudo_state(target), ui.tree.visual_bounds(target), ui.tree.hit_test(ui.root(), point));
+        assert_ne!(pressed, resting, "{}: {:?}", ui.tree.key(target).unwrap(), ui.tree.pseudo_state(target));
         assert!(contrast(luminance(Color::WHITE), luminance(pressed)) >= 7.0);
         ui.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
     }

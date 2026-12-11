@@ -27,19 +27,43 @@ export(package) skin StudioInputSkin {
     when .disabled { color: $StudioTokens.text.disabled }
 }
 
-skin ScrubInputSkin {
+skin ScrubInputSkin(compact: Bool = false) {
     ...StudioInputSkin
+    when compact {
+        pad_x: $StudioTokens.space.xs
+        font_size: $StudioTokens.font.size_sm
+    }
     when .dragging { bg: $StudioTokens.scrub.fill }
 }
 
-skin ScrubHandleSkin(axis: ScrubAxis = .None) {
-    w: max(24dp, 1.5rem)
+export(package) component ScrubEditor(
+    label: String,
+    reason: String,
+    placeholder: String,
+    compact: Bool = false,
+    ...root: Props<Paint, Typography, A11y>,
+) {
+    text_input(
+        w: 1fr,
+        skin: ScrubInputSkin(compact: compact),
+        direction: .ltr,
+        font_numeric: .tabular,
+        ...root,
+        a11y_label: label,
+        a11y_description: reason,
+        placeholder: placeholder,
+    )
+}
+
+skin ScrubHandleSkin(axis: ScrubAxis = .None, compact: Bool = false) {
+    w: compact ? max(16dp, 1rem) : max(24dp, 1.5rem)
     h: clamp(
         max($StudioDensityTokens.density.input, $StudioTokens.font.size_md * 1.4 + 2px),
         .fit,
         60dp,
     )
     text_align: .center
+    when compact { font_size: $StudioTokens.font.size_sm }
     color: $StudioTokens.text.secondary
     bg: $StudioTokens.surface.control
     when axis == .X {
@@ -67,6 +91,7 @@ export(package) struct ScrubSettings {
     axis: ScrubAxis = .None
     disabled: Bool = false
     read_only: Bool = false
+    compact: Bool = false
     accessible_name: String = "Value"
     reason: String = ""
     placeholder: String = "—"
@@ -130,7 +155,11 @@ export(package) component ScrubField<Value>(
         stack(w: 1fr, key: "scrub-frame") {
             row(w: 1fr, align_y: .center, gap: $StudioTokens.space.xs) {
                 if label != "" {
-                    text(label, selectable: false, skin: ScrubHandleSkin(axis: axis)) as part handle
+                    text(
+                        label,
+                        selectable: false,
+                        skin: ScrubHandleSkin(axis: axis, compact: settings.compact),
+                    ) as part handle
                 }
                 stack(w: 1fr, align_y: .stretch) {
                     if settings.soft_min != null && settings.soft_max != null {
@@ -142,15 +171,17 @@ export(package) component ScrubField<Value>(
                             a11y: .decorative,
                         ) as part fill {}
                     }
-                    text_input(
-                        w: 1fr,
-                        skin: ScrubInputSkin,
-                        direction: .ltr,
-                        font_numeric: .tabular,
-                        a11y_label: accessible_name,
-                        a11y_description: settings.reason,
-                        placeholder: settings.placeholder,
-                    ) as export part input: Skin<Paint, Typography>
+                    slot editor(part: input) {
+                        text_input(
+                            w: 1fr,
+                            skin: ScrubInputSkin(compact: settings.compact),
+                            direction: .ltr,
+                            font_numeric: .tabular,
+                            a11y_label: accessible_name,
+                            a11y_description: settings.reason,
+                            placeholder: settings.placeholder,
+                        ) as export part input: Skin<Paint, Typography>
+                    }
                 }
             }
             if axis != .None {

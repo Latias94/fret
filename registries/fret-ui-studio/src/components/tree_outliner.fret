@@ -119,6 +119,7 @@ export component TreeOutliner(
             align_y: .center,
             gap: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
+            border_bottom: { width: 1px, color: $StudioTokens.border.default },
         ) as export part header: Skin<Paint> {
             text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
                 as export part title: Skin<Paint, Typography>

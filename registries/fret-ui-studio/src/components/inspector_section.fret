@@ -22,20 +22,20 @@ skin DisclosureSkin {
 
 export component InspectorSection(
     label: String = "Inspector",
-    inout expanded: Bool = true,
+    default_expanded: Bool = true,
+    inout expanded: Bool = default_expanded,
     reveal_duration: Duration = 0ms,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Collapsible {
-    state local_expanded: Bool = expanded
-
     col &section(
         w: 1fr,
         bg: $StudioTokens.surface.panel,
         color: $StudioTokens.text.primary,
         text_style: $StudioTokens.font.body,
         ...root,
-        open <=>? expanded ?? local_expanded,
-        atomic_change: true,
+        open <=>? expanded,
+        default_open: default_expanded,
+        atomic_change: is_provided(expanded),
         reveal_duration: $env.prefers_reduced_motion ? 0ms : reveal_duration,
     ) as export part section: Skin<Paint> {
         row(

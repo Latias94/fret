@@ -36,6 +36,36 @@ fn mount(source: String, size: [f32; 2]) -> FretTester {
 }
 
 #[test]
+fn registered_svg_icons_keep_the_canonical_stroke_width() {
+    let provider = fret_ui_assets::BuiltinAssetProvider::new();
+    let package = provider
+        .manifest()
+        .packages
+        .iter()
+        .find(|package| package.package_id == "@fret_ui/icons")
+        .unwrap();
+    let icons: Vec<_> = package
+        .assets
+        .iter()
+        .filter(|asset| asset.uri.ends_with(".svg"))
+        .collect();
+    assert_eq!(icons.len(), 69);
+    for asset in icons {
+        let source = crate::package_fixtures::source(&asset.uri);
+        let icon = Icon::from_svg_bytes(source.as_bytes())
+            .unwrap_or_else(|| panic!("invalid SVG {}", asset.uri));
+        for path in icon.paths() {
+            assert_eq!(
+                path.style,
+                IconStyle::Stroke { width: 1.5 },
+                "{}",
+                asset.uri
+            );
+        }
+    }
+}
+
+#[test]
 fn official_font_tokens_scale_the_painted_component_text() {
     const VIEWPORT: [f32; 2] = [240.0, 768.0];
 
@@ -47,7 +77,7 @@ import {{ Button, AppTokens, {palette} }} from "@fret_ui/app/core.fret"
 import {{ InspectorSection, StatusBar, StudioTokens, studio_{palette} }} from "@fret_ui/studio"
 
 export component Fixture() {{
-    col() @theme(apply: [{palette}, studio_{palette}]) {{
+    col(w: 100%) @theme(apply: [{palette}, studio_{palette}]) {{
         Button(label: "H")
         InspectorSection(label: "H", expanded: false)
 "#

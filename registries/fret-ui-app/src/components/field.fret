@@ -222,7 +222,7 @@ component NumberEditor(
     disabled: Bool,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::DragNumber {
-    row(
+    row &number(
         key: "number_frame",
         w: 100%,
         skin: FieldSkin,
@@ -237,8 +237,7 @@ component NumberEditor(
         precision: precision,
         allow_empty: allow_empty,
         disabled: disabled,
-        aria_invalid: invalid,
-    ) @visual_from(&editor, .focused, .invalid, .readonly) {
+    ) @visual_from(&editor, .focused, .readonly, .invalid) {
         slot prefix
         row(
             key: "number_decrease",
@@ -256,10 +255,11 @@ component NumberEditor(
             font_numeric: .tabular,
             direction: .ltr,
             a11y_label: label,
-            aria_invalid: invalid,
             selectable: false,
             hit: .opaque,
-        ) as export part input: Skin<Paint, Typography>
+        ) as export part input: Skin<Paint, Typography> {
+            when invalid { aria_invalid: true }
+        }
         row(
             key: "number_increase",
             skin: NumberStepSkin,

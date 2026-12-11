@@ -13,7 +13,7 @@ export struct AssetItem {
     disabled: Bool = false
 }
 
-skin AssetTileSkin(drop_rejected: Bool = false) {
+skin AssetTileSkin(lifting: Bool = false, drop_rejected: Bool = false) {
     bg: $StudioTokens.surface.panel
     border: { width: 1px, color: $StudioTokens.border.default }
     radius: $StudioTokens.radius.sm
@@ -30,7 +30,7 @@ skin AssetTileSkin(drop_rejected: Bool = false) {
     when .active && !.disabled && !.drop_target {
         box_shadow: { inset: true, spread: 1px, color: $StudioTokens.border.strong }
     }
-    when .dragging {
+    when lifting {
         bg: $StudioTokens.accent.subtle
         border_color: $StudioTokens.accent.text
         border_style: .dashed
@@ -94,12 +94,13 @@ export component AssetTile(
     ...root: Props<Layout, Paint, A11y>,
 ) {
     event select(key: RowKey)
+    state lifting: Bool = false
 
     col &tile(
         w: 112dp,
         h: 74dp,
         overflow: .clip,
-        skin: AssetTileSkin(drop_rejected: drop_rejected),
+        skin: AssetTileSkin(lifting: lifting, drop_rejected: drop_rejected),
         ...root,
         key: "tile",
         item_key: asset_key,
@@ -114,6 +115,9 @@ export component AssetTile(
         drag_preview: drag_preview,
     ) as export part option: Skin<Paint> {
         on click => emit self::select(asset_key)
+        on drag_start => set lifting = true
+        on drag_end => set lifting = false
+        on drag_cancel => set lifting = false
         AssetTileBody(label: label, kind_label: kind_label, glyph: glyph) {
             export part preview = preview: Skin<Paint>
             export part caption = caption: Skin<Paint, Typography>
@@ -295,6 +299,7 @@ export component AssetGrid(
             gap: $StudioTokens.space.sm,
             align_y: .center,
             bg: $StudioTokens.surface.section,
+            border_bottom: { width: 1px, color: $StudioTokens.border.default },
         ) as export part header: Skin<Paint> {
             text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
                 as export part title: Skin<Paint, Typography>

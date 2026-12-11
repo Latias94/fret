@@ -97,7 +97,7 @@ export component Main() {
             }
         }
         button &before_tools(key: "before_tools", a11y_label: "Before tools")
-        tools_skin::ToolStrip(label: "Tools", tools: tools, orientation: orientation) {
+        tools_skin::ToolStrip(label: "Tools", tools: tools, vertical: orientation == "vertical") {
             on activate(item) => emit tool(item)
         }
         button &after(key: "after", a11y_label: "After tools")
@@ -828,10 +828,10 @@ fn studio_context_menu_respects_disabled_single_tab_stop_and_default_target_cont
 
 import "@fret_ui/studio/components/context_menu.fret" as skin
 
-import "@fret_ui/studio/themes/dark.fret"
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
 
 export component Main() {
-    col(gap: 8px) {
+    col(gap: 8px) @theme(apply: studio_dark) {
         button &before(key: "before", a11y_label: "Before")
         skin::ContextMenu(label: "Active Scene", items: [{ id: 1u64, label: "Save" }]) {
             fill target {

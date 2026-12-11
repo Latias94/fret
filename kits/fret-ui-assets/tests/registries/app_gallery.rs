@@ -92,7 +92,9 @@ export component Main() {
             assert_eq!(ui.tree.root_direction(), Direction::Rtl);
             let heading = only(
                 &ui,
-                Finder::Role(SemanticsRole::Heading).within(Finder::Label("Component gallery")),
+                Finder::Role(SemanticsRole::Heading)
+                    .and(Finder::Key("gallery_section_title"))
+                    .within(Finder::Label("Component gallery")),
             );
             assert!(
                 matches!(ui.tree.text_content(heading), Some(fret_core::text::TextContent::Plain(value)) if value.contains('\u{202e}') && value.contains('~')),
@@ -317,5 +319,6 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(200)).unwrap();
     assert_eq!(ui.tree.focused(), Some(trigger));
-    assert_eq!(ui.tree.surface_layers(root).count(), 0);
+    assert_eq!(ui.tree.surface_layers(root).count(), 0, "remaining layers: {:?}",
+        ui.tree.surface_layers(root).map(|layer| (layer.root, ui.tree.key(layer.root), ui.tree.pseudo_state(layer.root))).collect::<Vec<_>>());
 }

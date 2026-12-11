@@ -420,10 +420,7 @@ extern query: String
             .unwrap()
             .decoration
             .unwrap_or_else(|| {
-                panic!(
-                    "missing result decoration in {:?}",
-                    ui.tree.pseudo_state(row)
-                )
+                panic!("missing result decoration in {:?}", ui.tree.pseudo_state(row))
             })
             .shadows
             .into_iter()
@@ -582,8 +579,8 @@ DockTabBar(
 
     let first = labelled_role(&ui, "Scene overview", Some(SemanticsRole::Tab));
     let last = labelled_role(&ui, "Animation", Some(SemanticsRole::Tab));
-    let strip = part(&ui, "strip");
-    assert!(ui.tree.scroll_limit(strip)[0] > 0.0);
+    let viewport = part(&ui, "viewport");
+    assert!(ui.tree.scroll_limit(viewport)[0] > 0.0);
     assert!(ui.tree.set_focus_in(ui.root(), first));
     press(&mut ui, KeyCode::End);
     assert_eq!(ui.tree.focused(), Some(last));

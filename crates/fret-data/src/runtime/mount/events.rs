@@ -2153,7 +2153,15 @@ impl vm::VmInputs for Inputs<'_> {
                     {
                         return None;
                     }
-                    vm::Input::Ui(self.store.get(path)?)
+                    match self.store.get(path) {
+                        Some(value) => vm::Input::Ui(value),
+                        None if ty & fret_loader::NULLABLE_TYPE_BIT != 0
+                            && expected == TAINT_PUBLIC =>
+                        {
+                            vm::Input::Ui(&UiValue::Null)
+                        }
+                        None => return None,
+                    }
                 }
                 OP_LOAD_PARAM if frame.host_parameters.contains(&a) => {
                     vm::Input::Ui(frame.parameters.get(&a)?)

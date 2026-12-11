@@ -340,8 +340,13 @@ fn all_recipes_fit_each_viewing_distance_and_long_locale() {
                     assert_eq!(bounds, Rect::new(0.0, 0.0, size.0, size.1), "{context}");
                 }
                 if name == "Paused" {
-                    let panel = ui.tree.bounds(node(&ui, "game-pause-panel")).unwrap();
-                    assert_eq!(panel.width, 360.0 * scale, "{context}");
+                    let panel = node(&ui, "game-pause-panel");
+                    assert_eq!(
+                        ui.tree.bounds(panel).unwrap().width,
+                        360.0 * scale,
+                        "{context}"
+                    );
+                    assert_eq!(ui.tree.scroll_limit(panel)[1], 0.0, "{context}");
                 }
                 for id in ui.mounted().unwrap().live_nodes() {
                     if !ui.tree.eligibility(id).is_painted() {

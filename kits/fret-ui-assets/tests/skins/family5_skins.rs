@@ -223,11 +223,19 @@ const INDEPENDENT: &str = r#"@fret(1)
 struct SpecimenRow {
     id: RowKey
     label: String
-    content: String
+    content: String = ""
+    disabled: Bool
+}
+
+struct SpecimenChoice {
+    id: RowKey
+    label: String
     disabled: Bool
 }
 
 extern readonly rows: List<SpecimenRow>
+
+extern readonly choices: List<SpecimenChoice>
 
 extern enabled: Bool
 
@@ -315,8 +323,8 @@ export component ChoicesTest() {
             text &toggle_trigger("Toggle", key: "toggle_trigger", h: 26px) as part trigger
         }
         toggle_group &toggle_group(key: "toggle_group", value <=> toggles, allow_empty: false) {
-            for row in (rows) key (row.id) {
-                text &toggle_item(row.label, item_key: row.id, w: 85px, h: 26px) as part item
+            for row in (choices) key (row.id) {
+                text &toggle_item(row.label, item_key: row.id, disabled: row.disabled, w: 85px, h: 26px) as part item
             }
         }
         checkbox(value <=> checked) {
@@ -326,7 +334,7 @@ export component ChoicesTest() {
         }
         checkbox_group &checkbox_group(key: "checkbox_group", value <=> checks) {
             text &checkbox_group_all("Select all", key: "checkbox_group_all", h: 26px) as part trigger
-            for row in (rows) key (row.id) {
+            for row in (choices) key (row.id) {
                 text &checkbox_group_item(row.label, item_key: row.id, disabled: row.disabled, h: 26px) as part item
             }
         }
@@ -342,7 +350,7 @@ export component ChoicesTest() {
             orientation: .vertical,
             activation: "manual",
         ) {
-            for row in (rows) key (row.id) {
+            for row in (choices) key (row.id) {
                 frame &radio_option(item_key: row.id, disabled: row.disabled, a11y_label: row.label, h: 26px) as part item {
                     frame &radio_dot(key: "radio_dot", w: 12px, h: 12px, hit: .none) as part dot
                 }

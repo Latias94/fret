@@ -34,7 +34,7 @@ export component PinInput(
         on complete => emit self::complete(value)
         text(label, selectable: false)
         stack(w: 100%, h: 48dp, direction: .ltr, skin: FocusSkin)
-            @visual_from(&pin_editor, .focus_visible) {
+            @visual_from(&pin_editor, .focus_visible, .invalid) {
             row(gap: $AppTokens.space.xs, align_y: .center, a11y: .decorative, hit: .none) {
                 for index in [
                     0,
@@ -115,7 +115,10 @@ export component PinInput(
                             skin: AppControl,
                             selectable: false,
                             a11y: .decorative,
-                        ) as export part slot: Skin<Paint, Typography>
+                        ) as export part slot: Skin<Paint, Typography> {
+                            when .active { border_color: $AppTokens.border.focus }
+                            when error != "" { border_color: $AppTokens.status.danger }
+                        }
                     }
                 }
             }
@@ -125,7 +128,7 @@ export component PinInput(
                 opacity: 0.0,
                 autofocus: autofocus,
                 a11y_label: label,
-                aria_invalid: error != "",
+                a11y_invalid: error != "",
             ) as export part input: Skin<Paint>
         }
         if description != "" {

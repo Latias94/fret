@@ -220,6 +220,7 @@ export component Gallery() {
                         reset_ratio: 0.29,
                         min_first: 80.0,
                         min_second: 160.0,
+                        handle_hit_slop: 2.5px,
                         h: 8dp,
                         bg: $studio::StudioTokens.surface.panel,
                         label: "Resize inspector label column",

@@ -192,7 +192,16 @@ ScrollArea(visibility: "always", h: 120px) {
     let scrollbar = keyed(&ui, "scroll_area_track");
     let [thumb] = ui.tree.children(scrollbar).try_into().unwrap();
     let point = press(&mut ui, scrollbar);
-    assert_eq!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
+    assert_eq!(
+        ui.tree.state_attr(thumb, "data-active"),
+        Some("true"),
+        "track={:?}, thumb={:?}, hit={:?}, offset={:?}, limit={:?}",
+        ui.tree.visual_bounds(scrollbar),
+        ui.tree.visual_bounds(thumb),
+        ui.tree.hit_test(ui.root(), point),
+        ui.tree.scroll_offset(keyed(&ui, "scroll_area_viewport")),
+        ui.tree.scroll_limit(keyed(&ui, "scroll_area_viewport"))
+    );
     assert_eq!(style(&ui, thumb).background, token(&ui, "text.primary"));
     release(&mut ui, point);
     assert_ne!(ui.tree.state_attr(thumb, "data-active"), Some("true"));
@@ -515,7 +524,10 @@ state choices: List<RowKey> = [1u64]
             );
             let painted = style(&ui, node);
             let decoration = painted.decoration.unwrap();
-            assert_eq!(painted.border_color, edge, "{palette}/{node:?}");
+            assert_eq!(
+                painted.border_color, edge, "{palette}/{:?}: {:?}",
+                ui.tree.semantic_node(node).unwrap().label, ui.tree.pseudo_state(node)
+            );
             assert_eq!(decoration.ring_width, if hc { 2.0 } else { 3.0 });
             assert_eq!(
                 decoration.ring_offset,

@@ -80,15 +80,16 @@ component TooltipPopup(
     attached: Bool,
     warm_group: String,
 ) wraps headless::Tooltip {
-    col &host(
+    col(
         key: "tooltip",
         w: .fit,
-        delay: delay,
+        delay_ms: delay / 1ms,
         close_delay: close_delay,
         warm_group: warm_group,
         trigger_wrapper: attached,
-    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
-        TooltipTrigger &trigger(label: trigger_label, message: message, attached: attached)
+        side: "top",
+    ) {
+        TooltipTrigger(label: trigger_label, message: message, attached: attached)
             as export part trigger = trigger {
             fill trigger(tooltip_text: tooltip_text, relay: true) {
                 slot trigger(tooltip_text: tooltip_text)
@@ -101,10 +102,7 @@ component TooltipPopup(
             pad: $AppTokens.space.sm,
             hit: .none,
             selectable: false,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .top_start, collision: .flip_shift)
+        ) as export part content: Skin<Paint, Typography>
     }
 }
 
@@ -118,20 +116,18 @@ export component HoverCard(
     warm_group: String = "",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::HoverCard {
-    col &host(
+    col(
         key: "hover_card",
         w: .fit,
         ...root,
-        delay: delay,
+        delay_ms: delay / 1ms,
         close_delay: close_delay,
         warm_group: warm_group,
         placement_gap: 8,
         placement_margin: 4,
         trigger_wrapper: attached,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
-        row &trigger(
+    ) as export part root: Skin<Paint> {
+        row(
             key: "tooltip_trigger",
             w: .fit,
             skin: AppControl,
@@ -149,10 +145,7 @@ export component HoverCard(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             labelled_by: &hover_card_title,
             described_by: &hover_card_description,
-        )
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+        ) as export part content: Skin<Paint, Typography> {
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
                 when 100vh < 384dp { h: clamp(0dp, .fit, max(0px, 100vh - 64dp)) }
                 text &hover_card_title(

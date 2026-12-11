@@ -341,7 +341,9 @@ import { light } from "@fret_ui/app/themes/light.fret"
 import { DataTable } from "@fret_ui/app/components/data_table.fret"
 
 export component Main() {
-    DataTable(columns: [{ id: 1u64, label: "Name" }], viewport_height: 120)
+    col(w: 100vw, h: 100vh) {
+        DataTable(columns: [{ id: 1u64, label: "Name" }], viewport_height: 120)
+    }
 }
 "#,
         DataStore::new(),
@@ -411,6 +413,12 @@ export component Main() {
     assert!(table.table.select_row("row-00", false, false));
     let first_point = point(&ui, third);
     let last_point = [first_point[0] + 20.0, first_point[1] + 24.0];
+    assert_eq!(
+        ui.tree.hit_test(ui.root(), first_point),
+        Some(third),
+        "the marquee should start on the third row at {first_point:?} within {bounds:?}; row={:?}, painted={}, style={:?}",
+        ui.tree.visual_bounds(third), ui.tree.is_painted(third), ui.tree.style(third)
+    );
     let mut route = |ui: &mut FretTester, event| {
         ui.dispatch_with(event, |tree, event, response| {
             table.handle_input(tree, event, response);
