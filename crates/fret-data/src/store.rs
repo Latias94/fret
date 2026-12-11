@@ -3066,6 +3066,32 @@ impl DataStore {
 
     /// Stages a write before any live value changes. A direct whole-path write returns its
     /// canonical proposal for publication to the host.
+    pub(crate) fn stage_bundle_secret_write(
+        &self,
+        staged: &mut StagedWrites,
+        path: PathId,
+        value: UiValue,
+    ) -> Result<(), InspectionWriteError> {
+        use InspectionWriteError::ReadOnly;
+        let writable = self.slot(path).is_some_and(|slot| {
+            matches!(slot.origin, Host | Local)
+                && slot.computed.is_none()
+                && slot.secret.is_some()
+                && !slot
+                    .extern_refs
+                    .as_ref()
+                    .is_some_and(|(contract, _)| contract.read_only)
+        });
+        if !writable {
+            return Err(ReadOnly);
+        }
+        let value = self
+            .prepare_write_value(path, Cow::Owned(value))?
+            .into_owned();
+        staged.0.insert(path, value);
+        Ok(())
+    }
+
     pub(crate) fn stage_event_write<'a>(
         &self,
         staged: &'a mut StagedWrites,
@@ -5512,6 +5538,31 @@ impl DataStore {
 
     pub(crate) fn allocate_bundle_state(&mut self, token: MountToken, value: UiValue) -> PathId {
         self.allocate_bundle_sample_slot(token, Some(value))
+    }
+
+    pub(crate) fn allocate_bundle_secret_state(
+        &mut self,
+        token: MountToken,
+        value: UiValue,
+    ) -> PathId {
+        let (path, index) = self.state.interner.insert_anonymous();
+        self.init_path_slot(
+            path,
+            index,
+            PathState {
+                origin: Local,
+                initialized: true,
+                secret: Some(value),
+                ..Default::default()
+            },
+            UiValue::Null,
+        );
+        self.mounts
+            .get_mut(&token)
+            .expect("active event scope")
+            .owned_paths
+            .insert(path);
+        path
     }
 
     pub(crate) fn allocate_bundle_sample_slot(

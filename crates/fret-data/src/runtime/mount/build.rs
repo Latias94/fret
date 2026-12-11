@@ -625,7 +625,7 @@ impl Build<'_> {
             } else if let Some(default) = default {
                 if mode == 0 {
                     self.mount.instances[id].actuals.push((id, slot, default));
-                } else if default.taint == TAINT_PUBLIC {
+                } else {
                     self.mount.instances[id].channels.insert(
                         slot,
                         WriteChannel {
@@ -1117,7 +1117,14 @@ impl Build<'_> {
                         .filter(|(_, r)| {
                             matches!(
                                 r.tag,
-                                rom::NODE | rom::IF | rom::MATCH | rom::FOR | rom::SLOT
+                                rom::NODE
+                                    | rom::IF
+                                    | rom::MATCH
+                                    | rom::FOR
+                                    | rom::SLOT
+                                    | rom::LET
+                                    | rom::PROVIDE
+                                    | rom::CONSUME
                             )
                         })
                         .map(|(index, _)| index)
@@ -1127,7 +1134,7 @@ impl Build<'_> {
                         return Ok((!children.is_empty()).then_some(Step::Items {
                             remaining_rev: children,
                             site: caller_site,
-                            handle_provide: false,
+                            handle_provide: true,
                         }));
                     }
                 }
@@ -1831,7 +1838,7 @@ impl Build<'_> {
     }
 
     fn write_channel(&mut self, instance: usize, actual: Actual) -> Option<WriteChannel> {
-        if actual.flags & 3 < 2 || actual.value.taint != TAINT_PUBLIC {
+        if actual.flags & 3 < 2 {
             return None;
         }
         let (opcode, slot, fields) = self.actual_source(instance, actual.value)?;
@@ -1844,9 +1851,19 @@ impl Build<'_> {
                 .get(&slot)?
                 .clone(),
             OP_LOAD_EXTERN => {
-                let path = self.mount.writeback_channel(slot)?;
+                let external = self.mount.bus.externs.get(&slot)?;
+                if external.descriptor.flags & fret_loader::EXTERN_FLAG_READONLY != 0 {
+                    return None;
+                }
+                let path = external.path;
+                let expect_secret = actual.value.taint != TAINT_PUBLIC
+                    || external.descriptor.flags
+                        & (fret_loader::EXTERN_FLAG_IS_OUTER_SECRET
+                            | fret_loader::EXTERN_FLAG_CONTAINS_SECRET)
+                        != 0;
                 if !self.store.is_host_source(path)
-                    || self.store.privacy(path) != Some(crate::PathPrivacy::Public)
+                    || (self.store.privacy(path) == Some(crate::PathPrivacy::Secret))
+                        != expect_secret
                 {
                     return None;
                 }

@@ -146,6 +146,7 @@ struct Env {
     wrapped_root: Option<(u32, nodes::RootController)>,
     root_native_inputs: nodes::NativeInputs,
     node_properties: Option<nodes::NodeProperties>,
+    secret_sink_node: Option<&'static str>,
     native_events: nodes::NativeEvents,
     attached_component: Option<(u16, body::Axes)>,
 }

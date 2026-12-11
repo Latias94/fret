@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "source")]
+use fret_core::NodeId;
 use fret_core::{
-    NodeId, UiTree,
+    UiTree,
     behaviors::{FocusScope, NavNeighbors, NavTarget},
 };
 use fret_loader::{OP_LOAD_TOKEN, blake3_64};

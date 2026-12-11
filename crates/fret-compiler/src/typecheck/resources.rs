@@ -809,6 +809,8 @@ fn asset_size(path: &str, kind: u8, bytes: &[u8], max_dimension: u32) -> Option<
     } else if ext == "svg" && std::str::from_utf8(bytes).ok()?.contains("<svg") {
         // Vector resources have no predecoded texture. Rasterization is host-owned.
         return Some(0);
+    } else if ext == "cur" {
+        cur_extent(SafeBytes(bytes))?
     } else if matches!(ext, "webp" | "jpg" | "jpeg") {
         image_extent(bytes)?
     } else {
@@ -821,11 +823,28 @@ fn asset_size(path: &str, kind: u8, bytes: &[u8], max_dimension: u32) -> Option<
 }
 
 fn image_extent(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"RIFF") && bytes.get(8..16) == Some(b"WEBPVP8X") {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         let r = SafeBytes(bytes);
-        let w = r.u32_le(24)? & 0xff_ffff;
-        let h = r.u32_le(26)? >> 8;
-        return Some((w + 1, h + 1));
+        return match r.slice(12, 4)? {
+            b"VP8X" => Some(((r.u32_le(24)? & 0xff_ffff) + 1, (r.u32_le(26)? >> 8) + 1)),
+            b"VP8 " => {
+                if (r.u8_at(20)? & 1) != 0 || r.slice(23, 3)? != [0x9d, 0x01, 0x2a] {
+                    return None;
+                }
+                Some((
+                    u32::from(r.u16_le(26)? & 0x3fff),
+                    u32::from(r.u16_le(28)? & 0x3fff),
+                ))
+            }
+            b"VP8L" => {
+                if r.u8_at(20)? != 0x2f {
+                    return None;
+                }
+                let bits = r.u32_le(21)?;
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            _ => None,
+        };
     }
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return None;
@@ -848,6 +867,35 @@ fn image_extent(bytes: &[u8]) -> Option<(u32, u32)> {
         offset = offset.checked_add(length + 2)?;
     }
     None
+}
+
+fn cur_extent(raw: SafeBytes<'_>) -> Option<(u32, u32)> {
+    if raw.slice(0, 4)? != [0x00, 0x00, 0x02, 0x00] {
+        return None;
+    }
+    let count = usize::from(raw.u16_le(4)?);
+    if count == 0 {
+        return None;
+    }
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for i in 0..count {
+        let entry = 6usize.checked_add(i.checked_mul(16)?)?;
+        let w = match raw.u8_at(entry)? {
+            0 => 256,
+            n => u32::from(n),
+        };
+        let h = match raw.u8_at(entry + 1)? {
+            0 => 256,
+            n => u32::from(n),
+        };
+        let size = usize::try_from(raw.u32_le(entry + 8)?).ok()?;
+        let offset = usize::try_from(raw.u32_le(entry + 12)?).ok()?;
+        raw.slice(offset, size)?;
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+    }
+    Some((max_w, max_h))
 }
 
 fn big_u16(bytes: &[u8], offset: usize) -> Option<u16> {
