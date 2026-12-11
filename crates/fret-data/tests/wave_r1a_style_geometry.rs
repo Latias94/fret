@@ -470,7 +470,7 @@ export component App() {
             },
         )
         flow &line(w: 100px, h: 40px, dir: .row, wrap: false) {
-            frame &left(w: 80px, h: 20px)
+            frame &left(key: 42u64, w: 80px, h: 20px)
             frame &right(w: 80px, h: 20px)
         }
     }
@@ -557,6 +557,7 @@ export component App() {
         Some(&fret_render::ColorMatrix::saturate(0.25))
     );
     assert_eq!(tree.backdrop_saturation(decorated), 0.4);
+    assert_eq!(tree.key(mount.named_node("left").unwrap()), Some("42"));
     let left = tree.bounds(mount.named_node("left").unwrap()).unwrap();
     let right = tree.bounds(mount.named_node("right").unwrap()).unwrap();
     assert_eq!(left.y, right.y, "flow(wrap: false) must not wrap children");

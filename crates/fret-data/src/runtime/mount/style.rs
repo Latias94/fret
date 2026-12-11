@@ -2507,9 +2507,22 @@ impl<'a> Projection<'a> {
         }
         match name {
             "key" if node.parent.is_some() => {
+                let mut num_buf = [0u8; 32];
                 let key = value
                     .as_text()
-                    .and_then(|text| text.resolve(tree, bundle.text_bytes()));
+                    .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                    .or_else(|| {
+                        use std::io::Write as _;
+                        let mut cursor = std::io::Cursor::new(&mut num_buf[..]);
+                        if let Some(u) = value.as_u64() {
+                            write!(&mut cursor, "{u}").ok()?;
+                        } else {
+                            let i = value.as_i64()?;
+                            write!(&mut cursor, "{i}").ok()?;
+                        }
+                        let len = cursor.position() as usize;
+                        std::str::from_utf8(&num_buf[..len]).ok()
+                    });
                 if tree.tree().key(node.node) != key {
                     self.key = Some(key.map(Into::into));
                 }
