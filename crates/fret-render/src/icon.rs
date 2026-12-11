@@ -356,6 +356,59 @@ impl Icon {
         })
     }
 
+    /// Decodes a monochrome SVG icon document containing one or more `<path>` elements.
+    ///
+    /// Supports `viewBox`, `fill`, `fill-rule`, `stroke`, `stroke-width`, `stroke-linecap`,
+    /// and `stroke-linejoin` on `<svg>` and `<path>`, with per-path attributes overriding
+    /// `<svg>` defaults. Returns `None` if the input is malformed, exceeds safety limits,
+    /// or has no drawable `<path d="...">` geometry.
+    #[must_use]
+    pub fn from_svg_bytes(bytes: &[u8]) -> Option<Self> {
+        const MAX_SVG_BYTES: usize = 256 * 1024;
+        const MAX_PATHS: usize = 256;
+        if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let svg_start = text.find("<svg")?;
+        let svg_rest = text.get(svg_start + 4..)?;
+        let svg_end = svg_rest.find('>')?;
+        let svg_attrs = svg_rest.get(..svg_end)?;
+        let view_box = svg_attr(svg_attrs, "viewBox")
+            .and_then(parse_svg_view_box)
+            .unwrap_or(Self::DEFAULT_VIEW_BOX);
+        let root_style = SvgPaintAttrs::parse(svg_attrs, SvgPaintAttrs::default());
+
+        let mut paths = Vec::new();
+        let mut cursor = svg_rest.get(svg_end + 1..)?;
+        while let Some(pos) = cursor.find("<path") {
+            let after = cursor.get(pos + 5..)?;
+            let next = after.as_bytes().first().copied()?;
+            if !next.is_ascii_whitespace() && next != b'>' && next != b'/' {
+                cursor = after;
+                continue;
+            }
+            let close = after.find('>')?;
+            let attrs = after.get(..close)?;
+            cursor = after.get(close + 1..)?;
+            let Some(data) = svg_attr(attrs, "d").filter(|d| !d.trim().is_empty()) else {
+                continue;
+            };
+            if paths.len() >= MAX_PATHS {
+                return None;
+            }
+            let paint = SvgPaintAttrs::parse(attrs, root_style);
+            let Some(path) = paint.to_icon_path(data.trim()) else {
+                continue;
+            };
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        Some(Self::new(paths).with_view_box(view_box))
+    }
+
     /// Returns the cache identity of the current mask geometry.
     pub fn id(&self) -> IconId {
         self.data.id
@@ -369,6 +422,149 @@ impl Icon {
     pub(crate) fn fingerprint(&self) -> u64 {
         self.data.fingerprint
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SvgPaintAttrs<'a> {
+    fill: Option<&'a str>,
+    fill_rule: Option<&'a str>,
+    stroke: Option<&'a str>,
+    stroke_width: Option<f32>,
+    line_cap: Option<StrokeLineCap>,
+    line_join: Option<StrokeLineJoin>,
+}
+
+impl<'a> SvgPaintAttrs<'a> {
+    fn parse(attrs: &'a str, base: Self) -> Self {
+        let fill = svg_attr(attrs, "fill").or(base.fill);
+        let fill_rule = svg_attr(attrs, "fill-rule").or(base.fill_rule);
+        let stroke = svg_attr(attrs, "stroke").or(base.stroke);
+        let stroke_width = svg_attr(attrs, "stroke-width")
+            .and_then(|value| value.trim().strip_suffix("px").unwrap_or(value.trim()).parse::<f32>().ok())
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .or(base.stroke_width);
+        let line_cap = svg_attr(attrs, "stroke-linecap")
+            .and_then(|value| match value.trim() {
+                "butt" => Some(StrokeLineCap::Butt),
+                "round" => Some(StrokeLineCap::Round),
+                "square" => Some(StrokeLineCap::Square),
+                _ => None,
+            })
+            .or(base.line_cap);
+        let line_join = svg_attr(attrs, "stroke-linejoin")
+            .and_then(|value| match value.trim() {
+                "miter" => Some(StrokeLineJoin::Miter),
+                "round" => Some(StrokeLineJoin::Round),
+                "bevel" => Some(StrokeLineJoin::Bevel),
+                _ => None,
+            })
+            .or(base.line_join);
+        Self {
+            fill,
+            fill_rule,
+            stroke,
+            stroke_width,
+            line_cap,
+            line_join,
+        }
+    }
+
+    fn to_icon_path(self, data: &str) -> Option<IconPath> {
+        let has_stroke = self
+            .stroke
+            .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
+        if has_stroke {
+            let width = self.stroke_width.unwrap_or(1.0);
+            if width > 0.0 {
+                return Some(
+                    IconPath::new(data.to_owned(), IconStyle::Stroke { width }).with_stroke_style(
+                        self.line_cap.unwrap_or_default(),
+                        self.line_join.unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        if self
+            .fill
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+        {
+            return None;
+        }
+        let style = if self
+            .fill_rule
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("evenodd"))
+        {
+            IconStyle::EvenOddFill
+        } else {
+            IconStyle::Fill
+        };
+        Some(IconPath::new(data.to_owned(), style))
+    }
+}
+
+fn svg_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &bytes[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = *bytes.get(i)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = attrs.get(val_start..i)?;
+        i += 1;
+        if key == name_bytes {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_svg_view_box(value: &str) -> Option<Rect> {
+    let mut nums = value
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<f32>().ok());
+    let x = nums.next()??;
+    let y = nums.next()??;
+    let w = nums.next()??;
+    let h = nums.next()??;
+    if nums.next().is_some() || w <= 0.0 || h <= 0.0 || !(x + w).is_finite() || !(y + h).is_finite()
+    {
+        return None;
+    }
+    Some(Rect::new(x, y, w, h))
 }
 
 impl PartialEq for Icon {

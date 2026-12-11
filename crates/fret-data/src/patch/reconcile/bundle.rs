@@ -763,6 +763,15 @@ pub(super) fn with_options<T>(
         .iter()
         .map(|(id, fields)| (*id, fields.as_slice()))
         .collect();
+    let icons = if options.icons.is_empty() {
+        program
+            .source
+            .compilation
+            .as_ref()
+            .map_or(&[][..], |compiled| compiled.icons.as_ref())
+    } else {
+        options.icons
+    };
     run(
         store,
         BundleMountOptions {
@@ -771,6 +780,7 @@ pub(super) fn with_options<T>(
             schema_names: &names("tokens"),
             tags: program.custom_tags(),
             record_fields: &record_fields,
+            icons,
             sandbox: program
                 .sandbox
                 .as_ref()

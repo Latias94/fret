@@ -1347,6 +1347,7 @@ impl AnimationPlayer {
                 timeline.samples(&mut compose);
             } else if let AnimationRegistration::Entrance(entrance) = &slot.registration
                 && entrance.pending_origin.is_some()
+                && !entrance.resume
                 && matches!(
                     entrance.animation.fill,
                     AnimationFill::Backwards | AnimationFill::Both

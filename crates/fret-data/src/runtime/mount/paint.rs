@@ -16,11 +16,12 @@ use super::{BundleError, FretBundle, tree_error, vm};
 #[derive(Default)]
 pub(super) struct InlineIcon {
     pub(super) path: Option<InlinePath>,
+    pub(super) asset: Option<Icon>,
     pub(super) view_box: Option<Rect>,
     pub(super) stroke_width: Option<f32>,
-    pub(super) even_odd: bool,
-    pub(super) cap: StrokeLineCap,
-    pub(super) join: StrokeLineJoin,
+    pub(super) even_odd: Option<bool>,
+    pub(super) cap: Option<StrokeLineCap>,
+    pub(super) join: Option<StrokeLineJoin>,
 }
 
 pub(super) enum InlinePath {
@@ -29,6 +30,10 @@ pub(super) enum InlinePath {
 }
 
 impl InlineIcon {
+    pub(super) fn has_icon(&self) -> bool {
+        self.path.is_some() || self.asset.is_some()
+    }
+
     pub(super) fn read_path(&mut self, path: Option<&str>, current: Option<&NodeKind>) {
         self.path = path.filter(|path| !path.is_empty()).map(|path| {
             if Self::current(current).is_some_and(|(_, previous)| previous.data == path) {
@@ -51,15 +56,51 @@ impl InlineIcon {
 
     pub(super) fn publish(self, tree: &mut UiTree, id: NodeId) -> Result<(), BundleError> {
         let Some(path) = self.path else {
-            return Ok(());
+            let Some(mut icon) = self.asset else {
+                return Ok(());
+            };
+            if let Some(view_box) = self.view_box {
+                let _ = icon.set_view_box(view_box);
+            }
+            if let Some(width) = self
+                .stroke_width
+                .filter(|width| width.is_finite() && *width >= 0.0)
+            {
+                let _ = icon.set_stroke_width(width);
+            }
+            if let Some(even_odd) = self.even_odd {
+                let _ = icon.set_even_odd_fill(even_odd);
+            }
+            if let Some(cap) = self.cap {
+                let _ = icon.set_stroke_line_cap(cap);
+            }
+            if let Some(join) = self.join {
+                let _ = icon.set_stroke_line_join(join);
+            }
+            if let Some(NodeKind::Icon(existing)) = tree.kind(id)
+                && (existing == &icon
+                    || (existing.view_box() == icon.view_box()
+                        && existing.paths() == icon.paths()))
+            {
+                return Ok(());
+            }
+            return tree
+                .node_mut(id)
+                .map_err(tree_error)?
+                .set_kind(NodeKind::Icon(icon))
+                .map_err(tree_error);
         };
         let stroke = self
             .stroke_width
             .filter(|width| width.is_finite() && *width > 0.0);
         let (style, cap, join) = if let Some(width) = stroke {
-            (IconStyle::Stroke { width }, self.cap, self.join)
+            (
+                IconStyle::Stroke { width },
+                self.cap.unwrap_or_default(),
+                self.join.unwrap_or_default(),
+            )
         } else {
-            let style = if self.even_odd {
+            let style = if self.even_odd.unwrap_or(false) {
                 IconStyle::EvenOddFill
             } else {
                 IconStyle::Fill

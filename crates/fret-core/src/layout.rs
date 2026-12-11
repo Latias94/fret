@@ -1663,17 +1663,6 @@ impl LayoutState {
         pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> = self.nodes.get(id)?.parent;
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
         pub(crate) fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
-        pub(crate) fn set_root_direction(&mut self, direction: Direction) -> () = {
-            let previous = self.root_direction;
-            self.root_direction = direction;
-            if previous != direction {
-                for (_, entry) in self.nodes.iter_mut() {
-                    if entry.direction == Some(previous) {
-                        entry.direction = None;
-                    }
-                }
-            }
-        };
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
             if flags.contains(DirtyFlags::LAYOUT) && !self.is_exiting(id) {
                 let pending = self.pending.entry(id).or_default();
@@ -2323,6 +2312,30 @@ fn publish_clean_bounds(tree: &mut UiTree) {
 }
 
 impl UiTree {
+    pub(crate) fn sync_root_direction(&mut self, direction: Direction) {
+        self.layout.root_direction = direction;
+        let mut stack = std::mem::take(&mut self.layout.stack);
+        stack.extend(
+            self.layout
+                .root_ids()
+                .filter(|&id| self.styles.layout[id].direction == LayoutDirection::Inherit),
+        );
+        while let Some(id) = stack.pop() {
+            if self.layout.is_exiting(id) {
+                continue;
+            }
+            if let Some(entry) = self.layout.nodes.get_mut(id) {
+                entry.direction = None;
+            }
+            for &child in self.children(id) {
+                if self.styles.layout[child].direction == LayoutDirection::Inherit {
+                    stack.push(child);
+                }
+            }
+        }
+        self.layout.stack = stack;
+    }
+
     pub(crate) fn invalidate_authored_direction(&mut self, root: NodeId) {
         let authored = self.styles.layout[root].direction;
         let Some(node) = self.layout.nodes.get_mut(root) else {

@@ -1186,6 +1186,11 @@ impl MountedBundle {
                 .iter()
                 .map(|(&digest, &texture)| (digest, texture))
                 .collect::<Vec<_>>(),
+            icons: &self
+                .icons
+                .iter()
+                .map(|(&digest, icon)| (digest, icon.clone()))
+                .collect::<Vec<_>>(),
             materials: &self
                 .bus
                 .material_bindings

@@ -40,6 +40,7 @@ pub(crate) struct Artifacts {
     pub(crate) node_sources: Vec<crate::NodeSource>,
     pub(crate) row_templates: Vec<crate::RowTemplateEntry>,
     pub(crate) internal_row_entries: Vec<String>,
+    pub(crate) icon_assets: Vec<([u8; 16], Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -210,6 +211,13 @@ pub(crate) fn encode(
         export_parts: checked.structure.export_parts,
         exported_tokens: checked.tokens.exported,
     });
+    let icon_assets: Vec<_> = checked
+        .resources
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == 1)
+        .map(|asset| (asset.digest, asset.bytes.clone()))
+        .collect();
     let fretpak = if role == BundleRole::Mod && *pack_mod {
         Some(container::archive(
             &fretb,
@@ -241,6 +249,7 @@ pub(crate) fn encode(
         node_sources,
         row_templates,
         internal_row_entries,
+        icon_assets,
     })
 }
 

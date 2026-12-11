@@ -907,6 +907,15 @@ impl UiTree {
         /// Returns the authored layout direction before inheritance.
         pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
             self.links.contains_key(id).then(|| self.styles.layout[id].direction);
+        /// Returns the node's raw `display` field (excluding `set_control_hidden` masking)
+        /// without cloning its full style snapshot.
+        pub fn layout_display(&self, id: NodeId) -> Option<Display> =
+            self.links.contains_key(id).then(|| {
+                self.control_display
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.styles.flags[id].display)
+            });
         /// Borrows the key stored on this node, if a key was assigned.
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
@@ -1573,7 +1582,7 @@ impl UiTree {
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
         if update(&mut self.root_direction, direction) {
-            self.layout.set_root_direction(direction);
+            self.sync_root_direction(direction);
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles.layout[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))

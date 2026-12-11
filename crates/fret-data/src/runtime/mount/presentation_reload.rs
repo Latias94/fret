@@ -507,6 +507,7 @@ impl MountedBundle {
             input_roles,
             presentation_seat,
             textures,
+            icons,
             materials,
             virtual_adapters,
             profile,
@@ -523,6 +524,10 @@ impl MountedBundle {
             && textures
                 .iter()
                 .all(|(digest, texture)| self.textures.get(digest) == Some(texture))
+            && self.icons.len() == icons.len()
+            && icons
+                .iter()
+                .all(|(digest, icon)| self.icons.get(digest) == Some(icon))
             && self.bus.material_bindings.is_empty()
             && materials.is_empty()
             && self.virtual_revisions.keys().all(|adapter| {

@@ -100,6 +100,8 @@ pub struct BundleMountOptions<'a> {
     pub presentation_seat: fret_core::SeatId,
     /// Host-resolved textures, keyed by verified asset digest.
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
+    /// Decoded vector icons, keyed by verified `AssetRef<Icon>` digest.
+    pub icons: &'a [([u8; 16], fret_render::Icon)],
     /// Host material bindings matched against the App's reflected layouts by name.
     pub materials: &'a [BundleMaterialBinding],
     /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
@@ -921,6 +923,7 @@ pub struct MountedBundle {
     portal_bindings: BTreeMap<NodeId, portal_binding::PortalBinding>,
     queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
+    icons: BTreeMap<[u8; 16], fret_render::Icon>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
     motion_generation: u64,
@@ -1287,6 +1290,11 @@ impl FretBundle {
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
             textures: options.textures.iter().copied().collect(),
+            icons: options
+                .icons
+                .iter()
+                .map(|(digest, icon)| (*digest, icon.clone()))
+                .collect(),
             mods: Vec::new(),
             motion_generation: 0,
             choreography: Vec::new(),

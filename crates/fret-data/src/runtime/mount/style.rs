@@ -1039,7 +1039,7 @@ impl MountedBundle {
                 self.computed_styles.remove(&id);
             } else {
                 let authored_display = style.display_mode;
-                let current_display = tree.style(id).map(|current| current.display);
+                let current_display = tree.layout_display(id);
                 computed.publish(
                     style,
                     density,
@@ -2249,7 +2249,7 @@ impl MediaProjection {
         use slotmap::Key as _;
 
         let mut mask = 0u8;
-        if inline_icon.path.is_some() {
+        if inline_icon.has_icon() {
             inline_icon.publish(tree, id)?;
             mask |= MEDIA_INLINE_ICON;
         } else if let Some(sprite) = sprite {
@@ -3288,8 +3288,20 @@ impl<'a> Projection<'a> {
                 if matches!(node.tag.as_str(), "image" | "icon") {
                     if let Some(texture) = texture {
                         self.sprite.get_or_insert_default().texture = texture;
+                        self.inline_icon.asset = None;
+                    } else if node.tag == "icon"
+                        && name == "icon"
+                        && let Some(icon) = asset
+                            .and_then(|asset| input.mount.icons.get(&asset.digest))
+                            .cloned()
+                    {
+                        self.inline_icon.asset = Some(icon);
+                        self.sprite = None;
                     } else {
                         self.sprite = None;
+                        if name == "icon" {
+                            self.inline_icon.asset = None;
+                        }
                     }
                 }
             }
@@ -3322,7 +3334,7 @@ impl<'a> Projection<'a> {
                 self.inline_icon.stroke_width = self.pixels(value)
             }
             "fill_rule" if node.tag == "icon" => {
-                self.inline_icon.even_odd = variant(value, "evenodd")
+                self.inline_icon.even_odd = Some(variant(value, "evenodd"))
             }
             "stroke_linecap" if node.tag == "icon" => {
                 use fret_render::StrokeLineCap as Cap;
@@ -3333,8 +3345,7 @@ impl<'a> Projection<'a> {
                         ("round", Cap::Round),
                         ("square", Cap::Square),
                     ],
-                )
-                .unwrap_or_default();
+                );
             }
             "stroke_linejoin" if node.tag == "icon" => {
                 use fret_render::StrokeLineJoin as Join;
@@ -3345,8 +3356,7 @@ impl<'a> Projection<'a> {
                         ("round", Join::Round),
                         ("bevel", Join::Bevel),
                     ],
-                )
-                .unwrap_or_default();
+                );
             }
             "fit" => {
                 use fret_render::TextureFit as Fit;
@@ -4051,7 +4061,7 @@ impl<'a> Projection<'a> {
                 .map_err(tree_error)?;
         }
         let authored_display = self.style.display_mode;
-        let current_display = tree.style(node).map(|current| current.display);
+        let current_display = tree.layout_display(node);
         let mut target = tree.node_mut(node).map_err(tree_error)?;
         let host_slot_style = if retained.host_slot.is_some() {
             let resolved = self.computed.resolve_style(self.style, self.density);
@@ -4539,7 +4549,6 @@ impl ComputedLengths {
                 && current_display == Some(fret_core::layout::Display::None)
             {
                 style.display = fret_core::layout::Display::None;
-                style.display_mode = DisplayMode::None;
             }
             return node.set_style(style).map_err(tree_error);
         }

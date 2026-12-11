@@ -110,6 +110,8 @@ pub struct CompileOutput {
     pub internal_row_entries: Vec<String>,
     /// Usage inside the selected package, suitable for manifest linting.
     pub usage: ManifestUsageReport,
+    /// Verified SVG icon payloads (`kind == 1`), keyed by their 16-byte BLAKE3 digest.
+    pub icon_assets: Vec<([u8; 16], Vec<u8>)>,
 }
 
 /// A lexically resolved `row_template` reference from an authored module to a ROM entry name.
@@ -240,6 +242,7 @@ pub fn compile_package(
                 output.node_sources = artifacts.node_sources;
                 output.row_templates = artifacts.row_templates;
                 output.internal_row_entries = artifacts.internal_row_entries;
+                output.icon_assets = artifacts.icon_assets;
             }
         }
         Err(error) => output.diagnostics.push(CompilerDiagnostic::error(
