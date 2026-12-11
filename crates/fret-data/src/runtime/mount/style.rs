@@ -514,14 +514,75 @@ pub(super) fn owned(
     owned_dag(bundle, binding.dag, inputs, tree)
 }
 
+type SkinCall = (u32, smallvec::SmallVec<[(usize, UiValue); 8]>);
+
+fn collect_skins(
+    value: vm::ValueRef<'_>,
+    input: &Inputs<'_>,
+    tree: &mut vm::Scratch<'_>,
+    out: &mut smallvec::SmallVec<[SkinCall; 4]>,
+) -> Result<(), BundleError> {
+    if value.is_null().ok() == Some(true) {
+        return Ok(());
+    }
+    let ty = value.ty() & !NULLABLE_TYPE_BIT;
+    if input.image.bundle.nominal_kind(ty) == Some(NominalTypeKind::Tuple) {
+        for i in 0..value.len().ok_or(rom::INVALID)? {
+            collect_skins(value.field(i).ok_or(rom::INVALID)?, input, tree, out)?;
+        }
+        return Ok(());
+    }
+    let index = |value: vm::ValueRef<'_>| -> Option<u32> {
+        (value.ty() & !NULLABLE_TYPE_BIT == TY_U64_ID)
+            .then(|| u32::try_from(value.as_u64()?).ok())?
+    };
+    if ty == TY_U64_ID {
+        out.push((index(value).ok_or(rom::INVALID)?, smallvec::SmallVec::new()));
+        return Ok(());
+    }
+    if input.image.bundle.nominal_kind(ty) != Some(NominalTypeKind::Struct) {
+        return Err(rom::INVALID.into());
+    }
+    let count = value
+        .len()
+        .filter(|&count| (3..=129).contains(&count) && count % 2 == 1)
+        .ok_or(rom::INVALID)?;
+    let id = value.field(0).and_then(index).ok_or(rom::INVALID)?;
+    let skin = input.image.rom.skins.get(&id).ok_or(rom::INVALID)?;
+    let mut params = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
+    for i in (1..count).step_by(2) {
+        let slot = value.field(i).and_then(index).ok_or(rom::INVALID)? as usize;
+        let parameter = skin.parameters.get(slot).ok_or(rom::INVALID)?;
+        let argument = value.field(i + 1).ok_or(rom::INVALID)?;
+        let expected = parameter.ty;
+        let actual = argument.ty();
+        if (actual != expected
+            && !(expected & NULLABLE_TYPE_BIT != 0
+                && (actual == TY_NULL_LITERAL || actual == expected & !NULLABLE_TYPE_BIT)))
+            || params.last().is_some_and(|&(previous, _)| previous >= slot)
+        {
+            return Err(rom::INVALID.into());
+        }
+        let argument = argument
+            .to_owned_value(tree, false)
+            .map_err(|_| rom::INVALID)?;
+        params.push((slot, argument));
+    }
+    out.push((id, params));
+    Ok(())
+}
+
 pub(super) fn owned_dag(
     bundle: &FretBundle,
     dag: u32,
     inputs: &Inputs<'_>,
     tree: &mut UiTree,
 ) -> Option<UiValue> {
-    let result = vm::evaluate(bundle, dag, inputs, tree).ok()?;
-    result.value().to_owned_value(tree, true).ok()
+    vm::evaluate_with(bundle, dag, inputs, tree, |result, tree| {
+        result.value().to_owned_value(tree, true).ok()
+    })
+    .ok()
+    .flatten()
 }
 
 pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
@@ -670,9 +731,11 @@ fn gates_pass_in(
     gates.iter().all(|gate| {
         inputs.instance = Some(gate.instance);
         !container_condition(inputs.image.bundle, gate.dag)
-            && vm::evaluate_in(inputs.image.bundle, gate.dag, &inputs, tree)
-                .ok()
-                .and_then(|result| result.value().as_bool())
+            && vm::evaluate_in_with(inputs.image.bundle, gate.dag, &inputs, tree, |result, _| {
+                result.value().as_bool()
+            })
+            .ok()
+            .flatten()
                 == Some(gate.sense)
     })
 }
@@ -1195,18 +1258,23 @@ impl MountedBundle {
                 node.theme_parent,
                 Some(tree),
             );
-            if let Ok(result) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) {
-                let value = result.value();
-                themes.clear();
-                if let Some(name) = value.as_u64() {
-                    themes.push(name);
-                }
-                if let Some(n) = value.len() {
-                    if n > 254 {
-                        return Err(QUOTA.into());
+            if let Ok(result) =
+                vm::evaluate_with(&self.bundle, prop.binding.dag, &input, tree, |result, _| {
+                    let value = result.value();
+                    let mut next = smallvec::SmallVec::<[u64; 4]>::new();
+                    if let Some(name) = value.as_u64() {
+                        next.push(name);
                     }
-                    themes.extend((0..n).filter_map(|i| value.field(i)?.as_u64()));
-                }
+                    if let Some(n) = value.len() {
+                        if n > 254 {
+                            return Err(QUOTA.into());
+                        }
+                        next.extend((0..n).filter_map(|i| value.field(i)?.as_u64()));
+                    }
+                    Ok::<_, BundleError>(next)
+                })
+            {
+                themes = result?;
             }
         }
         if themes == node.themes {
@@ -1337,14 +1405,22 @@ impl MountedBundle {
                     continue;
                 }
                 scope.instance = Some(prop.instance);
-                if let Ok(result) = vm::evaluate_in(bundle, prop.binding.dag, &scope, tree) {
+                if let Ok(collected) =
+                    vm::evaluate_in_with(bundle, prop.binding.dag, &scope, tree, |result, tree| {
+                        let mut skins = smallvec::SmallVec::<[SkinCall; 4]>::new();
+                        collect_skins(result.value(), &scope, tree, &mut skins)?;
+                        Ok::<_, BundleError>(skins)
+                    })
+                {
                     projection.capture_guards(&node.gates, &prop.guards);
                     if projection.captures_values() {
                         projection
                             .property_reads
                             .push((scope.instance, prop.binding.dag));
                     }
-                    projection.skin_value(result.value(), &scope, node, tree)?;
+                    for (id, params) in collected? {
+                        projection.skin(id, &params, &scope, node, tree, 0)?;
+                    }
                 }
             }
         }
@@ -1779,27 +1855,56 @@ impl<'a> Projection<'a> {
         let text_binding = matches!(name, "text" | "rich" | "rich_text" | "content" | "value")
             && !node.secret
             && tree.tree().text_content(node.node).is_some();
-        let Ok(result) = vm::evaluate_in(bundle, binding.dag, input, tree) else {
-            self.sample_property(name, binding, input, node, None);
-            if text_binding && let Some(staged) = &mut self.staged_text {
-                *staged = Some(smol_str::SmolStr::default());
-            } else if !self.inspect_only
-                && text_binding
-                && tree
-                    .tree()
-                    .text_content(node.node)
-                    .is_some_and(|text| !text.as_str().is_empty())
-            {
-                tree.live()
-                    .ok_or(rom::INVALID)?
-                    .node_mut(node.node)
-                    .map_err(tree_error)?
-                    .set_text("")
-                    .map_err(tree_error)?;
+        let evaluated = vm::evaluate_in_with(bundle, binding.dag, input, tree, |result, tree| {
+            self.apply_bound_value(
+                bundle,
+                binding,
+                name,
+                text_binding,
+                input,
+                node,
+                result.value(),
+                tree,
+            )
+        });
+        match evaluated {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                self.sample_property(name, binding, input, node, None);
+                if text_binding && let Some(staged) = &mut self.staged_text {
+                    *staged = Some(smol_str::SmolStr::default());
+                } else if !self.inspect_only
+                    && text_binding
+                    && tree
+                        .tree()
+                        .text_content(node.node)
+                        .is_some_and(|text| !text.as_str().is_empty())
+                {
+                    tree.live()
+                        .ok_or(rom::INVALID)?
+                        .node_mut(node.node)
+                        .map_err(tree_error)?
+                        .set_text("")
+                        .map_err(tree_error)?;
+                }
+                Ok(())
             }
-            return Ok(());
-        };
-        let value = result.value();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn apply_bound_value(
+        &mut self,
+        bundle: &FretBundle,
+        binding: Binding,
+        name: &str,
+        text_binding: bool,
+        input: &Inputs<'_>,
+        node: &Retained,
+        value: vm::ValueRef<'_>,
+        tree: &mut vm::Scratch<'_>,
+    ) -> Result<(), BundleError> {
         if self.captures_values() && !name.starts_with('@') {
             let previous = self.control_properties.as_ref().and_then(|properties| {
                 properties
@@ -2231,75 +2336,6 @@ impl<'a> Projection<'a> {
         }
     }
 
-    fn skin_value(
-        &mut self,
-        value: vm::ValueRef<'_>,
-        input: &Inputs<'_>,
-        node: &Retained,
-        tree: &mut vm::Scratch<'_>,
-    ) -> Result<(), BundleError> {
-        if value.is_null().ok() == Some(true) {
-            return Ok(());
-        }
-        let ty = value.ty() & !NULLABLE_TYPE_BIT;
-        if input.image.bundle.nominal_kind(ty) == Some(NominalTypeKind::Tuple) {
-            for i in 0..value.len().ok_or(rom::INVALID)? {
-                self.skin_value(value.field(i).ok_or(rom::INVALID)?, input, node, tree)?;
-            }
-            return Ok(());
-        }
-        self.skin_choice(value, input, node, tree)
-    }
-
-    fn skin_choice(
-        &mut self,
-        value: vm::ValueRef<'_>,
-        input: &Inputs<'_>,
-        node: &Retained,
-        tree: &mut vm::Scratch<'_>,
-    ) -> Result<(), BundleError> {
-        if value.is_null().ok() == Some(true) {
-            return Ok(());
-        }
-        let ty = value.ty() & !NULLABLE_TYPE_BIT;
-        let index = |value: vm::ValueRef<'_>| -> Option<u32> {
-            (value.ty() & !NULLABLE_TYPE_BIT == TY_U64_ID)
-                .then(|| u32::try_from(value.as_u64()?).ok())?
-        };
-        if ty == TY_U64_ID {
-            return self.skin(index(value).ok_or(rom::INVALID)?, &[], input, node, tree, 0);
-        }
-        if input.image.bundle.nominal_kind(ty) != Some(NominalTypeKind::Struct) {
-            return Err(rom::INVALID.into());
-        }
-        let count = value
-            .len()
-            .filter(|&count| (3..=129).contains(&count) && count % 2 == 1)
-            .ok_or(rom::INVALID)?;
-        let id = value.field(0).and_then(index).ok_or(rom::INVALID)?;
-        let skin = input.image.rom.skins.get(&id).ok_or(rom::INVALID)?;
-        let mut params = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
-        for i in (1..count).step_by(2) {
-            let slot = value.field(i).and_then(index).ok_or(rom::INVALID)? as usize;
-            let parameter = skin.parameters.get(slot).ok_or(rom::INVALID)?;
-            let argument = value.field(i + 1).ok_or(rom::INVALID)?;
-            let expected = parameter.ty;
-            let actual = argument.ty();
-            if (actual != expected
-                && !(expected & NULLABLE_TYPE_BIT != 0
-                    && (actual == TY_NULL_LITERAL || actual == expected & !NULLABLE_TYPE_BIT)))
-                || params.last().is_some_and(|&(previous, _)| previous >= slot)
-            {
-                return Err(rom::INVALID.into());
-            }
-            let argument = argument
-                .to_owned_value(tree, false)
-                .map_err(|_| rom::INVALID)?;
-            params.push((slot, argument));
-        }
-        self.skin(id, &params, input, node, tree, 0)
-    }
-
     fn skin(
         &mut self,
         id: u32,
@@ -2337,9 +2373,11 @@ impl<'a> Projection<'a> {
             {
                 let mut defaults = *input;
                 defaults.skin_params = Some(&params);
-                vm::evaluate_in(bundle, default.dag, &defaults, tree)
-                    .ok()
-                    .and_then(|v| v.value().to_owned_value(tree, false).ok())
+                vm::evaluate_in_with(bundle, default.dag, &defaults, tree, |v, tree| {
+                    v.value().to_owned_value(tree, false).ok()
+                })
+                .ok()
+                .flatten()
             } else {
                 None
             };
@@ -2424,9 +2462,11 @@ impl<'a> Projection<'a> {
                         Some(None) => false,
                         Some(Some(false)) => true,
                         _ => {
-                            vm::evaluate_in(bundle, dag, input, tree)
-                                .ok()
-                                .and_then(|r| r.value().as_bool())
+                            vm::evaluate_in_with(bundle, dag, input, tree, |r, _| {
+                                r.value().as_bool()
+                            })
+                            .ok()
+                            .flatten()
                                 == Some(true)
                         }
                     };
@@ -2450,9 +2490,15 @@ impl<'a> Projection<'a> {
                     let mut values = smallvec::SmallVec::<[(usize, UiValue); 8]>::new();
                     for binding in owner.children(index).flat_map(|(_, arg)| owner.refs(arg)) {
                         if let Some(slot) = binding.slot
-                            && let Some(value) = vm::evaluate_in(bundle, binding.dag, input, tree)
-                                .ok()
-                                .and_then(|result| result.value().to_owned_value(tree, true).ok())
+                            && let Some(value) = vm::evaluate_in_with(
+                                bundle,
+                                binding.dag,
+                                input,
+                                tree,
+                                |result, tree| result.value().to_owned_value(tree, true).ok(),
+                            )
+                            .ok()
+                            .flatten()
                         {
                             values.push((usize::from(slot), value));
                         }

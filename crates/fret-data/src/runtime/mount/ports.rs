@@ -101,9 +101,11 @@ impl Native {
                     Some(tree),
                 )
                 .with_structure_inputs(environment, values);
-                vm::evaluate(&mount.bundle, guard.dag, &inputs, tree)
-                    .ok()
-                    .and_then(|result| result.value().as_bool())
+                vm::evaluate_with(&mount.bundle, guard.dag, &inputs, tree, |result, _| {
+                    result.value().as_bool()
+                })
+                .ok()
+                .flatten()
                     == Some(guard.sense)
             }) {
                 return None;
