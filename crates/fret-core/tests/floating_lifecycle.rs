@@ -176,6 +176,26 @@ fn managed(root: NodeId, kind: LayerKind) -> Layer {
     })
 }
 
+fn write_on_change(path: u32) -> WriteBinding {
+    WriteBinding {
+        path: PathId(path),
+        commit: CommitPolicy::Change,
+    }
+}
+
+fn dismissed_open_paths(tree: &mut UiTree) -> Vec<PathId> {
+    tree.drain_actions()
+        .filter_map(|action| match action {
+            UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(UiValue::Bool(false)),
+                ..
+            } => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
 fn paint_fills(tree: &UiTree, surface: NodeId, fill: Color) -> usize {
     let mut draw = DrawList::new();
     extract_draw_list(
@@ -605,6 +625,50 @@ fn a_late_mount_repositions_an_open_viewport_centered_layer() {
 }
 
 #[test]
+fn moving_only_an_anchor_or_opener_to_a_sibling_mount_releases_the_overlay_slot() {
+    for move_anchor in [true, false] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let left = child(&mut tree, root, [0.0, 0.0, 100.0, 120.0]);
+        let right = child(&mut tree, root, [110.0, 0.0, 100.0, 120.0]);
+        let opener = child(&mut tree, left, [10.0, 10.0, 20.0, 10.0]);
+        let anchor = child(&mut tree, left, [40.0, 10.0, 20.0, 10.0]);
+        let popup = child(&mut tree, left, [0.0, 0.0, 17.0, 12.0]);
+        let lifetime = Arc::new(());
+        for mount in [left, right] {
+            tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 1, 0)
+                .unwrap();
+        }
+        let mut request = floating_layer(
+            root,
+            Layer::new(popup, LayerKind::Popover),
+            floating(anchor),
+        );
+        request.source = PresentationSource::Anchor(opener);
+        let opening = tree.open_presentation(request).unwrap();
+        tree.layout(pass(root));
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(opener));
+        assert_eq!(
+            tree.layer_placement(popup).unwrap().target,
+            PlacementTarget::Anchor(anchor)
+        );
+        assert_eq!(
+            tree.check_mount_interaction_limits(left, 0, 0),
+            Err(TreeError::MountOverlayLimit(0))
+        );
+
+        let moved = if move_anchor { anchor } else { opener };
+        tree.append_child(right, moved).unwrap();
+        assert_eq!(tree.parent(moved), Some(right));
+        assert_eq!(tree.parent(popup), Some(left));
+        assert_eq!(tree.opening_id(popup), None, "moved {moved:?}");
+        assert!(!tree.layers().contains(popup));
+        assert_eq!(tree.check_mount_interaction_limits(left, 0, 0), Ok(()));
+    }
+}
+
+#[test]
 fn installing_a_mount_that_closes_a_placement_cycle_is_atomic() {
     let mut tree = UiTree::new();
     let root = surface(&mut tree);
@@ -1006,6 +1070,118 @@ fn detachment_checks_see_the_upstream_projection_from_the_same_pass() {
     assert_eq!(tree.visual_bounds(anchor).unwrap().x, 272.0);
     assert_eq!(tree.opening_id(upstream), Some(parent));
     assert!(tree.opening_id(downstream).is_none());
+}
+
+#[test]
+fn a_flow_layers_detach_check_can_read_its_positioned_dependent() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let flow = child(&mut tree, root, [10.0, 10.0, 35.0, 25.0]);
+    let flow_anchor = child(&mut tree, flow, [2.0, 2.0, 8.0, 10.0]);
+    let positioned = child(&mut tree, root, [0.0, 0.0, 35.0, 25.0]);
+    let positioned_anchor = child(&mut tree, positioned, [2.0, 2.0, 8.0, 10.0]);
+    let flow_opening = tree
+        .open_presentation(OpenPresentation::surface(
+            root,
+            Layer::new(flow, LayerKind::Persistent)
+                .with(|layer| layer.anchor = Some(positioned_anchor)),
+        ))
+        .unwrap();
+    let positioned_opening = tree
+        .open_presentation(floating_layer(
+            root,
+            Layer::new(positioned, LayerKind::Persistent),
+            floating(flow_anchor),
+        ))
+        .unwrap();
+    tree.layout(full_pass());
+    let initial = tree.placement_status(positioned).unwrap();
+    assert!(matches!(initial, PlacementStatus::Placed(_)));
+    assert!(
+        tree.overlay_anchor_bounds(root, positioned_anchor)
+            .is_some()
+    );
+
+    tree.update_presentation(
+        flow_opening,
+        PresentationUpdate {
+            hide_when_detached: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tree.layout(full_pass());
+    assert_eq!(tree.opening_id(positioned), Some(positioned_opening));
+    assert_eq!(tree.placement_status(positioned), Some(initial));
+    assert_eq!(tree.opening_id(flow), Some(flow_opening));
+    assert!(matches!(
+        tree.placement_status(flow),
+        Some(PlacementStatus::Placed(_))
+    ));
+}
+
+#[test]
+fn a_virtual_popup_checks_detachment_after_its_positioned_anchor_settles() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let trigger = child(&mut tree, root, [260.0, 20.0, 30.0, 10.0]);
+    let upstream = child(&mut tree, root, [0.0, 0.0, 35.0, 25.0]);
+    let anchor = child(&mut tree, upstream, [2.0, 2.0, 8.0, 10.0]);
+    let popup = child(&mut tree, root, [0.0, 0.0, 17.0, 12.0]);
+    let upstream_opening = tree
+        .open_presentation(floating_layer(
+            root,
+            Layer::new(upstream, LayerKind::Persistent),
+            floating(trigger),
+        ))
+        .unwrap();
+    let opening = tree
+        .open_presentation(floating_layer(
+            root,
+            Layer::new(popup, LayerKind::Popover).with(|layer| layer.anchor = Some(anchor)),
+            FloatingSpec::new(PlacementTarget::ViewportCenter, AnchorPlacement::Bottom),
+        ))
+        .unwrap();
+    tree.layout(full_pass());
+    assert_eq!(tree.visual_bounds(anchor).unwrap().x, 262.0);
+    assert!(tree.overlay_anchor_bounds(root, anchor).is_none());
+    assert!(tree.layer_placement(popup).is_some());
+    assert_eq!(
+        tree.layers()
+            .paint_order()
+            .map(|layer| layer.root)
+            .collect::<Vec<_>>(),
+        [popup, upstream]
+    );
+
+    tree.update_presentation(
+        opening,
+        PresentationUpdate {
+            hide_when_detached: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    move_node(&mut tree, trigger, [-240.0, 0.0]);
+    tree.layout(full_pass());
+    assert_eq!(tree.visual_bounds(anchor).unwrap().x, 22.0);
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert_eq!(
+        tree.layer_placement(popup).unwrap().target,
+        PlacementTarget::ViewportCenter
+    );
+
+    assert_eq!(
+        tree.update_presentation(
+            upstream_opening,
+            PresentationUpdate {
+                floating: Some(Some(floating(popup))),
+                ..Default::default()
+            },
+        ),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(tree.opening_id(upstream), Some(upstream_opening));
 }
 
 #[test]
@@ -2272,6 +2448,152 @@ fn dismissal_does_not_write_to_a_rebound_open_path_on_the_same_occupant() {
 }
 
 #[test]
+fn default_dismissal_writes_only_the_open_binding_captured_on_the_layer_root() {
+    for (initial, replacements, expected) in [
+        (Some(7), &[][..], &[PathId(7)][..]),
+        (Some(7), &[Some(8)][..], &[][..]),
+        (Some(7), &[Some(8), Some(7)][..], &[][..]),
+        (Some(7), &[None, Some(7)][..], &[][..]),
+        (None, &[Some(8)][..], &[][..]),
+    ] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let popup = child(&mut tree, root, [35.0, 35.0, 50.0, 50.0]);
+        let bind = |tree: &mut UiTree, path: Option<u32>| {
+            let binding = path.map(|path| ("open".into(), write_on_change(path)));
+            tree.set_write_bindings(popup, binding.as_slice());
+        };
+        bind(&mut tree, initial);
+        let layer = managed(popup, LayerKind::Popover);
+        assert_eq!(layer.dismiss_open_target, None);
+        tree.open_layer(root, layer).unwrap();
+        let attempt = receipt(&mut tree, root, SeatId::PRIMARY);
+
+        for &path in replacements {
+            bind(&mut tree, path);
+        }
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        assert_eq!(tree.opening_id(popup), None);
+        assert_eq!(
+            dismissed_open_paths(&mut tree),
+            expected,
+            "initial={initial:?}, replacements={replacements:?}"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_receipt_can_write_to_an_open_binding_adopted_with_its_layer() {
+    for (rebound, update, expected) in [
+        (false, false, &[PathId(7)][..]),
+        (true, false, &[][..]),
+        (true, true, &[PathId(8)][..]),
+    ] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let mount = child(&mut tree, root, [0.0, 0.0, 150.0, 120.0]);
+        let target = child(&mut tree, mount, [10.0, 10.0, 20.0, 20.0]);
+        let popup = child(&mut tree, mount, [35.0, 35.0, 50.0, 50.0]);
+        tree.set_write_bindings(target, &[("open".into(), write_on_change(7))]);
+        let opening = tree
+            .open_presentation(OpenPresentation::surface(
+                root,
+                managed(popup, LayerKind::Popover)
+                    .with(|layer| layer.dismiss_open_target = Some(target)),
+            ))
+            .unwrap();
+        let old = receipt(&mut tree, root, SeatId::PRIMARY);
+        if rebound {
+            tree.set_write_bindings(target, &[("open".into(), write_on_change(8))]);
+        }
+
+        let lifetime = Arc::new(());
+        tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 1, 0)
+            .unwrap();
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert!(!tree.is_current_dismiss_attempt(old));
+        assert!(!tree.resolve_dismiss_attempt(old, true));
+        if update {
+            tree.update_presentation(
+                opening,
+                PresentationUpdate {
+                    dismiss_open_target: Some(Some(target)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        tree.layout(pass(root));
+        assert!(tree.set_focus_in(root, popup));
+        let fresh = receipt(&mut tree, root, SeatId::PRIMARY);
+        assert!(tree.resolve_dismiss_attempt(fresh, true));
+        assert_eq!(dismissed_open_paths(&mut tree), expected);
+    }
+}
+
+#[test]
+fn unrelated_binding_edits_and_reordering_preserve_dismissal_authority() {
+    for (value_changed, reordered) in [(true, false), (false, true)] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let target = child(&mut tree, root, [0.0, 0.0, 20.0, 20.0]);
+        let popup = child(&mut tree, root, [35.0, 35.0, 50.0, 50.0]);
+        let mut bindings = [
+            ("open".into(), write_on_change(7)),
+            ("value".into(), write_on_change(1)),
+        ];
+        tree.set_write_bindings(target, &bindings);
+        tree.open_layer(
+            root,
+            managed(popup, LayerKind::Popover)
+                .with(|layer| layer.dismiss_open_target = Some(target)),
+        )
+        .unwrap();
+        let attempt = receipt(&mut tree, root, SeatId::PRIMARY);
+        if value_changed {
+            bindings[1].1 = write_on_change(2);
+        }
+        if reordered {
+            bindings.swap(0, 1);
+        }
+        tree.set_write_bindings(target, &bindings);
+
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        assert_eq!(
+            dismissed_open_paths(&mut tree),
+            [PathId(7)],
+            "changed={value_changed}, reordered={reordered}"
+        );
+    }
+}
+
+#[test]
+fn sibling_modal_takeover_revokes_controller_authority_without_a_receipt() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let lower = child(&mut tree, root, [20.0, 20.0, 50.0, 50.0]);
+    let upper = child(&mut tree, root, [80.0, 60.0, 50.0, 50.0]);
+    let opening = tree
+        .open_presentation(OpenPresentation::surface(
+            root,
+            managed(lower, LayerKind::Popover),
+        ))
+        .unwrap();
+    let revision = tree.layer_dismissal_revision(lower).unwrap();
+    assert!(!tree.has_pending_dismiss_attempt(lower));
+
+    tree.open_layer(root, managed(upper, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.layer_dismissal_blocked(root, lower));
+    assert!(tree.layer_dismissal_revision(lower).unwrap() > revision);
+    assert!(tree.close_layer(upper));
+    assert!(!tree.layer_dismissal_blocked(root, lower));
+    assert_eq!(tree.opening_id(lower), Some(opening));
+    assert!(tree.layer_dismissal_revision(lower).unwrap() > revision);
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+}
+
+#[test]
 fn a_sibling_modal_permanently_revokes_delivered_and_queued_dismissal_receipts() {
     for (kind, delivered) in [
         (LayerKind::Modal, false),
@@ -2949,6 +3271,78 @@ fn an_unprojectable_menu_releases_pointer_and_tab_routing_without_closing() {
     assert_eq!(tree.active_modal_for(root, first).unwrap().root, modal);
     assert_ne!(tree.hit_test(root, point), Some(first));
     assert!(!tree.set_focus_in(root, first));
+}
+
+#[test]
+fn an_escape_receipt_stays_revoked_when_a_menu_recovers_its_projection() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let anchor = child(&mut tree, root, [100.0, 60.0, 20.0, 20.0]);
+    let menu = child(&mut tree, root, [0.0, 0.0, 40.0, 32.0]);
+    let opening = tree
+        .open_presentation(floating_layer(
+            root,
+            managed(menu, LayerKind::Menu),
+            floating(anchor),
+        ))
+        .unwrap();
+    tree.layout(pass(root));
+    assert!(tree.layer_placement(menu).is_some());
+    let escape = KeyStroke::logical(KeyCode::Escape, Default::default());
+    let press = |tree: &mut UiTree| {
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::KeyDown {
+                    stroke: escape.clone(),
+                    repeat: false
+                },
+                Default::default(),
+            )
+            .consumed
+        );
+        let attempt = tree.drain_dismiss_attempts().next().unwrap();
+        assert_eq!(
+            (attempt.root, attempt.reason),
+            (menu, DismissReason::Escape)
+        );
+        attempt
+    };
+    let old = press(&mut tree);
+    assert!(tree.is_current_dismiss_attempt(old));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::KeyUp {
+            stroke: escape.clone(),
+        },
+        Default::default(),
+    );
+
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate_z: 120.0,
+            perspective: 100.0,
+            ..Default::default()
+        })
+        .unwrap();
+    tree.layout(pass(root));
+    assert_eq!(
+        tree.placement_status(menu),
+        Some(PlacementStatus::Unprojectable)
+    );
+    assert_eq!(tree.opening_id(menu), Some(opening));
+    assert!(!tree.is_current_dismiss_attempt(old));
+
+    move_node(&mut tree, anchor, [0.0; 2]);
+    tree.layout(pass(root));
+    assert!(tree.layer_placement(menu).is_some());
+    assert!(!tree.is_current_dismiss_attempt(old));
+    assert!(!tree.resolve_dismiss_attempt(old, true));
+    assert_eq!(tree.opening_id(menu), Some(opening));
+    let fresh = press(&mut tree);
+    assert!(tree.is_current_dismiss_attempt(fresh));
+    assert!(tree.resolve_dismiss_attempt(fresh, true));
 }
 
 #[derive(Clone, Copy, Debug)]

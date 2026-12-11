@@ -364,7 +364,7 @@ impl UiTree {
         let root = entry.layer.root;
         self.layers.portals.get(&root).is_none_or(|portal| {
             let admit_opener = entry.layer.anchor.is_some() || portal.explicit_command;
-            let [_, _, anchor, _] = self.layers.entry_dependencies(entry, None);
+            let anchor = self.geometric_anchor(root);
             portal.is_live(self)
                 && entry.seat.is_some_and(|seat| self.is_seat_stamp_live(seat))
                 && anchor.is_none_or(|anchor| {

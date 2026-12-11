@@ -730,6 +730,40 @@ fn scoped_and_full_layout_restore_the_requested_direction_on_shared_nodes() {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn clean_layout_uses_current_root_language_unless_the_surface_overrode_it() {
+    for override_direction in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, topology(Row, Fill, Fill));
+        let first = child(&mut tree, surface, fixed(20., 10.));
+        let _second = child(&mut tree, surface, fixed(30., 10.));
+        let layout_pass = || {
+            let pass = pass(100., 60.).for_root(surface, RootSizing::Surface);
+            if override_direction {
+                pass.with_direction(Direction::Ltr)
+            } else {
+                pass
+            }
+        };
+        tree.layout(layout_pass());
+        assert_eq!(geometry(&tree, first).x, 0.);
+
+        tree.set_root_language(Direction::Rtl, None);
+        let clean = tree.clean_layout_rects(
+            Some(surface),
+            ViewportMetrics::new([100., 60.]),
+            &mut TextLayoutCache::new(),
+            1.,
+        );
+        let (_, clean_first) = clean.into_iter().find(|(node, _)| *node == first).unwrap();
+        assert_eq!(clean_first.x, if override_direction { 0. } else { 80. });
+        assert_eq!(geometry(&tree, first).x, 0.);
+        tree.layout(layout_pass());
+        assert_eq!(tree.local_bounds(first), Some(clean_first));
+    }
+}
+
 fn directional_surface_pass(surface: NodeId, direction: Direction) -> LayoutPass<'static> {
     pass(160., 100.)
         .for_root(surface, RootSizing::Surface)
@@ -1404,6 +1438,77 @@ fn open_reference_visibility_popup(
 const CORNER_CUT: &str = "polygon(100% 0%, 100% 100%, 0% 100%)";
 
 #[test]
+fn disjoint_ancestor_polygons_hide_the_reference_and_retire_the_detached_popup() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let outer = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            assert!(style.apply_property(
+                "clip-path",
+                &UiValue::Str("polygon(0% 0%, 80% 0%, 0% 80%)".into())
+            ));
+        }),
+    );
+    let inner = child(
+        &mut tree,
+        outer,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))),
+    );
+    let anchor = child(&mut tree, inner, fixed(100., 100.));
+    let popup = child(&mut tree, surface, fixed(20., 12.));
+    let auto_close = child(&mut tree, surface, fixed(20., 12.));
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(popup, LayerKind::Persistent),
+        anchor,
+    );
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(auto_close, LayerKind::Popover).with(|layer| layer.hide_when_detached = true),
+        anchor,
+    );
+    tree.layout(pass(100., 100.));
+    assert_eq!(
+        tree.visual_bounds(anchor),
+        Some(Rect::new(0., 0., 100., 100.))
+    );
+    assert!(
+        !tree
+            .layer_placement(popup)
+            .unwrap()
+            .visibility()
+            .reference_hidden
+    );
+    assert!(tree.opening_id(auto_close).is_some());
+
+    assert!(tree.node_mut(inner).unwrap().apply_property(
+        "clip-path",
+        &UiValue::Str("polygon(20% 100%, 100% 20%, 100% 100%)".into()),
+    ));
+    tree.layout(pass(100., 100.));
+    assert!(
+        tree.layer_placement(popup)
+            .unwrap()
+            .visibility()
+            .reference_hidden
+    );
+    assert_eq!(tree.opening_id(auto_close), None);
+    let warmed = measure(|| {
+        for _ in 0..16 {
+            assert_eq!(tree.overlay_anchor_bounds(surface, anchor), None);
+        }
+    });
+    assert_eq!(warmed.count_total, 0);
+    assert_eq!(warmed.bytes_total, 0);
+}
+
+#[test]
 fn panel_local_hide_uses_rounded_and_polygonal_ancestor_contours() {
     for rounded in [true, false] {
         let mut tree = UiTree::new();
@@ -1571,6 +1676,88 @@ fn a_deep_panel_with_identity_screen_projection_keeps_its_reference_visible() {
         );
         assert_eq!(placed.surface_bounds(), Rect::new(20., 30., 20., 12.));
     }
+}
+
+#[test]
+fn a_panel_local_popup_accepts_a_sibling_anchor_at_a_different_projective_depth() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let mount = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))),
+    );
+    let panel = child(
+        &mut tree,
+        mount,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            style.clip_children = true;
+            style.corners = Corners::all(10.);
+        }),
+    );
+    let anchor = child(&mut tree, mount, fixed(12., 10.));
+    let popup = child(&mut tree, panel, fixed(20., 12.));
+    let lifetime = std::sync::Arc::new(());
+    tree.set_mount_interaction_limits(mount, std::sync::Arc::downgrade(&lifetime), 1, 0)
+        .unwrap();
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            perspective: 1.,
+            translate_z: -32_767.,
+            scale: [32_768.; 2],
+            origin: [0.; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.layout(pass(100., 100.));
+    assert_eq!(
+        tree.world_homography(panel).unwrap().0,
+        [[32768., 0., 0.], [0., 32768., 0.], [0., 0., 32768.]]
+    );
+    assert_eq!(
+        tree.world_homography(anchor),
+        Some(fret_render::Homography2d::IDENTITY)
+    );
+
+    let opening = open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        Some(panel),
+        Layer::new(popup, LayerKind::Popover),
+        anchor,
+    );
+    tree.layout(pass(100., 100.));
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    let Some(PlacementStatus::Placed(placed)) = tree.placement_status(popup) else {
+        panic!(
+            "expected a placed popup, got {:?}",
+            tree.placement_status(popup)
+        );
+    };
+    assert!(!placed.visibility().reference_hidden);
+    assert_eq!(placed.local_bounds(), Rect::new(0., 10., 20., 12.));
+    assert_eq!(placed.surface_bounds(), placed.local_bounds());
+
+    tree.append_child(panel, anchor).unwrap();
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [20. / 32_768.; 2],
+            scale: [1. / 32_768.; 2],
+            translate_z: 32_767.,
+            origin: [0.; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.layout(pass(100., 100.));
+    assert_eq!(
+        tree.world_homography(anchor).unwrap().0,
+        [[1., 0., 0.], [0., 1., 0.], [20., 20., 1.]]
+    );
+    let placed = tree.layer_placement(popup).unwrap();
+    assert!(!placed.visibility().reference_hidden);
+    assert_eq!(placed.surface_bounds(), Rect::new(20., 30., 20., 12.));
 }
 
 #[test]

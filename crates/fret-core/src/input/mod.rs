@@ -1573,6 +1573,15 @@ pub struct DispatchOptions<'a> {
     pub hit_filter: Option<&'a HitFilter<'a>>,
 }
 
+fn find_write_binding(
+    bindings: &[(SmolStr, WriteBinding)],
+    property: &str,
+) -> Option<WriteBinding> {
+    bindings
+        .iter()
+        .find_map(|(name, binding)| (name == property).then_some(*binding))
+}
+
 impl std::fmt::Debug for DispatchOptions<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1588,7 +1597,7 @@ records! {
     struct NodeInput {
         cues: SmallVec<[(CueTrigger, CueSpec); 2]>,
         actions: SmallVec<[(EventKind, ActionId); 2]>, bindings: SmallVec<[(SmolStr, WriteBinding); 1]>,
-        bindings_generation: u64,
+        open_binding_generation: u64,
         event_argument: Option<Box<UiValue>>,
         capture: SmallVec<[CaptureRule; 1]>,
         owns_activation: bool, touch_drag: bool, control_keys: ControlKeys, action_string_limit: Option<usize>,
@@ -1920,9 +1929,11 @@ impl UiTree {
                 return;
             }
             if let Some(node) = self.input_node(id, !bindings.is_empty()) {
+                if find_write_binding(&node.bindings, "open") != find_write_binding(bindings, "open") {
+                    node.open_binding_generation = crate::tree::next_identity();
+                }
                 node.bindings.clear();
                 node.bindings.extend(bindings.iter().cloned());
-                node.bindings_generation = crate::tree::next_identity();
             }
             self.prune_input_node(id);
         };
@@ -1992,11 +2003,10 @@ impl UiTree {
         pub(crate) fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
             Some(self.input.nodes.get(id)?.actions.iter().find(|(name, _)| name == event)?.1);
         pub(crate) fn write_binding(&self, id: NodeId, property: &str) -> Option<WriteBinding> =
-            Some(self.input.nodes.get(id)?.bindings.iter().find(|(name, _)| name == property)?.1);
-        pub(crate) fn write_binding_with_generation(&self, id: NodeId, property: &str) -> Option<(WriteBinding, u64)> = {
+            find_write_binding(&self.input.nodes.get(id)?.bindings, property);
+        pub(crate) fn open_binding_with_generation(&self, id: NodeId) -> Option<(WriteBinding, u64)> = {
             let node = self.input.nodes.get(id)?;
-            let binding = node.bindings.iter().find(|(name, _)| name == property)?.1;
-            Some((binding, node.bindings_generation))
+            Some((find_write_binding(&node.bindings, "open")?, node.open_binding_generation))
         };
         /// Invokes a configured node event using the current dispatch seat.
         #[must_use]

@@ -4,7 +4,7 @@ use fret_render::Color;
 use smallvec::SmallVec;
 
 use super::{
-    DismissOpenBinding, DomainHit, Layer, LayerKind, LayerLinks, LayerStack, OpenLayer,
+    DismissOpenBindings, DomainHit, Layer, LayerKind, LayerLinks, LayerStack, OpenLayer,
     OutsidePressPolicy, PortalHost, ReturnFocus, authored_within, portal,
 };
 use crate::behaviors::{
@@ -295,7 +295,7 @@ struct PreparedOpening {
     request: OpeningRequest,
     root: OccupantId,
     logical_opener: Option<OccupantId>,
-    dismiss_open_target: Option<DismissOpenBinding>,
+    dismiss_open_bindings: DismissOpenBindings,
     mount: Option<NodeId>,
     modal_panel: Option<NodeId>,
     menu_group: NodeId,
@@ -785,12 +785,14 @@ impl UiTree {
         {
             return Err(TreeError::InvalidLayer);
         }
-        let dismiss_open_target = if request.entry_point == EntryPoint::Restore {
+        let dismiss_open_bindings = if request.entry_point == EntryPoint::Restore {
             self.layers
                 .open_layer(id)
-                .and_then(|entry| entry.dismiss_open_target)
+                .map_or_else(DismissOpenBindings::default, |entry| {
+                    entry.dismiss_open_bindings
+                })
         } else {
-            self.capture_dismiss_open_target(layer, mount)?
+            self.capture_dismiss_open_bindings(layer, mount)?
         };
         let reopening = self.layer_is_retiring(id) && self.layers.contains(id);
         let menu_group = layer
@@ -834,8 +836,7 @@ impl UiTree {
             mount,
         );
         if dependencies
-            .into_iter()
-            .flatten()
+            .nodes()
             .chain(
                 [opener, layer.anchor, layer.parent_layer]
                     .into_iter()
@@ -886,7 +887,7 @@ impl UiTree {
             request,
             root,
             logical_opener,
-            dismiss_open_target,
+            dismiss_open_bindings,
             mount,
             modal_panel,
             menu_group,
@@ -902,7 +903,7 @@ impl UiTree {
             request,
             root,
             logical_opener,
-            dismiss_open_target,
+            dismiss_open_bindings,
             mount,
             modal_panel: panel,
             menu_group,
@@ -1047,7 +1048,7 @@ impl UiTree {
             return_focus,
             menu_group,
             dismiss_attempt: None,
-            dismiss_open_target,
+            dismiss_open_bindings,
             dismissal_revision: open_generation,
             exit_editing: LayerClose::Cancel,
             command_seat,
@@ -1226,25 +1227,35 @@ impl UiTree {
             && mount.is_none_or(|owner| self.mount_scope(anchor) == Some(owner))
     }
 
-    fn capture_dismiss_open_target(
+    fn capture_dismiss_open_bindings(
         &self,
         layer: Layer,
         mount: Option<NodeId>,
-    ) -> Result<Option<DismissOpenBinding>, TreeError> {
-        layer
-            .dismiss_open_target
-            .map(|target| {
+    ) -> Result<DismissOpenBindings, TreeError> {
+        let root = self
+            .occupant_id(layer.root)
+            .and_then(|occupant| self.dismiss_open_binding(occupant, None))
+            .map(|mut binding| {
+                binding.mount = mount;
+                binding
+            });
+        let (target, settled_root) = match layer.dismiss_open_target {
+            None => (root, None),
+            Some(target) if target == layer.root => {
+                (Some(root.ok_or(TreeError::InvalidLayer)?), None)
+            }
+            Some(target) => {
                 let occupant = self.occupant_id(target).ok_or(TreeError::InvalidLayer)?;
-                let required_mount = mount.filter(|_| target != layer.root);
-                let mut binding = self
-                    .dismiss_open_binding(occupant, required_mount)
+                let binding = self
+                    .dismiss_open_binding(occupant, mount)
                     .ok_or(TreeError::InvalidLayer)?;
-                if target == layer.root {
-                    binding.mount = mount;
-                }
-                Ok(binding)
-            })
-            .transpose()
+                (Some(binding), root)
+            }
+        };
+        Ok(DismissOpenBindings {
+            target,
+            settled_root,
+        })
     }
 
     fn apply_presentation_update(
@@ -1279,14 +1290,18 @@ impl UiTree {
         if overlay_plane && let Some(portal) = &mut portal {
             portal.overlay = true;
         }
-        let dismiss_open_target = self.capture_dismiss_open_target(layer, mount)?;
-        if layer.dismiss_open_target == old.dismiss_open_target
-            && dismiss_open_target.map(|target| target.occupant)
-                != entry.dismiss_open_target.map(|target| target.occupant)
+        let dismiss_open_bindings = self.capture_dismiss_open_bindings(layer, mount)?;
+        if layer.dismiss_open_target.is_some()
+            && layer.dismiss_open_target == old.dismiss_open_target
+            && dismiss_open_bindings.target.map(|target| target.occupant)
+                != entry
+                    .dismiss_open_bindings
+                    .target
+                    .map(|target| target.occupant)
         {
             return Err(TreeError::InvalidLayer);
         }
-        let binding_changed = dismiss_open_target != entry.dismiss_open_target;
+        let binding_changed = dismiss_open_bindings != entry.dismiss_open_bindings;
         if !binding_changed
             && old == layer
             && entry.floating == floating
@@ -1302,7 +1317,6 @@ impl UiTree {
             self.stored_layer_opener(root),
         )?;
         let previous = self.layers.is_positioned(root);
-        let positioned = portal.is_some() || floating.is_some() || layer.position().is_some();
         let geometry_changed = old.placement_target != layer.placement_target
             || old.position() != layer.position()
             || old.placement_size != layer.placement_size
@@ -1310,11 +1324,11 @@ impl UiTree {
             || portal.as_ref() != previous_portal;
         let dependencies =
             LayerStack::dependencies(surface, layer, floating, portal.as_ref(), mount);
+        let positioned = dependencies.positioned;
         let scope_changed = old != layer;
         let portal_kind_changed = portal.as_ref().map(|portal| portal.overlay)
             != previous_portal.map(|portal| portal.overlay);
-        if dependencies != self.layers.placement_dependencies(root, mount) || previous != positioned
-        {
+        if dependencies != self.layers.placement_dependencies(root, mount) {
             self.validate_placement_graph(root, dependencies, &[])?;
         }
         let Some(entry) = self.layers.open_layer_mut(root) else {
@@ -1322,7 +1336,7 @@ impl UiTree {
         };
         entry.layer = layer;
         entry.floating = floating;
-        entry.dismiss_open_target = dismiss_open_target;
+        entry.dismiss_open_bindings = dismiss_open_bindings;
         if layer.kind == LayerKind::Menu
             && old.prefer_anchor_focus_on_close != layer.prefer_anchor_focus_on_close
         {
@@ -1394,7 +1408,9 @@ impl LayerStack {
         mount: Option<NodeId>,
     ) -> PlacementDependencies {
         self.open_layer(root)
-            .map_or([None; 4], |entry| self.entry_dependencies(entry, mount))
+            .map_or_else(PlacementDependencies::default, |entry| {
+                self.entry_dependencies(entry, mount)
+            })
     }
 
     pub(in crate::behaviors) fn entry_dependencies(
@@ -1438,15 +1454,20 @@ impl LayerStack {
             None if portal.is_some_and(|portal| portal.hit.is_none()) => layer.anchor,
             _ => None,
         };
-        [
-            Some(surface),
-            portal.map(|portal| portal.host.panel()),
+        let positioned = portal.is_some() || reference.is_some();
+        let detach_anchor = (layer.hide_when_detached
+            && (portal.is_none() || layer.kind != LayerKind::Modal))
+            .then(|| anchor.or_else(|| layer.placement_anchor()))
+            .flatten();
+        PlacementDependencies {
+            surface: Some(surface),
+            panel: portal.map(|portal| portal.host.panel()),
             anchor,
-            mount.filter(|&mount| {
-                mount != layer.root
-                    && portal.is_none_or(|portal| portal.overlay)
-                    && (portal.is_some() || reference.is_some())
+            mount: mount.filter(|&mount| {
+                mount != layer.root && portal.is_none_or(|portal| portal.overlay) && positioned
             }),
-        ]
+            detach_anchor,
+            positioned,
+        }
     }
 }

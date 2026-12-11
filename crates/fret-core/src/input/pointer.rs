@@ -318,6 +318,12 @@ impl UiTree {
         });
     }
 
+    pub(crate) fn clear_layer_outside_presses(&mut self, root: NodeId) {
+        self.input.outside_presses.retain(|press| {
+            !matches!(press.kind, PointerPressKind::Dismiss(dismiss) if dismiss.root == root)
+        });
+    }
+
     pub(super) fn suppress_emulated_input(
         &mut self,
         event: &InputEvent,

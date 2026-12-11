@@ -198,17 +198,26 @@ fn clip_plane_to_contour(
         return None;
     }
     let into_contour = space.homography().inverse()?.compose(plane);
-    let divisor = into_contour.0.map(|column| f64::from(column[2]));
-    let surface_depth = plane.0.map(|column| f64::from(column[2]));
-    let [x, y, w] = surface_depth;
+    clip_mapped_rect(
+        rect,
+        into_contour,
+        contour.bounds,
+        contour.axes,
+        &mapped_depth_planes(plane, into_contour),
+    )
+}
+
+fn mapped_depth_planes(source: Homography2d, relative: Homography2d) -> [[f64; 3]; 3] {
+    let divisor = relative.0.map(|column| f64::from(column[2]));
+    let source_depth = source.0.map(|column| f64::from(column[2]));
+    let [x, y, w] = source_depth;
     // The contour's forward w is surface_depth / divisor. The divisor can be
     // arbitrarily small on the visible side of the contour's plane.
-    let depths = [
+    [
         [x, y, w - NEAR_W],
         divisor,
-        std::array::from_fn(|i| surface_depth[i] - NEAR_W * divisor[i]),
-    ];
-    clip_mapped_rect(rect, into_contour, contour.bounds, contour.axes, &depths)
+        std::array::from_fn(|i| source_depth[i] - NEAR_W * divisor[i]),
+    ]
 }
 
 /// Bounds the part of a local rectangle that projects into a surface rectangle.
@@ -218,6 +227,30 @@ pub(crate) fn clip_projected_rect(rect: Rect, plane: Homography2d, view: Rect) -
     clip_mapped_rect(rect, plane, view, [true; 2], &[[x, y, w - NEAR_W]])
 }
 
+pub(crate) fn map_rect_between_planes(
+    rect: Rect,
+    source: Homography2d,
+    destination: Homography2d,
+) -> Option<Rect> {
+    let relative = destination.inverse()?.compose(source);
+    let [source_near, _, destination_near] = mapped_depth_planes(source, relative);
+    let mut region = ConvexRegion::<6>::from_rect(rect)?;
+    let near_planes = [source_near, destination_near];
+    for plane in near_planes {
+        region.clip(plane).ok()?;
+    }
+    if !region.inside_depths(&near_planes) {
+        return None;
+    }
+    let matrix = relative.0.map(|column| column.map(f64::from));
+    region.bounds(|[x, y]| {
+        let [horizontal, vertical, w] =
+            std::array::from_fn(|axis| matrix[0][axis] * x + matrix[1][axis] * y + matrix[2][axis]);
+        // A positive divisor keeps points on the visible side of both planes.
+        (w.is_finite() && w > 0.0).then(|| [horizontal / w, vertical / w])
+    })
+}
+
 fn clip_mapped_rect(
     rect: Rect,
     projection: Homography2d,
@@ -225,81 +258,184 @@ fn clip_mapped_rect(
     axes: [bool; 2],
     depths: &[[f64; 3]],
 ) -> Option<Rect> {
-    let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
-    if ![left, top, width, height].into_iter().all(f64::is_finite) || width < 0.0 || height < 0.0 {
+    let mut region = ConvexRegion::<11>::from_rect(rect)?;
+    for plane in depths
+        .iter()
+        .copied()
+        .chain(rect_planes(projection, clip, axes))
+    {
+        region.clip(plane).ok()?;
+    }
+    if !region.inside_depths(depths) {
         return None;
     }
+    region.bounds(Some)
+}
+
+fn rect_planes(
+    projection: Homography2d,
+    clip: Rect,
+    axes: [bool; 2],
+) -> impl Iterator<Item = [f64; 3]> {
     let divisor = projection.0.map(|column| f64::from(column[2]));
     let edges = [[clip.x, clip.width], [clip.y, clip.height]];
-    let edges = axes
-        .into_iter()
+    axes.into_iter()
         .enumerate()
         .filter(|&(_, clips)| clips)
-        .flat_map(|(axis, _)| {
+        .flat_map(move |(axis, _)| {
             let [min, size] = edges[axis].map(f64::from);
             let pos = projection.0.map(|column| f64::from(column[axis]));
             [
                 std::array::from_fn(|i| pos[i] - min * divisor[i]),
                 std::array::from_fn(|i| (min + size) * divisor[i] - pos[i]),
             ]
-        });
-    let (right, bottom) = (left + width, top + height);
-    // A rectangular subject gains at most one vertex per half-plane.
-    let mut polygon = [[0.0; 2]; 11];
-    polygon[..4].copy_from_slice(&[[left, top], [right, top], [right, bottom], [left, bottom]]);
-    let mut len = 4_usize;
-    for [nx, ny, offset] in depths.iter().copied().chain(edges) {
-        if ![nx, ny, offset].into_iter().all(f64::is_finite) {
+        })
+}
+
+fn plane_distance([nx, ny, offset]: [f64; 3], [x, y]: [f64; 2]) -> f64 {
+    nx * x + ny * y + offset
+}
+
+struct ConvexRegion<const CAPACITY: usize> {
+    vertices: [[f64; 2]; CAPACITY],
+    len: usize,
+}
+
+enum ClipPlaneError {
+    NonFinite,
+    Capacity,
+}
+
+impl<const CAPACITY: usize> ConvexRegion<CAPACITY> {
+    fn from_rect(rect: Rect) -> Option<Self> {
+        let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+        if ![left, top, width, height].into_iter().all(f64::is_finite)
+            || width < 0.0
+            || height < 0.0
+        {
             return None;
         }
-        let distance = |[horizontal, vertical]: [f64; 2]| nx * horizontal + ny * vertical + offset;
-        let mut clipped = [[0.0; 2]; 11];
-        let mut count = 0;
-        let mut from = *polygon.get(len.checked_sub(1)?)?;
+        let (right, bottom) = (left + width, top + height);
+        let mut vertices = [[0.0; 2]; CAPACITY];
+        vertices.get_mut(..4)?.copy_from_slice(&[
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+        ]);
+        Some(Self { vertices, len: 4 })
+    }
+
+    fn points(&self) -> &[[f64; 2]] {
+        &self.vertices[..self.len]
+    }
+
+    fn clip(&mut self, plane: [f64; 3]) -> Result<(), ClipPlaneError> {
+        let Some(&last) = self.points().last() else {
+            return Ok(());
+        };
+        if !plane.into_iter().all(f64::is_finite) {
+            return Err(ClipPlaneError::NonFinite);
+        }
+        let distance = |point| plane_distance(plane, point);
+        let mut from = last;
         let mut start = distance(from);
-        for &to in &polygon[..len] {
+        let mut clipped = [[0.0; 2]; CAPACITY];
+        let mut count = 0;
+        for &to in self.points() {
             let end = distance(to);
             if start < 0.0 && end > 0.0 || start > 0.0 && end < 0.0 {
                 let weight = start / (start - end);
-                *clipped.get_mut(count)? = [
+                *clipped.get_mut(count).ok_or(ClipPlaneError::Capacity)? = [
                     from[0] + weight * (to[0] - from[0]),
                     from[1] + weight * (to[1] - from[1]),
                 ];
                 count += 1;
             }
             if end >= 0.0 {
-                *clipped.get_mut(count)? = to;
+                *clipped.get_mut(count).ok_or(ClipPlaneError::Capacity)? = to;
                 count += 1;
             }
             from = to;
             start = end;
         }
-        polygon = clipped;
-        len = count;
+        self.vertices = clipped;
+        self.len = count;
+        Ok(())
     }
-    let polygon = &polygon[..len];
-    if polygon.is_empty()
-        || !depths
-            .iter()
-            .all(|&[nx, ny, offset]| polygon.iter().any(|&[x, y]| nx * x + ny * y + offset > 0.0))
-    {
-        return None;
+
+    fn fan_section(&self, vertices: &[[f64; 2]]) -> Option<Self> {
+        let len = 1 + vertices.len();
+        let mut section = [[0.0; 2]; CAPACITY];
+        *section.first_mut()? = *self.points().first()?;
+        section.get_mut(1..len)?.copy_from_slice(vertices);
+        Some(Self {
+            vertices: section,
+            len,
+        })
     }
-    let mut min = [f64::INFINITY; 2];
-    let mut max = [f64::NEG_INFINITY; 2];
-    for point in polygon {
-        for axis in 0..2 {
-            min[axis] = min[axis].min(point[axis]);
-            max[axis] = max[axis].max(point[axis]);
+
+    fn inside_depths(&self, depths: &[[f64; 3]]) -> bool {
+        depths.iter().all(|&plane| {
+            self.points()
+                .iter()
+                .any(|&vertex| plane_distance(plane, vertex) > 0.0)
+        })
+    }
+
+    fn overlaps(&self, closed: bool) -> bool {
+        let Some((&[x, y], rest)) = self.points().split_first() else {
+            return false;
+        };
+        closed
+            || rest.windows(2).any(|pair| {
+                let [[ax, ay], [bx, by]] = [pair[0], pair[1]];
+                (ax - x) * (by - y) != (ay - y) * (bx - x)
+            })
+    }
+
+    fn bounds(&self, mut map: impl FnMut([f64; 2]) -> Option<[f64; 2]>) -> Option<Rect> {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for &vertex in self.points() {
+            for (axis, value) in map(vertex)?.into_iter().enumerate() {
+                if !value.is_finite() {
+                    return None;
+                }
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
+            }
         }
+        let [x, y, width, height] =
+            [min[0], min[1], max[0] - min[0], max[1] - min[1]].map(|value| value as f32);
+        [x, y, width, height, x + width, y + height]
+            .into_iter()
+            .all(f32::is_finite)
+            .then_some(Rect::new(x, y, width, height))
     }
-    Some(Rect::new(
-        min[0] as f32,
-        min[1] as f32,
-        (max[0] - min[0]) as f32,
-        (max[1] - min[1]) as f32,
-    ))
 }
+
+fn contour_planes(
+    projection: Homography2d,
+    contour: ClipContour<'_>,
+) -> impl Iterator<Item = [f64; 3]> {
+    let polygon = contour.polygon();
+    let linear_box = polygon
+        .is_none()
+        .then(|| rect_planes(projection, contour.bounds, contour.axes));
+    let polygon_edges = polygon.into_iter().flat_map(move |polygon| {
+        polygon.planes().iter().map(move |plane| {
+            let [nx, ny, offset] = plane.map(f64::from);
+            projection.0.map(|column| {
+                let [x, y, w] = column.map(f64::from);
+                -(nx * x + ny * y + offset * w)
+            })
+        })
+    });
+    linear_box.into_iter().flatten().chain(polygon_edges)
+}
+
+const ANCHOR_CLIP_VERTICES: usize = 64;
 
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
@@ -865,6 +1001,8 @@ impl UiTree {
                 || contour.polygon().is_some()
         };
         let mut needs_precision = false;
+        let mut has_polygon = false;
+        let mut has_rounding = false;
         let clipped = self.clip_surface_rect(
             id,
             bounds_in_view,
@@ -872,11 +1010,30 @@ impl UiTree {
             |_| false,
             |contour, world| {
                 needs_precision |= shaped(contour, world);
+                has_polygon |= contour.polygon().is_some();
+                has_rounding |= contour.radii != [0.0; 4];
                 true
             },
         )?;
         if !needs_precision {
             return Some(clipped);
+        }
+        if has_polygon && !point {
+            let projection = transform.homography();
+            let [x, y, w] = projection.0.map(|column| f64::from(column[2]));
+            let near = [x, y, w - NEAR_W];
+            let mut region = ConvexRegion::from_rect(bounds)?;
+            for plane in std::iter::once(near).chain(rect_planes(projection, clipped, [true; 2])) {
+                region.clip(plane).ok()?;
+            }
+            if !region.inside_depths(&[near])
+                || !self.polygonal_anchor_overlap(id, projection, region, 0, closed)
+            {
+                return None;
+            }
+            if !has_rounding {
+                return Some(clipped);
+            }
         }
         self.clip_surface_rect(
             id,
@@ -884,7 +1041,7 @@ impl UiTree {
             closed,
             |_| false,
             |contour, world| {
-                if !shaped(contour, world) {
+                if !shaped(contour, world) || has_polygon && !point && contour.radii == [0.0; 4] {
                     return true;
                 }
                 if point {
@@ -900,14 +1057,65 @@ impl UiTree {
                             closed,
                         )
                     }),
-                    _ => world.homography().inverse().and_then(|inverse| {
-                        let local = inverse.compose(transform.homography()).bounds(bounds)?;
-                        clip_projected_rect(local, world.homography(), clipped)
-                    }),
+                    _ => {
+                        let world = world.homography();
+                        map_rect_between_planes(bounds, transform.homography(), world)
+                            .and_then(|local| clip_projected_rect(local, world, clipped))
+                    }
                 };
                 part.is_some_and(|part| contour_overlaps(contour, part, closed))
             },
         )
+    }
+
+    fn polygonal_anchor_overlap(
+        &self,
+        id: NodeId,
+        projection: Homography2d,
+        mut region: ConvexRegion<ANCHOR_CLIP_VERTICES>,
+        skip: usize,
+        closed: bool,
+    ) -> bool {
+        let mut index = 0;
+        let mut overflow = None;
+        let visible = self.visit_clip_contours(
+            id,
+            true,
+            |_| false,
+            |contour, world| {
+                let relative = world.homography().inverse()?.compose(projection);
+                let depths = mapped_depth_planes(projection, relative);
+                for plane in depths.into_iter().chain(contour_planes(relative, contour)) {
+                    if index >= skip {
+                        match region.clip(plane) {
+                            Ok(()) => {}
+                            Err(ClipPlaneError::Capacity) => {
+                                overflow = Some(index);
+                                return None;
+                            }
+                            Err(ClipPlaneError::NonFinite) => return None,
+                        }
+                    }
+                    index += 1;
+                }
+                (region.overlaps(closed) && region.inside_depths(&depths)).then_some(())
+            },
+        );
+        if visible.is_some() {
+            return true;
+        }
+        let Some(skip) = overflow else {
+            return false;
+        };
+        let points = region.points();
+        let middle = points.len() / 2;
+        [&points[1..=middle], &points[middle..]]
+            .into_iter()
+            .any(|section| {
+                region.fan_section(section).is_some_and(|region| {
+                    self.polygonal_anchor_overlap(id, projection, region, skip, closed)
+                })
+            })
     }
 
     pub(crate) fn visible_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {

@@ -560,9 +560,7 @@ impl UiTree {
         let metrics = metrics.normalized();
         let scope = LayoutScope::new(self, root);
         let presented = self.layout.surface(scope.surface);
-        let direction = presented
-            .viewport
-            .map_or(self.root_direction, |_| presented.direction);
+        let direction = presented.direction_override.unwrap_or(self.root_direction);
         let mut spatial = SpatialCache::default();
         let mut scratch = LayoutState {
             queries: self.layout.queries.clone(),
@@ -2805,8 +2803,7 @@ impl UiTree {
                     .is_some_and(|layer| layer.hide_when_detached)
                     || !self.retain_detached_placement(root)
                         && (dependencies
-                            .into_iter()
-                            .flatten()
+                            .nodes()
                             .any(|node| self.layers.is_positioned(self.routed_root(node)))
                             || reusable_overlay_plan(
                                 self.layer_geometry(root),

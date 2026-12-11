@@ -132,7 +132,30 @@ pub struct AnchorPlacementSpec {
     pub clamp_to_viewport: bool,
 }
 
-pub(crate) type PlacementDependencies = [Option<NodeId>; 4];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementDependencies {
+    pub(crate) surface: Option<NodeId>,
+    pub(crate) panel: Option<NodeId>,
+    pub(crate) anchor: Option<NodeId>,
+    pub(crate) mount: Option<NodeId>,
+    pub(crate) detach_anchor: Option<NodeId>,
+    pub(crate) positioned: bool,
+}
+
+impl PlacementDependencies {
+    pub(crate) fn geometry_nodes(self) -> impl Iterator<Item = NodeId> {
+        [self.surface, self.panel, self.anchor, self.mount]
+            .into_iter()
+            .flatten()
+    }
+
+    pub(crate) fn nodes(self) -> impl Iterator<Item = NodeId> {
+        self.geometry_nodes().chain(
+            self.detach_anchor
+                .filter(|&anchor| Some(anchor) != self.anchor),
+        )
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct PlacementGraph {
@@ -177,11 +200,14 @@ impl PlacementGraph {
             self.order_count += 1;
         }
         for index in 0..self.nodes.len() {
-            for target in self.nodes[index].dependencies.into_iter().flatten() {
+            for target in self.nodes[index].dependencies.nodes() {
                 // The proposal establishes a routing boundary before its first commit.
                 let dependency = std::iter::successors(Some(target), |&id| tree.parent(id))
                     .find(|&id| tree.layers.is_layer_root(id) || proposed == Some(id));
-                let Some(&dependency) = dependency.and_then(|node| self.indices.get(&node)) else {
+                let Some(dependency) = dependency
+                    .and_then(|node| self.indices.get(&node).copied())
+                    .filter(|&index| self.nodes[index].dependencies.positioned)
+                else {
                     continue;
                 };
                 self.edges.push(Dependent {
@@ -286,7 +312,7 @@ impl UiTree {
         evicted: &[NodeId],
     ) -> Result<(), TreeError> {
         let mut graph = std::mem::take(&mut self.layout.placement_graph);
-        for (candidate, dependencies) in self.layer_placement_dependencies(false) {
+        for (candidate, dependencies) in self.layer_placement_dependencies(true) {
             if candidate != root
                 && !evicted.contains(&candidate)
                 && !self.layout.is_exiting(candidate)

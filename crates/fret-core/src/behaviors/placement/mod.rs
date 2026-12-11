@@ -8,7 +8,7 @@ use super::LayerStack;
 use crate::{
     AttrChannel, DirtyFlags, NodeId, UiTree,
     layout::{ArrowLayout, PlacementDependencies},
-    spatial::clip_projected_rect,
+    spatial::{clip_projected_rect, map_rect_between_planes},
     tree::LayerProjection,
 };
 use geometry::ReferenceClipping;
@@ -318,7 +318,7 @@ impl UiTree {
     }
 
     pub(crate) fn geometric_anchor(&self, root: NodeId) -> Option<NodeId> {
-        self.layers.placement_dependencies(root, None)[2]
+        self.layers.placement_dependencies(root, None).anchor
     }
 
     pub(crate) fn layer_placement_dependencies(
@@ -326,18 +326,12 @@ impl UiTree {
         include_detach_checks: bool,
     ) -> impl Iterator<Item = (NodeId, PlacementDependencies)> + '_ {
         self.layers.entries().filter_map(move |entry| {
-            let positioned = self.layers.entry_is_positioned(entry);
-            if !positioned && !(include_detach_checks && entry.layer.hide_when_detached) {
-                return None;
-            }
             let root = entry.layer.root;
-            let mut dependencies = self
+            let dependencies = self
                 .layers
                 .entry_dependencies(entry, self.layer_mount(root));
-            if !positioned {
-                dependencies[2] = entry.layer.placement_anchor();
-            }
-            Some((root, dependencies))
+            (dependencies.positioned || include_detach_checks && entry.layer.hide_when_detached)
+                .then_some((root, dependencies))
         })
     }
 
@@ -386,7 +380,12 @@ impl UiTree {
         let dependencies = self
             .layers
             .entry_dependencies(entry, self.layer_mount(root));
-        let [_, panel, anchor, mount] = dependencies;
+        let PlacementDependencies {
+            panel,
+            anchor,
+            mount,
+            ..
+        } = dependencies;
         let overlay = self.layers.overlay_panel(root).is_some();
         let surface_view = self.placement_viewport(surface)?;
         let inner = if overlay {
@@ -448,8 +447,7 @@ impl UiTree {
         let projectable = panel.is_none_or(|_| panel_projection.is_some())
             && (!reference_required || reference.is_some())
             && dependencies
-                .into_iter()
-                .flatten()
+                .geometry_nodes()
                 .all(|node| node == root || self.placement_dependency_settled(node));
         let mut pipeline = if let Some(spec) = entry.floating {
             input.placement = spec.placement;
@@ -500,15 +498,8 @@ impl UiTree {
         let rtl = self.resolved_layout_direction(anchor).is_rtl();
         if let Some(panel) = input.collision_to_surface {
             let bounds = self.local_bounds(anchor)?;
-            let inverse = panel.inverse()?;
-            let to_panel = inverse.compose(self.world_homography(anchor)?);
             let local = Rect::new(0.0, 0.0, bounds.width, bounds.height);
-            let bounds = if local.width == 0.0 && local.height == 0.0 {
-                let [x, y] = to_panel.point([0.0; 2])?;
-                Rect::new(x, y, 0.0, 0.0)
-            } else {
-                to_panel.bounds(local)?
-            };
+            let bounds = map_rect_between_planes(local, self.world_homography(anchor)?, panel)?;
             let surface_view = input.surface_viewport?;
             input.reference_clip = clip_projected_rect(input.viewport, panel, surface_view)
                 .and_then(|view| self.clip_in_plane(anchor, view, Some(panel)));
@@ -632,6 +623,9 @@ impl UiTree {
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-align", None);
             self.mark_dirty(root, DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y);
             if !modal && status == PlacementStatus::Unprojectable {
+                if self.layer_presentation_is_live(root) {
+                    self.revoke_layer_dismissal(root, crate::tree::next_identity());
+                }
                 self.reconcile_unprojectable_focus();
             }
         }

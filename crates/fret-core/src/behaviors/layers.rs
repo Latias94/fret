@@ -183,6 +183,12 @@ struct DismissOpenBinding {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DismissOpenBindings {
+    target: Option<DismissOpenBinding>,
+    settled_root: Option<DismissOpenBinding>,
+}
+
 #[derive(Debug)]
 pub(super) struct OpenLayer {
     pub(super) layer: Layer,
@@ -190,7 +196,7 @@ pub(super) struct OpenLayer {
     return_focus: SmallVec<[ReturnFocus; 1]>,
     menu_group: NodeId,
     dismiss_attempt: Option<DismissAttempt>,
-    dismiss_open_target: Option<DismissOpenBinding>,
+    dismiss_open_bindings: DismissOpenBindings,
     dismissal_revision: u64,
     exit_editing: LayerClose,
     command_seat: Option<SeatId>,
@@ -1469,7 +1475,6 @@ impl UiTree {
             .iter()
             .filter_map(|entry| {
                 (entry.surface == surface
-                    && entry.dismiss_attempt.is_some()
                     && self.layer_dismissal_blocked(surface, entry.layer.root))
                 .then_some(entry.layer.root)
             })
@@ -1479,7 +1484,7 @@ impl UiTree {
         }
     }
 
-    fn revoke_layer_dismissal(&mut self, root: NodeId, revision: u64) {
+    pub(super) fn revoke_layer_dismissal(&mut self, root: NodeId, revision: u64) {
         if let Some(entry) = self.layers.open_layer_mut(root) {
             entry.dismissal_revision = revision;
             if let Some(attempt) = entry.dismiss_attempt.take() {
@@ -1488,6 +1493,7 @@ impl UiTree {
                     .retain(|queued| *queued != attempt);
             }
         }
+        self.clear_layer_outside_presses(root);
     }
 
     fn revalidate_layer_dismissal(&mut self, root: NodeId) {
@@ -1682,26 +1688,25 @@ impl UiTree {
             .collect();
         for target in targets {
             let _ = self.trigger_for_seat(target.root, &EventKind::Dismiss, source, seat);
-            let binding_owner = if port_settled
-                && target.root == layer.root
-                && target.dismiss_open_target != Some(target.root)
-            {
-                Some(target.root)
-            } else if target.dismiss_open_target.is_some() {
-                self.layers
-                    .open_layer(target.root)
-                    .and_then(|entry| entry.dismiss_open_target)
-                    .filter(|&binding| {
-                        self.dismiss_open_binding(binding.occupant, self.layer_mount(target.root))
-                            == Some(binding)
-                    })
-                    .map(|binding| binding.occupant.node)
-            } else {
-                Some(target.root)
-            };
-            if let Some(binding_owner) = binding_owner {
+            let binding = self.layers.open_layer(target.root).and_then(|entry| {
+                let bindings = entry.dismiss_open_bindings;
+                if port_settled
+                    && target.root == layer.root
+                    && target
+                        .dismiss_open_target
+                        .is_some_and(|owner| owner != target.root)
+                {
+                    bindings.settled_root
+                } else {
+                    bindings.target
+                }
+            });
+            if let Some(binding) = binding.filter(|&binding| {
+                self.dismiss_open_binding(binding.occupant, self.layer_mount(target.root))
+                    == Some(binding)
+            }) {
                 let _ = self.edit_bound_value(
-                    binding_owner,
+                    binding.occupant.node,
                     "open",
                     ValueEdit {
                         mode: EditMode::Absolute(UiValue::Bool(false)),
@@ -1739,7 +1744,7 @@ impl UiTree {
         required_mount: Option<NodeId>,
     ) -> Option<DismissOpenBinding> {
         let mount = self.mount_scope(occupant.node);
-        let (binding, generation) = self.write_binding_with_generation(occupant.node, "open")?;
+        let (binding, generation) = self.open_binding_with_generation(occupant.node)?;
         (occupant.is_live_in(self)
             && self.interaction_mount_live(occupant.node)
             && required_mount.is_none_or(|owner| mount == Some(owner))
@@ -1903,8 +1908,8 @@ impl UiTree {
         {
             return false;
         }
-        let [_, panel, reference, _] = self.layers.entry_dependencies(entry, None);
-        let anchor = reference.or(layer.placement_anchor());
+        let dependencies = self.layers.entry_dependencies(entry, None);
+        let anchor = dependencies.detach_anchor;
         let lost_anchor = anchor.is_some_and(|anchor| {
             if !check_visibility {
                 return !self.anchor_presents_on(surface, anchor);
@@ -1913,8 +1918,8 @@ impl UiTree {
             if self.layers.is_unprojectable_non_modal(anchor_root) {
                 return true;
             }
-            if panel.is_some()
-                && reference.is_some()
+            if dependencies.panel.is_some()
+                && dependencies.anchor.is_some()
                 && self.layers.overlay_panel(layer.root).is_none()
             {
                 self.layer_geometry(layer.root)

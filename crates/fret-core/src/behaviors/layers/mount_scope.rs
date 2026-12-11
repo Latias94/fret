@@ -7,7 +7,9 @@ use smallvec::SmallVec;
 
 use crate::{NodeId, TreeError, UiTree, behaviors::scope::ScopeKind, lifecycle::LayerClose};
 
-use super::{DismissReason, Layer, LayerKind, authored_within};
+use super::{
+    DismissOpenBinding, DismissOpenBindings, DismissReason, Layer, LayerKind, authored_within,
+};
 
 /// An admitted timer for a restricted mount. Dropping it returns the slot.
 #[derive(Debug)]
@@ -75,10 +77,14 @@ impl UiTree {
             self.revoke_layer_dismissal(layer, crate::tree::next_identity());
         }
         for &(layer, _) in &adopting {
+            self.adopt_dismiss_open_bindings(layer, root);
             self.refresh_layer_scope_parent(layer);
         }
         if installing && !self.layers.open.is_empty() {
-            self.reconcile_mount_layer_links(root);
+            self.reconcile_mount_layer_links(
+                |tree, node| tree.mount_scope(node) == Some(root),
+                |_, _| true,
+            );
             for (layer, _) in adopting {
                 if self.layers.is_positioned(layer) && !self.layer_is_retiring(layer) {
                     self.request_layer_placement_update(layer);
@@ -88,6 +94,33 @@ impl UiTree {
             self.reconcile_active_pointer_hover();
         }
         Ok(())
+    }
+
+    fn adopt_dismiss_open_bindings(&mut self, layer: NodeId, mount: NodeId) {
+        let Some(entry) = self.layers.open_layer(layer) else {
+            return;
+        };
+        let adopt = |binding: Option<DismissOpenBinding>| {
+            let original = binding?;
+            if self.mount_scope(original.occupant.node) != Some(mount) {
+                return None;
+            }
+            let adopted = DismissOpenBinding {
+                mount: Some(mount),
+                ..original
+            };
+            // A stale snapshot still identifies the occupant for presentation updates.
+            self.dismiss_open_binding(adopted.occupant, Some(mount))
+                .filter(|&current| current == adopted)
+                .or(Some(original))
+        };
+        let bindings = DismissOpenBindings {
+            target: adopt(entry.dismiss_open_bindings.target),
+            settled_root: adopt(entry.dismiss_open_bindings.settled_root),
+        };
+        if let Some(entry) = self.layers.open_layer_mut(layer) {
+            entry.dismiss_open_bindings = bindings;
+        }
     }
 
     fn validate_adopted_layer_placements(
@@ -190,14 +223,20 @@ impl UiTree {
         None
     }
 
-    pub(crate) fn close_layers_changing_mount(&mut self, root: NodeId, parent: Option<NodeId>) {
+    pub(crate) fn close_layers_changing_mount(
+        &mut self,
+        root: NodeId,
+        parent: Option<NodeId>,
+    ) -> bool {
         if self.layers.mounts.is_empty() || self.layers.open.is_empty() {
-            return;
+            return false;
         }
         let outer_mount =
             |parent: Option<NodeId>| parent.and_then(|node| self.lexical_mount_scope(node, None));
-        if outer_mount(self.parent(root)) == outer_mount(parent) {
-            return;
+        if self.layers.mounts.contains_key(&root)
+            || outer_mount(self.parent(root)) == outer_mount(parent)
+        {
+            return false;
         }
         let next_mount = |node| {
             std::iter::successors(Some(node), |&node| {
@@ -223,9 +262,21 @@ impl UiTree {
             });
             self.restore_layer_focus(recoveries, |tree, node| !authored_within(tree, node, root));
         }
+        true
     }
 
-    fn reconcile_mount_layer_links(&mut self, mount: NodeId) {
+    pub(crate) fn reconcile_reparented_mount_layer_links(&mut self, root: NodeId) {
+        self.reconcile_mount_layer_links(
+            |tree, node| authored_within(tree, node, root),
+            |tree, node| !authored_within(tree, node, root),
+        );
+    }
+
+    fn reconcile_mount_layer_links(
+        &mut self,
+        affected: impl Fn(&Self, NodeId) -> bool,
+        restore_focus_to: impl Fn(&Self, NodeId) -> bool,
+    ) {
         let invalid: SmallVec<[_; 4]> = self
             .layers
             .open
@@ -235,21 +286,30 @@ impl UiTree {
                 let root = layer.root;
                 let owner = self.layer_mount(root);
                 let opener = self.stored_layer_opener(root);
+                let opener_node = opener.map(|opener| opener.node);
                 let parent = layer.parent_layer;
-                let panel = self.portal_parent(root);
-                let anchor = self.geometric_anchor(root);
-                let touches_mount = |node| self.mount_scope(node) == Some(mount);
-                if owner != Some(mount)
-                    && !opener.is_some_and(|opener| touches_mount(opener.node))
-                    && !parent.is_some_and(touches_mount)
-                    && !panel.is_some_and(touches_mount)
-                    && !anchor.is_some_and(touches_mount)
+                let dependencies = self.layers.entry_dependencies(entry, owner);
+                let panel = dependencies.panel;
+                let anchor = dependencies.anchor;
+                let detach_anchor = dependencies
+                    .detach_anchor
+                    .filter(|&node| Some(node) != anchor);
+                if ![
+                    Some(root),
+                    opener_node,
+                    parent,
+                    panel,
+                    anchor,
+                    detach_anchor,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|node| affected(self, node))
                 {
                     return None;
                 }
                 let surface = entry.surface;
                 let exiting = self.layer_is_retiring(root);
-                let opener_node = opener.map(|opener| opener.node);
                 (panel.is_none() && !self.surface_admits_layer_mount(surface, root, owner)
                     || panel.is_some_and(|panel| !self.same_interaction_mount(root, panel))
                     || anchor.is_some_and(|anchor| {
@@ -257,6 +317,9 @@ impl UiTree {
                             || self.layers.portals.get(&root).is_some_and(|portal| {
                                 !self.is_available(anchor) || !portal.host.admits(self, anchor)
                             })
+                    })
+                    || detach_anchor.is_some_and(|anchor| {
+                        !self.layer_anchor_admitted(surface, root, anchor, owner)
                     })
                     || opener.is_some_and(|opener| {
                         !opener.is_live_in(self)
@@ -281,7 +344,7 @@ impl UiTree {
         if !invalid.is_empty() {
             let recoveries = self
                 .close_layers_where(None, LayerClose::Cancel, |_, root| invalid.contains(&root));
-            self.restore_layer_focus(recoveries, |_, _| true);
+            self.restore_layer_focus(recoveries, restore_focus_to);
         }
     }
 
