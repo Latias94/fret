@@ -1833,46 +1833,59 @@ impl Checker<'_> {
                         .scalar_origin(value)
                         .is_some_and(|bits| !(1..=MAX_GRID_TRACKS as i64).contains(&(bits as i64)))
             });
-        let invalid_display = n == "display"
-            && raw_hint.is_none()
-            && (value.ty != TY_U64_ID
-                || analysis.origins(&value).flatten().any(|value| {
-                    base(value.ty) == TY_U64_ID
-                        && analysis.scalar_origin(value).is_some_and(|bits| {
-                            !["auto", "none", "contents"]
-                                .iter()
-                                .any(|name| bits == blake3_64(name.as_bytes()))
+        let invalid_keyword = if raw_hint.is_none()
+            && let Some(cases) = nodes::builtin_property_keywords(n)
+        {
+            let strict_dot_enum = matches!(n, "display" | "border_style");
+            let allows_string = matches!(n, "nine_slice_x" | "nine_slice_y" | "visible_chars_mode");
+            let wrong_type = strict_dot_enum && value.ty != TY_U64_ID;
+            let invalid_origin = value.ty != TY_NULL_LITERAL
+                && analysis.origins(&value).flatten().any(|origin| {
+                    if base(origin.ty) == TY_U64_ID {
+                        analysis.scalar_origin(origin).is_some_and(|bits| {
+                            !cases.iter().any(|case| bits == blake3_64(case.as_bytes()))
                         })
-                }));
-        let invalid_border_style = n == "border_style"
-            && raw_hint.is_none()
-            && (value.ty != TY_U64_ID
-                || analysis.origins(&value).flatten().any(|value| {
-                    base(value.ty) == TY_U64_ID
-                        && analysis.scalar_origin(value).is_some_and(|bits| {
-                            !["solid", "dashed"]
-                                .iter()
-                                .any(|name| bits == blake3_64(name.as_bytes()))
+                    } else if allows_string && base(origin.ty) == TY_STRING_ID {
+                        text(origin).is_some_and(|raw| {
+                            let normalized = raw.replace('-', "_");
+                            !cases.iter().any(|case| *case == normalized)
                         })
-                }));
+                    } else {
+                        false
+                    }
+                });
+            (wrong_type || invalid_origin).then_some(cases)
+        } else {
+            None
+        };
         if invalid_placement {
             self.error(site, &node, "E309", format!("`{n}` must be in 1..=64"));
         }
-        if invalid_display {
-            self.error(
-                site,
-                &node,
-                "E205",
-                "display expects .auto, .none or .contents",
-            );
-        }
-        if invalid_border_style {
-            self.error(
-                site,
-                &node,
-                "E205",
-                "border_style expects .solid or .dashed",
-            );
+        if let Some(cases) = invalid_keyword {
+            let suggestion = std::iter::once(node.clone())
+                .chain(node.descendants())
+                .filter_map(ast::DotEnum::cast)
+                .filter_map(|dot| dot.member())
+                .map(|tok| tok.text().to_owned())
+                .find(|text| !cases.contains(&text.as_str()))
+                .and_then(|bad| closest_keyword(&bad, cases));
+            let message = if n == "display" {
+                "display expects .auto, .none or .contents".to_owned()
+            } else if n == "border_style" {
+                "border_style expects .solid or .dashed".to_owned()
+            } else if let Some(hint) = suggestion {
+                format!("invalid `{n}` value; did you mean `.{hint}`?")
+            } else if cases.len() <= 8 {
+                let list = cases
+                    .iter()
+                    .map(|case| format!(".{case}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("`{n}` expects one of {list}")
+            } else {
+                format!("invalid `{n}` keyword value")
+            };
+            self.error(site, &node, "E205", message);
         }
         if self.role == PackageRole::Mod {
             let folded = tokens::fold(value.clone());
@@ -3007,6 +3020,40 @@ fn color(raw: &str) -> Option<[u32; 4]> {
         }) * a
     };
     Some([lin(r), lin(g), lin(b), a].map(f32::to_bits))
+}
+
+fn closest_keyword<'a>(input: &str, cases: &[&'a str]) -> Option<&'a str> {
+    if let Some(&suffix_match) = cases.iter().find(|&&case| {
+        case.ends_with(input)
+            && case
+                .strip_suffix(input)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    }) {
+        return Some(suffix_match);
+    }
+    let a = input.as_bytes();
+    let mut best: Option<(usize, &'a str)> = None;
+    for &case in cases {
+        let b = case.as_bytes();
+        if a.len().abs_diff(b.len()) > 2 {
+            continue;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut curr = vec![0usize; b.len() + 1];
+        for (i, &ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        let distance = prev[b.len()];
+        if distance <= 2 && best.is_none_or(|(best_dist, _)| distance < best_dist) {
+            best = Some((distance, case));
+        }
+    }
+    best.map(|(_, case)| case)
 }
 
 pub(super) fn property_type(n: &str) -> Option<Ty> {

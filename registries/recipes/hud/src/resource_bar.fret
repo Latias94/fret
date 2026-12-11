@@ -87,7 +87,7 @@ export component ResourceBar(
         gap: $GameTokens.space_xs,
         ...root,
     ) as export part root: Skin<Paint, Typography, Motion> {
-        row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_xs) {
+        row(w: .fill, align_x: .space_between, align_y: .baseline, gap: $GameTokens.space_xs) {
             HudLabel(label: label, font_weight: 700)
             if readout != "" {
                 HudLabel(

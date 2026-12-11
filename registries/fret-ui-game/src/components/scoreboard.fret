@@ -125,7 +125,7 @@ export component Scoreboard(
             header: true,
         )
         for team in teams key team.id {
-            col(w: .fill, role: .rowgroup) {
+            col(w: .fill, role: .group) {
                 row &team_header(
                     w: .fill,
                     bg: $GameTokens.band,

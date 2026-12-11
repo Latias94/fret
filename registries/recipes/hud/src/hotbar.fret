@@ -33,7 +33,7 @@ component HotbarTrigger(label: String, disabled: Bool, selected: Bool, feedback:
         w: clamp(68dp * $GameViewportTokens.scale, .fit, 180dp),
         gap: $GameTokens.space_xs,
         pad: $GameTokens.space_sm,
-        align_y: .between,
+        align_y: .space_between,
         role: .button,
         a11y_label: label,
         selected: selected,
@@ -102,7 +102,7 @@ export component Hotbar(
                     if (item.binding ?? "") != "" || countdown != "" || item.count != null {
                         row(
                             w: .fill,
-                            align_x: .between,
+                            align_x: .space_between,
                             align_y: .center,
                             gap: $GameTokens.space_xs,
                         ) {

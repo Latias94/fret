@@ -137,6 +137,8 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(HOLD_PARTS),
     properties: &[
         LOADING,
+        PropSpec::new("cue-asset", PropType::Asset),
+        PropSpec::new("cue-haptic", PropType::Text),
         PropSpec::new("hold-ms", PropType::Scalar),
         PropSpec::new("cancel-threshold", PropType::Scalar),
         PropSpec::new("decay-rate", PropType::Scalar),
