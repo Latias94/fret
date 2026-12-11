@@ -8,7 +8,7 @@ use crate::{
         KeyOrder, ordered_selection, prepare_range_cursor, repair_selection_endpoints,
         same_selection, sync_selection_readback,
     },
-    virtual_axis::{ReadingAnchor, SegmentTree, SizeModel},
+    virtual_axis::{ReadingAnchor, SizeModel},
 };
 
 use super::*;
@@ -598,19 +598,24 @@ impl TreeView {
         model: &Model,
         row_height: f32,
     ) -> Result<VirtualAxis, TreeViewError> {
-        let sizes = if self.row_heights.is_empty() {
-            SizeModel::Uniform(f64::from(row_height))
-        } else {
-            let sizes = model.visible.iter().map(|&index| {
-                let key = &model.entries[index].key;
-                f64::from(self.row_heights.get(key).copied().unwrap_or(row_height))
-            });
-            SizeModel::Variable(
-                SegmentTree::new(sizes.collect()).ok_or(TreeViewError::InvalidGeometry)?,
-            )
-        };
-        VirtualAxis::new(model.visible.len(), 1, sizes)
-            .filter(|axis| axis.total_size() <= f64::from(f32::MAX))
+        let mut axis = VirtualAxis::new(
+            model.visible.len(),
+            1,
+            SizeModel::Uniform(f64::from(row_height)),
+        )
+        .ok_or(TreeViewError::InvalidGeometry)?;
+        for (key, &height) in &self.row_heights {
+            if let Some(visible) = model
+                .indices
+                .get(key)
+                .and_then(|&index| model.entries[index].visible)
+            {
+                axis.resize(visible.index, f64::from(height))
+                    .ok_or(TreeViewError::InvalidGeometry)?;
+            }
+        }
+        (axis.total_size() <= f64::from(f32::MAX))
+            .then_some(axis)
             .ok_or(TreeViewError::InvalidGeometry)
     }
 

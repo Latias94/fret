@@ -2,14 +2,19 @@ use super::common::fixed;
 
 use fret_core::layout::{
     AlignItems, Direction, Display, FlexDirection, LayoutPass, Length, Overflow, OverflowAnchor,
-    Position, ScrollMode, ViewportMetrics,
+    Position, ScrollMode, Size, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
-use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
-use fret_render::{ClipShape, Color, DrawCmd, DrawList, Rect, UvRect};
+use fret_core::{
+    FlipMode, NodeId, NodeKind, NodeStyle, UiTree, UiValue,
+    behaviors::{Curve, TransitionSpec},
+};
+use fret_render::{
+    Affine2d, BorderWidths, ClipShape, Color, Corners, DrawCmd, DrawList, PixelSnap, Rect, UvRect,
+};
 
-fn pass() -> LayoutPass<'static> {
+fn pass<'a>() -> LayoutPass<'a> {
     LayoutPass::new(ViewportMetrics::new([300.0, 200.0]))
 }
 
@@ -25,6 +30,280 @@ fn draw(tree: &UiTree, root: NodeId) -> DrawList {
     );
     assert!(list.is_balanced());
     list
+}
+
+#[test]
+fn deep_flex_and_grid_layouts_fit_a_one_mebibyte_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for display in [Display::Flex, Display::Grid] {
+                let mut tree = UiTree::new();
+                let style = fixed(100.0, 100.0).with(|style| style.display = display);
+                let root = tree.spawn(NodeKind::Box, style.clone());
+                let mut branch = root;
+                let mut movable = root;
+                for depth in 1..=640 {
+                    branch = tree
+                        .spawn_child(branch, NodeKind::Box, style.clone())
+                        .unwrap();
+                    if depth == 632 {
+                        movable = branch;
+                    }
+                }
+                tree.layout(pass());
+                assert_eq!(tree.len(), 641);
+                assert_eq!(tree.bounds(root).unwrap().width, 100.0);
+                assert_eq!(tree.local_bounds(branch).unwrap().width, 0.0);
+                tree.append_child(root, movable).unwrap();
+                tree.layout(pass());
+                assert_eq!(tree.local_bounds(branch).unwrap().width, 100.0);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn fit_content_row_limit_keeps_intrinsic_width_under_definite_available_space() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        fixed(120.0, 80.0).with(|style| {
+            style.flex_direction = FlexDirection::Column;
+            style.align_items = AlignItems::START;
+        }),
+    );
+    let row = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let growing = tree
+        .spawn_child(
+            row,
+            NodeKind::Text("measured".into()),
+            NodeStyle::default().with(|style| {
+                style.flex_grow = 1.0;
+                style.flex_basis = Length::Px(0.0);
+                style.min_width = Length::Px(0.0);
+            }),
+        )
+        .unwrap();
+    let fixed_sibling = tree
+        .spawn_child(row, NodeKind::Box, fixed(18.0, 16.0))
+        .unwrap();
+    let layout = |tree: &mut UiTree| {
+        tree.layout(pass().with_measure(&mut |_, _, _, _, _| Size {
+            width: 52.0,
+            height: 16.0,
+        }));
+    };
+    layout(&mut tree);
+    assert_eq!(tree.local_bounds(row).unwrap().width, 70.0);
+    assert_eq!(tree.local_bounds(growing).unwrap().width, 52.0);
+    assert_eq!(tree.local_bounds(fixed_sibling).unwrap().x, 52.0);
+
+    tree.node_mut(row)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(120.0))
+        .unwrap();
+    layout(&mut tree);
+    assert_eq!(tree.local_bounds(row).unwrap().width, 120.0);
+    assert_eq!(tree.local_bounds(growing).unwrap().width, 102.0);
+    assert_eq!(tree.local_bounds(fixed_sibling).unwrap().x, 102.0);
+}
+
+fn emitted_quad(list: &DrawList, color: Color) -> (Rect, Affine2d, BorderWidths, Corners) {
+    let mut stack = vec![Affine2d::IDENTITY];
+    for command in list.commands() {
+        let world = *stack.last().unwrap();
+        match *command {
+            DrawCmd::PushTransform(id) => {
+                let [x, y, _, t] = *list.transform(id).unwrap();
+                stack.push(world.compose(Affine2d::from_cols(
+                    [x[0], x[1]],
+                    [y[0], y[1]],
+                    [t[0], t[1]],
+                )));
+            }
+            DrawCmd::PopTransform => {
+                stack.pop();
+            }
+            DrawCmd::SdfQuad {
+                bounds,
+                fill,
+                border_width,
+                paint,
+                ..
+            } if fill == color => {
+                let corners = paint
+                    .map(|id| list.quad_paint(id).unwrap().corners)
+                    .unwrap_or_default();
+                return (bounds, world, border_width, corners);
+            }
+            _ => {}
+        }
+    }
+    panic!("missing quad {color:?}");
+}
+
+#[test]
+fn flip_paint_redraws_box_corners_and_border_and_only_translates_children() {
+    for mode in [FlipMode::Redraw, FlipMode::Scale] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, fixed(240.0, 100.0));
+        let panel = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                fixed(20.25, 30.0).with(|style| {
+                    style.position = Position::Absolute;
+                    style.inset.left = Some(Length::Px(10.25));
+                    style.background = Color::WHITE;
+                    style.border_width = 1.0;
+                    style.border_color = Color::BLACK;
+                    style.corners = Corners::all(4.0);
+                }),
+            )
+            .unwrap();
+        let child = tree
+            .spawn_child(
+                panel,
+                NodeKind::Box,
+                fixed(7.0, 9.0).with(|style| {
+                    style.position = Position::Absolute;
+                    style.inset.left = Some(Length::Px(3.0));
+                    style.background = Color::BLACK;
+                }),
+            )
+            .unwrap();
+        tree.layout(pass());
+        tree.set_layout_transition_with_mode(
+            panel,
+            Some(TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            }),
+            mode,
+        );
+        tree.node_mut(panel)
+            .unwrap()
+            .edit_style(|style| {
+                style.inset.left = Some(Length::Px(30.75));
+                style.width = Length::Px(40.25);
+            })
+            .unwrap();
+        tree.layout(pass());
+        assert!(tree.tick_animations(0.5));
+        let list = draw(&tree, root);
+        let (bounds, world, border_width, corners) = emitted_quad(&list, Color::WHITE);
+        let (child_bounds, child_world, _, _) = emitted_quad(&list, Color::BLACK);
+        assert_eq!(corners, Corners::all(4.0));
+        assert!(PixelSnap::new(1.0, world).is_none());
+        let projected = world.bounds(bounds);
+        assert!((projected.x - 20.5).abs() < 0.0001);
+        assert!((projected.width - 30.5).abs() < 0.0001);
+        let child_width = child_world.bounds(child_bounds).width;
+        let transform_width = tree
+            .world_affine(child)
+            .unwrap()
+            .bounds(Rect::new(0.0, 0.0, 7.0, 9.0))
+            .width;
+        if mode == FlipMode::Redraw {
+            assert_eq!(border_width, BorderWidths::all(1.0));
+            assert!((bounds.width - projected.width).abs() < 0.0001);
+            assert!((child_width - 7.0).abs() < 0.0001);
+            assert!((transform_width - 7.0).abs() < 0.0001);
+        } else {
+            let scale = 30.25 / 40.25;
+            assert_eq!(world.to_cols_array()[0], scale);
+            assert!((border_width.0[0] * scale - 1.0).abs() < 0.0001);
+            assert!(child_width < 6.0);
+            assert!(transform_width < 6.0);
+        }
+    }
+}
+
+#[test]
+fn translating_quads_keep_fractional_edges_until_the_snapped_rest_pose() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        fixed(22.25, 20.0).with(|style| style.background = Color::WHITE),
+    );
+    tree.layout(pass());
+    tree.set_transitions(
+        node,
+        &[(
+            fret_core::behaviors::MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(node)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::from(7.55))
+    );
+    let quad = |tree: &UiTree| {
+        let (bounds, world, ..) = emitted_quad(&draw(tree, node), Color::WHITE);
+        let snap = PixelSnap::new(1.0, world);
+        (
+            world.bounds(snap.map_or(bounds, |snap| snap.rect(bounds))),
+            snap.is_some(),
+        )
+    };
+    assert!(tree.tick_animations(0.99));
+    let (before, snapped) = quad(&tree);
+    assert!(!snapped);
+    assert!(before.x > 7.8 && before.x < 8.0);
+    assert!(tree.tick_animations(0.001));
+    let (after, snapped) = quad(&tree);
+    assert!(!snapped);
+    assert!(after.x > before.x && after.x - before.x < 0.01);
+    assert!(tree.tick_animations(0.01));
+    let (rest, snapped) = quad(&tree);
+    assert!(snapped);
+    assert_eq!(rest.x, 8.0);
+    assert_eq!(rest.x + rest.width, 30.0);
+    assert!((rest.x - after.x).abs() < 0.08);
+}
+
+#[test]
+fn a_translation_that_crosses_identity_keeps_its_edge_correction() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        fixed(22.25, 20.0).with(|style| style.background = Color::WHITE),
+    );
+    tree.layout(pass());
+    assert!(
+        tree.node_mut(node)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::from(-0.25))
+    );
+    tree.set_transitions(
+        node,
+        &[(
+            fret_core::behaviors::MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(node)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::from(0.75))
+    );
+    assert!(tree.tick_animations(0.25));
+    assert!(tree.transform(node).is_none());
+    let (bounds, world, ..) = emitted_quad(&draw(&tree, node), Color::WHITE);
+    assert!(PixelSnap::new(1.0, world).is_none());
+    assert_eq!(world.point([bounds.x, bounds.y])[0], 0.25);
 }
 
 #[test]

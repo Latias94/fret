@@ -4,7 +4,7 @@ use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect}
 use slotmap::SparseSecondaryMap;
 
 use crate::{
-    DirtyFlags, NodeId, UiTree,
+    DirtyFlags, FlipMode, NodeId, UiTree,
     tree::{DenseColumn, release_column, update_sparse},
     value::update,
 };
@@ -106,6 +106,58 @@ impl TransformSpace {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlipProjection {
+    pub(crate) bounds: Rect,
+    pub(crate) mode: FlipMode,
+}
+
+impl FlipProjection {
+    fn redraw_bounds(self, layout: Rect) -> Rect {
+        if self.mode == FlipMode::Redraw {
+            Rect::new(layout.x, layout.y, self.bounds.width, self.bounds.height)
+        } else {
+            layout
+        }
+    }
+
+    fn affine(self, layout: Rect, redraw: bool) -> Affine2d {
+        let [x, y] = [layout.x, layout.y];
+        let [sx, sy] = if redraw && self.mode == FlipMode::Redraw {
+            [1.0; 2]
+        } else {
+            [
+                self.bounds.width / layout.width,
+                self.bounds.height / layout.height,
+            ]
+        };
+        Affine2d::from_cols(
+            [sx, 0.0],
+            [0.0, sy],
+            [self.bounds.x - x * sx, self.bounds.y - y * sy],
+        )
+    }
+
+    fn content_affine(self, layout: Rect) -> Option<Affine2d> {
+        if self.mode == FlipMode::Scale {
+            return None;
+        }
+        let [sx, sy] = [
+            layout.width / self.bounds.width,
+            layout.height / self.bounds.height,
+        ];
+        (sx.is_finite() && sy.is_finite() && [sx, sy] != [1.0; 2]).then(|| {
+            Affine2d::from_cols(
+                [sx, 0.0],
+                [0.0, sy],
+                [layout.x * (1.0 - sx), layout.y * (1.0 - sy)],
+            )
+        })
+    }
+}
+
+pub(crate) type PaintProjection = (Rect, Option<TransformSpace>);
 
 fn snap_world((scale, origin): (f32, [f32; 2]), world: Affine2d) -> Option<PixelSnap> {
     let world = if origin == [0.0; 2] {
@@ -680,6 +732,62 @@ impl UiTree {
         bounds: Rect,
     ) -> Option<TransformSpace> {
         let geometry = self.space_for_bounds(id, bounds);
+        self.with_paint_transform(id, bounds, geometry)
+    }
+
+    pub(crate) fn paint_projection(&self, id: NodeId, bounds: Rect) -> PaintProjection {
+        self.project_paint(
+            id,
+            bounds,
+            self.motion.flips.projection(id, bounds),
+            [0.0; 2],
+        )
+    }
+
+    pub(crate) fn paint_motion_endpoints(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+    ) -> Option<[PaintProjection; 2]> {
+        let flips = self.motion.flips.endpoints(id, bounds);
+        let translations = self.translation_motion_endpoints(id);
+        if flips.is_none() && translations.is_none() {
+            return None;
+        }
+        let flips = flips.map_or([None; 2], |endpoints| endpoints.map(Some));
+        let translations = translations.unwrap_or_default();
+        Some(std::array::from_fn(|i| {
+            self.project_paint(id, bounds, flips[i], translations[i])
+        }))
+    }
+
+    fn project_paint(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        flip: Option<FlipProjection>,
+        translation: [f32; 2],
+    ) -> PaintProjection {
+        let geometry = self.project_bounds(
+            id,
+            bounds,
+            self.layer_projections.get(id),
+            flip,
+            Some(translation),
+        );
+        let paint = self.with_paint_transform(id, bounds, geometry);
+        (
+            flip.map_or(bounds, |flip| flip.redraw_bounds(bounds)),
+            paint,
+        )
+    }
+
+    fn with_paint_transform(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        geometry: Option<TransformSpace>,
+    ) -> Option<TransformSpace> {
         let Some(&transform) = self.spatial.paint_transforms.get(id) else {
             return geometry;
         };
@@ -798,6 +906,37 @@ impl UiTree {
     }
 
     pub(crate) fn child_space(&self, id: NodeId, world: TransformSpace) -> TransformSpace {
+        let world = if self.motion.flips.contains(id) {
+            // An identity parent is used to retrieve the relative edge for an upward walk.
+            let bounds = if world == TransformSpace::IDENTITY {
+                self.local_bounds(id)
+                    .map(|r| Rect::new(0.0, 0.0, r.width, r.height))
+            } else {
+                self.bounds(id)
+            };
+            bounds.map_or(world, |bounds| self.flip_content_space(id, bounds, world))
+        } else {
+            world
+        };
+        self.scrolled_space(id, world)
+    }
+
+    fn flip_content_space(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        world: TransformSpace,
+    ) -> TransformSpace {
+        self.motion
+            .flips
+            .projection(id, bounds)
+            .and_then(|flip| flip.content_affine(bounds))
+            .map_or(world, |content| {
+                world.compose(TransformSpace::Affine(content))
+            })
+    }
+
+    fn scrolled_space(&self, id: NodeId, world: TransformSpace) -> TransformSpace {
         let scroll = self.visual_scroll_offset(id);
         if scroll == [0.0; 2] {
             world
@@ -922,13 +1061,32 @@ impl UiTree {
         bounds: Rect,
         projection: Option<&crate::tree::LayerProjection>,
     ) -> Option<TransformSpace> {
+        self.project_bounds(
+            id,
+            bounds,
+            projection,
+            self.motion.flips.projection(id, bounds),
+            None,
+        )
+    }
+
+    // A paint sample adds endpoint translation before the optional paint-only effect.
+    // Spatial border mappings retain the final layout box as their input domain.
+    fn project_bounds(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+        projection: Option<&crate::tree::LayerProjection>,
+        flip: Option<FlipProjection>,
+        paint_translation: Option<[f32; 2]>,
+    ) -> Option<TransformSpace> {
         let sticky = self.sticky_offset(id);
         let offset = projection.map_or([0.0; 2], |projection| projection.offset);
-        let offset = [offset[0] + sticky[0], offset[1] + sticky[1]];
+        let translation = paint_translation.unwrap_or_default();
+        let offset = std::array::from_fn(|axis| offset[axis] + sticky[axis] + translation[axis]);
         let placement =
             (offset != [0.0; 2]).then(|| TransformSpace::Affine(Affine2d::translation(offset)));
-        let flip = self.motion.flips.projection(id, bounds);
-        let displayed = flip.map_or(bounds, |(rect, _)| rect);
+        let displayed = flip.map_or(bounds, |flip| flip.bounds);
         let local = self
             .presentation_transform(id, projection)
             .map(|transform| {
@@ -938,8 +1096,8 @@ impl UiTree {
                     TransformSpace::Projective(transform.matrix4(displayed))
                 }
             });
-        let local = flip.map_or(local, |(_, resize)| {
-            let resize = TransformSpace::Affine(resize);
+        let local = flip.map_or(local, |flip| {
+            let resize = TransformSpace::Affine(flip.affine(bounds, paint_translation.is_some()));
             Some(local.map_or(resize, |local| local.compose(resize)))
         });
         match (placement, local) {
@@ -1012,6 +1170,16 @@ impl UiTree {
 
     pub(crate) fn space_snap(&self, id: NodeId, world: TransformSpace) -> Option<PixelSnap> {
         self.clip_snap(id, world.snap_affine()?)
+    }
+
+    pub(crate) fn paint_snap(
+        &self,
+        id: NodeId,
+        scale: f32,
+        world: TransformSpace,
+    ) -> Option<PixelSnap> {
+        let (_, origin) = self.screen_snap(id)?;
+        snap_world((scale, origin), world.snap_affine()?)
     }
 
     pub(crate) fn clip_snap(&self, id: NodeId, world: Affine2d) -> Option<PixelSnap> {
@@ -1120,6 +1288,17 @@ impl UiTree {
             if node != id
                 && let Some(shape) = self.child_clip_shape(node, bounds)
             {
+                let clip_bounds = self
+                    .motion
+                    .flips
+                    .projection(node, bounds)
+                    .map_or(bounds, |flip| flip.redraw_bounds(bounds));
+                let world = self.flip_content_space(node, bounds, world);
+                let shape = if clip_bounds != bounds {
+                    self.padding_clip(node, clip_bounds, self.styles.clip_axes(node))
+                } else {
+                    shape
+                };
                 let snap = world
                     .snap_affine()
                     .and_then(|affine| snap_world(snap?, affine));
@@ -1158,7 +1337,16 @@ impl UiTree {
             world = if let Some(cached) = self.cached_world_space(node) {
                 cached
             } else {
-                let parent_world = parent.map_or(world, |parent| self.child_space(parent, world));
+                let parent_world = parent.map_or(world, |parent| {
+                    let world = self.local_bounds(parent).map_or(world, |bounds| {
+                        self.flip_content_space(
+                            parent,
+                            Rect::new(0.0, 0.0, bounds.width, bounds.height),
+                            world,
+                        )
+                    });
+                    self.scrolled_space(parent, world)
+                });
                 parent_world.compose(self.parent_space(node, parent)?)
             };
             visit(node, world)?;
