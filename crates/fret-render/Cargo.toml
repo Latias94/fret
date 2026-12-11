@@ -18,7 +18,8 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
-raster = ["dep:png", "dep:skrifa", "dep:zeno"]
+raster = ["dep:skrifa", "dep:zeno"]
+raster-png = ["raster", "dep:png"]
 
 [dependencies]
 bytemuck = { workspace = true }

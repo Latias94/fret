@@ -550,10 +550,10 @@ dependencies = [
  "parley",
  "rustc-hash 2.1.4",
  "serde",
+ "skrifa 0.50.0",
  "slotmap",
  "smallvec",
  "smol_str",
- "swash",
  "taffy",
  "thiserror",
  "unicode-segmentation",
@@ -565,7 +565,6 @@ version = "0.2.0"
 dependencies = [
  "fret-render",
  "rustc-hash 2.1.4",
- "swash",
 ]
 
 [[package]]
@@ -747,10 +746,11 @@ name = "fret-render"
 version = "0.2.0"
 dependencies = [
  "bytemuck",
+ "png",
  "serde",
  "skrifa 0.50.0",
  "smallvec",
- "swash",
+ "zeno",
 ]
 
 [[package]]
@@ -873,7 +873,6 @@ dependencies = [
  "etagere",
  "fret-render",
  "rustc-hash 2.1.4",
- "swash",
  "thiserror",
  "wgpu",
 ]

@@ -1,5 +1,6 @@
 //! Embedded bitmap strikes in sRGB or linear coverage.
 
+#[cfg(feature = "raster-png")]
 use std::io::Cursor;
 
 use skrifa::{
@@ -163,6 +164,7 @@ fn valid_size(size: [u32; 2], limit: u32) -> bool {
     size.into_iter().all(|extent| (1..=limit).contains(&extent))
 }
 
+#[cfg(feature = "raster-png")]
 fn decode_png(bytes: &[u8], out: &mut Vec<u8>) -> Option<[u32; 2]> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(
@@ -196,6 +198,11 @@ fn decode_png(bytes: &[u8], out: &mut Vec<u8>) -> Option<[u32; 2]> {
         _ => return None,
     }
     Some(size)
+}
+
+#[cfg(not(feature = "raster-png"))]
+fn decode_png(_bytes: &[u8], _out: &mut Vec<u8>) -> Option<[u32; 2]> {
+    None
 }
 
 fn bearings(
@@ -332,6 +339,7 @@ mod tests {
         assert_eq!(decoder.decoded, [255, 0, 0, 128, 0, 0, 0, 0]);
     }
 
+    #[cfg(feature = "raster-png")]
     #[test]
     fn opaque_truecolor_and_grayscale_pngs_expand_to_rgba() {
         for (color, source, expected) in [

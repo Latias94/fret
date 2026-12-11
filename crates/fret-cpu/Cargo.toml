@@ -18,7 +18,7 @@ exclude = ["/tests/", "/src/**/tests.rs"]
 workspace = true
 
 [dependencies]
-fret-render = { workspace = true, features = ["raster"] }
+fret-render = { workspace = true, features = ["raster-png"] }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]
