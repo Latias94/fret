@@ -10,8 +10,8 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    ActionPermission, BlueprintDraft, DataStore, MountId, NodeAddress, PatchOp, SandboxLimit,
-    SandboxPolicy, ValidationKind, parse_blueprint,
+    ActionPermission, BlueprintDraft, DataStore, MountId, SandboxLimit, SandboxPolicy,
+    ValidationKind, parse_blueprint,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
 };
 
@@ -180,16 +180,7 @@ fn restricted_mounts_share_a_surface_without_sharing_modal_input_or_overlay_slot
     let mut tighter = a.sandbox_policy().unwrap().clone();
     tighter.limits.max_overlays = 0;
     let issues = draft
-        .apply(
-            &mut ui.tree,
-            &mut ui.store,
-            &mut a,
-            &tighter,
-            [PatchOp::UpdateProps {
-                target: NodeAddress::Key("first".into()),
-                props: Vec::new(),
-            }],
-        )
+        .apply(&mut ui.tree, &mut ui.store, &mut a, &tighter, [])
         .unwrap_err();
     assert_eq!(
         issues[0].kind,
@@ -252,8 +243,17 @@ fn restricted_mounts_share_a_surface_without_sharing_modal_input_or_overlay_slot
     );
     assert!(ui.tree.close_layer(global.root));
 
-    let delta = a.unmount(&mut ui.tree, &mut ui.store);
-    ui.base.reconcile(&mut ui.tree, &mut ui.store, &a, &delta);
+    assert!(ui.tree.close_layer(a_extra.root));
+    draft
+        .apply(&mut ui.tree, &mut ui.store, &mut a, &tighter, [])
+        .unwrap();
+    assert_eq!(a.sandbox_policy().unwrap().limits.max_overlays, 0);
+    assert_eq!(
+        ui.tree.open_layer(ui.surface, a_extra),
+        Err(TreeError::MountOverlayLimit(0))
+    );
+
+    ui.base.unmount(&mut ui.tree, &mut ui.store, &mut a);
     assert!(!ui.tree.layers().contains(a_extra.root));
     assert!(ui.tree.layers().contains(b_modal.root));
     let remount = ui.mount("mod.a");

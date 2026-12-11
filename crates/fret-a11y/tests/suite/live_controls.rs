@@ -14,7 +14,11 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue, parse_blueprint,
+    patch::MountedBlueprint,
+    runtime::{BundleMountOptions, FretBundle},
+};
 
 struct IgnoreChanges;
 
@@ -173,29 +177,140 @@ fn focus(consumer: &Tree) -> AccessId {
 }
 
 #[test]
+fn bundle_updates_text_runs_and_authored_range_together() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly reading: Number
+export component Main() {
+    col {
+        text &readout(f"Reading {reading:.1}", w: 150px, h: 28px)
+        frame &meter(role: .progressbar, aria_valuenow: reading, aria_valuemin: 5,
+                     aria_valuemax: 50, aria_valuetext: f"{reading:.1} units",
+                     w: 150px, h: 16px)
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut store = DataStore::new();
+    let reading = store.path("reading");
+    assert!(store.set(reading, 12.0.into()));
+    let mut tree = UiTree::new();
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[reading],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut base = BaseRuntime::default();
+    base.attach_bundle(&mut tree, &mut store, &mount).unwrap();
+    let mut text = TextLayoutCache::new();
+    text.register_font_bytes(ttf_noto_sans::REGULAR);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let root = mount.root();
+    let readout = mount.named_node("readout").unwrap();
+    let meter = mount.named_node("meter").unwrap();
+    let mut project = |tree: &mut UiTree, bridge: &mut Accessibility| {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([240.0, 100.0])).with_text(&mut text, 1.0),
+        );
+        bridge.update(
+            tree,
+            root,
+            &mut text,
+            GraftTarget {
+                tree_id: TreeId::ROOT,
+                scale: 1.0,
+            },
+        )
+    };
+    let [initial]: [_; 1] = project(&mut tree, &mut bridge).try_into().unwrap();
+    let mut consumer = Tree::new(initial, true);
+    assert!(store.set(reading, 24.0.into()));
+    base.flush_bundle(&mut tree, &mut store, &mut mount)
+        .unwrap();
+    for update in project(&mut tree, &mut bridge) {
+        consumer.update_and_process_changes(update, &mut IgnoreChanges);
+    }
+    let readout = bridge.published_id(readout).unwrap();
+    let meter = bridge.published_id(meter).unwrap();
+    let label = lookup(&consumer, readout).unwrap();
+    let runs: String = label
+        .children()
+        .filter(|child| child.role() == Role::TextRun)
+        .filter_map(|child| child.data().value())
+        .collect();
+    assert_eq!(runs, "Reading 24.0");
+    let run_ids: Vec<_> = label.children().map(|child| child.locate().0).collect();
+    let range = lookup(&consumer, meter).unwrap();
+    assert_eq!(range.numeric_value(), Some(24.0));
+    assert_eq!(range.min_numeric_value(), Some(5.0));
+    assert_eq!(range.max_numeric_value(), Some(50.0));
+    assert_eq!(range.data().value(), Some("24.0 units"));
+    assert!(!range.data().supports_action(Action::SetValue));
+
+    tree.node_mut(root)
+        .unwrap()
+        .set_semantics(Some(fret_core::semantics::SemanticsNode::default().with(
+            |semantics| semantics.flags = fret_core::semantics::SemanticsFlags::SECRET,
+        )))
+        .unwrap();
+    for update in project(&mut tree, &mut bridge) {
+        consumer.update_and_process_changes(update, &mut IgnoreChanges);
+    }
+    assert!(
+        run_ids
+            .into_iter()
+            .all(|id| lookup(&consumer, id).is_none())
+    );
+    let label = lookup(&consumer, readout).unwrap();
+    assert!(label.children().next().is_none());
+    assert_eq!(label.data().value(), None);
+    let range = lookup(&consumer, meter).unwrap();
+    assert_eq!(range.numeric_value(), None);
+    assert_eq!(range.data().value(), None);
+}
+
+#[test]
 fn multi_combobox_updates_selected_options_while_the_query_keeps_focus() {
     for skin in [
-        r#"box @part(chip) { item-key: "alpha";
-               box @part(chip-remove) { key: "remove"; width: 22px; height: 25px; aria-label: "Remove Alpha" }
-           }
-           text_input @part(input) { key: "entry"; width: 120px; height: 25px }
-           col @part(content) { key: "results";
-               text("Alpha") @part(option) { key: "alpha"; item-key: "alpha"; height: 22px }
-               text("Beta") @part(option) { key: "beta"; item-key: "beta"; height: 22px }
-           }"#,
         r#"row {
-               text("×") @part(chip-remove) { item-key: "alpha"; key: "remove"; width: 22px; height: 25px; aria-label: "Remove Alpha" }
-               box { text_input @part(input) { key: "entry"; width: 120px; height: 25px } }
-           }
-           box @part(content) { key: "results"; flex-direction: "column";
-               box @part(option) { key: "alpha"; item-key: "alpha"; height: 22px; text("Alpha") }
-               box @part(option) { key: "beta"; item-key: "beta"; height: 22px; text("Beta") }
-           }"#,
+    row(item_key: "alpha") as export part chip {
+        row(key: "remove", w: 22px, h: 25px, hit: .opaque, a11y_label: "Remove Alpha") as export part chip_remove
+    }
+    text_input(key: "entry", w: 120px, h: 25px) as export part input
+}
+col(key: "results") as export part content {
+    text("Alpha", key: "alpha", item_key: "alpha", h: 22px) as export part option
+    text("Beta", key: "beta", item_key: "beta", h: 22px) as export part option
+}"#,
+        r#"row {
+    text("×", item_key: "alpha", key: "remove", w: 22px, h: 25px, hit: .opaque, a11y_label: "Remove Alpha") as export part chip_remove
+    row {
+        text_input(key: "entry", w: 120px, h: 25px) as export part input
+    }
+}
+col(key: "results") as export part content {
+    row(key: "alpha", item_key: "alpha", h: 22px) as export part option {
+        text("Alpha")
+    }
+    row(key: "beta", item_key: "beta", h: 22px) as export part option {
+        text("Beta")
+    }
+}"#,
     ] {
         let mut ui = Ui::new(&format!(
             r#"@fret(1)
-template Main {{
-    combobox {{ multiple: true; default-value: ["alpha"]; {skin} }}
+export component Main() {{
+    combobox(multiple: true, default_value: ["alpha"]) {{
+        {skin}
+    }}
 }}
 "#
         ));
@@ -247,6 +362,11 @@ template Main {{
         assert!(lookup(&consumer, beta).is_none());
         assert_eq!(focus(&consumer), ui.id("entry"));
 
+        let target = ui.node("remove");
+        assert_eq!(
+            ui.tree.hit_test(ui.mount.root(), ui.center(target)),
+            Some(target)
+        );
         ui.click("remove");
         ui.refresh(&mut consumer);
         assert!(
@@ -260,24 +380,30 @@ template Main {{
 #[test]
 fn pin_slots_are_decorative_and_masked_editor_updates_keep_one_focus_target() {
     for skin in [
-        r#"text &caption("Security code") { key: "caption" }
-           text_input @part(input) { key: "entry"; labelled-by: &caption; width: 140px; height: 30px }
-           text("") @part(slot) { key: "first" }
-           text("") @part(slot) { key: "second" }
-           text("") @part(slot) { key: "third" }"#,
+        r#"text &caption("Security code", key: "caption")
+text_input(key: "entry", labelled_by: &caption, w: 140px, h: 30px) as export part input
+text("", key: "first") as export part slot
+text("", key: "second") as export part slot
+text("", key: "third") as export part slot"#,
         r#"row {
-               box @part(slot) { key: "first"; text("") { key: "digit" } }
-               text("") @part(slot) { key: "second" }
-               text("") @part(slot) { key: "third" }
-           }
-           box { text &caption("Security code") { key: "caption" } }
-           box { text_input @part(input) { key: "entry"; labelled-by: &caption; width: 140px; height: 30px } }"#,
+    row(key: "first") as export part slot {
+        text("", key: "digit")
+    }
+    text("", key: "second") as export part slot
+    text("", key: "third") as export part slot
+}
+row {
+    text &caption("Security code", key: "caption")
+}
+row {
+    text_input(key: "entry", labelled_by: &caption, w: 140px, h: 30px) as export part input
+}"#,
     ] {
         for mask in [false, true] {
             let mut ui = Ui::new(&format!(
                 r#"@fret(1)
-template Main {{
-    pin_input {{ length: 3; pattern: "numeric"; mask: {mask};
+export component Main() {{
+    pin_input(length: 3, pattern: "numeric", mask: {mask}) {{
         {skin}
     }}
 }}
@@ -320,9 +446,9 @@ template Main {{
 fn native_pin_replacement_filters_before_the_editor_length_limit() {
     let mut ui = Ui::new(
         r#"@fret(1)
-template Main {
-    pin_input { key: "pin"; length: 4; pattern: "numeric"; default-value: "1234";
-        text_input @part(input) { key: "entry"; max-length: 4; width: 140px; height: 30px }
+export component Main() {
+    pin_input(key: "pin", length: 4, pattern: "numeric", default_value: "1234") {
+        text_input(key: "entry", max_length: 4, w: 140px, h: 30px) as export part input
     }
 }
 "#,
@@ -396,23 +522,26 @@ template Main {
 #[test]
 fn a_scrub_group_reaches_the_native_spin_buttons_in_one_update() {
     let source = r#"@fret(1)
-template Main {
-    col {
-        align-items: "start"
-        drag_number { scrub-group: "axis"; default-value: 10; flex-direction: "row";
-            box @part(handle) { width: 80px; height: 30px }
-            text_input @part(input) { key: "x"; aria-label: "X"; width: 40px; height: 30px }
+export component Main() {
+    col(align_x: .start) {
+        drag_number(scrub_group: "axis", default_value: 10) {
+            row {
+                row(w: 80px, h: 30px, hit: .opaque) as export part handle
+                text_input(key: "x", a11y_label: "X", w: 40px, h: 30px) as export part input
+            }
         }
-        drag_number { scrub-group: "axis"; default-value: 20; flex-direction: "row";
-            box @part(handle) { width: 80px; height: 30px }
-            text_input @part(input) { key: "y"; aria-label: "Y"; width: 40px; height: 30px }
+        drag_number(scrub_group: "axis", default_value: 20) {
+            row {
+                row(w: 80px, h: 30px, hit: .opaque) as export part handle
+                text_input(key: "y", a11y_label: "Y", w: 40px, h: 30px) as export part input
+            }
         }
     }
 }
 "#;
     let wrapped = source.replace(
-        "box @part(handle) { width: 80px; height: 30px }",
-        "box { text(\"Drag\") @part(handle) { width: 80px; height: 30px } }",
+        "row(w: 80px, h: 30px, hit: .opaque) as export part handle",
+        "row { text(\"Drag\", w: 80px, h: 30px, hit: .opaque) as export part handle }",
     );
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::new(source);
@@ -445,33 +574,41 @@ template Main {
 fn close_width_lock_keeps_the_native_tab_geometry_until_pointer_leave() {
     let source = r#"@fret(1)
 extern first: Bool
-action close(RowKey)
-template Main {
-    tabs { default-value: "first"; lock-close-width: true;
-        on close(request) => emit close(request.key)
-        row @part(strip) { width: 240px; height: 30px;
+action close_tab(String)
+component ClosableTabs() wraps headless::Tabs {
+    event close(key: String)
+    tabs(default_value: "first", lock_close_width: true) {
+        row(w: 240px, h: 30px) as export part strip {
             if (first) {
-                row @part(tab) { item-key: "first"; flex-grow: 1;
-                    box @part(close) { key: "close-first"; width: 30px; height: 30px; aria-label: "Close first" }
+                row(key: "first", item_key: "first", w: 1fr) as export part tab {
+                    row(key: "close-first", w: 30px, h: 30px, hit: .opaque, a11y_label: "Close first") as export part close
                 }
             }
-            row @part(tab) { key: "second"; item-key: "second"; flex-grow: 1; aria-label: "Second";
-                box @part(close) { width: 30px; height: 30px; aria-label: "Close second" }
+            row(key: "second", item_key: "second", a11y_label: "Second", w: 1fr) as export part tab {
+                row(w: 30px, h: 30px, hit: .opaque, a11y_label: "Close second") as export part close
             }
         }
     }
 }
+export component Main() {
+    ClosableTabs { on close(key: closed) => emit close_tab(closed) }
+}
 "#;
-    let wrapped = source
-        .replace("box @part(close) {", "box { text(\"×\") @part(close) {")
-        .replace(
-            "aria-label: \"Close first\" }",
-            "aria-label: \"Close first\" } }",
-        )
-        .replace(
-            "aria-label: \"Close second\" }",
-            "aria-label: \"Close second\" } }",
-        );
+    let wrapped = ["first", "second"]
+        .into_iter()
+        .fold(source.to_owned(), |source, tab| {
+            let key = if tab == "first" {
+                r#"key: "close-first", "#
+            } else {
+                ""
+            };
+            let props =
+                format!(r#"{key}w: 30px, h: 30px, hit: .opaque, a11y_label: "Close {tab}""#);
+            source.replace(
+                &format!("row({props}) as export part close"),
+                &format!(r#"row {{ text("×", {props}) as export part close }}"#),
+            )
+        });
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::with_values(source, &[("first", true.into())]);
         let mut consumer = ui.consumer();
@@ -481,8 +618,17 @@ template Main {
             .bounding_box()
             .unwrap()
             .width();
+        ui.focus("second");
+        assert_eq!(ui.tree.focused(), Some(ui.node("second")));
+        let close_button = ui.node("close-first");
+        assert_eq!(
+            ui.tree.hit_test(ui.mount.root(), ui.center(close_button)),
+            Some(close_button)
+        );
         ui.click("close-first");
+        assert_eq!(ui.tree.focused(), Some(ui.node("first")));
         ui.set("first", false);
+        assert_eq!(ui.tree.focused(), Some(ui.node("second")));
         ui.refresh(&mut consumer);
         let tab = lookup(&consumer, second).unwrap();
         assert_eq!(tab.role(), Role::Tab);
@@ -509,33 +655,26 @@ template Main {
 #[test]
 fn dismissed_toast_retires_natively_while_the_next_dismiss_button_stays_put() {
     let source = r#"@fret(1)
-template Main {
-    toast_viewport { key: "deck"; default-expanded: true; width: 140px;
-        flex-direction: "column"; gap: 12px; pointer-filter: "ignore-self";
-        row @part(item) { height: 30px;
-            text("") @part(message)
-            box @part(toast-dismiss) { key: "close-first"; width: 30px; height: 30px; aria-label: "Dismiss first" }
+export component Main() wraps headless::ToastViewport {
+    col(key: "deck", default_expanded: true, w: 140px, gap: 12px, hit: .passthrough) {
+        row(h: 30px) as export part item {
+            text("") as export part message
+            row(key: "close-first", w: 30px, h: 30px, hit: .opaque, a11y_label: "Dismiss first") as export part toast_dismiss
         }
-        row @part(item) { height: 30px;
-            text("") @part(message)
-            box @part(toast-dismiss) { key: "close-second"; width: 30px; height: 30px; aria-label: "Dismiss second" }
+        row(h: 30px) as export part item {
+            text("") as export part message
+            row(key: "close-second", w: 30px, h: 30px, hit: .opaque, a11y_label: "Dismiss second") as export part toast_dismiss
         }
     }
 }
 "#;
-    let wrapped = source
-        .replace(
-            "box @part(toast-dismiss) {",
-            "box { text(\"×\") @part(toast-dismiss) {",
+    let wrapped = ["first", "second"].into_iter().fold(source.to_owned(), |source, toast| {
+        let props = format!(r#"key: "close-{toast}", w: 30px, h: 30px, hit: .opaque, a11y_label: "Dismiss {toast}""#);
+        source.replace(
+            &format!("row({props}) as export part toast_dismiss"),
+            &format!(r#"row {{ text("×", {props}) as export part toast_dismiss }}"#),
         )
-        .replace(
-            "aria-label: \"Dismiss first\" }",
-            "aria-label: \"Dismiss first\" } }",
-        )
-        .replace(
-            "aria-label: \"Dismiss second\" }",
-            "aria-label: \"Dismiss second\" } }",
-        );
+    });
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::new(source);
         let deck = ui.base.control(ui.node("deck")).unwrap();
@@ -575,22 +714,31 @@ template Main {
 fn tooltip_description_only_enters_the_native_tree_for_truncated_text() {
     let nested = r#"@fret(1)
 extern wide: Bool
-template Main {
-    tooltip { only-when-truncated: true; delay: 30ms;
-        box @part(trigger) { key: "trigger"; width: wide ? 300px : 40px; height: 36px; aria-label: "Title";
-            text("A long, overflowing name") { white-space: "nowrap"; text-overflow: "ellipsis"; min-width: 0px }
+export component Main() {
+    tooltip(only_when_truncated: true, delay: 30ms) {
+        row(key: "trigger", w: wide ? 300px : 40px, h: 36px, hit: .opaque, a11y_label: "Title") as export part trigger {
+            text("A long, overflowing name", truncate: true, w: 1fr)
         }
-        text("Full document name") @part(content) { key: "help" }
+        text("Full document name", key: "help") as export part content
     }
 }
 "#;
     let direct = r#"@fret(1)
 extern wide: Bool
-template Main {
-    tooltip { only-when-truncated: true; delay: 30ms;
-        text("A long, overflowing name") @part(trigger) { key: "trigger"; width: wide ? 300px : 40px; height: 36px;
-            white-space: "nowrap"; text-overflow: "ellipsis"; min-width: 0px; aria-label: "Title" }
-        box @part(content) { key: "help"; text("Full document name") }
+export component Main() {
+    tooltip(only_when_truncated: true, delay: 30ms) {
+        text(
+            "A long, overflowing name",
+            key: "trigger",
+            w: wide ? 300px : 40px,
+            h: 36px,
+            hit: .opaque,
+            truncate: true,
+            a11y_label: "Title",
+        ) as export part trigger
+        row(key: "help") as export part content {
+            text("Full document name")
+        }
     }
 }
 "#;
@@ -632,14 +780,22 @@ template Main {
 #[test]
 fn radial_confirmation_clears_the_active_native_option_on_move() {
     let source = r#"@fret(1)
-template Main {
-    radial_menu { key: "radial"; width: 180px; height: 180px; drag-through: true; confirm-radius: 45;
-        box @part(item) { key: "east"; item-key: "east"; width: 22px; height: 22px; aria-label: "East" }
-        box @part(item) { item-key: "west"; width: 22px; height: 22px; aria-label: "West" }
+export component Main() {
+    radial_menu(key: "radial", w: 180px, h: 180px, drag_through: true, confirm_radius: 45) {
+        row(key: "east", item_key: "east", w: 22px, h: 22px, a11y_label: "East") as export part item
+        row(item_key: "west", w: 22px, h: 22px, a11y_label: "West") as export part item
     }
 }
 "#;
-    let labels = source.replace("box @part(item)", "text(\"Direction\") @part(item)");
+    let labels = source
+        .replace(
+            "row(key: \"east\", item_key:",
+            "text(\"Direction\", key: \"east\", item_key:",
+        )
+        .replace(
+            "row(item_key: \"west\",",
+            "text(\"Direction\", item_key: \"west\",",
+        );
     for source in [source, labels.as_str()] {
         let mut ui = Ui::new(source);
         let mut consumer = ui.consumer();
@@ -675,25 +831,32 @@ template Main {
 #[test]
 fn tree_swipe_leaves_checked_semantics_to_the_hosts_row_model() {
     let source = r#"@fret(1)
-action toggled(Object)
-template Main {
-    tree_view { key: "outline"; row-template: "Row"; row-height: 28; swipe-toggle: true;
-        width: 160px; height: 100px; on toggle(request) => emit toggled(request)
-        scroll_view { width: 100%; height: 100%; scroll-axis: "vertical"; host_slot @part(content) { key: "rows" } }
+action toggled(key: String, checked: Bool)
+component SwipeTree() wraps headless::TreeView {
+    event toggle(key: String, checked: Bool)
+    col(key: "outline", row_template: "Row", row_height: 28, swipe_toggle: true, w: 160px, h: 100px) {
+        scroll_view(w: 100%, h: 100%, axis: .y) {
+            host_slot(key: "rows", w: .fill, h: .fit) as part content
+        }
     }
 }
-template Row {
-    state row_key: RowKey = ""
+export component Main() {
+    SwipeTree { on toggle(key: row, checked: next) => emit toggled(key: row, checked: next) }
+}
+export component Row() {
+    state row_key: String = ""
     state label: String = ""
-    row @part(item) { width: 160px; height: 28px;
-        box @part(toggle) { key: "toggle"; width: 30px; height: 28px; checked: label == "Checked"; aria-label: "Visible" }
+    row(w: 160px, h: 28px) as export part item {
+        row(key: "toggle", w: 30px, h: 28px, checked: label == "Checked", hit: .opaque, a11y_label: "Visible") as export part toggle
         text(label)
     }
 }
 "#;
-    let wrapped = source
-        .replace("box @part(toggle) {", "box { text(\"V\") @part(toggle) {")
-        .replace("aria-label: \"Visible\" }", "aria-label: \"Visible\" } }");
+    let props = r#"key: "toggle", w: 30px, h: 28px, checked: label == "Checked", hit: .opaque, a11y_label: "Visible""#;
+    let wrapped = source.replace(
+        &format!("row({props}) as export part toggle"),
+        &format!(r#"row {{ text("V", {props}) as export part toggle }}"#),
+    );
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::new(source);
         let root = ui.node("outline");
@@ -731,17 +894,15 @@ template Row {
             })
         };
         let [from, to] = toggles.map(|node| ui.center(node));
+        assert_eq!(ui.tree.hit_test(ui.mount.root(), from), Some(toggles[0]));
         ui.pointer(PointerPhase::Down(PointerButton::Primary), from);
         ui.pointer(PointerPhase::Move([0.0, to[1] - from[1]]), to);
         ui.pointer(PointerPhase::Up(PointerButton::Primary), to);
-        assert_eq!(
-            ui.store
-                .publish_frame(&mut ui.tree, [])
-                .unwrap()
-                .actions
-                .len(),
-            2
-        );
+        let batch = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
+        assert_eq!(batch.actions.len(), 2);
         ui.refresh(&mut consumer);
         assert_eq!(checked(&ui, &consumer), [Toggled::False; 2]);
 

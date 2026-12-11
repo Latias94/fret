@@ -1,14 +1,14 @@
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::accesskit::{Action, ActionRequest, Role, TreeId};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
-use fret_base::{BaseRuntime, CONTROL_TAGS, ControlId, TreeRow, TreeView, TreeViewSkin};
+use fret_base::{BaseRuntime, ControlId, TreeRow, TreeView};
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, SeatId, UiTree,
     layout::{LayoutPass, ViewportMetrics},
     semantics::SemanticActionRequest,
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
+use fret_data::{DataStore, parse_blueprint};
 
 const ROW_HEIGHT: f32 = 20.0;
 
@@ -30,75 +30,49 @@ impl VirtualTree {
         let source = format!(
             r#"
 @fret(1)
-
-template Main {{
-    tree_view &outline {{
-        key: "outline"
-        row-height: {ROW_HEIGHT}
-        selection-mode: "{selection}"
-        width: 260px
-        height: {height}
-        host_slot &viewport @part(content) {{
-            key: "viewport"
-            width: 260px
-            height: {height}
-            scroll-axis: "vertical"
+export component Main() {{
+    tree_view &outline(
+        key: "outline",
+        row_height: {ROW_HEIGHT},
+        row_template: "TreeEntry",
+        row_capacity: {viewport_rows},
+        row_overscan: 0,
+        selection_mode: "{selection}",
+        w: 260px,
+        h: {height}px,
+    ) {{
+        scroll_view &viewport(key: "viewport", w: 260px, h: {height}px, axis: .y) {{
+            host_slot(key: "rows", w: .fill, h: .fit) as export part content
         }}
     }}
 }}
-        "#
+export component TreeEntry() {{
+    state row_key: String = ""
+    state label: String = ""
+    row(w: .fill, h: {ROW_HEIGHT}px) as export part item {{
+        text(label)
+    }}
+}}
+"#
         );
-        let skin = parse_blueprint(
-            r#"
-            @fret(1)
-
-            template Row {
-                state row_key: String = ""
-                state label: String = ""
-                box @part(item) {
-                    text {
-                        text: label
-                    }
-                }
-            }
-        "#,
-        )
-        .unwrap()
-        .compile(&[])
-        .unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let mount = parse_blueprint(&source)
-            .unwrap()
-            .compile(CONTROL_TAGS)
-            .unwrap()
+        let mount = controls
             .mount(
                 &mut tree,
                 &mut store,
+                parse_blueprint(&source).unwrap(),
                 "Main",
-                MountOptions {
-                    track_changes: true,
-                    ..Default::default()
-                },
+                Default::default(),
             )
             .unwrap();
-        controls.attach(&mut tree, &mut store, &mount).unwrap();
         let root = mount.root();
         let outline = tree.find_by_key(root, "outline").unwrap();
-        let viewport = mount.host_slot("viewport").unwrap();
+        let viewport = tree.find_by_key(root, "viewport").unwrap();
         let control = controls.control(outline).unwrap();
         controls
             .set_tree_view_rows(&mut tree, &mut store, control, rows)
-            .unwrap();
-        controls
-            .set_tree_view_skin(
-                &mut tree,
-                &mut store,
-                &mount,
-                control,
-                TreeViewSkin::new(skin, "Row", viewport_rows).with_overscan(0),
-            )
             .unwrap();
         Self {
             tree,

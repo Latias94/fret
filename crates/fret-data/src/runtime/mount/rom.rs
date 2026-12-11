@@ -121,6 +121,7 @@ pub(super) struct Record {
     pub(super) symbol: u32,
     pub(super) handle: u32,
     pub(super) flags: u16,
+    pub(super) site_ordinal: u32,
     refs: Range<usize>,
     payload: Range<usize>,
 }
@@ -162,6 +163,7 @@ impl Owner {
         let mut outputs = BTreeMap::new();
         let mut ends = [0; 128];
         let mut depth = 0usize;
+        let mut site_ordinal = 0;
         for index in 0..count {
             while depth != 0 && ends[depth - 1] == index {
                 depth -= 1;
@@ -233,9 +235,13 @@ impl Owner {
                 symbol,
                 handle,
                 flags,
+                site_ordinal,
                 refs: start..start + n_refs,
                 payload,
             });
+            if matches!(tag, NODE | SLOT) {
+                site_ordinal += 1;
+            }
         }
         let bindings: Vec<Binding> = reader
             .take(bindings, 20)?

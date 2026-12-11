@@ -3,7 +3,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
 };
 
 use fret_loader::{
@@ -40,12 +40,26 @@ pub(super) enum Output {
     Native(Native),
 }
 
+impl Output {
+    fn native(&self) -> Option<&Native> {
+        match self {
+            Self::Component(_) => None,
+            Self::Native(native) => Some(native),
+        }
+    }
+}
+
 pub(super) struct Native {
     node: usize,
     name: SmolStr,
     inputs: SmallVec<[(bool, usize); 2]>,
-    path: Option<PathId>,
-    prior_sample: Option<UiValue>,
+    paths: Option<[PathId; 2]>,
+    prior_sample: Option<NativeSample>,
+}
+
+struct NativeSample {
+    value: UiValue,
+    observed: Option<UiValue>,
 }
 
 impl Native {
@@ -64,8 +78,23 @@ impl Native {
         })
     }
 
-    pub(super) fn path(&self) -> Option<PathId> {
-        self.path
+    pub(super) fn paths(&self) -> impl Iterator<Item = PathId> {
+        self.paths.into_iter().flatten()
+    }
+
+    fn sample<'a>(&'a self, store: &'a DataStore) -> Option<(&'a UiValue, Option<&'a UiValue>)> {
+        if let Some([value, observed]) = self.paths {
+            let read = |path| {
+                store
+                    .is_initialized(path)
+                    .then(|| store.public_value(path))
+                    .flatten()
+            };
+            return Some((read(value)?, read(observed)));
+        }
+        self.prior_sample
+            .as_ref()
+            .map(|sample| (&sample.value, sample.observed.as_ref()))
     }
 
     fn value(
@@ -75,14 +104,20 @@ impl Native {
         tree: &mut UiTree,
         ty: u16,
     ) -> UiValue {
-        self.value_with_inputs(mount, store, tree, ty, (mount.environment, None))
+        self.value_with_inputs(
+            mount,
+            store,
+            &mut vm::Scratch::Live(tree),
+            ty,
+            (mount.environment, None),
+        )
     }
 
     fn value_with_inputs(
         &self,
         mount: &MountedBundle,
         store: &DataStore,
-        tree: &mut UiTree,
+        tree: &mut vm::Scratch<'_>,
         ty: u16,
         (environment, values): (Option<crate::SurfaceEnvironment>, Option<&ProbeValues>),
     ) -> UiValue {
@@ -98,10 +133,10 @@ impl Native {
                     store,
                     Some(guard.instance),
                     Some(self.node),
-                    Some(tree),
+                    Some(tree.tree()),
                 )
                 .with_structure_inputs(environment, values);
-                vm::evaluate_with(&mount.bundle, guard.dag, &inputs, tree, |result, _| {
+                vm::evaluate_in_with(&mount.bundle, guard.dag, &inputs, tree, |result, _| {
                     result.value().as_bool()
                 })
                 .ok()
@@ -115,26 +150,20 @@ impl Native {
                 store,
                 Some(property.instance),
                 Some(self.node),
-                Some(tree),
+                Some(tree.tree()),
             )
             .with_structure_inputs(environment, values);
             Some((
                 live,
-                style::owned(&mount.bundle, property.binding, &inputs, tree),
+                style::owned_in(&mount.bundle, property.binding.dag, &inputs, tree),
             ))
         });
-        let sample = self
-            .path
-            .and_then(|path| store.public_value(path))
-            .or(self.prior_sample.as_ref())
-            .and_then(UiValue::as_object);
+        let sample = self.sample(store);
         let value = match &authored {
-            Some((true, observed)) => {
-                sample.filter(|sample| sample.get("observed") == observed.as_ref())
-            }
+            Some((true, observed)) => sample.filter(|(_, sampled)| *sampled == observed.as_ref()),
             _ => sample,
         }
-        .and_then(|sample| sample.get("value").cloned())
+        .map(|(value, _)| value.clone())
         .or_else(|| authored.and_then(|(_, value)| value));
         value
             .and_then(|value| mount.native_output_value(ty, &value))
@@ -284,24 +313,41 @@ impl BranchProbe {
         tree: &mut UiTree,
         environment: Option<crate::SurfaceEnvironment>,
     ) -> bool {
-        let matches_branches = |tree: &mut UiTree, values: Option<&ProbeValues>| {
-            mount.branches.iter().all(|branch| {
-                branch
-                    .resolve(mount, store, tree, environment, values)
-                    .is_ok_and(|selected| selected == branch.selected)
-            })
-        };
+        self.with_values(
+            mount,
+            store,
+            &mut vm::Scratch::Live(tree),
+            environment,
+            |tree, values| {
+                let tree = tree.live().expect("live branch probe");
+                mount.branches.iter().all(|branch| {
+                    branch
+                        .resolve(mount, store, tree, environment, values)
+                        .is_ok_and(|selected| selected == branch.selected)
+                })
+            },
+        )
+    }
+
+    pub(super) fn with_values<R>(
+        &self,
+        mount: &MountedBundle,
+        store: &DataStore,
+        tree: &mut vm::Scratch<'_>,
+        environment: Option<crate::SurfaceEnvironment>,
+        inspect: impl FnOnce(&mut vm::Scratch<'_>, Option<&ProbeValues>) -> R,
+    ) -> R {
         if self.order.is_empty() {
-            return matches_branches(tree, None);
+            return inspect(tree, None);
         }
         let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
         values.clear();
         for &(key @ (frame, _, slot), value) in &self.order {
-            let evaluate = |tree: &mut UiTree, frame: Option<usize>, dag| {
+            let evaluate = |tree: &mut vm::Scratch<'_>, frame: Option<usize>, dag| {
                 let scope = frame.and_then(|index| mount.instances[index].theme_parent);
-                let input = style::Inputs::app(mount, store, frame, scope, Some(tree))
+                let input = style::Inputs::app(mount, store, frame, scope, Some(tree.tree()))
                     .with_structure_inputs(environment, Some(&values));
-                style::owned_dag(&mount.bundle, dag, &input, tree)
+                style::owned_in(&mount.bundle, dag, &input, tree)
             };
             let next = match value {
                 Value::Live(LiveBinding::Value(binding)) => evaluate(tree, frame, binding.dag),
@@ -336,7 +382,7 @@ impl BranchProbe {
             };
             values.insert(key, next.unwrap_or_default());
         }
-        matches_branches(tree, Some(&values))
+        inspect(tree, Some(&values))
     }
 }
 
@@ -395,11 +441,11 @@ impl ValueStep {
         Some((Some(frame), opcode, slot))
     }
 
-    pub(super) fn native_path(self, mount: &MountedBundle) -> Option<PathId> {
-        match &self.read(mount)?.output {
-            Output::Native(native) => native.path(),
-            Output::Component(_) => None,
-        }
+    pub(super) fn native_paths(self, mount: &MountedBundle) -> impl Iterator<Item = PathId> {
+        self.read(mount)
+            .and_then(|read| read.output.native())
+            .into_iter()
+            .flat_map(Native::paths)
     }
 
     pub(super) fn refresh(self, mount: &mut MountedBundle, store: &DataStore, tree: &mut UiTree) {
@@ -462,7 +508,7 @@ impl Value {
 pub(super) struct Schedule {
     reads: BTreeMap<PortSlot, Read>,
     ordered: Vec<(Slot, Value)>,
-    native: BTreeMap<(u64, SmolStr, u16), PortSlot>,
+    native: FxHashMap<(u64, SmolStr), PortSlot>,
     structural_native: BTreeSet<PortSlot>,
 }
 
@@ -511,7 +557,7 @@ pub(super) fn link_native(
     tree: &mut UiTree,
     node: usize,
     payload: &[u32],
-    prior: Option<&MountedBundle>,
+    prior: Option<&super::reload::PriorState<'_>>,
     reads: &mut BTreeMap<PortSlot, Read>,
 ) -> Result<(), BundleError> {
     if payload.is_empty() {
@@ -568,23 +614,36 @@ pub(super) fn link_native(
             }
         }
         let name = SmolStr::new(name);
-        let prior_sample = prior
-            .and_then(|prior| {
-                prior
-                    .port_schedule
-                    .native
-                    .get(&(retained.identity, name.clone(), ty))
-                    .and_then(|slot| prior.port_schedule.reads.get(slot))
-            })
-            .and_then(|read| match &read.output {
-                Output::Native(native) => store.public_value(native.path()?).cloned(),
-                Output::Component(_) => None,
-            });
+        let prior_sample = prior.and_then(|prior| {
+            prior
+                .mount()
+                .port_schedule
+                .native
+                .get(&(retained.identity, name.clone()))
+                .and_then(|slot| prior.mount().port_schedule.reads.get(slot))
+                .filter(|read| read.ty == ty)
+                .and_then(|read| {
+                    let (value, observed) = read.output.native()?.sample(store)?;
+                    Some(NativeSample {
+                        value: value.clone(),
+                        observed: observed.cloned(),
+                    })
+                })
+                .or_else(|| {
+                    let previous = prior.node(retained)?;
+                    let value = prior.retained_output?(previous, &name)?;
+                    let observed = prior
+                        .mount()
+                        .active_property(store, previous, &name)
+                        .cloned();
+                    Some(NativeSample { value, observed })
+                })
+        });
         let output = Native {
             node,
             name,
             inputs,
-            path: None,
+            paths: None,
             prior_sample,
         };
         let value = output.value(mount, store, tree, ty);
@@ -713,10 +772,8 @@ impl Schedule {
     pub(super) fn structural_native_paths(&self) -> impl Iterator<Item = PathId> + '_ {
         self.structural_native
             .iter()
-            .filter_map(|slot| match &self.reads.get(slot)?.output {
-                Output::Native(native) => native.path,
-                Output::Component(_) => None,
-            })
+            .filter_map(|slot| self.reads.get(slot)?.output.native())
+            .flat_map(Native::paths)
     }
 
     pub(super) fn build(
@@ -798,16 +855,12 @@ impl Schedule {
         if ordered.len() != values.len() {
             return Err(mount_error("E216", "cyclic component output dependency"));
         }
-        let mut native = BTreeMap::new();
+        let mut native = FxHashMap::default();
         for (&slot, read) in &reads {
             if let Output::Native(output) = &read.output
                 && native
                     .insert(
-                        (
-                            mount.nodes[output.node].identity,
-                            output.name.clone(),
-                            read.ty,
-                        ),
+                        (mount.nodes[output.node].identity, output.name.clone()),
                         slot,
                     )
                     .is_some()
@@ -899,22 +952,24 @@ impl MountedBundle {
     pub(super) fn bind_native_outputs(&mut self, store: &mut DataStore, token: MountToken) {
         for read in self.port_schedule.reads.values_mut() {
             if let Output::Native(native) = &mut read.output {
-                let value = native.prior_sample.take().unwrap_or_default();
-                native.path = Some(store.allocate_bundle_state(token, value));
+                let sample = native.prior_sample.take();
+                let (value, observed) =
+                    sample.map_or((None, None), |sample| (Some(sample.value), sample.observed));
+                native.paths = Some(
+                    [value, observed].map(|value| store.allocate_bundle_sample_slot(token, value)),
+                );
             }
         }
     }
 
     fn native_output(&self, node: NodeId, name: &str) -> Option<(&Native, u16)> {
-        self.port_schedule.native.values().find_map(|slot| {
-            let read = self.port_schedule.reads.get(slot)?;
-            let Output::Native(native) = &read.output else {
-                return None;
-            };
-            let retained = &self.nodes[native.node];
-            (retained.node == node && retained.visible && native.name == name)
-                .then_some((native, read.ty))
-        })
+        let retained = &self.nodes[self.live_node_index(node)?];
+        let slot = self
+            .port_schedule
+            .native
+            .get(&(retained.identity, name.into()))?;
+        let read = self.port_schedule.reads.get(slot)?;
+        Some((read.output.native()?, read.ty))
     }
 
     /// Reports whether a live node has a lexical subscriber to this controller output.
@@ -936,25 +991,15 @@ impl MountedBundle {
         let Some((native, ty)) = self.native_output(node, name) else {
             return false;
         };
-        let Some(path) = native.path else {
+        let Some([value_path, observed_path]) = native.paths else {
             return false;
         };
         let Some(value) = self.native_output_value(ty, value) else {
             return false;
         };
         let observed = self.active_property(store, node, name).cloned();
-        if store
-            .public_value(path)
-            .and_then(UiValue::as_object)
-            .is_some_and(|sample| {
-                sample.get("value") == Some(&value) && sample.get("observed") == observed.as_ref()
-            })
-        {
-            return false;
-        }
-        let mut fields = BTreeMap::from([("value".into(), value)]);
-        fields.extend(observed.map(|value| ("observed".into(), value)));
-        store.set(path, UiValue::Object(Arc::new(fields)))
+        store.set_bundle_sample_slot(value_path, Some(value))
+            | store.set_bundle_sample_slot(observed_path, observed)
     }
 
     pub(super) fn refresh_linked_outputs(&mut self, tree: &mut UiTree, store: &DataStore) {

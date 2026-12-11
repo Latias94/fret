@@ -21,7 +21,7 @@ use crate::{
     LocalSlotId, MountedParts, PortDelta, PortKind, PortMode, ValuePort, WriteIssue, WriteOutcome,
     WriteRejection,
     controls::Behavior,
-    port::{ReadPort, WriteRoute},
+    port::WriteRoute,
     registry::INPUT,
     write::{Draft, DraftMode},
 };
@@ -296,10 +296,7 @@ impl PortTransaction<'_> {
             writer: None,
             address_revision: None,
             readback_prop: match self.control.port {
-                ValuePort::AuthoredControlled {
-                    read: ReadPort::Binding(_),
-                    ..
-                } => self.property,
+                ValuePort::AuthoredControlled { .. } => self.property,
                 _ => None,
             },
             submitted_frame: 0,
@@ -1279,6 +1276,7 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
         session_reset: bool,
+        same_module: bool,
     ) {
         let Some(spec) = self.controls[id].spec.value_port() else {
             return;
@@ -1298,7 +1296,30 @@ impl BaseRuntime {
         };
         let initial = !control.initialized;
         let port_changed = control.port != next;
-        let changed = initial || port_changed || editor_changed || session_reset;
+        // Structural publication can renew the handler generation while the original
+        // request is already with the host. Keep its receipt tied to the live occupants.
+        let keeps_receipt = port_changed
+            && same_module
+            && !editor_changed
+            && !session_reset
+            && matches!(
+                (&control.port, &next),
+                (
+                    ValuePort::AuthoredControlled { read, request, .. },
+                    ValuePort::AuthoredControlled { read: next_read, request: next_request, .. },
+                ) if read == next_read && request == next_request
+            )
+            && control.draft.as_ref().is_some_and(|draft| {
+                control.awaits_receipt(TransactionId(draft.key.tx))
+                    && draft.matches_nodes(tree, root)
+                    && !tree
+                        .queued_authored_input()
+                        .0
+                        .iter()
+                        .any(|(_, request)| request.tx.0 == draft.key.tx)
+            });
+        let rebound = port_changed && !keeps_receipt;
+        let changed = initial || rebound || editor_changed || session_reset;
         if port_changed && !initial {
             let previous = &control.port;
             let delta = if previous.mode() == next.mode() {
@@ -1318,7 +1339,7 @@ impl BaseRuntime {
             };
             self.delta.ports.push(delta);
         }
-        if (port_changed || editor_changed) && !initial && !session_reset {
+        if (rebound || editor_changed) && !initial && !session_reset {
             self.cancel(tree, id, true);
         }
         let revision = next.revision(store);
@@ -2349,7 +2370,7 @@ impl BaseRuntime {
         local.sort_unstable();
         for id in local {
             self.controls[id].initialized = false;
-            self.sync_port(tree, store, mount, id, false);
+            self.sync_port(tree, store, mount, id, false, true);
             self.project(tree, id);
         }
         Ok(())
@@ -2458,7 +2479,7 @@ impl BaseRuntime {
         if let Some(scrub) = &draft.scrub {
             self.scrubs
                 .remove(&(scrub.press.device, scrub.press.pointer));
-            tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
+            scrub.press.cancel(tree);
         }
         if let Some(input) = control.part(INPUT) {
             let _ = tree.cancel_text_editing(input);

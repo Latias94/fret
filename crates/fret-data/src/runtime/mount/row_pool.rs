@@ -105,7 +105,6 @@ pub(crate) struct PreparedRowMount {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct RowProjection {
-    revision: u64,
     privacy: u64,
     direction: Direction,
     reduced_motion: bool,
@@ -119,7 +118,6 @@ impl RowProjection {
         environment: Option<crate::SurfaceEnvironment>,
     ) -> Self {
         Self {
-            revision: store.value_revision(),
             privacy: store.privacy_generation(),
             direction: tree.root_direction(),
             reduced_motion: tree.reduced_motion(),
@@ -290,6 +288,10 @@ impl MountedBundle {
         environment: Option<crate::SurfaceEnvironment>,
     ) -> bool {
         self.row_projection != Some(RowProjection::capture(tree, store, environment))
+            || self
+                .invalidation
+                .as_ref()
+                .is_none_or(|dirty| dirty.has_pending_values(store))
             || !self.portal_sites.is_empty()
             || !self.mods.is_empty()
             || !self.choreography.is_empty()
@@ -382,7 +384,7 @@ impl MountedBundle {
         self.refresh(tree, store)?;
         self.install_shortcuts(tree, store)?;
         self.link_choreography(tree, store)?;
-        self.install_layout_scopes(tree, store)
+        self.install_layout_scopes(tree, store, None)
     }
 
     pub(crate) fn row_theme_names(&self, container: NodeId) -> SmallVec<[SmolStr; 4]> {
@@ -485,7 +487,7 @@ impl MountedBundle {
     }
 
     pub(crate) fn bind_row_scope(
-        &self,
+        &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         token: MountToken,
@@ -505,7 +507,16 @@ impl MountedBundle {
         options: BundleMountOptions<'_>,
         replacement: bool,
     ) -> Result<Box<PreparedReload>, BundleError> {
-        self.prepare_reconciliation(bundle, entry, tree, store, options, replacement, false)
+        self.prepare_reconciliation(
+            bundle,
+            entry,
+            (tree, store),
+            options,
+            super::BundleReconcile {
+                replacement,
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn row_reload_compatible(&self, prepared: &PreparedReload) -> bool {

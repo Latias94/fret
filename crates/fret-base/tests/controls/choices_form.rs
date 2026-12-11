@@ -122,7 +122,7 @@ export component LedgerPage() {
                     }
                     field &amount(key: "amount", error: host_error) {
                         row as export part input {
-                            drag_number &weight(key: "weight", value <=> weight, minimum: 0, maximum: 100) {
+                            drag_number &weight(key: "weight", value <=> weight, min: 0, max: 100) {
                                 text_input(key: "weight-editor", h: 34px, w: 240px) as export part input
                             }
                         }
@@ -147,6 +147,14 @@ struct Harness {
 
 impl Harness {
     fn new(source: &str, template: &str) -> Self {
+        Self::with_externs(source, template, [])
+    }
+
+    fn with_externs<'a>(
+        source: &str,
+        template: &str,
+        externs: impl IntoIterator<Item = (&'a str, UiValue)>,
+    ) -> Self {
         let mut store = DataStore::new();
         for (path, value) in [
             ("powered", UiValue::Bool(false)),
@@ -157,7 +165,10 @@ impl Harness {
             ("frozen", UiValue::Bool(false)),
             ("pending", UiValue::Bool(true)),
             ("subject", UiValue::from("")),
-        ] {
+        ]
+        .into_iter()
+        .chain(externs)
+        {
             let path = store.path(path);
             let _ = store.set(path, value);
         }
@@ -638,6 +649,280 @@ fn secondary_press_retires_the_hold_before_context_input() {
 }
 
 #[test]
+fn wrapped_choices_activate_on_their_single_root_trigger() {
+    let mut ui = Harness::new(
+        r#"@fret(1)
+action activated()
+export component Checkbox() wraps headless::Checkbox {
+    row(key: "check", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Check", selectable: false)
+    }
+}
+export component Switch() wraps headless::Switch {
+    row(key: "switch", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Switch", selectable: false)
+    }
+}
+export component Toggle() wraps headless::Toggle {
+    row(key: "toggle", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Toggle", selectable: false)
+    }
+}
+export component Page() {
+    col {
+        Checkbox()
+        Switch()
+        Toggle()
+    }
+}
+"#,
+        "Page",
+    );
+    for (key, role) in [
+        ("check", SemanticsRole::CheckBox),
+        ("switch", SemanticsRole::Switch),
+        ("toggle", SemanticsRole::Button),
+    ] {
+        let node = ui.node(key);
+        assert_eq!(ui.mount.self_part(node), Some("trigger"));
+        assert_eq!(
+            ui.control(key).part(fret_base::PartId("trigger")),
+            Some(node)
+        );
+        assert_eq!(ui.semantics(key).role, role);
+        assert!(
+            ui.semantics(key)
+                .actions
+                .contains(SemanticsActions::ACTIVATE)
+        );
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(false));
+
+        ui.pointer(key, true);
+        ui.pointer(key, false);
+        assert_eq!(ui.tree.focused(), Some(node));
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(true));
+        assert!(ui.tree.pseudo_state(node).contains(PseudoState::CHECKED));
+        assert_eq!(ui.semantics(key).role, role);
+        assert_eq!(ui.action_count("activated"), 1);
+
+        ui.tap_space();
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(false));
+        assert!(!ui.tree.pseudo_state(node).contains(PseudoState::CHECKED));
+        assert_eq!(ui.semantics(key).role, role);
+        assert_eq!(ui.action_count("activated"), 1);
+    }
+}
+
+#[test]
+fn settings_switch_writes_back_and_survives_reload() {
+    let source = include_str!("../../../../examples/settings-starter/ui/settings.fret");
+    let mut store = DataStore::new();
+    let show_details = store.key::<bool>("settings.show_details");
+    assert!(store.set_typed(show_details, false));
+    let (mut runtime, mut tree, mut store, mut mount) =
+        crate::common::mount(source, "Settings", store);
+    let surface = mount.root();
+    let toggle = tree.find_by_key(surface, "details-toggle").unwrap();
+    let status = tree.find_by_key(surface, "details-status").unwrap();
+    let heading = tree.find_by_key(surface, "settings-heading").unwrap();
+    let layout = || LayoutPass::new(ViewportMetrics::new([420.0, 260.0]));
+    tree.layout(layout());
+    let id = runtime.control(toggle).unwrap();
+    assert_eq!(
+        runtime
+            .state(id)
+            .unwrap()
+            .part(fret_base::PartId("trigger")),
+        Some(toggle)
+    );
+    assert_eq!(
+        tree.text_content(status).unwrap().as_str(),
+        "Connection details are hidden"
+    );
+    assert!(tree.set_focus_in(surface, toggle));
+    let stroke = KeyStroke::logical(KeyCode::Space, Default::default());
+    for event in [
+        InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        },
+        InputEvent::KeyUp { stroke },
+    ] {
+        assert!(
+            runtime
+                .dispatch(&mut tree, &mut store, surface, event, Default::default())
+                .consumed
+        );
+    }
+    assert_eq!(store.get_typed(show_details), Some(false));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    let [
+        UiAction::SetPath {
+            path: begin_path,
+            mode: EditMode::Absolute(UiValue::Bool(false)),
+            phase: EditPhase::Begin,
+            tx: begin_tx,
+            ..
+        },
+        action @ UiAction::SetPath {
+            path,
+            mode: EditMode::Absolute(UiValue::Bool(true)),
+            phase: EditPhase::Commit,
+            tx,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a begun and committed settings edit, got {actions:?}");
+    };
+    assert_eq!(begin_path, path);
+    assert_eq!(begin_tx, tx);
+    assert_eq!(*path, show_details.id());
+    let edit = runtime.edit_key_for_action(action).unwrap();
+    assert!(store.set_typed(show_details, true));
+    let revision = store.revision(*path).unwrap();
+    assert!(runtime.acknowledge_write(
+        &mut tree,
+        &mut store,
+        edit,
+        WriteOutcome::Accepted {
+            canonical: UiValue::Bool(true),
+            revision,
+        }
+    ));
+    runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert_eq!(
+        tree.text_content(status).unwrap().as_str(),
+        "Connection: online"
+    );
+
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&source.replace("\"Settings\"", "\"Network settings\"")).unwrap(),
+        )
+        .unwrap();
+    tree.layout(layout());
+    assert_eq!(
+        tree.text_content(heading).unwrap().as_str(),
+        "Network settings"
+    );
+    assert_eq!(tree.focused(), Some(toggle));
+    assert_eq!(runtime.control(toggle), Some(id));
+    assert_eq!(
+        runtime.state(id).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert_eq!(
+        tree.text_content(status).unwrap().as_str(),
+        "Connection: online"
+    );
+}
+
+#[test]
+fn verified_bundle_activates_single_root_controls() {
+    use fret_base::{CONTROL_TAGS, PartId};
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
+
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+action clicked()
+action held()
+action switched()
+component Button() wraps headless::Button {
+    row(key: "button", w: 120dp, h: 32dp) as part trigger {
+        on press => emit clicked()
+        text("Button", selectable: false)
+    }
+}
+component HoldButton() wraps headless::HoldButton {
+    row(key: "hold", w: 120dp, h: 32dp, hold_duration: 100ms) as part trigger {
+        on press => emit held()
+        text("Hold", selectable: false)
+    }
+}
+component Switch() wraps headless::Switch {
+    row(key: "switch", w: 120dp, h: 32dp) as part trigger {
+        on click => emit switched()
+        text("Switch", selectable: false)
+    }
+}
+export component Page() {
+    col {
+        Button()
+        HoldButton()
+        Switch()
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut runtime = BaseRuntime::default();
+    let mount = bundle
+        .mount(
+            "Page",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                actions: &["clicked", "held", "switched"],
+                tags: CONTROL_TAGS,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    runtime
+        .attach_bundle(&mut tree, &mut store, &mount)
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    let surface = mount.root();
+    for (key, action, role) in [
+        ("button", "clicked", SemanticsRole::Button),
+        ("hold", "held", SemanticsRole::Button),
+        ("switch", "switched", SemanticsRole::Switch),
+    ] {
+        let node = tree.find_by_key(surface, key).unwrap();
+        let control = runtime.state(runtime.control(node).unwrap()).unwrap();
+        assert_eq!(mount.live_self_part(node), Some("trigger"));
+        assert_eq!(control.part(PartId("trigger")), Some(node));
+        assert_eq!(tree.semantic_node(node).unwrap().role, role);
+        let [down, up] = crate::common::click_events(crate::common::center(&tree, node));
+        runtime.dispatch(&mut tree, &mut store, surface, down, Default::default());
+        assert_eq!(tree.focused(), Some(node));
+        if key == "hold" {
+            assert_eq!(tree.state_attr(node, "data-state"), Some("holding"));
+            let deadline = tree.next_gesture_deadline().unwrap();
+            let _ = tree.advance_gestures(deadline);
+            runtime.advance(&mut tree, &mut store, 1, Duration::ZERO);
+        }
+        runtime.dispatch(&mut tree, &mut store, surface, up, Default::default());
+        if role == SemanticsRole::Switch {
+            assert!(tree.pseudo_state(node).contains(PseudoState::CHECKED));
+        }
+        let actions: Vec<_> = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect();
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, action: id, .. }]
+                if *source == node && store.action_interner().resolve(*id) == Some(action)),
+            "{key}: {actions:?}"
+        );
+    }
+}
+
+#[test]
 fn touch_switch_yields_vertical_pan_and_uses_inherited_direction() {
     let source = r#"@fret(1)
 export component SwitchPage() {
@@ -840,10 +1125,10 @@ fn toggle_group_publishes_typed_keys_in_authored_order() {
     let source = RACK
         .replace(
             "export component SignalRack()",
-            r#"action mark(List<RowKey>) = "mark"
-extern selected_marks: List<RowKey>
-component MarkGroup(selected: List<RowKey>) wraps headless::ToggleGroup {
-    event change(List<RowKey>)
+            r#"action mark((u64, String))
+extern selected_marks: List<String>
+component MarkGroup(selected: List<String>) wraps headless::ToggleGroup {
+    event change((u64, String))
     toggle_group(key: "marks", multiple: true, allow_empty: false, value: selected) { slot }
 }
 export component SignalRack()"#,
@@ -854,9 +1139,10 @@ export component SignalRack()"#,
         )
         .replace("item_key: \"pin\"", "item_key: 1u64")
         .replace("item_key: \"flag\"", "item_key: \"1\"");
-    let mut ui = Harness::new(&source, "SignalRack");
     let initial = list(&["1"]);
-    ui.set("selected_marks", initial.clone());
+    let mut ui =
+        Harness::with_externs(&source, "SignalRack", [("selected_marks", initial.clone())]);
+    assert_eq!(ui.control("marks").accepted_value(), &initial);
     let key = ui.activate("pin-pad").unwrap();
     let batch = ui
         .store
@@ -867,11 +1153,15 @@ export component SignalRack()"#,
     };
     assert_eq!(request.edit_phase(), Some(EditPhase::Commit));
     assert_eq!(ui.runtime.edit_key_for_action(&request.action), Some(key));
-    assert!(matches!(
-        &request.action,
-        UiAction::Trigger { payload: Some(selection), .. }
-            if selection.as_list() == Some(&[UiValue::U64(1), "1".into()])
-    ));
+    assert!(
+        matches!(
+            &request.action,
+            UiAction::Trigger { action, payload: Some(selection), .. }
+                if ui.store.action_interner().resolve(*action) == Some("mark")
+                    && selection.as_list() == Some(&[UiValue::U64(1), "1".into()])
+        ),
+        "{request:?}"
+    );
     assert_eq!(ui.control("marks").accepted_value(), &initial);
 }
 

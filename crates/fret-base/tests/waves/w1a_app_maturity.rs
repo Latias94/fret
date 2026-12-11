@@ -4,11 +4,11 @@ use fret_core::{
     input::{KeyCode, PointerButton},
     semantics::{HasPopup, SemanticsFlags},
 };
-use fret_data::{DataStore, UiValue, patch::MountedBlueprint, schema::AdapterTopology};
+use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
 
 use crate::{
     common::{center, key_down},
-    virtual_viewport::{layout, mount_virtual, viewport, window},
+    virtual_viewport::{layout, mount_virtual, window},
 };
 
 struct Scene {
@@ -119,21 +119,20 @@ impl Scene {
 fn trigger_press_closes_tooltip_and_attached_popover_excludes_it() {
     let mut ui = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            box { width: 320px; height: 240px
-                base_button &anchor {
-                    box @part(trigger) { key: "anchor"; width: 100px; height: 28px }
-                }
-                tooltip @attach-to(&anchor) {
-                    delay-ms: 20
-                    text @part(content) { key: "tip"; value: "Help" }
-                }
-                popover @attach-to(&anchor) {
-                    box @part(content) { key: "panel"; width: 130px; height: 50px }
-                }
+    @fret(1)
+    export component Main() {
+        row(w: 320px, h: 240px) {
+            base_button &anchor {
+                row(key: "anchor", w: 100px, h: 28px) as export part trigger
+            }
+            tooltip(delay_ms: 20) @attach_to(&anchor) {
+                text("Help", key: "tip") as export part content
+            }
+            popover @attach_to(&anchor) {
+                row(key: "panel", w: 130px, h: 50px) as export part content
             }
         }
+    }
     "#,
     );
     let anchor = ui.node("anchor");
@@ -169,21 +168,20 @@ fn trigger_press_closes_tooltip_and_attached_popover_excludes_it() {
 fn hover_card_ignores_restored_focus_and_window_refocus() {
     let mut ui = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            box { width: 320px; height: 240px
-                hover_card {
-                    delay-ms: 25
-                    box @part(trigger) { key: "trigger"; width: 100px; height: 28px }
-                    box @part(content) { key: "card"; width: 100px; height: 48px }
-                }
-                dialog { default-open: false
-                    box @part(content) { key: "modal"; width: 120px; height: 100px
-                        button @part(close) { label: "Close" }
-                    }
+    @fret(1)
+    export component Main() {
+        row(w: 320px, h: 240px) {
+            hover_card(delay_ms: 25) {
+                row(key: "trigger", w: 100px, h: 28px) as export part trigger
+                row(key: "card", w: 100px, h: 48px) as export part content
+            }
+            dialog(default_open: false) {
+                row(key: "modal", w: 120px, h: 100px) as export part content {
+                    button(label: "Close") as export part close
                 }
             }
         }
+    }
     "#,
     );
     let root = ui.root();
@@ -214,25 +212,28 @@ fn menu_bar_corridor_preserves_the_root_dropdown_for_hover_devices() {
     for pointer in [PointerId::Pen(1), PointerId::Ray(2)] {
         let mut ui = Scene::new(
             r#"
-            @fret(1)
-            template Main {
-                col { width: 320px; height: 240px
-                    menu_bar { flex-direction: "row"
-                        menu @part(entry) { side: "bottom"; placement-gap: 12
-                            box @part(trigger) { key: "first"; width: 90px; height: 26px }
-                            col @part(content) { key: "first_panel"; width: 164px; height: 56px
-                                menu_item @part(entry) { aria-label: "First item"; height: 26px }
-                            }
+        @fret(1)
+        component Bar() wraps headless::MenuBar {
+            row { slot }
+        }
+        export component Main() {
+            col(w: 320px, h: 240px) {
+                Bar {
+                    menu as export part entry {
+                        row(key: "first", w: 90px, h: 26px) as export part trigger
+                        col(key: "first_panel", w: 164px, h: 56px) as export part content {
+                            menu_item(a11y_label: "First item", h: 26px) as export part entry
                         }
-                        menu @part(entry) {
-                            box @part(trigger) { key: "second"; width: 90px; height: 26px }
-                            col @part(content) { key: "second_panel"; width: 164px; height: 56px
-                                menu_item @part(entry) { aria-label: "Second item"; height: 26px }
-                            }
+                    }
+                    menu as export part entry {
+                        row(key: "second", w: 90px, h: 26px) as export part trigger
+                        col(key: "second_panel", w: 164px, h: 56px) as export part content {
+                            menu_item(a11y_label: "Second item", h: 26px) as export part entry
                         }
                     }
                 }
             }
+        }
         "#,
         );
         ui.at(100);
@@ -274,26 +275,26 @@ fn menu_bar_corridor_preserves_the_root_dropdown_for_hover_devices() {
 fn virtual_portal_combobox_keeps_highlight_and_commits_the_key_during_remote_search() {
     let (base, tree, store, mount) = mount_virtual(
         r#"
-        @fret(1)
-        action create(String) = "create"
-        template Main {
-            col {
-                box &host @portal-host(space: local, clip: panel, modal: local) { width: 250px; height: 180px }
-                box @portal(to: &host) {
-                    combobox { key: "combo"; multiple: true; local-filter: false
-                        on create(value) => emit create(value)
-                        text_input @part(input) { key: "editor"; width: 140px; height: 26px }
-                        test_viewport @part(content) @virtual(adapter: "test.rows") { width: 140px; height: 60px
-                            for row @virtual(adapter: "test.rows", capacity: 2) {
-                                box @part(option) { item-key: row; width: 120px; height: 32px }
-                            }
+    @fret(1)
+    extern readonly rows: VirtualAdapter<u64>
+    action create(String) = "create"
+    export component Main() {
+        col {
+            row &host(w: 250px, h: 180px) @portal_host(space: .local, clip: .panel, modal: .local)
+            row @portal(to: &host) {
+                combobox(key: "combo", multiple: true, local_filter: false) {
+                    on create(value) => emit create(value)
+                    text_input(key: "editor", w: 140px, h: 26px) as export part input
+                    scroll_view(w: 140px, h: 60px) as export part content {
+                        for item in @virtual(rows, extent: 40px, capacity: 2, overscan: 0) {
+                            row(item_key: item, w: 120px, h: 32px) as export part option
                         }
                     }
                 }
             }
         }
+    }
     "#,
-        || vec![viewport(AdapterTopology::Fixed, 2)],
     );
     let mut ui = Scene {
         base,
@@ -331,13 +332,7 @@ fn virtual_portal_combobox_keeps_highlight_and_commits_the_key_during_remote_sea
     let first = active(&ui.tree).unwrap();
     assert!(
         ui.base
-            .stage_collection_window(
-                &ui.tree,
-                &mut ui.mount,
-                id,
-                "test.rows",
-                window(2, 1..2, 0..2)
-            )
+            .stage_collection_window(&ui.tree, &mut ui.mount, id, "rows", window(2, 1..2, 0..2))
             .unwrap()
     );
     ui.base
@@ -383,21 +378,21 @@ fn virtual_portal_combobox_keeps_highlight_and_commits_the_key_during_remote_sea
 fn virtual_combobox_blocks_enter_until_pending_reveal_mounts() {
     let (base, tree, store, mount) = mount_virtual(
         r#"
-        @fret(1)
-        template Main {
-            box { width: 320px; height: 240px
-                combobox { key: "combo"; default-value: null;
-                    text_input @part(input) { key: "editor"; width: 160px; height: 28px }
-                    test_viewport @part(content) @virtual(adapter: "test.rows") { key: "popup"; width: 160px; height: 96px
-                        for row @virtual(adapter: "test.rows", capacity: 2) {
-                            box @part(option) { item-key: row; width: 120px; height: 32px }
-                        }
+    @fret(1)
+    extern readonly rows: VirtualAdapter<u64>
+    export component Main() {
+        row(w: 320px, h: 240px) {
+            combobox(key: "combo", default_value: null) {
+                text_input(key: "editor", w: 160px, h: 28px) as export part input
+                scroll_view(key: "popup", w: 160px, h: 96px) as export part content {
+                    for item in @virtual(rows, extent: 40px, capacity: 2, overscan: 0) {
+                        row(item_key: item, w: 120px, h: 32px) as export part option
                     }
                 }
             }
         }
+    }
     "#,
-        || vec![viewport(AdapterTopology::Fixed, 2)],
     );
     let mut ui = Scene {
         base,
@@ -441,13 +436,7 @@ fn virtual_combobox_blocks_enter_until_pending_reveal_mounts() {
     assert_eq!(ui.base.state(id).unwrap().accepted_value(), &UiValue::Null);
     assert!(
         ui.base
-            .stage_collection_window(
-                &ui.tree,
-                &mut ui.mount,
-                id,
-                "test.rows",
-                window(2, 2..3, 0..3)
-            )
+            .stage_collection_window(&ui.tree, &mut ui.mount, id, "rows", window(2, 2..3, 0..3))
             .unwrap()
     );
     ui.base
@@ -472,22 +461,25 @@ fn virtual_combobox_blocks_enter_until_pending_reveal_mounts() {
 fn carousel_controls_swipe_and_deadline_pause() {
     let mut ui = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            col { width: 320px; height: 240px
-                carousel { key: "carousel"; width: 165px; loop: true; slides-per-page: 2; autoplay: 100
-                    box @part(slide) { key: "one"; width: 150px; height: 50px }
-                    box @part(slide) { key: "two"; width: 150px; height: 50px }
-                    box @part(slide) { key: "three"; width: 150px; height: 50px }
-                    row {
-                        button @part(previous) { key: "previous"; label: "Previous"; width: 60px; height: 28px }
-                        button @part(next) { key: "next"; label: "Next"; width: 60px; height: 28px }
-                        button @part(dot) { key: "dot1"; label: "First page"; width: 18px; height: 28px }
-                        button @part(dot) { key: "dot2"; label: "Second page"; width: 18px; height: 28px }
-                    }
+    @fret(1)
+    component PreviewCarousel() wraps headless::Carousel {
+        col(key: "carousel", w: 165px, loop: true, slides_per_page: 2, autoplay: 100) {
+                row(key: "one", w: 150px, h: 50px, hit: .opaque) as export part slide
+                row(key: "two", w: 150px, h: 50px) as export part slide
+                row(key: "three", w: 150px, h: 50px) as export part slide
+                row {
+                    button(key: "previous", label: "Previous", w: 60px, h: 28px) as export part previous
+                    button(key: "next", label: "Next", w: 60px, h: 28px) as export part next
+                    button(key: "dot1", label: "First page", w: 18px, h: 28px) as export part dot
+                    button(key: "dot2", label: "Second page", w: 18px, h: 28px) as export part dot
                 }
-            }
         }
+    }
+    export component Main() {
+        col(w: 320px, h: 240px) {
+            PreviewCarousel()
+        }
+    }
     "#,
     );
     let visible = |ui: &Scene, key| ui.tree.state_attr(ui.node(key), "data-active") == Some("true");

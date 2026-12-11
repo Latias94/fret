@@ -605,7 +605,7 @@ pub(in crate::runtime) fn interactive_modal_close(
     tree.eligibility(node).is_focus_eligible()
         && std::iter::successors(Some(node), |&node| tree.parent(node)).find(|&node| {
             node == content
-                || !tree.eligibility(node).is_painted()
+                || !tree.eligibility(node).is_a11y_projected()
                 || tree.pseudo_state(node).intersects(P::DISABLED | P::EXITING)
         }) == Some(content)
 }

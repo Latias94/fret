@@ -100,6 +100,7 @@ impl Skin {
     item_key: "{key}",
     disabled: {disabled},
     hit: .opaque,
+    w: 150px,
     h: 32px,
 ) as export part option {{
     row {{ text("{label}", selectable: false) as export part option_label }}
@@ -107,7 +108,7 @@ impl Skin {
                 )
             } else {
                 format!(
-                    r#"text &{node}("{label}", selectable: false, hit: .opaque, key: "{node}", item_key: "{key}", disabled: {disabled}, h: 32px) as export part option"#
+                    r#"text &{node}("{label}", selectable: false, hit: .opaque, key: "{node}", item_key: "{key}", disabled: {disabled}, w: 150px, h: 32px) as export part option"#
                 )
             };
             rows.push_str(&row);

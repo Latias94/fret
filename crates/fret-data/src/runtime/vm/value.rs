@@ -668,6 +668,19 @@ impl<'a> ValueRef<'a> {
         }
     }
 
+    /// Borrows a `Secret<String>` for an already masked editor.
+    pub(in crate::runtime) fn as_secret_text(self) -> Option<Text<'a>> {
+        match self.slot.value {
+            Ok(Payload::Text(text))
+                if self.slot.ty.has_secret_envelope()
+                    && base(self.slot.ty.inner) == TY_STRING_ID =>
+            {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::runtime) fn as_length(self) -> Option<LengthValue> {
         match self.public()? {
             Payload::Length(v) => Some(v),

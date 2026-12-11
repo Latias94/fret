@@ -518,6 +518,8 @@ pub enum ControlAttachErrorKind {
         /// Part that requires a matching counterpart.
         part: &'static str,
     },
+    /// The same logical key was assigned to multiple instances of a part.
+    DuplicateKey,
     /// Two controllers claim the same projection or primary authority.
     ProjectionConflict {
         /// Tag of the other controller claiming the target.
@@ -531,6 +533,9 @@ impl std::fmt::Display for ControlAttachError {
             tag, part, kind, ..
         } = *self;
         match kind {
+            ControlAttachErrorKind::DuplicateKey => {
+                write!(output, "`{tag}` has a duplicate key on part `{part}`")
+            }
             ControlAttachErrorKind::UnmatchedKey { part: source } => write!(
                 output,
                 "`{tag}` part `{source}` has an unmatched key (expected part `{part}`)",

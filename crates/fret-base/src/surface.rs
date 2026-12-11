@@ -326,7 +326,7 @@ impl<'a> UiSurfaceRuntime<'a> {
     fn flush_mounts<'mount>(
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
-        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
         publish_actions: bool,
         additional: Option<(InstanceId, &mut BaseRuntime)>,
         stage: FrameStage,
@@ -363,14 +363,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         }
         let batch = batch?;
         self.metrics = None;
-        for (instance, delta) in publication.into_deltas() {
-            if let Some(mount) = mounts
-                .iter()
-                .find(|mount| mount.root_instance() == instance)
-            {
-                receive(tree, store, mount, &delta);
-            }
-        }
+        publication.finish_flush(tree, store, mounts.iter().map(|mount| &**mount), receive);
         text.prune_removed(tree);
         Ok(batch)
     }

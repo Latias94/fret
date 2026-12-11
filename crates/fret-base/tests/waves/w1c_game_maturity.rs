@@ -3,7 +3,7 @@ use std::time::Duration;
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlId};
 use fret_core::{
     ActiveInputDevice, DispatchOptions, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers,
-    NavDirection, NodeId, NodeKind, PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
+    NavDirection, NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
     input::GamepadAxis,
     layout::{LayoutPass, ViewportMetrics},
 };
@@ -246,25 +246,17 @@ fn keybind_capture_arms_on_raw_numpad_enter_without_recording_it() {
 #[test]
 fn hold_button_supports_arbitrary_key_gamepad_trigger_and_smooth_decay() {
     let source = r#"@fret(1)
-    action fired()
-    template Main {
-        hold_button {
-            key: "hold_e"
-            hold-ms: 400
-            decay-rate: 1.0
-            hold-key: "e"
-            on press => emit fired()
-            box @part(trigger) { key: "trig_e"; width: 100px; height: 40px }
-        }
-        hold_button {
-            key: "hold_r2"
-            hold-ms: 300
-            decay-rate: 0.0
-            hold-key: "r2"
-            on press => emit fired()
-            box @part(trigger) { key: "trig_r2"; width: 100px; height: 40px }
-        }
+action fired()
+export component Main() {
+    hold_button(key: "hold_e", hold_ms: 400, decay_rate: 1.0, hold_key: "e") {
+        on press => emit fired()
+        row(key: "trig_e", w: 100px, h: 40px) as export part trigger
     }
+    hold_button(key: "hold_r2", hold_ms: 300, decay_rate: 0.0, hold_key: "r2") {
+        on press => emit fired()
+        row(key: "trig_r2", w: 100px, h: 40px) as export part trigger
+    }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -366,16 +358,13 @@ fn hold_button_supports_arbitrary_key_gamepad_trigger_and_smooth_decay() {
 #[test]
 fn hold_button_pointer_and_confirm_resume_smooth_decay_and_survive_pointer_leave() {
     let source = r#"@fret(1)
-    action fired()
-    template Main {
-        hold_button {
-            key: "hold_ptr"
-            hold-ms: 400
-            decay-rate: 1.0
-            on press => emit fired()
-            box @part(trigger) { key: "trig_ptr"; width: 100px; height: 40px }
-        }
+action fired()
+export component Main() {
+    hold_button(key: "hold_ptr", hold_ms: 400, decay_rate: 1.0) {
+        on press => emit fired()
+        row(key: "trig_ptr", w: 100px, h: 40px) as export part trigger
     }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -544,23 +533,20 @@ fn hold_button_pointer_and_confirm_resume_smooth_decay_and_survive_pointer_leave
 #[test]
 fn radial_menu_handles_gamepad_stick_snapback_guard_dpad_ring_step_and_confirm() {
     let source = r#"@fret(1)
-    action picked(String)
-    template Main {
-        radial_menu {
-            key: "wheel"
-            width: 240px
-            height: 240px
-            deadzone: 0.25
-            value: ""
-            on change(id) => {
-                if (id != null) { emit picked(id ?? "") }
+action picked(String)
+export component Main() {
+    radial_menu(key: "wheel", w: 240px, h: 240px, deadzone: 0.25, value: "") {
+        on change(id) => {
+            if (id != null) {
+                emit picked(id ?? "")
             }
-            box @part(item) { key: "east"; item-key: "east"; width: 40px; height: 24px }
-            box @part(item) { key: "south"; item-key: "south"; width: 40px; height: 24px }
-            box @part(item) { key: "west"; item-key: "west"; width: 40px; height: 24px }
-            box @part(item) { key: "north"; item-key: "north"; width: 40px; height: 24px }
         }
+        row(key: "east", item_key: "east", w: 40px, h: 24px) as export part item
+        row(key: "south", item_key: "south", w: 40px, h: 24px) as export part item
+        row(key: "west", item_key: "west", w: 40px, h: 24px) as export part item
+        row(key: "north", item_key: "north", w: 40px, h: 24px) as export part item
     }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -677,26 +663,19 @@ fn radial_menu_handles_gamepad_stick_snapback_guard_dpad_ring_step_and_confirm()
 #[test]
 fn typewriter_reveals_post_shaping_without_reflow_and_honors_reduced_motion() {
     let source = r#"@fret(1)
-    action done()
-    action next_line()
-    template Main {
-        typewriter {
-            key: "tw"
-            text: "Hi, hero!"
-            speed: 20
-            on complete => emit done()
-            on advance => emit next_line()
-            text("Hi, hero!") @part(text) { key: "tw_text"; width: 120px }
-            button @part(advance) { key: "tw_btn"; width: 60px; height: 24px }
-        }
-        typewriter {
-            key: "tw_rm"
-            text: "Instant text"
-            speed: 5
-            reduced-motion: true
-            text("Instant text") @part(text) { key: "tw_rm_text" }
-        }
+action done()
+action next_line()
+export component Main() {
+    typewriter(key: "tw", text: "Hi, hero!", speed: 20) {
+        on complete => emit done()
+        on advance => emit next_line()
+        text("Hi, hero!", key: "tw_text", w: 120px) as export part text
+        button(key: "tw_btn", w: 60px, h: 24px) as export part advance
     }
+    typewriter(key: "tw_rm", text: "Instant text", speed: 5, reduced_motion: true) {
+        text("Instant text", key: "tw_rm_text") as export part text
+    }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -713,8 +692,8 @@ fn typewriter_reveals_post_shaping_without_reflow_and_honors_reduced_motion() {
     // Normal typewriter keeps full authored text on node and advances visible_chars via OneShotDeadline.
     runtime.arm_typewriter(&tree, tw_id);
     assert_eq!(
-        tree.kind(tw_text),
-        Some(&NodeKind::Text("Hi, hero!".into()))
+        tree.text_content(tw_text).map(|text| text.as_str()),
+        Some("Hi, hero!")
     );
     assert_eq!(
         tree.text_style(tw_text).and_then(|s| s.visible_chars),
@@ -728,8 +707,8 @@ fn typewriter_reveals_post_shaping_without_reflow_and_honors_reduced_motion() {
         "partial reveal expected, got {revealed}"
     );
     assert_eq!(
-        tree.kind(tw_text),
-        Some(&NodeKind::Text("Hi, hero!".into()))
+        tree.text_content(tw_text).map(|text| text.as_str()),
+        Some("Hi, hero!")
     );
 
     // Confirm once skips to complete; confirm again emits advance.
@@ -772,19 +751,19 @@ fn typewriter_reveals_post_shaping_without_reflow_and_honors_reduced_motion() {
 #[test]
 fn slot_transfer_unifies_gamepad_pick_move_swap_cancel_and_pointer_drag() {
     let source = r#"@fret(1)
-    action moved(Object)
-    action cancelled(RowKey)
-    template Main {
-        slot_transfer {
-            key: "inv"
-            on transfer(p) => emit moved(p)
-            on cancel(k) => emit cancelled(k)
-            row {
-                box @part(slot) { key: "s0"; item-key: "sword"; width: 50px; height: 50px }
-                box @part(slot) { key: "s1"; item-key: "shield"; width: 50px; height: 50px }
-            }
+struct Transfer { from: String; to: String }
+action moved(Transfer)
+action cancelled(String)
+export component Main() {
+    slot_transfer(key: "inv") {
+        on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+        on cancel(k) => emit cancelled(k)
+        row {
+            row(key: "s0", item_key: "sword", w: 50px, h: 50px) as export part slot
+            row(key: "s1", item_key: "shield", w: 50px, h: 50px) as export part slot
         }
     }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -915,21 +894,20 @@ fn slot_transfer_unifies_gamepad_pick_move_swap_cancel_and_pointer_drag() {
 #[test]
 fn input_capture_rebinds_chords_and_cancels_without_leaking() {
     let source = r#"@fret(1)
-    extern bind_key: String = "settings.interact"
-    action cancelled()
-    template Main {
-        input_capture {
-            key: "cap"
-            value <=> bind_key
-            on cancel => emit cancelled()
-            button @part(trigger) { key: "cap_trig"; width: 100px; height: 32px }
-        }
+extern bind_key: String = "settings.interact"
+action cancelled()
+export component Main() {
+    input_capture(key: "cap", value <=> bind_key) {
+        on cancel => emit cancelled()
+        button(key: "cap_trig", w: 100px, h: 32px) as export part trigger
     }
+}
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
-    let root = mounted.root();
+    let mut store = DataStore::new();
     let bind_path = store.path("settings.interact");
-    let _ = store.set(bind_path, "Key(E)".into());
+    assert!(store.set(bind_path, "Key(E)".into()));
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
+    let root = mounted.root();
     let cap_id = control_id(&tree, &runtime, root, "cap");
     let trig = tree.find_by_key(root, "cap_trig").unwrap();
     assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, trig));
@@ -1009,33 +987,34 @@ fn input_capture_rebinds_chords_and_cancels_without_leaking() {
 #[test]
 fn input_capture_intercepts_before_core_shortcuts_invalidates_on_blur_and_clears_all_seats() {
     let source = r#"@fret(1)
-    extern bind_a: String = "settings.bind_a"
-    extern bind_b: String = "settings.bind_b"
-    action save() = "editor.save"
-    action cancel_a()
-    action cancel_b()
-    keymap {
-        @shortcut("Ctrl+S", save)
-    }
-    template Main {
-        col {
-            input_capture {
-                key: "cap_a"
-                value <=> bind_a
-                on cancel => emit cancel_a()
-                button @part(trigger) { key: "trig_a"; width: 100px; height: 32px }
-            }
-            input_capture {
-                key: "cap_b"
-                value <=> bind_b
-                on cancel => emit cancel_b()
-                button @part(trigger) { key: "trig_b"; width: 100px; height: 32px }
-            }
-            button { key: "other"; width: 100px; height: 32px }
+extern bind_a: String = "settings.bind_a"
+extern bind_b: String = "settings.bind_b"
+action save() = "editor.save"
+action cancel_a()
+action cancel_b()
+keymap {
+    @shortcut("Ctrl+S", save)
+}
+export component Main() {
+    col {
+        input_capture(key: "cap_a", value <=> bind_a) {
+            on cancel => emit cancel_a()
+            button(key: "trig_a", w: 100px, h: 32px) as export part trigger
         }
+        input_capture(key: "cap_b", value <=> bind_b) {
+            on cancel => emit cancel_b()
+            button(key: "trig_b", w: 100px, h: 32px) as export part trigger
+        }
+        button(key: "other", w: 100px, h: 32px)
     }
+}
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let mut store = DataStore::new();
+    for (name, binding) in [("settings.bind_a", "Key(A)"), ("settings.bind_b", "Key(B)")] {
+        let path = store.path(name);
+        assert!(store.set(path, binding.into()));
+    }
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
     let root = mounted.root();
     let cap_a = control_id(&tree, &runtime, root, "cap_a");
     let cap_b = control_id(&tree, &runtime, root, "cap_b");
@@ -1174,17 +1153,13 @@ fn input_capture_intercepts_before_core_shortcuts_invalidates_on_blur_and_clears
 #[test]
 fn typewriter_auto_schedules_on_mount_clears_explicit_empty_and_aligns_graphemes() {
     let source = r#"@fret(1)
-    extern line: String = "dlg.line"
-    extern paused: Bool = "dlg.paused"
-    template Main {
-        typewriter {
-            key: "tw"
-            text: line
-            paused: paused
-            speed: 10
-            text("initial") @part(text) { key: "tw_text"; width: 120px }
-        }
+extern line: String = "dlg.line"
+extern paused: Bool = "dlg.paused"
+export component Main() {
+    typewriter(key: "tw", text: line, paused: paused, speed: 10) {
+        text("initial", key: "tw_text", w: 120px) as export part text
     }
+}
     "#;
     let program = parse_blueprint(source)
         .unwrap()
@@ -1244,7 +1219,10 @@ fn typewriter_auto_schedules_on_mount_clears_explicit_empty_and_aligns_graphemes
     runtime
         .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
         .unwrap();
-    assert_eq!(tree.kind(tw_text), Some(&NodeKind::Text("".into())));
+    assert_eq!(
+        tree.text_content(tw_text).map(|text| text.as_str()),
+        Some("")
+    );
 
     // Setting new line while paused does not schedule; unpausing auto-schedules.
     let _ = store.set(paused_path, true.into());
@@ -1266,26 +1244,22 @@ fn typewriter_auto_schedules_on_mount_clears_explicit_empty_and_aligns_graphemes
 #[test]
 fn carousel_hiding_secondary_seat_slide_restores_only_that_seat_and_preserves_primary_focus() {
     let source = r#"@fret(1)
-    extern page: Int = "car.page"
-    template Main {
-        col {
-            button { key: "primary_btn"; width: 80px; height: 24px }
-            carousel {
-                key: "car"
-                page <=> page
-                box @part(slide) {
-                    key: "s1"
-                    button { key: "s1_btn"; width: 80px; height: 24px }
-                }
-                box @part(slide) {
-                    key: "s2"
-                    button { key: "s2_btn"; width: 80px; height: 24px }
-                }
-                button @part(dot) { key: "d1"; width: 20px; height: 20px }
-                button @part(dot) { key: "d2"; width: 20px; height: 20px }
+extern page: Int = "car.page"
+export component Main() {
+    col {
+        button(key: "primary_btn", w: 80px, h: 24px)
+        carousel(key: "car", page <=> page) {
+            row(key: "s1") as export part slide {
+                button(key: "s1_btn", w: 80px, h: 24px)
             }
+            row(key: "s2") as export part slide {
+                button(key: "s2_btn", w: 80px, h: 24px)
+            }
+            button(key: "d1", w: 20px, h: 20px) as export part dot
+            button(key: "d2", w: 20px, h: 20px) as export part dot
         }
     }
+}
     "#;
     let program = parse_blueprint(source)
         .unwrap()
@@ -1338,47 +1312,44 @@ fn carousel_hiding_secondary_seat_slide_restores_only_that_seat_and_preserves_pr
 #[test]
 fn carousel_rescues_focus_when_nav_button_disables_at_boundary_and_ignores_disabled_arrows() {
     let source = r#"@fret(1)
-    extern ro_page: Int = "ro.page"
-    template Main {
+extern ro_page: Int = "ro.page"
+export component Main() {
+    row {
+        carousel(key: "car_readonly", page: ro_page, focus_mode: .all, w: 100px) {
+            row(key: "c1", w: 100px, h: 40px) as export part slide
+            row(key: "c2", w: 100px, h: 40px) as export part slide
+            button(key: "dot_c1", w: 16px, h: 16px) as export part dot
+            button(key: "dot_c2", w: 16px, h: 16px) as export part dot
+        }
         col {
-            carousel {
-                key: "car_with_dots"
-                box @part(slide) { key: "a1"; width: 100px; height: 40px }
-                box @part(slide) { key: "a2"; width: 100px; height: 40px }
-                button @part(previous) { key: "prev_a"; width: 40px; height: 24px }
-                button @part(next) { key: "next_a"; width: 40px; height: 24px }
-                button @part(dot) { key: "dot_a1"; width: 16px; height: 16px }
-                button @part(dot) { key: "dot_a2"; width: 16px; height: 16px }
-            }
-            carousel {
-                key: "car_dotless"
-                box @part(slide) { key: "b1"; width: 100px; height: 40px }
-                box @part(slide) { key: "b2"; width: 100px; height: 40px }
-                button @part(previous) { key: "prev_b"; width: 40px; height: 24px }
-                button @part(next) { key: "next_b"; width: 40px; height: 24px }
-            }
-            carousel {
-                key: "car_readonly"
-                page: ro_page
-                box @part(slide) { key: "c1"; width: 100px; height: 40px }
-                box @part(slide) { key: "c2"; width: 100px; height: 40px }
-                button @part(dot) { key: "dot_c1"; width: 16px; height: 16px }
-                button @part(dot) { key: "dot_c2"; width: 16px; height: 16px }
-            }
+        carousel(key: "car_with_dots") {
+            row(key: "a1", w: 100px, h: 40px) as export part slide
+            row(key: "a2", w: 100px, h: 40px) as export part slide
+            button(key: "prev_a", w: 40px, h: 24px) as export part previous
+            button(key: "next_a", w: 40px, h: 24px) as export part next
+            button(key: "dot_a1", w: 16px, h: 16px) as export part dot
+            button(key: "dot_a2", w: 16px, h: 16px) as export part dot
+        }
+        carousel(key: "car_dotless") {
+            row(key: "b1", w: 100px, h: 40px) as export part slide
+            row(key: "b2", w: 100px, h: 40px) as export part slide
+            button(key: "prev_b", w: 40px, h: 24px) as export part previous
+            button(key: "next_b", w: 40px, h: 24px) as export part next
+        }
         }
     }
+}
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let mut store = DataStore::new();
+    let ro_path = store.path("ro.page");
+    assert!(store.set(ro_path, 1i64.into()));
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
     let root = mounted.root();
     let prev_a = tree.find_by_key(root, "prev_a").unwrap();
     let next_a = tree.find_by_key(root, "next_a").unwrap();
     let next_b = tree.find_by_key(root, "next_b").unwrap();
     let prev_b = tree.find_by_key(root, "prev_b").unwrap();
     let car_readonly = tree.find_by_key(root, "car_readonly").unwrap();
-    let _ = tree.node_mut(car_readonly).unwrap().edit_style(|s| {
-        s.focus_mode = fret_core::FocusMode::All;
-    });
-
     // 1. Activating Next on page 1/2 disables Next; focus must rescue to the opposite enabled nav button (Previous).
     assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, next_a));
     let enter = KeyStroke::logical(KeyCode::Enter, Modifiers::default());
@@ -1421,77 +1392,61 @@ fn carousel_rescues_focus_when_nav_button_disables_at_boundary_and_ignores_disab
     );
 
     // 3. Read-only (one-way `page: ro_page`) carousel must not advertise roving keys or trap arrows.
-    let ro_path = store.path("ro.page");
-    assert!(store.set(ro_path, 1i64.into()));
-    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
     let ro_id = control_id(&tree, &runtime, root, "car_readonly");
-    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
-    let left_resp = send(
-        &mut runtime,
-        &mut tree,
-        &mut store,
-        root,
-        InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), Modifiers::default()),
-            repeat: false,
-        },
-    );
-    assert!(
-        tree.input_control_key().is_none(),
-        "read-only carousel must not claim control keys"
-    );
-    assert!(
-        !left_resp.consumed,
-        "read-only carousel must not consume ArrowLeft when no spatial neighbor exists: {left_resp:?}"
-    );
-    let _ = send(
-        &mut runtime,
-        &mut tree,
-        &mut store,
-        root,
-        InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Right), Modifiers::default()),
-            repeat: false,
-        },
-    );
-    assert!(
-        tree.input_control_key().is_none(),
-        "read-only carousel must not claim ArrowRight"
-    );
-    assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
+    for direction in [NavDirection::Left, NavDirection::Right] {
+        // The read-only carousel is leftmost. Only ArrowRight can move focus out.
+        assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
+        let response = send(
+            &mut runtime,
+            &mut tree,
+            &mut store,
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Arrow(direction), Modifiers::default()),
+                repeat: false,
+            },
+        );
+        if direction == NavDirection::Left {
+            assert!(
+                !response.consumed,
+                "read-only carousel consumed ArrowLeft without a spatial neighbor: {response:?}"
+            );
+            assert_eq!(tree.focused_for_seat(SeatId::PRIMARY), Some(car_readonly));
+        }
+        assert!(tree.input_control_key().is_none(), "{direction:?}");
+        assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
+    }
 }
 
 #[test]
 fn slot_transfer_skips_disabled_slots_honors_rtl_isolates_seats_and_cancels_prior_pick() {
     let source = r#"@fret(1)
-    action moved(Object)
-    action picked(RowKey)
-    action cancelled(RowKey)
-    template Main {
-        col {
-            slot_transfer {
-                key: "inv_ltr"
-                on transfer(p) => emit moved(p)
-                on pickup(k) => emit picked(k)
-                on cancel(k) => emit cancelled(k)
-                row {
-                    box @part(slot) { key: "s0"; item-key: "sword"; width: 50px; height: 50px }
-                    box @part(slot) { key: "s1"; item-key: "locked"; disabled: true; width: 50px; height: 50px }
-                    box @part(slot) { key: "s2"; item-key: "shield"; width: 50px; height: 50px }
-                }
+struct Transfer { from: String; to: String }
+action moved(Transfer)
+action picked(String)
+action cancelled(String)
+export component Main() {
+    col {
+        slot_transfer(key: "inv_ltr") {
+            on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+            on pickup(k) => emit picked(k)
+            on cancel(k) => emit cancelled(k)
+            row {
+                row(key: "s0", item_key: "sword", w: 50px, h: 50px) as export part slot
+                row(key: "s1", item_key: "locked", disabled: true, w: 50px, h: 50px) as export part slot
+                row(key: "s2", item_key: "shield", w: 50px, h: 50px) as export part slot
             }
-            slot_transfer {
-                key: "inv_rtl"
-                direction: "rtl"
-                on transfer(p) => emit moved(p)
-                row {
-                    box @part(slot) { key: "r0"; item-key: "a"; width: 50px; height: 50px }
-                    box @part(slot) { key: "r1"; item-key: "b"; disabled: true; width: 50px; height: 50px }
-                    box @part(slot) { key: "r2"; item-key: "c"; width: 50px; height: 50px }
-                }
+        }
+        slot_transfer(key: "inv_rtl", direction: .rtl) {
+            on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
+            row {
+                row(key: "r0", item_key: "a", w: 50px, h: 50px) as export part slot
+                row(key: "r1", item_key: "b", disabled: true, w: 50px, h: 50px) as export part slot
+                row(key: "r2", item_key: "c", w: 50px, h: 50px) as export part slot
             }
         }
     }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -1637,38 +1592,31 @@ fn slot_transfer_skips_disabled_slots_honors_rtl_isolates_seats_and_cancels_prio
 #[test]
 fn input_capture_swallows_key_repeats_arms_from_trigger_child_and_blocks_disabled() {
     let source = r#"@fret(1)
-    extern bind_key: String = "settings.bind"
-    extern disabled_key: String = "settings.disabled"
-    action save() = "editor.save"
-    keymap {
-        @shortcut("Ctrl+S", save)
-    }
-    template Main {
-        col {
-            input_capture {
-                key: "cap"
-                value <=> bind_key
-                button @part(trigger) {
-                    key: "trig"
-                    width: 120px
-                    height: 32px
-                    text("Bind") { key: "trig_label"; width: 60px; height: 20px }
-                }
-            }
-            input_capture {
-                key: "cap_disabled"
-                value <=> disabled_key
-                disabled: true
-                button @part(trigger) {
-                    key: "trig_disabled"
-                    width: 120px
-                    height: 32px
-                }
+extern bind_key: String = "settings.bind"
+extern disabled_key: String = "settings.disabled"
+action save() = "editor.save"
+keymap {
+    @shortcut("Ctrl+S", save)
+}
+export component Main() {
+    col {
+        input_capture(key: "cap", value <=> bind_key) {
+            button(key: "trig", w: 120px, h: 32px) as export part trigger {
+                text("Bind", key: "trig_label", w: 60px, h: 20px)
             }
         }
+        input_capture(key: "cap_disabled", value <=> disabled_key, disabled: true) {
+            button(key: "trig_disabled", w: 120px, h: 32px) as export part trigger
+        }
     }
+}
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let mut store = DataStore::new();
+    for (name, binding) in [("settings.bind", "Key(S)"), ("settings.disabled", "Key(D)")] {
+        let path = store.path(name);
+        assert!(store.set(path, binding.into()));
+    }
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
     let root = mounted.root();
     let cap = control_id(&tree, &runtime, root, "cap");
     let cap_disabled = control_id(&tree, &runtime, root, "cap_disabled");
@@ -1778,17 +1726,19 @@ fn slow_typewriter_uses_monotonic_deadlines_and_keeps_the_remaining_wait_on_paus
     use fret_core::{FrameClockSample, WakeDemand};
 
     let source = r#"@fret(1)
-    extern paused: Bool = "paused"
-    template Main {
-        typewriter { key: "tw"; text: "AB"; speed: 2; paused: paused
-            text @part(text) { key: "text" }
-        }
+extern paused: Bool = "paused"
+export component Main() {
+    typewriter(key: "tw", text: "AB", speed: 2, paused: paused) {
+        text(key: "text") as export part text
     }
+}
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let mut store = DataStore::new();
+    let pause = store.path("paused");
+    assert!(store.set(pause, false.into()));
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
     let root = mounted.root();
     let id = control_id(&tree, &runtime, root, "tw");
-    let pause = store.path("paused");
     let ns = |ms: u64| ms * 1_000_000;
     let mut frame_epoch = 0;
     let mut frame = |runtime: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore, ms| {
@@ -1833,14 +1783,14 @@ fn slow_typewriter_uses_monotonic_deadlines_and_keeps_the_remaining_wait_on_paus
 #[test]
 fn reduced_motion_at_mount_completes_the_typewriter_once_for_either_source() {
     let source = r#"@fret(1)
-    action done()
-    extern reduced: Bool = "reduced"
-    template Main {
-        typewriter { key: "writer"; text: "Hello"; speed: 1; paused: true; reduced-motion: reduced
-            on complete => emit done()
-            text @part(text) { key: "text" }
-        }
+action done()
+extern reduced: Bool = "reduced"
+export component Main() {
+    typewriter(key: "writer", text: "Hello", speed: 1, paused: true, reduced_motion: reduced) {
+        on complete => emit done()
+        text(key: "text") as export part text
     }
+}
     "#;
     for (tree_reduced, prop_reduced) in [(true, false), (false, true), (true, true)] {
         let mut tree = UiTree::new();
@@ -1864,7 +1814,10 @@ fn reduced_motion_at_mount_completes_the_typewriter_once_for_either_source() {
             runtime.typewriter_visible_chars(runtime.control(writer).unwrap()),
             Some(5)
         );
-        assert_eq!(tree.text_style(text).unwrap().visible_chars, None);
+        assert_eq!(
+            tree.text_style(text).and_then(|style| style.visible_chars),
+            None
+        );
         let actions = store
             .publish_frame(&mut tree, [&mut mounted])
             .unwrap()
@@ -1888,36 +1841,26 @@ fn reduced_motion_at_mount_completes_the_typewriter_once_for_either_source() {
 #[test]
 fn typewriter_honors_tree_reduced_motion_clicks_part_children_and_respects_disabled() {
     let source = r#"@fret(1)
-    action done()
-    action next_line()
-    action disabled_next()
-    template Main {
-        col {
-            typewriter {
-                key: "tw"
-                text: "Hello world!"
-                speed: 10
-                on complete => emit done()
-                on advance => emit next_line()
-                text("Hello world!") @part(text) { key: "tw_text"; width: 160px; height: 24px }
-                button @part(advance) {
-                    key: "tw_btn"
-                    width: 80px
-                    height: 24px
-                    text("Next") { key: "tw_btn_label"; width: 40px; height: 16px }
-                }
-            }
-            typewriter {
-                key: "tw_disabled"
-                text: "Locked line"
-                speed: 10
-                disabled: true
-                on advance => emit disabled_next()
-                text("Locked line") @part(text) { key: "tw_dis_text"; width: 160px; height: 24px }
-                button @part(advance) { key: "tw_dis_btn"; width: 80px; height: 24px }
+action done()
+action next_line()
+action disabled_next()
+export component Main() {
+    col {
+        typewriter(key: "tw", text: "Hello world!", speed: 10) {
+            on complete => emit done()
+            on advance => emit next_line()
+            text("Hello world!", key: "tw_text", w: 160px, h: 24px) as export part text
+            button(key: "tw_btn", w: 80px, h: 24px) as export part advance {
+                text("Next", key: "tw_btn_label", w: 40px, h: 16px)
             }
         }
+        typewriter(key: "tw_disabled", text: "Locked line", speed: 10, disabled: true) {
+            on advance => emit disabled_next()
+            text("Locked line", key: "tw_dis_text", w: 160px, h: 24px) as export part text
+            button(key: "tw_dis_btn", w: 80px, h: 24px) as export part advance
+        }
     }
+}
     "#;
     let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
     let root = mounted.root();
@@ -2043,19 +1986,21 @@ fn typewriter_honors_tree_reduced_motion_clicks_part_children_and_respects_disab
 #[test]
 fn radial_trigger_requires_a_new_press_after_focus_or_pointer_handoff() {
     let source = r#"@fret(1)
-        action chose(String)
-        template Main {
-            col {
-                radial_menu { key: "wheel"; width: 200px; height: 200px; value: ""
-                    on change(value) => {
-                        if (value != null) { emit chose(value ?? "") }
-                    }
-                    box @part(item) { key: "east"; item-key: "east"; width: 30px; height: 30px }
-                    box @part(item) { key: "west"; item-key: "west"; width: 30px; height: 30px }
+action chose(String)
+export component Main() {
+    col {
+        radial_menu(key: "wheel", w: 200px, h: 200px, value: "") {
+            on change(value) => {
+                if (value != null) {
+                    emit chose(value ?? "")
                 }
-                button { key: "outside"; width: 100px; height: 28px }
             }
+            row(key: "east", item_key: "east", w: 30px, h: 30px) as export part item
+            row(key: "west", item_key: "west", w: 30px, h: 30px) as export part item
         }
+        button(key: "outside", w: 100px, h: 28px)
+    }
+}
     "#;
     for change_focus in [false, true] {
         let (mut tree, mut store, mut mount, mut runtime) = mount_base(source);

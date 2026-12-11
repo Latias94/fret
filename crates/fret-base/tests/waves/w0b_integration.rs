@@ -9,32 +9,30 @@ use fret_core::{
         PhysicalSequenceId, PointerButton, PointerPhase, PointerSequenceKey,
     },
 };
-use fret_data::{
-    DataStore, UiValue, parse_blueprint, patch::MountOptions, schema::AdapterTopology,
-};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountOptions};
 
 use crate::{
     common::center,
-    virtual_viewport::{layout, mount_virtual, viewport, window},
+    virtual_viewport::{layout, mount_virtual, window},
 };
 
 #[test]
 fn portal_window_keeps_the_keyboard_option_and_commits_its_business_key() {
     let (mut runtime, mut tree, mut store, mut mount) = mount_virtual(
         r#"@fret(1)
-    template Main {
-        box &host @portal-host(space: local, clip: panel, modal: local) { width: 200px; height: 180px; }
-        box @portal(to: &host) {
-            listbox { key: "list"; width: 140px; height: 120px;
-                test_viewport @part(content) @virtual(adapter: "test.rows") {
-                    for row @virtual(adapter: "test.rows", capacity: 2) {
-                        box @part(option) { item-key: row; width: 120px; height: 32px; }
-                    }
+extern readonly rows: VirtualAdapter<u64>
+export component Main() {
+    row &host(w: 200px, h: 180px) @portal_host(space: .local, clip: .panel, modal: .local)
+    row @portal(to: &host) {
+        listbox(key: "list", w: 140px, h: 120px) {
+            scroll_view(w: 140px, h: 120px) as export part content {
+                for item in @virtual(rows, extent: 40px, capacity: 2, overscan: 0) {
+                    row(item_key: item, w: 120px, h: 32px) as export part option
                 }
             }
         }
-    }"#,
-        || vec![viewport(AdapterTopology::Fixed, 2)],
+    }
+}"#,
     );
     let root = mount.root();
     let list = tree.find_by_key(root, "list").unwrap();
@@ -63,7 +61,7 @@ fn portal_window_keeps_the_keyboard_option_and_commits_its_business_key() {
     let occupant = tree.occupant_id(first).unwrap();
     assert!(
         runtime
-            .stage_collection_window(&tree, &mut mount, id, "test.rows", window(2, 1..2, 1..2))
+            .stage_collection_window(&tree, &mut mount, id, "rows", window(2, 1..2, 1..2))
             .unwrap()
     );
     assert!(runtime.flush(&mut tree, &mut store, &mut mount).is_err());
@@ -71,7 +69,7 @@ fn portal_window_keeps_the_keyboard_option_and_commits_its_business_key() {
     assert!(occupant.is_live_in(&tree));
     assert!(
         runtime
-            .stage_collection_window(&tree, &mut mount, id, "test.rows", window(3, 1..2, 0..2))
+            .stage_collection_window(&tree, &mut mount, id, "rows", window(3, 1..2, 0..2))
             .unwrap()
     );
     runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
@@ -102,7 +100,7 @@ fn portal_window_keeps_the_keyboard_option_and_commits_its_business_key() {
     assert_eq!(active(&tree), Some(first));
     assert!(
         runtime
-            .stage_collection_window(&tree, &mut mount, id, "test.rows", window(4, 2..3, 0..3))
+            .stage_collection_window(&tree, &mut mount, id, "rows", window(4, 2..3, 0..3))
             .unwrap()
     );
     runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
@@ -120,22 +118,23 @@ fn portal_window_keeps_the_keyboard_option_and_commits_its_business_key() {
 fn bounded_row_reuse_cancels_drafts_and_hold_timers() {
     let (mut runtime, mut tree, mut store, mut mount) = mount_virtual(
         r#"@fret(1)
-    action held()
-    template Main {
-        test_viewport @virtual(adapter: "test.rows") { key: "viewport";
-            for row @virtual(adapter: "test.rows", capacity: 1) {
-                box { width: 280px; height: 80px; flex-direction: "row";
-                    drag_number { key: "number"; default-value: 7.0; min: 0; max: 100;
-                        text_input @part(input) { width: 100px; height: 40px; }
-                    }
-                    hold_button { key: "hold"; hold-duration: 25ms; on press => emit held();
-                        box @part(trigger) { key: "trigger"; width: 80px; height: 40px; }
-                    }
+extern readonly rows: VirtualAdapter<u64>
+action held()
+export component Main() {
+    scroll_view(key: "viewport", w: 280px, h: 80px) {
+        for _item in @virtual(rows, extent: 40px, capacity: 1, overscan: 0) {
+            row(w: 280px, h: 80px) {
+                drag_number(key: "number", default_value: 7.0, min: 0, max: 100) {
+                    text_input(w: 100px, h: 40px) as export part input
+                }
+                hold_button(key: "hold", hold_duration: 25ms) {
+                    on press => emit held()
+                    row(key: "trigger", w: 80px, h: 40px) as export part trigger
                 }
             }
         }
-    }"#,
-        || vec![viewport(AdapterTopology::Bounded, 1)],
+    }
+}"#,
     );
     let root = mount.root();
     let viewport = tree.find_by_key(root, "viewport").unwrap();
@@ -178,7 +177,7 @@ fn bounded_row_reuse_cancels_drafts_and_hold_timers() {
         Some(&UiValue::F64(42.0))
     );
     mount
-        .set_virtual_adapter("test.rows", window(2, 1..2, 1..2))
+        .set_virtual_adapter("rows", window(2, 1..2, 1..2))
         .unwrap();
     runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
     assert_eq!(tree.children(viewport), &[row]);
@@ -209,7 +208,11 @@ fn authored_seat_scopes_rebind_and_expire_with_the_seat_or_mount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"@fret(1)
-        template Main @input-seat(hud) { box @input-seat(player) { key: "player"; } }
+export component Main() {
+    col &hud @input_seat(.hud) {
+        row(key: "player") @input_seat(.player)
+    }
+}
     "#;
     let options = || MountOptions {
         input_roles: vec![("hud".into(), SeatId(1)), ("player".into(), SeatId(2))],
@@ -226,7 +229,7 @@ fn authored_seat_scopes_rebind_and_expire_with_the_seat_or_mount() {
         .unwrap();
     let root = mount.root();
     let player = tree.find_by_key(root, "player").unwrap();
-    assert_eq!(tree.seat_default_scope(SeatId(1)), Some(root));
+    assert_eq!(tree.seat_default_scope(SeatId(1)), mount.named_node("hud"));
     assert_eq!(tree.seat_default_scope(SeatId(2)), Some(player));
     let mut other = runtime
         .mount(
@@ -254,7 +257,7 @@ fn authored_seat_scopes_rebind_and_expire_with_the_seat_or_mount() {
     runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
     assert_eq!(tree.seat_default_scope(SeatId(3)), Some(player));
     runtime.unmount(&mut tree, &mut store, &mut mount);
-    assert_eq!(tree.seat_default_scope(SeatId(1)), Some(other.root()));
+    assert_eq!(tree.seat_default_scope(SeatId(1)), other.named_node("hud"));
     assert_eq!(tree.seat_default_scope(SeatId(3)), None);
     runtime.unmount(&mut tree, &mut store, &mut other);
     assert_eq!(tree.seat_default_scope(SeatId(2)), None);
@@ -271,14 +274,14 @@ fn collection_boundary_continues_after_layout() {
             &mut store,
             parse_blueprint(
                 r#"@fret(1)
-        template Main {
-          col { width: 120px; height: 120px;
-            listbox { key: "list"; width: 100px; height: 40px;
-                box @part(option) { item-key: "only"; width: 100px; height: 30px; }
-            }
-            button { key: "next"; focus-mode: "all"; width: 100px; height: 40px; }
-          }
+export component Main() {
+    col(w: 120px, h: 120px) {
+        listbox(key: "list", w: 100px, h: 40px) {
+            row(item_key: "only", w: 100px, h: 30px) as export part option
         }
+        button(key: "next", focus_mode: .all, w: 100px, h: 40px)
+    }
+}
     "#,
             )
             .unwrap(),
@@ -321,15 +324,15 @@ fn popover_spring_load_opens_once_for_a_live_drag() {
             &mut store,
             parse_blueprint(
                 r#"@fret(1)
-        template Main {
-          col { width: 120px; height: 120px;
-            box { key: "source"; width: 100px; height: 30px; }
-            popover { spring-load-delay: 25;
-                box @part(trigger) { key: "target"; width: 100px; height: 40px; }
-                box @part(content) { key: "popup"; width: 100px; height: 40px; }
-            }
-          }
+export component Main() {
+    col(w: 120px, h: 120px) {
+        row(key: "source", w: 100px, h: 30px)
+        popover(spring_load_delay: 25) {
+            row(key: "target", w: 100px, h: 40px) as export part trigger
+            row(key: "popup", w: 100px, h: 40px) as export part content
         }
+    }
+}
     "#,
             )
             .unwrap(),

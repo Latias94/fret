@@ -1,4 +1,8 @@
 use crate::runtime::presenting_root;
+use fret_core::{
+    OccupantId,
+    text::{TextContent, TextEditConfig},
+};
 
 use super::*;
 
@@ -12,6 +16,7 @@ pub(super) struct Rename {
     pub(super) seat: SeatId,
     pub(super) surface: NodeId,
     presenting: NodeId,
+    temporary_editor: Option<OccupantId>,
 }
 
 impl TreeView {
@@ -171,19 +176,21 @@ impl BaseRuntime {
         if tree.semantic_flags(editor).contains(SemanticsFlags::SECRET) {
             return false;
         }
-        let config = tree
-            .text_edit(editor)
-            .and_then(|edit| edit.config())
-            .unwrap_or_default()
-            .with(|config| {
-                config.multiline = false;
-                config.clear_on_escape = false;
-                config.select_all_on_focus = true;
-            });
-        tree.set_text_input(editor, Some(config));
-        activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let baseline = entry.row.label.clone();
         let name_revision = entry.name_revision;
+        self.cancel_tree_rename(tree, id, false);
+        let temporary_editor = tree.occupant_id(editor).filter(|_| {
+            matches!(tree.kind(editor), Some(fret_core::NodeKind::Text(_)))
+                && tree.is_text_selectable(editor)
+                && tree
+                    .text_edit(editor)
+                    .and_then(|edit| edit.config())
+                    .is_none()
+        });
+        if temporary_editor.is_some() {
+            tree.set_text_input(editor, Some(TextEditConfig::default()));
+        }
+        activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let _ = tree
             .node_mut(editor)
             .and_then(|mut node| node.set_text(baseline.as_str()));
@@ -199,15 +206,23 @@ impl BaseRuntime {
                 seat,
                 surface,
                 presenting,
+                temporary_editor,
             });
         }
         self.project(tree, id);
-        if !tree.set_focus_for_seat(surface, seat, editor) {
-            self.cancel_tree_rename(tree, id, false);
-            self.project(tree, id);
-            return false;
+        if tree.set_focus_for_seat(surface, seat, editor) {
+            tree.set_text_editing(editor, true);
+            if tree.is_text_editing(editor)
+                && let Some(edit) = tree.text_edit(editor)
+            {
+                let end = edit.draft().encode_utf16().count();
+                let _ = tree.set_text_selection_utf16(editor, [0, end]);
+                return true;
+            }
         }
-        true
+        self.cancel_tree_rename(tree, id, true);
+        self.project(tree, id);
+        false
     }
 
     pub(in crate::runtime) fn cancel_tree_rename(
@@ -226,6 +241,12 @@ impl BaseRuntime {
         let live = view.rename_binding_is_live(tree, &rename);
         if live {
             let _ = tree.cancel_text_editing(rename.editor);
+        }
+        if let Some(editor) = rename
+            .temporary_editor
+            .filter(|editor| editor.is_live_in(tree))
+        {
+            tree.set_text_input(editor.node, None);
         }
         let root = self.controls[id].root;
         if restore_focus
@@ -267,14 +288,15 @@ impl BaseRuntime {
                 .model
                 .get(&rename.key)
                 .is_some_and(|entry| entry.name_revision == rename.name_revision)
-            && let Some(edit) = tree.text_edit(rename.editor)
-            && edit.draft() != rename.baseline.as_str()
+            // Core may already have settled the draft on Enter or blur.
+            && let Some(TextContent::Plain(label)) = tree.text_content(rename.editor)
+            && label != rename.baseline.as_str()
             && let Some(&route) = control.actions.get(&("rename", control.root))
         {
             let payload = UiValue::Object(Arc::new(
                 [
                     ("key".into(), rename.key.to_value()),
-                    ("label".into(), UiValue::from(edit.draft())),
+                    ("label".into(), UiValue::from(label)),
                 ]
                 .into_iter()
                 .collect(),

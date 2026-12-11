@@ -37,10 +37,7 @@ impl TestUi {
     }
 
     fn set(&mut self, state: &str, value: impl Into<UiValue>) {
-        let path = self
-            .store
-            .find_path(&self.mount.namespace().qualify(state))
-            .unwrap();
+        let path = self.mount.state_path(None, state).unwrap();
         assert!(self.store.set(path, value.into()));
         self.base
             .flush(&mut self.tree, &mut self.store, &mut self.mount)
@@ -114,18 +111,22 @@ const TYPED: &str = r#"
 @fret(1)
 state signed: Int = 1
 state unsigned: u64 = 1u64
-action close(RowKey) = "close"
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        on close(entry) => emit close(entry.key)
-        box @part(tab) { key: "signed"; item-key: signed }
-        box @part(tab) { key: "unsigned"; item-key: unsigned }
-        box @part(tab) { key: "string"; item-key: "1" }
-        box @part(tab) { key: "fallback" }
-        box @part(panel) { key: "signed-panel"; item-key: signed }
-        box @part(panel) { key: "unsigned-panel"; item-key: unsigned }
-        box @part(panel) { key: "string-panel"; item-key: "1" }
+action close(CloseKey) = "close"
+component MixedTabs() wraps headless::Tabs {
+    event close(key: CloseKey)
+    col(key: "tabs") {
+        row(key: "signed", item_key: signed) as export part tab
+        row(key: "unsigned", item_key: unsigned) as export part tab
+        row(key: "string", item_key: "1") as export part tab
+        row(key: "fallback") as export part tab
+        row(key: "signed-panel", item_key: signed) as export part panel
+        row(key: "unsigned-panel", item_key: unsigned) as export part panel
+        row(key: "string-panel", item_key: "1") as export part panel
+    }
+}
+export component Main() {
+    MixedTabs {
+        on close(key) => emit close(key)
     }
 }
 "#;
@@ -151,96 +152,108 @@ fn row_keys_keep_type_and_full_width_through_value_and_focus_addresses() {
 
 #[test]
 fn typed_tabs_keep_selection_panel_and_close_distinct() {
-    let mut ui = TestUi::new(TYPED);
-    ui.focus("signed");
-    for (header, panel, value) in [
-        ("signed", "signed-panel", UiValue::I64(1)),
-        ("unsigned", "unsigned-panel", UiValue::U64(1)),
-        ("string", "string-panel", UiValue::from("1")),
-    ] {
-        ui.assert_focus(header);
-        assert_eq!(ui.value(), &value);
-        ui.assert_selected(header, panel);
-        ui.focus(header);
-        ui.key(KeyCode::Delete, false);
-        assert!(
-            matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(payload), .. }] if payload == &value)
-        );
+    for close_type in ["Int", "u64", "String"] {
+        let mut ui = TestUi::new(&TYPED.replace("CloseKey", close_type));
+        ui.focus("signed");
+        for (header, panel, value, kind) in [
+            ("signed", "signed-panel", UiValue::I64(1), "Int"),
+            ("unsigned", "unsigned-panel", UiValue::U64(1), "u64"),
+            ("string", "string-panel", UiValue::from("1"), "String"),
+        ] {
+            ui.assert_focus(header);
+            assert_eq!(ui.value(), &value);
+            ui.assert_selected(header, panel);
+            if kind == close_type {
+                ui.key(KeyCode::Delete, false);
+                assert!(
+                    matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(payload), .. }] if payload == &value)
+                );
+            }
+            ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        }
+        assert_eq!(ui.value(), &UiValue::from("fallback"));
+        ui.set("signed", i64::MIN);
         ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        assert_eq!(ui.value(), &UiValue::I64(i64::MIN));
+        ui.assert_selected("signed", "signed-panel");
+        let target = ui.node("unsigned");
+        assert!(
+            ui.base
+                .handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.mount.root(),
+                    ControlInput {
+                        target,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                        event: ControlEvent::Activate,
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(ui.value(), &UiValue::U64(1));
     }
-    assert_eq!(ui.value(), &UiValue::from("fallback"));
-    ui.set("signed", i64::MIN);
-    ui.key(KeyCode::Arrow(NavDirection::Right), false);
-    assert_eq!(ui.value(), &UiValue::I64(i64::MIN));
-    ui.assert_selected("signed", "signed-panel");
-    let target = ui.node("unsigned");
-    assert!(
-        ui.base
-            .handle(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.mount.root(),
-                ControlInput {
-                    target,
-                    seat: SeatId::PRIMARY,
-                    source: ChangeSource::Programmatic,
-                    event: ControlEvent::Activate,
-                },
-            )
-            .is_some()
-    );
-    assert_eq!(ui.value(), &UiValue::U64(1));
 }
 
 #[test]
 fn controlled_tabs_accept_the_emitted_numeric_key_without_coercion() {
-    let source = TYPED
-        .replace(
-            "action close(RowKey)",
-            "state active: RowKey = 1\naction select(Value?) = \"select\"\naction close(RowKey)",
-        )
-        .replace(
-            "key: \"tabs\"",
-            "key: \"tabs\"\n        value: active\n        on change(value) => emit select(value)",
-        );
-    let mut ui = TestUi::new(&source);
-    ui.focus("signed");
+    let source = r#"@fret(1)
+state active: u64 = 7u64
+action select(u64)
+export component Main() {
+    tabs(key: "tabs", value: active) {
+        on change(key) => emit select(key)
+        row(key: "first", item_key: 7u64) as part tab
+        row(key: "last", item_key: 18446744073709551615u64) as part tab
+        row(key: "first-panel", item_key: 7u64) as part panel
+        row(key: "last-panel", item_key: 18446744073709551615u64) as part panel
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    ui.assert_selected("first", "first-panel");
+    ui.focus("first");
     ui.key(KeyCode::Arrow(NavDirection::Right), false);
     let actions = ui.actions();
     assert!(matches!(
         actions.as_slice(),
         [UiAction::Trigger {
-            payload: Some(UiValue::U64(1)),
+            payload: Some(UiValue::U64(u64::MAX)),
             ..
         }]
     ));
+    assert_eq!(ui.value(), &UiValue::U64(7));
     let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
     assert!(ui.base.acknowledge_write(
         &mut ui.tree,
         &mut ui.store,
         key,
         WriteOutcome::Accepted {
-            canonical: UiValue::U64(1),
+            canonical: UiValue::U64(u64::MAX),
             revision: 10,
         }
     ));
-    assert_eq!(ui.value(), &UiValue::U64(1));
-    ui.assert_selected("unsigned", "unsigned-panel");
+    assert_eq!(ui.value(), &UiValue::U64(u64::MAX));
+    ui.assert_selected("last", "last-panel");
 }
 
 #[test]
 fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key() {
-    let source = TYPED
-        .replace("state signed: Int = 1", "state signed: Int = 7")
-        .replace("item-key: \"1\"", "item-key: \"a\"")
-        .replace(
-            "action close(RowKey)",
-            "action select(RowKey) = \"select\"\naction close(RowKey)",
-        )
-        .replace(
-            "key: \"tabs\"",
-            "key: \"tabs\"\n        value: \"a\"\n        on change(value) => emit select(value)",
-        );
+    let source = r#"@fret(1)
+action select(Key)
+component NumericTabs() wraps headless::Tabs {
+    event change(Key)
+    tabs(key: "tabs", value: other_key) {
+        row(key: "numeric", item_key: chosen_key) as part tab
+        row(key: "other", item_key: other_key) as part tab
+        row(key: "string", item_key: "a") as part tab
+    }
+}
+export component Main() {
+    NumericTabs { on change(key) => emit select(key) }
+}
+"#;
     let handle = |ui: &mut TestUi, header, event| {
         let target = ui.node(header);
         ui.base.handle(
@@ -255,12 +268,17 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
             },
         )
     };
-    for (header, preview) in [
-        ("string", UiValue::from("a")),
-        ("unsigned", UiValue::U64(1)),
+    for (ty, other, chosen, preview, selected) in [
+        ("Int", "-1", "7", UiValue::I64(-1), UiValue::I64(7)),
+        ("u64", "1u64", "7u64", UiValue::U64(1), UiValue::U64(7)),
     ] {
-        let mut ui = TestUi::new(&source);
-        let key = handle(&mut ui, header, ControlEvent::Preview(preview.clone())).unwrap();
+        let mut ui = TestUi::new(
+            &source
+                .replace("Key", ty)
+                .replace("other_key", other)
+                .replace("chosen_key", chosen),
+        );
+        let key = handle(&mut ui, "other", ControlEvent::Preview(preview.clone())).unwrap();
         assert_eq!(
             ui.base.state(key.control).unwrap().draft_value(),
             Some(&preview)
@@ -277,7 +295,17 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         assert_eq!(live.edit_phase(), Some(EditPhase::Live));
         assert_eq!(begin.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(live.edit.as_ref().unwrap().tx.0, key.tx);
-        assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
+        let root = ui.node("tabs");
+        for request in [begin, live] {
+            assert!(
+                matches!(&request.action, UiAction::Trigger { action, source, payload: Some(payload), .. }
+                if ui.store.action_interner().resolve(*action) == Some("select") && *source == root && *payload == preview)
+            );
+        }
+        assert_eq!(
+            handle(&mut ui, "numeric", ControlEvent::Activate),
+            Some(key)
+        );
         let actions = ui
             .store
             .publish_frame(&mut ui.tree, [&mut ui.mount])
@@ -288,13 +316,10 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         };
         assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
         assert_eq!(commit.edit.as_ref().unwrap().tx.0, key.tx);
-        assert!(matches!(
-            commit.action,
-            UiAction::Trigger {
-                payload: Some(UiValue::I64(7)),
-                ..
-            }
-        ));
+        assert!(
+            matches!(&commit.action, UiAction::Trigger { action, source, payload: Some(payload), .. }
+            if ui.store.action_interner().resolve(*action) == Some("select") && *source == root && *payload == selected)
+        );
     }
 }
 
@@ -302,23 +327,19 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
 fn tab_removal_only_writes_null_to_a_two_way_port() {
     let fixture = r#"
 @fret(1)
-state active: RowKey? = "a"
+state active: String? = "a"
 state present: Bool = true
-action select(RowKey) = "select"
-template TabStrip {
-    param inout selected: RowKey?
-    param present: Bool
-    tabs &tabs {
-        key: "tabs"
-        value <=>? selected
+action select(String?) = "select"
+export component TabStrip(inout selected: String?, present: Bool) {
+    tabs &tabs(key: "tabs", value <=>? selected) {
         on change(value) => emit select(value)
         if (present) {
-            box @part(tab) { key: "a" }
+            row(key: "a") as export part tab
         }
-        box @part(tab) { key: "disabled"; disabled: true }
+        row(key: "disabled", disabled: true) as export part tab
     }
 }
-template Main {
+export component Main() {
     TabStrip(selected: active, present: present)
 }
 "#;
@@ -364,27 +385,23 @@ template Main {
         "{queued:?}"
     );
     assert!(two_way.actions().is_empty());
-    let active = two_way
-        .store
-        .find_path(&two_way.mount.namespace().qualify("active"))
-        .unwrap();
+    let active = two_way.mount.state_path(None, "active").unwrap();
     assert_eq!(two_way.store.get(active), Some(&UiValue::Null));
 }
 
 const ROVING: &str = r#"
 @fret(1)
-template Main {
+export component Main() {
     col {
-        button { key: "before"; value: "Before" }
-        tabs &tabs {
-            key: "tabs"
-            activation: "manual"
-            default-value: "a"
-            box @part(tab) { key: "a" }
-            box @part(tab) { key: "b" }
-            box @part(panel) { key: "panel"; item-key: "a"; text("Static panel") }
+        button(key: "before", value: "Before")
+        tabs &tabs(key: "tabs", activation: "manual", default_value: "a") {
+            row(key: "a") as export part tab
+            row(key: "b") as export part tab
+            row(key: "panel", item_key: "a") as export part panel {
+                text("Static panel")
+            }
         }
-        button { key: "after"; value: "After" }
+        button(key: "after", value: "After")
     }
 }
 "#;
@@ -392,13 +409,10 @@ template Main {
 #[test]
 fn panel_tab_stop_tracks_descendant_focus_eligibility() {
     let source = ROVING
-        .replace(
-            "template Main {",
-            "state disabled: Bool = true\ntemplate Main {",
-        )
+        .replace("@fret(1)", "@fret(1)\nstate disabled: Bool = true")
         .replace(
             r#"text("Static panel")"#,
-            r#"button { key: "inside"; value: "Inside"; disabled: disabled }"#,
+            r#"button(key: "inside", value: "Inside", disabled: disabled)"#,
         );
     let mut ui = TestUi::new(&source);
     let panel = ui.node("panel");
@@ -415,13 +429,10 @@ fn panel_tab_stop_tracks_descendant_focus_eligibility() {
 #[test]
 fn removing_the_last_focusable_child_restores_the_panel_tab_stop() {
     let source = ROVING
-        .replace(
-            "template Main {",
-            "state show: Bool = true\ntemplate Main {",
-        )
+        .replace("@fret(1)", "@fret(1)\nstate show: Bool = true")
         .replace(
             r#"text("Static panel")"#,
-            r#"if (show) { button { key: "inside"; value: "Inside" } }"#,
+            r#"if (show) { button(key: "inside", value: "Inside") }"#,
         );
     let mut ui = TestUi::new(&source);
     let panel = ui.node("panel");
@@ -438,18 +449,13 @@ fn disabled_tabs_keep_their_selection_and_destroy_policy_panel_occupant() {
     let source = r#"
 @fret(1)
 state disabled: Bool = false
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        disabled: disabled
-        default-value: "b"
-        keep-lifecycle: "destroy"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b" }
-        box @part(panel) { key: "panel-a"; item-key: "a" }
-        box @part(panel) {
-            key: "panel-b"; item-key: "b"
-            button { key: "inside"; value: "Inside" }
+export component Main() {
+    tabs &tabs(key: "tabs", disabled: disabled, default_value: "b", keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row(key: "panel-b", item_key: "b") as export part panel {
+            button(key: "inside", value: "Inside")
         }
     }
 }
@@ -470,18 +476,14 @@ template Main {
 
 const DORMANT_PANEL: &str = r#"
 @fret(1)
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        default-value: "a"
-        keep-lifecycle: "destroy"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b" }
-        box @part(panel) { key: "panel-a"; item-key: "a" }
-        box &wrapper { key: "wrapper"
-            box &body @part(panel) {
-                key: "body"; item-key: "b"
-                text("Now ordinary content") { key: "body-text" }
+export component Main() {
+    tabs &tabs(key: "tabs", default_value: "a", keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row &wrapper(key: "wrapper") {
+            row &body(key: "body", item_key: "b") as export part panel {
+                text("Now ordinary content", key: "body-text")
             }
         }
     }
@@ -507,42 +509,147 @@ fn assert_dormant_panel_children_remount(next: &str) {
 
 #[test]
 fn unbinding_a_destroyed_panel_remounts_the_surviving_nodes_children() {
-    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("&body @part(panel)", "&body"));
+    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace(" as export part panel {", " {"));
 }
 
 #[test]
 fn retagging_a_wrapper_releases_its_descendants_panel_dormancy() {
-    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("box &wrapper", "form &wrapper"));
+    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("row &wrapper", "form &wrapper"));
 }
 
 #[test]
-fn retagging_tabs_publishes_the_replacement_controllers_default() {
+fn deleting_a_destroyed_panel_does_not_leave_its_identity_dormant() {
+    let mut ui = TestUi::new(DORMANT_PANEL);
+    let previous = ui.tree.occupant_id(ui.node("body")).unwrap();
+    assert!(ui.tree.children(previous.node).is_empty());
+    let deleted = DORMANT_PANEL.replace(
+        "row &body(key: \"body\", item_key: \"b\") as export part panel {\n                text(\"Now ordinary content\", key: \"body-text\")\n            }",
+        "",
+    );
+    let ordinary = DORMANT_PANEL.replace(" as export part panel {", " {");
+    for source in [&deleted, &ordinary] {
+        ui.base
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(source).unwrap(),
+            )
+            .unwrap();
+        assert!(!previous.is_live_in(&ui.tree));
+    }
+    let body = ui.node("body");
+    assert!(ui.base.part_owner(body).is_none());
+    assert_eq!(ui.tree.parent(ui.node("body-text")), Some(body));
+}
+
+#[test]
+fn reload_readmits_only_final_destroy_panels_and_prepares_nested_tabs() {
+    let source = r#"@fret(1)
+extern readonly selected: String
+export component Main() {
+    tabs(key: "outer", value: selected, keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row(key: "panel-b", item_key: "b") as export part panel {
+            tabs(key: "inner", default_value: "x", keep_lifecycle: "destroy") {
+                row(key: "x") as export part tab
+                row(key: "y") as export part tab
+                row(key: "panel-x", item_key: "x") as export part panel {
+                    text("Live", key: "nested-live")
+                }
+                row(key: "panel-y", item_key: "y") as export part panel
+            }
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let selected = store.path("selected");
+    assert!(store.set(selected, "a".into()));
+    let mut base = BaseRuntime::default();
+    let namespace = fret_data::MountId("mod.tabs_quota".into());
+    let mut policy = fret_data::SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_read("selected");
+    policy.limits.max_nodes = 12;
+    let mut mount = fret_data::BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            fret_data::patch::MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+                ..Default::default()
+            },
+            &policy,
+            fret_base::CONTROL_TAGS,
+        )
+        .unwrap();
+    base.attach(&mut tree, &mut store, &mount).unwrap();
+    base.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert!(tree.find_by_key(mount.root(), "inner").is_none());
+    let next = source.replace(
+        "row(key: \"panel-y\", item_key: \"y\") as export part panel",
+        r#"row(key: "panel-y", item_key: "y") as export part panel {
+            for id in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] key id {
+                text("Dormant", key: "must-not-mount")
+            }
+        }"#,
+    );
+    store.enable_ingress().submit(selected, "b".into());
+    base.reload(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&next).unwrap(),
+    )
+    .unwrap();
+    let inner = tree.find_by_key(mount.root(), "inner").unwrap();
+    let panel = tree.find_by_key(inner, "panel-y").unwrap();
+    assert!(tree.children(panel).is_empty());
+    assert!(tree.find_by_key(inner, "nested-live").is_some());
+    assert!(tree.find_by_key(inner, "must-not-mount").is_none());
+    assert_eq!(
+        base.state(base.control(inner).unwrap())
+            .unwrap()
+            .accepted_value(),
+        &UiValue::from("x")
+    );
+}
+
+#[test]
+fn retagging_publishes_the_replacement_controllers_default() {
     let source = r#"
 @fret(1)
-template Main {
-    tabs &picker {
-        key: "tabs"
-        default-value: "a"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b" }
+export component Main() {
+    toggle &picker(key: "picker", default_value: false) {
+        row(key: "trigger") as export part trigger
     }
-    if (&picker.value == "b") { text("B") { key: "selected-b" } }
+    if &picker.value {
+        text("Active", key: "selected")
+    }
 }
 "#;
     let mut ui = TestUi::new(source);
     let root = ui.mount.root();
-    let picker = ui.node("tabs");
-    ui.focus("a");
-    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let picker = ui.node("picker");
+    let former = ui.base.control(picker).unwrap();
+    let occupant = ui.tree.occupant_id(picker).unwrap();
+    ui.focus("trigger");
+    ui.key(KeyCode::Space, false);
     ui.base
         .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
         .unwrap();
-    assert_eq!(ui.value().as_str(), Some("b"));
-    assert!(ui.tree.find_by_key(root, "selected-b").is_some());
+    assert_eq!(
+        ui.base.state(former).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert!(ui.tree.find_by_key(root, "selected").is_some());
 
-    let replacement = source
-        .replace("tabs &picker", "radio_group &picker")
-        .replace("@part(tab)", "@part(item)");
+    let replacement = source.replace("toggle &picker", "switch &picker");
     ui.base
         .reload(
             &mut ui.tree,
@@ -551,9 +658,14 @@ template Main {
             parse_blueprint(&replacement).unwrap(),
         )
         .unwrap();
-    assert_eq!(ui.node("tabs"), picker);
-    assert_eq!(ui.value().as_str(), Some("a"));
-    assert!(ui.tree.find_by_key(root, "selected-b").is_none());
+    let current = ui.base.control(ui.node("picker")).unwrap();
+    assert!(!occupant.is_live_in(&ui.tree));
+    assert!(ui.base.state(former).is_none());
+    assert_eq!(
+        ui.base.state(current).unwrap().accepted_value(),
+        &UiValue::Bool(false)
+    );
+    assert!(ui.tree.find_by_key(root, "selected").is_none());
 }
 
 #[test]
@@ -561,17 +673,20 @@ fn removed_active_tab_swaps_destroy_policy_panels_in_one_flush() {
     let source = r#"
 @fret(1)
 state show_b: Bool = true
-template Main {
-    tabs {
-        key: "tabs"
-        default-value: "b"
-        keep-lifecycle: "destroy"
-        box @part(tab) { key: "a" }
-        if (show_b) { box @part(tab) { key: "b" } }
-        box @part(tab) { key: "c" }
-        box @part(panel) { key: "panel-a"; item-key: "a" }
-        box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
-        box @part(panel) { key: "panel-c"; item-key: "c"; text("C") { key: "body-c" } }
+export component Main() {
+    tabs(key: "tabs", default_value: "b", keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        if (show_b) {
+            row(key: "b") as export part tab
+        }
+        row(key: "c") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row(key: "panel-b", item_key: "b") as export part panel {
+            text("B", key: "body-b")
+        }
+        row(key: "panel-c", item_key: "c") as export part panel {
+            text("C", key: "body-c")
+        }
     }
 }
 "#;
@@ -589,15 +704,16 @@ fn reenabling_a_tab_preserves_the_local_fallbacks_destroy_policy_panel() {
     let source = r#"
 @fret(1)
 state disabled: Bool = false
-template Main {
-    tabs {
-        key: "tabs"
-        default-value: "b"
-        keep-lifecycle: "destroy"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b"; disabled: disabled }
-        box @part(panel) { key: "panel-a"; item-key: "a"; text("A") { key: "body-a" } }
-        box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
+export component Main() {
+    tabs(key: "tabs", default_value: "b", keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b", disabled: disabled) as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel {
+            text("A", key: "body-a")
+        }
+        row(key: "panel-b", item_key: "b") as export part panel {
+            text("B", key: "body-b")
+        }
     }
 }
 "#;
@@ -618,16 +734,17 @@ fn an_inactive_panel_added_in_a_structural_flush_starts_dormant() {
 @fret(1)
 state show: Bool = false
 state selected: String = "a"
-template Main {
-    tabs {
-        key: "tabs"
-        value <=> selected
-        keep-lifecycle: "destroy"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b" }
-        box @part(panel) { key: "panel-a"; item-key: "a"; text("A") { key: "body-a" } }
+export component Main() {
+    tabs(key: "tabs", value <=> selected, keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel {
+            text("A", key: "body-a")
+        }
         if (show) {
-            box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
+            row(key: "panel-b", item_key: "b") as export part panel {
+                text("B", key: "body-b")
+            }
         }
     }
 }
@@ -648,13 +765,11 @@ fn hiding_the_focused_close_button_restores_its_own_header() {
     let source = r#"
 @fret(1)
 state closable: Bool = true
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        default-value: "a"
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b"; closable: closable }
-        box @part(close) { key: "close-b"; item-key: "b" }
+export component Main() {
+    tabs &tabs(key: "tabs", default_value: "a") {
+        row(key: "a") as export part tab
+        row(key: "b", closable: closable) as export part tab
+        row(key: "close-b", item_key: "b") as export part close
     }
 }
 "#;
@@ -674,19 +789,20 @@ fn a_secondary_seat_restores_a_replaced_close_or_the_next_tab_after_modal_close(
 state old_close: Bool = true
 state show_tab: Bool = true
 state dirty: Bool = false
-template Main {
+export component Main() {
     col {
-        tabs { key: "tabs"; default-value: "a"
-            box @part(tab) { key: "a"; dirty: dirty }
+        tabs(key: "tabs", default_value: "a") {
+            row(key: "a", dirty: dirty) as export part tab
             if (show_tab) {
-                box @part(tab) { key: "b"; closable: true }
+                row(key: "b", closable: true) as export part tab
                 if (old_close) {
-                    box @part(close) { key: "old-close"; item-key: "b" }
-                } else {
-                    box @part(close) { key: "new-close"; item-key: "b" }
+                    row(key: "old-close", item_key: "b") as export part close
+                }
+                else {
+                    row(key: "new-close", item_key: "b") as export part close
                 }
             }
-            box @part(tab) { key: "c" }
+            row(key: "c") as export part tab
         }
     }
 }
@@ -748,18 +864,17 @@ template Main {
 const CLOSABLE: &str = r#"
 @fret(1)
 state selected: String = "a"
-action close(RowKey) = "close"
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        value: selected
-        on close(entry) => emit close(entry.key)
-        box @part(tab) { key: "a"; closable: true }
-        box @part(tab) { key: "b"; closable: false }
-        box @part(panel) { key: "panel-a"; item-key: "a"; text("Static panel") }
-        box @part(panel) {
-            item-key: "b"
-            button { key: "inside-b"; value: "Inside B" }
+action close(String) = "close"
+export component Main() {
+    tabs &tabs(key: "tabs", value: selected) {
+        on close(key) => emit close(key)
+        row(key: "a", closable: true) as export part tab
+        row(key: "b", closable: false) as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel {
+            text("Static panel")
+        }
+        row(item_key: "b") as export part panel {
+            button(key: "inside-b", value: "Inside B")
         }
     }
 }
@@ -857,13 +972,14 @@ fn primary_w_yields_tab_close_to_bound_shortcuts_and_chord_prefixes() {
 #[test]
 fn reentry_uses_selected_header_with_or_without_a_strip_and_visits_static_panel() {
     let with_strip = ROVING.replace(
-        r#"box @part(tab) { key: "a" }
-            box @part(tab) { key: "b" }"#,
-        r#"row @part(strip) {
-                box @part(tab) { key: "a" }
-                box @part(tab) { key: "b" }
-            }"#,
+        r#"row(key: "a") as export part tab
+            row(key: "b") as export part tab"#,
+        r#"row as export part strip {
+    row(key: "a") as export part tab
+    row(key: "b") as export part tab
+}"#,
     );
+    assert!(with_strip != ROVING && with_strip.contains("as export part strip"));
     for source in [ROVING, &with_strip] {
         let mut ui = TestUi::new(source);
         assert_eq!(ui.tree.focus_mode(ui.node("panel")), FocusMode::All);
@@ -886,18 +1002,16 @@ fn reentry_uses_selected_header_with_or_without_a_strip_and_visits_static_panel(
 const CONTROLLED: &str = r#"
 @fret(1)
 state selected: String = "a"
-action select(Value?) = "select"
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        value: selected
+action select(String?) = "select"
+export component Main() {
+    tabs &tabs(key: "tabs", value: selected) {
         on change(value) => emit select(value)
-        box @part(tab) { key: "a" }
-        box @part(tab) { key: "b" }
-        box @part(tab) { key: "c" }
-        box @part(panel) { key: "panel-a"; item-key: "a" }
-        box @part(panel) { key: "panel-b"; item-key: "b" }
-        box @part(panel) { key: "panel-c"; item-key: "c" }
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "c") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row(key: "panel-b", item_key: "b") as export part panel
+        row(key: "panel-c", item_key: "c") as export part panel
     }
 }
 "#;
@@ -1070,21 +1184,15 @@ fn nested_tabs_selection_survives_reprojection_inside_a_closed_accordion() {
 @fret(1)
 state opened: String? = "fold"
 state dirty: Bool = false
-template Main {
-    accordion &accordion {
-        value: opened
-        collapsible: true
-        reveal-duration: 0
-        box @part(trigger) { item-key: "fold" }
-        box @part(content) {
-            item-key: "fold"
-            tabs &tabs {
-                key: "tabs"
-                default-value: "b"
-                box @part(tab) { key: "a" }
-                box @part(tab) { key: "b"; dirty: dirty }
-                box @part(panel) { key: "panel-a"; item-key: "a" }
-                box @part(panel) { key: "panel-b"; item-key: "b" }
+export component Main() {
+    accordion &accordion(value: opened, collapsible: true, reveal_duration: 0) {
+        row(item_key: "fold") as export part trigger
+        row(item_key: "fold") as export part content {
+            tabs &tabs(key: "tabs", default_value: "b") {
+                row(key: "a") as export part tab
+                row(key: "b", dirty: dirty) as export part tab
+                row(key: "panel-a", item_key: "a") as export part panel
+                row(key: "panel-b", item_key: "b") as export part panel
             }
         }
     }
@@ -1106,19 +1214,17 @@ fn replacing_the_active_tab_and_panel_in_one_batch_restores_focus() {
     let source = r#"
 @fret(1)
 state old: Bool = true
-template Main {
-    tabs &tabs {
-        key: "tabs"
-        default-value: "old"
+export component Main() {
+    tabs &tabs(key: "tabs", default_value: "old") {
         if (old) {
-            box @part(tab) { key: "old" }
-            box @part(panel) {
-                key: "old-panel"; item-key: "old"
-                button { key: "inside"; value: "Inside old panel" }
+            row(key: "old") as export part tab
+            row(key: "old-panel", item_key: "old") as export part panel {
+                button(key: "inside", value: "Inside old panel")
             }
-        } else {
-            box @part(tab) { key: "new" }
-            box @part(panel) { key: "new-panel"; item-key: "new" }
+        }
+        else {
+            row(key: "new") as export part tab
+            row(key: "new-panel", item_key: "new") as export part panel
         }
     }
 }
@@ -1134,9 +1240,20 @@ template Main {
 
 #[test]
 fn manual_tab_rejection_releases_the_removed_selection_fallback_once() {
-    let source = CONTROLLED.replace("state selected: String = \"a\"", "state selected: String = \"a\"\nstate has_a: Bool = true")
-        .replace("key: \"tabs\"", "key: \"tabs\"; activation: \"manual\"")
-        .replace("box @part(tab) { key: \"a\" }\n        box @part(tab) { key: \"b\" }\n        box @part(tab) { key: \"c\" }", "if (has_a) { box @part(tab) { key: \"a\" } }\n        box @part(tab) { key: \"c\" }\n        box @part(tab) { key: \"b\" }");
+    let source = CONTROLLED
+        .replace(
+            "state selected: String = \"a\"",
+            "state selected: String = \"a\"\nstate has_a: Bool = true",
+        )
+        .replace("key: \"tabs\"", "key: \"tabs\", activation: \"manual\"")
+        .replace(
+            "row(key: \"a\") as export part tab",
+            "if (has_a) { row(key: \"a\") as export part tab }",
+        )
+        .replace(
+            "row(key: \"b\") as export part tab\n        row(key: \"c\") as export part tab",
+            "row(key: \"c\") as export part tab\n        row(key: \"b\") as export part tab",
+        );
     let mut ui = TestUi::new(&source);
     ui.focus("b");
     ui.key(KeyCode::Enter, false);

@@ -21,107 +21,56 @@ use fret_data::{
 
 const SKIN: &str = r#"
 @fret(1)
-
+extern remote_relay: Bool?
+extern remote_folios: String?
+extern remote_caliper: Number?
+extern alternate: Number
+extern replacement_gauge: Number
+extern readonly muted: Bool
+extern readonly ornament: Number
+extern readonly extra_part: Bool
+extern readonly second_key: String
 action choose_reed(Bool) = "choose_reed"
-action choose_folio(Value) = "choose_folio"
-action choose_etch(Value) = "choose_etch"
-style (.reed:checked) {
-    opacity: 0.8
+action choose_folio(String?) = "choose_folio"
+action choose_etch(Number) = "choose_etch"
+skin Relay {
+    when .checked { opacity: 0.8 }
 }
-template PaperMachine {
-    box &paper {
-        key: "paper"
-        width: 280px
-        height: 220px
-        flex-direction: "column"
-        toggle &relay {
-            key: "relay"
-            @TOGGLE@
-            disabled: muted
-            box &cradle {
-                key: "cradle"
-                height: 28px
-                text &reed @part(trigger) {
-                    key: "reed"
-                    value: "Relay"
-                    class: "reed"
-                    aria-label: "Relay"
+export component PaperMachine() {
+    col &paper(key: "paper", w: 280px, h: 220px) {
+        toggle &relay(key: "relay", disabled: muted, @TOGGLE@) {
+            @TOGGLE_EVENT@
+            row &cradle(key: "cradle", h: 28px) {
+                text &reed("Relay", key: "reed", w: 80px, h: 28px, skin: Relay, hit: .opaque, a11y_label: "Relay") as export part trigger
+            }
+        }
+        tabs &folios(key: "folios", @TABS@) {
+            @TABS_EVENT@
+            row &spine(h: 28px) as export part strip {
+                row &amber(key: "amber", item_key: "ink", w: 80px) as export part tab {
+                    text("Ink")
+                }
+                row &alder(key: "alder", item_key: "wax", w: 80px) as export part tab {
+                    text("Wax")
+                }
+            }
+            row &reservoir {
+                row &inkwell(key: "inkwell", item_key: "ink", h: 28px) as export part panel {
+                    text &quill("Inkwell", focus_mode: .all)
+                }
+                row &seal(key: "seal", item_key: "wax", h: 28px) as export part panel {
+                    text &stamp("Seal")
                 }
             }
         }
-        tabs &folios {
-            key: "folios"
-            @TABS@
-            box &spine @part(strip) {
-                flex-direction: "row"
-                height: 28px
-                box &amber @part(tab) {
-                    key: "amber"
-                    item-key: "ink"
-                    class: "leaf"
-                    width: 80px
-                    text {
-                        value: "Ink"
-                    }
-                }
-                box &alder @part(tab) {
-                    key: "alder"
-                    item-key: "wax"
-                    class: "leaf"
-                    width: 80px
-                    text {
-                        value: "Wax"
-                    }
-                }
-            }
-            box &reservoir {
-                box &inkwell @part(panel) {
-                    key: "inkwell"
-                    item-key: "ink"
-                    display: panel_style
-                    height: 28px
-                    text &quill {
-                        value: "Inkwell"
-                        focusable: true
-                    }
-                }
-                box &seal @part(panel) {
-                    key: "seal"
-                    item-key: "wax"
-                    height: 28px
-                    text &stamp {
-                        value: "Seal"
-                    }
-                }
+        drag_number &caliper(key: "caliper", min: 0, max: 100, step: 2, @NUMBER@) {
+            @NUMBER_EVENT@
+            row &pocket(h: 32px) {
+                text_input &etch(key: "etch", a11y_label: "Gauge", w: 100px) as export part input
+                row &rail(key: "rail", w: 40px, h: 30px) as export part handle
             }
         }
-        drag_number &caliper {
-            test-id: "caliper"
-            @NUMBER@
-            min: 0
-            max: 100
-            step: 2
-            box &pocket {
-                height: 32px
-                text_input &etch @part(input) {
-                    test-id: "etch"
-                    class: "etched"
-                    aria-label: "Gauge"
-                    width: 100px
-                }
-                box &rail @part(handle) {
-                    key: "rail"
-                    class: "grip"
-                    width: 40px
-                    height: 30px
-                }
-            }
-        }
-        box &ornament {
-            key: "ornament"
-            opacity: ornament
-            height: 10px
-        }
+        row &ornament(key: "ornament", opacity: ornament, h: 10px)
     }
 }
 "#;
@@ -132,14 +81,14 @@ const TWO_WAY: [&str; 3] = [
     r#"value <=> remote_caliper"#,
 ];
 const CONTROLLED: [&str; 3] = [
-    r#"value: remote_relay; on change(v) => emit choose_reed(v)"#,
-    r#"value: remote_folios; on change(v) => emit choose_folio(v)"#,
-    r#"value: remote_caliper; on change(v) => emit choose_etch(v)"#,
+    "value: remote_relay",
+    "value: remote_folios",
+    "value: remote_caliper",
 ];
 const LOCAL: [&str; 3] = [
-    "default-value: false",
-    r#"default-value: "ink""#,
-    "default-value: 10",
+    "default_value: false",
+    r#"default_value: "ink""#,
+    "default_value: 10",
 ];
 const HOST_PATHS: [&str; 3] = ["remote_relay", "remote_folios", "remote_caliper"];
 const ROOTS: [&str; 3] = ["relay", "folios", "caliper"];
@@ -162,9 +111,32 @@ fn proposed() -> [UiValue; 3] {
 }
 
 fn skin(ports: [&str; 3]) -> String {
-    SKIN.replace("@TOGGLE@", ports[0])
-        .replace("@TABS@", ports[1])
-        .replace("@NUMBER@", ports[2])
+    [
+        (
+            "TOGGLE",
+            "on change(value: checked) => emit choose_reed(checked ?? false)",
+        ),
+        (
+            "TABS",
+            "on change(key: selected) => emit choose_folio(selected)",
+        ),
+        (
+            "NUMBER",
+            "on change(value: reading) => emit choose_etch(reading ?? 0.0)",
+        ),
+    ]
+    .into_iter()
+    .zip(ports)
+    .zip(CONTROLLED)
+    .fold(
+        SKIN.to_owned(),
+        |source, (((name, event), port), controlled)| {
+            source.replace(&format!("@{name}@"), port).replace(
+                &format!("@{name}_EVENT@"),
+                if port == controlled { event } else { "" },
+            )
+        },
+    )
 }
 
 struct Harness {
@@ -181,7 +153,6 @@ impl Harness {
         for (path, value) in HOST_PATHS.into_iter().zip(values).chain([
             ("muted", UiValue::Bool(false)),
             ("ornament", UiValue::F64(1.0)),
-            ("panel_style", UiValue::from("flex")),
         ]) {
             let path = store.path(path);
             let _ = store.set(path, value);
@@ -336,9 +307,18 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
     let initial = ROOTS.map(|root| ui.control(root));
     let _ = ui.runtime.take_delta();
     for (part, candidate) in [
-        ("trigger", source.replace("@part(trigger)", "@part(trim)")),
-        ("tab", source.replace("@part(tab)", "@part(trim)")),
-        ("input", source.replace("@part(input)", "@part(trim)")),
+        (
+            "trigger",
+            source.replace("as export part trigger", "as export part trim"),
+        ),
+        (
+            "tab",
+            source.replace("as export part tab {", "as export part trim {"),
+        ),
+        (
+            "input",
+            source.replace("as export part input", "as export part trim"),
+        ),
     ] {
         let error = ui
             .reload(&candidate)
@@ -355,18 +335,14 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
         ));
     }
     ui.set("extra_part", UiValue::Bool(true));
-    for (part, placement) in [
-        ("trigger", "text &reed @part(trigger)"),
-        ("strip", "box &spine @part(strip)"),
-        ("handle", "box &rail @part(handle)"),
-    ] {
+    for part in ["trigger", "strip", "handle"] {
         let line = source
             .lines()
-            .find(|line| line.contains(placement))
+            .find(|line| line.contains(&format!("as export part {part}")))
             .unwrap();
         let candidate = source.replace(
             line,
-            &format!("if (extra_part) {{ box &excess @part({part}) }}\n{line}"),
+            &format!("if (extra_part) {{ row &excess as export part {part} }}\n{line}"),
         );
         let error = ui
             .reload(&candidate)
@@ -383,8 +359,8 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
         ));
     }
     let duplicate = source.replace(
-        "box &rail @part(handle)",
-        "box @part(handle)\n                box &rail @part(handle)",
+        "row &rail(",
+        "row as export part handle\n                row &rail(",
     );
     let error = parse_blueprint(&duplicate)
         .unwrap()
@@ -494,7 +470,7 @@ fn null_bindings_keep_the_authored_mode_and_local_targets_commit_atomically() {
         r#"value <=> memory_relay"#,
         r#"value <=> memory_folio"#,
         r#"value <=> memory_caliper"#,
-    ]).replace("template PaperMachine {", "template PaperMachine {\n    state memory_relay: Bool = false\n    state memory_folio: String = \"ink\"\n    state memory_caliper: Number = 10.0");
+    ]).replace("export component PaperMachine() {", "export component PaperMachine() {\n    state memory_relay: Bool = false\n    state memory_folio: String = \"ink\"\n    state memory_caliper: Number = 10.0");
     let mut ui = Harness::new(&source, defaults());
     for (index, value) in proposed().into_iter().enumerate() {
         ui.commit(TARGETS[index], value.clone());
@@ -876,12 +852,12 @@ fn conflict_retry_begins_at_the_latest_authoritative_number() {
 fn compatible_reload_refreshes_only_unedited_local_defaults() {
     let mut ui = Harness::new(&skin(LOCAL), defaults());
     let number = ui.node("caliper");
-    let source = skin(LOCAL).replace("default-value: 10", "default-value: 12");
+    let source = skin(LOCAL).replace("default_value: 10", "default_value: 12");
     ui.reload(&source).unwrap();
     assert_eq!(ui.node("caliper"), number);
     assert_eq!(ui.text(), "12");
     ui.commit("etch", UiValue::F64(25.0));
-    let source = source.replace("default-value: 12", "default-value: 16");
+    let source = source.replace("default_value: 12", "default_value: 16");
     ui.reload(&source).unwrap();
     assert_eq!(ui.node("caliper"), number);
     assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(25.0));
@@ -1035,20 +1011,13 @@ fn pooled_local_port_reads_the_new_rows_default_after_recycle() {
     let mut ui = Harness::new(&skin(LOCAL), defaults());
     let module = parse_blueprint(
         r#"
-        @fret(1)
-
-        template Row {
-            state checked: Bool = false
-            toggle &row_toggle {
-                key: "row_toggle"
-                default-value: checked
-                box &row_trigger @part(trigger) {
-                    key: "row_trigger"
-                    width: 20px
-                    height: 20px
-                }
-            }
+    @fret(1)
+    export component Row() {
+        state checked: Bool = false
+        toggle &row_toggle(key: "row_toggle", default_value: checked) {
+            row &row_trigger(key: "row_trigger", w: 20px, h: 20px) as export part trigger
         }
+    }
     "#,
     )
     .unwrap()
@@ -1111,8 +1080,8 @@ fn pooled_local_port_reads_the_new_rows_default_after_recycle() {
 #[test]
 fn a_local_number_port_clears_cached_value_and_editing_when_made_secret() {
     let source = skin([LOCAL[0], LOCAL[1], r#"value <=> memory_caliper"#]).replace(
-        "template PaperMachine {",
-        "template PaperMachine {\n    state memory_caliper: Number = 10.0",
+        "export component PaperMachine() {",
+        "export component PaperMachine() {\n    state memory_caliper: Number = 10.0",
     );
     let mut ui = Harness::new(&source, defaults());
     let path = ui.state("caliper").port().read_path().unwrap();
@@ -1364,7 +1333,7 @@ fn cancelling_a_mount_retires_its_queued_request_and_receipt_only() {
 #[test]
 fn hard_reset_restores_implicit_control_defaults_from_the_current_mount() {
     let mut ports = LOCAL;
-    ports[2] = r#"default-value: remote_caliper"#;
+    ports[2] = r#"default_value: remote_caliper"#;
     let mut ui = Harness::new(&skin(ports), defaults());
     ui.commit("reed", UiValue::Bool(true));
     ui.commit("etch", 70.0.into());
@@ -1576,8 +1545,8 @@ fn compatible_reload_preserves_values_and_only_swapped_port_is_cancelled() {
         .into_actions()
         .collect::<Vec<_>>();
     let compatible = source
-        .replace("default-value: false", "default-value: true")
-        .replace("class: \"etched\"", "class: \"etched-revised\"");
+        .replace("default_value: false", "default_value: true")
+        .replace("w: 100px", "w: 110px");
     ui.reload(&compatible).unwrap();
     assert_eq!(ui.state("caliper").edit_key(), Some(number));
     assert_eq!(ui.tree.focused(), Some(editor));
@@ -1635,9 +1604,18 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
 
     let from = ui.node("reed");
     let next = source
-        .replace("@part(trigger)", "@part(trim)")
-        .replace("box &cradle {", "box &cradle @part(trigger) {")
-        .replace("@part(handle)", "@part(trim)");
+        .replace(
+            r#"a11y_label: "Relay") as export part trigger"#,
+            r#"a11y_label: "Relay") as export part trim"#,
+        )
+        .replace(
+            r#"key: "cradle", h: 28px) {"#,
+            r#"key: "cradle", h: 28px) as export part trigger {"#,
+        )
+        .replace(
+            r#"key: "rail", w: 40px, h: 30px) as export part handle"#,
+            r#"key: "rail", w: 40px, h: 30px) as export part trim"#,
+        );
     ui.reload(&next).unwrap();
     let delta = ui.runtime.take_delta();
     let to = ui.node("cradle");
@@ -1650,9 +1628,9 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
         ui.runtime.part_owner(to).unwrap().control,
         ui.control("relay")
     );
-    assert!(delta.part_nodes_visited <= 3);
+    assert!(delta.part_nodes_visited <= 3, "{delta:?}");
 
-    ui.reload(&next.replace("default-value: 10", TWO_WAY[2]))
+    ui.reload(&next.replace("default_value: 10", TWO_WAY[2]))
         .unwrap();
     assert!(ui.runtime.take_delta().ports.iter().any(|delta| matches!(
         delta,
@@ -1667,8 +1645,8 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
 #[test]
 fn independent_skin_projects_roles_selection_numeric_range_and_focus() {
     let source = skin(LOCAL).replace(
-        "aria-label: \"Relay\"",
-        "aria-label: \"Relay\"; checked: true",
+        "a11y_label: \"Relay\"",
+        "a11y_label: \"Relay\", checked: true",
     );
     let mut ui = Harness::new(&source, defaults());
     assert!(
@@ -1752,6 +1730,10 @@ fn overlay_retirement_preserves_intent_and_only_an_accepted_attempt_dismisses() 
 fn attach_consumes_the_baseline_before_immediate_unmount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    for (name, value) in HOST_PATHS.into_iter().zip(defaults()) {
+        let path = store.path(name);
+        assert!(store.set(path, value));
+    }
     let mut runtime = BaseRuntime::default();
     let mut mount = parse_blueprint(&skin(TWO_WAY))
         .unwrap()
@@ -1839,7 +1821,7 @@ fn detaching_the_number_handle_cancels_the_scrub_before_pointer_up() {
         );
         assert_eq!(ui.text(), "20");
         if detach_part {
-            ui.reload(&source.replace("@part(handle)", "@part(grip)"))
+            ui.reload(&source.replace("as export part handle", "as export part grip"))
                 .unwrap();
             assert!(ui.runtime.part_owner(handle).is_none());
             assert!(ui.state("caliper").edit_key().is_none());
@@ -1877,11 +1859,8 @@ fn reload_rejects_a_controller_root_projecting_as_an_outer_part() {
     let owner = ui.runtime.part_owner(tab).unwrap();
     let _ = ui.runtime.take_delta();
     let candidate = source
-        .replace("box &alder @part(tab)", "toggle &alder @part(tab)")
-        .replace(
-            "text {\n                        value: \"Wax\"",
-            "text @part(trigger) {\n                        value: \"Wax\"",
-        );
+        .replace("row &alder(", "toggle &alder(")
+        .replace("text(\"Wax\")", "text(\"Wax\") as export part trigger");
     let error = ui
         .reload(&candidate)
         .unwrap_err()
@@ -1905,7 +1884,7 @@ fn reload_rejects_a_controller_root_projecting_as_an_outer_part() {
 fn a_hidden_tab_panel_tracks_renamed_item_keys() {
     let mut ui = Harness::new(&skin(LOCAL), defaults());
     ui.set("second_key", UiValue::from("wax"));
-    ui.reload(&skin(LOCAL).replace("item-key: \"wax\"", "item-key: second_key"))
+    ui.reload(&skin(LOCAL).replace("item_key: \"wax\"", "item_key: second_key"))
         .unwrap();
     let panel = ui.node("seal");
     assert!(!ui.tree.eligibility(panel).is_painted());
@@ -2066,9 +2045,8 @@ fn flushing_a_removed_root_retires_controls_before_broadcasting_the_final_delta(
 #[test]
 fn drag_number_formats_units_and_steps_through_pointer_keyboard_and_scrub() {
     let source = skin(LOCAL)
-        .replace("default-value: 10", "default-value: 10.0")
-        .replace("min: 0\n            max: 100\n            step: 2", "min: 0\n            max: 100\n            step: 2\n            precision: 2\n            unit: \"mm\"\n            hide-scrub-cursor: true")
-        .replace("box &rail @part(handle)", "button &less @part(decrease) { key: \"less\"; width: 24px; height: 30px }\n                button &more @part(increase) { key: \"more\"; width: 24px; height: 30px }\n                box &rail @part(handle)");
+        .replace("default_value: 10", "default_value: 10.0, precision: 2, unit: \"mm\", hide_scrub_cursor: true")
+        .replace("row &rail(", "button &less(key: \"less\", w: 24px, h: 30px) as export part decrease\n                button &more(key: \"more\", w: 24px, h: 30px) as export part increase\n                row &rail(");
     let mut ui = Harness::new(&source, defaults());
     assert_eq!(ui.text(), "10.00 mm");
     let center = |ui: &Harness, key| {

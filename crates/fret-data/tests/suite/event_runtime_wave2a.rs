@@ -20,6 +20,63 @@ fn fields<const N: usize>(values: [(&str, UiValue); N]) -> UiValue {
 }
 
 #[test]
+fn event_reachability_reuses_forwarding_paths_and_matches_executor_depth() {
+    use std::fmt::Write as _;
+
+    let mut source = String::from(
+        "@fret(1)\nextern branch: Bool\naction delivered()\n\
+         component Relay0() {\n    event forward()\n    button {\n\
+         on click => emit self::forward()\n    }\n}\n",
+    );
+    for index in 1..24 {
+        writeln!(
+            source,
+            "component Relay{index}() {{\n    event forward()\n    Relay{} {{\n\
+             on forward => {{\n    if branch {{ emit self::forward() }}\n\
+             else {{ emit self::forward() }}\n    }}\n    }}\n}}",
+            index - 1
+        )
+        .unwrap();
+    }
+    let nested = format!(
+        "{}emit delivered(){}",
+        "if branch {\n".repeat(50),
+        "\n}".repeat(50),
+    );
+    writeln!(
+        source,
+        "export component Main() {{\n col &body {{\n\
+         Relay23 {{ on forward => {{ if false {{ emit delivered() }} }} }}\n\
+         button &deep {{ on click => {{ {nested} }} }}\n }}\n}}"
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let branch = store.path("branch");
+    assert!(store.set(branch, true.into()));
+    let mut mount = parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let relay = tree.children(mount.named_node("body").unwrap())[0];
+    let deep = mount.named_node("deep").unwrap();
+    assert!(!store.has_deliverable_event(&tree, relay, &EventKind::Click));
+    assert!(store.has_deliverable_event(&tree, deep, &EventKind::Click));
+    assert!(tree.trigger(deep, &EventKind::Click, ChangeSource::Programmatic));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { action, payload: None, .. }]
+        if store.action_interner().resolve(*action) == Some("delivered"))
+    );
+}
+
+#[test]
 fn handler_match_reads_staged_values_and_isolates_a_faulting_emit() {
     let source = r#"@fret(1)
 extern readonly divisor: Int = "host.divisor"

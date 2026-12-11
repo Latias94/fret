@@ -155,6 +155,7 @@ impl ValuePort {
             .read_binding(root, spec.name)
             .cloned()
             .or_else(|| write.map(|binding| BindingExpr::Direct(binding.path)))
+            .or_else(|| mount.binding_path(root, spec.name).map(BindingExpr::Direct))
             .map_or(ReadPort::Literal, ReadPort::Binding);
         if let Some(write) = write {
             Self::TwoWay { read, write }
