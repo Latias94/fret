@@ -39,6 +39,7 @@ export component Dialog(
     event dismiss()
     event confirm()
     col &host(
+        key: "dialog",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -54,6 +55,7 @@ export component Dialog(
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {
         row(
+            key: "dialog_trigger",
             w: .fit,
             skin: AppControl,
             display: presentation == .Embedded ? .contents : .auto,
@@ -161,6 +163,7 @@ component DialogPanel(
     event dismiss()
     event confirm()
     col(
+        key: "dialog_panel",
         pad: $AppTokens.space.xl,
         skin: OverlaySurfaceSkin,
         gap: $AppTokens.space.md,
@@ -172,9 +175,9 @@ component DialogPanel(
     ) as export part content: Skin<Paint, Typography> {
         on dismiss => emit self::dismiss()
         row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
-            text &dialog_title(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
+            text &dialog_title(title, key: "dialog_title", w: 1fr, skin: OverlayTitleSkin, selectable: false)
                 as export part title: Skin<Paint, Typography>
-            frame(skin: AppControl, w: 28px, a11y_label: "Close")
+            frame(key: "dialog_close", skin: AppControl, w: 28px, a11y_label: "Close")
                 as export part close: Skin<Paint> {
                 on click => emit self::close()
                 Icon(
@@ -189,7 +192,7 @@ component DialogPanel(
         scroll_view(w: 100%, h: clamp(0dp, .fit, 420dp), axis: .y, overscroll: .contain)
             as export part body: Skin<Paint> {
             if description != "" && description != title {
-                text &dialog_description(description, skin: OverlayDescriptionSkin, selectable: true)
+                text &dialog_description(description, key: "dialog_description", skin: OverlayDescriptionSkin, selectable: true)
             }
             slot body
         }
@@ -210,6 +213,7 @@ component DialogActions(
     event confirm()
     if show_cancel {
         row(
+            key: "dialog_cancel",
             skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
             a11y_label: cancel_label,
             autofocus: true,

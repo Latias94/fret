@@ -370,22 +370,20 @@ action select(RowKey?) = "select"
 fn mount(source: &str, template: &str) -> FretTester {
     let blueprint = crate::package_fixtures::fixture(&format!("{source}\n{CONTRACT}"));
     let mut store = DataStore::new();
-    let rows = [
-        (1_u64, "Alpha", false),
-        (2, "Beta", false),
-        (3, "Gamma", false),
-    ]
-    .map(|(key, label, disabled)| {
-        UiValue::Object(Arc::new(
-            [
+    let rows = |tabs| {
+        [(1_u64, "Alpha"), (2, "Beta"), (3, "Gamma")].map(|(key, label)| {
+            let mut fields = std::collections::BTreeMap::from([
                 ("id".into(), key.into()),
                 ("label".into(), label.into()),
                 ("content".into(), label.into()),
-                ("disabled".into(), disabled.into()),
-            ]
-            .into(),
-        ))
-    });
+                ("disabled".into(), false.into()),
+            ]);
+            if tabs {
+                fields.insert("closable".into(), true.into());
+            }
+            UiValue::Object(Arc::new(fields))
+        })
+    };
     let choices = [
         (1_u64, "Alpha", false),
         (2, "Beta", true),
@@ -408,14 +406,17 @@ fn mount(source: &str, template: &str) -> FretTester {
                 ("label".into(), label.into()),
                 ("dirty".into(), (key == 2).into()),
                 ("closable".into(), true.into()),
+                ("close_label".into(), UiValue::Null),
+                ("disabled".into(), false.into()),
+                ("reorder_target".into(), UiValue::Null),
             ]
             .into(),
         ))
     });
     for (path, value) in [
-        ("accordion_rows", UiValue::List(rows.clone().into())),
-        ("rows", UiValue::List(rows.clone().into())),
-        ("tab_rows", UiValue::List(rows.into())),
+        ("accordion_rows", UiValue::List(rows(false).into())),
+        ("rows", UiValue::List(rows(false).into())),
+        ("tab_rows", UiValue::List(rows(true).into())),
         ("choices", UiValue::List(choices.into())),
         ("dock_rows", UiValue::List(dock_rows.into())),
         ("expanded", vec![1_u64.into(), 3_u64.into()].into()),

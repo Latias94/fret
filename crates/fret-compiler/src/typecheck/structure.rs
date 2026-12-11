@@ -223,7 +223,7 @@ fn capabilities(
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
         "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
-        | "cursor" | "visible" | "border_style" => CAP_PAINT,
+        | "cursor" | "visible" | "border_style" | "stroke_width" => CAP_PAINT,
         "backdrop_blur"
         | "backdrop_saturation"
         | "box_shadow"
@@ -238,16 +238,15 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
         | "visible_ratio" | "visible_chars" | "visible_chars_mode" | "text_effect" => {
             CAP_TYPOGRAPHY
         }
-        "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
-            CAP_TRANSFORM
-        }
+        "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot"
+        | "origin_x" | "origin_y" | "mirror_rtl" => CAP_TRANSFORM,
         "a11y" | "role" | "tab_index" => CAP_A11Y,
-        "hit" => CAP_HIT,
+        "hit" | "touch_action" => CAP_HIT,
         "w" | "h" | "size" | "len" | "min" | "max" | "aspect_ratio" | "display" | "overflow"
         | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index" | "align_x"
         | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align" | "self_align_x"
         | "self_align_y" | "self_cross_align" | "anchor" | "offset_x" | "offset_y" | "cols"
-        | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span" | "split_scope" | "pad"
+        | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span" | "split_scope" | "pad" | "reverse"
         | "padding" | "margin" | "gap" | "safe_area" | "axis" | "overscroll"
         | "ensure_visible_key" => CAP_LAYOUT,
         name if name.starts_with("aria_") || name.starts_with("a11y_") => CAP_A11Y,
@@ -1481,6 +1480,8 @@ fn animatable(property: &str) -> bool {
             | "scale_x"
             | "scale_y"
             | "pivot"
+            | "origin_x"
+            | "origin_y"
             | "offset_x"
             | "offset_y"
             | "gap"

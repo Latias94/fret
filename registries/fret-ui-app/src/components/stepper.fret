@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { Button } from "./button.fret"
+import { PressButton } from "./button.fret"
 
 export struct StepItem {
     id: RowKey,
@@ -31,12 +31,19 @@ export component Stepper(
             if index > 0 {
                 frame(w: 16px, h: 1px, bg: $AppTokens.border.subtle, a11y: .decorative)
             }
-            Button(
+            PressButton(
                 label: step.label,
                 variant: .Outline,
                 size: .Sm,
+                loading: false,
+                pending: false,
+                aria_invalid: false,
                 selected: step.id == current,
+                aria_current: step.id == current ? .step : null,
+                aria_describedby: &completed,
                 disabled: step.disabled,
+                role: .Auto,
+                test_id: null,
             ) as export part step = trigger {
                 on activate => emit self::request_step(step.id)
                 fill prefix {
@@ -53,7 +60,7 @@ export component Stepper(
                 }
                 fill suffix {
                     if step.completed {
-                        text("Completed", font_size: $AppTokens.font.size_xs, selectable: false)
+                        text &completed("Completed", font_size: $AppTokens.font.size_xs, selectable: false)
                     }
                 }
             }

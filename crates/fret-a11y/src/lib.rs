@@ -2198,6 +2198,9 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         if let Some(shortcuts) = &props.keyshortcuts {
             node.set_keyboard_shortcut(shortcuts.as_str());
         }
+        if let Some(description) = &props.role_description {
+            node.set_role_description(without_inline_objects(description).as_ref());
+        }
         if let Some(current) = props.current {
             node.set_aria_current(match current {
                 AriaCurrent::False => accesskit::AriaCurrent::False,

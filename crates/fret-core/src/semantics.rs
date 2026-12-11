@@ -246,6 +246,8 @@ records! {
         pub sort_direction: Option<SortDirection>,
         /// Shortcut description exposed to assistive technology.
         pub keyshortcuts: Option<SmolStr>,
+        /// Localized description of the element's role.
+        pub role_description: Option<SmolStr>,
         /// Whether and in which sense this item is current in its set.
         pub current: Option<AriaCurrent>,
         /// Total columns of a table or grid, including unrealized columns.
@@ -809,6 +811,9 @@ impl SemanticsProperties {
         self.sort_direction = control.sort_direction.or(self.sort_direction);
         if let Some(keyshortcuts) = &control.keyshortcuts {
             self.keyshortcuts = Some(keyshortcuts.clone());
+        }
+        if let Some(role_description) = &control.role_description {
+            self.role_description = Some(role_description.clone());
         }
         self.current = control.current.or(self.current);
         self.column_count = control.column_count.or(self.column_count);

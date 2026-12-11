@@ -6,7 +6,7 @@ use fret_base::{
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputDeviceId, InputEvent, KeyCode, KeyStroke, NavDirection,
-    NodeId, NodeKind, PointerButton, PointerId, SeatId, UiAction,
+    NodeId, PointerButton, PointerId, SeatId, UiAction,
     input::PointerPhase,
     semantics::{Orientation, SemanticsActions, SemanticsFlags, SemanticsRole},
 };

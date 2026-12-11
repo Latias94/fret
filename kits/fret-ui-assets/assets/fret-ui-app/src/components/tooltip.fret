@@ -21,10 +21,11 @@ export component Tooltip(
     warm_group: String = "",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Tooltip {
-    col &host(w: .fit, ...root, delay: delay, close_delay: close_delay, warm_group: warm_group)
+    col &host(key: "tooltip", w: .fit, ...root, delay: delay, close_delay: close_delay, warm_group: warm_group)
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {
         row &trigger(
+            key: "tooltip_trigger",
             w: .fit,
             skin: AppControl,
             align_y: .center,
@@ -70,6 +71,7 @@ export component HoverCard(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::HoverCard {
     col &host(
+        key: "hover_card",
         w: .fit,
         ...root,
         delay: delay,
@@ -81,6 +83,7 @@ export component HoverCard(
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {
         row &trigger(
+            key: "tooltip_trigger",
             w: .fit,
             skin: AppControl,
             display: attached ? .contents : .auto,

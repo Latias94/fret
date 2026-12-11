@@ -20,6 +20,7 @@ export component RadioGroup(
 ) wraps headless::RadioGroup {
     event change(RowKey)
     col(
+        key: "radio_options",
         w: 100%,
         gap: $AppTokens.space.xs,
         ...root,
@@ -41,6 +42,7 @@ export component RadioGroup(
         flow(dir: orientation == "vertical" ? .col : .row, gap: $AppTokens.space.xs) {
             for item in items key item.id {
                 row &option(
+                    key: "radio_option",
                     skin: FocusSkin,
                     h: clamp($AppDensityTokens.control.height, .fit, 80dp),
                     gap: $AppTokens.space.sm,
@@ -67,6 +69,7 @@ export component RadioGroup(
                         when .checked { border_color: $AppTokens.accent.selection }
                         when .invalid { border_color: $AppTokens.status.danger }
                         frame(
+                            key: "radio_dot",
                             w: 8px,
                             h: 8px,
                             anchor: .center,
@@ -78,7 +81,7 @@ export component RadioGroup(
                             when .checked { opacity: 1.0 }
                         }
                     }
-                    text(item.label, selectable: false)
+                    text(item.label, key: "radio_caption", selectable: false)
                 }
             }
         }

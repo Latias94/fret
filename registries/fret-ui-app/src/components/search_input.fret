@@ -25,6 +25,7 @@ export component SearchInput(
             a11y: .decorative,
         )
         text_input(
+            key: "search_input",
             w: 1fr,
             skin: FieldSkin,
             value <=>? query using .change,

@@ -26,6 +26,7 @@ export component Accordion<T>(
     // The controller supplies a nullable key or list for change. Forwarding it requires typed native event bindings.
     event toggle(T?)
     col(
+        key: "accordion_sections",
         w: 100%,
         ...root,
         value <=>? expanded,
@@ -43,6 +44,7 @@ export component Accordion<T>(
                 ) as export part section: Skin<Paint> {
                     frame(w: 100%, role: .heading) as export part heading: Skin<Paint> {
                         row &trigger(
+                            key: "accordion_toggle",
                             w: 100%,
                             skin: AppControl,
                             align_y: .center,
@@ -50,10 +52,11 @@ export component Accordion<T>(
                             disabled: section.disabled,
                             a11y_label: section.label,
                         ) as export part trigger: Skin<Paint, Typography> {
-                            text(section.label, w: 1fr, font_weight: 600, selectable: false)
+                            text(section.label, key: "accordion_title", w: 1fr, font_weight: 600, selectable: false)
                                 as export part title: Skin<Paint, Typography>
                             icon(
                                 $Icons.chevron_down,
+                                key: "accordion_glyph",
                                 size: 16px,
                                 color: $AppTokens.text.muted,
                                 a11y: .decorative,
@@ -94,12 +97,13 @@ export component Collapsible(
         open <=>? open,
         reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
     ) as export part root: Skin<Paint> {
-        row &trigger(w: 100%, skin: AppControl, align_y: .center, a11y_label: label)
+        row &trigger(key: "collapsible_toggle", w: 100%, skin: AppControl, align_y: .center, a11y_label: label)
             as export part trigger: Skin<Paint, Typography> {
             slot trigger {
                 text(label, w: 1fr, selectable: false)
                 icon(
                     $Icons.chevron_down,
+                    key: "collapsible_mark",
                     size: 16px,
                     color: $AppTokens.text.secondary,
                     a11y: .decorative,
@@ -110,7 +114,7 @@ export component Collapsible(
                 }
             }
         }
-        col(w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
+        col(key: "collapsible_body", w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
             as export part content: Skin<Paint> {
             slot
         }

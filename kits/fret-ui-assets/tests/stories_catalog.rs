@@ -329,9 +329,16 @@ fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
     let story = catalog.get("app.craft").unwrap();
     let mut ui = mount(load(story), story);
     let mut motion = StoryMotion::default();
-    motion.apply_action("gallery.motion.play", "");
+    let (action, payload) = trigger(&mut ui, button("Play"));
+    let name = ui.store.action_interner().resolve(action).unwrap();
+    assert_eq!(name, "gallery.motion.play");
+    assert!(payload.is_none());
+    motion.apply_action(name, "");
     assert!(motion.playing());
     motion.advance(25.0);
+    motion.publish(&mut ui.store);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(button("Pause").find(&ui.snapshot()).len(), 1);
     let (action, payload) = trigger(
         &mut ui,
         Finder::Label("75 ms").and(Finder::Role(SemanticsRole::Button)),
@@ -341,6 +348,7 @@ fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
     motion.apply_action(name, payload.as_ref().and_then(UiValue::as_str).unwrap());
     motion.publish(&mut ui.store);
     ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(button("Play").find(&ui.snapshot()).len(), 1);
     for (path, value) in [
         ("showcase.motion_ms", UiValue::I64(75)),
         ("showcase.motion_progress", UiValue::F64(0.31640625)),

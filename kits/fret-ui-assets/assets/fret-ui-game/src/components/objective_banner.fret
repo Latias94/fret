@@ -34,6 +34,7 @@ export component ObjectiveBanner(
     ) as export part root: Skin<Paint, Typography, Motion> {
         if shown {
             col &banner(
+                key: "game-objective",
                 skin: HudPanelSkin,
                 w: .fill,
                 border_top_width: $GameTokens.track_height,

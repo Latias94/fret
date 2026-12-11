@@ -168,6 +168,7 @@ export component Sheet(
 ) wraps headless::Sheet {
     event open_change()
     col &host(
+        key: "sheet",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -214,6 +215,7 @@ export component Drawer(
 ) wraps headless::Drawer {
     event open_change()
     col &host(
+        key: "drawer",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,

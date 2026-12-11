@@ -24,6 +24,7 @@ export component Popover(
     event open()
     event dismiss()
     col &host(
+        key: "popover",
         w: .fit,
         ...root,
         open <=>? open,

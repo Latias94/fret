@@ -479,7 +479,7 @@ export component Menu(
     event check_request(MenuCheckRequest)
     event dismiss()
     col &host(w: .fit, ...root, open <=>? open) as export part root: Skin<Paint> {
-        row &trigger(w: .fit, skin: AppControl, align_y: .center, a11y_label: trigger_label)
+        row &trigger(key: "menu_trigger", w: .fit, skin: AppControl, align_y: .center, a11y_label: trigger_label)
             as export part trigger: Skin<Paint, Typography> {
             when .open && !.disabled { bg: $AppTokens.accent.subtle }
             slot trigger {
@@ -538,7 +538,7 @@ export component ContextMenu(
     event dismiss()
     state open: Bool = false
     col &host(w: .fit, ...root, open <=> open, a11y_label: label) as export part root: Skin<Paint> {
-        row(skin: AppControl, a11y_label: label) as export part trigger: Skin<Paint, Typography> {
+        row(key: "menu_trigger", skin: AppControl, a11y_label: label) as export part trigger: Skin<Paint, Typography> {
             slot {
                 text(label, selectable: false)
             }

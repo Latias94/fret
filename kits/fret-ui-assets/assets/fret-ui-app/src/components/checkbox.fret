@@ -14,6 +14,7 @@ export component Checkbox(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Checkbox {
     row &trigger(
+        key: "checkbox",
         w: .fit,
         h: clamp($AppDensityTokens.control.height, .fit, 80dp),
         align_y: .center,
@@ -25,6 +26,7 @@ export component Checkbox(
         aria_invalid: aria_invalid,
     ) as export part trigger: Skin<Paint, Typography> {
         frame(
+            key: "checkbox_mark",
             w: 16px,
             h: 16px,
             radius: $AppTokens.radius.xs,
@@ -53,6 +55,7 @@ export component Checkbox(
             stack(w: 100%, h: 100%, a11y: .decorative) {
                 icon(
                     $Icons.check,
+                    key: "checkbox_glyph",
                     size: 12px,
                     anchor: .center,
                     color: $AppTokens.text.on_selection,
@@ -73,6 +76,6 @@ export component Checkbox(
                 }
             }
         }
-        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+        text(label, key: "checkbox_label", selectable: false) as export part label: Skin<Paint, Typography>
     }
 }

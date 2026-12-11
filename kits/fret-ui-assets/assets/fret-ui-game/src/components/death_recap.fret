@@ -22,6 +22,7 @@ export component DeathRecap(
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     col &recap(
+        key: "game-recap",
         skin: HudPanelSkin,
         w: clamp(0dp, 100%, $GameTokens.recap_width * $GameViewportTokens.scale),
         hit: .none,

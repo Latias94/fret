@@ -36,6 +36,7 @@ export component Field(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Field {
     col &field(
+        key: "field",
         w: 100%,
         gap: $AppTokens.space.xs,
         text_style: $AppTokens.font.body,
@@ -77,6 +78,7 @@ export component Field(
             ) as export part description: Skin<Paint, Typography>
         }
         col(
+            key: "field_error",
             w: 100%,
             color: $AppTokens.status.danger_ink,
             font_size: $AppTokens.font.size_sm,
@@ -101,6 +103,7 @@ export component InputGroup(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
+        key: "input_group",
         w: 100%,
         skin: FieldSkin,
         gap: $AppTokens.space.sm,
@@ -146,10 +149,11 @@ export component Input(
         ...root,
     ) {
         fill(invalid) {
-            row(w: 100%, align_y: .center, gap: $AppTokens.space.xs)
+            row(key: "input_frame", w: 100%, align_y: .center, gap: $AppTokens.space.xs)
                 as export part frame: Skin<Paint> {
                 slot prefix
                 text_input(
+                    key: "input",
                     w: 1fr,
                     skin: FieldSkin,
                     value <=>? value using .change,
@@ -180,13 +184,15 @@ component NumberEditor(
     disabled: Bool,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::DragNumber {
-    // Keep the scalar domain in the wrapper contract. The property checker currently types min/max as Length.
     row(
+        key: "number_frame",
         w: 100%,
         gap: $AppTokens.space.xs,
         align_y: .center,
         ...root,
         value <=>? value,
+        min: min,
+        max: max,
         step: step,
         unit: unit,
         precision: precision,
@@ -195,11 +201,12 @@ component NumberEditor(
         aria_invalid: invalid,
     ) {
         slot prefix
-        row(skin: AppControl, a11y_label: "Decrease value") as export part decrease: Skin<Paint> {
+        row(key: "number_decrease", skin: AppControl, a11y_label: "Decrease value") as export part decrease: Skin<Paint> {
             Icon(glyph: $Icons.minus, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         text(
             value == null ? "" : f"{value ?? 0.0}",
+            key: "number_input",
             w: 1fr,
             skin: FieldSkin,
             font_numeric: .tabular,
@@ -208,7 +215,7 @@ component NumberEditor(
             aria_invalid: invalid,
             selectable: false,
         ) as export part input: Skin<Paint, Typography>
-        row(skin: AppControl, a11y_label: "Increase value") as export part increase: Skin<Paint> {
+        row(key: "number_increase", skin: AppControl, a11y_label: "Increase value") as export part increase: Skin<Paint> {
             Icon(glyph: $Icons.plus, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         slot suffix

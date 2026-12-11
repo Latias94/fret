@@ -3,7 +3,7 @@ use std::time::Duration;
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeReason, ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, PseudoState, UiAction,
+    NodeId, PseudoState, UiAction,
     input::EditPhase,
     layout::Direction,
     semantics::{SemanticsFlags, SemanticsRole},

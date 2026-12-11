@@ -110,7 +110,7 @@ export component Story() {
 }
 
 component SceneRows() wraps headless::TreeView {
-    col(w: 100%, gap: 2dp, a11y_label: "Scene row examples") {
+    col(w: 100%, gap: 2dp, a11y_label: "Scene row examples") as part content {
         studio::OutlinerRow(row_key: 1u64, label: "Scene") as part item = item
         studio::TreeOutlinerRow(item: { id: 5u64, label: "Object" }) as part item = item
         studio::WorkbenchOutlinerRow(item: { id: 6u64, label: "Object" }) as part item = item

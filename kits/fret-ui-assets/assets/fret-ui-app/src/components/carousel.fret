@@ -68,6 +68,7 @@ export component Carousel(
                 f"{page} / {page_count:.0}",
                 color: $AppTokens.text.secondary,
                 role: .status,
+                aria_live: .polite,
                 direction: .ltr,
                 selectable: false,
             ) as export part status: Skin<Paint, Typography>

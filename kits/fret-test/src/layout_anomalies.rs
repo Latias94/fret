@@ -135,7 +135,7 @@ mod tests {
 export component Test() {
     col(w: 200px, h: 200px) {
         text("A label", w: 100px)
-        button(a11y_label: "Continue", w: 100px)
+        button(a11y_label: "Continue", w: 100px) { text("Continue", selectable: false) }
         frame(w: 0%, h: 8px)
         frame(w: 16px, h: 0px)
         frame(w: 16px, h: 0px, overflow: .clip) {
@@ -312,6 +312,7 @@ export component Test() {
 "#,
             store,
         );
+        tester.pump(Duration::ZERO).unwrap();
         let middle = node(&tester, "middle_ellipsis");
         assert!(
             tester
@@ -320,7 +321,7 @@ export component Test() {
                 .unwrap()
                 .apply_property("text-overflow", &UiValue::from("middle-ellipsis"),)
         );
-        tester.pump(Duration::ZERO).unwrap();
+        tester.layout();
         let expected = ["long", "lines", "short"].map(|key| LayoutAnomaly {
             node: node(&tester, key),
             kind: TextTruncation,

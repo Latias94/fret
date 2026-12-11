@@ -27,6 +27,7 @@ export component Tabs(
     event change(RowKey)
     event close(RowKey)
     flow(
+        key: "tabs",
         dir: orientation == "vertical" ? .row : .col,
         w: 100%,
         gap: $AppTokens.space.sm,
@@ -43,6 +44,7 @@ export component Tabs(
             }
         }
         scroll_view(
+            key: "tabs_list",
             w: orientation == "vertical" ? 160dp : 100%,
             h: orientation == "vertical" ? 240dp : 64dp,
             axis: orientation == "vertical" ? .y : .x,
@@ -53,6 +55,7 @@ export component Tabs(
                 slot tabs {
                     for tab in items key tab.id {
                         row(
+                            key: "tab",
                             w: .fit,
                             skin: AppControl,
                             align_y: .center,
@@ -63,9 +66,10 @@ export component Tabs(
                         ) as export part tab: Skin<Paint, Typography> {
                             // Base routes close requests to the keyed tab or its close part.
                             on close => emit self::close(tab.id)
-                            text(tab.label, selectable: false)
+                            text(tab.label, key: "tab_label", selectable: false)
                             if tab.closable {
                                 frame(
+                                    key: "tab_close",
                                     w: 24px,
                                     h: 24px,
                                     skin: FocusSkin,

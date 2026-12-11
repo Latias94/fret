@@ -146,7 +146,7 @@ component ButtonCaption(label: String, loading: Bool, size: ButtonSize) {
     }
 }
 
-component PressButton(
+export(package) component PressButton(
     label: String,
     variant: ButtonVariant,
     size: ButtonSize,

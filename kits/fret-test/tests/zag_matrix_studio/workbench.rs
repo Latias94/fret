@@ -12,8 +12,7 @@ use fret_render::Color;
 use fret_test::FretTester;
 
 use super::{
-    AccessFrame, center, click, down, keyed, labelled_role, mount, move_to, press, replace_text,
-    tick, up,
+    AccessFrame, center, click, down, labelled_role, mount, move_to, press, replace_text, tick, up,
 };
 use crate::package_fixtures::part;
 
@@ -215,37 +214,6 @@ fn apply_preferences(ui: &mut FretTester, scale: f32, high_contrast: bool) {
     tick(ui);
 }
 
-fn inspector_row() -> UiValue {
-    fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
-        UiValue::Object(Arc::new(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key.into(), value))
-                .collect(),
-        ))
-    }
-    let choices = ["Simple", "Detailed"].map(|key| object([("id", key.into())]));
-    object([
-        ("id", "quality".into()),
-        ("label", "Quality".into()),
-        ("channels", UiValue::List([].into())),
-        (
-            "scalar",
-            object([
-                ("id", "quality/scalar".into()),
-                ("kind", "enum".into()),
-                ("number", "SameNull".into()),
-                ("boolean", "SameNull".into()),
-                ("text", object([("Same", "Simple".into())])),
-                ("choices", UiValue::List(choices.into())),
-                ("editable", true.into()),
-                ("driven", false.into()),
-                ("read_only_reason", UiValue::Null),
-            ]),
-        ),
-    ])
-}
-
 #[test]
 fn workbench_high_contrast_active_marker_does_not_replace_the_committed_selection() {
     let mut ui = mount(
@@ -254,24 +222,29 @@ import "@fret_ui/studio/components/workbench_inspector.fret"
 action edit_property(InspectorEditRequest)
 "#,
         r#"
-PropertyInspector(model: { document: 1u64, targets: [1u64] }, w: 320px, h: 260px) {
-    on edit(request) => emit edit_property(request)
+PropertyInspector(
+    model: {
+        document: 1u64,
+        targets: [1u64],
+        groups: [{ id: 1u64, label: "Display", fields: [{
+            id: 2u64,
+            label: "Quality",
+            value: .Choice(1u64),
+            choices: [
+                { id: 1u64, label: "Simple" },
+                { id: 2u64, label: "Detailed" },
+            ],
+        }] }],
+    },
+    w: 320px,
+    h: 260px,
+) {
+    on edit(request: request) => emit edit_property(request)
 }
 "#,
         &[],
     );
     apply_preferences(&mut ui, 1.0, true);
-    let inspector = keyed(&ui, "property-inspector");
-    ui.with_mount(|_, store, _, mounted| {
-        assert!(mounted.publish_typed_controller_output(
-            store,
-            inspector,
-            "rows",
-            &UiValue::List([inspector_row()].into()),
-        ));
-    })
-    .unwrap();
-    tick(&mut ui);
     let trigger = labelled_role(&ui, "Quality", Some(SemanticsRole::ComboBox));
     assert!(ui.tree.set_focus_in(ui.root(), trigger));
     press(&mut ui, KeyCode::Enter);
@@ -336,12 +309,12 @@ fn log_console_query_to_zero_and_back_retires_the_empty_projection() {
     let mut ui = mount(
         r#"
 import "@fret_ui/studio/components/log_console.fret"
-extern rows: List<LogEntry>
+extern readonly rows: List<LogEntry>
 action search_logs(String) = "studio.search-logs"
 "#,
         r#"
 LogConsole(rows: rows, empty_label: "No matching log entries") {
-    on search(query) => emit search_logs(query)
+    on search(query: query) => emit search_logs(query)
 }
 "#,
         &[("rows", log_rows(""))],
@@ -591,7 +564,7 @@ DockTabBar(
 ],
     w: 184px,
 ) {
-    on close(request) => emit close_tab(request)
+    on close(key: key) => emit close_tab(key)
 }
 "#,
         &[("active", 1_u64.into())],

@@ -64,6 +64,8 @@ pub enum BundleError {
         /// Description of the failed check.
         message: &'static str,
     },
+    /// An authored extern disagrees with its host path's value or active contract.
+    ExternConflict(smol_str::SmolStr),
     /// A registered host property is missing or its ABI type disagrees with the contract.
     ControlProperty {
         /// Registered control name.
@@ -103,7 +105,7 @@ impl BundleError {
             Self::Mount { code, .. } | Self::Runtime { code, .. } => code,
             Self::ControlProperty { .. } | Self::ControlPart(_) => "E205",
             Self::VirtualAdapter(_) => "E307",
-            Self::Sandbox(_) => "E410",
+            Self::ExternConflict(_) | Self::Sandbox(_) => "E410",
         }
     }
 }
@@ -133,6 +135,10 @@ impl fmt::Display for BundleError {
             Self::Mount { code, message } | Self::Runtime { code, message } => {
                 write!(f, "{code}: {message}")
             }
+            Self::ExternConflict(path) => write!(
+                f,
+                "E410: extern conflicts with the host value or an active contract at `{path}`"
+            ),
             Self::ControlProperty {
                 tag,
                 property,

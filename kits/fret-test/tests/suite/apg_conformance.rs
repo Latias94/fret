@@ -742,7 +742,7 @@ export component Main() {
     table
         .table
         .set_columns(vec![
-            ColumnDef::new(name_column, 130.0),
+            ColumnDef::new(name_column.clone(), 130.0),
             ColumnDef::new(rank_column.clone(), 100.0),
         ])
         .unwrap();
@@ -816,8 +816,8 @@ export component Main() {
         };
         assert!(table.handle_row_action(&apg.ui.tree, apg.ui.root(), action));
         reconcile(&mut apg, table);
-        assert_eq!(apg.node("rank").sort_direction(), Some(direction));
-        assert_eq!(apg.node("name").sort_direction(), None);
+        assert_eq!(apg.node(&rank_column).sort_direction(), Some(direction));
+        assert_eq!(apg.node(&name_column).sort_direction(), None);
         check_row(&apg, table, first.into(), 1);
     }
 }

@@ -29,6 +29,7 @@ export component CheckboxGroup(
 ) wraps headless::CheckboxGroup {
     event change(List<RowKey>)
     col(
+        key: "checkbox_group",
         gap: $AppTokens.space.xs,
         ...root,
         value <=>? selected,
@@ -39,6 +40,7 @@ export component CheckboxGroup(
         on change => emit self::change(selected)
         if select_all_label != "" {
             row &all(
+                key: "checkbox_group_all",
                 skin: GroupCheckboxSkin,
                 align_y: .center,
                 a11y_label: select_all_label,

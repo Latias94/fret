@@ -20,6 +20,7 @@ export component FileDropzone(
     col(w: 100%, gap: $AppTokens.space.sm, ...root, disabled: disabled)
         as export part root: Skin<Paint> {
         col(
+            key: "file_dropzone",
             w: 100%,
             pad: $AppTokens.space.lg,
             align_x: .center,

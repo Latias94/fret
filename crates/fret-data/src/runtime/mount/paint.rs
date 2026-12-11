@@ -6,9 +6,127 @@ use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     text::{FontWeight, RichText, RichToken, TextSpan},
 };
-use fret_render::{Gradient, GradientColorSpace, UvRect};
+use fret_render::{
+    BoxShadow, Gradient, GradientColorSpace, Icon, IconPath, IconStyle, Rect, StrokeLineCap,
+    StrokeLineJoin,
+};
 
 use super::{BundleError, FretBundle, tree_error, vm};
+
+#[derive(Default)]
+pub(super) struct InlineIcon {
+    pub(super) path: Option<InlinePath>,
+    pub(super) view_box: Option<Rect>,
+    pub(super) stroke_width: Option<f32>,
+    pub(super) even_odd: bool,
+    pub(super) cap: StrokeLineCap,
+    pub(super) join: StrokeLineJoin,
+}
+
+pub(super) enum InlinePath {
+    Current,
+    Updated(String),
+}
+
+impl InlineIcon {
+    pub(super) fn read_path(&mut self, path: Option<&str>, current: Option<&NodeKind>) {
+        self.path = path.filter(|path| !path.is_empty()).map(|path| {
+            if Self::current(current).is_some_and(|(_, previous)| previous.data == path) {
+                InlinePath::Current
+            } else {
+                InlinePath::Updated(path.to_owned())
+            }
+        });
+    }
+
+    fn current(kind: Option<&NodeKind>) -> Option<(&Icon, &IconPath)> {
+        let NodeKind::Icon(icon) = kind? else {
+            return None;
+        };
+        let [path] = icon.paths() else {
+            return None;
+        };
+        Some((icon, path))
+    }
+
+    pub(super) fn publish(self, tree: &mut UiTree, id: NodeId) -> Result<(), BundleError> {
+        let Some(path) = self.path else {
+            return Ok(());
+        };
+        let stroke = self.stroke_width.filter(|width| width.is_finite() && *width > 0.0);
+        let (style, cap, join) = if let Some(width) = stroke {
+            (IconStyle::Stroke { width }, self.cap, self.join)
+        } else {
+            let style = if self.even_odd { IconStyle::EvenOddFill } else { IconStyle::Fill };
+            (style, StrokeLineCap::default(), StrokeLineJoin::default())
+        };
+        let view_box = self.view_box.unwrap_or(Icon::DEFAULT_VIEW_BOX);
+        let data = match path {
+            InlinePath::Current => {
+                let Some((icon, path)) = Self::current(tree.kind(id)) else {
+                    return Ok(());
+                };
+                if (path.style, path.line_cap, path.line_join) == (style, cap, join)
+                    && icon.view_box() == view_box
+                {
+                    return Ok(());
+                }
+                path.data.as_ref().to_owned()
+            }
+            InlinePath::Updated(data) => data,
+        };
+        let icon = Icon::new([IconPath::new(data, style).with_stroke_style(cap, join)])
+            .with_view_box(view_box);
+        tree.node_mut(id)
+            .map_err(tree_error)?
+            .set_kind(NodeKind::Icon(icon))
+            .map_err(tree_error)
+    }
+}
+
+pub(super) fn box_shadow(
+    value: vm::ValueRef<'_>,
+    density: f32,
+    root_font: f32,
+    limit_dp: Option<f32>,
+) -> Option<BoxShadow> {
+    use fret_core::layout::Length;
+
+    // The compiler lowers shadow records to six fields in lexical name order.
+    let pixels = |slot| match value.field(slot)?.as_length()?.to_core(density)? {
+        Length::Px(px) => Some(px),
+        Length::Rem(rem) if limit_dp.is_none() => Some(rem * root_font),
+        _ => None,
+    };
+    let mut shadow = BoxShadow {
+        blur: pixels(0)?.max(0.0),
+        color: value.field(1)?.as_color()?,
+        inset: value.field(2)?.as_bool()?,
+        offset: [pixels(3)?, pixels(4)?],
+        spread: pixels(5)?,
+    };
+    if let Some(limit_dp) = limit_dp {
+        let extent = 32.0 * density;
+        shadow.blur = shadow.blur.min(limit_dp.min(64.0) * density);
+        shadow.offset = shadow.offset.map(|px| px.clamp(-extent, extent));
+        shadow.spread = shadow.spread.clamp(-extent, extent);
+    }
+    Some(shadow.sanitized())
+}
+
+pub(super) fn clip_path(value: vm::ValueRef<'_>, density: f32) -> Option<fret_core::ClipPath> {
+    use fret_core::layout::Length;
+
+    let mut points = [[Length::Auto; 2]; fret_render::MAX_CLIP_POLYGON_VERTICES];
+    let points = points.get_mut(..value.len()?)?;
+    for (index, point) in points.iter_mut().enumerate() {
+        let pair = value.field(index)?;
+        for (axis, coordinate) in point.iter_mut().enumerate() {
+            *coordinate = pair.field(axis)?.as_length()?.to_core(density)?;
+        }
+    }
+    fret_core::ClipPath::polygon(points)
+}
 
 pub(super) fn set_text(
     tree: &mut UiTree,
@@ -229,13 +347,5 @@ fn gradient_paint(gradient: vm::GradientValue) -> Gradient {
             stops,
             color_space,
         },
-    }
-}
-
-pub(super) fn sprite(texture: fret_render::TextureId) -> NodeKind {
-    NodeKind::Sprite {
-        texture,
-        uv: UvRect::FULL,
-        nine_slice: None,
     }
 }

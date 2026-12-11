@@ -1,10 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use fret_core::{
-    NodeId, NodeKind, UiTree,
+    NodeId, UiTree,
     layout::{Direction, Length, ViewportMetrics},
     semantics::{AriaCurrent, SemanticsRole},
     text::Blob,
+    value::NodeKey,
 };
 use fret_data::asset::AssetProvider;
 use fret_data::{ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint, UiValue};
@@ -16,6 +17,8 @@ const PACKAGE: &str = "@fret_ui/game";
 const GAME_FIXTURE: &[u8] = br#"@fret(1)
 
 import "@fret_ui/game/index.fret" as hud
+
+import { HudViewport, desktop, handheld, tv } from "@fret_ui/game/index.fret"
 
 extern teams: List<hud::ScoreboardTeam> = "teams"
 
@@ -29,10 +32,13 @@ extern urgency: hud::ObjectiveUrgency = "urgency"
 
 extern progress: Number = "progress"
 
+extern viewport: HudViewport = "viewport"
+
 action resume() = "game.resume"
 
 export component Surface() {
-    col(w: 100vw, h: 100vh, bg: #FFFFFF) {
+    col(w: 100vw, h: 100vh, bg: #FFFFFF)
+        @theme(apply: match viewport { .Desktop => desktop, .Handheld => handheld, .Tv => tv }) {
         slot content {}
     }
 }
@@ -99,7 +105,7 @@ export component Transition() {
 }
 "#;
 
-fn fixture(source: &'static [u8]) -> UiBlueprint {
+fn fixture(source: &[u8]) -> UiBlueprint {
     crate::package_fixtures::fixture(std::str::from_utf8(source).unwrap())
 }
 
@@ -112,7 +118,7 @@ fn record<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
     ))
 }
 
-fn player(id: &str, rank: i64, callsign: &str) -> UiValue {
+fn player(id: u64, rank: i64, callsign: &str) -> UiValue {
     record([
         ("id", id.into()),
         ("rank", rank.into()),
@@ -125,27 +131,27 @@ fn player(id: &str, rank: i64, callsign: &str) -> UiValue {
 }
 
 fn teams(callsign: &str, reverse: bool) -> UiValue {
-    let mut friendly = [player("local", 1, callsign), player("wing", 2, "Vega")];
+    let mut friendly = [player(1, 1, callsign), player(2, 2, "Vega")];
     if reverse {
         friendly.reverse();
     }
     UiValue::List(
         [
             record([
-                ("id", "blue".into()),
+                ("id", 11_u64.into()),
                 ("label", "Blue team".into()),
-                ("faction", "Friendly".into()),
+                ("faction", 0_u64.into()),
                 ("affiliation", "Friendly".into()),
                 ("players", UiValue::List(friendly.into())),
             ]),
             record([
-                ("id", "red".into()),
+                ("id", 12_u64.into()),
                 ("label", "Red team".into()),
-                ("faction", "Enemy".into()),
+                ("faction", 1_u64.into()),
                 ("affiliation", "Enemy".into()),
                 (
                     "players",
-                    UiValue::List([player("rival", 1, "Northwind")].into()),
+                    UiValue::List([player(3, 1, "Northwind")].into()),
                 ),
             ]),
         ]
@@ -168,12 +174,12 @@ fn game_store(title: &str) -> DataStore {
         UiValue::List(
             [
                 record([
-                    ("id", "direct".into()),
+                    ("id", 21_u64.into()),
                     ("label", title.into()),
                     ("share", 0.65.into()),
                 ]),
                 record([
-                    ("id", "fall".into()),
+                    ("id", 22_u64.into()),
                     ("label", "Fall damage".into()),
                     ("share", 0.35.into()),
                 ]),
@@ -181,24 +187,16 @@ fn game_store(title: &str) -> DataStore {
             .into(),
         ),
     );
-    set(&mut store, "urgency", "Urgent");
+    set(&mut store, "urgency", 1_u64);
     set(&mut store, "progress", 0.35);
     set(&mut store, "covered", true);
+    set(&mut store, "viewport", 0_u64);
     store
 }
 
 fn mount(blueprint: UiBlueprint, name: &str, size: (f32, f32), store: DataStore) -> FretTester {
     FretTester::mount_with_store(blueprint, name, size, &[], store)
         .unwrap_or_else(|error| panic!("mount {name}: {error}"))
-}
-
-fn themes(ui: &mut FretTester, names: &[&str]) {
-    ui.with_mount(|tree, store, _, mount| {
-        mount
-            .set_themes(tree, store, names.iter().map(|&name| name.into()))
-            .unwrap();
-    })
-    .unwrap();
 }
 
 fn pump(ui: &mut FretTester) {
@@ -293,10 +291,10 @@ fn every_game_document_compiles_without_diagnostics() {
 fn all_recipes_fit_each_viewing_distance_and_long_locale() {
     const CJK: &[u8] = include_bytes!("../../../../crates/fret-wgpu/tests/fixtures/atlas_cjk.otf");
     let blueprint = fixture(GAME_FIXTURE);
-    for (theme, scale, size) in [
-        ("hud::desktop", 1.0_f32, (960., 540.)),
-        ("hud::handheld", 1.25, (600., 400.)),
-        ("hud::tv", 1.5, (1280., 720.)),
+    for (viewport, theme, scale, size) in [
+        (0_u64, "desktop", 1.0_f32, (960., 540.)),
+        (1_u64, "handheld", 1.25, (600., 400.)),
+        (2_u64, "tv", 1.5, (1280., 720.)),
     ] {
         for (locale, title, fit) in [
             ("en-US", "Checkpoint", 1.0),
@@ -324,10 +322,12 @@ fn all_recipes_fit_each_viewing_distance_and_long_locale() {
                 ("Transition", "game-curtain", None),
             ] {
                 let mut store = game_store(title);
+                if viewport != 0 {
+                    set(&mut store, "viewport", viewport);
+                }
                 store.set_system_locale(Some(locale), Direction::Ltr);
                 let mut ui = mount(blueprint.clone(), name, size, store);
                 ui.text_cache().register_font_blob(Blob::new(Arc::new(CJK)));
-                themes(&mut ui, &[theme]);
                 pump(&mut ui);
                 if name == "Transition" {
                     ui.pump(Duration::from_millis(180)).unwrap();
@@ -388,51 +388,57 @@ fn all_recipes_fit_each_viewing_distance_and_long_locale() {
 
 #[test]
 fn game_palette_stays_legible_over_a_white_scene() {
-    let mut ui = mount(
-        fixture(GAME_FIXTURE),
-        "Scores",
-        (720., 400.),
-        game_store("Checkpoint"),
-    );
+    use std::fmt::Write;
+
+    let inks = [
+        "ink",
+        "muted",
+        "outline",
+        "faction.friendly",
+        "faction.enemy",
+        "faction.neutral",
+        "faction.squad",
+        "rarity.common",
+        "rarity.uncommon",
+        "rarity.rare",
+        "rarity.epic",
+        "rarity.legendary",
+        "resource.health",
+        "resource.shield",
+        "resource.stamina",
+        "resource.mana",
+        "signal.danger",
+        "signal.warning",
+    ];
+    let mut source = r#"@fret(1)
+import { GameTokens, hud_high_contrast } from "@fret_ui/game/index.fret"
+export component Palette() {
+    row(w: .fill, h: .fill, bg: #fff)
+        @theme(apply: $env.prefers_high_contrast ? hud_high_contrast : null) {
+"#
+    .to_owned();
+    for name in ["panel", "track"].into_iter().chain(inks) {
+        writeln!(source, "frame(w: 16px, h: 16px, key: \"{name}\", bg: $GameTokens.{name})")
+            .unwrap();
+    }
+    source.push_str("    }\n}\n");
+    let size = (720., 400.);
+    let mut ui = mount(fixture(source.as_bytes()), "Palette", size, DataStore::new());
     let token = |ui: &FretTester, name: &str| {
-        let mount = ui.mounted().unwrap();
-        let name = mount.namespace().qualify(&format!("$hud::{name}"));
-        match ui
-            .store
-            .find_path(&name)
-            .and_then(|path| ui.store.get(path))
-        {
-            Some(UiValue::Color(color)) => *color,
-            value => panic!("missing color token {name}: {value:?}"),
-        }
+        ui.tree.style(node(ui, name)).unwrap().background
     };
     let luminance = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
     let over_white = |color: Color| luminance(color) * color.a + (1.0 - color.a);
-    for theme in ["hud::desktop", "hud::high_contrast"] {
-        themes(&mut ui, &[theme]);
+    for (high_contrast, theme) in [(false, "desktop"), (true, "high_contrast")] {
+        let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(size.into()), 1.0, 1.0);
+        environment.high_contrast = high_contrast;
+        ui.store.set_surface_environment(&ui.tree, ui.root(), environment);
         pump(&mut ui);
-        let panel = over_white(token(&ui, "hud.panel"));
-        let track = over_white(token(&ui, "hud.track"));
-        for name in [
-            "hud.ink",
-            "hud.muted",
-            "hud.outline",
-            "faction.friendly",
-            "faction.enemy",
-            "faction.neutral",
-            "faction.squad",
-            "rarity.common",
-            "rarity.uncommon",
-            "rarity.rare",
-            "rarity.epic",
-            "rarity.legendary",
-            "resource.health",
-            "resource.shield",
-            "resource.stamina",
-            "resource.mana",
-            "signal.danger",
-            "signal.warning",
-        ] {
+        let panel = token(&ui, "panel");
+        assert_eq!(panel, if high_contrast { Color::BLACK } else { Color::from_hex("#0B1420F5").unwrap() });
+        let panel = over_white(panel);
+        let track = over_white(token(&ui, "track"));
+        for name in inks {
             let ink = token(&ui, name);
             assert_eq!(ink.a, 1.0, "{name}/{theme}");
             let contrast = (luminance(ink) + 0.05) / (panel + 0.05);
@@ -493,9 +499,10 @@ fn scoreboard_keeps_aligned_cells_and_local_identity_after_a_reorder() {
     pump(&mut ui);
     let table = node(&ui, "game-scoreboard");
     assert_semantic_label(&ui.tree, table, SemanticsRole::Table, "Checkpoint");
-    let local = node(&ui, "local");
-    let wing = node(&ui, "wing");
-    let rival = node(&ui, "rival");
+    let player_node = |ui: &FretTester, id| node(ui, &NodeKey::Unsigned(id).encode());
+    let local = player_node(&ui, 1);
+    let wing = player_node(&ui, 2);
+    let rival = player_node(&ui, 3);
     let cells = ui.tree.children(local);
     assert_eq!(cells.len(), 4);
     for (&cell, label) in cells
@@ -527,7 +534,7 @@ fn scoreboard_keeps_aligned_cells_and_local_identity_after_a_reorder() {
     let previous_y = ui.tree.bounds(local).unwrap().y;
     set(&mut ui.store, "teams", teams("Checkpoint", true));
     pump(&mut ui);
-    assert_eq!(node(&ui, "local"), local);
+    assert_eq!(player_node(&ui, 1), local);
     assert!(ui.tree.bounds(local).unwrap().y > previous_y);
     assert_clean_layout(&ui, "reordered scoreboard");
 }
@@ -552,9 +559,9 @@ fn objective_status_and_damage_meters_publish_clamped_values() {
             .value
     };
     for (urgency, progress, status, value) in [
-        ("Normal", -1.0, "In progress", 0.0),
-        ("Urgent", 1.2, "Urgent", 100.0),
-        ("Complete", 0.0, "Complete", 100.0),
+        (0_u64, -1.0, "In progress", 0.0),
+        (1_u64, 1.2, "Urgent", 100.0),
+        (2_u64, 0.0, "Complete", 100.0),
     ] {
         set(&mut ui.store, "urgency", urgency);
         set(&mut ui.store, "progress", progress);
@@ -570,7 +577,7 @@ fn objective_status_and_damage_meters_publish_clamped_values() {
             value,
             "{urgency}"
         );
-        assert_clean_layout(&ui, urgency);
+        assert_clean_layout(&ui, status);
     }
     let mut ui = mount(blueprint, "Recap", (720., 400.), game_store("Impact"));
     pump(&mut ui);
@@ -589,27 +596,34 @@ fn curtain_fades_in_both_directions_and_snaps_with_reduced_motion() {
     set(&mut store, "covered", false);
     let mut ui = mount(fixture(GAME_FIXTURE), "Transition", (720., 400.), store);
     pump(&mut ui);
-    let curtain = node(&ui, "game-curtain");
-    let opacity = |ui: &FretTester| ui.tree.style(curtain).unwrap().opacity;
+    let opacity = |ui: &FretTester, curtain| ui.tree.style(curtain).unwrap().opacity;
+    let live_curtain = |ui: &FretTester| ui.tree.find_by_key(ui.root(), "game-curtain");
     let mut renderer = CpuGoldenRenderer::default();
     let mut sample = |ui: &FretTester| renderer.capture(ui).unwrap().image.pixel(2, 2).unwrap()[0];
-    assert_eq!(opacity(&ui), 0.0);
+    assert_eq!(live_curtain(&ui), None);
     let clear = sample(&ui);
     assert_eq!(clear, 255);
+    set(&mut ui.store, "covered", true);
+    pump(&mut ui);
+    let curtain = node(&ui, "game-curtain");
     let mut covered_pixel = 0;
     for (covered, end) in [(true, 1.0), (false, 0.0)] {
-        set(&mut ui.store, "covered", covered);
-        pump(&mut ui);
+        if !covered {
+            set(&mut ui.store, "covered", false);
+            pump(&mut ui);
+        }
         ui.pump(Duration::from_millis(90)).unwrap();
-        assert!((0.0..1.0).contains(&opacity(&ui)) && opacity(&ui) > 0.0);
+        assert!(opacity(&ui, curtain) > 0.0 && opacity(&ui, curtain) < 1.0);
         assert_eq!(ui.tree.eligibility(curtain).is_a11y_projected(), covered);
         let midpoint = sample(&ui);
         ui.pump(Duration::from_millis(90)).unwrap();
-        assert_eq!(opacity(&ui), end);
         assert!(!ui.tree.has_active_animations());
         if covered {
+            assert_eq!(opacity(&ui, curtain), end);
             covered_pixel = sample(&ui);
         } else {
+            assert_eq!(live_curtain(&ui), None);
+            assert!(ui.tree.kind(curtain).is_none());
             assert_eq!(sample(&ui), clear);
         }
         assert!(
@@ -620,13 +634,15 @@ fn curtain_fades_in_both_directions_and_snaps_with_reduced_motion() {
     ui.tree.set_reduced_motion(true);
     set(&mut ui.store, "covered", true);
     pump(&mut ui);
-    assert_eq!(opacity(&ui), 1.0);
+    let curtain = node(&ui, "game-curtain");
+    assert_eq!(opacity(&ui, curtain), 1.0);
     assert_eq!(sample(&ui), covered_pixel);
     assert!(!ui.tree.has_active_animations());
     assert_semantic_label(&ui.tree, curtain, SemanticsRole::Group, "Loading");
     assert!(ui.tree.is_available(node(&ui, "loading")));
     set(&mut ui.store, "covered", false);
     pump(&mut ui);
+    assert_eq!(live_curtain(&ui), None);
     assert!(!ui.tree.eligibility(curtain).is_painted());
     assert_eq!(sample(&ui), clear);
     assert!(!ui.tree.has_active_animations());
@@ -639,7 +655,7 @@ fn studio_and_game_resolve_independently_in_one_pie_tree() {
 
 import "@fret_ui/studio/components/status_bar.fret" as studio
 
-import { GameTokens } from "@fret_ui/game/tokens.fret"
+import { GameTokens, tv, hud_high_contrast } from "@fret_ui/game/index.fret"
 
 import "@fret_ui/game/index.fret" as hud
 
@@ -648,26 +664,36 @@ import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
 import { studio_light } from "@fret_ui/studio/themes/light.fret"
 
 import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
-import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
+extern dark_palette: Bool = "dark_palette"
+extern tv_viewport: Bool = "tv_viewport"
 
 export component PIE() {
     col(w: 100vw, h: 100vh) {
-        studio::StatusBar(label: "Scene ready", metric: "60 fps")
-        hud::ObjectiveBanner(title: "Secure relay", progress: 0.4)
-        frame(key: "game-token-sample", h: 8px, bg: $GameTokens.panel)
+        col() @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : (dark_palette ? studio_dark : studio_light)) {
+            studio::StatusBar(label: "Scene ready", metric: "60 fps")
+        }
+        col() @theme(apply: [tv_viewport ? tv : null, $env.prefers_high_contrast ? hud_high_contrast : null]) {
+            hud::ObjectiveBanner(title: "Secure relay", progress: 0.4)
+            frame(key: "game-token-sample", h: 8px, bg: $GameTokens.panel)
+        }
     }
 }
 "#,
     );
     let size = (960.0, 540.0);
-    let mut ui = mount(blueprint, "PIE", size, DataStore::new());
+    let mut store = DataStore::new();
+    set(&mut store, "dark_palette", true);
+    set(&mut store, "tv_viewport", false);
+    let mut ui = mount(blueprint, "PIE", size, store);
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(size.into()), 1.0, 1.0);
     environment.color_scheme = Some(ColorScheme::Dark);
     let root = ui.root();
     ui.store
         .set_surface_environment(&ui.tree, root, environment);
     pump(&mut ui);
-    let studio = ui.tree.parent(node(&ui, "indicator")).unwrap();
+    let status = text_node(&ui, "Scene ready");
+    let studio = ui.tree.parent(status).unwrap();
     let game = node(&ui, "game-objective");
     let swatch = node(&ui, "game-token-sample");
     let background = |ui: &FretTester, id| ui.tree.style(id).unwrap().background;
@@ -679,12 +705,13 @@ export component PIE() {
     let studio_bounds = ui.tree.bounds(studio).unwrap();
     let default_width = ui.tree.bounds(game).unwrap().width;
 
-    themes(&mut ui, &["hud::tv"]);
+    set(&mut ui.store, "tv_viewport", true);
     pump(&mut ui);
     assert_eq!(ui.tree.bounds(studio).unwrap(), studio_bounds);
     assert_eq!(ui.tree.bounds(game).unwrap().width, default_width * 1.5);
     assert_eq!(background(&ui, studio), studio_dark);
     environment.color_scheme = Some(ColorScheme::Light);
+    set(&mut ui.store, "dark_palette", false);
     ui.store
         .set_surface_environment(&ui.tree, root, environment);
     pump(&mut ui);
@@ -700,9 +727,10 @@ export component PIE() {
     assert_eq!(background(&ui, game), Color::BLACK);
     assert_eq!(background(&ui, swatch), Color::BLACK);
     assert_eq!(ui.tree.bounds(game).unwrap().width, default_width * 1.5);
-    assert_eq!(ui.tree.parent(node(&ui, "indicator")), Some(studio));
+    assert_eq!(text_node(&ui, "Scene ready"), status);
+    assert_eq!(ui.tree.parent(status), Some(studio));
     assert_eq!(node(&ui, "game-objective"), game);
-    assert_semantic_label(&ui.tree, studio, SemanticsRole::Status, "Scene ready");
+    assert_semantic_label(&ui.tree, status, SemanticsRole::Status, "Scene ready");
     assert_semantic_label(&ui.tree, game, SemanticsRole::Group, "Secure relay");
     assert_clean_layout(&ui, "single-tree PIE");
 }
@@ -713,11 +741,14 @@ fn transition_curtain_is_split_screen_contained_and_tv_safe_frame_applies_oversc
         br#"@fret(1)
 
 import "@fret_ui/game/index.fret" as game
+import { HudViewport } from "@fret_ui/game/index.fret"
+
+extern viewport: HudViewport = "viewport"
 
 export component SplitHud() {
     row(w: 960px, h: 540px) {
         row(key: "p1-pane", w: 480px, h: 540px) {
-            game::HudSafeFrame(band: .Title, label: "P1 Safe") {
+            game::HudSafeFrame(band: .Title, viewport: viewport, label: "P1 Safe") {
                 fill content {
                     col(gap: 8px) {
                         game::VitalBar(label: "HP", current: 0.7, ghost: 0.85, shield: 0.25)
@@ -733,7 +764,9 @@ export component SplitHud() {
 }
 "#,
     );
-    let mut ui = mount(blueprint, "SplitHud", (960.0, 540.0), DataStore::new());
+    let mut store = DataStore::new();
+    set(&mut store, "viewport", 0_u64);
+    let mut ui = mount(blueprint, "SplitHud", (960.0, 540.0), store);
     pump(&mut ui);
     let curtain = node(&ui, "game-curtain");
     let curtain_bounds = ui.tree.bounds(curtain).unwrap();
@@ -742,7 +775,7 @@ export component SplitHud() {
         "TransitionCurtain must stay within split-screen pane 480x540, got {curtain_bounds:?}"
     );
 
-    themes(&mut ui, &["game::tv"]);
+    set(&mut ui.store, "viewport", 2_u64);
     pump(&mut ui);
     let inner = node(&ui, "game-safe-inner");
     let inner_bounds = ui.tree.bounds(inner).unwrap();

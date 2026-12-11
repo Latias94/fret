@@ -1,7 +1,7 @@
 //! Activation gates and host-sampled combat state in the official skins.
 
 use fret_a11y::accesskit::{Action, AriaCurrent, Live, Role};
-use fret_core::{CursorIcon, NodeKind, layout::Direction, semantics::SemanticsRole};
+use fret_core::{CursorIcon, layout::Direction, semantics::SemanticsRole};
 use fret_render::BorderStyle;
 use fret_test::Finder;
 

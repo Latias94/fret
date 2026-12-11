@@ -51,6 +51,9 @@ fn picker_view(invalid: Option<&str>, preview: bool) -> UiValue {
             ("saturation".into(), 0.9375.into()),
             ("tone".into(), 1.0.into()),
             ("alpha".into(), 1.0.into()),
+            ("red".into(), 1.0.into()),
+            ("green".into(), 0.125.into()),
+            ("blue".into(), 0.0625.into()),
             ("ev".into(), 2.0.into()),
             ("ev_min".into(), (-8.0).into()),
             ("ev_max".into(), 8.0.into()),
@@ -76,15 +79,15 @@ fn picker_view(invalid: Option<&str>, preview: bool) -> UiValue {
 fn workbench_color_default_and_custom_triggers_respect_read_only() {
     for body in [
         r##"
-WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1,
+WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1u64,
     open <=> popup_open, hex <=> hex_value) {
-    on open(row) => emit color_show(row)
+    on open(row: key) => emit color_show(key)
 }
 "##,
         r##"
-WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1,
+WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1u64,
     open <=> popup_open, hex <=> hex_value) {
-    on open(row) => emit color_show(row)
+    on open(row: key) => emit color_show(key)
     fill trigger {
         text("Material tint", w: 150px, h: 32px, selectable: false)
     }
@@ -187,10 +190,22 @@ fn sdr_picker_exposes_hex_only_after_the_host_unlocks_its_color_session() {
         r#"
 import "@fret_ui/studio/components/color_picker_popover.fret"
 state opened: Bool = false
+state picker_view: ColorPickerView = { readout: "hex" }
 extern readonly locked: Bool
 extern hex_value: String
 "#,
-        r#"ColorPickerPopover(open <=> opened, hex <=> hex_value, read_only: locked, label: "Diffuse")"#,
+        r#"
+ColorPickerPopover(
+    open <=> opened,
+    hex <=> hex_value,
+    picker_view <=> picker_view,
+    read_only: locked,
+    label: "Diffuse",
+) {
+    on open => set opened = true
+    on dismiss => set opened = false
+}
+"#,
         &[("locked", false.into()), ("hex_value", "".into())],
     );
     let panel = keyed(&ui, "color-picker-panel");

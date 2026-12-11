@@ -1772,7 +1772,17 @@ impl Checker<'_> {
     ) -> Option<Expr> {
         let node = ast.syntax().clone();
         let raw_hint = hint;
-        let hint = hint.or_else(|| property_type(n));
+        let hint = if n == "clip_path" {
+            let point = self.checked.types.tuple([TY_LENGTH_ID, TY_LENGTH_ID]);
+            let point = self.type_result(point, site, &node)?;
+            let polygon = self.checked.types.list(point);
+            Some(nullable(self.type_result(polygon, site, &node)?))
+        } else if n == "view_box" {
+            let rect = self.checked.types.tuple([TY_NUMBER_ID; 4]);
+            Some(self.type_result(rect, site, &node)?)
+        } else {
+            hint.or_else(|| property_type(n))
+        };
         // Check the taint of the assembled value as well as its leaves. This
         // includes composite style sinks such as transform and background image.
         let value = match ast {
@@ -1789,6 +1799,11 @@ impl Checker<'_> {
         if restrict && !self.public(site, &node, &value, n, true) {
             return None;
         }
+        let value = if n == "box_shadow" && value.ty != TY_NULL_LITERAL {
+            self.box_shadow(site, &node, value)?
+        } else {
+            value
+        };
         if n == "font_family"
             && let Some(family) = text(&value)
         {
@@ -1838,7 +1853,8 @@ impl Checker<'_> {
         {
             let strict_dot_enum = matches!(n, "display" | "border_style");
             let allows_string = matches!(n, "nine_slice_x" | "nine_slice_y" | "visible_chars_mode");
-            let wrong_type = strict_dot_enum && value.ty != TY_U64_ID;
+            let wrong_type = strict_dot_enum && value.ty != TY_U64_ID
+                || n == "aria_current" && value.ty != TY_NULL_LITERAL && !matches!(base(value.ty), TY_BOOL_ID | TY_U64_ID);
             let invalid_origin = value.ty != TY_NULL_LITERAL
                 && analysis.origins(&value).flatten().any(|origin| {
                     if base(origin.ty) == TY_U64_ID {
@@ -1898,6 +1914,86 @@ impl Checker<'_> {
             }
         }
         Some(value)
+    }
+
+    fn box_shadow(&mut self, site: Site, node: &SyntaxNode, value: Expr) -> Option<Expr> {
+        const FIELDS: [(&str, Ty); 6] = [
+            ("blur", TY_LENGTH_ID),
+            ("color", TY_COLOR_ID),
+            ("inset", TY_BOOL_ID),
+            ("offset_x", TY_LENGTH_ID),
+            ("offset_y", TY_LENGTH_ID),
+            ("spread", TY_LENGTH_ID),
+        ];
+        let present = if optional(value.ty) {
+            unary(base(value.ty), OP_UNWRAP_OPT, 0, value.clone())
+        } else {
+            value.clone()
+        };
+        let members = self
+            .checked
+            .types
+            .get(present.ty)
+            .filter(|nominal| nominal.kind == NominalTypeKind::Struct)
+            .map(|nominal| nominal.members.clone());
+        let Some(members) = members else {
+            self.error(site, node, "E205", "box_shadow expects a shadow record or null");
+            return None;
+        };
+        if let Some((name, _)) = members.iter().find(|(name, _)| {
+            !FIELDS.iter().any(|(allowed, _)| name == allowed)
+        }) {
+            self.error(site, node, "E205", format!("unknown shadow field `{name}`"));
+            return None;
+        }
+        let mut fields = Vec::with_capacity(FIELDS.len());
+        for (name, expected) in FIELDS {
+            let field = if let Some((index, (_, ty))) = members
+                .iter()
+                .enumerate()
+                .find(|(_, (field, _))| field == name)
+            {
+                let index = u16::try_from(index).ok()?;
+                if let ExprKind::Composite { slots } = &present.kind {
+                    slots.iter().find(|(slot, _)| *slot == index)?.1.clone()
+                } else {
+                    Expr {
+                        ty: *ty,
+                        kind: ExprKind::Field {
+                            receiver: Box::new(present.clone()),
+                            index,
+                            optional: false,
+                        },
+                    }
+                }
+            } else {
+                match name {
+                    "color" => {
+                        self.error(site, node, "E205", "box_shadow requires a color");
+                        return None;
+                    }
+                    "inset" => constant(TY_BOOL_ID, 0),
+                    _ => constant(TY_LENGTH_ID, length_bits(LEN_TAG_PX, 0.0)),
+                }
+            };
+            fields.push(self.assign(site, node, field, expected)?);
+        }
+        let ty = self.checked.types.anonymous(
+            NominalTypeKind::Struct,
+            FIELDS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect(),
+        );
+        let ty = self.type_result(ty, site, node)?;
+        let shadow = self.slotted(site, node, ty, fields)?;
+        Some(if optional(value.ty) {
+            branch(
+                nullable(ty),
+                unary(TY_BOOL_ID, OP_IS_NULL, 0, value),
+                constant(TY_NULL_LITERAL, 0),
+                shadow,
+            )
+        } else {
+            shadow
+        })
     }
 
     fn call(
@@ -3064,23 +3160,29 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "offset_x" | "offset_y" | "spread" | "font_size" | "letter_spacing" | "extent"
         | "min" | "max" | "blur" | "border_width" | "backdrop_blur" | "margin" | "margin_x"
         | "margin_y" | "x" | "y" => TY_LENGTH_ID,
-        "color" | "border_color" | "tint" => TY_COLOR_ID,
+        "color" | "border_color" | "tint" | "fill" => TY_COLOR_ID,
+        "fallback_color" => nullable(TY_COLOR_ID),
         "font_weight" | "max_lines" | "iterations_count" | "grid_col" | "grid_row" | "col_span"
         | "row_span" | "max_length" => TY_INT_ID,
         "caret_blink_ms" | "visible_chars" => nullable(TY_INT_ID),
         "aspect_ratio" | "visible_ratio" | "radial_fill" | "backdrop_saturation" => {
             nullable(TY_NUMBER_ID)
         }
-        "opacity" | "scale" | "scale_x" | "scale_y" | "inset_scale" => TY_NUMBER_ID,
+        "opacity" | "scale" | "scale_x" | "scale_y" | "inset_scale" | "origin_x" | "origin_y" => {
+            TY_NUMBER_ID
+        }
         "ratio" => TY_RATIO_ID,
         "line_height" => TY_RATIO_SCALE_ID,
         "rotate" | "radial_start_angle" => TY_ANGLE_ID,
         "font_family" => TY_STRING_ID,
+        "path" => nullable(TY_STRING_ID),
         "lang" | "text_effect" | "color_matrix" | "filter" => nullable(TY_STRING_ID),
         "duration" | "delay" => TY_DURATION_ID,
         "src" => TY_ASSET_IMAGE_ID,
+        "fallback_texture" => nullable(TY_ASSET_IMAGE_ID),
         "truncate"
         | "wrap"
+        | "reverse"
         | "cross_stretch"
         | "selectable"
         | "remember"
@@ -3090,13 +3192,18 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "primary_enter_submit"
         | "clear_on_escape"
         | "omit_center"
-        | "radial_clockwise" => TY_BOOL_ID,
+        | "radial_clockwise"
+        | "mirror_rtl" => TY_BOOL_ID,
         "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "a11y_role"
         | "a11y_live" | "aria_live" | "cursor" | "border_style" | "nine_slice_x"
         | "nine_slice_y" => TY_U64_ID,
         "a11y_label" | "aria_label" | "a11y_description" | "aria_description"
-        | "a11y_keyshortcuts" | "aria_keyshortcuts" => nullable(TY_STRING_ID),
+        | "a11y_keyshortcuts" | "aria_keyshortcuts" | "aria_roledescription" => nullable(TY_STRING_ID),
         "aria_hidden" | "aria_invalid" | "a11y_invalid" | "aria_busy" => TY_BOOL_ID,
+        "aria_expanded" | "aria_required" => nullable(TY_BOOL_ID),
+        "aria_errormessage" | "aria_orientation" | "aria_sort" => nullable(TY_U64_ID),
+        "touch_action" | "safe_area" | "fill_rule" | "stroke_linecap" | "stroke_linejoin" => TY_U64_ID,
+        "stroke_width" => TY_LENGTH_ID,
         _ => return None,
     })
 }

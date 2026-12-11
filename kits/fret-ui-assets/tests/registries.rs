@@ -179,14 +179,14 @@ fn attach_outliner(ui: &mut FretTester) {
                 let UiValue::Object(fields) = value else {
                     panic!("expected an outliner row")
                 };
-                let key = fields["id"].as_str().unwrap();
-                let mut row = fret_base::TreeRow::new(key, fields["label"].as_str().unwrap());
-                row.parent = fields["parent"].as_str().map(Into::into);
-                row.expanded = key == "scene";
+                let key = fields["id"].as_u64().unwrap();
+                let mut row = fret_base::TreeRow::new_typed(key, fields["label"].as_str().unwrap());
+                row.parent = fields["parent"].as_u64().map(Into::into);
+                row.expanded = key == SCENE_KEY;
                 row
             })
             .collect();
-        base.set_tree_view_rows(tree, store, id, rows).unwrap();
+        base.set_tree_view_rows_by_key(tree, store, id, rows).unwrap();
     })
     .unwrap();
 }
@@ -467,6 +467,9 @@ fn set_list(store: &mut DataStore, name: &str, items: impl IntoIterator<Item = U
     let _ = store.set(path, UiValue::List(items.into_iter().collect()));
 }
 
+const SCENE_KEY: u64 = 1;
+const CAMERA_KEY: u64 = 2;
+
 fn gallery_data() -> DataStore {
     let mut store = DataStore::new();
     set_list(
@@ -621,36 +624,38 @@ fn gallery_data() -> DataStore {
         &mut store,
         "gallery.outliner",
         [
-            ("scene", "Scene root", None),
-            ("camera", "Camera Rig", Some("scene")),
-            ("key", "Key light", Some("scene")),
-            ("stage", "Stage", Some("scene")),
+            (SCENE_KEY, "Scene root", None),
+            (CAMERA_KEY, "Camera Rig", Some(SCENE_KEY)),
+            (3, "Key light", Some(SCENE_KEY)),
+            (4, "Stage", Some(SCENE_KEY)),
         ]
         .map(|(id, label, parent)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("label", text(label)),
-                ("parent", parent.map_or(UiValue::Null, text)),
+                ("parent", parent.map_or(UiValue::Null, UiValue::from)),
             ])
         }),
     );
-    set_list(&mut store, "gallery.outliner_selection", [text("camera")]);
-    set_list(&mut store, "gallery.outliner_expanded", [text("scene")]);
+    set_list(&mut store, "gallery.outliner_selection", [CAMERA_KEY.into()]);
+    set_list(&mut store, "gallery.outliner_expanded", [SCENE_KEY.into()]);
     set_list(
         &mut store,
         "gallery.log",
         [
-            ("one", "09:41:02", "info", "Info", "Scene loaded"),
-            ("two", "09:41:03", "warning", "Warn", "Texture pack offline"),
-            ("three", "09:41:04", "info", "Info", "Using local preview"),
+            (1u64, "09:41:02", 0u64, "Info", "Scene loaded"),
+            (2u64, "09:41:03", 1u64, "Warn", "Texture pack offline"),
+            (3u64, "09:41:04", 0u64, "Info", "Using local preview"),
         ]
         .map(|(id, time, level, level_label, message)| {
             record([
-                ("id", text(id)),
+                ("id", id.into()),
                 ("time", text(time)),
-                ("level", text(level)),
+                ("level", level.into()),
                 ("level_label", text(level_label)),
                 ("message", text(message)),
+                ("repeats", 1_i64.into()),
+                ("detail", text("")),
             ])
         }),
     );
@@ -2241,7 +2246,7 @@ export component Fixture() {
 #[test]
 fn official_command_palette_executes_against_the_outliner_before_it_opened() {
     use fret_core::{
-        ChangeSource, CommandContext, CommandDescriptor, KeyChord, NodeKind, SeatId,
+        ChangeSource, CommandContext, CommandDescriptor, KeyChord, SeatId,
         semantics::SemanticsFlags,
     };
 
@@ -2300,7 +2305,7 @@ export component Fixture() {
     );
     ui.pump(Duration::ZERO).unwrap();
     let root = ui.root();
-    let row = outliner(&ui).row_node("camera").unwrap();
+    let row = outliner(&ui).row_node_by_key(&CAMERA_KEY.into()).unwrap();
     let clear = keyed(&ui, "clear");
     let panel = ui.tree.find_by_key(root, "command_palette_panel").unwrap();
     ui.tree.set_command_entity(row, Some(text("camera")));
@@ -3005,8 +3010,8 @@ export component Fixture() {
     );
     let mut tester = mount_gallery(pack.load("indentation.fret"), STUDIO_SIZE, false);
     let indent = |tester: &FretTester| {
-        let [root, child] = ["scene", "camera"].map(|key| {
-            let row = outliner(tester).row_node(key).unwrap();
+        let [root, child] = [SCENE_KEY, CAMERA_KEY].map(|key| {
+            let row = outliner(tester).row_node_by_key(&key.into()).unwrap();
             let label = tester.tree.find_by_key(row, "label").unwrap();
             tester.tree.visual_bounds(label).unwrap().x
         });
@@ -3037,7 +3042,7 @@ fn studio_outliner_applies_hover_styles_to_resident_rows() {
         false,
     );
     let [normal, selected] =
-        ["scene", "camera"].map(|key| outliner(&tester).row_node(key).unwrap());
+        [SCENE_KEY, CAMERA_KEY].map(|key| outliner(&tester).row_node_by_key(&key.into()).unwrap());
     let motion = |tester: &mut FretTester, point| {
         tester.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, point));
         let outline = tester.base.control(keyed(tester, "outline")).unwrap();
@@ -3097,7 +3102,7 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     let selection = store.path("gallery.outliner_selection");
     let mut ui = mount_studio_component(
         r#"TreeOutliner(selection <=> outliner_selection) {
-    on rename(value) => emit scene_rename(value)
+    on rename(key: key, label: label) => emit scene_rename(key: key, label: label)
 }"#,
         store,
     );
@@ -3105,7 +3110,7 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     ui.pump(Duration::ZERO).unwrap();
 
     let outline = keyed(&ui, "outline");
-    let row = outliner(&ui).row_node("camera").unwrap();
+    let row = outliner(&ui).row_node_by_key(&CAMERA_KEY.into()).unwrap();
     let label = ui.tree.find_by_key(row, "label").unwrap();
     let editor = ui.tree.find_by_key(row, "rename").unwrap();
     let row_bounds = ui.tree.bounds(row).unwrap();
@@ -3139,7 +3144,7 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     assert_trigger(&ui, &actions, editor, "scene.rename");
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(UiValue::Object(fields)), .. }]
-        if fields["key"].as_str() == Some("camera") && fields["label"].as_str() == Some("Main camera"))
+        if fields["key"].as_u64() == Some(CAMERA_KEY) && fields["label"].as_str() == Some("Main camera"))
     );
     assert_eq!(ui.tree.focused(), Some(outline));
     assert!(
@@ -3151,7 +3156,7 @@ fn studio_tree_outliner_renames_the_active_row_inline_with_f2() {
     assert_eq!(ui.tree.bounds(label), Some(label_bounds));
     assert_eq!(
         ui.store.get(selection).unwrap().as_list().unwrap(),
-        &[text("camera")]
+        &[CAMERA_KEY.into()]
     );
 }
 
@@ -3164,7 +3169,7 @@ fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
             @fret(1)
 
             import "@fret_ui/studio"
-                        import {{ Icons }} from "@fret_ui/icons"
+            import {{ Icons }} from "@fret_ui/icons"
             action camera_reset() = "camera.reset"
             action camera_snap(String) = "camera.snap"
             action asset_folder(RowKey) = "asset.folder"
@@ -3172,12 +3177,12 @@ fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
             action close_menu() = "menu.close"
             action menu_choose(RowKey) = "menu.choose"
             action studio_command(RowKey) = "studio.command"
-            action scene_rename(TreeRenameRequest) = "scene.rename"
+            action scene_rename(key: RowKey, label: String) = "scene.rename"
             action position_reset(String) = "position.reset"
             action position_keyframe(String) = "position.keyframe"
             action position_copy(String) = "position.copy"
-            extern readonly host_menus: List<MenuItem> = "menus"
-            extern readonly commands: List<MenuOption>
+            extern readonly command_id: RowKey
+            extern readonly command_label: String
             extern readonly path: List<BreadcrumbItem>
             extern readonly log: List<LogEntry> = "gallery.log"
             extern readonly entry: LogEntry?
@@ -3186,11 +3191,10 @@ fn mount_studio_component(body: &str, store: DataStore) -> FretTester {
             extern split_ratio: Number
             extern inspector_expanded: Bool = "inspector.expanded"
             extern outliner_selection: List<RowKey>? = "gallery.outliner_selection"
-            extern picker_open: Bool? = "picker_open"
-            extern asset_query: String? = "asset_query"
+            extern picker_open: Bool
+            extern asset_query: String
             extern results_empty: Bool = "results_empty"
-            extern context_open: Bool? = "menu_open"
-            extern context_point: Vec2? = "menu_point"
+            extern context_open: Bool = "menu_open"
             extern position: Vec3
             extern position_x: Number = "position.x"
 
@@ -3328,7 +3332,7 @@ export component Fixture() {
 
 #[test]
 fn pagination_jumps_to_a_page_and_clamps_after_the_page_count_changes() {
-    use fret_core::{NodeKind, semantics::AriaCurrent};
+    use fret_core::semantics::AriaCurrent;
 
     let mut store = DataStore::new();
     let count = store.path("count");
@@ -3553,7 +3557,6 @@ export component Fixture() {{
 
 #[test]
 fn number_field_formats_precision_and_commits_a_cleared_nullable_value() {
-    use fret_core::NodeKind;
 
     let mut ui = mount_registry_fixture(
         "app",
@@ -4272,10 +4275,11 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
 fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let mut tester = mount_studio_component(
         r#"
-        LogConsole &authored(rows: log, can_clear: false, view_height: 72px)
-        LogConsole &external(can_clear: false) {
-            fill body(search, info, warning, error, success) {
-                text &projection(f"{search}|{info}|{warning}|{error}|{success}", key: "projection")
+        LogConsole &authored(rows: log, can_clear: false, view_height: 72px,
+            severity_counts: { info: { raw: 2 }, warning: { raw: 1 } })
+        LogConsole &external(can_clear: false, view_height: 50px) {
+            fill rows(query: search, info: info, warning: warning, error: error, success: success, collapse: _) {
+                text(f"{search}|{info}|{warning}|{error}|{success}", key: "projection")
             }
         }
         "#,
@@ -4331,7 +4335,10 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     });
     tester.pump(Duration::ZERO).unwrap();
     let projection = keyed(&tester, "projection");
-    assert_eq!(tester.tree.parent(projection), Some(external));
+    let viewport = package_fixtures::parts(&tester, "viewport")
+        .find(|&node| tester.tree.parent(node) == Some(external))
+        .unwrap();
+    assert_eq!(tester.tree.find_by_key(viewport, "projection"), Some(projection));
     assert!(
         matches!(tester.tree.text_content(projection), Some(fret_core::text::TextContent::Plain(value)) if value == "Active|true|false|true|true")
     );
@@ -4354,9 +4361,22 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
         semantics::SemanticsFlags,
     };
 
+    let mut store = DataStore::new();
+    let command = store.action_interner_mut().intern("scene.rename");
+    let command_id = UiValue::U64(u64::from(command.0));
+    let open = store.path("menu_open");
+    assert!(store.set(open, false.into()));
+    let id = store.path("command_id");
+    assert!(store.set(id, command_id.clone()));
+    let label = store.path("command_label");
+    assert!(store.set(label, text("Rename")));
     let mut tester = mount_studio_component(
         r#"
-ContextMenu(open: context_open, point: context_point, items: commands) {
+ContextMenu(key: "context", open <=> context_open, items: [
+    { id: command_id, label: command_label, icon: $Icons.edit, shortcut: "F2" },
+    { id: command_id + 1u64, separator: true },
+    { id: command_id + 2u64, label: "Lock", kind: .Checkbox, checked: true, disabled: true },
+]) {
     on open => emit open_menu()
     on dismiss => emit close_menu()
     on select(id) => emit menu_choose(id)
@@ -4365,9 +4385,8 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
     }
 }
 "#,
-        DataStore::new(),
+        store,
     );
-    let command = tester.store.action_interner_mut().intern("scene.rename");
     tester
         .tree
         .commands_mut()
@@ -4376,6 +4395,8 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
     let root = tester.root();
     tester.tree.set_command_entity(source, Some(text("camera")));
     assert!(tester.tree.set_focus_in(root, source));
+    let bounds = tester.tree.visual_bounds(source).unwrap();
+    let point = [bounds.x, bounds.y + bounds.height];
     let modifiers = Modifiers {
         shift: true,
         ..Default::default()
@@ -4388,66 +4409,26 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
             })
             .consumed
     );
-    let opening = tester.take_output();
-    let [
-        UiAction::Trigger {
-            source: anchor,
-            point: Some(point),
-            command_context: Some(context),
-            ..
-        },
-    ] = opening.actions.as_slice()
-    else {
-        panic!("expected context invocation, got {:?}", opening.actions);
-    };
-    assert_eq!(context.entity(), Some(&text("camera")));
-    assert_eq!(tester.tree.context_menu_point(root, *anchor), Some(*point));
-    let panel = tester.tree.find_by_key(root, "context_panel").unwrap();
-    assert!(
-        tester
-            .tree
-            .set_next_layer_command_context(panel, Arc::clone(context))
+    assert!(tester.tree.surface_layers(root).next().is_none());
+    let control_node = keyed(&tester, "context");
+    let control = tester.base.control(control_node).unwrap();
+    let state = tester.base.state(control).unwrap();
+    let panel = state.part(fret_base::PartId("content")).unwrap();
+    accept_write(
+        &mut tester,
+        control_node,
+        open,
+        true,
+        ExpectedWrite::Base(false.into()),
+        (ChangeSource::Keyboard, ChangeReason::Programmatic),
     );
-    let command_id = UiValue::I64(i64::from(command.0));
-    set_list(
-        &mut tester.store,
-        "commands",
-        [
-            record([
-                ("id", command_id.clone()),
-                (
-                    "label",
-                    text(&tester.tree.commands().get(command).unwrap().label),
-                ),
-                ("icon", text("M4 12h16")),
-                ("shortcut", text("F2")),
-            ]),
-            record([("id", text("divider")), ("separator", true.into())]),
-            record([
-                ("id", text("lock")),
-                ("label", text("Lock")),
-                ("kind", text("Checkbox")),
-                ("checked", true.into()),
-                ("disabled", true.into()),
-            ]),
-        ],
-    );
-    let point_path = tester.store.path("menu_point");
-    assert!(tester.store.set(point_path, UiValue::Vec2(*point)));
-    let open = tester.store.path("menu_open");
-    assert!(tester.store.set(open, true.into()));
-    tester.pump(Duration::ZERO).unwrap();
     let layer = tester.tree.surface_layers(root).next().unwrap();
-    assert_eq!(layer.placement_target, Some(PlacementTarget::Point(*point)));
+    assert_eq!(layer.placement_target, Some(PlacementTarget::Point(point)));
     assert_eq!(layer.root, panel);
-    assert_eq!(
-        tester
-            .tree
-            .semantic_node(keyed(&tester, "separator"))
-            .unwrap()
-            .role,
-        SemanticsRole::Separator
-    );
+    let context = tester.tree.layer_command_context(panel, SeatId::PRIMARY).unwrap();
+    assert_eq!(context.entity(), Some(&text("camera")));
+    assert_eq!(context.focus(), Some(source));
+    assert_eq!(Finder::Role(SemanticsRole::Separator).find(&tester.snapshot()).len(), 1);
     let [check] = Finder::Role(SemanticsRole::MenuItemCheckBox)
         .find(&tester.snapshot())
         .try_into()
@@ -4462,13 +4443,20 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
             .semantic_flags(check)
             .contains(SemanticsFlags::DISABLED | SemanticsFlags::CHECKED)
     );
-    assert!(matches!(
-        tester.tree.kind(keyed(&tester, "icon")),
-        Some(fret_core::NodeKind::Icon(_))
-    ));
+    let [rename_item] = Finder::Role(SemanticsRole::MenuItem)
+        .and(Finder::Label("Rename"))
+        .find(&tester.snapshot())
+        .try_into()
+        .unwrap();
+    assert!(tester.mounted().unwrap().live_nodes().any(|node| {
+        std::iter::successors(Some(node), |&node| tester.tree.parent(node))
+            .any(|node| node == rename_item)
+            && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Icon(_)))
+    }));
     assert!(
-        matches!(tester.tree.text_content(keyed(&tester, "shortcut")), Some(fret_core::text::TextContent::Plain(shortcut)) if shortcut == "F2")
+        matches!(tester.tree.text_content(package_fixtures::part(&tester, "shortcut")), Some(fret_core::text::TextContent::Plain(shortcut)) if shortcut == "F2")
     );
+    let _ = tester.take_output();
     key(&mut tester, KeyCode::Enter);
     let chosen = tester.take_output();
     let opening = chosen
@@ -4514,45 +4502,19 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
 
 #[test]
 fn studio_menu_bar_switches_to_the_hovered_menu() {
-    let mut store = DataStore::new();
-    let menu = |id, label, items: Vec<UiValue>| {
-        record([
-            ("id", text(id)),
-            ("label", text(label)),
-            ("items", UiValue::List(items.into())),
-        ])
-    };
-    set_list(
-        &mut store,
-        "menus",
-        [
-            menu(
-                "file",
-                "File",
-                vec![record([("id", text("new")), ("label", text("New"))])],
-            ),
-            menu(
-                "edit",
-                "Edit",
-                vec![
-                    record([("id", text("copy")), ("label", text("Copy"))]),
-                    record([
-                        ("id", text("snap")),
-                        ("label", text("Snap")),
-                        ("kind", text("Checkbox")),
-                        ("default_checked", false.into()),
-                    ]),
-                ],
-            ),
-        ],
-    );
     let mut tester = mount_studio_component(
-        r#"MenuBar(menus: host_menus) {
+        r#"MenuBar(menus: [
+    { id: 1u64, label: "File", items: [{ id: 3u64, label: "New" }] },
+    { id: 2u64, label: "Edit", items: [
+        { id: 4u64, label: "Copy" },
+        { id: 5u64, label: "Snap", kind: .Checkbox, default_checked: false },
+    ] },
+]) {
     on select(id) => emit studio_command(id)
 }"#,
-        store,
+        DataStore::new(),
     );
-    let trigger = |label| Finder::Key("menu_trigger").and(Finder::Label(label));
+    let trigger = |label| Finder::Role(SemanticsRole::MenuItem).and(Finder::Label(label));
     tester.click(&trigger("File"), true).unwrap();
     tester.pump(Duration::ZERO).unwrap();
     assert!(!Finder::Label("New").find(&tester.snapshot()).is_empty());
@@ -4583,7 +4545,7 @@ fn studio_menu_bar_switches_to_the_hovered_menu() {
     assert!(output.actions.iter().any(|action| matches!(action,
         UiAction::Trigger { source, action, payload: Some(payload), .. }
             if *source == snap && tester.store.action_interner().resolve(*action) == Some("studio.command")
-                && payload.as_str() == Some("snap")
+                && payload.as_u64() == Some(5)
     )), "expected the Snap command ID, got {:?}", output.actions);
 }
 
@@ -4975,11 +4937,11 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
 
     let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret_ui/studio/", false);
     let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
-    let row = outliner(&tester).row_node("camera").unwrap();
+    let row = outliner(&tester).row_node_by_key(&CAMERA_KEY.into()).unwrap();
     let label = tester.tree.find_by_key(row, "label").unwrap();
     for theme in ["light", "dark", "high-contrast", "light"] {
         set_gallery_palette(&mut tester, theme);
-        assert_eq!(outliner(&tester).row_node("camera"), Some(row));
+        assert_eq!(outliner(&tester).row_node_by_key(&CAMERA_KEY.into()), Some(row));
         assert_eq!(tester.tree.find_by_key(row, "label"), Some(label));
         assert_eq!(
             tester.tree.style(row).unwrap().background,

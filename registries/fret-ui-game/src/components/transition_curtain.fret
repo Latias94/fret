@@ -17,6 +17,7 @@ export component TransitionCurtain(
         as export part root: Skin<Paint, Typography, Motion> {
         if covered {
             col &cover(
+                key: "game-curtain",
                 skin: HudTypography,
                 size: .fill,
                 pad: $GameTokens.space_lg * $GameViewportTokens.scale,
@@ -51,6 +52,7 @@ export component TransitionCurtain(
                 slot loading {
                     text(
                         loading_text ?? label,
+                        key: "game-curtain-loading",
                         font_size: $GameTokens.title_size * $GameViewportTokens.scale,
                         font_weight: 600,
                         text_align: .center,

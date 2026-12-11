@@ -31,6 +31,7 @@ export component ConfirmDialog(
     event confirm()
     event open_change()
     col &host(
+        key: "confirm_dialog",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -57,6 +58,7 @@ export component ConfirmDialog(
             }
         }
         col(
+            key: "dialog_panel",
             w: clamp(0dp, 416dp, 100vw),
             skin: [OverlaySurfaceSkin, ModalMotionSkin],
             pad: $AppTokens.space.xl,
@@ -65,11 +67,11 @@ export component ConfirmDialog(
             described_by: &confirm_description,
         ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
             on dismiss => emit self::cancel()
-            text &confirm_title(title, skin: OverlayTitleSkin, selectable: false)
+            text &confirm_title(title, key: "dialog_title", skin: OverlayTitleSkin, selectable: false)
             scroll_view(w: 100%, h: clamp(0dp, .fit, 400dp), axis: .y, overscroll: .contain)
                 as export part body: Skin<Paint> {
                 if description != "" && description != title {
-                    text &confirm_description(description, skin: OverlayDescriptionSkin, selectable: true)
+                    text &confirm_description(description, key: "dialog_description", skin: OverlayDescriptionSkin, selectable: true)
                 }
                 if impact != "" {
                     frame(
@@ -94,6 +96,7 @@ export component ConfirmDialog(
                 as export part footer: Skin<Paint> {
                 slot footer {
                     row(
+                        key: "confirm_dialog_cancel",
                         skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
                         a11y_label: cancel_label,
                     ) as export part safe_action: Skin<Paint, Typography> {

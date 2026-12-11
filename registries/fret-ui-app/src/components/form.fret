@@ -13,6 +13,7 @@ export component Form(
 ) wraps headless::Form {
     event submit()
     col(
+        key: "form",
         w: 100%,
         gap: $AppTokens.space.md,
         ...root,

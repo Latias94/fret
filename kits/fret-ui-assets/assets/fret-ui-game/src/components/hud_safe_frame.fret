@@ -39,6 +39,7 @@ export component HudSafeFrame(
         let inset = band == .Title ? $GameViewportTokens.title_inset : $GameViewportTokens.action_inset
         let safe_size = pct(100.0 - 200.0 * inset)
         stack &safe_inner(
+            key: "game-safe-inner",
             size: safe_size,
             anchor: .center,
             hit: .passthrough,

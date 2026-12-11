@@ -16,12 +16,13 @@ export component PauseMenuShell(
     host_height: Size = .fill,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
-    stack &pause_host(w: host_width, h: host_height, hit: .passthrough, ...root)
+    stack &pause_host(key: "game-pause-host", w: host_width, h: host_height, hit: .passthrough, ...root)
         @portal_host(space: .local, clip: .panel, modal: .local)
         as export part root: Skin<Paint> {
         slot content {}
         if open {
             col &pause(
+                key: "game-pause",
                 size: .fill,
                 pad: $GameTokens.space_lg * $GameViewportTokens.scale,
                 align_x: .center,
@@ -40,6 +41,7 @@ export component PauseMenuShell(
                 @animation(frames: hud_fade_out, track: "departure", duration: 120ms, phase: .exit)
                 as export part scrim: Skin<Paint, Motion> {
                 scroll_view &panel(
+                    key: "game-pause-panel",
                     skin: [HudPanelSkin, HudFocusSkin],
                     axis: .y,
                     w: clamp(0dp, 100%, $GameTokens.menu_width * $GameViewportTokens.scale),

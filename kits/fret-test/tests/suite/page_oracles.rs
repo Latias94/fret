@@ -212,10 +212,10 @@ export component Main() {
 const EDGE_CASES: &str = r##"@fret(1)
 
 skin MotionSkin {
-    box_shadow: "0 2px 3px #0007"
+    box_shadow: { offset_y: 2px, blur: 3px, color: #0007 }
     backdrop_blur: 1px
     @transition(prop: .box_shadow, duration: 120ms, curve: .linear)
-    when .hover { box_shadow: "0 6px 10px #000a"; backdrop_blur: 4px }
+    when .hover { box_shadow: { offset_y: 6px, blur: 10px, color: #000a }; backdrop_blur: 4px }
 }
 
 export component Main() {

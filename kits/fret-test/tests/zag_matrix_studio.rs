@@ -34,12 +34,12 @@ const FRAME: Duration = Duration::from_millis(16);
 fn mount(imports: &str, body: &str, values: &[(&str, UiValue)]) -> FretTester {
     let source = format!(
         r#"@fret(1)
-import {{ studio_dark }} from "@fret_ui/studio/themes/dark.fret"
+import {{ StudioTokens }} from "@fret_ui/studio/themes/dark.fret"
 import {{ studio_high_contrast }} from "@fret_ui/studio/themes/high_contrast.fret"
 {imports}
 export component Main() {{
     col(w: 100vw, h: 100vh, pad: 12px, gap: 10px)
-        @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : studio_dark) {{
+        @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : StudioTokens) {{
         {body}
     }}
 }}

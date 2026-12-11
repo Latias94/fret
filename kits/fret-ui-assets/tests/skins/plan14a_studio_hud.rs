@@ -1557,7 +1557,7 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
 FileDropzone(show_browse: true) {
     on browse => emit browse()
 }
-Stepper(steps: items, current: current) {
+Stepper(steps: items, current: current, key: "stepper") {
     on request_step(id) => emit request_step(id)
 }
 Carousel(slides: slides, page <=> page)
@@ -1581,8 +1581,8 @@ frame &stepper(key: "stepper", role: .navigation, a11y_label: "Steps") {
             h: 28px,
             disabled: step.disabled == true,
             selected: step.id == current,
-            aria_current: step.id == current ? "step" : "false",
-            described_by: step.completed == true ? "#done" : null,
+            aria_current: step.id == current ? .step : null,
+            aria_describedby: &done,
         ) {
             on click => emit request_step(step.id)
             text(step.label)
@@ -1599,7 +1599,7 @@ col(role: .group, a11y_label: "Carousel") {
                 text(slide.label)
             }
             }        }
-    text &pagination_page(f"{page} / 3", key: "pagination_page", role: .status, aria_live: "polite")
+    text &pagination_page(f"{page} / 3", key: "pagination_page", role: .status, aria_live: .polite)
     button &pagination_previous(a11y_label: "Previous slide", disabled: page == 1, h: 28px) {
         on click => {
                 set page = page - 1
@@ -1613,24 +1613,24 @@ col(role: .group, a11y_label: "Carousel") {
 }
 "##;
     for (imports, body) in [(APP_IMPORTS, official), ("", minimal)] {
-        let items = rows([
+        let steps = [
+            (1u64, "First", false, true),
+            (2u64, "Second", false, false),
+            (3u64, "Blocked", true, false),
+        ];
+        let items = rows(steps.map(|(id, label, disabled, completed)| {
             record(&[
-                ("id", "first".into()),
-                ("label", "First".into()),
-                ("completed", true.into()),
-            ]),
-            item("second", "Second"),
-            record(&[
-                ("id", "blocked".into()),
-                ("label", "Blocked".into()),
-                ("disabled", true.into()),
-            ]),
-        ]);
+                ("id", id.into()),
+                ("label", label.into()),
+                ("disabled", disabled.into()),
+                ("completed", completed.into()),
+            ])
+        }));
         let mut ui = mount(
             &format!(
                 r#"
             {imports}
-            extern current: String = "current"
+            extern current: RowKey
             "#
             ),
             body,
@@ -1638,24 +1638,24 @@ col(role: .group, a11y_label: "Carousel") {
                 ("items", items),
                 (
                     "slides",
-                    rows([
-                        item("first", "First"),
-                        item("second", "Second"),
-                        item("blocked", "Blocked"),
-                    ]),
+                    rows(steps.map(|(id, label, _, _)| record(&[("id", id.into()), ("label", label.into())]))),
                 ),
-                ("current", "first".into()),
+                ("current", 1u64.into()),
             ]),
             (440.0, 520.0),
         );
-        let zone = node(&ui, "file_dropzone");
+        let zone = if imports == APP_IMPORTS {
+            part(&ui, "target")
+        } else {
+            node(&ui, "file_dropzone")
+        };
         let browse = labelled(&ui, "Browse files");
         let step = labelled(&ui, "Second");
         let blocked = labelled(&ui, "Blocked");
         let next = labelled(&ui, "Next slide");
         let previous = labelled(&ui, "Previous slide");
         let mut a11y = A11y::new(&ui);
-        let first_step = ui.tree.children(node(&ui, "stepper"))[0];
+        let first_step = labelled(&ui, "First");
         assert_eq!(
             a11y.node(first_step).data().aria_current(),
             Some(accesskit::AriaCurrent::Step)
@@ -1700,7 +1700,7 @@ col(role: .group, a11y_label: "Carousel") {
         click(&mut ui, step);
         assert_eq!(
             triggers(&mut ui),
-            [("step".into(), Some("second".into()), SeatId::PRIMARY)]
+            [("step".into(), Some(2u64.into()), SeatId::PRIMARY)]
         );
         assert!(
             ui.tree
@@ -1709,7 +1709,7 @@ col(role: .group, a11y_label: "Carousel") {
         );
         assert!(!ui.tree.pseudo_state(step).contains(PseudoState::SELECTED));
         let current = ui.store.path("current");
-        assert!(ui.store.set(current, "second".into()));
+        assert!(ui.store.set(current, 2u64.into()));
         pump(&mut ui);
         assert!(ui.tree.pseudo_state(step).contains(PseudoState::SELECTED));
         assert!(
@@ -1733,7 +1733,11 @@ col(role: .group, a11y_label: "Carousel") {
         a11y.update(&ui);
         assert!(a11y.node(next).is_disabled());
         assert!(!a11y.node(previous).is_disabled());
-        let status = node(&ui, "pagination_page");
+        let status = if imports == APP_IMPORTS {
+            part(&ui, "status")
+        } else {
+            node(&ui, "pagination_page")
+        };
         assert_eq!(a11y.node(status).role(), accesskit::Role::Status);
         assert_eq!(
             a11y.node(status).data().live(),
@@ -2317,7 +2321,7 @@ export component MinimalInspector() {
                                     h: 32px,
                                     a11y_label: row.label,
                                     disabled: row.read_only ?? false,
-                                    described_by: "#reason",
+                                    aria_describedby: &reason,
                                 ) as part trigger {
                                     text(row.value ?? "Mixed", key: "select_placeholder")
                                 }

@@ -21,10 +21,11 @@ export component TextArea(
     event submit()
     Field(label: label, description: description, error: error, disabled: disabled, ...root) {
         fill(field_invalid) {
-            frame(w: 100%, h: height * 1px, skin: FieldSkin, overflow: .clip)
+            frame(key: "text_area_frame", w: 100%, h: height * 1px, skin: FieldSkin, overflow: .clip)
                 as export part frame: Skin<Paint> {
                 if commit == "blur" {
                     text_area(
+                        key: "text_area",
                         w: 100%,
                         h: 100%,
                         skin: FocusSkin,
@@ -41,6 +42,7 @@ export component TextArea(
                     }
                 } else if commit == "enter" {
                     text_area(
+                        key: "text_area",
                         w: 100%,
                         h: 100%,
                         skin: FocusSkin,
@@ -57,6 +59,7 @@ export component TextArea(
                     }
                 } else {
                     text_area(
+                        key: "text_area",
                         w: 100%,
                         h: 100%,
                         skin: FocusSkin,

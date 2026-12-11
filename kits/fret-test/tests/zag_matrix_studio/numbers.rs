@@ -496,10 +496,10 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
         VectorCase {
             body: r#"
 PropertyRow(label: "Vector") {
-    fill control {
+    fill control(_, _, _, _) {
         row() {
             ScrubNumber(
-                target <=> position.x,
+                value <=> position.x,
                 label: "X",
                 accessible_name: "Vector X",
                 proportional: true,
@@ -507,7 +507,7 @@ PropertyRow(label: "Vector") {
                 drag_speed: 0.125,
             )
             ScrubNumber(
-                target <=> position.y,
+                value <=> position.y,
                 label: "Y",
                 accessible_name: "Vector Y",
                 proportional: true,
@@ -515,7 +515,7 @@ PropertyRow(label: "Vector") {
                 read_only: true,
             )
             ScrubNumber(
-                target <=> position.z,
+                value <=> position.z,
                 label: "Z",
                 accessible_name: "Vector Z",
                 proportional: true,
@@ -523,7 +523,7 @@ PropertyRow(label: "Vector") {
                 disabled: true,
             )
             ScrubNumber(
-                target <=> position.w,
+                value <=> position.w,
                 label: "W",
                 accessible_name: "Vector W",
                 proportional: true,

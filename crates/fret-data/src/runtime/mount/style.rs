@@ -6,7 +6,7 @@ use fret_core::{
     layout::{
         ContainerTopology, Direction, DisplayMode, EdgeInsets, LayoutDirection, Length, Overflow,
     },
-    semantics::{SemanticsFlags, SemanticsNumeric, SemanticsRole},
+    semantics::{AriaCurrent, Orientation, SemanticsFlags, SemanticsNumeric, SemanticsRole, SortDirection},
     text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
 };
 use fret_loader::{
@@ -893,6 +893,8 @@ impl MountedBundle {
             truncate: projection.truncate,
             text_reveal: projection.text_reveal,
             sprite: projection.sprite,
+            inline_icon: projection.inline_icon,
+            texture_fallback: projection.texture_fallback,
             bg_image: projection.bg_image,
             color_matrix: projection.color_matrix,
             backdrop_saturation: projection.backdrop_saturation,
@@ -921,6 +923,8 @@ impl MountedBundle {
             truncate,
             text_reveal,
             sprite,
+            inline_icon,
+            texture_fallback,
             bg_image,
             color_matrix,
             backdrop_saturation,
@@ -979,6 +983,8 @@ impl MountedBundle {
                 .expect("admitted presentation node");
             node.media_mask = MediaProjection {
                 sprite,
+                inline_icon,
+                texture_fallback,
                 bg_image,
                 color_matrix,
                 backdrop_saturation,
@@ -1891,6 +1897,18 @@ fn charge(target: &mut ModFrameUsage, sample: ModFrameUsage) {
     target.blur_radius_dp = target.blur_radius_dp.max(sample.blur_radius_dp);
 }
 
+fn resolved_image(
+    bundle: &FretBundle,
+    input: &Inputs<'_>,
+    value: vm::ValueRef<'_>,
+) -> Option<fret_render::TextureId> {
+    let asset = bundle.asset(value.as_asset()?)?;
+    (asset.kind == 2)
+        .then(|| input.mount.textures.get(&asset.digest).copied())
+        .flatten()
+        .filter(|texture| texture.0 != 0)
+}
+
 struct Projection<'a> {
     style: NodeStyle,
     computed: ComputedLengths,
@@ -1909,6 +1927,8 @@ struct Projection<'a> {
     hit: Option<fret_core::PointerFilter>,
     sprite_fit: fret_render::TextureFit,
     sprite: Option<SpriteProjection>,
+    inline_icon: paint::InlineIcon,
+    texture_fallback: TextureFallback,
     bg_image: Option<Option<BgImageProjection>>,
     color_matrix: Option<Option<fret_render::ColorMatrix>>,
     backdrop_saturation: Option<f32>,
@@ -1927,6 +1947,13 @@ struct Projection<'a> {
     semantic_busy: Option<bool>,
     semantic_live: Option<Option<fret_core::semantics::LiveRegion>>,
     semantic_keyshortcuts: Option<Option<smol_str::SmolStr>>,
+    semantic_expanded: Option<Option<bool>>,
+    semantic_required: Option<Option<bool>>,
+    semantic_error_message: Option<Option<NodeId>>,
+    semantic_orientation: Option<Option<Orientation>>,
+    semantic_sort: Option<Option<SortDirection>>,
+    semantic_current: Option<Option<AriaCurrent>>,
+    semantic_role_description: Option<Option<smol_str::SmolStr>>,
     drag_properties: smallvec::SmallVec<[(smol_str::SmolStr, UiValue); 4]>,
     drag_preview: Option<NodeId>,
     properties: Option<Vec<PropertySample>>,
@@ -1956,6 +1983,8 @@ pub(super) struct PreparedNode {
     truncate: bool,
     text_reveal: TextReveal,
     sprite: Option<SpriteProjection>,
+    inline_icon: paint::InlineIcon,
+    texture_fallback: TextureFallback,
     bg_image: Option<Option<BgImageProjection>>,
     color_matrix: Option<Option<fret_render::ColorMatrix>>,
     backdrop_saturation: Option<f32>,
@@ -1998,14 +2027,25 @@ struct BgImageProjection {
     slice_insets: [f32; 4],
 }
 
+#[derive(Default)]
+struct TextureFallback {
+    texture: Option<Option<fret_render::TextureId>>,
+    color: Option<Option<fret_render::Color>>,
+}
+
 const MEDIA_NINE_SLICE_STYLE: u8 = 1 << 0;
 const MEDIA_RADIAL_FILL: u8 = 1 << 1;
 const MEDIA_BG_IMAGE: u8 = 1 << 2;
 const MEDIA_COLOR_MATRIX: u8 = 1 << 3;
 const MEDIA_BACKDROP_SATURATION: u8 = 1 << 4;
+const MEDIA_FALLBACK_TEXTURE: u8 = 1 << 5;
+const MEDIA_FALLBACK_COLOR: u8 = 1 << 6;
+const MEDIA_INLINE_ICON: u8 = 1 << 7;
 
 struct MediaProjection {
     sprite: Option<SpriteProjection>,
+    inline_icon: paint::InlineIcon,
+    texture_fallback: TextureFallback,
     bg_image: Option<Option<BgImageProjection>>,
     color_matrix: Option<Option<fret_render::ColorMatrix>>,
     backdrop_saturation: Option<f32>,
@@ -2015,6 +2055,8 @@ impl MediaProjection {
     fn publish(self, tree: &mut UiTree, id: NodeId, previous_mask: u8) -> Result<u8, BundleError> {
         let Self {
             sprite,
+            inline_icon,
+            texture_fallback,
             bg_image,
             color_matrix,
             backdrop_saturation,
@@ -2022,7 +2064,10 @@ impl MediaProjection {
         use slotmap::Key as _;
 
         let mut mask = 0u8;
-        if let Some(sprite) = sprite {
+        if inline_icon.path.is_some() {
+            inline_icon.publish(tree, id)?;
+            mask |= MEDIA_INLINE_ICON;
+        } else if let Some(sprite) = sprite {
             let mut nine_slice = sprite.nine_slice;
             if let Some(scale) = sprite.inset_scale {
                 nine_slice.get_or_insert_default().inset_scale = scale;
@@ -2069,7 +2114,10 @@ impl MediaProjection {
             {
                 tree.set_sprite_radial_fill(id, None).map_err(tree_error)?;
             }
+        } else if previous_mask & MEDIA_INLINE_ICON != 0 {
+            tree.node_mut(id).map_err(tree_error)?.set_kind(NodeKind::Box).map_err(tree_error)?;
         }
+        mask |= texture_fallback.publish(tree, id, previous_mask)?;
         if let Some(bg_image) = bg_image {
             match bg_image {
                 Some(bg) => {
@@ -2123,6 +2171,30 @@ impl MediaProjection {
             && tree.backdrop_saturation(id) != 1.0
         {
             tree.set_backdrop_saturation(id, 1.0).map_err(tree_error)?;
+        }
+        Ok(mask)
+    }
+}
+
+impl TextureFallback {
+    fn publish(self, tree: &mut UiTree, id: NodeId, previous_mask: u8) -> Result<u8, BundleError> {
+        let mut mask = 0;
+        if self.texture.is_some() {
+            mask |= MEDIA_FALLBACK_TEXTURE;
+        }
+        if self.color.is_some() {
+            mask |= MEDIA_FALLBACK_COLOR;
+        }
+        let apply = (mask | previous_mask) & (MEDIA_FALLBACK_TEXTURE | MEDIA_FALLBACK_COLOR);
+        if apply != 0 {
+            let mut resource = tree.texture_resource(id).copied().unwrap_or_default();
+            if apply & MEDIA_FALLBACK_TEXTURE != 0 {
+                resource.fallback_texture = self.texture.flatten();
+            }
+            if apply & MEDIA_FALLBACK_COLOR != 0 {
+                resource.fallback_color = self.color.flatten();
+            }
+            tree.set_texture_resource(id, resource).map_err(tree_error)?;
         }
         Ok(mask)
     }
@@ -2318,6 +2390,8 @@ impl<'a> Projection<'a> {
             selectable: false,
             hit: None,
             sprite_fit: fret_render::TextureFit::Fill,
+            inline_icon: paint::InlineIcon::default(),
+            texture_fallback: TextureFallback::default(),
             sprite: matches!(node.defaults.kind, NodeKind::Sprite { .. })
                 .then(SpriteProjection::default),
             bg_image: None,
@@ -2339,6 +2413,13 @@ impl<'a> Projection<'a> {
             semantic_busy: None,
             semantic_live: None,
             semantic_keyshortcuts: None,
+            semantic_expanded: None,
+            semantic_required: None,
+            semantic_error_message: None,
+            semantic_orientation: None,
+            semantic_sort: None,
+            semantic_current: None,
+            semantic_role_description: None,
             drag_properties: Default::default(),
             drag_preview: None,
             properties,
@@ -2513,11 +2594,25 @@ impl<'a> Projection<'a> {
         }
         match name {
             "key" if node.parent.is_some() => {
-                let key = value
+                use fret_core::value::NodeKey;
+
+                let text = value
                     .as_text()
                     .and_then(|text| text.resolve(tree, bundle.text_bytes()));
-                if tree.tree().key(node.node) != key {
-                    self.key = Some(key.map(Into::into));
+                let previous = tree.tree().key(node.node);
+                if let Some(text) = text.filter(|text| !text.starts_with('\0')) {
+                    if previous != Some(text) {
+                        self.key = Some(Some(NodeKey::Text(text).encode()));
+                    }
+                } else {
+                    let key = text
+                        .map(NodeKey::Text)
+                        .or_else(|| value.as_u64().map(NodeKey::Unsigned))
+                        .or_else(|| value.as_i64().map(NodeKey::Signed))
+                        .map(NodeKey::encode);
+                    if previous != key.as_deref() {
+                        self.key = Some(key);
+                    }
                 }
             }
             "drag_preview" => self.drag_preview = input.handle(value),
@@ -2636,6 +2731,44 @@ impl<'a> Projection<'a> {
                 );
             }
             "aria_busy" => self.semantic_busy = value.as_bool(),
+            "aria_expanded" => self.semantic_expanded = Some(value.as_bool()),
+            "aria_required" => self.semantic_required = Some(value.as_bool()),
+            "aria_errormessage" => self.semantic_error_message = Some(input.handle(value)),
+            "aria_orientation" => {
+                self.semantic_orientation = Some(enum_value(
+                    value,
+                    &[("horizontal", Orientation::Horizontal), ("vertical", Orientation::Vertical)],
+                ));
+            }
+            "aria_sort" => {
+                self.semantic_sort = Some(enum_value(
+                    value,
+                    &[
+                        ("none", SortDirection::None),
+                        ("ascending", SortDirection::Ascending),
+                        ("descending", SortDirection::Descending),
+                        ("other", SortDirection::Other),
+                    ],
+                ));
+            }
+            "aria_current" => {
+                self.semantic_current = Some(value.as_bool().map(|current| {
+                    if current { AriaCurrent::True } else { AriaCurrent::False }
+                }).or_else(|| enum_value(value, &[
+                    ("page", AriaCurrent::Page),
+                    ("step", AriaCurrent::Step),
+                    ("location", AriaCurrent::Location),
+                    ("date", AriaCurrent::Date),
+                    ("time", AriaCurrent::Time),
+                ])));
+            }
+            "aria_roledescription" => {
+                self.semantic_role_description = Some(
+                    value.as_text()
+                        .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        .map(smol_str::SmolStr::new),
+                );
+            }
             "aria_valuetext" => {
                 self.semantic_value = Some(
                     value
@@ -2669,6 +2802,9 @@ impl<'a> Projection<'a> {
             "color" => {
                 if let Some(color) = value.as_color() {
                     self.style.text_color = color;
+                    if node.tag == "icon" {
+                        self.style.tint = color;
+                    }
                     self.typography
                         .overrides
                         .insert(fret_core::runtime::LayoutNodeFlags::OVERRIDE_COLOR);
@@ -2714,6 +2850,23 @@ impl<'a> Projection<'a> {
                     paint.ring_offset = offset;
                 }
             }
+            "box_shadow" => {
+                let limit = input.layer.map(|layer| layer.summary.max_blur_radius_dp);
+                let shadow = paint::box_shadow(value, self.density, self.root_font, limit);
+                if let Some(shadow) = shadow
+                    && limit.is_some()
+                {
+                    let radius_dp = shadow.blur / self.density.max(f32::MIN_POSITIVE);
+                    self.mod_usage.blur_radius_dp = self.mod_usage.blur_radius_dp.max(radius_dp);
+                    self.mod_usage.resources.offscreen_layers += u32::from(radius_dp > 0.0);
+                }
+                if shadow.is_some() || self.style.decoration.is_some() {
+                    let paint = self.style.decoration.get_or_insert_default();
+                    paint.shadows.clear();
+                    paint.shadows.extend(shadow);
+                }
+            }
+            "clip_path" => self.style.clip_path = paint::clip_path(value, self.density),
             "text_shadow" => {
                 self.typography.shadow = (|| {
                     let mut offset = [self.pixels(value.field(2)?)?, self.pixels(value.field(3)?)?];
@@ -2797,13 +2950,14 @@ impl<'a> Projection<'a> {
                     ],
                 );
             }
-            "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
+            "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" | "origin_x"
+            | "origin_y" => {
                 motion::project_transform(
                     &mut self.transform,
                     name,
                     value,
                     input.motion_units(),
-                    input.layer.is_some(),
+                    input.layer.map(|layer| layer.summary.max_blur_radius_dp),
                 );
             }
             "src" | "image" | "icon" => {
@@ -2812,17 +2966,45 @@ impl<'a> Projection<'a> {
                     .as_asset()
                     .and_then(|id| bundle.asset(id))
                     .filter(|asset| asset.kind == kind);
-                let kind = asset
+                let texture = asset
                     .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
-                    .map_or(NodeKind::Box, paint::sprite);
-                if tree.tree().kind(node.node) != Some(&kind) {
-                    tree.live()
-                        .ok_or(rom::INVALID)?
-                        .node_mut(node.node)
-                        .map_err(tree_error)?
-                        .set_kind(kind)
-                        .map_err(tree_error)?;
+                    .unwrap_or(fret_render::TextureId(0));
+                if matches!(node.tag.as_str(), "image" | "icon") {
+                    self.sprite.get_or_insert_default().texture = texture;
                 }
+            }
+            "fill" if node.tag == "icon" => {
+                if let Some(color) = value.as_color() {
+                    self.style.tint = color;
+                    self.style.text_color = color;
+                    self.typography
+                        .overrides
+                        .insert(fret_core::runtime::LayoutNodeFlags::OVERRIDE_COLOR);
+                }
+            }
+            "path" if node.tag == "icon" => self.inline_icon.read_path(
+                value.as_text().and_then(|text| text.resolve(tree, bundle.text_bytes())),
+                tree.tree().kind(node.node),
+            ),
+            "view_box" if node.tag == "icon" => {
+                self.inline_icon.view_box = (|| {
+                    let x = number(value.field(0)?)?;
+                    let y = number(value.field(1)?)?;
+                    let w = number(value.field(2)?)?;
+                    let h = number(value.field(3)?)?;
+                    (w > 0.0 && h > 0.0 && (x + w).is_finite() && (y + h).is_finite())
+                        .then(|| fret_render::Rect::new(x, y, w, h))
+                })();
+            }
+            "stroke_width" if node.tag == "icon" => self.inline_icon.stroke_width = self.pixels(value),
+            "fill_rule" if node.tag == "icon" => self.inline_icon.even_odd = variant(value, "evenodd"),
+            "stroke_linecap" if node.tag == "icon" => {
+                use fret_render::StrokeLineCap as Cap;
+                self.inline_icon.cap = enum_value(value, &[("butt", Cap::Butt), ("round", Cap::Round), ("square", Cap::Square)]).unwrap_or_default();
+            }
+            "stroke_linejoin" if node.tag == "icon" => {
+                use fret_render::StrokeLineJoin as Join;
+                self.inline_icon.join = enum_value(value, &[("miter", Join::Miter), ("round", Join::Round), ("bevel", Join::Bevel)]).unwrap_or_default();
             }
             "fit" => {
                 use fret_render::TextureFit as Fit;
@@ -2843,15 +3025,13 @@ impl<'a> Projection<'a> {
                     self.sprite_fit = fit.unwrap_or_default();
                 }
             }
+            "fallback_texture" => {
+                self.texture_fallback.texture = Some(resolved_image(bundle, input, value));
+            }
+            "fallback_color" => {
+                self.texture_fallback.color = Some(value.as_color());
+            }
             "texture" | "uv" | "interactive" | "stretch_shrink" => {
-                let resolved_texture = |value: vm::ValueRef<'_>| {
-                    value
-                        .as_asset()
-                        .and_then(|id| bundle.asset(id))
-                        .filter(|asset| asset.kind == 2)
-                        .and_then(|asset| input.mount.textures.get(&asset.digest).copied())
-                        .filter(|texture| texture.0 != 0)
-                };
                 let resolved_uv = |value: vm::ValueRef<'_>| {
                     Some(fret_render::UvRect {
                         u0: number(value.field(0)?)?,
@@ -2871,7 +3051,7 @@ impl<'a> Projection<'a> {
                 )) = &mut self.viewport
                 {
                     match name {
-                        "texture" => *texture = resolved_texture(value),
+                        "texture" => *texture = resolved_image(bundle, input, value),
                         "uv" => *uv = resolved_uv(value).unwrap_or(fret_render::UvRect::FULL),
                         "interactive" => *interactive = value.as_bool().unwrap_or_default(),
                         _ => *shrink = number(value).unwrap_or(1.0),
@@ -2880,7 +3060,7 @@ impl<'a> Projection<'a> {
                     match name {
                         "texture" => {
                             sprite.texture =
-                                resolved_texture(value).unwrap_or(fret_render::TextureId(0));
+                                resolved_image(bundle, input, value).unwrap_or(fret_render::TextureId(0));
                         }
                         "uv" => {
                             sprite.uv = resolved_uv(value).unwrap_or(fret_render::UvRect::FULL);
@@ -3564,6 +3744,13 @@ impl<'a> Projection<'a> {
             || self.semantic_busy.is_some()
             || self.semantic_live.is_some()
             || self.semantic_keyshortcuts.is_some()
+            || self.semantic_expanded.is_some()
+            || self.semantic_required.is_some()
+            || self.semantic_error_message.is_some()
+            || self.semantic_orientation.is_some()
+            || self.semantic_sort.is_some()
+            || self.semantic_current.is_some()
+            || self.semantic_role_description.is_some()
             || self.labelled_by.is_some()
             || self.described_by.is_some()
         {
@@ -3585,6 +3772,28 @@ impl<'a> Projection<'a> {
             }
             if let Some(shortcuts) = self.semantic_keyshortcuts {
                 semantics.properties_mut().keyshortcuts = shortcuts;
+            }
+            if let Some(expanded) = self.semantic_expanded {
+                semantics.flags.set(SemanticsFlags::EXPANDED, expanded == Some(true));
+                semantics.flags.set(SemanticsFlags::COLLAPSED, expanded == Some(false));
+            }
+            if let Some(required) = self.semantic_required {
+                semantics.properties_mut().required = required;
+            }
+            if let Some(message) = self.semantic_error_message {
+                semantics.properties_mut().error_message = message;
+            }
+            if let Some(orientation) = self.semantic_orientation {
+                semantics.orientation = orientation;
+            }
+            if let Some(sort) = self.semantic_sort {
+                semantics.properties_mut().sort_direction = sort;
+            }
+            if let Some(current) = self.semantic_current {
+                semantics.properties_mut().current = current;
+            }
+            if let Some(description) = self.semantic_role_description {
+                semantics.properties_mut().role_description = description;
             }
             if let Some(live) = self.semantic_live {
                 semantics.live = live;
@@ -3643,6 +3852,8 @@ impl<'a> Projection<'a> {
             .publish(tree, node, retained.text_reveal_mask)?;
         let media_mask = MediaProjection {
             sprite: self.sprite,
+            inline_icon: self.inline_icon,
+            texture_fallback: self.texture_fallback,
             bg_image: self.bg_image,
             color_matrix: self.color_matrix,
             backdrop_saturation: self.backdrop_saturation,
@@ -3725,8 +3936,9 @@ pub(super) fn validate_override(
                 "bg" | "opacity" | "radius" | "border_color" => 2,
                 "color" | "text_style" | "font_size" | "font_weight" | "line_height"
                 | "letter_spacing" | "font_family" => 8,
-                "backdrop_blur" => 4,
-                "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => 16,
+                "backdrop_blur" | "box_shadow" => 4,
+                "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" | "origin_x"
+                | "origin_y" => 16,
                 _ => return Err(fret_loader::LoadError::ModPolicyOrBoundsViolation.into()),
             };
             if binding.taint != TAINT_PUBLIC
@@ -4107,6 +4319,24 @@ pub(super) fn project_layout_and_paint(
                     fret_core::layout::LayoutAxis::X
                 };
         }
+        "reverse" if style.topology == Some(ContainerTopology::Flow) => {
+            use fret_core::layout::FlexDirection;
+            style.flex_direction = if value.as_bool() == Some(true) {
+                FlexDirection::RowReverse
+            } else {
+                FlexDirection::Row
+            };
+        }
+        "safe_area" if style.topology == Some(ContainerTopology::Stack) => {
+            style.padding = enum_value(value, &[("title", 5.0), ("action", 2.5)])
+                .map_or(EdgeInsets::ZERO, |inset| EdgeInsets {
+                    start: Length::Vw(inset),
+                    end: Length::Vw(inset),
+                    top: Length::Vh(inset),
+                    bottom: Length::Vh(inset),
+                    ..EdgeInsets::ZERO
+                });
+        }
         "axis" => match (variant(value, "x"), variant(value, "both")) {
             (true, _) => {
                 style.topology = Some(ContainerTopology::Row);
@@ -4220,6 +4450,17 @@ pub(super) fn project_layout_and_paint(
             }
         }
         "stop_propagation" => style.stop_propagation = value.as_bool().unwrap_or_default(),
+        "mirror_rtl" => style.mirror_rtl = value.as_bool().unwrap_or_default(),
+        "touch_action" => {
+            use fret_core::input::TouchAction as T;
+            style.touch_action = enum_value(value, &[
+                ("auto", T::Auto),
+                ("none", T::None),
+                ("pan_x", T::PanX),
+                ("pan_y", T::PanY),
+                ("manipulation", T::Manipulation),
+            ]).unwrap_or_default();
+        }
         "bg" => paint::background(style, value),
         "color" => {
             if let Some(color) = value.as_color() {

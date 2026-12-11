@@ -33,13 +33,13 @@ MenuBar(menus: [
                 { id: detailed_key, label: "Detailed", kind: MenuEntryKind::Radio, group: "density", checked: detailed },
             ] },
         ]) {
-    on check(request) => emit check_item(request)
+    on check(request: change) => emit check_item(change)
 }
 "#,
         &[
             ("grid", false.into()),
             ("detailed", false.into()),
-            ("detailed_key", 8u64.into()),
+            ("detailed_key", fret_base::RowKey::Uint(8).to_value()),
         ],
     );
     ui.store.set_system_locale(Some("ar"), Direction::Rtl);
@@ -142,7 +142,8 @@ fn rtl_menu_bar_skips_disabled_entries_and_retries_host_checks_by_keyboard_and_p
         assert!(center(&ui, view)[0] < center(&ui, tools)[0]);
         assert!(center(&ui, tools)[0] < center(&ui, file)[0]);
         let native = AccessFrame::read(&ui);
-        assert_eq!(native.node(keyed(&ui, "menu_bar")).role(), Role::MenuBar);
+        let menu = menu_node(&ui, "Main menu", SemanticsRole::MenuBar);
+        assert_eq!(native.node(menu).role(), Role::MenuBar);
         assert!(native.node(tools).is_disabled());
         press(&mut ui, KeyCode::Tab);
         assert_eq!(ui.tree.focused(), Some(keyed(&ui, "canvas")));

@@ -12,6 +12,7 @@ export component Switch(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Switch {
     row &trigger(
+        key: "switch",
         w: .fit,
         h: clamp($AppDensityTokens.control.height, .fit, 80dp),
         gap: $AppTokens.space.md,
@@ -27,6 +28,7 @@ export component Switch(
         when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
         text(label, selectable: false) as export part label: Skin<Paint, Typography>
         row &track(
+            key: "switch_track",
             w: 34px,
             h: 20px,
             pad: 2px,
@@ -41,6 +43,7 @@ export component Switch(
                 border_color: $AppTokens.accent.selection
             }
             frame(
+                key: "switch_thumb",
                 w: 14px,
                 h: 14px,
                 radius: $AppTokens.radius.pill,

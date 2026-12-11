@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use fret_core::{NodeKind, layout::Direction, semantics::SemanticsRole};
+use fret_core::{layout::Direction, semantics::SemanticsRole};
 use fret_data::{
     DataStore, SurfaceEnvironment,
     i18n::{L10nRequest, Localizer, PseudoLocalizer},

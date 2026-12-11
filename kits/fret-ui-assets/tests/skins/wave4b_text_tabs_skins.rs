@@ -2,7 +2,7 @@ use std::{f32::consts::PI, time::Duration};
 
 use fret_base::{PartId, UiSurfaceRuntime, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
+    EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId,
     PseudoState, UiAction,
     input::{PointerPhase, ShortcutPlatform},
     layout::ViewportMetrics,

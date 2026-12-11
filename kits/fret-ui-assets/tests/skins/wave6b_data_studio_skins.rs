@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId, PseudoState,
+    InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState,
     input::{NavDirection, PointerPhase},
     semantics::{SemanticsFlags, SemanticsRole},
 };

@@ -137,7 +137,11 @@ fn independent_brand_passes_tokens_and_skin_checks() {
     assert_eq!(fs::read_to_string(dir.join(&skin)).unwrap(), skin_source);
     fret(dir, &force, true);
 
-    fs::write(dir.join(&skin), skin_source.replacen(trigger, "", 1)).unwrap();
+    let mut broken_source = skin_source;
+    let toggle = broken_source.find("export component BrandToggle").unwrap();
+    let part = toggle + broken_source[toggle..].find(trigger).unwrap();
+    broken_source.replace_range(part..part + trigger.len(), "");
+    fs::write(dir.join(&skin), broken_source).unwrap();
     let broken = fret(
         dir,
         &["skin", "check", &skin, "--suite=l1-l2", "--json"],

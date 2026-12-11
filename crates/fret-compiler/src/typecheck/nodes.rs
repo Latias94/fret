@@ -102,9 +102,7 @@ const SPRITE: &[&str] = &[
 ];
 const ICON: &[&str] = &[
     "icon",
-    "icon_path",
     "path",
-    "value",
     "view_box",
     "fill",
     "stroke_width",
@@ -139,7 +137,7 @@ pub const ELEMENT_PROPERTIES: &[(&str, &[&str])] = &[
     ("sprite", SPRITE),
     ("nine_slice", SPRITE),
     ("viewport", VIEWPORT),
-    ("render_slot", &["id", "vertex_count"]),
+    ("render_slot", &["id"]),
     ("host_slot", &["key"]),
 ];
 
@@ -159,7 +157,7 @@ fn element_properties(tag: &str) -> Option<&'static [&'static str]> {
         "icon" => ICON,
         "sprite" | "nine_slice" => SPRITE,
         "viewport" => VIEWPORT,
-        "canvas" | "render_slot" | "render-slot" => &["id", "vertex_count"],
+        "canvas" | "render_slot" | "render-slot" => &["id"],
         "host_slot" => &["key"],
         _ => return None,
     })
@@ -578,6 +576,9 @@ pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
     ("a11y_role", ROLE_CASES),
     ("a11y_live", &["off", "polite", "assertive"]),
     ("aria_live", &["off", "polite", "assertive"]),
+    ("aria_orientation", &["horizontal", "vertical"]),
+    ("aria_sort", &["none", "ascending", "descending", "other"]),
+    ("aria_current", &["page", "step", "location", "date", "time"]),
     ("cursor", CURSOR_CASES),
     (
         "ime_purpose",

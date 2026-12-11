@@ -351,10 +351,7 @@ impl HostBus {
                 let replacing = previous
                     .is_some_and(|bus| bus.externs.values().any(|extern_| extern_.path == path));
                 if !store.can_bind_bundle_extern(path, &contract, replacing) {
-                    return Err(mount_error(
-                        "E410",
-                        "extern conflicts with the host value or an active contract",
-                    ));
+                    return Err(BundleError::ExternConflict(name.into()));
                 }
                 bound.externs.insert(
                     slot,
@@ -642,7 +639,7 @@ impl BundleEffects {
             "bg" | "bg_image" | "outline" | "box_shadow" | "border_color" | "@material:" => {
                 self.paint = true
             }
-            "clip_path" => self.polygon |= may_enable("none"),
+            "clip_path" => self.polygon |= constant().is_none_or(|(ty, _)| ty != TY_NULL_LITERAL),
             "radius"
             | "radius_top_start"
             | "radius_top_end"
