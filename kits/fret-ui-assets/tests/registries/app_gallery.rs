@@ -79,7 +79,7 @@ fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
             assert_eq!(ui.tree.root_direction(), Direction::Rtl);
             let heading = only(&ui, Finder::Role(SemanticsRole::Heading)
                 .within(Finder::Label("Component gallery")));
-            assert!(matches!(ui.tree.kind(heading), Some(NodeKind::Text(value)) if value.contains('\u{202e}') && value.contains('~')), "section {section} at {size:?}");
+            assert!(matches!(ui.tree.text_content(heading), Some(fret_core::text::TextContent::Plain(value)) if value.contains('\u{202e}') && value.contains('~')), "section {section} at {size:?}");
             let snapshot = ui.snapshot();
             let anomalies: Vec<_> = ui
                 .check_layout_anomalies()

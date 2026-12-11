@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
+// fret-story {"schema": 1, "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudFill", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventoryGrid", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
 @fret(1)
 @story("game.tactical-hud")
 
@@ -93,16 +93,13 @@ export component Story() {
                             selected: true,
                             details: "ARMOR +42 // SHIELD REGEN +15%",
                         )
-                        game::InventorySlotCard(
-                            label: "Frost-Guard Rig",
-                            rarity: .Epic,
-                            show_rarity: true,
-                        )
-                        game::InventorySlotCard(
-                            label: "Medkit",
-                            quantity: 3,
-                            rarity: .Rare,
-                            show_rarity: true,
+                        game::InventoryGrid(
+                            label: "Reserve equipment",
+                            w: 152dp,
+                            slots: [
+                                { id: 8u64, label: "Frost-Guard Rig", rarity: .Epic },
+                                { id: 9u64, label: "Medkit", quantity: 3, rarity: .Rare },
+                            ],
                         )
                     }
                     flow(wrap: true, gap: 8dp) {

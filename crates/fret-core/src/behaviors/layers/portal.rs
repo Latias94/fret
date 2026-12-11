@@ -8,6 +8,13 @@ use super::{
 };
 use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::behaviors) struct ManagedPortal {
+    pub(super) host: PortalHost,
+    pub(super) seat: super::PresentationSeat,
+    pub(super) anchor: Option<crate::layout::AnchorPlacementSpec>,
+}
+
 /// Clipping boundary for a portal's presented content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalClip {
@@ -174,6 +181,29 @@ impl Presentation {
 }
 
 impl UiTree {
+    /// Supplies the authored destination for a controller's layer. A missing
+    /// destination keeps the layer parked until its host and seat become available.
+    /// Returns whether the destination changed.
+    pub fn configure_managed_portal(
+        &mut self,
+        root: NodeId,
+        destination: Option<(PortalHost, super::PresentationSeat)>,
+        anchor: Option<crate::layout::AnchorPlacementSpec>,
+    ) -> Result<bool, TreeError> {
+        self.kind(root).ok_or(TreeError::MissingNode)?;
+        let next = destination.map(|(host, seat)| ManagedPortal { host, seat, anchor });
+        if self.layers.managed_portals.get(&root) == Some(&next) {
+            return Ok(false);
+        }
+        let previous = self.layers.managed_portals.insert(root, next).flatten();
+        if !self.layers.is_layer_root(root)
+            || self.opening_id(root).is_some() && previous.map(|p| p.host) != next.map(|p| p.host)
+        {
+            self.park_layer(root)?;
+        }
+        Ok(true)
+    }
+
     /// Captures a portal destination for a live panel on `surface` using explicit clipping
     /// and modal policies. Returns `None` when either occupant or their presentation is unavailable.
     pub fn capture_portal_host(

@@ -299,8 +299,8 @@ export component TreeOutlinerRow() {
         assert!(Arc::ptr_eq(row_mount.module(), &module));
         assert_eq!(row_mount.presenting_surface(), mount.root());
         assert_eq!(
-            tree.kind(label),
-            Some(&fret_core::NodeKind::Text(title.into()))
+            tree.text_content(label).map(|text| text.as_str()),
+            Some(title)
         );
         assert_eq!(
             tree.semantic_node(row).unwrap().role,
@@ -2353,7 +2353,7 @@ export component Fixture() {
         ui.pump(Duration::ZERO).unwrap();
         let key = keyed(ui, "showcase_palette_shortcut");
         assert!(
-            matches!(ui.tree.kind(key), Some(NodeKind::Text(label)) if label.as_str() == expected_shortcut)
+            matches!(ui.tree.text_content(key), Some(fret_core::text::TextContent::Plain(label)) if label == expected_shortcut)
         );
         keyed(ui, "showcase_palette_result")
     };
@@ -3367,8 +3367,8 @@ export component Fixture() {
             Some(AriaCurrent::Page)
         );
         assert_eq!(
-            ui.tree.kind(keyed(ui, "pagination_page")),
-            Some(&NodeKind::Text(status.into()))
+            ui.tree.text_content(keyed(ui, "pagination_page")).map(|text| text.as_str()),
+            Some(status)
         );
     };
     let ellipses = |ui: &FretTester| {
@@ -3403,8 +3403,8 @@ export component Fixture() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(button("Page 3").find(&ui.snapshot()).is_empty());
     assert_eq!(
-        ui.tree.kind(keyed(&ui, "pagination_page")),
-        Some(&NodeKind::Text("3 / 4".into()))
+        ui.tree.text_content(keyed(&ui, "pagination_page")).map(|text| text.as_str()),
+        Some("3 / 4")
     );
 
     assert!(ui.store.set(count, 0.into()));
@@ -3413,8 +3413,8 @@ export component Fixture() {
     assert_disabled(&ui, "Next");
     assert!(button("Page 1").find(&ui.snapshot()).is_empty());
     assert_eq!(
-        ui.tree.kind(keyed(&ui, "pagination_page")),
-        Some(&NodeKind::Text("0 / 0".into()))
+        ui.tree.text_content(keyed(&ui, "pagination_page")).map(|text| text.as_str()),
+        Some("0 / 0")
     );
 }
 
@@ -3565,7 +3565,7 @@ export component Fixture() {
     );
     ui.pump(Duration::ZERO).unwrap();
     let editor = keyed(&ui, "number_input");
-    assert_eq!(ui.tree.kind(editor), Some(&NodeKind::Text("1.50".into())));
+    assert_eq!(ui.tree.text_content(editor).map(|text| text.as_str()), Some("1.50"));
     ui.click(&Finder::Key("number_input"), true).unwrap();
     assert!(ui.tree.set_text_selection_utf16(editor, [0, 4]));
     key(&mut ui, KeyCode::Backspace);
@@ -4281,7 +4281,7 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
         .try_into()
         .unwrap();
     assert!(
-        matches!(tester.tree.kind(message), Some(fret_core::NodeKind::Text(message)) if message == "Texture pack offline")
+        matches!(tester.tree.text_content(message), Some(fret_core::text::TextContent::Plain(message)) if message == "Texture pack offline")
     );
     let warnings = Finder::Label("Show Warnings").find(&tester.snapshot());
     assert!(tester.tree.set_focus_in(tester.root(), warnings[0]));
@@ -4297,8 +4297,8 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     assert!(Finder::Key("message").find(&tester.snapshot()).is_empty());
     assert!(
         tester.snapshot().nodes.iter().any(|node| matches!(
-            tester.tree.kind(node.id),
-            Some(fret_core::NodeKind::Text(value)) if value == "No entries"
+            tester.tree.text_content(node.id),
+            Some(fret_core::text::TextContent::Plain(value)) if value == "No entries"
         )),
         "the authored console should show its empty state after filtering out the last row"
     );
@@ -4319,7 +4319,7 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let projection = keyed(&tester, "projection");
     assert_eq!(tester.tree.parent(projection), Some(external));
     assert!(
-        matches!(tester.tree.kind(projection), Some(fret_core::NodeKind::Text(value)) if value == "Active|true|false|true|true")
+        matches!(tester.tree.text_content(projection), Some(fret_core::text::TextContent::Plain(value)) if value == "Active|true|false|true|true")
     );
     let mount = tester.mounted().unwrap();
     let instance = mount.instance(external).unwrap();
@@ -4453,7 +4453,7 @@ ContextMenu(open: context_open, point: context_point, items: commands) {
         Some(fret_core::NodeKind::Icon(_))
     ));
     assert!(
-        matches!(tester.tree.kind(keyed(&tester, "shortcut")), Some(fret_core::NodeKind::Text(shortcut)) if shortcut == "F2")
+        matches!(tester.tree.text_content(keyed(&tester, "shortcut")), Some(fret_core::text::TextContent::Plain(shortcut)) if shortcut == "F2")
     );
     key(&mut tester, KeyCode::Enter);
     let chosen = tester.take_output();
@@ -4898,7 +4898,7 @@ fn app_gallery_keeps_checked_styles_in_rtl() {
                 .live_nodes()
                 .find(|&node| {
                     tester.tree.key(node) == Some(key)
-                        && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == label)
+                        && matches!(tester.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == label)
                 })
                 .unwrap_or_else(|| panic!("missing {label} {key}"));
             tester.tree.parent(caption).unwrap()

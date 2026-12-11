@@ -253,7 +253,7 @@ PropertyRow(label: "Gain", keyframed: true)
         .tree
         .node_ids()
         .find(|&node| {
-            matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == "Driven by lighting rig")
+            matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == "Driven by lighting rig")
         })
         .unwrap();
     assert!(ui.tree.is_text_selectable(reason));

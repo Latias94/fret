@@ -107,11 +107,11 @@ export component ToolStrip(
                 let selected = item.id == active_key
                 if let checked = item.checked {
                     ToolToggle(item: item, selected: selected, checked: checked)
-                        as part item = trigger: Skin<Paint> {
+                        as part item {
                         on activate => emit self::activate(item.id)
                     }
                 } else {
-                    ToolButton(item: item, selected: selected) as part item = trigger: Skin<Paint> {
+                    ToolButton(item: item, selected: selected) as part item {
                         on activate => emit self::activate(item.id)
                     }
                 }

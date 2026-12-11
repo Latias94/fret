@@ -552,7 +552,7 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     assert!(!native.node(birch).supports_action(Action::Click));
     assert_eq!(ui.tree.state_attr(birch, "data-selected"), Some("true"));
     assert!(
-        matches!(ui.tree.kind(part(&ui, "select", "value_label")), Some(NodeKind::Text(text)) if text == "Birch")
+        matches!(ui.tree.text_content(part(&ui, "select", "value_label")), Some(fret_core::text::TextContent::Plain(text)) if text == "Birch")
     );
     press(&mut ui, KeyCode::Home);
     active(&ui, trigger, Some(aster));

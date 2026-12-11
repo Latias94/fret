@@ -274,7 +274,7 @@ LogConsole(
     assert!(ui.tree.kind(duplicate).is_none());
     assert_eq!(ui.tree.occupant_id(first), occupant);
     let repeats = part(&ui, "repeats");
-    assert_eq!(ui.tree.kind(repeats), Some(&NodeKind::Text("×2".into())));
+    assert_eq!(ui.tree.text_content(repeats).map(|text| text.as_str()), Some("×2"));
     ui.click(&collapse, true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let [still_first, _, still_detail, still_last] = messages(&ui).try_into().unwrap();
@@ -655,8 +655,8 @@ frame(offset_y: 385px, anchor: .top_start) {
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
     assert_eq!(
-        ui.tree.kind(label),
-        Some(&NodeKind::Text("Last title".into()))
+        ui.tree.text_content(label).map(|text| text.as_str()),
+        Some("Last title")
     );
     ui.pump(Duration::from_millis(60)).unwrap();
     let visible = ui.tree.visual_bounds(popup).unwrap();
@@ -1383,8 +1383,8 @@ button &after(key: "after", w: 70px, h: 28px, a11y_label: "After")
             .find(|layer| layer.kind == LayerKind::Tooltip)
             .unwrap();
         assert_eq!(
-            tester.tree.kind(layer.root),
-            Some(&NodeKind::Text("Open document settings".into()))
+            tester.tree.text_content(layer.root).map(|text| text.as_str()),
+            Some("Open document settings")
         );
     };
 

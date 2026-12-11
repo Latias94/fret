@@ -4,7 +4,7 @@ use fret_base::{
     BandInsert, ControlId, ScrollAnchor, SegmentTree, SizeModel, TreeRow, TreeView, VirtualAxis,
 };
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, SeatId, UiAction,
+    InputEvent, KeyCode, KeyStroke, NodeId, SeatId, UiAction,
     behaviors::RowKey,
     layout::{Length, OverflowAnchor, Position},
 };
@@ -1067,8 +1067,8 @@ fn label(prefix: &str, id: u32) -> String {
 }
 
 fn text(ui: &FretTester, node: NodeId) -> &str {
-    match ui.tree.kind(node) {
-        Some(NodeKind::Text(text)) => text,
-        _ => panic!("a bound row is missing its text node"),
-    }
+    ui.tree
+        .text_content(node)
+        .expect("a bound row is missing its text node")
+        .as_str()
 }

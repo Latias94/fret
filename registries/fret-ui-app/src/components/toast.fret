@@ -20,7 +20,7 @@ component ToastCard(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
-        w: 320dp,
+        w: 100%,
         skin: OverlaySurfaceSkin,
         align_y: .center,
         bg: status_tint(tone),
@@ -59,28 +59,54 @@ export component ToastViewport(
     expand_label: String = "Toggle notifications",
     inout expanded: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    frame &host(w: 100%, h: 0px, ...root)
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        ToastDeck(
+            tone: tone,
+            dismiss_label: dismiss_label,
+            action_label: action_label,
+            expand_label: expand_label,
+            expanded <=>? expanded,
+        ) @portal(to: &host) {
+            export part trigger = trigger
+            export part item = item
+            export part message = message
+            export part toast_action = toast_action
+            export part toast_dismiss = toast_dismiss
+        }
+    }
+}
+
+component ToastDeck(
+    tone: StatusTone,
+    dismiss_label: String,
+    action_label: String,
+    expand_label: String,
+    inout expanded: Bool,
 ) wraps headless::ToastViewport {
-    col &host(
-        w: 100%,
-        h: 0px,
-        ...root,
+    col(
+        key: "toast_viewport",
+        w: clamp(0dp, 320dp, 100%),
+        anchor: .bottom_end,
+        hit: .passthrough,
+        gap: $AppTokens.space.xs,
         expanded <=>? expanded,
         queue_capacity: 8,
         visible_count: 3,
         peek_size: 6,
         swipe_motion: true,
-    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
-        col(w: 320dp, anchor: .bottom_end, gap: $AppTokens.space.xs) @portal(to: &host) {
-            frame(w: .fit, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
-                as export part trigger: Skin<Paint, Typography> {
-                text(expand_label, selectable: false)
-            }
-            for depth in [0, 1, 2] key depth {
-                ToastCard(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
-                    as export part item = item {
-                    export part toast_action = toast_action
-                    export part toast_dismiss = toast_dismiss
-                }
+    ) {
+        frame(w: .fit, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
+            as export part trigger: Skin<Paint, Typography> {
+            text(expand_label, selectable: false)
+        }
+        for depth in [0, 1, 2] key depth {
+            ToastCard(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
+                as export part item = item {
+                export part message = message
+                export part toast_action = toast_action
+                export part toast_dismiss = toast_dismiss
             }
         }
     }

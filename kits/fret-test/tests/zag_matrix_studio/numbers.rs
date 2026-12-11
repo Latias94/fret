@@ -645,7 +645,7 @@ PropertyRow(
     );
     let editor = labelled(&ui, "Exposure gain");
     let reason = ui.tree.node_ids().find(|&id| {
-        matches!(ui.tree.kind(id), Some(fret_core::NodeKind::Text(text)) if text == "Driven by lighting rig")
+        matches!(ui.tree.text_content(id), Some(fret_core::text::TextContent::Plain(text)) if text == "Driven by lighting rig")
     }).expect("visible reason text");
     assert!(ui.tree.is_text_selectable(reason));
     assert!(

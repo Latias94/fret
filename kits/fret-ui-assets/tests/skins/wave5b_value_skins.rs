@@ -89,7 +89,7 @@ fn labelled_part(ui: &FretTester, key: &str, label: &str) -> NodeId {
         .node_ids()
         .find(|&node| {
             ui.tree.key(node) == Some(key)
-                && matches!(ui.tree.kind(node), Some(NodeKind::Text(value)) if value == label)
+                && matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(value)) if value == label)
         })
         .unwrap_or_else(|| panic!("missing {key} for {label}"));
     ui.tree.parent(caption).unwrap()
@@ -652,7 +652,7 @@ ToggleGroup(selected: "checked", items: [
         for labels in [["Pinned", "Unpinned"], ["Checked item", "Unchecked item"]] {
             let [checked, unchecked] = labels.map(|label| {
                 let caption = ui.tree.node_ids().find(|&node| {
-                    matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == label)
+                    matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == label)
                 }).expect("toggle caption");
                 let button = ui.tree.parent(caption).unwrap();
                 assert_eq!(

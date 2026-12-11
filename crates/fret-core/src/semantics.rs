@@ -1010,11 +1010,12 @@ impl UiTree {
         if !style.set_aria_hidden(hidden) {
             return false;
         }
-        if !self
-            .authored_semantics(id)
-            .is_some_and(|node| node.flags.contains(F::HIDDEN))
-        {
-            self.semantic_visibility_changed(id, hidden);
+        self.mark_semantics(id);
+        if let Some(parent) = self.parent(id) {
+            self.mark_semantics(parent);
+        }
+        if hidden {
+            self.recover_focus(id);
         }
         true
     }

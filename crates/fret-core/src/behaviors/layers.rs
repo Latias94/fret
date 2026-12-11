@@ -161,6 +161,7 @@ records! {
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
         by_surface: FxHashMap<NodeId, SmallVec<[NodeId; 2]>>,
         portals: FxHashMap<NodeId, portal::Presentation>,
+        pub(super) managed_portals: FxHashMap<NodeId, Option<portal::ManagedPortal>>,
         world_overlay_hosts: FxHashSet<NodeId>,
         links: FxHashMap<NodeId, LayerLinks>,
         pub(super) outside_exempt: FxHashSet<NodeId>,
@@ -801,6 +802,7 @@ impl UiTree {
     /// Stops routing a retained node as a layer and restores ordinary tree participation.
     pub fn unregister_layer(&mut self, root: NodeId) {
         let _ = self.close_layer(root);
+        self.layers.managed_portals.remove(&root);
         self.layers.next_command_openers.remove(&root);
         self.scope_tree.close_presentation(root);
         if self.layers.roots.remove(&root).is_some() {

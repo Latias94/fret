@@ -213,7 +213,7 @@ fn node(ui: &FretTester, key: &str) -> NodeId {
 
 fn matching_text(ui: &FretTester, label: &str) -> impl Iterator<Item = NodeId> {
     ui.mounted().unwrap().live_nodes().filter(
-        move |&id| matches!(ui.tree.kind(id), Some(NodeKind::Text(text)) if text.as_str() == label),
+        move |&id| matches!(ui.tree.text_content(id), Some(fret_core::text::TextContent::Plain(text)) if text == label),
     )
 }
 

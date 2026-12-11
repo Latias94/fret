@@ -202,7 +202,7 @@ impl Form {
         );
         let message = issue.map_or("", |issue| issue.message.as_str());
         assert!(
-            matches!(ui.tree.kind(self.feedback), Some(NodeKind::Text(text)) if text == message)
+            matches!(ui.tree.text_content(self.feedback), Some(fret_core::text::TextContent::Plain(text)) if text == message)
         );
     }
 

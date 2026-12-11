@@ -107,7 +107,7 @@ fn painted_text_count(ui: &FretTester, needle: &str) -> usize {
         .live_nodes()
         .filter(|&id| {
             ui.tree.is_painted(id)
-                && matches!(ui.tree.kind(id), Some(NodeKind::Text(text)) if text.as_str() == needle)
+                && matches!(ui.tree.text_content(id), Some(fret_core::text::TextContent::Plain(text)) if text == needle)
         })
         .count()
 }

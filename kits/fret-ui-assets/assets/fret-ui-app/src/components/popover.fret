@@ -55,21 +55,22 @@ export component Popover(
         col(
             w: clamp(0dp, 272dp, 100vw),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
-            a11y_label: title,
+            labelled_by: &popover_title,
+            described_by: &popover_description,
         )
             as export part content: Skin<Paint, Typography>
             @portal(to: &host)
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
             on dismiss => emit self::dismiss()
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
-                text(
+                text &popover_title(
                     title,
                     skin: OverlayTitleSkin,
                     font_size: $AppTokens.font.size_md,
                     selectable: false,
                 )
-                if description != "" {
-                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                if description != "" && description != title {
+                    text &popover_description(description, skin: OverlayDescriptionSkin, selectable: true)
                 }
                 slot body
                 slot footer

@@ -1740,8 +1740,8 @@ col(role: .group, a11y_label: "Carousel") {
             Some(accesskit::Live::Polite)
         );
         assert_eq!(
-            ui.tree.kind(status),
-            Some(&fret_core::NodeKind::Text("3 / 3".into()))
+            ui.tree.text_content(status).map(|text| text.as_str()),
+            Some("3 / 3")
         );
     }
 }
@@ -1792,8 +1792,8 @@ fn carousel_clamps_async_shrinks_without_rewriting_the_page() {
             Some(label)
         );
         assert_eq!(
-            ui.tree.kind(part(ui, "status")),
-            Some(&fret_core::NodeKind::Text(status.into()))
+            ui.tree.text_content(part(ui, "status")).map(|text| text.as_str()),
+            Some(status)
         );
     };
     assert_page(&ui, "East", "1 / 4");
@@ -2368,8 +2368,8 @@ export component MinimalInspector() {
         .path;
     assert_eq!(ui.store.get(write_path), Some(&UiValue::Null));
     assert_eq!(
-        ui.tree.kind(node(&ui, "select_placeholder")),
-        Some(&fret_core::NodeKind::Text("Mixed".into()))
+        ui.tree.text_content(node(&ui, "select_placeholder")).map(|text| text.as_str()),
+        Some("Mixed")
     );
     let row = ui.tree.visual_bounds(node(&ui, "property")).unwrap();
     let trigger_bounds = ui.tree.visual_bounds(trigger).unwrap();

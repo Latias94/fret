@@ -78,6 +78,13 @@ export component CraftPage() {
                     }
                 }
                 app::Card &disclosure_card(title: "Disclosure and feedback") {
+                    app::Switch &transfer_activity(
+                        label: "Show transfer activity",
+                        checked <=> transfer_active,
+                    )
+                    if transfer_active {
+                        app::Spinner(label: "Preparing preview", show_label: true)
+                    }
                     app::Tabs &workspace_tabs(
                         items: workspace_tab_items ?? default_tabs,
                         selected <=> workspace_tab,
@@ -98,13 +105,6 @@ export component CraftPage() {
                     }
                     app::ProgressBar(label: "Preview export", value: 64.0)
                     app::Meter(label: "Preview cache", value: 72.0)
-                    app::Switch &transfer_activity(
-                        label: "Show transfer activity",
-                        checked <=> transfer_active,
-                    )
-                    if transfer_active {
-                        app::Spinner(label: "Preparing preview", show_label: true)
-                    }
                 }
             }
             col(w: clamp(300dp, 1fr, 540dp), gap: $app::AppTokens.space.md) {
@@ -162,7 +162,11 @@ export component CraftPage() {
                         description: "Exports use the current display profile.",
                         tone: .Info,
                     )
-                    app::Button(label: "Send sample notification", size: .Sm, variant: .Outline) {
+                    app::HoldButton(
+                        label: "Hold to send sample notification",
+                        size: .Sm,
+                        variant: .Outline,
+                    ) {
                         on activate => emit gallery_toast_preview()
                     }
                 }
@@ -173,6 +177,7 @@ export component CraftPage() {
                             f"{motion_ms ?? 200} / 200 ms",
                             skin: GalleryMonoSkin,
                             role: .status,
+                            a11y_label: f"Motion time: {motion_ms ?? 200} of 200 milliseconds",
                             selectable: false,
                         )
                     }

@@ -1721,7 +1721,7 @@ ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
         let label = match panel_key {
             "menu_panel" => {
                 let [label] = ui.mounted().unwrap().live_nodes().filter(|&node| {
-                    matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == "Rename scene")
+                    matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == "Rename scene")
                 }).collect::<Vec<_>>().try_into().unwrap();
                 label
             }
@@ -2424,8 +2424,8 @@ export component LegacyInspector() {{
         .unwrap();
         settle(&mut ui);
         assert_eq!(
-            ui.tree.kind(keyed(&ui, "property_text")),
-            Some(&NodeKind::Text("Sector 0001".into()))
+            ui.tree.text_content(keyed(&ui, "property_text")).map(|text| text.as_str()),
+            Some("Sector 0001")
         );
         let values = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
         assert_eq!(values.len(), 4, "{theme}");
@@ -2749,7 +2749,7 @@ export component Fixture() {
     assert!(ui.tree.kind(banner.root).is_none());
     assert_eq!(ui.tree.len(), node_count);
     assert_eq!(keyed(&ui, "status"), status);
-    assert_eq!(ui.tree.kind(status), Some(&NodeKind::Text("After".into())));
+    assert_eq!(ui.tree.text_content(status).map(|text| text.as_str()), Some("After"));
     let status_glyphs = glyphs_in(&ui, visual(&ui, status)).collect::<Vec<_>>();
     assert_glyph_text(&ui, &status_glyphs, "After");
     assert_eq!(ui.tree.focused(), Some(editor));

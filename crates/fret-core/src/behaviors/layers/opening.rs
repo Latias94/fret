@@ -412,10 +412,10 @@ impl UiTree {
     /// Opens a layer and saves each affected seat's focus and input surface.
     /// The controller must close an active managed sibling before opening a submenu.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
-        let mut request = OpenPresentation::surface(surface, layer);
-        request.seat = self
+        let seat = self
             .current_input_seat()
             .map(|seat| self.capture_presentation_seat(seat));
+        let request = self.layer_request(surface, layer, seat)?;
         self.open_legacy_presentation(request, false)
     }
 
@@ -426,8 +426,7 @@ impl UiTree {
         layer: Layer,
         seat: SeatId,
     ) -> Result<(), TreeError> {
-        let mut request = OpenPresentation::surface(surface, layer);
-        request.seat = Some(self.capture_presentation_seat(seat));
+        let request = self.layer_request(surface, layer, Some(self.capture_presentation_seat(seat)))?;
         self.open_legacy_presentation(request, false)
     }
 
@@ -438,9 +437,29 @@ impl UiTree {
         layer: Layer,
         opener: Arc<CommandContext>,
     ) -> Result<(), TreeError> {
-        let mut request = OpenPresentation::surface(surface, layer);
+        let mut request = self.layer_request(surface, layer, Some(self.capture_presentation_seat(opener.seat())))?;
         request.source = PresentationSource::CommandContext(opener);
         self.open_legacy_presentation(request, false)
+    }
+
+    fn layer_request(
+        &self,
+        surface: NodeId,
+        layer: Layer,
+        seat: Option<PresentationSeat>,
+    ) -> Result<OpenPresentation<'static>, TreeError> {
+        if let Some(portal) = self.layers.managed_portals.get(&layer.root) {
+            let portal = portal.filter(|portal| portal.host.surface() == surface)
+                .ok_or(TreeError::InvalidLayer)?;
+            let mut request = OpenPresentation::portal_overlay(portal.host, layer, seat.unwrap_or(portal.seat));
+            if layer.placement_target.is_none() && layer.placement.is_none() {
+                request.floating = portal.anchor.map(FloatingSpec::from_anchor);
+            }
+            return Ok(request);
+        }
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.seat = seat;
+        Ok(request)
     }
 
     /// Opens an overlay on a portal host's content box for the primary seat.
@@ -628,7 +647,7 @@ impl UiTree {
         };
         if let Some(portal) = &mut portal {
             // Legacy portal callers provide a source independently of the Layer configuration.
-            if entry_point == EntryPoint::Legacy {
+            if entry_point == EntryPoint::Legacy && !portal.overlay {
                 layer.anchor = portal
                     .opener
                     .map(|opener| opener.node)

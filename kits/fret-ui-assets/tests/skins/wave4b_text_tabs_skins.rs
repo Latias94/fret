@@ -410,7 +410,7 @@ fn number_field_renders_one_selectable_rejection_message() {
     let messages: Vec<_> = ui
         .tree
         .node_ids()
-        .filter(|&node| matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == message))
+        .filter(|&node| matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == message))
         .collect();
     assert_eq!(messages, [*error]);
     assert!(ui.tree.bounds(*error).unwrap().height > 0.0);

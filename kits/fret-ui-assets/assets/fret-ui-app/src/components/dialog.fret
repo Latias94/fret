@@ -167,11 +167,12 @@ component DialogPanel(
         radius: $AppTokens.radius.xl,
         ...root,
         role: match role { .Dialog => .dialog, .AlertDialog => .alertdialog },
-        a11y_label: title,
+        labelled_by: &dialog_title,
+        described_by: &dialog_description,
     ) as export part content: Skin<Paint, Typography> {
         on dismiss => emit self::dismiss()
         row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
-            text(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
+            text &dialog_title(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
                 as export part title: Skin<Paint, Typography>
             frame(skin: AppControl, w: 28px, a11y_label: "Close")
                 as export part close: Skin<Paint> {
@@ -187,8 +188,8 @@ component DialogPanel(
         }
         scroll_view(w: 100%, h: clamp(0dp, .fit, 420dp), axis: .y, overscroll: .contain)
             as export part body: Skin<Paint> {
-            if description != "" {
-                text(description, skin: OverlayDescriptionSkin, selectable: true)
+            if description != "" && description != title {
+                text &dialog_description(description, skin: OverlayDescriptionSkin, selectable: true)
             }
             slot body
         }

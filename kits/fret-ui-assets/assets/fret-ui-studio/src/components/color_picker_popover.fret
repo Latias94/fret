@@ -1,5 +1,5 @@
 @fret(1)
-import { Icons } from "@fret_ui/icons"
+import { Icon, Icons } from "@fret_ui/icons"
 
 import { StudioTokens } from "../themes/dark.fret"
 
@@ -7,7 +7,7 @@ import { StudioDensityTokens } from "../themes/density.fret"
 
 import { StudioPopupSkin } from "./asset_picker_popover.fret"
 
-import { IconButton, StudioAction, StudioButtonSkin } from "./icon_button.fret"
+import { StudioAction, StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
 
 import { ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
 
@@ -293,7 +293,14 @@ export component ColorPickerPopover(
     let view = use_controller_view ? picker_view : confirmed_view ?? picker_view
     let has_projection = view.linear != null
 
-    col(w: 1fr, ...root, key: "color-picker", open <=>? open, disabled: locked) {
+    col(
+        w: 1fr,
+        ...root,
+        key: "color-picker",
+        open <=>? open,
+        disabled: locked,
+        delegate_close: true,
+    ) {
         row(
             w: 1fr,
             align_y: .center,
@@ -621,12 +628,23 @@ export component ColorPickerPopover(
                                 on change(value) => emit self::hex_change(value)
                             }
                         }
-                        IconButton(label: "Close color picker", icon: $Icons.close) as part close {
-                            on activate => {
+                        row(
+                            skin: StudioIconButtonSkin,
+                            align_x: .center,
+                            align_y: .center,
+                            a11y_label: "Close color picker",
+                        ) as part close {
+                            on click => {
                                 set previewing = false
                                 emit write_intent(open, false)
                                 emit self::dismiss()
                             }
+                            Icon(
+                                glyph: $Icons.close,
+                                size: 16dp,
+                                color: $StudioTokens.text.secondary,
+                                a11y: .decorative,
+                            )
                         }
                     }
                     if view.invalid_part == "hex" {

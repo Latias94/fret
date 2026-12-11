@@ -70,8 +70,6 @@ impl FretTester {
                 uri: "",
             }),
             text: text.get_or_insert_with(bundled_text_cache),
-            root_font_size: self.viewport.root_font_size,
-            scale_factor: self.scale_factor(),
             text_scale: 1.0,
             policy: LayoutPolicy::AllBoxes,
         })

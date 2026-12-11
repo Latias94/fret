@@ -234,8 +234,8 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
             start(row_text)
         );
         assert_eq!(
-            ui.tree.kind(caption),
-            Some(&NodeKind::Text("Balanced".into()))
+            ui.tree.text_content(caption).map(|text| text.as_str()),
+            Some("Balanced")
         );
         let disabled = option(&ui, "Disabled");
         assert!(
@@ -311,7 +311,7 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     let trigger = part(&ui, "trigger");
     let label = part(&ui, "value_label");
     let popup = part(&ui, "content");
-    assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("High".into())));
+    assert_eq!(ui.tree.text_content(label).map(|text| text.as_str()), Some("High"));
     assert_eq!(
         ui.tree.semantic_node(trigger).unwrap().described_by,
         Some(label)

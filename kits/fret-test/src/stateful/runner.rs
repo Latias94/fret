@@ -317,8 +317,8 @@ impl Oracle {
                 let changed = self.ui.store.set(path, caption.into());
                 frames.settle(&mut self.ui);
                 assert!(matches!(
-                    self.ui.tree.kind(node(&self.ui, "caption")),
-                    Some(NodeKind::Text(text)) if text.as_str() == caption
+                    self.ui.tree.text_content(node(&self.ui, "caption")),
+                    Some(fret_core::text::TextContent::Plain(text)) if text == caption
                 ));
                 self.observed.caption_updates += usize::from(changed);
             }

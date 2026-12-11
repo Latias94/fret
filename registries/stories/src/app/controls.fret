@@ -4,6 +4,8 @@
 
 import "@fret_ui/app" as app
 
+import { light, dark, high_contrast } from "./_themes.fret"
+
 export import "./_themes.fret"
 
 const choices: List<app::ChoiceItem> = [{ id: 1u64, label: "Atlas" }, { id: 2u64, label: "Orion" }]

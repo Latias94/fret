@@ -560,7 +560,7 @@ fn masked_pin_rtl_slot_clicks_and_delayed_receipt_keep_the_code_private() {
     expect_event(&mut ui, "pin.complete", Some(CODE));
     assert!(!ui.acknowledge_base_write(&complete, receipt));
     for slot in &slots {
-        assert!(matches!(ui.tree.kind(*slot), Some(NodeKind::Text(text)) if text == "•"));
+        assert!(matches!(ui.tree.text_content(*slot), Some(fret_core::text::TextContent::Plain(text)) if text == "•"));
     }
     let first = ui.tree.visual_bounds(slots[0]).unwrap();
     for (slot, point, caret) in [

@@ -170,20 +170,18 @@ fn controls_story_drags_the_range_and_switches_palettes() {
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.controls").unwrap();
     let mut ui = mount(load(story), story);
-    let track = ui.tree.find_by_key(ui.root(), "slider_track").unwrap();
-    let lower = ui.tree.find_by_key(track, "slider_thumb").unwrap();
+    let track = package_fixtures::part(&ui, "track");
+    let rail = ui.tree.children(track)[0];
+    let thumb = Finder::Label("Minimum").and(Finder::Role(SemanticsRole::Slider));
+    let [lower] = thumb.find(&ui.snapshot())[..] else {
+        panic!("expected one minimum slider thumb");
+    };
     let before = ui.tree.bounds(lower).unwrap();
-    ui.drag(&Finder::Key("slider_thumb"), [80.0, 0.0], true)
-        .unwrap();
+    ui.drag(&thumb, [80.0, 0.0], true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.tree.bounds(lower).unwrap().x > before.x);
-    let range = ui.mounted().unwrap().namespace().qualify("range");
-    let range = ui
-        .store
-        .get(ui.store.find_path(&range).unwrap())
-        .unwrap()
-        .as_list()
-        .unwrap();
+    let range = ui.mounted().unwrap().state_path(None, "range").unwrap();
+    let range = ui.store.get(range).unwrap().as_list().unwrap();
     assert!(range[0].as_f64().unwrap() > 25.0);
     assert_eq!(range[1].as_f64(), Some(75.0));
 
@@ -193,7 +191,7 @@ fn controls_story_drags_the_range_and_switches_palettes() {
             .unwrap()
             .unwrap();
         ui.pump(Duration::ZERO).unwrap();
-        let color = ui.tree.style(track).unwrap().background;
+        let color = ui.tree.style(rail).unwrap().background;
         assert!(
             !colors.contains(&color),
             "{theme} should repaint the slider track"
@@ -232,25 +230,27 @@ fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
     let story = catalog.get("app.workspace").unwrap();
     let mut ui = mount(load(story), story);
     let fixture = story.header.fixture.unwrap();
-    let namespace = ui.mounted().unwrap().namespace().clone();
+    let page = ui.tree.find_by_key(ui.root(), "workspace_page").unwrap();
     let open = ui
-        .store
-        .find_path(&namespace.qualify("export_open"))
+        .mounted()
+        .unwrap()
+        .state_path(Some(page), "export_open")
         .unwrap();
-    let launch = || Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button));
+    let button = |label| Finder::Label(label).and(Finder::Role(SemanticsRole::Button));
     for (finder, name, is_open) in [
-        (launch(), "gallery.export", true),
-        (Finder::Key("dialog_cancel"), "gallery.export.cancel", false),
-        (launch(), "gallery.export", true),
-        (
-            Finder::Key("dialog_confirm"),
-            "gallery.export.confirm",
-            false,
-        ),
+        (button("Export project…"), "gallery.export", true),
+        (button("Cancel"), "gallery.export.cancel", false),
+        (button("Export project…"), "gallery.export", true),
+        (button("Export"), "gallery.export.confirm", false),
     ] {
         let (action, payload) = trigger(&mut ui, finder);
         assert_eq!(ui.store.action_interner().resolve(action), Some(name));
-        fixture.apply_action(&mut ui.store, &namespace, "", action, payload.as_ref());
+        ui.with_mount(|_, store, _, mount| {
+            fixture.apply_action_at(store, action, payload.as_ref(), |_, name| {
+                mount.state_path(Some(page), name)
+            });
+        })
+        .unwrap();
         ui.pump(Duration::from_millis(240)).unwrap();
         assert_eq!(ui.store.get(open), Some(&UiValue::Bool(is_open)));
         assert_eq!(
@@ -405,11 +405,7 @@ export component Story() wraps headless::{controller} {{
             value_type = if control == "switch" { "Bool" } else { "Bool?" },
         );
         let mut independent = mount(parse_blueprint(&minimal).unwrap(), story);
-        let finder = if control == "switch" {
-            Finder::Key("switch")
-        } else {
-            Finder::Key("checkbox")
-        };
+        let finder = Finder::Label(label).and(Finder::Role(role));
         replay_toggle(&mut official, finder, path, role);
         replay_toggle(
             &mut independent,

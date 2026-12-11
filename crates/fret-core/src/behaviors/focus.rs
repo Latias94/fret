@@ -1563,7 +1563,7 @@ impl UiTree {
                 .map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
-            self.styles.flags.get(id).filter(|_| self.eligibility(id).is_interaction_branch());
+            self.styles.flags.get(id).filter(|_| self.eligibility(id).allows(Interaction::Focus));
         fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.can_focus(id)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
         pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
@@ -1912,6 +1912,7 @@ impl UiTree {
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
+        self.layers.managed_portals.remove(&id);
         self.layers.next_command_openers.remove(&id);
         self.layers.outside_exempt.remove(&id);
         self.scope_tree.retire_node(id);

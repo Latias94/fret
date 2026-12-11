@@ -2082,7 +2082,7 @@ export component Scene() {
             }
             if name == "studio" {
                 let severity = ui.tree.node_ids().find(|&node| {
-                    matches!(ui.tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == "Success")
+                    matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == "Success")
                 }).expect("success severity cell");
                 let repeat = find(&ui, Finder::Key("repeats"));
                 let severity = ui.tree.bounds(severity).unwrap();

@@ -288,6 +288,10 @@ impl MountedBundle {
         for site_pos in 0..self.portal_sites.len() {
             let index = self.portal_sites[site_pos];
             let node_id = self.nodes[index].node;
+            let managed = (self.nodes[index].part_name.as_deref() == Some("content"))
+                .then(|| self.layer_part_owner(index))
+                .flatten()
+                .filter(|&owner| self.presence_property(owner).is_some());
             let visible = self.nodes[index].visible;
             let exiting = self.nodes[index].exiting;
             let open = tree.layer_surface(node_id).is_some();
@@ -315,12 +319,20 @@ impl MountedBundle {
             }
             let open = tree.layer_surface(node_id).is_some();
             let Some(stamp) = live_stamp else {
+                if managed.is_some() {
+                    tree.configure_managed_portal(node_id, None, None)
+                        .map_err(tree_error)?;
+                }
                 continue;
             };
             let anchor = match self.portal_anchor(index, tree, store)? {
                 Some(Some((_, target))) if tree.is_available(target.node) => Some(target.node),
                 Some(_) => {
                     self.portal_seats.remove(&node_id);
+                    if managed.is_some() {
+                        tree.configure_managed_portal(node_id, None, None)
+                            .map_err(tree_error)?;
+                    }
                     if open {
                         let _ = tree.close_layer(node_id);
                     }
@@ -329,7 +341,7 @@ impl MountedBundle {
                 }
                 None => None,
             };
-            if open || self.retired_portals.contains(&node_id) {
+            if managed.is_none() && (open || self.retired_portals.contains(&node_id)) {
                 continue;
             }
             let node = &self.nodes[index];
@@ -360,10 +372,7 @@ impl MountedBundle {
             } else {
                 PortalModal::Surface
             };
-            let Some(portal) = tree.capture_portal_host(surface, host.node, clip, modal) else {
-                tree.park_layer(node_id).map_err(tree_error)?;
-                continue;
-            };
+            let portal = tree.capture_portal_host(surface, host.node, clip, modal);
             let anchor = anchor.map(|target| {
                 let placement = self.directive(node, index, "@anchor_to:placement", tree, store);
                 let collision = self
@@ -378,6 +387,20 @@ impl MountedBundle {
                         || collision == selector("flip_shift"),
                 }
             });
+            if let Some(owner) = managed {
+                let destination = portal.map(|host| (host, tree.capture_presentation_seat(stamp.seat)));
+                if tree
+                    .configure_managed_portal(node_id, destination, anchor)
+                    .map_err(tree_error)?
+                {
+                    self.changed_properties.insert(self.nodes[owner].node);
+                }
+                continue;
+            }
+            let Some(portal) = portal else {
+                tree.park_layer(node_id).map_err(tree_error)?;
+                continue;
+            };
             let explicit_layer = self
                 .directive(node, index, "@portal:layer", tree, store)
                 .map(|(_, hash)| hash);

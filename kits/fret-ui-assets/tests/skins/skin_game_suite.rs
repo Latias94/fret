@@ -398,8 +398,8 @@ fn inventory_slot_card_stacks_label_quantity_and_cooldown_vertically() {
             .live_nodes()
             .find(|&id| {
                 matches!(
-                    ui.tree.kind(id),
-                    Some(fret_core::NodeKind::Text(text)) if text.as_str() == needle
+                    ui.tree.text_content(id),
+                    Some(fret_core::text::TextContent::Plain(text)) if text == needle
                 )
             })
             .unwrap_or_else(|| panic!("missing text node `{needle}`"));

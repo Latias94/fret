@@ -262,8 +262,6 @@ export component Large() { frame @theme(apply: large) { Caption() } }
             root,
             source: None,
             text: &mut text,
-            root_font_size: viewport.root_font_size,
-            scale_factor: 1.0,
             text_scale: 1.0,
             policy: LayoutPolicy::Preview,
         });
@@ -322,8 +320,6 @@ fn clipping_a_retained_exit_is_not_a_settled_layout_failure() {
             root,
             source: None,
             text: &mut TextLayoutCache::new(),
-            root_font_size: viewport.root_font_size,
-            scale_factor: 1.0,
             text_scale: 1.0,
             policy: LayoutPolicy::AllBoxes,
         })

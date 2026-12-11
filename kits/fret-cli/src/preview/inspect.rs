@@ -89,8 +89,6 @@ pub(super) fn collect_layout(
         root: mounted.root(),
         source: Some(source),
         text,
-        root_font_size: fixture.root_font_size,
-        scale_factor: report.fixture.scale,
         text_scale: fixture.text_scale,
         policy: LayoutPolicy::Preview,
     };

@@ -270,11 +270,13 @@ pub(crate) const TOGGLE_GROUP: ControlSpec = ControlSpec {
     ..RADIO_GROUP
 };
 
+const TOOLBAR_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(ITEM.0, Count::ZeroOrMore)];
+
 pub(crate) const TOOLBAR: ControlSpec = ControlSpec {
     tag: "toolbar",
     kind: ControlKind::Toolbar,
-    parts: &ITEM_PARTS,
-    schema_parts: &schema_parts(ITEM_PARTS),
+    parts: &TOOLBAR_PARTS,
+    schema_parts: &schema_parts(TOOLBAR_PARTS),
     ports: &[],
     properties: &[ORIENTATION],
     projections: &[project(None, Role::Toolbar, P::empty(), GROUP_STATUS)],

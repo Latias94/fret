@@ -375,6 +375,10 @@ impl vm::VmInputs for Inputs<'_> {
         self.environment.map_or(1.0, |env| env.scale)
     }
 
+    fn sandbox_limits(&self) -> Option<&crate::SandboxLimits> {
+        self.mount.sandbox.as_ref().map(|sandbox| &sandbox.policy.limits)
+    }
+
     fn allow_mod_hdr_headroom(&self) -> bool {
         self.mount.profile.allow_mod_hdr_headroom
     }
@@ -2124,6 +2128,7 @@ impl<'a> Projection<'a> {
         });
         match evaluated {
             Ok(outcome) => outcome,
+            Err(vm::VmFault::Budget) => Ok(()),
             Err(_) => {
                 self.sample_property(name, binding, input, node, None);
                 if text_binding && let Some(staged) = &mut self.staged_text {

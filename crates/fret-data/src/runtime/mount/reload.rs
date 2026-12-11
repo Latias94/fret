@@ -1084,8 +1084,9 @@ impl MountedBundle {
         environment: Option<crate::SurfaceEnvironment>,
     ) -> bool {
         let environment = environment.or(self.environment);
-        let same_view = self.structure_environment == environment
-            && self.structure_direction == tree.root_direction();
+        let direction = store.locale_direction().unwrap_or_else(|| tree.root_direction());
+        let same_view =
+            self.structure_environment == environment && self.structure_direction == direction;
         (!self.has_structural_loops
             || same_view
                 && self
@@ -1286,6 +1287,7 @@ impl MountedBundle {
         options.parent = None;
         let mut staging = UiTree::new();
         staging.set_root_language(tree.root_direction(), tree.root_locale().map(SmolStr::new));
+        store.sync_tree_language(&mut staging);
         let mut candidate =
             bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reconcile)))?;
         for (&seat, &generation) in &self.seat_generations {

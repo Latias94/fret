@@ -569,8 +569,8 @@ col() {
         assert_eq!(meter.max_numeric_value(), Some(100.0));
         assert_eq!(meter.value(), Some(reading));
         assert!(ui.snapshot().nodes.iter().any(|node| matches!(
-            ui.tree.kind(node.id),
-            Some(fret_core::NodeKind::Text(value)) if value == reading
+            ui.tree.text_content(node.id),
+            Some(fret_core::text::TextContent::Plain(value)) if value == reading
         )));
     }
 }
@@ -747,8 +747,8 @@ export component Main() {
             .live_nodes()
             .filter(|&node| {
                 matches!(
-                    ui.tree.kind(node),
-                    Some(fret_core::NodeKind::Text(content)) if content.as_str() == expected
+                    ui.tree.text_content(node),
+                    Some(fret_core::text::TextContent::Plain(content)) if content == expected
                 )
             })
             .collect();

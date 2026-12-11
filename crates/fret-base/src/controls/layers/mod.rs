@@ -102,6 +102,11 @@ const ANCHORED_PARTS: [ControlPartSpec; 3] = [
     MODAL_PARTS[1],
     MODAL_PARTS[2],
 ];
+const TOOLTIP_PARTS: [ControlPartSpec; 3] = [
+    ANCHORED_PARTS[0],
+    ControlPartSpec::new(CONTENT.0, Count::ZeroOrOne),
+    ANCHORED_PARTS[2],
+];
 const POPOVER_PARTS: [ControlPartSpec; 3] = [
     ANCHORED_PARTS[0].with_routes(&["context"]),
     ANCHORED_PARTS[1],
@@ -244,8 +249,8 @@ pub(crate) const TOOLTIP: ControlSpec = ControlSpec {
     ..overlay_spec(
         "tooltip",
         ControlKind::Tooltip,
-        &ANCHORED_PARTS,
-        &schema_parts(ANCHORED_PARTS),
+        &TOOLTIP_PARTS,
+        &schema_parts(TOOLTIP_PARTS),
         &[
             ROOT,
             DISMISS,

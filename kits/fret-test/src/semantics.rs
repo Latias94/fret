@@ -204,7 +204,12 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
             && !labelled(node)
             && !label.is_some_and(labelled)
         {
-            issue("has actions that need an accessible label");
+            issue(&format!(
+                "has actions that need an accessible label ({:?}, key {:?}, actions {:?})",
+                sem.role,
+                node.key,
+                sem.actions & named_action,
+            ));
         }
     }
     if errors.is_empty() {

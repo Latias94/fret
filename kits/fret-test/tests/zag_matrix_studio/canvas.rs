@@ -353,7 +353,7 @@ export component Main() {
     let playhead = keyed(&ui, "timeline-playhead");
     let assert_frame = |ui: &FretTester, expected: &str| {
         assert!(
-            matches!(ui.tree.kind(playhead), Some(fret_core::NodeKind::Text(value)) if value == expected)
+            matches!(ui.tree.text_content(playhead), Some(fret_core::text::TextContent::Plain(value)) if value == expected)
         );
     };
     assert_frame(&ui, &format!("Frame {:.0}", moved.time_secs * 24.0));

@@ -485,7 +485,7 @@ fn moving_targets_and_damage_slots_at_120hz_keep_layout_and_work_bounded() {
                 "frame {frame}: {observed:?} != {expected:?}"
             );
         }
-        assert_eq!(tree.kind(damage_slot), Some(&NodeKind::Text("99!".into())));
+        assert_eq!(tree.text_content(damage_slot).map(|text| text.as_str()), Some("99!"));
     }
 
     #[cfg(not(debug_assertions))]

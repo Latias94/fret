@@ -279,6 +279,27 @@ fn text_length(length: Length, viewport: ViewportMetrics) -> Option<f32> {
 }
 
 impl UiTree {
+    /// Returns the winning font size with its authored unit, after typography inheritance
+    /// and lexical theme resolution.
+    pub fn effective_font_size(&self, id: NodeId) -> Option<Length> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let length = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes.metrics.present(slots.metrics_id).contains(Flags::OVERRIDE_FONT_SIZE).then_some(())?;
+            match metrics.font_size {
+                MetricField::Literal(size) => Some(size),
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[1],
+                ) {
+                    Some(ThemeMetricValue::Length(size)) => Some(size),
+                    _ => None,
+                },
+            }
+        });
+        length.or_else(|| self.text_style(id).map(|style| style.font_size))
+    }
+
     /// Reserves room for new lexical scopes, including slots released by retiring nodes.
     /// A scope borrowed by a survivor remains charged until its last holder leaves.
     pub fn reserve_theme_scope_replacement(

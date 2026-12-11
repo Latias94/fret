@@ -1166,7 +1166,7 @@ impl Build<'_> {
             (record.tag == rom::DIRECTIVE_ATTACHMENT
                 && matches!(
                     self.mount.bundle.string(record.symbol),
-                    Some("attach_to" | "input_seat")
+                    Some("attach_to" | "input_seat" | "theme" | "portal" | "anchor_to")
                 ))
             .then_some((site.instance, index))
         }));

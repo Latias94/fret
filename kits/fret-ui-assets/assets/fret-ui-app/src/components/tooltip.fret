@@ -95,15 +95,16 @@ export component HoverCard(
         col(
             w: clamp(0dp, 272dp, 100vw),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
-            a11y_label: title,
+            labelled_by: &hover_card_title,
+            described_by: &hover_card_description,
         )
             as export part content: Skin<Paint, Typography>
             @portal(to: &host)
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
-                text(title, skin: OverlayTitleSkin, selectable: false)
-                if description != "" {
-                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                text &hover_card_title(title, key: "hover_card_title", skin: OverlayTitleSkin, selectable: false)
+                if description != "" && description != title {
+                    text &hover_card_description(description, key: "hover_card_description", skin: OverlayDescriptionSkin, selectable: true)
                 }
                 slot
             }
