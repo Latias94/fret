@@ -933,7 +933,10 @@ impl StyleColumns {
             Some(ContainerTopology::Col) => FlexDirection::Column,
             Some(ContainerTopology::Flow) => {
                 let layout = &self.layout[id];
-                match (query.flow_axis.unwrap_or(layout.flow_axis), layout.flex_direction.is_reverse()) {
+                match (
+                    query.flow_axis.unwrap_or(layout.flow_axis),
+                    layout.flex_direction.is_reverse(),
+                ) {
                     (LayoutAxis::X, false) => FlexDirection::Row,
                     (LayoutAxis::X, true) => FlexDirection::RowReverse,
                     (LayoutAxis::Y, false) => FlexDirection::Column,

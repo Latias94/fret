@@ -60,7 +60,11 @@ export component Stepper(
                 }
                 fill suffix {
                     if step.completed {
-                        text &completed("Completed", font_size: $AppTokens.font.size_xs, selectable: false)
+                        text &completed(
+                            "Completed",
+                            font_size: $AppTokens.font.size_xs,
+                            selectable: false,
+                        )
                     }
                 }
             }

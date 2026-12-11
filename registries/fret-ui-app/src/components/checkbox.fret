@@ -76,6 +76,7 @@ export component Checkbox(
                 }
             }
         }
-        text(label, key: "checkbox_label", selectable: false) as export part label: Skin<Paint, Typography>
+        text(label, key: "checkbox_label", selectable: false)
+            as export part label: Skin<Paint, Typography>
     }
 }

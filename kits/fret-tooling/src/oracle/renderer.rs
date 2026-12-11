@@ -164,7 +164,9 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
     while let Some((id, transparent_parent)) = stack.pop() {
         let style = tree.style(id);
         if (tree.layers().is_layer_root(id) && !tree.layers().contains(id))
-            || style.as_ref().is_some_and(|style| style.display == Display::None)
+            || style
+                .as_ref()
+                .is_some_and(|style| style.display == Display::None)
         {
             continue;
         }

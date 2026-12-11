@@ -578,7 +578,10 @@ pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
     ("aria_live", &["off", "polite", "assertive"]),
     ("aria_orientation", &["horizontal", "vertical"]),
     ("aria_sort", &["none", "ascending", "descending", "other"]),
-    ("aria_current", &["page", "step", "location", "date", "time"]),
+    (
+        "aria_current",
+        &["page", "step", "location", "date", "time"],
+    ),
     ("cursor", CURSOR_CASES),
     (
         "ime_purpose",

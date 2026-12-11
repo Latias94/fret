@@ -3,7 +3,7 @@ import { StudioTokens } from "../themes/dark.fret"
 
 import { StudioDensityTokens } from "../themes/density.fret"
 
-import { OutlinerItem, OutlinerRow } from "./outliner_row.fret"
+import { OutlinerItem, OutlinerPoolRow, OutlinerRow } from "./outliner_row.fret"
 
 export component TreeOutlinerRow(
     item: OutlinerItem = { id: 0u64, label: "Object" },
@@ -33,11 +33,10 @@ export component TreeOutlinerRow(
 }
 
 export(package) component TreeOutlinerPoolRow() {
-    state row_key: RowKey = 0u64
+    state row_key: String = ""
     state label: String = ""
 
-    OutlinerRow(row_key: row_key, label: label, pooled: true)
-        as export part item = item: Skin<Paint> {
+    OutlinerPoolRow(row_key: row_key, label: label) as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>

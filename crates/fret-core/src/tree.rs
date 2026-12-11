@@ -1411,7 +1411,7 @@ impl UiTree {
         let layout = &self.styles.layout[id];
         let flags = &self.styles.flags[id];
         let style = TextStyle::defaulted(self.text_styles.get(id));
-        let capped_to_one_line = self.node_text_leaf_payload(id).map_or_else(
+        let capped_to_one_line = self.node_text_leaf_options(id).map_or_else(
             || style.max_lines.is_some_and(|lines| lines.get() == 1),
             |leaf| leaf.max_lines.is_some_and(|lines| lines.get() == 1),
         );
@@ -1679,8 +1679,10 @@ impl UiTree {
 
     fn apply_live_text_value(&mut self, id: NodeId, value: &UiValue) -> bool {
         let edit = &self.text_edits[id];
-        let accepts_update = self.write_binding(id, "value").is_some()
-            || edit.config().is_some() && !edit.composing() && edit.is_draft_unmodified();
+        let accepts_update = self.write_binding(id, "value").map_or_else(
+            || edit.config().is_some() && !edit.composing() && edit.is_draft_unmodified(),
+            |binding| binding.commit == crate::CommitPolicy::Change,
+        );
         if !accepts_update {
             return false;
         }

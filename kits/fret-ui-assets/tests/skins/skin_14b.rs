@@ -2,8 +2,7 @@ use std::borrow::Cow;
 
 use fret_base::{CONTROL_TAGS, PartId};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId,
-    SeatId,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, SeatId,
     input::PointerPhase,
     layout::{Direction, ViewportMetrics},
     semantics::{SemanticsFlags, SemanticsRole},

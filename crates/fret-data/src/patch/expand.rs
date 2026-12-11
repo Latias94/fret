@@ -255,6 +255,17 @@ impl CompiledModule {
         self.entry_template_name(name).is_some()
     }
 
+    pub(super) fn is_row_pool_template(&self, name: &str) -> bool {
+        if self.is_entry_template(name) {
+            return true;
+        }
+        #[cfg(feature = "source")]
+        if let Some(compilation) = self.source.compilation.as_deref() {
+            return compilation.internal_row_entries.contains(name);
+        }
+        false
+    }
+
     /// Names of all entry templates callable from the root document, including re-exports.
     pub fn entry_template_names(&self) -> Vec<&str> {
         #[cfg(feature = "source")]
@@ -341,6 +352,7 @@ impl CompiledModule {
                 .source_entries()
                 .map_err(|error| invalid(Span::default(), error.to_string()))?
                 .into_iter()
+                .filter(|(name, _)| !compilation.internal_row_entries.contains(name))
                 .map(|(name, owner)| {
                     let span = compilation.node_sources.get((owner, 0));
                     (name, span.unwrap_or_default())

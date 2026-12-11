@@ -1854,7 +1854,9 @@ impl Checker<'_> {
             let strict_dot_enum = matches!(n, "display" | "border_style");
             let allows_string = matches!(n, "nine_slice_x" | "nine_slice_y" | "visible_chars_mode");
             let wrong_type = strict_dot_enum && value.ty != TY_U64_ID
-                || n == "aria_current" && value.ty != TY_NULL_LITERAL && !matches!(base(value.ty), TY_BOOL_ID | TY_U64_ID);
+                || n == "aria_current"
+                    && value.ty != TY_NULL_LITERAL
+                    && !matches!(base(value.ty), TY_BOOL_ID | TY_U64_ID);
             let invalid_origin = value.ty != TY_NULL_LITERAL
                 && analysis.origins(&value).flatten().any(|origin| {
                     if base(origin.ty) == TY_U64_ID {
@@ -1937,12 +1939,18 @@ impl Checker<'_> {
             .filter(|nominal| nominal.kind == NominalTypeKind::Struct)
             .map(|nominal| nominal.members.clone());
         let Some(members) = members else {
-            self.error(site, node, "E205", "box_shadow expects a shadow record or null");
+            self.error(
+                site,
+                node,
+                "E205",
+                "box_shadow expects a shadow record or null",
+            );
             return None;
         };
-        if let Some((name, _)) = members.iter().find(|(name, _)| {
-            !FIELDS.iter().any(|(allowed, _)| name == allowed)
-        }) {
+        if let Some((name, _)) = members
+            .iter()
+            .find(|(name, _)| !FIELDS.iter().any(|(allowed, _)| name == allowed))
+        {
             self.error(site, node, "E205", format!("unknown shadow field `{name}`"));
             return None;
         }
@@ -1980,7 +1988,10 @@ impl Checker<'_> {
         }
         let ty = self.checked.types.anonymous(
             NominalTypeKind::Struct,
-            FIELDS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect(),
+            FIELDS
+                .iter()
+                .map(|(name, ty)| ((*name).into(), *ty))
+                .collect(),
         );
         let ty = self.type_result(ty, site, node)?;
         let shadow = self.slotted(site, node, ty, fields)?;
@@ -3197,12 +3208,19 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "a11y_role"
         | "a11y_live" | "aria_live" | "cursor" | "border_style" | "nine_slice_x"
         | "nine_slice_y" => TY_U64_ID,
-        "a11y_label" | "aria_label" | "a11y_description" | "aria_description"
-        | "a11y_keyshortcuts" | "aria_keyshortcuts" | "aria_roledescription" => nullable(TY_STRING_ID),
+        "a11y_label"
+        | "aria_label"
+        | "a11y_description"
+        | "aria_description"
+        | "a11y_keyshortcuts"
+        | "aria_keyshortcuts"
+        | "aria_roledescription" => nullable(TY_STRING_ID),
         "aria_hidden" | "aria_invalid" | "a11y_invalid" | "aria_busy" => TY_BOOL_ID,
         "aria_expanded" | "aria_required" => nullable(TY_BOOL_ID),
         "aria_errormessage" | "aria_orientation" | "aria_sort" => nullable(TY_U64_ID),
-        "touch_action" | "safe_area" | "fill_rule" | "stroke_linecap" | "stroke_linejoin" => TY_U64_ID,
+        "touch_action" | "safe_area" | "fill_rule" | "stroke_linecap" | "stroke_linejoin" => {
+            TY_U64_ID
+        }
         "stroke_width" => TY_LENGTH_ID,
         _ => return None,
     })

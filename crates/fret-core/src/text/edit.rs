@@ -787,7 +787,10 @@ impl UiTree {
         reason: ChangeReason,
     ) {
         use CommitPolicy::{Change, Session};
-        if changed && let Some(binding) = self.write_binding(id, "value") {
+        if changed
+            && !self.secret_text(id)
+            && let Some(binding) = self.write_binding(id, "value")
+        {
             let edit = &mut self.text_edits[id];
             match binding.commit {
                 Change => {

@@ -186,7 +186,8 @@ fn attach_outliner(ui: &mut FretTester) {
                 row
             })
             .collect();
-        base.set_tree_view_rows_by_key(tree, store, id, rows).unwrap();
+        base.set_tree_view_rows_by_key(tree, store, id, rows)
+            .unwrap();
     })
     .unwrap();
 }
@@ -637,7 +638,11 @@ fn gallery_data() -> DataStore {
             ])
         }),
     );
-    set_list(&mut store, "gallery.outliner_selection", [CAMERA_KEY.into()]);
+    set_list(
+        &mut store,
+        "gallery.outliner_selection",
+        [CAMERA_KEY.into()],
+    );
     set_list(&mut store, "gallery.outliner_expanded", [SCENE_KEY.into()]);
     set_list(
         &mut store,
@@ -3557,7 +3562,6 @@ export component Fixture() {{
 
 #[test]
 fn number_field_formats_precision_and_commits_a_cleared_nullable_value() {
-
     let mut ui = mount_registry_fixture(
         "app",
         "Fixture",
@@ -4338,7 +4342,10 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let viewport = package_fixtures::parts(&tester, "viewport")
         .find(|&node| tester.tree.parent(node) == Some(external))
         .unwrap();
-    assert_eq!(tester.tree.find_by_key(viewport, "projection"), Some(projection));
+    assert_eq!(
+        tester.tree.find_by_key(viewport, "projection"),
+        Some(projection)
+    );
     assert!(
         matches!(tester.tree.text_content(projection), Some(fret_core::text::TextContent::Plain(value)) if value == "Active|true|false|true|true")
     );
@@ -4425,10 +4432,18 @@ ContextMenu(key: "context", open <=> context_open, items: [
     let layer = tester.tree.surface_layers(root).next().unwrap();
     assert_eq!(layer.placement_target, Some(PlacementTarget::Point(point)));
     assert_eq!(layer.root, panel);
-    let context = tester.tree.layer_command_context(panel, SeatId::PRIMARY).unwrap();
+    let context = tester
+        .tree
+        .layer_command_context(panel, SeatId::PRIMARY)
+        .unwrap();
     assert_eq!(context.entity(), Some(&text("camera")));
     assert_eq!(context.focus(), Some(source));
-    assert_eq!(Finder::Role(SemanticsRole::Separator).find(&tester.snapshot()).len(), 1);
+    assert_eq!(
+        Finder::Role(SemanticsRole::Separator)
+            .find(&tester.snapshot())
+            .len(),
+        1
+    );
     let [check] = Finder::Role(SemanticsRole::MenuItemCheckBox)
         .find(&tester.snapshot())
         .try_into()
@@ -4937,11 +4952,16 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
 
     let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret_ui/studio/", false);
     let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
-    let row = outliner(&tester).row_node_by_key(&CAMERA_KEY.into()).unwrap();
+    let row = outliner(&tester)
+        .row_node_by_key(&CAMERA_KEY.into())
+        .unwrap();
     let label = tester.tree.find_by_key(row, "label").unwrap();
     for theme in ["light", "dark", "high-contrast", "light"] {
         set_gallery_palette(&mut tester, theme);
-        assert_eq!(outliner(&tester).row_node_by_key(&CAMERA_KEY.into()), Some(row));
+        assert_eq!(
+            outliner(&tester).row_node_by_key(&CAMERA_KEY.into()),
+            Some(row)
+        );
         assert_eq!(tester.tree.find_by_key(row, "label"), Some(label));
         assert_eq!(
             tester.tree.style(row).unwrap().background,

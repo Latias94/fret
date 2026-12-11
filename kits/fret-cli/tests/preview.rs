@@ -861,12 +861,13 @@ export component Main() {
     fs::write(&path, overlapping).unwrap();
     preview(&args[..3], true);
     let failed = preview(&args, false);
-    assert!(failed["oracle"]["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|finding| finding["rule_id"] == "text-scale-2x"
-            && finding["measurements"]["new_overlap"].is_object()),
+    assert!(
+        failed["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "text-scale-2x"
+                && finding["measurements"]["new_overlap"].is_object()),
         "{failed}"
     );
 

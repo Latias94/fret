@@ -53,11 +53,17 @@ impl InlineIcon {
         let Some(path) = self.path else {
             return Ok(());
         };
-        let stroke = self.stroke_width.filter(|width| width.is_finite() && *width > 0.0);
+        let stroke = self
+            .stroke_width
+            .filter(|width| width.is_finite() && *width > 0.0);
         let (style, cap, join) = if let Some(width) = stroke {
             (IconStyle::Stroke { width }, self.cap, self.join)
         } else {
-            let style = if self.even_odd { IconStyle::EvenOddFill } else { IconStyle::Fill };
+            let style = if self.even_odd {
+                IconStyle::EvenOddFill
+            } else {
+                IconStyle::Fill
+            };
             (style, StrokeLineCap::default(), StrokeLineJoin::default())
         };
         let view_box = self.view_box.unwrap_or(Icon::DEFAULT_VIEW_BOX);

@@ -118,7 +118,12 @@ component SelectControl<K>(
                 as export part value_label: Skin<Paint, Typography>
             Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
         }
-        col(key: "select_options", w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
+        col(
+            key: "select_options",
+            w: 272dp,
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            pad: $AppTokens.space.xs,
+        )
             as export part content: Skin<Paint, Typography>
             @portal(to: &host)
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {

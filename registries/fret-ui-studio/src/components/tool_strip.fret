@@ -106,8 +106,7 @@ export component ToolStrip(
             for item in tools key item.id {
                 let selected = item.id == active_key
                 if let checked = item.checked {
-                    ToolToggle(item: item, selected: selected, checked: checked)
-                        as part item {
+                    ToolToggle(item: item, selected: selected, checked: checked) as part item {
                         on activate => emit self::activate(item.id)
                     }
                 } else {

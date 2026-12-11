@@ -49,11 +49,16 @@ export component AssetPickerRow(
 }
 
 export(package) component AssetPickerPoolRow() {
-    state row_key: RowKey = 0u64
+    state row_key: String = ""
     state label: String = ""
 
-    AssetPickerRow(row_key: row_key, label: label) as export part item = item: Skin<Paint> {
-        export part label = label: Skin<Paint, Typography>
+    row(w: 1fr, align_y: .center, skin: StudioSelectionSkin, item_key: row_key, a11y_label: label)
+        as export part item: Skin<Paint> {
+        when .disabled { bg: $StudioTokens.surface.input }
+        text(label, w: 1fr, truncate: true, selectable: false)
+            as export part label: Skin<Paint, Typography> {
+            when .disabled { color: $StudioTokens.text.disabled }
+        }
     }
 }
 

@@ -149,10 +149,7 @@ fn teams(callsign: &str, reverse: bool) -> UiValue {
                 ("label", "Red team".into()),
                 ("faction", 1_u64.into()),
                 ("affiliation", "Enemy".into()),
-                (
-                    "players",
-                    UiValue::List([player(3, 1, "Northwind")].into()),
-                ),
+                ("players", UiValue::List([player(3, 1, "Northwind")].into())),
             ]),
         ]
         .into(),
@@ -418,24 +415,38 @@ export component Palette() {
 "#
     .to_owned();
     for name in ["panel", "track"].into_iter().chain(inks) {
-        writeln!(source, "frame(w: 16px, h: 16px, key: \"{name}\", bg: $GameTokens.{name})")
-            .unwrap();
+        writeln!(
+            source,
+            "frame(w: 16px, h: 16px, key: \"{name}\", bg: $GameTokens.{name})"
+        )
+        .unwrap();
     }
     source.push_str("    }\n}\n");
     let size = (720., 400.);
-    let mut ui = mount(fixture(source.as_bytes()), "Palette", size, DataStore::new());
-    let token = |ui: &FretTester, name: &str| {
-        ui.tree.style(node(ui, name)).unwrap().background
-    };
+    let mut ui = mount(
+        fixture(source.as_bytes()),
+        "Palette",
+        size,
+        DataStore::new(),
+    );
+    let token = |ui: &FretTester, name: &str| ui.tree.style(node(ui, name)).unwrap().background;
     let luminance = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
     let over_white = |color: Color| luminance(color) * color.a + (1.0 - color.a);
     for (high_contrast, theme) in [(false, "desktop"), (true, "high_contrast")] {
         let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(size.into()), 1.0, 1.0);
         environment.high_contrast = high_contrast;
-        ui.store.set_surface_environment(&ui.tree, ui.root(), environment);
+        ui.store
+            .set_surface_environment(&ui.tree, ui.root(), environment);
         pump(&mut ui);
         let panel = token(&ui, "panel");
-        assert_eq!(panel, if high_contrast { Color::BLACK } else { Color::from_hex("#0B1420F5").unwrap() });
+        assert_eq!(
+            panel,
+            if high_contrast {
+                Color::BLACK
+            } else {
+                Color::from_hex("#0B1420F5").unwrap()
+            }
+        );
         let panel = over_white(panel);
         let track = over_white(token(&ui, "track"));
         for name in inks {

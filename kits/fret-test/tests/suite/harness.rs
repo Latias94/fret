@@ -109,12 +109,9 @@ fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() 
     ui.tree
         .set_click_action(child, Some(fret_core::ActionId(1)));
     let errors = check_a11y_invariants(&ui.snapshot()).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|message| message
-                .starts_with(&format!("{child:?} has actions that need an accessible label")))
-    );
+    assert!(errors.iter().any(|message| message.starts_with(&format!(
+        "{child:?} has actions that need an accessible label"
+    ))));
 }
 
 #[test]

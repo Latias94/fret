@@ -672,13 +672,23 @@ impl Checker<'_> {
     ) {
         let base_instance = native_inputs.is_empty() && delegated.is_none();
         let declaration = (site.module, component.syntax().range().start);
-        if base_instance
-            && component.type_params().is_none()
-            && let Some(names) = self.checked.structure.entries.get(&declaration)
-        {
-            self.checked.owners[usize::from(site.owner)]
-                .entry_names
-                .clone_from(names);
+        if base_instance && component.type_params().is_none() {
+            let target = &mut self.checked.owners[usize::from(site.owner)].entry_names;
+            if let Some(names) = self.checked.structure.entries.get(&declaration) {
+                target.clone_from(names);
+            }
+            if let Some(names) = self
+                .checked
+                .structure
+                .row_template_entries
+                .get(&declaration)
+            {
+                for name in names {
+                    if !target.contains(name) {
+                        target.push(name.clone());
+                    }
+                }
+            }
         }
         let mut env = Env {
             subst,
@@ -2918,6 +2928,17 @@ impl Checker<'_> {
                         ) && self.public(site, a.syntax(), value, "animation direction", true)
                     })
                 }
+                ("animation", "fill") => {
+                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
+                        self.validate_native_property(
+                            site,
+                            a.syntax(),
+                            "fill",
+                            NativeProperty::Keyword(&["none", "forwards", "backwards", "both"]),
+                            value,
+                        ) && self.public(site, a.syntax(), value, "animation fill", true)
+                    })
+                }
                 _ => self.property(site, env, &k, ast, None, true),
             };
             if let Some(v) = value {
@@ -2975,6 +2996,7 @@ impl Checker<'_> {
                         "rows" | "cols" | "capacity" | "overscan" | "frozen_rows"
                         | "frozen_cols" => Some(TY_INT_ID),
                         "extent" | "row_extent" | "col_extent" => Some(TY_LENGTH_ID),
+                        "fill" if d == "animation" => Some(TY_U64_ID),
                         _ => property_type(&k),
                     };
                     self.property(site, env, &k, e, expected, true)

@@ -1579,7 +1579,9 @@ impl Build<'_> {
             material: false,
             text_reveal_mask: 0,
             media_mask: 0,
+            authored_pseudo_mask: fret_core::PseudoState::empty(),
             motion: None,
+            host_slot_style: None,
         });
         for part in parts {
             self.publish_part(site.instance, part, parent)?;
@@ -1703,6 +1705,7 @@ impl Build<'_> {
                             root,
                             caller,
                             record.tag == rom::PART,
+                            record.flags != 0,
                         );
                     if (local || forwarded)
                         && style::gates_pass(
@@ -1738,13 +1741,19 @@ impl Build<'_> {
         callee_root: usize,
         caller: usize,
         is_part: bool,
+        exported: bool,
     ) -> bool {
         match self.nearest_controller(Some(endpoint)) {
-            // A nested controller can be an enclosing controller's part when
-            // the enclosing controller explicitly selects that public root.
-            Some((root, _)) if root == endpoint => self
-                .nearest_controller(self.mount.nodes[root].parent)
-                .is_some_and(|(_, scope)| scope == caller),
+            // A nested controller root tracks its own role via `self_part`. An
+            // unexported `as part X = Y` always targets the enclosing controller,
+            // whereas `as export part` / `export part` binds only when the
+            // enclosing controller itself owns the call.
+            Some((root, _)) if root == endpoint => {
+                (is_part && !exported)
+                    || self
+                        .nearest_controller(self.mount.nodes[root].parent)
+                        .is_some_and(|(_, scope)| scope == caller)
+            }
             boundary => is_part && boundary.is_none_or(|(root, _)| root < callee_root),
         }
     }

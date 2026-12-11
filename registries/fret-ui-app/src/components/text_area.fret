@@ -21,8 +21,13 @@ export component TextArea(
     event submit()
     Field(label: label, description: description, error: error, disabled: disabled, ...root) {
         fill(field_invalid) {
-            frame(key: "text_area_frame", w: 100%, h: height * 1px, skin: FieldSkin, overflow: .clip)
-                as export part frame: Skin<Paint> {
+            frame(
+                key: "text_area_frame",
+                w: 100%,
+                h: height * 1px,
+                skin: FieldSkin,
+                overflow: .clip,
+            ) as export part frame: Skin<Paint> {
                 if commit == "blur" {
                     text_area(
                         key: "text_area",

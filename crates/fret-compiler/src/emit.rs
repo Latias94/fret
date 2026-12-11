@@ -38,6 +38,8 @@ pub(crate) struct Artifacts {
     pub(crate) mod_near_quota: Vec<&'static str>,
     pub(crate) host_types: HostTypes,
     pub(crate) node_sources: Vec<crate::NodeSource>,
+    pub(crate) row_templates: Vec<crate::RowTemplateEntry>,
+    pub(crate) internal_row_entries: Vec<String>,
 }
 
 #[derive(Default)]
@@ -180,6 +182,28 @@ pub(crate) fn encode(
     } else {
         Vec::new()
     };
+    let row_templates = if role == BundleRole::App {
+        checked
+            .structure
+            .row_templates
+            .iter()
+            .filter_map(|(module, reference, rom_entry)| {
+                let path = program.modules.get(*module)?.path.clone();
+                Some(crate::RowTemplateEntry {
+                    path,
+                    reference: reference.clone(),
+                    rom_entry: rom_entry.clone(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let internal_row_entries = if role == BundleRole::App {
+        checked.structure.internal_row_entries.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let snapshot = (role == BundleRole::App).then_some(AbiSnapshot {
         host_schema_hash: binding_hash,
         presentation_hash,
@@ -215,6 +239,8 @@ pub(crate) fn encode(
         mod_near_quota,
         host_types,
         node_sources,
+        row_templates,
+        internal_row_entries,
     })
 }
 

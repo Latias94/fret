@@ -1638,7 +1638,9 @@ col(role: .group, a11y_label: "Carousel") {
                 ("items", items),
                 (
                     "slides",
-                    rows(steps.map(|(id, label, _, _)| record(&[("id", id.into()), ("label", label.into())]))),
+                    rows(steps.map(|(id, label, _, _)| {
+                        record(&[("id", id.into()), ("label", label.into())])
+                    })),
                 ),
                 ("current", 1u64.into()),
             ]),

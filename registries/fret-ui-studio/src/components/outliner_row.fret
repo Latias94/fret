@@ -35,7 +35,6 @@ export component OutlinerRow(
     selected: Bool = false,
     disabled: Bool = false,
     editing: Bool = false,
-    pooled: Bool = false,
     glyph: AssetRef<Icon>? = null,
     ...root: Props<Layout, Paint, A11y>,
 ) {
@@ -55,7 +54,7 @@ export component OutlinerRow(
         row(w: indent, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
             slot guides
         }
-        if pooled || branch {
+        if branch {
             row(
                 w: compact ? 16dp : 20dp,
                 h: 1fr,
@@ -64,11 +63,7 @@ export component OutlinerRow(
                 skin: OutlinerDisclosureSkin,
                 a11y_label: f"{expanded ? "Collapse" : "Expand"} {label}",
             ) as export part trigger: Skin<Paint> {
-                on press => {
-                    if !pooled {
-                        emit self::expand(row_key)
-                    }
-                }
+                on press => emit self::expand(row_key)
                 icon(
                     expanded ? $Icons.chevron_down : $Icons.chevron_right,
                     size: compact ? 12dp : 14dp,
@@ -85,26 +80,60 @@ export component OutlinerRow(
         stack(w: 1fr, h: .fit) {
             text(label, w: 1fr, display: editing ? .none : .auto, truncate: true, selectable: false)
                 as export part label: Skin<Paint, Typography>
-            if pooled {
-                text_input(
-                    w: 1fr,
-                    h: 1fr,
-                    anchor: .top_start,
-                    skin: StudioInputSkin,
-                    a11y_label: "Object name",
-                ) as export part input: Skin<Paint, Typography>
-            } else {
-                text_input(
-                    w: 1fr,
-                    display: editing ? .auto : .none,
-                    skin: StudioInputSkin,
-                    value <=> draft using .change,
-                    a11y_label: "Object name",
-                    disabled: disabled,
-                ) as export part input: Skin<Paint, Typography> {
-                    on submit => emit self::rename(row_key, draft)
-                }
+            text_input(
+                w: 1fr,
+                display: editing ? .auto : .none,
+                skin: StudioInputSkin,
+                value <=> draft using .change,
+                a11y_label: "Object name",
+                disabled: disabled,
+            ) as export part input: Skin<Paint, Typography> {
+                on submit => emit self::rename(row_key, draft)
             }
+        }
+        slot accessories
+    }
+}
+
+export(package) component OutlinerPoolRow(
+    label: String = "Object",
+    row_key: String = "",
+    compact: Bool = false,
+) {
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioSelectionSkin,
+        key: "row",
+        item_key: row_key,
+        a11y_label: label,
+    ) as export part item: Skin<Paint> {
+        row(w: 0dp, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint>
+        row(
+            w: compact ? 16dp : 20dp,
+            h: 1fr,
+            align_x: .center,
+            align_y: .center,
+            skin: OutlinerDisclosureSkin,
+            a11y_label: f"Expand {label}",
+        ) as export part trigger: Skin<Paint> {
+            icon(
+                $Icons.chevron_right,
+                size: compact ? 12dp : 14dp,
+                mirror_rtl: true,
+                a11y: .decorative,
+            )
+        }
+        stack(w: 1fr, h: .fit) {
+            text(label, key: "label", w: 1fr, truncate: true, selectable: false)
+                as export part label: Skin<Paint, Typography>
+            text_input(
+                w: 1fr,
+                h: 1fr,
+                anchor: .top_start,
+                skin: StudioInputSkin,
+                a11y_label: "Object name",
+            ) as export part input: Skin<Paint, Typography>
         }
         slot accessories
     }

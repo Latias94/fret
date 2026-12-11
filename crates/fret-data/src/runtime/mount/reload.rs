@@ -1340,6 +1340,7 @@ impl MountedBundle {
         let new_indices = unique_indices(candidate.nodes.iter().map(|node| node.identity));
         let same_schemas = theme_schemas(self) == theme_schemas(candidate);
         let mut previous = Vec::with_capacity(candidate.nodes.len());
+        let mut key_changed = Vec::with_capacity(candidate.nodes.len());
         let mut retained = BTreeSet::new();
         let mut retiring_scopes = BTreeSet::new();
         let mut reopening = BTreeMap::new();
@@ -1368,31 +1369,36 @@ impl MountedBundle {
         let mut scopes = 0;
         for (next, node) in candidate.nodes.iter().enumerate() {
             let kind = staging.kind(node.node).ok_or(rom::INVALID)?;
-            let prior = old_indices
+            let parent_key_changed = node.parent.is_some_and(|parent| key_changed[parent]);
+            let identity_match = old_indices
                 .get(&node.identity)
                 .copied()
                 .flatten()
-                .filter(|_| new_indices.get(&node.identity).is_some_and(Option::is_some))
-                .filter(|&index| {
-                    let old = &self.nodes[index];
-                    old.tag == node.tag
-                        && old.secret == node.secret
-                        && (tree.key(old.node).is_none() || staging.key(node.node).is_some())
-                        && tree.kind(old.node).is_some_and(|live| {
-                            let live = if old.material {
-                                &old.defaults.kind
-                            } else {
-                                live
-                            };
-                            let kind = if node.material {
-                                &node.defaults.kind
-                            } else {
-                                kind
-                            };
-                            matches!(node.tag.as_str(), "image" | "icon")
-                                || std::mem::discriminant(live) == std::mem::discriminant(kind)
-                        })
-                });
+                .filter(|_| new_indices.get(&node.identity).is_some_and(Option::is_some));
+            let self_key_changed = identity_match
+                .is_some_and(|index| tree.key(self.nodes[index].node) != staging.key(node.node));
+            let node_key_changed = parent_key_changed || self_key_changed;
+            let prior = identity_match.filter(|&index| {
+                let old = &self.nodes[index];
+                !node_key_changed
+                    && old.tag == node.tag
+                    && old.secret == node.secret
+                    && tree.kind(old.node).is_some_and(|live| {
+                        let live = if old.material {
+                            &old.defaults.kind
+                        } else {
+                            live
+                        };
+                        let kind = if node.material {
+                            &node.defaults.kind
+                        } else {
+                            kind
+                        };
+                        matches!(node.tag.as_str(), "image" | "icon")
+                            || std::mem::discriminant(live) == std::mem::discriminant(kind)
+                    })
+            });
+            key_changed.push(node_key_changed);
             let retained_scope = prior.filter(|&index| self.nodes[index].theme_scope.is_some());
             let keep_scope = retained_scope.is_some() && node.theme_scope.is_some() && same_schemas;
             if let Some(index) = prior {
@@ -1407,13 +1413,14 @@ impl MountedBundle {
                 {
                     rebind_parts.insert(old.node);
                 }
-                if let Some(edit) = tree.text_edit(old.node)
-                    && (!self.same_writebacks(candidate, old, node)
-                        || edit.config()
-                            != staging
-                                .text_edit(node.node)
-                                .and_then(fret_core::text::TextEditState::config))
-                {
+                let writebacks_changed = !self.same_writebacks(candidate, old, node);
+                let editor_config_changed = tree.text_edit(old.node).is_some_and(|edit| {
+                    edit.config()
+                        != staging
+                            .text_edit(node.node)
+                            .and_then(fret_core::text::TextEditState::config)
+                });
+                if writebacks_changed || editor_config_changed {
                     reset_sessions.insert(old.node);
                 }
                 if retained_scope.is_some() && !keep_scope {
@@ -1815,7 +1822,7 @@ impl MountedBundle {
             .wrapping_add(u64::from(plan.replacement));
         candidate.structure_generation = self.structure_generation.wrapping_add(1);
         for (index, (node, prior)) in candidate.nodes.iter_mut().zip(plan.previous).enumerate() {
-            let old = prior.map(|index| &mut self.nodes[index]);
+            let mut old = prior.map(|index| &mut self.nodes[index]);
             node.exiting =
                 old.as_ref().is_some_and(|old| old.exiting) && tree.is_exiting_snapshot(node.node);
             node.visible =
@@ -1824,10 +1831,20 @@ impl MountedBundle {
             node.gradient = old.as_ref().is_some_and(|old| old.gradient);
             node.text_reveal_mask = old.as_ref().map_or(0, |old| old.text_reveal_mask);
             node.media_mask = old.as_ref().map_or(0, |old| old.media_mask);
+            node.authored_pseudo_mask =
+                old.as_ref().map_or(fret_core::PseudoState::empty(), |old| {
+                    old.authored_pseudo_mask
+                });
             // Reopening reuses the snapshot's kind, even when the staged
             // material no longer resolves. Clear that projection during publish.
             node.material = matches!(node.defaults.kind, super::NodeKind::Box)
                 && matches!(tree.kind(node.node), Some(super::NodeKind::Custom { .. }));
+            let reset_node = plan.reset || reset_sessions.contains(&node.node);
+            node.host_slot_style = if !reset_node && node.host_slot.is_some() {
+                old.as_mut().and_then(|old| old.host_slot_style.take())
+            } else {
+                None
+            };
             node.motion = old
                 .and_then(|old| old.motion.take())
                 .or_else(|| reopened_motion.remove(&node.node));

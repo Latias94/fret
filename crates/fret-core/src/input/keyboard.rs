@@ -913,7 +913,10 @@ impl UiTree {
                             if accepts_text && let Some(id) = editing {
                                 self.resume_text_ime(root, id);
                                 if !self.text_commit_is_ime(id) {
-                                    self.finish_dispatched_composition(id);
+                                    self.input
+                                        .ime
+                                        .dispatched
+                                        .retain(|(_, stamp)| stamp.seat() != seat);
                                 }
                             }
                             handled || editing.is_some() && plain

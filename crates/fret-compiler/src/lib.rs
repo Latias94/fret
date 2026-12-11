@@ -104,8 +104,23 @@ pub struct CompileOutput {
     pub host_types: HostTypes,
     /// Source-only locations for rendered template records, outside the binary image.
     pub node_sources: Vec<NodeSource>,
+    /// Lexically resolved `row_template` string references mapped to ROM entry names.
+    pub row_templates: Vec<RowTemplateEntry>,
+    /// ROM entry names emitted solely to support non-root `row_template` targets.
+    pub internal_row_entries: Vec<String>,
     /// Usage inside the selected package, suitable for manifest linting.
     pub usage: ManifestUsageReport,
+}
+
+/// A lexically resolved `row_template` reference from an authored module to a ROM entry name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowTemplateEntry {
+    /// Declaring source module path in the package filesystem.
+    pub path: String,
+    /// Authored string literal passed to `row_template`.
+    pub reference: String,
+    /// Canonical entry name emitted in section `0x0B`.
+    pub rom_entry: String,
 }
 
 /// The authored location of an App template's retained node record.
@@ -217,6 +232,8 @@ pub fn compile_package(
                 output.abi_snapshot = artifacts.snapshot;
                 output.host_types = artifacts.host_types;
                 output.node_sources = artifacts.node_sources;
+                output.row_templates = artifacts.row_templates;
+                output.internal_row_entries = artifacts.internal_row_entries;
             }
         }
         Err(error) => output.diagnostics.push(CompilerDiagnostic::error(

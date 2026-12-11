@@ -16,9 +16,13 @@ export component PauseMenuShell(
     host_height: Size = .fill,
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
-    stack &pause_host(key: "game-pause-host", w: host_width, h: host_height, hit: .passthrough, ...root)
-        @portal_host(space: .local, clip: .panel, modal: .local)
-        as export part root: Skin<Paint> {
+    stack &pause_host(
+        key: "game-pause-host",
+        w: host_width,
+        h: host_height,
+        hit: .passthrough,
+        ...root,
+    ) @portal_host(space: .local, clip: .panel, modal: .local) as export part root: Skin<Paint> {
         slot content {}
         if open {
             col &pause(

@@ -27,11 +27,12 @@ impl NodeEligibility {
 
     /// Checks node-local eligibility for focus. Focus mode and surface scope are checked separately.
     pub fn is_focus_eligible(self) -> bool {
-        !self.boxless && self.allows(Interaction::Focus)
+        !self.boxless && self.is_interaction_branch()
     }
 
     pub(crate) fn is_interaction_branch(self) -> bool {
         self.is_painted()
+            && !self.aria_hidden
             && !self.exiting
             && !self.tooltip
             && (!self.is_disabled() || self.focus_when_disabled)
@@ -89,7 +90,7 @@ impl NodeEligibility {
                 Interaction::Pointer => self.is_pointer_branch() && !self.is_disabled(),
                 Interaction::Edit => !self.is_read_only() && !self.is_disabled(),
                 Interaction::Activate => !self.is_disabled(),
-                Interaction::Focus | Interaction::Restore | Interaction::Read => !self.aria_hidden,
+                _ => true,
             }
     }
 

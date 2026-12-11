@@ -292,6 +292,7 @@ impl MountedBundle {
                 .invalidation
                 .as_ref()
                 .is_none_or(|dirty| dirty.has_pending_values(store))
+            || tree.has_pending_selector_changes(|node| self.node_index(*node).is_some())
             || !self.portal_sites.is_empty()
             || !self.mods.is_empty()
             || !self.choreography.is_empty()
@@ -299,16 +300,7 @@ impl MountedBundle {
                 tree.kind(node.node).is_none()
                     || !node.visual_sources.is_empty()
                     || node.motion.is_some()
-                    || node.props.iter().any(|prop| {
-                        self.bundle.string(prop.binding.name) == Some("@focus:request")
-                            || prop.guards.iter().any(|guard| {
-                                self.bundle.dag(guard.dag).is_some_and(|dag| {
-                                    dag.sources().any(|source| {
-                                        source.opcode == fret_loader::OP_LOAD_PSEUDO_STATE
-                                    })
-                                })
-                            })
-                    })
+                    || node.features.has(super::dirty::Features::FOCUS_REQUEST)
             })
     }
 
@@ -368,6 +360,7 @@ impl MountedBundle {
             node.material = false;
             node.text_reveal_mask = 0;
             node.media_mask = 0;
+            node.authored_pseudo_mask = fret_core::PseudoState::empty();
             node.motion = None;
             ids.insert(staged, node.node);
         }

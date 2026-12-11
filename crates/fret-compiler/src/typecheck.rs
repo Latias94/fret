@@ -606,9 +606,13 @@ impl Checker<'_> {
             self.emit_value(site, node, name, value, None);
             return;
         }
-        let Some(fields) = self.checked.types.get(value.ty).filter(|ty| {
-            ty.kind == NominalTypeKind::Struct && !types::optional(value.ty)
-        }).map(|ty| ty.members.clone()) else {
+        let Some(fields) = self
+            .checked
+            .types
+            .get(value.ty)
+            .filter(|ty| ty.kind == NominalTypeKind::Struct && !types::optional(value.ty))
+            .map(|ty| ty.members.clone())
+        else {
             self.error(site, node, "E205", "transform requires a non-null record");
             return;
         };
@@ -618,14 +622,23 @@ impl Checker<'_> {
                 "rotate" => ty == TY_ANGLE_ID,
                 "scale" | "scale_x" | "scale_y" => ty == TY_NUMBER_ID,
                 "pivot" => self.checked.types.get(ty).is_some_and(|tuple| {
-                    !types::optional(ty) && tuple.kind == NominalTypeKind::Tuple
+                    !types::optional(ty)
+                        && tuple.kind == NominalTypeKind::Tuple
                         && tuple.members.len() == 2
-                        && tuple.members.iter().all(|(_, ty)| matches!(*ty, TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID))
+                        && tuple
+                            .members
+                            .iter()
+                            .all(|(_, ty)| matches!(*ty, TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID))
                 }),
                 _ => false,
             };
             if !valid {
-                self.error(site, node, "E205", format!("invalid transform field `{field}`"));
+                self.error(
+                    site,
+                    node,
+                    "E205",
+                    format!("invalid transform field `{field}`"),
+                );
                 return;
             }
             let Ok(index) = u16::try_from(index) else {

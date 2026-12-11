@@ -2654,6 +2654,9 @@ impl DataStore {
         pub(crate) fn is_local_state(&self, path: PathId) -> bool =
             self.slot(path).is_some_and(|slot| slot.origin == Local && slot.computed.is_none());
         fn writable_slot(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot|
+            matches!(slot.origin, Host | Local) && slot.computed.is_none()
+                && !slot.extern_refs.as_ref().is_some_and(|(contract, _)| contract.read_only));
+        fn public_writable_slot(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot|
             matches!(slot.origin, Host | Local) && slot.computed.is_none() && slot.secret.is_none()
                 && !slot.extern_refs.as_ref().is_some_and(|(contract, _)| contract.read_only));
         pub(crate) fn is_writable(&self, mut path: PathId) -> bool = {
@@ -3183,7 +3186,7 @@ impl DataStore {
         use InspectionWriteError::{InvalidProjection, ReadOnly, TypeMismatch};
 
         loop {
-            if !self.writable_slot(path) {
+            if !self.public_writable_slot(path) {
                 return Err(ReadOnly);
             }
             if let Some(lens) = self.value_lenses.get(&path) {
@@ -5296,7 +5299,11 @@ impl DataStore {
         use SettlementOutcome::*;
         let (path, channel) = address;
         let read = |store: &Self| {
-            let base = store.public_value(path)?;
+            let base = if channel.is_some() {
+                store.public_value(path)?
+            } else {
+                store.get(path)?
+            };
             channel.map_or_else(|| Some(base.clone()), |channel| channel.project(base))
         };
         let current = read(self)?;
@@ -5377,7 +5384,12 @@ impl DataStore {
             merged.clone(),
             Some((WriteSource::Local, Some(owner.tx))),
         );
-        let settled = changed || self.public_value(path) == Some(&merged);
+        let settled = changed
+            || if channel.is_some() {
+                self.public_value(path) == Some(&merged)
+            } else {
+                self.get(path) == Some(&merged)
+            };
         if let Some(active) = active
             && let (Some(current), Some(revision)) = (read(self), self.revision(version_path))
             && let Some(edit) = self.local_edits.get_mut(&active)

@@ -260,19 +260,34 @@ export component Main() {
     }
 }
 "#,
-        [("host.column", u64::MAX.into()), ("host.offset", 0i64.into())],
+        [
+            ("host.column", u64::MAX.into()),
+            ("host.offset", 0i64.into()),
+        ],
     );
     let unsigned = scene.node("unsigned");
     let signed = scene.node("signed");
     let text = scene.node("text");
     assert_eq!(scene.tree.key(text), Some("18446744073709551615"));
-    assert_eq!(scene.tree.key(unsigned).and_then(NodeKey::decode), Some(NodeKey::Unsigned(u64::MAX)));
-    assert_eq!(scene.tree.key(signed).and_then(NodeKey::decode), Some(NodeKey::Signed(0)));
+    assert_eq!(
+        scene.tree.key(unsigned).and_then(NodeKey::decode),
+        Some(NodeKey::Unsigned(u64::MAX))
+    );
+    assert_eq!(
+        scene.tree.key(signed).and_then(NodeKey::decode),
+        Some(NodeKey::Signed(0))
+    );
     assert_ne!(scene.tree.key(unsigned), scene.tree.key(text));
     scene.set("host.column", u64::MAX - 1);
     scene.set("host.offset", i64::MIN);
-    assert_eq!(scene.tree.key(unsigned).and_then(NodeKey::decode), Some(NodeKey::Unsigned(u64::MAX - 1)));
-    assert_eq!(scene.tree.key(signed).and_then(NodeKey::decode), Some(NodeKey::Signed(i64::MIN)));
+    assert_eq!(
+        scene.tree.key(unsigned).and_then(NodeKey::decode),
+        Some(NodeKey::Unsigned(u64::MAX - 1))
+    );
+    assert_eq!(
+        scene.tree.key(signed).and_then(NodeKey::decode),
+        Some(NodeKey::Signed(i64::MIN))
+    );
     let allocation = allocation_counter::measure(|| {
         std::hint::black_box(NodeKey::Unsigned(u64::MAX).encode());
         std::hint::black_box(NodeKey::Signed(i64::MIN).encode());
@@ -302,16 +317,30 @@ export component Main() {
     assert_eq!(scene.tree.hit_test(scene.root(), [8.0, 8.0]), Some(panel));
     assert_ne!(scene.tree.hit_test(scene.root(), [32.0, 32.0]), Some(panel));
     let draw = scene.draw();
-    assert!(draw.commands().iter().any(|cmd| {
-        matches!(cmd, DrawCmd::PushClip(fret_render::ClipShape::Polygon(_)))
-    }));
-    let shadow = draw.commands().iter().find_map(|cmd| {
-        let DrawCmd::SdfQuad { paint: Some(paint), .. } = cmd else {
-            return None;
-        };
-        draw.decoration(draw.quad_paint(*paint)?.decoration?)?.shadows.first()
-    }).unwrap();
-    assert_eq!((shadow.offset, shadow.blur, shadow.spread, shadow.inset), ([0.0, 2.0], 3.0, 0.0, false));
+    assert!(
+        draw.commands()
+            .iter()
+            .any(|cmd| { matches!(cmd, DrawCmd::PushClip(fret_render::ClipShape::Polygon(_))) })
+    );
+    let shadow = draw
+        .commands()
+        .iter()
+        .find_map(|cmd| {
+            let DrawCmd::SdfQuad {
+                paint: Some(paint), ..
+            } = cmd
+            else {
+                return None;
+            };
+            draw.decoration(draw.quad_paint(*paint)?.decoration?)?
+                .shadows
+                .first()
+        })
+        .unwrap();
+    assert_eq!(
+        (shadow.offset, shadow.blur, shadow.spread, shadow.inset),
+        ([0.0, 2.0], 3.0, 0.0, false)
+    );
     scene.set("enabled", false);
     assert_eq!(scene.tree.hit_test(scene.root(), [32.0, 32.0]), Some(panel));
     assert!(scene.tree.style(panel).unwrap().decoration.is_none());
@@ -319,7 +348,10 @@ export component Main() {
 
 #[test]
 fn aria_properties_and_touch_policy_follow_live_bindings() {
-    use fret_core::{input::TouchAction, semantics::{AriaCurrent, Orientation, SemanticsFlags, SortDirection}};
+    use fret_core::{
+        input::TouchAction,
+        semantics::{AriaCurrent, Orientation, SemanticsFlags, SortDirection},
+    };
 
     let mut scene = Fixture::with_externs(
         r#"@fret(1)
@@ -353,7 +385,10 @@ export component Main() {
     assert_eq!(props.sort_direction, Some(SortDirection::Ascending));
     assert_eq!(props.current, Some(AriaCurrent::True));
     assert_eq!(props.role_description.as_deref(), Some("picker"));
-    assert_eq!(scene.tree.style(field).unwrap().touch_action, TouchAction::PanY);
+    assert_eq!(
+        scene.tree.style(field).unwrap().touch_action,
+        TouchAction::PanY
+    );
     scene.set("active", false);
     let sem = scene.tree.semantic_node(field).unwrap();
     assert!(sem.flags.contains(SemanticsFlags::COLLAPSED));
@@ -365,7 +400,10 @@ export component Main() {
     assert_eq!(props.sort_direction, Some(SortDirection::None));
     assert_eq!(props.current, Some(AriaCurrent::False));
     assert_eq!(props.role_description, None);
-    assert_eq!(scene.tree.style(field).unwrap().touch_action, TouchAction::None);
+    assert_eq!(
+        scene.tree.style(field).unwrap().touch_action,
+        TouchAction::None
+    );
 }
 
 #[test]

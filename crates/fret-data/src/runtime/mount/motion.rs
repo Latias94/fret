@@ -20,9 +20,8 @@ use crate::{
 };
 
 use super::{
-    BundleError, FretBundle, Retained, mount_error,
+    BundleError, FretBundle, Retained, mount_error, paint,
     rom::{self, MotionTrack, NO_REF, Owner},
-    paint,
     style::{self, Inputs},
     vm,
 };
@@ -513,7 +512,9 @@ fn animation(
                 vm::evaluate_in_with(bundle, binding.dag, input, tree, |value, _| {
                     let value = value.value();
                     for &lane in slot.lanes {
-                        let Some(value) = sample(lane, value, key.density, key.font, mod_blur_limit) else {
+                        let Some(value) =
+                            sample(lane, value, key.density, key.font, mod_blur_limit)
+                        else {
                             continue;
                         };
                         let stops = lanes.entry(lane).or_default();
@@ -652,8 +653,11 @@ fn shadow_inset(lane: MotionProperty) -> Option<bool> {
         P::ShadowOffsetX | P::ShadowOffsetY | P::ShadowBlur | P::ShadowSpread | P::ShadowColor => {
             Some(false)
         }
-        P::InsetShadowOffsetX | P::InsetShadowOffsetY | P::InsetShadowBlur
-        | P::InsetShadowSpread | P::InsetShadowColor => Some(true),
+        P::InsetShadowOffsetX
+        | P::InsetShadowOffsetY
+        | P::InsetShadowBlur
+        | P::InsetShadowSpread
+        | P::InsetShadowColor => Some(true),
         _ => None,
     }
 }
@@ -686,8 +690,9 @@ pub(super) fn project_transform(
         return;
     };
     for &lane in slot.lanes {
-        let Some(n) = sample(lane, value, units.0, units.1, mod_blur_limit)
-            .and_then(|v| v.as_f64()) else {
+        let Some(n) =
+            sample(lane, value, units.0, units.1, mod_blur_limit).and_then(|v| v.as_f64())
+        else {
             continue;
         };
         let next = transform.get_or_insert_with(Transform2d::default);

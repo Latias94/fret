@@ -279,10 +279,7 @@ const PROJECTED_OR_STRUCTURAL_ELEMENT: &[&str] = &[
 
 /// Tracked debt list of compiler-accepted element-specific properties whose runtime projection
 /// is scheduled to be wired next. Must only shrink.
-const PENDING_ELEMENT_RUNTIME_PROJECTION: &[&str] = &[
-    "ensure_visible_key",
-    "sampling",
-];
+const PENDING_ELEMENT_RUNTIME_PROJECTION: &[&str] = &["ensure_visible_key", "sampling"];
 
 #[test]
 fn every_compiler_common_property_is_accounted_for_in_runtime_projection() {

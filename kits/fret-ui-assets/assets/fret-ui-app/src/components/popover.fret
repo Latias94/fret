@@ -71,7 +71,11 @@ export component Popover(
                     selectable: false,
                 )
                 if description != "" && description != title {
-                    text &popover_description(description, skin: OverlayDescriptionSkin, selectable: true)
+                    text &popover_description(
+                        description,
+                        skin: OverlayDescriptionSkin,
+                        selectable: true,
+                    )
                 }
                 slot body
                 slot footer

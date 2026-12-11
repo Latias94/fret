@@ -13,7 +13,13 @@ use super::{
 
 const SOURCE: &str = r#"@fret(1)
 
-action move_rows(sources: List<String>, target: String, zone: String)
+struct MoveRows {
+    sources: List<String>
+    target: String
+    zone: String
+}
+
+action move_rows(MoveRows)
 
 action peer_click()
 
@@ -29,9 +35,9 @@ export component Scene() {
             row_capacity: 4,
             row_overscan: 0,
             drag_kind: 17,
-            value: picked,
+            value <=> picked,
         ) {
-            on drop(sources: sources, target: target, zone: zone) => emit move_rows(sources, target, zone)
+            on drop(sources: sources, target: target, zone: zone) => emit move_rows({ sources: sources, target: target, zone: zone })
             scroll_view(w: 200px, h: 80px, axis: .y) {
                 host_slot &content(key: "content") as part content
             }

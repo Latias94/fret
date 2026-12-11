@@ -21,7 +21,14 @@ export component Tooltip(
     warm_group: String = "",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Tooltip {
-    col &host(key: "tooltip", w: .fit, ...root, delay: delay, close_delay: close_delay, warm_group: warm_group)
+    col &host(
+        key: "tooltip",
+        w: .fit,
+        ...root,
+        delay: delay,
+        close_delay: close_delay,
+        warm_group: warm_group,
+    )
         as export part root: Skin<Paint>
         @portal_host(space: .local, clip: .surface, modal: .surface) {
         row &trigger(
@@ -105,9 +112,19 @@ export component HoverCard(
             @portal(to: &host)
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
-                text &hover_card_title(title, key: "hover_card_title", skin: OverlayTitleSkin, selectable: false)
+                text &hover_card_title(
+                    title,
+                    key: "hover_card_title",
+                    skin: OverlayTitleSkin,
+                    selectable: false,
+                )
                 if description != "" && description != title {
-                    text &hover_card_description(description, key: "hover_card_description", skin: OverlayDescriptionSkin, selectable: true)
+                    text &hover_card_description(
+                        description,
+                        key: "hover_card_description",
+                        skin: OverlayDescriptionSkin,
+                        selectable: true,
+                    )
                 }
                 slot
             }

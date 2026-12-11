@@ -37,6 +37,8 @@ pub(super) struct PortalPolicy {
     initial_focus: Option<NodeId>,
     dismiss_on_escape: bool,
     dismiss_on_backdrop: bool,
+    dismiss_on_blur: bool,
+    dismiss_on_wheel: bool,
     command: Option<Arc<CommandContext>>,
 }
 
@@ -46,6 +48,8 @@ impl PortalPolicy {
             layer.initial_focus = self.initial_focus;
             layer.dismiss_on_escape = self.dismiss_on_escape;
             layer.dismiss_on_backdrop = self.dismiss_on_backdrop;
+            layer.dismiss_on_blur = self.dismiss_on_blur;
+            layer.dismiss_on_wheel = self.dismiss_on_wheel;
         });
         let mut request = OpenPresentation::portal_overlay(self.host, layer, self.seat);
         request.floating = self.floating;
@@ -197,6 +201,10 @@ impl MountedBundle {
                             dismiss_on_backdrop: (policy.dismiss_on_backdrop
                                 != prior.dismiss_on_backdrop)
                                 .then_some(policy.dismiss_on_backdrop),
+                            dismiss_on_blur: (policy.dismiss_on_blur != prior.dismiss_on_blur)
+                                .then_some(policy.dismiss_on_blur),
+                            dismiss_on_wheel: (policy.dismiss_on_wheel != prior.dismiss_on_wheel)
+                                .then_some(policy.dismiss_on_wheel),
                             ..Default::default()
                         },
                     )
@@ -426,6 +434,10 @@ impl MountedBundle {
             None
         };
         let (kind, initial_focus) = self.portal_layer(index, targets.owner, tree, store);
+        let light = matches!(
+            kind,
+            LayerKind::Popover | LayerKind::Menu | LayerKind::HoverCard
+        );
         Ok(Some(PortalPolicy {
             host,
             seat: tree.capture_presentation_seat(stamp.seat),
@@ -435,9 +447,15 @@ impl MountedBundle {
             initial_focus,
             dismiss_on_escape: self
                 .portal_bool(index, "dismiss_on_escape", tree, store)
-                .unwrap_or(kind == LayerKind::Modal),
+                .unwrap_or(light || kind == LayerKind::Modal),
             dismiss_on_backdrop: self
                 .portal_bool(index, "dismiss_on_backdrop", tree, store)
+                .unwrap_or(light || kind == LayerKind::Modal),
+            dismiss_on_blur: self
+                .portal_bool(index, "dismiss_on_blur", tree, store)
+                .unwrap_or(light),
+            dismiss_on_wheel: self
+                .portal_bool(index, "dismiss_on_wheel", tree, store)
                 .unwrap_or(false),
             command,
         }))

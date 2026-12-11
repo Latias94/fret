@@ -67,11 +67,21 @@ export component ConfirmDialog(
             described_by: &confirm_description,
         ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
             on dismiss => emit self::cancel()
-            text &confirm_title(title, key: "dialog_title", skin: OverlayTitleSkin, selectable: false)
+            text &confirm_title(
+                title,
+                key: "dialog_title",
+                skin: OverlayTitleSkin,
+                selectable: false,
+            )
             scroll_view(w: 100%, h: clamp(0dp, .fit, 400dp), axis: .y, overscroll: .contain)
                 as export part body: Skin<Paint> {
                 if description != "" && description != title {
-                    text &confirm_description(description, key: "dialog_description", skin: OverlayDescriptionSkin, selectable: true)
+                    text &confirm_description(
+                        description,
+                        key: "dialog_description",
+                        skin: OverlayDescriptionSkin,
+                        selectable: true,
+                    )
                 }
                 if impact != "" {
                     frame(

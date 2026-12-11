@@ -201,7 +201,8 @@ component NumberEditor(
         aria_invalid: invalid,
     ) {
         slot prefix
-        row(key: "number_decrease", skin: AppControl, a11y_label: "Decrease value") as export part decrease: Skin<Paint> {
+        row(key: "number_decrease", skin: AppControl, a11y_label: "Decrease value")
+            as export part decrease: Skin<Paint> {
             Icon(glyph: $Icons.minus, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         text(
@@ -215,7 +216,8 @@ component NumberEditor(
             aria_invalid: invalid,
             selectable: false,
         ) as export part input: Skin<Paint, Typography>
-        row(key: "number_increase", skin: AppControl, a11y_label: "Increase value") as export part increase: Skin<Paint> {
+        row(key: "number_increase", skin: AppControl, a11y_label: "Increase value")
+            as export part increase: Skin<Paint> {
             Icon(glyph: $Icons.plus, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         slot suffix

@@ -30,8 +30,8 @@ impl Features {
         for prop in props {
             let name = bundle.string(prop.binding.name).unwrap_or_default();
             features |= match name {
-                "disabled" => Self::DISABLED,
-                "aria_invalid" => Self::INVALID,
+                "disabled" | "read_only" | "readonly" | "selected" | "checked" => Self::DISABLED,
+                "aria_invalid" | "a11y_invalid" => Self::INVALID,
                 "skin" => Self::SKIN,
                 "@portal:to" => Self::PORTAL,
                 "@focus:request" => Self::FOCUS_REQUEST,

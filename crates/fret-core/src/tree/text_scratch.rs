@@ -180,6 +180,39 @@ impl UiTree {
         layout || paint
     }
 
+    /// Clears leaf-only text options (`max_lines`/`truncate`) so node `TextStyle`
+    /// controls shaping again, while preserving any retained cached text or paint effects.
+    pub fn clear_node_text_leaf_options(&mut self, id: NodeId) -> bool {
+        if self.is_exiting_snapshot(id) {
+            return false;
+        }
+        let Some(leaf) = self.kinds.text_leaves.get_mut(id) else {
+            return false;
+        };
+        if !leaf.has_options {
+            return false;
+        }
+        leaf.has_options = false;
+        leaf.payload.truncate = false;
+        leaf.payload.max_lines = None;
+        leaf.payload.text_outline = None;
+        leaf.payload.text_shadow = None;
+        if leaf.payload.cached_text.retained().is_none() && leaf.effects.is_empty() {
+            self.kinds.text_leaves.remove(id);
+        }
+        self.mark_dirty(
+            id,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
+        true
+    }
+
+    /// Borrows the active leaf-only options (`max_lines`/`truncate`) if explicitly set.
+    pub fn node_text_leaf_options(&self, id: NodeId) -> Option<&TextLeafPayload> {
+        let leaf = self.kinds.text_leaves.get(id)?;
+        leaf.has_options.then_some(&leaf.payload)
+    }
+
     /// Borrows the options and retained scratch text of a participating text leaf.
     pub fn node_text_leaf_payload(&self, id: NodeId) -> Option<&TextLeafPayload> {
         Some(&self.kinds.text_leaves.get(id)?.payload)

@@ -16,7 +16,12 @@ extern amount: Number
 
 extern readonly caption: String
 
-action rename(key: String, label: String)
+struct RenamePayload {
+    key: String
+    label: String
+}
+
+action rename(RenamePayload)
 
 export component Oracle() {
     state selection: String? = null
@@ -26,10 +31,10 @@ export component Oracle() {
             frame &grip(key: "grip", w: 48px, h: 24px) as part handle
         }
         tree_view &outline(
-            key: "outline", value: selection, row_height: 20, w: 164px, h: 60px,
+            key: "outline", value <=> selection, row_height: 20, w: 164px, h: 60px,
             row_template: "TreeLine", row_capacity: 7, row_overscan: 1,
         ) {
-            on rename(key: key, label: label) => emit rename(key, label)
+            on rename(key: key, label: label) => emit rename({ key: key, label: label })
             scroll_view &outline_scroll(key: "outline_scroll", w: 164px, h: 60px, axis: .y) {
                 host_slot &outline_content(key: "outline_content", w: 164px) as part content
             }
