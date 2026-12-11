@@ -50,7 +50,7 @@ pub use keymap::{
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use pen::{PenDynamics, PenInput, PenPhase, PenSample};
 pub use pointer::FocusOnPointer;
-pub use submenu::SafeCorridor;
+pub use submenu::{FloatingHoverRest, SafeCorridor};
 pub use trace::{
     RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
     RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
@@ -1611,7 +1611,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, device: InputDeviceId, seat: SeatStamp, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
+    enum CaptureMode { Pointer, ControllerPointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -1655,6 +1655,7 @@ records! {
         pointer_drift: FxHashMap<SeatId, pointer::PointerDrift>,
         pointer_seats: FxHashMap<InputDeviceId, SeatId>,
         safe_corridor_stall: Option<std::time::Duration>,
+        floating_hover_elapsed: u64,
         spring_load_targets: FxHashMap<NodeId, drag::SpringLoad>,
         device_projections: SparseSecondaryMap<NodeId, SmallVec<[(SeatId, ActiveInputDevice); 2]>>,
         seat_generations: FxHashMap<SeatId, u64>,

@@ -8,6 +8,27 @@ use crate::{NodeId, OccupantId, PseudoState, UiTree, spatial::TransformSpace};
 
 type PortalPaintSpace = ((TransformSpace, Option<ClipBox>), Rect);
 
+/// Presentation of a retained controller panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPresence {
+    /// Participates in flow. A controller can interpolate its visible extent.
+    InFlowReveal,
+    /// Withdraws interaction and retains the outgoing paint for the authored exit.
+    ExitPaint,
+    /// Withdraws paint and interaction while optionally reserving its layout slot.
+    Park {
+        /// Keeps the outgoing panel's slot in flow during hover-reflow pause.
+        reserve_layout: bool,
+    },
+}
+
+/// The occupant and transition generation owning the retained exit paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelExit {
+    owner: OccupantId,
+    epoch: u64,
+}
+
 #[derive(Debug)]
 struct FrozenLayer {
     bounds: Rect,
@@ -25,6 +46,85 @@ pub(super) struct ExitSnapshots {
 }
 
 impl UiTree {
+    /// Updates panel presence for its current occupant, returning the ticket for a retained exit.
+    pub fn set_panel_presence(
+        &mut self,
+        owner: OccupantId,
+        presence: PanelPresence,
+    ) -> Option<PanelExit> {
+        if !owner.is_live_in(self) {
+            return None;
+        }
+        let id = owner.node;
+        let in_flow = matches!(
+            presence,
+            PanelPresence::Park {
+                reserve_layout: true
+            }
+        );
+        let changed = if in_flow {
+            self.parked_panels.insert(id, owner.epoch) != Some(owner.epoch)
+        } else {
+            self.parked_panels.remove(id).is_some()
+        };
+        self.set_control_hidden(
+            id,
+            matches!(
+                presence,
+                PanelPresence::Park {
+                    reserve_layout: false
+                }
+            ),
+        );
+        if changed {
+            if in_flow {
+                self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
+            }
+            self.style_changed(id, super::PAINT_A11Y | super::DirtyFlags::HIT, false, true);
+        }
+        if presence == PanelPresence::ExitPaint && self.start_exit(id) {
+            return Some(PanelExit {
+                owner,
+                epoch: self.transition_epoch(id)?,
+            });
+        }
+        None
+    }
+
+    /// Releases a finished exit for reuse. A stale ticket cannot affect the current occupant.
+    pub fn settle_panel_exit(&mut self, ticket: PanelExit) -> bool {
+        if ticket.owner.is_live_in(self)
+            && self.transition_epoch(ticket.owner.node) == Some(ticket.epoch)
+        {
+            let id = ticket.owner.node;
+            self.clear_completed_exit(id);
+            self.transition_epoch(id) != Some(ticket.epoch)
+        } else {
+            true
+        }
+    }
+
+    /// Revokes an outgoing panel's exit before revealing or releasing the slot.
+    pub fn cancel_panel_exit(&mut self, ticket: PanelExit) {
+        if ticket.owner.is_live_in(self)
+            && self.transition_epoch(ticket.owner.node) == Some(ticket.epoch)
+        {
+            self.cancel_exit(ticket.owner.node);
+        }
+    }
+
+    pub(crate) fn panel_parked_in_flow(&self, id: NodeId) -> bool {
+        self.parked_panels
+            .get(id)
+            .is_some_and(|&epoch| self.occupant_epoch(id) == Some(epoch))
+    }
+
+    /// The clipped slot geometry of a panel parked with layout reserved.
+    pub fn parked_panel_bounds(&self, owner: OccupantId) -> Option<Rect> {
+        (owner.is_live_in(self) && self.panel_parked_in_flow(owner.node))
+            .then(|| self.visible_rect(owner.node, self.bounds(owner.node)?))?
+    }
+
     /// Reserves the mount's maximum number of simultaneous explicit exit snapshots.
     /// Configure the limit once, before starting snapshots.
     pub fn reserve_exit_snapshots(&mut self, limit: usize) -> bool {

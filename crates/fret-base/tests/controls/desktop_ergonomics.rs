@@ -612,7 +612,8 @@ export component Main() {"#,
     assert!(!parked.motion_busy);
     assert_eq!(scene.bounds("a"), old_a);
     assert_eq!(scene.bounds("b"), old_b);
-    assert_eq!(scene.tree.style(a).unwrap().opacity, 0.0);
+    assert!(!scene.tree.is_painted(a));
+    assert_eq!(scene.tree.style(a).unwrap().opacity, 0.8);
     assert_eq!(scene.tree.state_attr(b, "data-stack-depth"), Some("1"));
     assert_eq!(
         scene

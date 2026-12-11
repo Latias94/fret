@@ -409,6 +409,7 @@ macro_rules! parse_enum {
 pub(crate) use parse_enum;
 
 mod exit;
+pub use exit::{PanelExit, PanelPresence};
 mod mod_runtime;
 mod node;
 mod paint_slots;
@@ -741,6 +742,7 @@ tree_columns! {
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
         pub(crate) control_semantic_feedback: SparseSecondaryMap<NodeId, crate::semantics::SemanticFeedback>,
         control_display: SparseSecondaryMap<NodeId, Display>,
+        pub(crate) parked_panels: SparseSecondaryMap<NodeId, crate::OccupantEpoch>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
         themed_backgrounds: SparseSecondaryMap<NodeId, ThemedBackground>,
         frozen_backgrounds: SparseSecondaryMap<NodeId, paint_slots::FrozenBackground>,
@@ -1272,6 +1274,7 @@ impl UiTree {
             self.motion.remove(curr);
             self.invalidate_exit(curr);
             self.forget_exit_presentation(curr);
+            self.parked_panels.remove(curr);
             self.remove_node_theme(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);

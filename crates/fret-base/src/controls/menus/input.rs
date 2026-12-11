@@ -97,12 +97,9 @@ impl BaseRuntime {
                 .then(|| {
                     let menu = self.enclosing_menu(tree, control.root)?;
                     let id = self.top_menu(tree, menu)?;
-                    let Behavior::Menus(popup) = &self.controls[id].behavior else {
-                        return None;
-                    };
                     Some(MenuSelection {
                         id,
-                        presentation: popup.presentation,
+                        opening: self.menu_layer(tree, id)?.opening,
                         surface,
                         seat,
                         source,

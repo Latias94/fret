@@ -23,6 +23,11 @@ impl InputClock {
     pub(crate) fn now(self) -> u64 {
         self.host.unwrap_or(self.elapsed)
     }
+
+    pub(crate) fn with_elapsed_floor(mut self, elapsed: u64) -> Self {
+        self.elapsed = self.elapsed.max(elapsed);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

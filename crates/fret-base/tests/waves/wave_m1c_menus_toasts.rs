@@ -414,6 +414,64 @@ export component Main() {
     assert_eq!(ui.tree.focused(), Some(ui.node("c-item")));
 }
 
+#[test]
+fn menu_submenu_and_tooltip_close_in_the_same_logical_branch() {
+    let mut ui = Scene::new(
+        r#"@fret(1)
+export component Main() {
+    col(w: 480px, h: 320px) {
+        menu {
+            row(key: "root-trigger", w: 100px, h: 30px) as export part trigger
+            col(key: "menu", w: 120px, h: 100px) as export part content {
+                menu as export part entry {
+                    row(key: "sub-trigger", w: 120px, h: 30px) as export part trigger
+                    col(key: "submenu", w: 120px, h: 80px) as export part content {
+                        row(key: "item", w: 110px, h: 30px) as export part item {
+                            tooltip(open: true) {
+                                row(w: 90px, h: 24px) as export part trigger
+                                text("Item help", key: "tooltip", w: 80px, h: 20px) as export part content
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}"#,
+        &[],
+    );
+    ui.activate("root-trigger");
+    ui.layout();
+    ui.activate("sub-trigger");
+    ui.layout();
+    ui.layout();
+    let [menu, submenu, tooltip] = ["menu", "submenu", "tooltip"].map(|key| ui.node(key));
+    let [menu_opening, submenu_opening, tooltip_opening] =
+        [menu, submenu, tooltip].map(|root| ui.base.floating_opening(&ui.tree, root).unwrap());
+    assert_eq!(
+        ui.tree
+            .presentation_layer(submenu_opening)
+            .unwrap()
+            .parent_layer,
+        Some(menu)
+    );
+    assert_eq!(
+        ui.tree
+            .presentation_layer(tooltip_opening)
+            .unwrap()
+            .parent_layer,
+        Some(submenu)
+    );
+    assert!(ui.tree.opening_contains(menu_opening, tooltip));
+    ui.focus("item", SeatId::PRIMARY);
+
+    assert!(ui.send(crate::common::key_down(KeyCode::Escape)).consumed);
+    assert_eq!(ui.tree.opening_id(menu), Some(menu_opening));
+    assert_eq!(ui.tree.opening_id(submenu), None);
+    assert_eq!(ui.tree.opening_id(tooltip), None);
+    assert_eq!(ui.tree.focused(), Some(ui.node("sub-trigger")));
+}
+
 const MENU_BAR: &str = r#"@fret(1)
 extern b_open: Bool
 action b_request(Bool)

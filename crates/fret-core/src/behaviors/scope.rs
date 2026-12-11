@@ -1251,6 +1251,12 @@ impl UiTree {
                 })
     }
 
+    /// Tests the live content branch of an opening, including portaled descendants.
+    pub fn opening_contains(&self, opening: super::OpeningId, node: NodeId) -> bool {
+        self.opening_id(opening.root().node) == Some(opening)
+            && self.scope_contains(opening.root().node, node)
+    }
+
     fn logical_scope_contains(&self, scope: NodeId, node: NodeId) -> bool {
         self.is_within(node, scope)
             || self.containing_layer(node).is_some_and(|child| {
@@ -1276,6 +1282,21 @@ impl UiTree {
                     .zip(self.layers().menu_group(layer.root))
                     .is_some_and(|(a, b)| a == b)
                 && self.layer_presentation_is_live(self.routed_root(hit))
+    }
+
+    pub(crate) fn layer_focus_contains(&self, layer: Layer, node: NodeId) -> bool {
+        self.layer_contains_hit(layer, node)
+            || self
+                .layer_logical_opener(layer.root)
+                .is_some_and(|opener| self.is_within(node, opener.node))
+            || Self::overlay_anchor(layer).is_some_and(|anchor| self.is_within(node, anchor))
+            || self
+                .layers()
+                .open_layer(layer.root)
+                .and_then(|entry| entry.floating)
+                .is_some_and(|floating| {
+                    matches!(floating.target, PlacementTarget::Anchor(anchor) if self.is_within(node, anchor))
+                })
     }
 
     fn blocking_layer(

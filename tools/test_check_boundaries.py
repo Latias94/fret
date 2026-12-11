@@ -14,6 +14,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_boundaries
 
 
+class FloatingBoundaryTests(unittest.TestCase):
+    def test_only_production_controls_must_use_floating(self):
+        base = check_boundaries.ROOT / "crates" / "fret-base" / "src"
+        sources = {
+            base / "controls" / "menu.rs": '''
+fn present() {
+    fret_core::behaviors::Layer /* comment */ :: new(root, kind);
+    tree . open_layer(surface, layer);
+    UiTree::open_layer_for_seat(tree, surface, layer, seat);
+    tree.r#open_presentation(request);
+    floating.present(tree, request);
+    let label = "tree.open_layer(surface, layer)";
+}
+#[cfg(test)]
+mod fixture;
+#[cfg(all(test, feature = "gpu"))]
+fn test_open() { tree.open_presentation(request); }
+''',
+            base / "controls" / "menu" / "fixture.rs": "fn make() { tree.open_layer(surface, layer); }",
+            base / "overlay.rs": "fn open() { tree.open_presentation(request); }",
+        }
+        errors = []
+        check_boundaries.check_base_floating(sources, errors)
+        self.assertEqual([message.split(":")[1:3] for message in errors], [
+            ["3", " Layer"], ["4", " open_layer; use BaseRuntime's floating subsystem"],
+            ["5", " open_layer_for_seat; use BaseRuntime's floating subsystem"],
+            ["6", " open_presentation; use BaseRuntime's floating subsystem"],
+        ])
+        self.assertTrue(all("src/controls/menu.rs" in message for message in errors))
+
+
 class BoundaryReportTests(unittest.TestCase):
     workspaces = {
         "Cargo.toml": check_boundaries.ALLOWED_INTERNAL_DEPS,

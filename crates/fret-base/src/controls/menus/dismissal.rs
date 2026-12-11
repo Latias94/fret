@@ -1,3 +1,5 @@
+use fret_core::behaviors::OpeningId;
+
 use crate::{
     DismissAttempt,
     runtime::layers::{DismissIntent, can_delegate_dismiss},
@@ -13,8 +15,7 @@ impl BaseRuntime {
         selection: Option<MenuSelection>,
     ) -> Option<EditKey> {
         let selection = selection?;
-        if !matches!(&self.controls.get(selection.id)?.behavior, Behavior::Menus(menu) if menu.presentation == selection.presentation)
-        {
+        if self.floating.opening(tree, selection.opening.root().node) != Some(selection.opening) {
             return None;
         }
         self.close_menu_chain(
@@ -77,10 +78,9 @@ impl BaseRuntime {
             seat: close.seat,
             source: close.source,
         };
-        let Some(intent) = close
-            .dismiss
-            .or_else(|| DismissIntent::new(tree, origin, close.reason))
-        else {
+        let Some(intent) = close.dismiss.or_else(|| {
+            DismissIntent::new(tree, origin, close.reason, self.controls[id].generation)
+        }) else {
             return MenuCloseResult::Ignored;
         };
         close.dismiss = Some(intent);
@@ -105,7 +105,7 @@ impl BaseRuntime {
                 return MenuCloseResult::Ignored;
             };
             let Behavior::Menus(menu) = &self.controls[id].behavior else {
-                unreachable!()
+                return MenuCloseResult::Ignored;
             };
             if menu.closing {
                 self.retarget_pending_submenu_close(branch_root, &mut close);
@@ -115,7 +115,7 @@ impl BaseRuntime {
             close.steps.push(MenuLayer {
                 parent: self
                     .menu_parent_generation(tree, id)
-                    .map(|parent| (parent.id, parent.presentation)),
+                    .map(|parent| (parent.id, parent.opening)),
                 ..step
             });
         }
@@ -128,13 +128,18 @@ impl BaseRuntime {
                 target: step.root,
                 ..origin
             };
-            let Some(delegate) = DismissIntent::new(tree, origin, close.reason) else {
+            let Some(delegate) =
+                DismissIntent::new(tree, origin, close.reason, step.writer_generation)
+            else {
                 intent.reject(tree);
                 return MenuCloseResult::Handled;
             };
-            if !delegate.delegate(tree, store) {
+            let Some(dismissal) = delegate.delegate(tree, store, step.writer_generation) else {
                 intent.reject(tree);
                 return MenuCloseResult::Handled;
+            };
+            if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
+                menu.delegated_dismissal = Some(dismissal);
             }
             close.delegated.push((step, delegate));
             outermost = Some((index, step.id));
@@ -204,7 +209,6 @@ impl BaseRuntime {
                 menu.hover = None;
                 menu.hover_leave = None;
                 menu.branch_hovers.clear();
-                menu.corridor_hovers.clear();
                 if let Some(hold) = menu.context_hold.take() {
                     hold.consume_capture(tree);
                 }
@@ -240,20 +244,21 @@ impl BaseRuntime {
     fn same_menu_presentation(&self, tree: &UiTree, surface: NodeId, step: MenuLayer) -> bool {
         self.controls.get(step.id).is_some_and(|control| {
             matches!(&control.behavior, Behavior::Menus(menu)
-                if menu.presentation == step.presentation && menu.layer == Some(step.root))
+                if menu.layer == Some(step.root))
                 && self
                     .menu_parent_generation(tree, step.id)
-                    .map(|parent| (parent.id, parent.presentation))
+                    .map(|parent| (parent.id, parent.opening))
                     == step.parent
+                && control.generation == step.writer_generation
                 && tree.layer_surface(step.root) == Some(surface)
-                && tree.layer_open_generation(step.root) == Some(step.generation)
+                && self.floating.opening(tree, step.root) == Some(step.opening)
         })
     }
 
     fn closed_menu_presentation(&self, tree: &UiTree, step: MenuLayer) -> bool {
         self.controls.get(step.id).is_some_and(|control| {
             matches!(&control.behavior, Behavior::Menus(menu)
-                if menu.presentation == step.presentation.wrapping_add(1)
+                if self.floating.tracked(step.root) == Some(step.opening)
                     && menu.layer == Some(step.root)
                     && !menu.open.requested_open)
                 && control.part(CONTENT) == Some(step.root)
@@ -289,12 +294,7 @@ impl BaseRuntime {
             self.abort_menu_close(tree, close);
             return None;
         }
-        if close.dismiss.is_some_and(|intent| !intent.is_current(tree))
-            || close.steps.iter().any(|&step| {
-                !self.same_menu_presentation(tree, close.surface, step)
-                    && !(!close.delegated.is_empty() && self.closed_menu_presentation(tree, step))
-            })
-        {
+        if !self.menu_close_is_current(tree, &close) {
             self.abort_menu_close(tree, close);
             return None;
         }
@@ -349,7 +349,7 @@ impl BaseRuntime {
                     tree.prefer_layer_invoker_focus_on_close(step.root);
                 }
             }
-            if let Some(attempt) = close.dismiss.and_then(|intent| intent.attempt)
+            if let Some(attempt) = close.dismiss.and_then(DismissIntent::attempt)
                 && tree.resolve_managed_dismiss_attempt(attempt, true)
                 && close.reason == ChangeReason::OutsidePress
                 && let Some(root) = close.steps.last().filter(|step| step.root != attempt.root)
@@ -357,13 +357,9 @@ impl BaseRuntime {
                 let _ =
                     tree.trigger_for_seat(root.root, &EventKind::Dismiss, close.source, close.seat);
             }
-            for step in close.steps {
-                if !close.delegated.is_empty() && self.closed_menu_presentation(tree, step) {
-                    continue;
-                }
+            if let Some(step) = close.steps.last().copied() {
                 if instant {
-                    let _ = tree.close_layer(step.root);
-                    // This is an accepted controller close, not external anchor detachment.
+                    let _ = self.floating.close(tree, step.root);
                     self.anchored_overlays.remove(&step.id);
                 }
                 self.project(tree, step.id);
@@ -434,8 +430,26 @@ impl BaseRuntime {
         )
     }
 
+    fn menu_close_is_current(&self, tree: &UiTree, close: &MenuClose) -> bool {
+        close.dismiss.is_none_or(|intent| {
+            self.part_owner(intent.dismissal.opening.root().node)
+                .and_then(|owner| self.controls.get(owner.control))
+                .is_some_and(|control| intent.is_current(tree, control.generation))
+        }) && close.steps.iter().all(|&step| {
+            self.same_menu_presentation(tree, close.surface, step)
+                || !close.delegated.is_empty() && self.closed_menu_presentation(tree, step)
+        })
+    }
+
     pub(super) fn abort_menu_close(&mut self, tree: &mut UiTree, close: MenuClose) {
         if let Some(intent) = close.dismiss {
+            let root = intent.dismissal.opening.root().node;
+            if let Some(owner) = self.part_owner(root)
+                && self.floating.opening(tree, root) == Some(intent.dismissal.opening)
+                && !intent.is_current(tree, self.controls[owner.control].generation)
+            {
+                self.guard_menu_readback(owner.control);
+            }
             intent.reject(tree);
         }
         let detached_tab = match close.after {
@@ -453,7 +467,7 @@ impl BaseRuntime {
         for step in close.steps {
             if let Some(control) = self.controls.get_mut(step.id)
                 && let Behavior::Menus(menu) = &mut control.behavior
-                && menu.presentation == step.presentation
+                && self.floating.tracked(step.root) == Some(step.opening)
             {
                 menu.closing = false;
                 self.project(tree, step.id);
@@ -518,7 +532,14 @@ impl BaseRuntime {
             | DismissReason::FocusOutside => self.top_menu(tree, id).unwrap_or(id),
             DismissReason::Escape | DismissReason::Wheel => id,
         };
-        let Some(intent) = DismissIntent::from_attempt(tree, attempt) else {
+        let Some(intent) = DismissIntent::from_attempt(
+            tree,
+            attempt,
+            self.part_owner(attempt.root)
+                .map_or(self.controls[id].generation, |owner| {
+                    self.controls[owner.control].generation
+                }),
+        ) else {
             let _ = tree.resolve_dismiss_attempt(attempt, false);
             return false;
         };
@@ -566,7 +587,7 @@ impl BaseRuntime {
             return None;
         }
         let mut close = menu.completion.take()?.1;
-        if closed {
+        if closed && self.menu_close_is_current(tree, &close) {
             close.settled += 1;
             Some(MenuSwitch(close))
         } else {
@@ -589,7 +610,7 @@ impl BaseRuntime {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MenuSelection {
     pub(super) id: ControlId,
-    pub(super) presentation: u64,
+    pub(super) opening: OpeningId,
     pub(super) surface: NodeId,
     pub(super) seat: SeatId,
     pub(super) source: ChangeSource,

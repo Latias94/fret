@@ -347,7 +347,6 @@ impl UiTree {
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
         use RoutingVerdict::*;
         let seat = self.event_seat();
-        let primary = seat == SeatId::PRIMARY;
         let event = match event {
             GamepadButton {
                 button,
@@ -660,38 +659,29 @@ impl UiTree {
                 accepted
             }
             _ if cancel => {
-                let (overlay, menu_tooltip) = self.escape_dismissal_layers(root, target.or(scope));
+                let branch_target = target.or(scope);
+                let overlay = self.cancel_opening(root, seat, branch_target);
                 let protected_child = overlay.is_some_and(|layer| {
                     layer.kind.is_popover()
                         && !layer.dismiss_on_escape
                         && layer.parent_layer.is_some()
                 });
-                let overlay = match overlay {
-                    Some(layer)
-                        if layer.kind.is_popover()
-                            && !layer.dismiss_on_escape
-                            && !protected_child =>
-                    {
-                        target
-                            .or(scope)
-                            .and_then(|node| self.active_modal_for(root, node))
-                            .or_else(|| self.active_modal(root))
-                    }
-                    overlay => overlay,
-                };
-                let dismiss = overlay.filter(|layer| {
-                    layer.dismiss_on_escape
-                        && (primary
-                            || scope == Some(layer.root)
-                            || target.is_some_and(|id| self.is_within(id, layer.root)))
-                });
+                let dismiss = if protected_child {
+                    None
+                } else if overlay
+                    .is_some_and(|layer| layer.kind.is_popover() && !layer.dismiss_on_escape)
+                {
+                    branch_target
+                        .and_then(|node| self.active_modal_for(root, node))
+                        .or_else(|| self.active_modal(root))
+                } else {
+                    overlay
+                }
+                .filter(|layer| self.layer_dismisses(*layer, DismissReason::Escape));
                 let editor_overlay = editing.zip(dismiss).is_some_and(|(editor, layer)| {
                     self.has_edit_control_keys(editor)
                         && layer.needs_dismiss_receipt()
-                        && (self.is_within(editor, layer.root)
-                            || layer
-                                .anchor
-                                .is_some_and(|anchor| self.is_within(editor, anchor)))
+                        && self.layer_focus_contains(layer, editor)
                 });
                 let mount = target
                     .or(scope)
@@ -709,13 +699,10 @@ impl UiTree {
                         && editing.is_some_and(|id| self.cancel_text_draft(root, id, source));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
-                    let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);
-                    if let Some(tooltip) = menu_tooltip.filter(|_| closes_menu) {
-                        self.dismiss_layer(tooltip, DismissReason::Escape, source, seat);
+                    if self.dismiss_visible_tooltip(root, branch_target) {
+                        return (ControlDefault, InputResponse::routed(target, true));
                     }
-                    let tooltip_closed =
-                        primary && self.dismiss_visible_tooltip(root, target.or(scope));
-                    if protected_child || tooltip_closed && !closes_menu {
+                    if protected_child {
                         return (ControlDefault, InputResponse::routed(target, true));
                     }
                 }

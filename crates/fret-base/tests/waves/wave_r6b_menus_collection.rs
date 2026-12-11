@@ -266,7 +266,8 @@ fn retiring_a_menu_bar_select_or_context_hold_preserves_a_replacement_capture() 
         let mut scene = Scene::default();
         let surface = scene.mount(source).root();
         scene.tree.set_pointer_device_seat(MOUSE_A, SECONDARY);
-        let point = scene.center(scene.node(surface, "trigger"));
+        let trigger = scene.node(surface, "trigger");
+        let point = scene.center(trigger);
         let button = PointerButton::Primary;
         scene.send(
             surface,
@@ -275,18 +276,37 @@ fn retiring_a_menu_bar_select_or_context_hold_preserves_a_replacement_capture() 
         );
         let capture = scene.tree.pointer_capture_for_device(MOUSE_A, id).unwrap();
         assert_eq!(capture.target, scene.node(surface, owner));
+        let retired = scene
+            .tree
+            .controller_capture_token_for_device(MOUSE_A, id)
+            .unwrap();
         // Retiring SECONDARY immediately clears its own capture before any replacement is installed.
         scene.tree.retire_input_seat(SECONDARY);
         assert_eq!(scene.tree.pointer_capture_for_device(MOUSE_A, id), None);
+        let replacement_target = if scene.tree.can_interact_for_seat(
+            surface,
+            SeatId::PRIMARY,
+            capture.target,
+            Interaction::Pointer,
+        ) {
+            capture.target
+        } else {
+            assert_eq!(scene.tree.opening_id(capture.target), None);
+            trigger
+        };
         assert!(scene.tree.capture_controller_edit_pointer_for_device(
             MOUSE_A,
-            capture,
+            fret_core::input::PointerCapture {
+                target: replacement_target,
+                ..capture
+            },
             PointerLockCursor::Visible,
         ));
         let replacement = scene
             .tree
             .controller_capture_token_for_device(MOUSE_A, id)
             .unwrap();
+        assert_ne!(replacement, retired);
         scene.advance(500);
         assert_eq!(
             scene.tree.controller_capture_token_for_device(MOUSE_A, id),

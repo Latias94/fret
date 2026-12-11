@@ -1703,18 +1703,20 @@ fn overlay_retirement_preserves_intent_and_only_an_accepted_attempt_dismisses() 
     let mut ui = Harness::new(&skin(LOCAL), defaults());
     let root = ui.root();
     let overlay = ui.node("ornament");
-    ui.tree
-        .open_layer(
+    let opening = ui
+        .tree
+        .open_presentation(fret_core::behaviors::OpenPresentation::surface(
             root,
             Layer::new(overlay, LayerKind::Modal).with(|layer| layer.dismiss_on_escape = true),
-        )
+        ))
         .unwrap();
     let mut state = OverlayOpenState::default();
     state.set_requested_open(true);
     state.set_presented(true);
     let _ = ui.dispatch(key(KeyCode::Escape));
     let attempt = ui.tree.drain_dismiss_attempts().next().unwrap();
-    assert!(state.resolve_dismissal(&mut ui.tree, attempt, false));
+    assert!(ui.tree.resolve_dismiss_attempt(attempt, false));
+    assert_eq!(ui.tree.opening_id(overlay), Some(opening));
     assert!(state.requested_open && state.presented);
     state.retire();
     assert!(state.requested_open && !state.presented);
@@ -1722,7 +1724,9 @@ fn overlay_retirement_preserves_intent_and_only_an_accepted_attempt_dismisses() 
     state.set_presented(true);
     let _ = ui.dispatch(key(KeyCode::Escape));
     let attempt = ui.tree.drain_dismiss_attempts().next().unwrap();
-    assert!(state.resolve_dismissal(&mut ui.tree, attempt, true));
+    assert!(ui.tree.resolve_dismiss_attempt(attempt, true));
+    assert_eq!(ui.tree.opening_id(overlay), None);
+    state.set_requested_open(false);
     assert!(!state.requested_open && !state.presented);
 }
 
@@ -1942,10 +1946,13 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
             layer.hide_when_detached = true;
             layer.dismiss_on_escape = true;
             layer.dismiss_on_backdrop = true;
+            layer.managed_dismissal = true;
             layer.click_through_dismiss = true;
             layer.initial_focus = Some(focused);
         });
-        state.present(&mut tree, root, layer).unwrap();
+        let request = fret_core::behaviors::OpenPresentation::surface(root, layer);
+        let opening = tree.open_presentation(request.clone()).unwrap();
+        state.set_presented(true);
         tree.layout(LayoutPass::new(viewport));
         assert!(tree.layers().contains(overlay), "{kind:?}");
         let before = tree.focused();
@@ -1968,7 +1975,8 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
             (attempt.root, attempt.reason),
             (overlay, DismissReason::Escape)
         );
-        assert!(state.resolve_dismissal(&mut tree, attempt, false));
+        assert!(tree.resolve_dismiss_attempt(attempt, false));
+        assert_eq!(tree.opening_id(overlay), Some(opening));
         assert!(state.requested_open && state.presented && tree.layers().contains(overlay));
         assert_eq!(tree.focused(), before);
         let point = [270.0, 210.0];
@@ -2001,12 +2009,14 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
         );
         assert!(tree.layers().contains(overlay));
         assert_eq!(tree.focused(), before);
-        assert!(state.resolve_dismissal(&mut tree, attempt, true));
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        state.set_requested_open(false);
         assert!(!state.requested_open && !state.presented && !tree.layers().contains(overlay));
         assert_eq!(tree.focused(), Some(anchor));
 
         state.set_requested_open(true);
-        state.present(&mut tree, root, layer).unwrap();
+        assert_ne!(tree.open_presentation(request).unwrap(), opening);
+        state.set_presented(true);
         assert!(tree.remove_subtree(anchor));
         tree.layout(LayoutPass::new(viewport));
         assert!(!tree.layers().contains(overlay));

@@ -6,7 +6,9 @@ pub use opening::{
     FloatingSpec, OpenPresentation, OpeningId, PresentationDestination, PresentationSeat,
     PresentationSource, PresentationUpdate,
 };
-pub use portal::{DomainHit, DomainHitRegistration, PortalClip, PortalHost, PortalModal};
+pub use portal::{
+    DomainHit, DomainHitRegistration, PortalClip, PortalHost, PortalModal, PortalSpec,
+};
 
 use crate::EventKind;
 use std::{iter::successors, sync::Arc};
@@ -112,6 +114,8 @@ records! {
         pub dismiss_on_wheel: bool,
         /// Allows focus leaving a menu, popover, or hover card to dismiss it.
         pub dismiss_on_focus_outside: bool,
+        /// Requires a receipt when focus leaves a controller-owned opening.
+        pub focus_outside_requires_receipt: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
         pub managed_dismissal: bool,
         /// Optional owner of the authored `open` binding for direct dismissal receipts.
@@ -120,6 +124,8 @@ records! {
         pub click_through_dismiss: bool,
         /// Optional first focus target within a popover, menu, or modal.
         pub initial_focus: Option<NodeId>,
+        /// Searches for the authored autofocus target when opening or settling this layer.
+        pub auto_focus: bool,
         /// For modals, focus the supplied target directly and fall back to the modal root.
         pub initial_focus_or_root: bool,
         /// For menus, restore focus to the live invoking anchor before the pre-open target.
@@ -172,6 +178,7 @@ records! {
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
         by_surface: FxHashMap<NodeId, SmallVec<[NodeId; 2]>>,
         portals: FxHashMap<NodeId, portal::Presentation>,
+        pub(super) declarative_portals: FxHashMap<NodeId, portal::DeclarativePortal>,
         world_overlay_hosts: FxHashSet<NodeId>,
         links: FxHashMap<NodeId, LayerLinks>,
         pub(super) outside_exempt: FxHashSet<NodeId>,
@@ -298,10 +305,12 @@ impl Layer {
             outside_press: OutsidePressPolicy::Intentional,
             dismiss_on_wheel: false,
             dismiss_on_focus_outside: false,
+            focus_outside_requires_receipt: true,
             managed_dismissal: false,
             dismiss_open_target: None,
             click_through_dismiss: false,
             initial_focus: None,
+            auto_focus: true,
             initial_focus_or_root: false,
             prefer_anchor_focus_on_close: false,
             block_shortcuts: false,
@@ -693,37 +702,39 @@ impl UiTree {
         };
     }
 
-    pub(crate) fn escape_dismissal_layers(
+    pub(crate) fn cancel_opening(
         &self,
         surface: NodeId,
+        seat: SeatId,
         target: Option<NodeId>,
-    ) -> (Option<Layer>, Option<Layer>) {
+    ) -> Option<Layer> {
         let modal = target
             .and_then(|node| self.active_modal_for(surface, node))
             .or_else(|| self.active_modal(surface));
-        let mut layers = self.dismissal_layers(surface).rev().filter(|layer| {
+        let eligible = |layer: &Layer| {
             self.layer_matches_mount(*layer, target)
-                && modal.is_none_or(|modal| self.layer_contains_hit(modal, layer.root))
-                && (layer.kind.paint_rank() == 0
-                    || layer.kind == LayerKind::Tooltip
-                        && self.layer_dismisses(*layer, DismissReason::Escape))
-        });
-        let top = layers.next();
-        if let Some(tooltip) = top.filter(|layer| layer.kind == LayerKind::Tooltip)
-            && let Some(menu) = layers.find(|layer| layer.kind != LayerKind::Tooltip)
-            && menu.kind == LayerKind::Menu
-            && self.layer_dismisses(menu, DismissReason::Escape)
-        {
-            let root_menu = self
-                .layers
-                .menu_group(menu.root)
-                .and_then(|root| self.layers.layer(root))
-                .unwrap_or(menu);
-            if self.layer_contains_hit(root_menu, tooltip.root) {
-                return (Some(menu), Some(tooltip));
-            }
-        }
-        (top, None)
+                && modal.is_none_or(|modal| self.scope_contains(modal.root, layer.root))
+                && (layer.kind == LayerKind::Modal
+                    || self
+                        .presentation_seat(layer.root)
+                        .is_none_or(|owner| owner.seat == seat))
+        };
+        let layers = || self.dismissal_layers(surface).filter(eligible);
+        layers()
+            .rfind(|layer| {
+                layer.kind.paint_rank() == 0
+                    && (target.is_none_or(|node| self.layer_focus_contains(*layer, node))
+                        || layer.kind == LayerKind::Modal
+                        || self.presentation_seat(layer.root).is_none()
+                            && self.layer_logical_opener(layer.root).is_none())
+            })
+            .or_else(|| {
+                layers().rfind(|layer| {
+                    self.layer_dismisses(*layer, DismissReason::Escape)
+                        && (layer.kind.paint_rank() > 0
+                            || self.presentation_seat(layer.root).is_none())
+                })
+            })
     }
 
     /// Supplies the opener for the next presentation of a retained layer, including authored layers.
@@ -771,6 +782,7 @@ impl UiTree {
         };
         let surface = entry.surface;
         if !entry.layer.kind.is_popover()
+            || !entry.layer.auto_focus
             || self
                 .top_interactive_overlay_for(surface, Some(root))
                 .map(|layer| layer.root)
@@ -1104,9 +1116,8 @@ impl UiTree {
             if recovery.restore_idle_surface
                 && self.focused_for_seat(seat).is_none()
                 && self.focus_surface(seat) == Some(fallback)
-                && let Some(surface) = prior_surface.filter(|&surface| self.is_available(surface))
             {
-                self.note_seat_surface(surface, seat);
+                self.restore_idle_seat_surface(seat, prior_surface);
                 continue;
             }
             if preferred.is_some()
@@ -1419,7 +1430,9 @@ impl UiTree {
         {
             return false;
         }
-        if layer.needs_dismiss_receipt() {
+        if layer.needs_dismiss_receipt()
+            && (reason != DismissReason::FocusOutside || layer.focus_outside_requires_receipt)
+        {
             return self.request_dismissal(layer, reason, source, seat);
         }
         self.commit_dismissal(
@@ -1880,8 +1893,12 @@ impl UiTree {
             .rev()
             .filter(|layer| {
                 self.layer_dismisses(*layer, DismissReason::FocusOutside)
-                    && self.layer_contains_hit(*layer, old)
-                    && new.is_none_or(|node| !self.layer_contains_hit(*layer, node))
+                    && !self.has_pending_outside_press(layer.root)
+                    && self
+                        .presentation_seat(layer.root)
+                        .is_none_or(|owner| owner.seat == seat)
+                    && self.layer_focus_contains(*layer, old)
+                    && new.is_none_or(|node| !self.layer_focus_contains(*layer, node))
             })
             .collect();
         for layer in layers {

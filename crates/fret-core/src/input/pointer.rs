@@ -109,6 +109,15 @@ pub enum FocusOnPointer {
     Redirect(NodeId),
 }
 
+impl CaptureMode {
+    fn edits(self) -> bool {
+        matches!(
+            self,
+            Self::BoundEdit | Self::ControllerEdit | Self::GestureEdit(..)
+        )
+    }
+}
+
 impl UiTree {
     fn pointer_route_policy_at(
         &self,
@@ -521,6 +530,39 @@ impl UiTree {
         )
     }
 
+    /// Claims a non-edit pointer for the controller and issues an ownership token.
+    #[must_use]
+    pub fn capture_controller_pointer_for_device(
+        &mut self,
+        device: InputDeviceId,
+        spec: PointerCapture,
+    ) -> bool {
+        self.capture_pointer_for(
+            device,
+            spec,
+            CaptureMode::ControllerPointer,
+            PointerLockCursor::Visible,
+        )
+    }
+
+    /// Stamps an existing press for a controller while its tap and pan candidates remain active.
+    pub fn lease_pointer_press(
+        &mut self,
+        device: InputDeviceId,
+        spec: PointerCapture,
+    ) -> Option<super::TransactionId> {
+        let capture = self
+            .input
+            .captures
+            .iter_mut()
+            .find(|capture| capture.device == device && capture.spec == spec)?;
+        Some(
+            *capture
+                .token
+                .get_or_insert_with(super::TransactionId::allocate),
+        )
+    }
+
     /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
     #[must_use]
     pub fn capture_edit_pointer(&mut self, spec: PointerCapture) -> bool {
@@ -636,7 +678,7 @@ impl UiTree {
             || !self.can_interact_for_seat(surface, seat, spec.target, Interaction::Pointer)
             || self.input_route_policy_for_seat(surface, seat, spec.target)
                 == InputRoutePolicy::EngineOnly
-            || mode != CaptureMode::Pointer
+            || mode.edits()
                 && !self.can_interact_for_seat(surface, seat, spec.target, Interaction::Edit)
         {
             return false;
@@ -681,7 +723,9 @@ impl UiTree {
                 }),
                 token: matches!(
                     mode,
-                    CaptureMode::ControllerEdit | CaptureMode::GestureEdit(..)
+                    CaptureMode::ControllerPointer
+                        | CaptureMode::ControllerEdit
+                        | CaptureMode::GestureEdit(..)
                 )
                 .then(super::TransactionId::allocate),
             }),
@@ -875,7 +919,7 @@ impl UiTree {
         });
         self.cancel_captures(
             |tree, capture| {
-                capture.mode != CaptureMode::Pointer
+                capture.mode.edits()
                     && tree
                         .surface_ancestors(capture.spec.target)
                         .any(|ancestor| ancestor == root)
@@ -888,7 +932,7 @@ impl UiTree {
     pub fn cancel_node_edits(&mut self, id: NodeId) {
         let _ = self.cancel_text_editing(id);
         self.cancel_captures(
-            |_, capture| capture.spec.target == id && capture.mode != CaptureMode::Pointer,
+            |_, capture| capture.spec.target == id && capture.mode.edits(),
             ChangeReason::Programmatic,
         );
         self.cancel_path_edits(id);
@@ -1037,7 +1081,9 @@ impl UiTree {
                 && c.press.is_none()
                 && !matches!(
                     c.mode,
-                    CaptureMode::ControllerEdit | CaptureMode::GestureEdit(..)
+                    CaptureMode::ControllerPointer
+                        | CaptureMode::ControllerEdit
+                        | CaptureMode::GestureEdit(..)
                 )
                 && (reason != ChangeReason::Escape || c.spec.cancel_on_escape)
             {
@@ -1289,7 +1335,7 @@ impl UiTree {
             self.is_seat_stamp_live(capture.seat) && self.pointer_device_seat(capture.device) == seat
                 && self.can_interact_for_seat(capture.surface, seat, capture.spec.target, Interaction::Pointer)
                 && self.input_route_policy_for_seat(capture.surface, seat, capture.spec.target) != InputRoutePolicy::EngineOnly
-                && (capture.mode == CaptureMode::Pointer || self.can_interact_for_seat(capture.surface, seat, capture.spec.target, Interaction::Edit))
+                && (!capture.mode.edits() || self.can_interact_for_seat(capture.surface, seat, capture.spec.target, Interaction::Edit))
         };
         pub(super) fn pointer_owned_elsewhere_for(&self, root: NodeId, device: InputDeviceId, id: PointerId) -> bool = {
             self.capture_for(device, id).is_some_and(|capture| capture.surface != root)
@@ -1773,7 +1819,7 @@ impl UiTree {
             return self.pass_engine_pointer(root, device, event);
         }
         let safe_hover = if matches!(phase, Move(_)) && capture.is_none() {
-            self.safe_corridor_hover(key, from, point, hit, filters.hit)
+            self.safe_corridor_hover(key, previous, point, hit, filters.hit)
         } else {
             None
         };
@@ -2362,6 +2408,15 @@ impl UiTree {
         event: PointerInput<'_>,
     ) -> InputResponse {
         let PointerInput { id, phase, .. } = event;
+        if matches!(phase, PointerPhase::Move(_))
+            && let Some(position) = self
+                .input
+                .pointer_positions
+                .iter_mut()
+                .find(|position| position.key() == (HoverKey { root, device, id }))
+        {
+            position.corridor = None;
+        }
         if let PointerPhase::Down(button) | PointerPhase::Up(button) = phase {
             take_by(&mut self.input.buttons, |press| {
                 press.device == device && press.key == (id, button) && press.surface == Some(root)
