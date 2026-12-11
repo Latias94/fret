@@ -52,7 +52,7 @@ impl Token {
 
 type Address = (u16, u16);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Theme {
     #[cfg(feature = "source")]
     pub(super) name: u32,
@@ -76,7 +76,7 @@ impl Theme {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Pools {
     pub(super) tokens: BTreeMap<Address, Token>,
     pub(super) themes: BTreeMap<u64, Theme>,
