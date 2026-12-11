@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use fret_data::asset::AssetUri;
-use fret_syntax::{SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken};
+use fret_syntax::{
+    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken,
+    ast::{Arg, AstNode, TypeExpr},
+};
 use fret_tooling::{Applicability, ByteSpan, Diagnostic, Source, TextEdit, semantic::Location};
 
 use crate::{
@@ -9,7 +12,7 @@ use crate::{
     syntax::{ancestors, bytes, context, spelling, tokens},
 };
 
-use super::{Emission, Field, Payload, Signature, field_key};
+use super::{Emission, Field, Payload, Signature};
 
 const ARITY: &str = "action.payload-arity";
 const FIELD: &str = "action.payload-field";
@@ -17,22 +20,15 @@ const SHAPE: &str = "action.payload-shape";
 const TYPE: &str = "action.payload-type";
 
 pub(crate) fn decorate(index: &Index, issue: &mut Diagnostic) -> Option<Location> {
-    // Lowering and linking report these errors with different spans. Keep the compiler in charge
-    // of validation and refine its report only for a resolved authored action.
     if !matches!(
-        issue.message.as_str(),
-        "event or action payload does not match its signature"
-            | "action payload does not match its signature"
-            | "named payload requires named arguments"
-            | "duplicate or unknown payload argument"
-            | "missing named payload argument"
-            | "duplicate named action payload field"
-            | "an action accepts at most one positional payload"
-            | "action payload cannot mix positional and named arguments"
-    ) && !issue
-        .message
-        .starts_with("action payload does not match its signature:")
-    {
+        (issue.code, issue.message.as_str()),
+        (
+            "E205",
+            "unknown action or event payload argument"
+                | "missing action or event payload argument"
+                | "expression type does not match its destination"
+        ) | ("E207", "duplicate action or event payload argument")
+    ) {
         return None;
     }
     let uri = AssetUri::new(&issue.uri).ok()?;
@@ -52,6 +48,14 @@ pub(crate) fn decorate(index: &Index, issue: &mut Diagnostic) -> Option<Location
     let declaration = site.syntax()?;
     let signature = Signature::read(site.index, &declaration)?;
     let args = call.args().collect::<Vec<_>>();
+    if issue.message == "expression type does not match its destination"
+        && !args.iter().any(|arg| {
+            arg.value()
+                .is_some_and(|value| spelling(value.syntax()).1 == issue.span)
+        })
+    {
+        return None;
+    }
     let mut report = Report {
         issue,
         source,
@@ -121,8 +125,8 @@ impl Report<'_> {
         self.remove_arguments("Remove the payload arguments", self.args_span.start);
     }
 
-    fn positional(&mut self, args: &[SyntaxNode], ty: &SyntaxNode, nullable: bool) {
-        let label = spelling(ty).0;
+    fn positional(&mut self, args: &[Arg], ty: &TypeExpr, nullable: bool) {
+        let label = spelling(ty.syntax()).0;
         match args {
             [] => {
                 let span = insertion(self.args_span.end);
@@ -140,8 +144,8 @@ impl Report<'_> {
                 }
             }
             [arg] => {
-                if let Some(key) = field_key(arg)
-                    && let Some(colon) = tokens(arg).find(|token| token.kind() == K::Colon)
+                if let Some(key) = arg.key().and_then(|key| key.identifier())
+                    && let Some(colon) = tokens(arg.syntax()).find(|token| token.kind() == K::Colon)
                 {
                     let key = bytes(key.range());
                     let colon = bytes(colon.range());
@@ -162,81 +166,66 @@ impl Report<'_> {
             [first, second, ..] => {
                 self.describe(
                     ARITY,
-                    spelling(second).1,
+                    spelling(second.syntax()).1,
                     format!("This action takes one positional payload of type `{label}`."),
                 );
-                if field_key(first).is_none() {
+                if first.key().is_none() {
                     self.remove_arguments(
                         "Keep only the first payload argument",
-                        first.range().end as usize,
+                        first.syntax().range().end as usize,
                     );
                 }
             }
         }
     }
 
-    fn named(
-        &mut self,
-        args: &[SyntaxNode],
-        fields: &[Field],
-        nullable: impl Fn(&SyntaxNode) -> bool,
-    ) {
-        let keys = args.iter().map(field_key).collect::<Option<Vec<_>>>();
-        let Some(keys) = keys else {
-            let span = args
-                .iter()
-                .find(|arg| field_key(arg).is_none())
-                .map_or(self.args_span, |arg| spelling(arg).1);
-            self.describe(
-                SHAPE,
-                span,
-                format!(
-                    "This action expects named payload fields {}.",
-                    labels(fields.iter())
-                ),
-            );
-            if let ([_], [field]) = (args, fields) {
-                self.fix(
-                    format!("Use named field `{}`", field.name),
-                    Applicability::MachineApplicable,
-                    vec![edit(insertion(span.start), format!("{}: ", field.name))],
-                );
-            }
-            return;
-        };
-        let expected = fields
-            .iter()
-            .map(|field| field.name.as_str())
-            .collect::<BTreeSet<_>>();
+    fn named(&mut self, args: &[Arg], fields: &[Field], nullable: impl Fn(&TypeExpr) -> bool) {
         let mut supplied = BTreeSet::new();
         let mut unknown = Vec::new();
-        for key in &keys {
-            if !supplied.insert(key.text()) {
+        let mut expected_type = None;
+        for (position, arg) in args.iter().enumerate() {
+            let key = arg.key().and_then(|key| key.identifier());
+            let field = if let Some(key) = &key {
+                fields.iter().position(|field| field.name == key.text())
+            } else {
+                (position < fields.len()).then_some(position)
+            };
+            let Some(field) = field else {
+                if let Some(key) = key {
+                    unknown.push(key);
+                    continue;
+                }
+                self.describe(
+                    ARITY,
+                    spelling(arg.syntax()).1,
+                    format!("This action takes {} payload arguments.", fields.len()),
+                );
+                return;
+            };
+            if !supplied.insert(field) {
                 self.describe(
                     FIELD,
-                    bytes(key.range()),
-                    format!("Duplicate action payload field `{}`.", key.text()),
+                    key.map_or_else(|| spelling(arg.syntax()).1, |key| bytes(key.range())),
+                    format!("Duplicate action payload field `{}`.", fields[field].name),
                 );
                 return;
             }
-            if !expected.contains(key.text()) {
-                unknown.push(key);
+            let span = bytes(arg.syntax().range());
+            if span.start <= self.issue.span.start && self.issue.span.end <= span.end {
+                expected_type = fields.get(field);
             }
         }
         let missing = fields
             .iter()
-            .filter(|field| !supplied.contains(field.name.as_str()))
+            .enumerate()
+            .filter_map(|(field, value)| (!supplied.contains(&field)).then_some(value))
             .collect::<Vec<_>>();
         if let Some(key) = unknown.first() {
             self.unknown_field(key, &missing, unknown.len());
         } else if !missing.is_empty() {
             self.missing_fields(&missing, args, nullable);
-        } else if let Some((_, key)) = args.iter().zip(keys).find(|(arg, _)| {
-            let span = bytes(arg.range());
-            span.start <= self.issue.span.start && self.issue.span.end <= span.end
-        }) && let Some(field) = fields.iter().find(|field| field.name == key.text())
-        {
-            self.expected_type(&field.ty, Some(key.text()));
+        } else if let Some(field) = expected_type {
+            self.expected_type(&field.ty, Some(&field.name));
         } else {
             self.issue.code = TYPE;
         }
@@ -268,8 +257,8 @@ impl Report<'_> {
     fn missing_fields(
         &mut self,
         fields: &[&Field],
-        args: &[SyntaxNode],
-        nullable: impl Fn(&SyntaxNode) -> bool,
+        args: &[Arg],
+        nullable: impl Fn(&TypeExpr) -> bool,
     ) {
         let span = insertion(self.args_span.end);
         self.describe(
@@ -281,9 +270,9 @@ impl Report<'_> {
             ),
         );
         if fields.iter().all(|field| nullable(&field.ty)) {
-            let last = args
-                .last()
-                .map_or(self.args_span.start, |arg| arg.range().end as usize);
+            let last = args.last().map_or(self.args_span.start, |arg| {
+                arg.syntax().range().end as usize
+            });
             let comma = tokens(self.emit)
                 .any(|token| token.kind() == K::Comma && token.range().start as usize >= last);
             let prefix = if args.is_empty() {
@@ -306,12 +295,12 @@ impl Report<'_> {
         }
     }
 
-    fn expected_type(&mut self, ty: &SyntaxNode, field: Option<&str>) {
+    fn expected_type(&mut self, ty: &TypeExpr, field: Option<&str>) {
         let subject = field.map_or_else(
             || "The positional payload".to_owned(),
             |field| format!("Field `{field}`"),
         );
-        let ty = spelling(ty).0;
+        let ty = spelling(ty.syntax()).0;
         self.issue.code = TYPE;
         self.issue
             .message
@@ -321,7 +310,7 @@ impl Report<'_> {
 
 fn labels<'a>(fields: impl Iterator<Item = &'a Field>) -> String {
     fields
-        .map(|field| format!("`{}: {}`", field.name, spelling(&field.ty).0))
+        .map(|field| format!("`{}: {}`", field.name, spelling(field.ty.syntax()).0))
         .collect::<Vec<_>>()
         .join(", ")
 }

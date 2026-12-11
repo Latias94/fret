@@ -4,7 +4,7 @@ use fret_tooling::patch::*;
 use fret_tooling::{Source, standard_descriptor_catalog};
 
 const URI: &str = "components/dialog.fret";
-const BASE: &str = "@fret(1)\nstate global: Int = 0\ntemplate Dialog {\n    param size: Int = 2\n    state count: Int = 1\n    computed total: Int = count + size\n    box &panel {\n        opacity: 0.8\n        /// first documentation\n        box &first @part(track) {} // first trailing\n        box &second {}\n        box &third {}\n    }\n}\n";
+const BASE: &str = "@fret(1)\nstate global: Int = 0\ncomponent Dialog(size: Int = 2) {\n    state count: Int = 1\n    computed total: Int = count + size\n    row &panel(opacity: 0.8) {\n        /// first documentation\n        box &first {} // first trailing\n        box &second {}\n        box &third {}\n    }\n}\n";
 
 fn snapshot(text: &str) -> PatchSnapshot {
     PatchSnapshot {
@@ -22,7 +22,6 @@ fn target(kind: PatchRole, site: &[&str]) -> PatchTarget {
         kind,
         site: site.iter().map(|name| (*name).into()).collect(),
         path: None,
-        style: None,
         projection: None,
         edit_scope: None,
         batch_handle: None,
@@ -36,14 +35,14 @@ fn item(handle: &str) -> PatchTarget {
     target(PatchRole::Node, &["&panel", handle])
 }
 
-fn opacity() -> PatchTarget {
-    let mut target = target(PatchRole::Property, &[]);
-    let parsed = parse(BASE);
+fn at_path(text: &str, role: PatchRole, kind: SyntaxKind) -> PatchTarget {
+    let mut target = target(role, &[]);
+    let parsed = parse(text);
     let mut path = Vec::new();
     let mut node = parsed
         .root()
         .descendants()
-        .find(|node| node.kind() == SyntaxKind::Property)
+        .find(|node| node.kind() == kind)
         .unwrap();
     while let Some(parent) = node.parent() {
         path.push(
@@ -86,7 +85,7 @@ fn batch(snapshot: &PatchSnapshot, ops: Vec<PatchOp>) -> PatchBatch {
 fn set() -> PatchOp {
     PatchOp::SetProperty {
         target: panel(),
-        slot: PatchPropertySlot::Bare {
+        slot: PatchPropertySlot::Actual {
             property: "opacity".into(),
         },
         expect: present("opacity: 0.8", Some(BindingMode::Fixed)),
@@ -107,7 +106,10 @@ fn role_expect(handle: &str) -> PatchNodeExpect {
         .root()
         .descendants()
         .find(|node| {
-            node.kind() == SyntaxKind::Node && node.text().starts_with(&format!("box {handle} "))
+            node.kind() == SyntaxKind::Node
+                && node.text().split_once(handle).is_some_and(|(head, rest)| {
+                    matches!(head.trim(), "box" | "row") && rest.starts_with([' ', '('])
+                })
         })
         .unwrap();
     PatchNodeExpect {
@@ -146,7 +148,7 @@ fn property_patch_uses_protocol_example_and_one_changed_byte() {
     assert_eq!(edits[0].end - edits[0].start, 1);
     let snapshot = snapshot(BASE);
     let json = format!(
-        r#"{{"protocol":2,"baseline":"{}","ops":[{{"op":"SetProperty","target":{{"document":"{URI}","owner":"Dialog","site":["&panel"],"kind":"node"}},"slot":{{"kind":"bare","property":"opacity"}},"expect":{{"presence":"present","declaration":"opacity: 0.8","binding":"fixed"}},"replacement":"opacity: 0.9"}}]}}"#,
+        r#"{{"protocol":2,"baseline":"{}","ops":[{{"op":"SetProperty","target":{{"document":"{URI}","owner":"Dialog","site":["&panel"],"kind":"node"}},"slot":{{"kind":"actual","property":"opacity"}},"expect":{{"presence":"present","declaration":"opacity: 0.8","binding":"fixed"}},"replacement":"opacity: 0.9"}}]}}"#,
         snapshot.baseline()
     );
     assert_eq!(
@@ -157,7 +159,7 @@ fn property_patch_uses_protocol_example_and_one_changed_byte() {
 
 #[test]
 fn typed_state_default_and_computed_updates_share_one_baseline() {
-    let root = target(PatchRole::Template, &[]);
+    let root = target(PatchRole::Component, &[]);
     let (after, edits) = apply(
         BASE,
         vec![
@@ -183,23 +185,28 @@ fn typed_state_default_and_computed_updates_share_one_baseline() {
     );
     assert_eq!(edits.len(), 3);
     assert!(after.contains("state count: Int = 3"));
-    assert!(after.contains("param size: Int = 4"));
+    assert!(after.contains("component Dialog(size: Int = 4)"));
     assert!(after.contains("computed total: Int = count - size"));
 }
 
 #[test]
 fn adds_a_public_endpoint_as_an_attachment() {
-    let (after, _) = apply(
-        BASE,
-        vec![PatchOp::AddEndpoint {
-            target: item("&first"),
-            endpoint: "track".into(),
-            expect: absent(),
-            replacement: "export @part(track)".into(),
-        }],
+    let op = PatchOp::AddEndpoint {
+        target: item("&first"),
+        endpoint: "track".into(),
+        expect: absent(),
+        replacement: "as export part track: Skin<Paint>".into(),
+    };
+    let (after, _) = apply(BASE, vec![op.clone()]);
+    assert_eq!(
+        after,
+        BASE.replace(
+            "box &first {}",
+            "box &first as export part track: Skin<Paint> {}"
+        )
     );
-    assert!(after.contains("export @part(track)"));
-    assert!(after.contains("// first trailing"));
+    let snapshot = snapshot(&after);
+    assert!(plan_patch(&snapshot, &batch(&snapshot, vec![op]), None).is_err());
 }
 
 #[test]
@@ -216,7 +223,7 @@ fn insert_handles_can_receive_baseline_absent_properties() {
             },
             PatchOp::SetProperty {
                 target: created,
-                slot: PatchPropertySlot::Bare {
+                slot: PatchPropertySlot::Actual {
                     property: "opacity".into(),
                 },
                 expect: absent(),
@@ -236,7 +243,7 @@ fn move_preserves_owned_doc_and_trailing_comments() {
             target: item("&first"),
             expect: Box::new(PatchNeighbors {
                 parent: panel(),
-                previous: Some(opacity()),
+                previous: None,
                 next: Some(item("&second")),
             }),
             destination: Box::new(destination("&third", Some("&second"))),
@@ -279,11 +286,6 @@ fn stale_ambiguous_and_conflicting_batches_are_distinct() {
         Err(PatchError::Stale)
     ));
     let duplicate = snapshot(&BASE.replace("box &second", "box &panel"));
-    let mut repeated = item("&panel");
-    repeated.site = vec!["&panel", "&panel"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
     let ambiguous = snapshot(&BASE.replace("box &third", "box &second"));
     let remove = PatchOp::Remove {
         target: item("&second"),
@@ -302,7 +304,7 @@ fn stale_ambiguous_and_conflicting_batches_are_distinct() {
     missing.kind = PatchRole::Node;
     let op = PatchOp::SetProperty {
         target: missing,
-        slot: PatchPropertySlot::Bare {
+        slot: PatchPropertySlot::Actual {
             property: "opacity".into(),
         },
         expect: absent(),
@@ -401,7 +403,7 @@ fn approval_requires_one_validation_of_the_complete_candidate_snapshot() {
         assert_eq!(candidate[untouched], "@fret(1)\n");
         assert!(candidate[URI].contains("opacity: 0.9"));
         if candidate[peer] == candidate[URI] {
-            Ok(())
+            Ok(fret_tooling::sha256(b"verified imports"))
         } else {
             Err("opacity differs across projections".into())
         }
@@ -429,21 +431,9 @@ fn approval_requires_one_validation_of_the_complete_candidate_snapshot() {
 }
 
 #[test]
-fn compact_body_append_separates_properties_states_and_computed_values() {
-    let owner = target(PatchRole::Template, &[]);
+fn compact_component_body_append_separates_states_and_computed_values() {
+    let owner = target(PatchRole::Component, &[]);
     for (body, op, expected) in [
-        (
-            "box &panel { opacity: 0.8 }",
-            PatchOp::SetProperty {
-                target: panel(),
-                slot: PatchPropertySlot::Bare {
-                    property: "width".into(),
-                },
-                expect: absent(),
-                replacement: "width: 12px".into(),
-            },
-            "width: 12px",
-        ),
         (
             "state original: Int = 1",
             PatchOp::UpdateState {
@@ -466,7 +456,7 @@ fn compact_body_append_separates_properties_states_and_computed_values() {
         ),
     ] {
         let (draft, _) = apply(
-            &format!("@fret(1)\r\ntemplate Dialog {{ {body} }}\r\n"),
+            &format!("@fret(1)\r\ncomponent Dialog() {{ {body} }}\r\n"),
             vec![op],
         );
         assert!(
@@ -509,22 +499,36 @@ fn structural_changes_reject_new_ambiguity_but_allow_existing_ambiguity() {
 }
 
 #[test]
-fn inserting_a_new_handle_cannot_duplicate_an_existing_anchor() {
-    let original = snapshot(&BASE.replace("box &second {}", "box &second @anchor(\"stable\") {}"));
-    let operation = PatchOp::InsertBefore {
-        expect: Box::new(destination("&second", Some("&first"))),
-        replacement: "box &new @anchor(\"stable\") {}".into(),
-        handle: None,
-    };
-    assert!(matches!(
-        plan_patch(&original, &batch(&original, vec![operation]), None),
-        Err(PatchError::Ambiguous(_))
-    ));
+fn patches_a_record_path_and_a_when_property_by_cst_site() {
+    let base = "@fret(1)\ncomponent Dialog() { row &panel(border: { color: #fff }) { when .hover { opacity: 0.8 } } }\n";
+    let (after, edits) = apply(
+        base,
+        vec![
+            PatchOp::SetProperty {
+                target: panel(),
+                slot: PatchPropertySlot::Actual {
+                    property: "border.color".into(),
+                },
+                expect: present("color: #fff", None),
+                replacement: "color: #abc".into(),
+            },
+            PatchOp::SetProperty {
+                target: at_path(base, PatchRole::WhenBlock, SyntaxKind::WhenBlock),
+                slot: PatchPropertySlot::Bare {
+                    property: "opacity".into(),
+                },
+                expect: present("opacity: 0.8", Some(BindingMode::Fixed)),
+                replacement: "opacity: 0.9".into(),
+            },
+        ],
+    );
+    assert_eq!(edits.len(), 2);
+    assert_eq!(after, base.replace("#fff", "#abc").replace("0.8", "0.9"));
 }
 
 #[test]
 fn moving_into_a_compact_block_keeps_doc_comment_ownership_on_the_next_move() {
-    let original = "@fret(1)\ntemplate Dialog {\n    box &panel {\n        /// moved docs\n        box &first {}\n        box &second {}\n    }\n    box &dest { box &anchor {} }\n}\n";
+    let original = "@fret(1)\ncomponent Dialog() {\n    box &panel {\n        /// moved docs\n        box &first {}\n        box &second {}\n    }\n    box &dest { box &anchor {} }\n}\n";
     let dest = target(PatchRole::Node, &["&dest"]);
     let anchor = target(PatchRole::Node, &["&dest", "&anchor"]);
     let moved = target(PatchRole::Node, &["&dest", "&first"]);
@@ -592,10 +596,43 @@ fn replacement_rejects_leading_and_trailing_comments() {
 }
 
 #[test]
+fn positional_replacements_use_the_leaf_tag_and_the_original_argument_index() {
+    let source = "@fret(1)\nexport component Dialog() { text &caption(\"Before\", w: 80dp) }\n";
+    let parsed = parse(source);
+    let actuals = parsed
+        .root()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::Actual)
+        .collect::<Vec<_>>();
+    let target = at_path(source, PatchRole::Actual, SyntaxKind::Actual);
+    let replace = |target, node| PatchOp::Replace {
+        target,
+        expect: PatchNodeExpect {
+            kind: PatchRole::Actual,
+            digest: patch_declaration_digest(node),
+        },
+        replacement: "\"After\"".into(),
+    };
+    let (draft, _) = apply(source, vec![replace(target.clone(), &actuals[0])]);
+    assert_eq!(draft, source.replace("Before", "After"));
+    let mut second = target;
+    *second.path.as_mut().unwrap().last_mut().unwrap() += 1;
+    let snapshot = snapshot(source);
+    assert!(matches!(
+        plan_patch(
+            &snapshot,
+            &batch(&snapshot, vec![replace(second, &actuals[1])]),
+            None
+        ),
+        Err(PatchError::Conflict(_))
+    ));
+}
+
+#[test]
 fn structural_replacements_preserve_unchanged_runs_and_reject_duplicate_slots() {
     let before = BASE.replace(
         "box &third {}",
-        "box &third { width: 12; opacity: 0.2; height: 24 }",
+        "box &third(w: 12px, opacity: 0.2, h: 24px)",
     );
     let digest = parse(&before)
         .root()
@@ -613,15 +650,13 @@ fn structural_replacements_preserve_unchanged_runs_and_reject_duplicate_slots() 
     };
     let (after, edits) = apply(
         &before,
-        vec![replace(
-            "box &third { width: 18; opacity: 0.2; height: 26 }",
-        )],
+        vec![replace("box &third(w: 18px, opacity: 0.2, h: 26px)")],
     );
     assert_eq!(
         after,
         before
-            .replace("width: 12", "width: 18")
-            .replace("height: 24", "height: 26")
+            .replace("w: 12px", "w: 18px")
+            .replace("h: 24px", "h: 26px")
     );
     assert_eq!(edits.len(), 2);
     assert!(edits.iter().all(|edit| edit.end - edit.start == 1));
@@ -629,7 +664,7 @@ fn structural_replacements_preserve_unchanged_runs_and_reject_duplicate_slots() 
     let snapshot = snapshot(&before);
     let invalid = batch(
         &snapshot,
-        vec![replace("box &third { width: 18; opacity: 0.2; width: 26 }")],
+        vec![replace("box &third(w: 18px, opacity: 0.2, w: 26px)")],
     );
     assert!(matches!(
         plan_patch(&snapshot, &invalid, None),
@@ -638,14 +673,44 @@ fn structural_replacements_preserve_unchanged_runs_and_reject_duplicate_slots() 
 }
 
 #[test]
+fn structural_replacements_keep_crlf_boundaries_addressable() {
+    let lf = "box &third(\n            w: 12px,\n        )";
+    let crlf = lf.replace('\n', "\r\n");
+    for (old, new) in [(lf, crlf.as_str()), (crlf.as_str(), lf)] {
+        let before = BASE.replace("box &third {}", old);
+        let parsed = parse(&before);
+        let node = parsed
+            .root()
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::Node && node.text().starts_with("box &third"))
+            .unwrap();
+        let (after, edits) = apply(
+            &before,
+            vec![PatchOp::Replace {
+                target: item("&third"),
+                expect: PatchNodeExpect {
+                    kind: PatchRole::Node,
+                    digest: patch_declaration_digest(&node),
+                },
+                replacement: new.into(),
+            }],
+        );
+        assert_eq!(after, before.replace(old, new));
+        assert_eq!(edits.len(), 2);
+        for edit in edits {
+            assert!(matches!(&before[edit.start..edit.end], "\n" | "\r\n"));
+            assert!(matches!(edit.replacement.as_str(), "\n" | "\r\n"));
+        }
+    }
+}
+
+#[test]
 fn checked_patch_runs_real_fret_data_compiler() {
     use fret_tooling::patch::plan_patch_checked;
 
     let doc = r#"@fret(1)
-template Dialog {
-    box &panel {
-        width: 120px
-    }
+export component Dialog() {
+    row &panel(w: 120px)
 }
 "#;
     let snap = snapshot(doc);
@@ -653,26 +718,26 @@ template Dialog {
         &snap,
         vec![PatchOp::SetProperty {
             target: panel(),
-            slot: PatchPropertySlot::Bare {
-                property: "width".into(),
+            slot: PatchPropertySlot::Actual {
+                property: "w".into(),
             },
-            expect: present("width: 120px", Some(BindingMode::Fixed)),
-            replacement: "width: 240px".into(),
+            expect: present("w: 120px", Some(BindingMode::Fixed)),
+            replacement: "w: 240px".into(),
         }],
     );
     let plan = plan_patch_checked(&snap, &valid_batch, &[]).expect("valid compile check");
     assert!(plan.approval.is_some());
-    assert!(plan.drafts[&snap.entry].text().contains("width: 240px"));
+    assert!(plan.drafts[&snap.entry].text().contains("w: 240px"));
 
     let invalid_batch = batch(
         &snap,
         vec![PatchOp::SetProperty {
             target: panel(),
-            slot: PatchPropertySlot::Bare {
-                property: "width".into(),
+            slot: PatchPropertySlot::Actual {
+                property: "w".into(),
             },
-            expect: present("width: 120px", Some(BindingMode::Fixed)),
-            replacement: "width: $(missing_token)".into(),
+            expect: present("w: 120px", Some(BindingMode::Fixed)),
+            replacement: "w: $Unknown.missing".into(),
         }],
     );
     assert!(matches!(

@@ -1,26 +1,21 @@
 //! Three-way registry import upgrades over exact projection bytes and the Fret CST.
 
 mod merge;
-#[cfg(not(target_arch = "wasm32"))]
-mod native;
 mod syntax;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    path::Path,
 };
 
-use fret_data::{
-    asset::{AssetProvider, LoadOutcome, PackageRoots, load_blueprint},
-    patch::CustomTagSpec,
-};
+use fret_data::asset::PackageRoots;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
     ByteSpan,
-    diagnostics::BlueprintChecks,
-    overlay::ProjectionOverlay,
+    project::{MemoryPackageFs, ProjectCompilation, compile_project},
     registry_lock::{self, ProjectionLock, validate_relative_path},
     sha256,
 };
@@ -28,8 +23,6 @@ use crate::{
 pub use merge::{
     ChangeKind, ConflictKind, MergeResult, SemanticChange, UpgradeConflict, diff, merge,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::{NativeStage, NativeUpgradeFs};
 
 /// Exact file bytes, keyed by portable paths relative to one import package.
 pub type FileTree = BTreeMap<String, Vec<u8>>;
@@ -214,6 +207,7 @@ pub struct UpgradePlan {
     after: UpgradeState,
     drift: Vec<FileDrift>,
     files: Vec<FileUpgrade>,
+    input_digest: Option<String>,
 }
 
 impl UpgradePlan {
@@ -239,6 +233,24 @@ impl UpgradePlan {
 
     pub fn candidate(&self) -> &UpgradeState {
         &self.after
+    }
+
+    pub fn pin_inputs(&mut self, digest: String) {
+        self.input_digest = Some(digest);
+    }
+
+    pub fn verify_inputs(&self, digest: &str) -> Result<(), UpgradeError> {
+        if self.input_digest.as_deref() != Some(digest) {
+            return Err(UpgradeError::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn receipt(&self) -> Result<UpgradeReceipt, UpgradeError> {
+        Ok(UpgradeReceipt {
+            before: self.before.clone(),
+            after_sha256: state_digest(&self.after)?,
+        })
     }
 }
 
@@ -322,6 +334,7 @@ pub fn plan(
         after: current.clone(),
         drift,
         files: Vec::new(),
+        input_digest: None,
     };
     if snapshot.source == *upstream {
         return Ok(plan);
@@ -461,21 +474,34 @@ pub struct UpgradeReceipt {
     after_sha256: String,
 }
 
-/// Stage and check a self-contained package with the standard Fret registrations.
+impl UpgradeReceipt {
+    pub fn is_restored(&self, current: &UpgradeState) -> bool {
+        current == &self.before
+    }
+}
+
+/// Stage and compile a self-contained package.
 pub fn apply(
     fs: &mut impl UpgradeFs,
     plan: &UpgradePlan,
 ) -> Result<Option<UpgradeReceipt>, UpgradeError> {
-    apply_checked(fs, plan, None, &crate::standard_tags())
+    apply_checked(fs, plan, |source, files| {
+        let mut fs = MemoryPackageFs::new();
+        for (path, bytes) in files {
+            fs.insert_bytes(path, bytes.clone());
+        }
+        validate_compilation(
+            source,
+            compile_project(&fs, Path::new(""), |path| path.display().to_string()),
+        )
+    })
 }
 
-/// Stage and compile against injected dependencies and runtime tag registrations.
-/// The fallback never supplies removed assets from the package being upgraded.
+/// Stage exact bytes and run package validation before publishing.
 pub fn apply_checked(
     fs: &mut impl UpgradeFs,
     plan: &UpgradePlan,
-    fallback: Option<&mut dyn AssetProvider>,
-    tags: &[CustomTagSpec],
+    validate: impl FnOnce(&ProjectionSource, &FileTree) -> Result<(), UpgradeError>,
 ) -> Result<Option<UpgradeReceipt>, UpgradeError> {
     if plan.conflicts().next().is_some() {
         return Err(UpgradeError::Conflicts);
@@ -492,19 +518,28 @@ pub fn apply_checked(
     if staged != plan.after.files {
         return Err(UpgradeError::StageMismatch);
     }
-    check_candidate(&plan.source, &staged, fallback, tags)?;
-    let after_sha256 = state_digest(&plan.after)?;
+    if !staged.contains_key(&plan.source.entry) {
+        return Err(UpgradeError::Validation {
+            path: plan.source.entry.clone(),
+            message: "the upgraded entry is missing".into(),
+        });
+    }
+    for (path, bytes) in staged.iter().filter(|(path, _)| is_fret(path)) {
+        syntax::parse(bytes, InputSide::Local).map_err(|error| UpgradeError::Validation {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+    }
+    validate(&plan.source, &staged)?;
+    let receipt = plan.receipt()?;
     fs.publish(stage, &current, &plan.after)?;
-    Ok(Some(UpgradeReceipt {
-        before: current,
-        after_sha256,
-    }))
+    Ok(Some(receipt))
 }
 
 /// Restore exact pre-apply bytes without trying to recompile the old local tree.
 pub fn rollback(fs: &mut impl UpgradeFs, receipt: &UpgradeReceipt) -> Result<(), UpgradeError> {
     let current = fs.read()?;
-    if current == receipt.before {
+    if receipt.is_restored(&current) {
         return Ok(());
     }
     if state_digest(&current)? != receipt.after_sha256
@@ -536,70 +571,26 @@ fn state_digest(state: &UpgradeState) -> Result<String, serde_json::Error> {
     ))?))
 }
 
-fn check_candidate(
+/// Converts canonical compiler failures into upgrade validation errors.
+pub fn validate_compilation(
     source: &ProjectionSource,
-    files: &FileTree,
-    fallback: Option<&mut dyn AssetProvider>,
-    tags: &[CustomTagSpec],
+    compilation: Option<ProjectCompilation>,
 ) -> Result<(), UpgradeError> {
-    let mut roots = fallback
-        .as_deref()
-        .map_or_else(PackageRoots::new, |provider| {
-            provider.package_roots().clone()
+    let Some(compilation) = compilation else {
+        return Err(UpgradeError::Validation {
+            path: source.entry.clone(),
+            message: "cannot read candidate package".into(),
         });
-    roots
-        .insert(&source.package)
-        .map_err(registry_lock::LockReadError::from)?;
-    let validation = |path: &str, message: String| UpgradeError::Validation {
-        path: path.into(),
-        message,
     };
-    if !files.contains_key(&source.entry) {
-        return Err(validation(
-            &source.entry,
-            "the upgraded entry is missing".into(),
-        ));
-    }
-    let mut provider = ProjectionOverlay {
-        roots,
-        package: &source.package,
-        files,
-        fallback,
-    };
-    let mut checked = BTreeSet::new();
-    for (path, bytes) in files.iter().filter(|(path, _)| is_fret(path)) {
-        syntax::parse(bytes, InputSide::Local)
-            .map_err(|error| validation(path, error.to_string()))?;
-    }
-    for path in std::iter::once(&source.entry).chain(files.keys().filter(|path| is_fret(path))) {
-        let name = format!("{}/{path}", source.package);
-        if !checked.insert(name.clone()) {
-            continue;
-        }
-        let uri = provider
-            .roots
-            .resolve(&name)
-            .map_err(|error| validation(path, error.to_string()))?;
-        let result = load_blueprint(&mut provider, &uri)
-            .map_err(|error| validation(path, error.to_string()))?;
-        let LoadOutcome::Ready(blueprint) = result else {
-            return Err(validation(path, "candidate has pending imports".into()));
-        };
-        checked.extend(
-            blueprint
-                .dependencies
-                .iter()
-                .map(|dep| dep.uri.as_str().to_owned()),
-        );
-        let mut checks = BlueprintChecks::with_library_palettes();
-        let (_, mut diagnostics) = checks.check(&blueprint, &mut provider, tags);
-        diagnostics.extend(checks.finish());
-        if let Some(error) = diagnostics
-            .iter()
-            .find(|item| item.severity == crate::Severity::Error)
-        {
-            return Err(validation(path, error.compact()));
-        }
+    if let Some(error) = compilation
+        .diagnostics
+        .into_iter()
+        .find(|item| item.severity == crate::Severity::Error)
+    {
+        return Err(UpgradeError::Validation {
+            message: error.compact(),
+            path: error.uri,
+        });
     }
     Ok(())
 }

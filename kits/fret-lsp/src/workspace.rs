@@ -7,11 +7,10 @@ use std::{
 
 use fret_data::{
     asset::{AssetProvider, AssetUri},
-    schema::{DescriptorCatalog, EngineSchemaManifest},
+    schema::EngineSchemaManifest,
 };
 use fret_tooling::{
     ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit,
-    catalog::standard_descriptor_catalog,
     diagnostics::DiagnosticTag as IssueTag,
     semantic::{DocumentIndex, RenameDocument, RenameError, plan_rename_with_catalog},
 };
@@ -30,8 +29,8 @@ use tower_lsp_server::{
 use crate::{
     bindings::read_index,
     files::{
-        BuiltinSources, Files, canonical_path, is_rust_source, is_source, lock_path, raw_file_path,
-        read_text,
+        BuiltinSources, Files, canonical_path, catalog_path, is_rust_source, is_source, lock_path,
+        project_manifest, raw_file_path, read_text,
     },
     index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
@@ -44,7 +43,7 @@ pub(crate) struct OpenDocument {
     path: PathBuf,
     version: i32,
     pub(crate) source: Source,
-    desynced: bool,
+    pub(crate) desynced: bool,
     updated: u64,
 }
 
@@ -55,7 +54,7 @@ pub(crate) struct Workspace {
     open: BTreeMap<Uri, OpenDocument>,
     published: BTreeMap<Uri, Report>,
     builtin_sources: Arc<BuiltinSources>,
-    pub(crate) catalog: DescriptorCatalog,
+    explicit_catalog: Option<PathBuf>,
     engine_manifest: Option<EngineSchemaManifest>,
     generation: u64,
     capabilities: EditCapabilities,
@@ -82,14 +81,14 @@ pub(crate) struct Publication {
 }
 
 impl Workspace {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(explicit_catalog: Option<PathBuf>) -> Self {
         Self {
             folders: BTreeMap::new(),
             projects: BTreeMap::new(),
             open: BTreeMap::new(),
             published: BTreeMap::new(),
             builtin_sources: Arc::default(),
-            catalog: standard_descriptor_catalog(),
+            explicit_catalog,
             engine_manifest: None,
             generation: 0,
             capabilities: EditCapabilities::default(),
@@ -177,6 +176,12 @@ impl Workspace {
             apply_changes(&open.source, changes.into_iter().skip(full.unwrap_or(0)))
         else {
             open.desynced = true;
+            self.generation += 1;
+            open.updated = self.generation;
+            let path = open.path.clone();
+            if is_source(&path) {
+                return self.refresh(BTreeSet::from([path]), false);
+            }
             return Vec::new();
         };
         open.source = candidate;
@@ -208,10 +213,17 @@ impl Workspace {
     }
 
     pub(crate) fn disk_changed(&mut self, uris: Vec<Uri>) -> Vec<Publication> {
+        let catalog_changed = |path: &Path| {
+            catalog_path(path)
+                || self.explicit_catalog.as_deref() == Some(path)
+                || self
+                    .projects
+                    .values()
+                    .any(|project| project.catalog_input() == Some(path))
+        };
         let dirty: BTreeSet<_> = uris
             .iter()
             .filter_map(raw_file_path)
-            .filter(|path| is_source(path) || lock_path(path))
             .flat_map(|raw| {
                 let canonical = canonical_path(&raw);
                 // Also invalidate an import when a watched symlink changes its target.
@@ -222,11 +234,14 @@ impl Workspace {
                     .map(|(parent, name)| parent.join(name));
                 [Some(raw), lexical, canonical].into_iter().flatten()
             })
+            .filter(|path| is_source(path) || lock_path(path) || catalog_changed(path))
             .collect();
         if dirty.is_empty() {
             return Vec::new();
         }
-        let reset = dirty.iter().any(|path| lock_path(path));
+        let reset = dirty
+            .iter()
+            .any(|path| lock_path(path) || catalog_changed(path));
         self.refresh(dirty, reset)
     }
 
@@ -254,13 +269,34 @@ impl Workspace {
         self.projects.retain(|root, _| active.contains_key(root));
         for (root, docs) in active {
             let initial = !self.projects.contains_key(&root);
-            let project = self
-                .projects
-                .entry(root.clone())
-                .or_insert_with(|| Project::new(root, self.builtin_sources.clone()));
+            let workspace = self
+                .folders
+                .values()
+                .filter(|path| root.starts_with(path))
+                .max_by_key(|path| path.components().count())
+                .unwrap_or(&root)
+                .clone();
+            let project = self.projects.entry(root.clone()).or_insert_with(|| {
+                Project::new(
+                    root,
+                    workspace,
+                    self.builtin_sources.clone(),
+                    self.explicit_catalog.as_deref(),
+                )
+            });
             let (affected, changed) = project.refresh(&overlays, &dirty, initial);
             for (client_uri, open) in docs {
-                let Some(uri) = project.files.logical(&open.path).filter(|_| !open.desynced) else {
+                if open.desynced {
+                    if self.published.remove(client_uri).is_some() {
+                        results.push(Publication {
+                            uri: client_uri.clone(),
+                            version: Some(open.version),
+                            diagnostics: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                let Some(uri) = project.files.logical(&open.path) else {
                     continue;
                 };
                 if project
@@ -284,13 +320,8 @@ impl Workspace {
                 if !initial && !affected.contains(&uri) && !traced {
                     continue;
                 }
-                let (issues, dependencies) = project.inspect(
-                    &uri,
-                    &open.source,
-                    &overlays,
-                    &self.catalog,
-                    self.engine_manifest.as_ref(),
-                );
+                let (issues, dependencies) =
+                    project.inspect(&uri, &open.source, &overlays, self.engine_manifest.as_ref());
                 let mut diagnostics = Vec::new();
                 let mut fixes = Vec::new();
                 self.generation += 1;
@@ -445,7 +476,7 @@ impl Workspace {
         let files = if let Some(project) = self.projects.get(&root) {
             &project.files
         } else {
-            standalone = Files::new(root.clone(), self.builtin_sources.clone());
+            standalone = Files::new(root.clone(), &root, self.builtin_sources.clone());
             &standalone
         };
         let mut locations = Vec::new();
@@ -519,6 +550,12 @@ impl Workspace {
         let Some(report) = self.published.get(client_uri) else {
             return Vec::new();
         };
+        if self.capabilities.rename_files
+            && let Some(path) = project.mis_cased_input()
+            && let Some(action) = case_rename(project, path, &params)
+        {
+            return vec![action.into()];
+        }
         let fresh = params
             .context
             .diagnostics
@@ -532,13 +569,8 @@ impl Workspace {
                     .projects
                     .get_mut(&root)
                     .expect("active document project");
-                let (issues, _) = project.inspect(
-                    &entry,
-                    &source,
-                    &overlays,
-                    &self.catalog,
-                    self.engine_manifest.as_ref(),
-                );
+                let (issues, _) =
+                    project.inspect(&entry, &source, &overlays, self.engine_manifest.as_ref());
                 issues
                     .into_iter()
                     .filter_map(|fresh_issue| {
@@ -702,6 +734,30 @@ impl Workspace {
                 "rename requires a regular workspace file",
             ));
         }
+        let parent = path.parent().ok_or_else(Error::content_modified)?;
+        let manifest_path = project_manifest(parent, Some(&project.files.root))
+            .map_err(|error| Error::invalid_params(error.message))?;
+        if let Some(manifest_path) = manifest_path {
+            let base = manifest_path.parent().ok_or_else(Error::content_modified)?;
+            let text = read_text(base, &manifest_path).ok_or_else(Error::content_modified)?;
+            if self.open.values().any(|open| {
+                open.path == manifest_path && (open.desynced || open.source.text() != text)
+            }) {
+                return Err(Error::content_modified());
+            }
+            let manifest =
+                fret_tooling::project::read_manifest(&text).map_err(Error::invalid_params)?;
+            if manifest
+                .entry
+                .iter()
+                .chain(manifest.exports.values())
+                .any(|relative| canonical_path(&base.join(relative)).as_ref() == Some(&path))
+            {
+                return Err(Error::invalid_params(
+                    "rename requires updating the package entry or exports in fret.toml",
+                ));
+            }
+        }
         Ok(path)
     }
 
@@ -807,11 +863,11 @@ impl Workspace {
         let (scopes, projections): (Vec<_>, Vec<_>) = project
             .index
             .projections()
-            .map(|(uri, projection)| (project.index.scope(uri, &self.catalog), projection))
+            .map(|(uri, projection)| (project.index.scope(uri, project.catalog()), projection))
             .unzip();
         plan_rename_with_catalog(
             &projections,
-            &self.catalog,
+            project.catalog(),
             &scopes,
             index.uri(),
             index.revision(),
@@ -842,6 +898,59 @@ impl Workspace {
         }
         Err(Error::content_modified())
     }
+}
+
+fn case_rename(project: &Project, path: &Path, params: &CodeActionParams) -> Option<CodeAction> {
+    let diagnostic = params.context.diagnostics.iter().find(|diagnostic| {
+        diagnostic.code == Some(NumberOrString::String("E601".into()))
+            && diagnostic.range.start <= params.range.end
+            && diagnostic.range.end >= params.range.start
+    })?;
+    let name = path.file_name()?.to_str()?;
+    let exact = ["fret.toml", "fret.lock"]
+        .into_iter()
+        .find(|exact| name != *exact && name.eq_ignore_ascii_case(exact))?;
+    let parent = path.parent()?;
+    if !path.starts_with(&project.files.root) || !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let names = std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect::<BTreeSet<_>>();
+    if !names.contains(path.file_name()?) || names.contains(std::ffi::OsStr::new(exact)) {
+        return None;
+    }
+    let temp = (0..128)
+        .map(|index| parent.join(format!(".fret-case-rename-{index}")))
+        .find(|path| {
+            path.symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })?;
+    let rename = |old: &Path, new: &Path| {
+        Some(DocumentChangeOperation::Op(ResourceOp::Rename(
+            RenameFile {
+                old_uri: Uri::from_file_path(old)?,
+                new_uri: Uri::from_file_path(new)?,
+                options: None,
+                annotation_id: None,
+            },
+        )))
+    };
+    Some(CodeAction {
+        title: format!("Rename {name} to {exact}"),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diagnostic.clone()]),
+        edit: Some(WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Operations(vec![
+                rename(path, &temp)?,
+                rename(&temp, &parent.join(exact))?,
+            ])),
+            ..WorkspaceEdit::default()
+        }),
+        is_preferred: Some(true),
+        ..CodeAction::default()
+    })
 }
 
 fn workspace_folder(uri: &Uri) -> Option<(PathBuf, PathBuf)> {

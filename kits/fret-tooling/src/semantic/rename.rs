@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use fret_data::schema::DescriptorCatalog;
 
-use super::index::{is_surface_key, value_name};
+use super::index::is_surface_key;
 use super::*;
 use crate::catalog::{TagScope, standard_catalog};
 use crate::source::Source;
@@ -79,23 +79,6 @@ impl Resolver<'_> {
         .map_err(|_| RenameError::Ambiguous)
     }
 
-    fn slot_shadows(&self, document: usize, span: ByteSpan) -> bool {
-        self.projections[document]
-            .index
-            .slot_bindings
-            .iter()
-            .find(|binding| binding.span == span)
-            .is_some_and(|binding| {
-                !binding.explicit_alias
-                    || !binding.owner.as_deref().is_some_and(|owner| {
-                        matches!(
-                            self.tag(document, span.start, owner),
-                            Ok(Some(ProjectedTag::Descriptor(_)))
-                        )
-                    })
-            })
-    }
-
     fn imported(
         &self,
         document: usize,
@@ -117,17 +100,6 @@ impl Resolver<'_> {
             .map(|document| (document, site.id))
     }
 
-    fn unique(&self, candidates: BTreeSet<Identity>) -> Result<Option<Identity>, RenameError> {
-        let mut candidates = candidates.into_iter();
-        let Some(first) = candidates.next() else {
-            return Ok(None);
-        };
-        if candidates.any(|second| !self.same(first, second)) {
-            return Err(RenameError::Ambiguous);
-        }
-        Ok(Some(first))
-    }
-
     fn same(&self, a: Identity, b: Identity) -> bool {
         self.projections[a.0].index.uri() == self.projections[b.0].index.uri() && a.1 == b.1
     }
@@ -140,74 +112,18 @@ impl Resolver<'_> {
         use ReferenceKind as R;
         let offset = reference.span.bytes.start;
         let index = self.projections[document].index;
-        if reference.kind == R::Value && self.slot_shadows(document, reference.span.bytes) {
-            return Ok(index
-                .symbols
-                .iter()
-                .position(|symbol| {
-                    symbol.kind == SymbolKind::SlotBinding && symbol.span == reference.span
-                })
-                .map(|id| (document, id)));
+        if matches!(
+            reference.kind,
+            R::Param | R::PublicPart | R::PartExport | R::Event | R::Slot
+        ) && let Some(owner) = reference.owner.as_deref()
+            && matches!(
+                self.tag(document, offset, owner)?,
+                Some(ProjectedTag::Descriptor(_))
+            )
+        {
+            return Ok(None);
         }
-        if matches!(reference.kind, R::Param | R::PublicPart | R::PartExport) {
-            let Some(owner) = reference.owner.as_deref() else {
-                return Ok(None);
-            };
-            let Some(ProjectedTag::Template {
-                index: target,
-                symbol: target_id,
-            }) = self.tag(document, offset, owner)?
-            else {
-                if reference.kind == R::PartExport {
-                    let node = index
-                        .constructs
-                        .iter()
-                        .filter(|item| {
-                            item.kind == SyntaxKind::Node && hits(item.span.bytes, offset)
-                        })
-                        .min_by_key(|item| item.span.bytes.end - item.span.bytes.start);
-                    return self.unique(
-                        index
-                            .symbols
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, symbol)| {
-                                symbol.kind == SymbolKind::PrivatePart
-                                    && symbol.name == reference.name
-                                    && node.is_some_and(|node| node.span.bytes == symbol.scope)
-                            })
-                            .map(|(id, _)| (document, id))
-                            .collect(),
-                    );
-                }
-                return Ok(None);
-            };
-            let Some((target_document, _)) = self.identity(SymbolSite {
-                index: target,
-                id: target_id,
-            }) else {
-                return Ok(None);
-            };
-            let owner = &target.symbols[target_id];
-            let candidates = target
-                .symbols
-                .iter()
-                .enumerate()
-                .filter(|(_, symbol)| {
-                    symbol.name == reference.name
-                        && (if reference.kind == R::PartExport {
-                            R::PublicPart
-                        } else {
-                            reference.kind
-                        })
-                        .accepts(symbol.kind)
-                        && symbol.scope == owner.declaration.bytes
-                })
-                .map(|(id, _)| (target_document, id))
-                .collect();
-            return self.unique(candidates);
-        }
-        if matches!(reference.kind, R::Node | R::Selector) {
+        if reference.kind == R::Node {
             let qualified = reference
                 .qualifier
                 .as_ref()
@@ -227,40 +143,35 @@ impl Resolver<'_> {
             .resolve_reference_with(
                 reference,
                 &|from, path| self.imported(document, from, path),
-                |symbol| {
-                    symbol.kind != SymbolKind::SlotBinding
-                        || self.slot_shadows(document, symbol.span.bytes)
-                },
+                |_| true,
             )?
             .and_then(|(_, binding)| self.identity(binding)))
     }
 }
 
 fn valid_name(kind: SymbolKind, name: &str) -> bool {
-    let value = || value_name(name);
+    let value = || {
+        is_surface_key(name)
+            && fret_syntax::parse_expr(name).is_ok()
+            && !matches!(name, "true" | "false" | "null")
+    };
     let type_name = || {
         name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
     };
     match kind {
-        SymbolKind::Template => value() || type_name(),
-        SymbolKind::Enum
+        SymbolKind::Template
+        | SymbolKind::Skin
+        | SymbolKind::TokenSchema
+        | SymbolKind::Enum
         | SymbolKind::Record
         | SymbolKind::TypeAlias
-        | SymbolKind::TypeParameter => type_name(),
-        SymbolKind::EnumCase => value() || type_name(),
-        SymbolKind::PublicPart | SymbolKind::PrivatePart | SymbolKind::Token => {
+        | SymbolKind::TypeParameter
+        | SymbolKind::EnumCase => type_name(),
+        SymbolKind::PublicPart | SymbolKind::PrivatePart | SymbolKind::Token | SymbolKind::Slot => {
             is_surface_key(name)
         }
-        kind if kind.is_value() || matches!(kind, SymbolKind::Function | SymbolKind::Action) => {
-            let parsed = fret_syntax::parse_expr(name);
-            value()
-                && parsed.is_ok()
-                && parsed
-                    .root()
-                    .children()
-                    .any(|node| node.kind() == SyntaxKind::NameExpr)
-        }
+        SymbolKind::TokenAlias => value() && !matches!(name, "view" | "env"),
         _ => value(),
     }
 }
@@ -349,11 +260,7 @@ pub fn plan_rename_with_catalog(
         let declaration = index
             .symbols
             .iter()
-            .position(|symbol| {
-                hits(symbol.span.bytes, offset)
-                    && (symbol.kind != S::SlotBinding
-                        || resolver.slot_shadows(document_id, symbol.span.bytes))
-            })
+            .position(|symbol| hits(symbol.span.bytes, offset))
             .map(|id| (document_id, id));
         let found = if declaration.is_some() {
             declaration
@@ -384,12 +291,7 @@ pub fn plan_rename_with_catalog(
     }) {
         return Err(RenameError::Ambiguous);
     }
-    if matches!(
-        declaration.kind,
-        S::Anchor | S::Layer | S::Slot | S::SlotBinding | S::Keymap
-    ) || declaration.name.contains("::")
-        || (declaration.kind == S::Token && !is_surface_key(&declaration.name))
-    {
+    if matches!(declaration.kind, S::Keymap | S::SlotBinding) {
         return Err(RenameError::Unsupported(declaration.kind));
     }
     let name_kind = if declaration.kind == S::SelectiveAlias {
@@ -414,85 +316,66 @@ pub fn plan_rename_with_catalog(
         return Ok(Vec::new());
     }
 
+    let renamed = if declaration.kind == S::Token {
+        let old = spelling(target_index, declaration.span.bytes);
+        super::index::replace_token_segment(&declaration.name, old, new_name)
+            .ok_or(RenameError::Unsupported(declaration.kind))?
+    } else {
+        new_name.to_owned()
+    };
     let mut physical_edits: BTreeMap<&str, Vec<TextEdit>> = BTreeMap::new();
     for (document_id, projection) in projections.iter().enumerate() {
         let index = projection.index;
         let mut edits = Vec::new();
         if index.uri() == target_index.uri() {
-            if declaration.kind == S::PrivatePart {
-                let root = index.parse().root();
-                let node = root
-                    .descendants()
-                    .find(|node| {
-                        node.kind() == SyntaxKind::Node && bytes(node.range()) == declaration.scope
-                    })
-                    .ok_or(RenameError::Missing)?;
-                let owner = super::index::name(&node).ok_or(RenameError::Missing)?;
-                if !matches!(
-                    resolver.tag(document_id, declaration.span.bytes.start, &owner)?,
-                    Some(ProjectedTag::Descriptor(_))
-                ) || crate::parts::part_control(&node, catalog, &scopes[document_id]).is_some()
-                {
-                    return Err(RenameError::Unsupported(S::PrivatePart));
-                }
+            if matches!(declaration.kind, S::PrivatePart | S::PublicPart)
+                && let Some(part) = (SymbolSite {
+                    index,
+                    id: target.1,
+                })
+                .syntax()
+                && part.kind() == SyntaxKind::PartSpec
+                && let Some((_, tag)) = part.parent().and_then(|node| {
+                    crate::parts::part_control(node, catalog, &scopes[document_id])
+                })
+                && tag
+                    .parts
+                    .iter()
+                    .any(|part| crate::docs::source_key(&part.id) == declaration.name)
+            {
+                return Err(RenameError::Unsupported(declaration.kind));
             }
             if index.symbols.iter().enumerate().any(|(id, other)| {
                 id != target.1
-                    && other.name == new_name
+                    && other.name == renamed
                     && same_namespace(declaration.kind, other.kind)
                     && (covers(declaration.scope, other.scope.start)
                         || covers(other.scope, declaration.scope.start))
             }) {
                 return Err(RenameError::Conflict);
             }
-            let shorthand = declaration.kind == S::PublicPart
-                && index.references.iter().any(|reference| {
-                    reference.kind == ReferenceKind::PartExport
-                        && reference.span == declaration.span
-                });
-            let replacement = if shorthand {
-                format!("{new_name} = {}", declaration.name)
-            } else {
-                new_name.to_owned()
-            };
-            edits.push(edit(declaration.span.bytes, &replacement));
+            edits.push(rename_edit(
+                index,
+                declaration.span.bytes,
+                declaration.kind,
+                new_name,
+            ));
         }
         for reference in &index.references {
             if reference.name == declaration.name
                 && let Some(resolved) = resolver.resolve(document_id, reference)?
                 && resolver.same(target, resolved)
             {
-                let original =
-                    &index.source()[reference.span.bytes.start..reference.span.bytes.end];
-                let escaped_reference = matches!(
-                    reference.kind,
-                    ReferenceKind::Theme
-                        | ReferenceKind::Keyframes
-                        | ReferenceKind::Context
-                        | ReferenceKind::ImportAlias
-                ) && fret_syntax::decode_cooked_string_body(original)
-                    .as_deref()
-                    == Some(declaration.name.as_str());
-                if original != declaration.name && !escaped_reference {
+                let original = spelling(index, reference.span.bytes);
+                if original != declaration.name && declaration.kind != S::Token {
                     return Err(RenameError::Unsupported(declaration.kind));
                 }
-                if reference.kind == ReferenceKind::PartExport
-                    && index
-                        .symbols
-                        .iter()
-                        .any(|symbol| symbol.kind == S::PublicPart && symbol.span == reference.span)
-                {
-                    if index.uri() != target_index.uri() || reference.span != declaration.span {
-                        edits.push(edit(
-                            reference.span.bytes,
-                            &format!("{original} = {new_name}"),
-                        ));
-                    } else {
-                        return Err(RenameError::Conflict);
-                    }
-                } else {
-                    edits.push(edit(reference.span.bytes, new_name));
-                }
+                edits.push(rename_edit(
+                    index,
+                    reference.span.bytes,
+                    declaration.kind,
+                    new_name,
+                ));
             }
         }
         edits.sort_by_key(|edit| (edit.start, edit.end));
@@ -594,5 +477,20 @@ fn edit(span: ByteSpan, replacement: &str) -> TextEdit {
         start: span.start,
         end: span.end,
         replacement: replacement.to_owned(),
+    }
+}
+
+fn spelling(index: &DocumentIndex, span: ByteSpan) -> &str {
+    &index.source()[span.start..span.end]
+}
+
+fn rename_edit(index: &DocumentIndex, span: ByteSpan, kind: SymbolKind, name: &str) -> TextEdit {
+    let old = spelling(index, span);
+    if kind == SymbolKind::Token
+        && (old.starts_with('"') || old.starts_with("r#") || old.starts_with("r\""))
+    {
+        edit(span, &format!("\"{name}\""))
+    } else {
+        edit(span, name)
     }
 }

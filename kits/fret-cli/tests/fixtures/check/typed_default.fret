@@ -1,5 +1,5 @@
 @fret(1)
 
-template Main {
+export component Main() {
     state enabled: Bool = "wrong"
 }

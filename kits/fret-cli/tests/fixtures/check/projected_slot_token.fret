@@ -1,21 +1,10 @@
 @fret(1)
 
-template Container {
-    @tokens {
-        callee-only: #123456
-    }
-    slot detail {
-        box {
-            bg: $(callee-only)
-        }
-    }
+component Container() {
+    col { slot detail { box() } }
 }
-template Main {
+export component Main() {
     Container() {
-        slot detail {
-            box {
-                bg: $(callee-only)
-            }
-        }
+        fill detail { box(bg: $callee.accent) }
     }
 }

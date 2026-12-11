@@ -1,5 +1,12 @@
 //! Validated, data-only tag registration and Fret name lookup.
 
+mod project;
+
+pub(crate) use project::controller_key as runtime_controller_key;
+pub use project::{
+    CONTROL_CATALOG_SUFFIX, ProjectCatalog, ProjectCatalogError, discover_project_manifest,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -7,8 +14,8 @@ use std::{
 
 use fret_data::schema::{
     BUILTIN_TAGS, DESCRIPTOR_SCHEMA, DescriptorCatalog, DescriptorError, GENERAL_PROPS, OutputUse,
-    Placement, PortDescriptor, PortPhase, PropertyDescriptor, PublicCardinality, TagDescriptor,
-    TagSpec, canonical_property,
+    Placement, PortDescriptor, PortPhase, PropSpec, PropType, PropertyDescriptor,
+    PublicCardinality, TagDescriptor, TagSpec, canonical_property,
 };
 use serde::de::IgnoredAny;
 
@@ -31,20 +38,24 @@ pub fn standard_descriptor_catalog() -> DescriptorCatalog {
 }
 
 pub(super) fn standard_catalog() -> &'static DescriptorCatalog {
-    static CATALOG: OnceLock<DescriptorCatalog> = OnceLock::new();
-    CATALOG.get_or_init(build_standard_catalog)
+    ProjectCatalog::standard().descriptors()
 }
 
-fn build_standard_catalog() -> DescriptorCatalog {
+fn build_standard_catalog(tags: &[TagSpec]) -> DescriptorCatalog {
     let mut catalog = DescriptorCatalog::default();
-    for spec in crate::standard_tags() {
-        let descriptor = authoring_descriptor(&spec);
+    for spec in tags {
+        let descriptor = authoring_descriptor(spec);
         register_standard(&mut catalog, descriptor);
     }
     for spec in BUILTIN_TAGS {
         if let Some(descriptor) = builtin_authoring_descriptor(spec) {
             register_standard(&mut catalog, descriptor);
         }
+    }
+    for key in ["flow", "stack", "frame"] {
+        let descriptor =
+            TagSpec::new(key, &[]).descriptor("fret-data", 1, &format!("fret-data.{key}"));
+        register_standard(&mut catalog, descriptor);
     }
     catalog
 }
@@ -206,17 +217,28 @@ pub(super) fn validate_descriptor(descriptor: &TagDescriptor) -> Result<Vec<u32>
         valid_delimited_key(key, '_')
             && !matches!(
                 key.as_str(),
-                "if" | "else"
+                "let"
+                    | "if"
+                    | "else"
                     | "match"
                     | "for"
+                    | "in"
+                    | "when"
+                    | "as"
+                    | "part"
+                    | "export"
+                    | "override"
                     | "slot"
+                    | "fill"
                     | "provide"
                     | "consume"
-                    | "style"
                     | "on"
-                    | "param"
-                    | "state"
-                    | "computed"
+                    | "set"
+                    | "emit"
+                    | "command_context"
+                    | "true"
+                    | "false"
+                    | "null"
             )
     };
     if !valid_tag {
@@ -239,7 +261,9 @@ pub(super) fn validate_descriptor(descriptor: &TagDescriptor) -> Result<Vec<u32>
                 .map(|directive| directive.key.as_str()),
         );
     for key in keys {
-        if !valid_delimited_key(key, '-') {
+        // Runtime descriptors carry some hyphenated keys. Their v1 source
+        // spelling uses underscores, including multiword properties and parts.
+        if !valid_delimited_key(&key.replace('-', "_"), '_') {
             return Err(invalid(format!("invalid Fret surface key `{key}`")));
         }
     }
@@ -512,6 +536,19 @@ impl TagScope {
         catalog: &'a DescriptorCatalog,
         name: &str,
     ) -> Result<Option<&'a TagDescriptor>, TagResolveError> {
+        if let Some(controller) = name.strip_prefix("headless::") {
+            let key = project::controller_key(controller);
+            return resolve_tier(
+                name,
+                catalog
+                    .iter()
+                    .filter(|tag| {
+                        tag.package != "fret-data"
+                            || matches!(tag.key.as_str(), "text_input" | "text_area")
+                    })
+                    .filter(|tag| project::controller_key(&tag.key) == key),
+            );
+        }
         if let Some((alias, key)) = name.split_once("::") {
             return Ok(self
                 .aliases
@@ -562,7 +599,13 @@ pub fn canonical_descriptor_property<'a>(
 ) -> Option<&'a PropertyDescriptor> {
     tag.properties
         .iter()
-        .find(|property| property.key == name || property.aliases.contains(name))
+        .find(|property| {
+            matches_source_key(&property.key, name)
+                || property
+                    .aliases
+                    .iter()
+                    .any(|alias| matches_source_key(alias, name))
+        })
         .or_else(|| {
             let key = if STANDARD_PACKAGES.contains(&tag.package.as_str()) {
                 tag.key.as_str()
@@ -570,24 +613,95 @@ pub fn canonical_descriptor_property<'a>(
                 ""
             };
             let canonical = canonical_property(key, name);
-            general_descriptor_properties()
-                .iter()
-                .find(|property| property.key == canonical)
+            general_descriptor_properties().iter().find(|property| {
+                property.key == name || matches_source_key(&property.key, canonical)
+            })
         })
 }
 
-/// Common properties inherited by all Fret tags.
+pub(crate) fn matches_source_key(runtime: &str, source: &str) -> bool {
+    runtime == source
+        || runtime
+            .bytes()
+            .map(|byte| if byte == b'-' { b'_' } else { byte })
+            .eq(source.bytes())
+}
+
+/// Common properties in the v1 authoring surface.
 pub fn general_descriptor_properties() -> &'static [PropertyDescriptor] {
     static PROPERTIES: OnceLock<Vec<PropertyDescriptor>> = OnceLock::new();
     PROPERTIES.get_or_init(|| {
-        let spec = TagSpec::new("box", &[]).with_properties(GENERAL_PROPS);
-        let properties = spec
+        const V1_PROPERTIES: &[PropSpec] = &[
+            PropSpec::new("w", PropType::Any),
+            PropSpec::new("h", PropType::Any),
+            PropSpec::new("size", PropType::Any),
+            PropSpec::new("skin", PropType::Any),
+            PropSpec::new(
+                "overflow",
+                PropType::Enum(&["visible", "clip", "hidden", "scroll"]),
+            ),
+            PropSpec::new(
+                "align_x",
+                PropType::Enum(&["start", "center", "end", "stretch"]),
+            ),
+            PropSpec::new(
+                "align_y",
+                PropType::Enum(&["start", "center", "end", "stretch"]),
+            ),
+            PropSpec::new("a11y", PropType::Enum(&["decorative"])),
+            PropSpec::new("a11y_label", PropType::Text),
+            PropSpec::new(
+                "a11y_role",
+                PropType::Enum(fret_core::semantics::SemanticsRole::AUTHORED_NAMES),
+            ),
+        ];
+        let runtime = TagSpec::new("box", &[])
+            .with_properties(GENERAL_PROPS)
+            .descriptor("fret-data", 1, "fret-data.general");
+        let authored = TagSpec::new("box", &[])
+            .with_properties(V1_PROPERTIES)
             .descriptor("fret-data", 1, "fret-data.general")
             .properties;
         let mut by_key = BTreeMap::new();
-        for property in properties {
+        for mut property in runtime.properties {
+            let canonical = match property.key.as_str() {
+                "background" => "bg",
+                "text-color" => "color",
+                "width"
+                | "height"
+                | "min-width"
+                | "min-height"
+                | "max-width"
+                | "max-height"
+                | "class"
+                | "part"
+                | "theme"
+                | "when"
+                | "align-items"
+                | "align-self"
+                | "justify-content"
+                | "grid-template-columns"
+                | "grid-template-rows"
+                | "flex-direction"
+                | "flex-wrap"
+                | "flex-grow"
+                | "flex-shrink"
+                | "flex-basis" => continue,
+                key => key,
+            };
+            property.key = canonical.replace('-', "_");
+            if property.key == "line_height" {
+                property.kind = "RatioScale".into();
+            }
+            property.aliases.clear();
             by_key.insert(property.key.clone(), property);
         }
+        by_key.extend(
+            authored
+                .into_iter()
+                .filter(|property| V1_PROPERTIES.iter().any(|spec| spec.name == property.key))
+                .map(|property| (property.key.clone(), property)),
+        );
         by_key.into_values().collect()
     })
 }

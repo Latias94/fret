@@ -1,15 +1,7 @@
 @fret(1)
 
-template Wrapper {
-    forward root: Props<Layout>
-    box ...root
-}
-template Nested {
-    forward root: Props<Layout>
-    Wrapper ...root
-}
-template Main {
-    if (false) {
-        Nested { root { width: true } }
-    }
+component Wrapper(...root: Props<Layout>) { box(...root) }
+component Nested(...root: Props<Layout>) { Wrapper(...root) }
+export component Main() {
+    if false { Nested(w: true) }
 }

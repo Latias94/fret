@@ -153,7 +153,7 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
         return None;
     }
     let mut laid_out_nodes = 0usize;
-    let mut aria_hidden_nodes = 0usize;
+    let mut paint_hidden_nodes = 0usize;
     let children = tree.children(root);
     let mut stack = if children.is_empty() {
         vec![root]
@@ -174,7 +174,7 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
         {
             laid_out_nodes += 1;
             if !tree.is_painted(id) {
-                aria_hidden_nodes += 1;
+                paint_hidden_nodes += 1;
             }
         }
         stack.extend_from_slice(tree.children(id));
@@ -182,12 +182,12 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
     if laid_out_nodes == 0 {
         return None;
     }
-    let (verdict, status, message) = if aria_hidden_nodes > 0 {
+    let (verdict, status, message) = if paint_hidden_nodes > 0 {
         (
             OracleVerdict::Fail,
             OracleStatus::Enforced,
             format!(
-                "0 paint primitives emitted across {laid_out_nodes} laid-out nodes ({aria_hidden_nodes} hidden via aria-hidden/HIDDEN, which suppresses painting in Fret)"
+                "0 paint primitives emitted across {laid_out_nodes} laid-out nodes ({paint_hidden_nodes} hidden from paint)"
             ),
         )
     } else {
@@ -207,7 +207,7 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
         Measurements::PaintCoverage {
             laid_out_nodes,
             emitted_primitives,
-            aria_hidden_nodes,
+            paint_hidden_nodes,
         },
     ))
 }
@@ -322,28 +322,28 @@ mod tests {
         // 1. Painted surface -> None (healthy).
         let (tree, root, draw) = render_story(
             r#"@fret(1)
-            template Story {
-                box {
-                    width: 80px; height: 32px
-                    bg: #3366cc
-                }
+            export component Story() {
+                    box(w: 80px, h: 32px, bg: #3366cc, a11y: .decorative)
             }
             "#,
         );
         assert!(inspect_zero_ink(&tree, root, &draw).is_none());
 
-        // 2. Single-root aria-hidden suppresses paint -> FRT-RT-013 Fail.
-        let (tree, root, draw) = render_story(
+        // 2. A node hidden from paint still has geometry.
+        let (mut tree, root, draw) = render_story(
             r#"@fret(1)
-            template Story {
-                box {
-                    width: 80px; height: 32px
-                    bg: #3366cc
-                    aria-hidden: true
-                }
+            export component Story() {
+                box(w: 80px, h: 32px)
             }
             "#,
         );
+        let node = tree.children(root).first().copied().unwrap_or(root);
+        let mut semantics = fret_core::semantics::SemanticsNode::default();
+        semantics.flags = fret_core::semantics::SemanticsFlags::HIDDEN;
+        tree.node_mut(node)
+            .unwrap()
+            .set_semantics(Some(semantics))
+            .unwrap();
         let hidden = inspect_zero_ink(&tree, root, &draw).expect("hidden zero-ink finding");
         assert_eq!(hidden.rule_id, "FRT-RT-013");
         assert_eq!(hidden.verdict, OracleVerdict::Fail);
@@ -352,17 +352,15 @@ mod tests {
             Measurements::PaintCoverage {
                 laid_out_nodes: 1,
                 emitted_primitives: 0,
-                aria_hidden_nodes: 1,
+                paint_hidden_nodes: 1,
             }
         );
 
         // 3. Unstyled/transparent laid-out box -> FRT-RT-013 NeedsReview.
         let (tree, root, mut draw) = render_story(
             r#"@fret(1)
-            template Story {
-                box {
-                    width: 80px; height: 32px
-                }
+            export component Story() {
+                box(w: 80px, h: 32px)
             }
             "#,
         );
@@ -374,7 +372,7 @@ mod tests {
             Measurements::PaintCoverage {
                 laid_out_nodes: 1,
                 emitted_primitives: 0,
-                aria_hidden_nodes: 0,
+                paint_hidden_nodes: 0,
             }
         );
 
@@ -388,11 +386,8 @@ mod tests {
         // 5. Display::None is intentionally unlaid-out -> None.
         let (tree, root, draw) = render_story(
             r#"@fret(1)
-            template Story {
-                box {
-                    width: 80px; height: 32px
-                    display: "none"
-                }
+            export component Story() {
+                box(w: 80px, h: 32px, display: .none)
             }
             "#,
         );

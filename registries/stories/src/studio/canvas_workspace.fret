@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.canvas_workspace", "title": "Studio canvas workspace", "symbols": ["NodeGraph", "TimelineEditor", "DopeSheet", "CurveEditor", "Vec2Row", "Vec4Row"], "viewport": [720, 540]}
+// fret-story {"schema": 1, "title": "Studio canvas workspace", "symbols": ["NodeGraph", "TimelineEditor", "DopeSheet", "CurveEditor", "Vec2Row", "Vec4Row"], "viewport": [720, 540]}
 @fret(1)
 @story("studio.canvas_workspace")
 

@@ -1,77 +1,19 @@
 @fret(1)
 
-theme wrapper {
-    @tokens {
-        fallback-color: #0000ff
-    }
+tokens Palettes as ui {
+    surface: Color = #07191b
+    accent: Color = #123456
 }
-theme light {
-    @tokens {
-        light-only: #dddddd
-    }
+theme light for Palettes { surface = #dddddd }
+theme toolbar for Palettes { accent = #359ade }
+component Content(tint: Color = $ui.accent) {
+    box(bg: tint) { slot body { box(bg: $ui.surface) } }
 }
-theme toolbar {
-    @tokens {
-        opener-width: 42
-        opener-accent: #123456
-    }
-    style (.popup-content) {
-        border-color: $(opener-accent)
-        width: $(opener-width)
-    }
-}
-template Content {
-    param tint: Color = $(caller-accent)
-    box {
-        bg: tint
-        slot body {
-            box {
-                bg: $(fallback-color)
-            }
+export component Main() {
+    col @theme(apply: light) {
+        Content() @theme(apply: toolbar) {
+            fill body { box(bg: $ui.surface) }
         }
-    }
-}
-template Wrapper {
-    Content() @theme(apply: wrapper) {
-        slot body {
-            slot body {
-                box {
-                    bg: $(fallback-color)
-                }
-            }
-        }
-    }
-}
-template Main {
-    box &popup_parent {
-        box @anchor-to(&opener) @theme(apply: toolbar) {
-            layer: "popover"
-            open: true
-            border-color: $(opener-accent)
-            box {
-                class: "popup-content"
-                bg: $(opener-accent)
-            }
-        }
-    }
-    box {
-        if (false) {
-            box &opener
-        }
-        box &opener
-    }
-    box @theme(apply: light) {
-        @tokens {
-            caller-accent: #abcdef
-        }
-        Content() @theme(apply: wrapper)
-        Wrapper() {
-            slot body {
-                box {
-                    bg: $(caller-accent)
-                    border-color: $(light-only)
-                }
-            }
-        }
+        Content()
     }
 }

@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.vector-scrub", "title": "Vector scrubbing in a narrow inspector", "symbols": ["Vec3Row"], "viewport": [640, 320]}
+// fret-story {"schema": 1, "title": "Vector scrubbing in a narrow inspector", "symbols": ["Vec3Row"], "viewport": [640, 320]}
 @fret(1)
 @story("studio.vector-scrub")
 

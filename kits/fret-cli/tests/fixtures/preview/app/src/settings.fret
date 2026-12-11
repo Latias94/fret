@@ -1,0 +1,25 @@
+@fret(1)
+
+import { AppTokens, FieldSkin, Form } from "@fret_ui/app"
+
+extern settings_profile: String = "settings.profile"
+action settings_save() = "settings.save"
+
+export component Settings() {
+    col(w: 100vw, h: 100vh, pad: 16px, bg: $AppTokens.surface.base) {
+        Form(label: "Settings", show_submit: true, submit_label: "Save settings", w: 100%) {
+            on submit => emit settings_save()
+            fill {
+                col(w: 100%, gap: 4dp) {
+                    text &profile_label("Profile name")
+                    text_input(
+                        skin: FieldSkin,
+                        w: 100%,
+                        labelled_by: &profile_label,
+                        value <=> settings_profile,
+                    )
+                }
+            }
+        }
+    }
+}

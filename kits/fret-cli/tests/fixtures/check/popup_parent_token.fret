@@ -1,14 +1,11 @@
 @fret(1)
 
-template Main {
-    box {
-        @tokens {
-            popup-parent-only: #123456
-        }
-        box @anchor-to(&opener) {
-            layer: "popover"
-            bg: $(popup-parent-only)
-        }
+tokens Palette as ui { bg: Color = #123456 }
+theme popup for Palette { bg = #445566 }
+export component Main() {
+    col &surface @theme(apply: popup) @portal_host(space: .local, clip: .surface, modal: .surface) {
+        box &opener(w: 100dp, h: 20dp)
+        box(w: 150dp, h: 20dp, bg: $ui.bg) @portal(to: &surface)
+            @anchor_to(&opener, placement: .bottom_start, collision: .flip_shift)
     }
-    box &opener
 }

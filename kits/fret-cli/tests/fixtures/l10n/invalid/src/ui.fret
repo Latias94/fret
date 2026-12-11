@@ -1,0 +1,12 @@
+@fret(1)
+
+export component Main(name: String = "Guest") {
+    col() {
+        text(t("missing"))
+        text(t("greeting", args: { user: name }))
+        text(t("menu.wrong"))
+        text(t("menu.unknown"))
+        text(t("plain", args: { extra: 7 }))
+        text(t("dangling"))
+    }
+}

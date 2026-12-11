@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "game.transition-curtain", "title": "Loading the next scene", "symbols": ["TransitionCurtain"], "viewport": [640, 360]}
+// fret-story {"schema": 1, "title": "Loading the next scene", "symbols": ["TransitionCurtain"], "viewport": [640, 360]}
 @fret(1)
 @story("game.transition-curtain")
 

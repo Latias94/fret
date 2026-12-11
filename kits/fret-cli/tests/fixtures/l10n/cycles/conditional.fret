@@ -1,7 +1,0 @@
-@fret(1)
-
-template Main {
-    text {
-        value: t("a", args: { form: "short" })
-    }
-}

@@ -1,22 +1,19 @@
 @fret(1)
 
-export template Main {
+component ChargeShield() wraps headless::HoldButton {
     state charged: Bool = false
 
-    col {
-        padding: 24px
-        bg: #151d2a
-        hold_button {
-            hold-duration: 650ms
-            box @part(trigger) {
-                padding: 12px
-                bg: #244151
-                aria-label: "Charge shield"
-                on press => set charged = true
-                text(charged ? "Shield ready" : "Hold to charge shield") {
-                    color: #b0f1ec
-                }
-            }
+    col &hold(hold_ms: 650, a11y_label: "Charge shield") {
+        on press => set charged = true
+        row &trigger(pad: 12dp, bg: #244151, color: #b0f1ec, role: .button,
+            a11y_label: "Charge shield") as export part trigger: Skin<Paint> {
+            text(charged ? "Shield ready" : "Hold to charge shield", selectable: false)
         }
+    }
+}
+
+export component Main() {
+    col(pad: 24dp, bg: #151d2a) {
+        ChargeShield()
     }
 }

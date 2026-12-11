@@ -3,7 +3,6 @@
 pub(crate) mod bindings;
 pub(crate) mod lint_edits;
 mod visual;
-mod web;
 
 use std::collections::BTreeMap;
 
@@ -82,7 +81,6 @@ pub fn machine_fix_diagnostics(
     let analysis = Analysis::new(projection, documents, catalog, scope);
     let root = index.parse().root();
     let mut proposals = Vec::new();
-    web::proposals(&analysis, &root, &mut proposals);
     if index.parse().is_ok() {
         bindings::proposals(&analysis, &root, &mut proposals);
         visual::proposals(&analysis, &root, &mut proposals);

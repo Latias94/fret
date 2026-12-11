@@ -1,11 +1,5 @@
 @fret(1)
 
-extern host_enabled: Bool = "host.enabled"
-style (.card) {
-    opacity: host_enabled
-}
-template Main {
-    box {
-        class: "card"
-    }
-}
+extern readonly host_enabled: Bool = "host.enabled"
+skin CardSkin { opacity: host_enabled }
+export component Main() { box(skin: CardSkin()) }

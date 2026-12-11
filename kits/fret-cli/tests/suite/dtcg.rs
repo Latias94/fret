@@ -1,16 +1,18 @@
-use fret_core::{UiTree, layout::Length};
+use fret_core::{
+    UiTree,
+    layout::{AxisSizing, Length},
+};
 use fret_data::{
-    DataStore, MountId, PropExpr, UiValue,
+    DataStore,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, MemoryAssetProvider},
-    parse_blueprint,
-    patch::mount_blueprint,
+    runtime::FretBundle,
 };
 use fret_render::Color;
 use serde_json::{Value, json};
 
 use fret_cli::dtcg::{
-    Error, dtcg_to_fret, fret_to_dtcg, fret_to_dtcg_modes_with_provider,
-    fret_to_dtcg_with_provider, migrate_dtcg_to_fret,
+    dtcg_to_fret, fret_to_dtcg, fret_to_dtcg_modes_with_provider, fret_to_dtcg_with_provider,
+    migrate_dtcg_to_fret,
 };
 
 fn import(tokens: &Value, theme: Option<&str>) -> String {
@@ -41,7 +43,7 @@ fn strict_dtcg_conversion_requires_structured_colors() {
         "alias": { "$type": "color", "$value": "{palette.brand}" }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("palette.brand: #336699"), "{source}");
+    assert!(source.contains("brand: Color = #336699"), "{source}");
 
     for (case, path, diagnostic_path) in [
         ("inherited type", "/palette/brand/$value", "palette.brand"),
@@ -78,9 +80,12 @@ fn migration_upgrades_inherited_and_composite_colors_before_resolving_references
         "alias": { "$ref": "#/palette/brand/$value" }
     });
     let source = migrate_dtcg_to_fret(&input.to_string(), None).unwrap();
-    assert!(source.contains("palette.brand: #33669980"), "{source}");
-    assert!(source.contains("alias: $(palette.brand)"), "{source}");
-    parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+    assert!(source.contains("brand: Color = #33669980"), "{source}");
+    assert!(
+        source.contains("alias: Color = $DtcgTokens.palette.brand"),
+        "{source}"
+    );
+    FretBundle::compile_single_module(&source).unwrap();
 
     let exported = export(&source, None);
     let brand = &exported["palette"]["brand"]["$value"];
@@ -101,18 +106,14 @@ fn migration_upgrades_inherited_and_composite_colors_before_resolving_references
 #[test]
 fn strict_export_rejects_raw_colors_in_round_trip_metadata_and_composite_payloads() {
     let legacy_scalar = r##"@fret(1)
-@tokens {
-    brand: #336699
-    dtcg-metadata: "{\"tokens\":{\"brand\":{\"original\":\"#336699\",\"properties\":{\"$type\":\"color\"}}}}"
-}
+/// dtcg-metadata: "{\"tokens\":{\"brand\":{\"original\":\"#336699\",\"properties\":{\"$type\":\"color\"}}}}"
+export tokens Palette { brand: Color = #336699 }
 "##;
     let legacy_composite = r##"@fret(1)
-@tokens {
-    gradient: "[{\"color\":\"#336699\",\"position\":0}]"
-    dtcg-metadata: "{\"tokens\":{\"gradient\":{\"json\":true,\"properties\":{\"$type\":\"gradient\"}}}}"
-}
+/// dtcg-metadata: "{\"tokens\":{\"gradient\":{\"json\":true,\"properties\":{\"$type\":\"gradient\"}}}}"
+export tokens Palette { gradient: String = "[{\"color\":\"#336699\",\"position\":0}]" }
 "##;
-    let root = AssetUri::new("tokens.fret").unwrap();
+    let root = AssetUri::new("src/tokens.fret").unwrap();
     for (source, path) in [
         (legacy_scalar, "brand"),
         (legacy_composite, "gradient[0].color"),
@@ -167,13 +168,10 @@ fn nested_groups_inherit_types_and_preserve_metadata_and_alias_tiers() {
         "empty": {}
     });
     let source = assert_round_trip(&tokens);
-    assert!(
-        source.contains("primitive.blue.dtcg-x353030: #1d66cc80"),
-        "{source}"
-    );
-    assert!(source.contains("semantic.action: $(primitive.blue.dtcg-x353030)"));
-    assert!(source.contains("component.button: $(semantic.action)"));
-    parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+    assert!(source.contains("\"500\": Color = #1d66cc80"), "{source}");
+    assert!(source.contains("action: Color = $DtcgTokens.primitive.blue[\"500\"]"));
+    assert!(source.contains("button: Color = $DtcgTokens.semantic.action"));
+    FretBundle::compile_single_module(&source).unwrap();
 }
 
 #[test]
@@ -202,41 +200,12 @@ fn primitive_types_use_fret_literals_and_keep_their_dtcg_shape() {
         "label-empty": { "$type": "string", "$value": "" }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("font: \"Inter\""));
-    assert!(source.contains("family: \"Inter, \\\"Noto Sans, CJK\\\", sans-serif\""));
-    assert!(source.contains("weight: 600"));
-    assert!(source.contains("slow: 1.5s"));
-    assert!(source.contains("pixel: -0.125px"));
-    let blueprint = parse_blueprint(&source).unwrap();
-    let block = blueprint.declarations("tokens").next().unwrap();
-    let value = |tag| {
-        &block
-            .children
-            .iter()
-            .find(|node| node.tag.trim_start_matches('$') == tag)
-            .unwrap()
-            .arg(0)
-            .unwrap()
-            .value
-    };
-    assert!(matches!(
-        value("pixel"),
-        PropExpr::Literal(UiValue::Length(_))
-    ));
-    assert!(matches!(
-        value("blue"),
-        PropExpr::Literal(UiValue::Color(_))
-    ));
-    assert_eq!(*value("slow"), PropExpr::Literal(UiValue::F64(1500.0)));
-    assert_eq!(*value("weight"), PropExpr::Literal(UiValue::I64(600)));
-    assert_eq!(
-        *value("label-dollar"),
-        PropExpr::Literal(UiValue::from("$primitive.blue.500"))
-    );
-    assert!(matches!(
-        value("label-braces"),
-        PropExpr::Literal(UiValue::Str(_))
-    ));
+    assert!(source.contains("font: String = \"Inter\""));
+    assert!(source.contains("family: String = \"Inter, \\\"Noto Sans, CJK\\\", sans-serif\""));
+    assert!(source.contains("weight: Number = 600"));
+    assert!(source.contains("slow: Duration = 1.5s"));
+    assert!(source.contains("pixel: Length = -0.125px"));
+    FretBundle::compile_single_module(&source).unwrap();
 }
 
 #[test]
@@ -277,10 +246,10 @@ fn composites_keep_structure_order_and_typed_references() {
         "ease": { "$type": "cubicBezier", "$value": [0.2, -0.75, 0.8, 1.25] }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("ease: \"[0.2,-0.75,0.8,1.25]\""));
-    assert!(source.contains("shadow-alias: $(deep)"));
+    assert!(source.contains("ease: String = \"[0.2,-0.75,0.8,1.25]\""));
+    assert!(source.contains("\"shadow-alias\": String = $DtcgTokens.deep"));
     assert!(source.contains("{paint}"));
-    parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+    FretBundle::compile_single_module(&source).unwrap();
 
     let edited = source.replace("[0.2,-0.75,0.8,1.25]", "[0.3,-0.5,0.7,1.5]");
     assert_eq!(
@@ -304,14 +273,20 @@ fn scalar_edits_override_the_original_lossless_metadata() {
     });
     let source = assert_round_trip(&tokens);
     let edited = source
-        .replace("paint: #004dffb3", "paint: #33669940")
-        .replace("alias: $(paint)", "alias: $(other)")
-        .replace("family: \"Inter, sans-serif\"", "family: \"Noto Sans\"")
-        .replace("weight: 700", "weight: 637.5")
+        .replace("paint: Color = #004dffb3", "paint: Color = #33669940")
+        .replace(
+            "alias: Color = $DtcgTokens.paint",
+            "alias: Color = $DtcgTokens.other",
+        )
+        .replace(
+            "family: String = \"Inter, sans-serif\"",
+            "family: String = \"Noto Sans\"",
+        )
+        .replace("weight: Number = 700", "weight: Number = 637.5")
         .replace("1.5s", "1500ms")
         .replace("0.75rem", "12px")
-        .replace("scale: 1", "scale: 2.5")
-        .replace("label: \"Before\"", "label: \"After\"");
+        .replace("scale: Number = 1", "scale: Number = 2.5")
+        .replace("label: String = \"Before\"", "label: String = \"After\"");
     let converted = export(&edited, None);
     assert_eq!(
         converted["paint"]["$value"],
@@ -351,13 +326,13 @@ fn escaped_paths_root_tokens_and_whole_token_pointers_are_reversible() {
         "value-pointer": { "$value": { "$ref": "#/env/other/$value" } }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("tokens: 5"));
-    assert!(source.contains("dtcg-x353030: 6"));
+    assert!(source.contains("tokens: Number = 5"));
+    assert!(source.contains("\"500\": Number = 6"));
     let edited = source
         .lines()
         .map(|line| {
             if line.trim_start().starts_with("pointer: ") {
-                "    pointer: $(dtcg-x353030)\n".to_owned()
+                "    pointer: Number = $DtcgTokens[\"500\"]\n".to_owned()
             } else {
                 format!("{line}\n")
             }
@@ -370,19 +345,29 @@ fn escaped_paths_root_tokens_and_whole_token_pointers_are_reversible() {
 }
 
 #[test]
-fn exports_fret_quoted_and_annotated_values_from_selected_layers() {
+fn exports_typed_values_and_inherited_theme_overrides() {
     let source = r#"@fret(1)
-        @tokens { primitive.blue: #0011ff80; size: 12px; turns: 2; style-name: "solid"; }
-        @tokens { size: 14; delay: 0.125s; label: "$size"; annotated-length: 2.5rem; }
-        theme day {
-            @tokens { accent: $(primitive.blue); size: 9px; fast: 120ms; axis: 1.5s; }
-            layer components { style (.button) { bg: $(accent); } }
+        tokens Palette as palette {
+            primitive { blue: Color = #0011ff80 }
+            size: Length = 14px
+            delay: Duration = 0.125s
+            label: String = "$size"
+            "annotated-length": Length = 2.5rem
+            accent: Color = #ffffff
+            fast: Duration = 100ms
+            axis: Duration = 1s
         }
-        theme night { @tokens { accent: #000000; } }
-        template Main { box { class: "button"; } }
+        theme day for Palette {
+            accent = $palette.primitive.blue
+            size = 9px
+            fast = 120ms
+            axis = 1.5s
+        }
+        theme night for Palette extends day { accent = #000000 }
+        export component Main() { row(bg: $palette.accent) @theme(apply: night) }
     "#;
     let base = export(source, None);
-    assert_eq!(base["size"], json!({ "$type": "number", "$value": 14 }));
+    assert_eq!(base["size"]["$value"], json!({ "value": 14, "unit": "px" }));
     assert_eq!(
         base["delay"],
         json!({ "$type": "duration", "$value": { "value": 0.125, "unit": "s" } })
@@ -398,18 +383,14 @@ fn exports_fret_quoted_and_annotated_values_from_selected_layers() {
     assert_eq!(base["primitive"]["blue"]["$value"]["alpha"], 128.0 / 255.0);
 
     let day = export(source, Some("day"));
-    assert_eq!(
-        day["size"],
-        json!({ "$type": "dimension", "$value": { "value": 9, "unit": "px" } })
-    );
+    assert_eq!(day["size"]["$value"], json!({ "value": 9, "unit": "px" }));
     assert_eq!(day["accent"], json!({ "$value": "{primitive.blue}" }));
     assert_eq!(day["fast"]["$value"], json!({ "value": 120, "unit": "ms" }));
     assert_eq!(day["axis"]["$value"], json!({ "value": 1.5, "unit": "s" }));
     assert_eq!(day["primitive"], base["primitive"]);
-    assert_eq!(
-        export(source, Some("night"))["accent"]["$value"]["hex"],
-        "#000000"
-    );
+    let night = export(source, Some("night"));
+    assert_eq!(night["accent"]["$value"]["hex"], "#000000");
+    assert_eq!(night["size"], day["size"]);
     assert!(
         fret_to_dtcg(source, Some("missing"))
             .unwrap_err()
@@ -424,22 +405,23 @@ fn a_named_import_round_trips_and_keeps_base_types_under_new_group_defaults() {
     let overlay = json!({ "scale": { "$type": "number", "mobile": { "$value": 2 } } });
     let theme = "Dense \"mode\" ⭢ \nsecond line";
     let themed = import(&overlay, Some(theme));
-    assert!(themed.starts_with("@fret(1)\n\ntheme dtcg_theme_"));
+    assert!(themed.contains("export theme dtcg_theme_"));
     assert_eq!(export(&themed, Some(theme)), overlay);
     assert!(fret_to_dtcg(&themed, None).is_err());
+    FretBundle::compile_single_module(&themed).unwrap();
 
-    let combined = format!(
-        "{}{}",
-        import(&base, None),
-        themed.trim_start_matches("@fret(1)\n\n")
-    );
+    let mut modes = base.clone();
+    modes["$extensions"] = json!({"fret": {"modes": {theme: overlay}}});
+    let combined = import(&modes, None);
     let merged = export(&combined, Some(theme));
+    assert_eq!(export(&combined, None), base);
     assert_eq!(merged["scale"]["$type"], "number");
     assert_eq!(
         merged["scale"]["normal"],
         json!({ "$type": "dimension", "$value": { "value": 16, "unit": "px" } })
     );
     assert_eq!(merged["scale"]["mobile"], json!({ "$value": 2 }));
+    FretBundle::compile_single_module(&combined).unwrap();
 }
 
 #[test]
@@ -595,21 +577,41 @@ fn rejects_invalid_dtcg_shapes_values_and_references() {
 #[test]
 fn rejects_fret_that_cannot_export_a_standalone_token_document() {
     let cases = [
-        ("@tokens { size: $(missing); }", "unknown token"),
-        ("@tokens { a: $(b); b: $(a); }", "circular"),
-        ("@tokens { a: $(foo::b); }", "unknown token"),
-        ("@tokens { a: $(env.vw); }", "local .fret token path"),
-        ("@tokens { a: 1; a.child: 2; }", "token and a group"),
-        ("@tokens { a: true; }", "literal or a bare token"),
-        ("@tokens { a: 1 2; }", "expected leaf end"),
-        ("@tokens { a: 50vw; }", "px or rem"),
-        ("@tokens { a: host.path; }", "literal or a bare token"),
         (
-            r#"@tokens { a: 2; dtcg-metadata: "garbled"; }"#,
+            "tokens Shape { size: Number = $Shape.missing }",
+            "unknown token",
+        ),
+        (
+            "tokens Shape { a: Number = $Shape.b; b: Number = $Shape.a }",
+            "circular",
+        ),
+        (
+            "tokens Shape { a: Number = $foo::Shape.b }",
+            "unknown token",
+        ),
+        (
+            "tokens Shape { a: Length = $view.w }",
+            "local .fret token path",
+        ),
+        (
+            "tokens Shape { a: Number = 1; a { child: Number = 2 } }",
+            "duplicate token or group key",
+        ),
+        ("tokens Shape { a: Bool = true }", "literal or a bare token"),
+        ("tokens Shape { a: Number = 1 2 }", "expected"),
+        ("tokens Shape { a: Length = 50vw }", "px or rem"),
+        (
+            "tokens Shape { a: Number = host.path }",
+            "literal or a bare token",
+        ),
+        (
+            r#"/// dtcg-metadata: "garbled"
+tokens Shape { a: Number = 2 }"#,
             "invalid metadata JSON",
         ),
         (
-            r#"@tokens { a: "[]"; dtcg-metadata: "{\"tokens\":{\"a\":{\"json\":true}}}"; }"#,
+            r#"/// dtcg-metadata: "{\"tokens\":{\"a\":{\"json\":true}}}"
+tokens Shape { a: String = "[]" }"#,
             "requires a DTCG type",
         ),
     ];
@@ -619,15 +621,15 @@ fn rejects_fret_that_cannot_export_a_standalone_token_document() {
             .to_string();
         assert!(error.contains(expected), "{source}: {error}");
     }
-    assert!(matches!(
-        fret_to_dtcg("@fret(1)\n@tokens { a", None),
-        Err(Error::Blueprint(_))
-    ));
-    assert_eq!(assert_round_trip(&json!({})), "@fret(1)\n\n@tokens {\n}\n");
+    assert!(fret_to_dtcg("@fret(1)\ntokens Shape { a", None).is_err());
+    assert_eq!(
+        assert_round_trip(&json!({})),
+        "@fret(1)\n\nexport tokens DtcgTokens {\n}\n"
+    );
 }
 
 #[test]
-fn imported_text_is_verbatim_in_the_store_and_hyphenated_paths_compile() {
+fn imported_text_is_verbatim_and_quoted_paths_compile() {
     let tokens = json!({
         "font": { "$type": "fontFamily", "$value": "12px" },
         "font-list": { "$type": "fontFamily", "$value": ["12px", "Noto Sans, CJK"] },
@@ -641,51 +643,74 @@ fn imported_text_is_verbatim_in_the_store_and_hyphenated_paths_compile() {
     let source = assert_round_trip(&tokens);
     let source = format!(
         r#"{source}
-        template Main {{ box {{ key: "sample"; width: $(palette.gray-500) - 2; height: $(palette.size-2xl) + $(dtcg-x2d6e756d65726963); }} }}
-    "#
+export component Main() {{
+    col &sample(w: ($DtcgTokens.palette["gray-500"] - 2) * 1px,
+                h: ($DtcgTokens.palette["size-2xl"] + $DtcgTokens["-numeric"]) * 1px) {{
+        text &font($DtcgTokens.font)
+        text &family_alias($DtcgTokens["family-alias"])
+        text &font_list($DtcgTokens["font-list"])
+        text &literal($DtcgTokens.literal)
+        text &unit($DtcgTokens.unit)
+        text &color($DtcgTokens.color)
+    }}
+}}
+"#
     );
     let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(&source).unwrap(),
-        "Main",
-        Some(MountId("palette".into())),
-    )
-    .unwrap();
+    let bundle = FretBundle::compile_single_module(&source).unwrap();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
     for (name, expected) in [
         ("font", "12px"),
-        ("family-alias", "12px"),
-        ("font-list", "12px, \"Noto Sans, CJK\""),
+        ("family_alias", "12px"),
+        ("font_list", "12px, \"Noto Sans, CJK\""),
         ("literal", "hi {name} %7B"),
         ("unit", "-1.5e1rem"),
         ("color", "#aabbcc"),
     ] {
-        let path = store.find_path(&format!("palette.${name}")).unwrap();
-        assert_eq!(store.get(path), Some(&UiValue::from(expected)), "{name}");
+        let node = mount.named_node(name).unwrap();
+        assert_eq!(
+            tree.text_content(node).unwrap().as_str(),
+            expected,
+            "{name}"
+        );
     }
-    let sample = tree.find_by_key(mount.root(), "sample").unwrap();
+    let sample = mount.named_node("sample").unwrap();
     let style = tree.style(sample).unwrap();
-    assert_eq!(style.width, Length::Px(34.0));
-    assert_eq!(style.height, Length::Px(46.0));
+    assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(34.0))));
+    assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(46.0))));
 }
 
 #[test]
-fn only_canonical_lowercase_escapes_decode_and_collisions_are_explicit() {
-    let decoded = export("@fret(1)\n@tokens { dtcg-x2f: 11; dtcg-x61: 22; }\n", None);
+fn quoted_token_keys_round_trip_and_normalized_duplicates_fail() {
+    let decoded = export(
+        r#"@fret(1)
+        tokens Keys { "/": Number = 11; "dtcg-x61": Number = 22 }
+    "#,
+        None,
+    );
     assert_eq!(decoded["/"]["$value"], 11);
     assert_eq!(decoded["dtcg-x61"]["$value"], 22);
-    assert!(fret_to_dtcg("@fret(1)\n@tokens { dtcg-x2F: 11; }", None).is_err());
+    let duplicate = fret_to_dtcg(
+        r#"@fret(1)
+        tokens Keys { key: Int = 1; "key": Int = 2 }
+    "#,
+        None,
+    )
+    .unwrap_err();
+    assert!(duplicate.to_string().contains("duplicate"));
 }
 
 #[test]
 fn an_overlay_does_not_use_group_defaults_from_a_different_layer() {
     let base = import(
-        &json!({"g": { "$type": "dimension", "size": { "$value": { "value": 12, "unit": "px" } } }}),
+        &json!({"g": {"$type": "dimension", "size": {"$value": {"value": 12, "unit": "px"}}}}),
         None,
     );
-    let source = format!("{base}theme compact {{ @tokens {{ g.opacity: 1; }} }}");
+    let source = format!(
+        "{base}tokens Effects {{ g {{ opacity: Number = 0.5 }} }}\ntheme compact for Effects {{ g {{ opacity = 1 }} }}\n"
+    );
     let result = export(&source, Some("compact"));
     assert_eq!(result["g"]["$type"], "dimension");
     assert_eq!(
@@ -773,10 +798,10 @@ fn strict_pointers_resolve_arrays_metadata_and_same_token_components() {
         ], "alpha": 0.001 } }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("component: 0.2"), "{source}");
-    assert!(source.contains("metadata: 42"), "{source}");
-    assert!(source.contains("tint: #66660000"), "{source}");
-    let changed = source.replace("component: 0.2", "component: 0.3");
+    assert!(source.contains("component: Number = 0.2"), "{source}");
+    assert!(source.contains("metadata: Number = 42"), "{source}");
+    assert!(source.contains("tint: Color = #66660000"), "{source}");
+    let changed = source.replace("component: Number = 0.2", "component: Number = 0.3");
     assert_eq!(
         export(&changed, None)["component"],
         json!({ "$type": "number", "$value": 0.3 })
@@ -852,9 +877,9 @@ fn typed_gradients_and_transitions_preserve_their_references() {
         "motion": { "$type": "transition", "$value": { "duration": "{duration}", "delay": { "value": 0, "unit": "ms" }, "timingFunction": { "$ref": "#/ease/$value" } } }
     });
     let source = assert_round_trip(&tokens);
-    assert!(source.contains("gradient-alias: $(gradient)"));
-    assert!(source.contains("motion: "));
-    parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+    assert!(source.contains("\"gradient-alias\": String = $DtcgTokens.gradient"));
+    assert!(source.contains("motion: String = "));
+    FretBundle::compile_single_module(&source).unwrap();
 
     let mut invalid = tokens.clone();
     invalid["motion"]["$value"]["duration"] = json!("{color}");
@@ -887,8 +912,8 @@ fn a_red_edit_preserves_unmodified_components_alpha_and_exact_extension_numbers(
         serde_json::from_str::<Value>(&untouched).unwrap(),
         serde_json::from_str::<Value>(input).unwrap()
     );
-    assert!(source.contains("paint: #1f580000"), "{source}");
-    let edited = source.replace("paint: #1f580000", "paint: #80580000");
+    assert!(source.contains("paint: Color = #1f580000"), "{source}");
+    let edited = source.replace("paint: Color = #1f580000", "paint: Color = #80580000");
     let converted = fret_to_dtcg(&edited, None).unwrap();
     for number in [
         "18446744073709551617",
@@ -913,18 +938,16 @@ fn wide_gamut_keeps_exact_components_when_projected_to_mountable_colors() {
     }"##;
     let source = dtcg_to_fret(input, None).unwrap();
     let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted_source =
-        format!("{source}\ntemplate Main {{ box {{ key: \"sample\"; bg: $(p3) }} }}\n");
-    let mount = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(&mounted_source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let swatch = tree.find_by_key(mount.root(), "sample").unwrap();
+    let mounted_source = format!(
+        r#"{source}
+        export component Main() {{ row &sample(bg: $DtcgTokens.p3) }}
+    "#
+    );
+    let bundle = FretBundle::compile_single_module(&mounted_source).unwrap();
+    let mount = bundle
+        .mount("Main", &mut tree, &mut DataStore::new(), Default::default())
+        .unwrap();
+    let swatch = mount.named_node("sample").unwrap();
     assert_eq!(
         tree.style(swatch).unwrap().background,
         Color::from_hex("#12345640").unwrap()
@@ -939,15 +962,15 @@ fn wide_gamut_keeps_exact_components_when_projected_to_mountable_colors() {
     }
 
     let authored = r#"@fret(1)
-@tokens {
-    p3: display_p3(1, 0.1234567890123456789, 0, 0.25)
-    lch: oklch(0.7016123456789012345, 0.3225, 328.363deg)
+tokens Palette {
+    linear: Color = linear_rgba(1, 0.1234567890123456789, 0, 0.25)
+    lch: Color = oklch(0.7016123456789012345, 0.3225, 328.363deg)
 }
 "#;
     let authored = fret_to_dtcg(authored, None).unwrap();
     let value: Value = serde_json::from_str(&authored).unwrap();
-    assert_eq!(value["p3"]["$value"]["colorSpace"], "display-p3");
-    assert_eq!(value["p3"]["$value"]["alpha"], 0.25);
+    assert_eq!(value["linear"]["$value"]["colorSpace"], "srgb-linear");
+    assert_eq!(value["linear"]["$value"]["alpha"], 0.25);
     assert_eq!(value["lch"]["$value"]["colorSpace"], "oklch");
     assert_eq!(value["lch"]["$value"]["components"][1], 0.3225);
     let round_trip = fret_to_dtcg(&dtcg_to_fret(&authored, None).unwrap(), None).unwrap();
@@ -961,18 +984,9 @@ fn linear_srgb_projection_and_p3_fallback_remain_editable() {
         "linear": { "$type": "color", "$value": { "colorSpace": "srgb-linear", "components": [0.25, 0.5, 0.75] } }
     });
     let source = assert_round_trip(&tokens);
-    let blueprint = parse_blueprint(&source).unwrap();
-    let declarations = &blueprint.declarations("tokens").next().unwrap().children;
-    let linear = declarations
-        .iter()
-        .find(|node| node.tag.trim_start_matches('$') == "linear")
-        .unwrap();
-    assert_eq!(
-        linear.arg(0).unwrap().value,
-        PropExpr::Literal(UiValue::Color(Color::from_srgb8(137, 188, 225, 255))),
-        "{source}"
-    );
-    let edited = source.replace("fallback: #12345640", "fallback: #22345640");
+    assert!(source.contains("linear: Color = #89bce1"), "{source}");
+    FretBundle::compile_single_module(&source).unwrap();
+    let edited = source.replace("fallback: Color = #12345640", "fallback: Color = #22345640");
     let value = &export(&edited, None)["fallback"]["$value"];
     assert_eq!(value["hex"], "#223456");
     assert_eq!(value["components"], json!([1, 0, 0]));
@@ -982,15 +996,16 @@ fn linear_srgb_projection_and_p3_fallback_remain_editable() {
 #[test]
 fn provider_export_uses_import_order_namespace_and_each_declaring_files_types() {
     let mut provider = MemoryAssetProvider::default();
-    let root = AssetUri::new("ui/main.fret").unwrap();
+    let root = AssetUri::new("src/main.fret").unwrap();
     let a = import(
         &json!({ "g": { "$type": "dimension", "space": { "$value": { "value": 1.25, "unit": "rem" } } } }),
         None,
-    );
+    ).replace("DtcgTokens", "Spacing");
     let b = import(
         &json!({ "g": { "$type": "number", "opacity": { "$value": 1 } } }),
         None,
-    );
+    )
+    .replace("DtcgTokens", "Effects");
     let namespaced = import(
         &json!({
             "rgb": { "$type": "color", "$value": { "colorSpace": "srgb", "components": [0.25, 0, 0] } },
@@ -1000,9 +1015,9 @@ fn provider_export_uses_import_order_namespace_and_each_declaring_files_types() 
         None,
     );
     for (uri, text) in [
-        ("ui/a.fret", a),
-        ("ui/b.fret", b),
-        ("ui/scope/sub.fret", namespaced),
+        ("src/a.fret", a),
+        ("src/b.fret", b),
+        ("src/scope/sub.fret", namespaced),
     ] {
         provider
             .insert(uri, AssetBytes::Shared(text.into_bytes().into()))
@@ -1012,28 +1027,34 @@ fn provider_export_uses_import_order_namespace_and_each_declaring_files_types() 
         (
             root.as_str(),
             r#"@fret(1)
-            import "a.fret"
-            import "b.fret"
-            import "scope/index.fret" as brand
-            @tokens { shared: 12; order: 1; chosen: $(brand::public); }
-            theme compact {
-                @tokens { order: 2; }
-                import "overlay.fret"
-                @tokens { overlay: $(order); }
+            import { Spacing } from "./a.fret"
+            import "./b.fret"
+            import "./scope/index.fret" as brand
+            tokens MainTokens {
+                order: Number = 1
+                chosen: Number = $brand::Brand.public
+                overlay: Number = $MainTokens.order
+                wait: Duration = 0.125s
             }
+            theme dense for MainTokens { order = 2 }
+            theme compact for MainTokens extends dense { order = 3 }
         "#,
         ),
         (
-            "ui/scope/index.fret",
+            "src/shared.fret",
+            "@fret(1)\nexport tokens Shared { shared: Number = 12 }\n",
+        ),
+        (
+            "src/scope/index.fret",
             r#"@fret(1)
-            import "sub.fret" as tones
-            @tokens { public: $(tones::red); fallback: $(shared); }
-            theme dark { @tokens { public: 9; } }
+            import "./sub.fret" as tones
+            import { Shared } from "../shared.fret"
+            export tokens Brand {
+                public: Number = $tones.red
+                fallback: Number = $Shared.shared
+            }
+            export theme dark for Brand { public = 9 }
         "#,
-        ),
-        (
-            "ui/overlay.fret",
-            "@fret(1)\n@tokens { order: 3; g.width: 7; wait: 0.125s; }",
         ),
     ] {
         provider
@@ -1056,7 +1077,7 @@ fn provider_export_uses_import_order_namespace_and_each_declaring_files_types() 
     assert_eq!(result["overlay"]["$value"], "{order}");
     assert_eq!(result["chosen"]["$value"], "{brand.public}");
     assert_eq!(result["brand"]["public"]["$value"], "{brand.tones.red}");
-    assert_eq!(result["brand"]["fallback"]["$value"], "{shared}");
+    assert_eq!(result["brand"]["fallback"]["$value"], "{brand.shared}");
     assert_eq!(
         result["brand"]["tones"]["red"]["$ref"],
         "#/brand/tones/rgb/$value/components/0"
@@ -1077,21 +1098,15 @@ fn provider_export_uses_import_order_namespace_and_each_declaring_files_types() 
 }
 
 #[test]
-fn single_file_reports_unresolved_imports_only_for_selected_layers() {
+fn single_file_reports_unresolved_module_imports() {
     let source = r#"@fret(1)
-        @tokens { count: 1; }
-        theme light { @tokens { count: 2; } }
-        theme dark { import "dark.fret"; }
+        tokens Counts { count: Number = 1 }
+        theme light for Counts { count = 2 }
     "#;
     assert_eq!(export(source, None)["count"]["$value"], 1);
     assert_eq!(export(source, Some("light"))["count"]["$value"], 2);
-    let error = fret_to_dtcg(source, Some("dark")).unwrap_err().to_string();
-    assert!(
-        error.contains("dark.fret") && error.contains("unresolved import"),
-        "{error}"
-    );
     let error = fret_to_dtcg(
-        &source.replacen("@fret(1)", "@fret(1)\nimport \"shared.fret\"", 1),
+        &source.replacen("@fret(1)", "@fret(1)\nimport \"./shared.fret\"", 1),
         Some("light"),
     )
     .unwrap_err()

@@ -1,7 +1,15 @@
 use std::sync::Arc;
 
-use fret_base::TreeRow;
+use fret_base::{RowKey, TreeRow};
 use fret_data::{ActionId, DataStore, MountId, PathId, UiValue};
+
+const OUTLINER: [(u64, &str, &str, Option<u64>); 4] = [
+    (1, "scene", "Scene root", None),
+    (2, "camera", "Camera Rig", Some(1)),
+    (3, "key", "Key light", Some(1)),
+    (4, "stage", "Stage", Some(1)),
+];
+const CAMERA_KEY: u64 = OUTLINER[1].0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -67,10 +75,12 @@ impl StoryFixture {
             (Self::AppWorkspace, "gallery.confirm.cancel" | "gallery.confirm.apply") => {
                 ("confirm_open", false.into())
             }
-            (Self::AppCraft, "gallery.menu.select") => (
-                "menu_selection",
-                text(payload.and_then(UiValue::as_str).unwrap_or("")),
-            ),
+            (Self::AppCraft, "gallery.menu.select") => {
+                let Some(&UiValue::U64(key)) = payload else {
+                    return;
+                };
+                ("menu_selection", UiValue::U64(key))
+            }
             _ => return,
         };
         let clear_notes = name == "gallery.confirm.apply";
@@ -87,16 +97,24 @@ impl StoryFixture {
 
     pub fn outliner_rows(self) -> Option<[TreeRow; 4]> {
         (self == Self::StudioWorkspace).then(|| {
-            [
-                ("scene", "Scene root", None),
-                ("camera", "Camera Rig", Some("scene")),
-                ("key", "Key light", Some("scene")),
-                ("stage", "Stage", Some("scene")),
-            ]
-            .map(|(key, label, parent)| {
+            OUTLINER.map(|(_, key, label, parent)| {
                 let mut row = TreeRow::new(key, label);
-                row.expanded = key == "scene";
-                row.parent = parent.map(Into::into);
+                row.expanded = parent.is_none();
+                row.parent = parent
+                    .and_then(|parent| OUTLINER.iter().find(|row| row.0 == parent))
+                    .map(|row| row.1.into());
+                row
+            })
+        })
+    }
+
+    /// Supplies rows for the v1 `List<RowKey>` selection binding.
+    pub fn outliner_rows_by_key(self) -> Option<[TreeRow<RowKey>; 4]> {
+        (self == Self::StudioWorkspace).then(|| {
+            OUTLINER.map(|(key, _, label, parent)| {
+                let mut row = TreeRow::new_typed(key, label);
+                row.expanded = parent.is_none();
+                row.parent = parent.map(RowKey::Uint);
                 row
             })
         })
@@ -105,17 +123,19 @@ impl StoryFixture {
     pub fn log_rows(self) -> Option<[UiValue; 3]> {
         (self == Self::StudioWorkspace).then(|| {
             [
-                ("one", "09:41:02", "info", "Info", "Scene loaded"),
-                ("two", "09:41:03", "warning", "Warn", "Texture pack offline"),
-                ("three", "09:41:04", "info", "Info", "Using local preview"),
+                (1, "09:41:02", 0, "Info", "Scene loaded"),
+                (2, "09:41:03", 1, "Warn", "Texture pack offline"),
+                (3, "09:41:04", 0, "Info", "Using local preview"),
             ]
             .map(|(id, time, level, level_label, message)| {
                 record([
-                    ("id", text(id)),
+                    ("id", UiValue::U64(id)),
                     ("time", text(time)),
-                    ("level", text(level)),
+                    ("level", UiValue::U64(level)),
                     ("level_label", text(level_label)),
                     ("message", text(message)),
+                    ("repeats", UiValue::I64(1)),
+                    ("detail", text("")),
                 ])
             })
         })
@@ -158,7 +178,7 @@ impl StoryMotion {
             ("showcase.motion_progress", UiValue::F64(eased)),
             (
                 "showcase.motion_target",
-                UiValue::I64(i64::from(self.opening)),
+                UiValue::F64(if self.opening { 1.0 } else { 0.0 }),
             ),
             ("showcase.motion_playing", UiValue::Bool(self.playing)),
         ] {
@@ -207,14 +227,14 @@ fn seed_workspace(store: &mut DataStore) {
         store,
         "gallery.quality_options",
         [
-            ("Draft", false),
-            ("Balanced", false),
-            ("High", false),
-            ("Ultra", true),
+            (1, "Draft", false),
+            (2, "Balanced", false),
+            (3, "High", false),
+            (4, "Ultra", true),
         ]
-        .map(|(label, disabled)| {
+        .map(|(id, label, disabled)| {
             record([
-                ("id", text(label)),
+                ("id", UiValue::U64(id)),
                 ("label", text(label)),
                 ("disabled", disabled.into()),
             ])
@@ -230,30 +250,18 @@ fn seed_craft(store: &mut DataStore) {
         store,
         "gallery.menu_items",
         [
-            record([
-                ("id", text("duplicate")),
-                ("label", text("Duplicate")),
-                ("shortcut", text("D")),
-            ]),
-            record([("id", text("divider")), ("separator", true.into())]),
-            record([
-                ("id", text("grid")),
-                ("label", text("Include grid")),
-                ("default_checked", false.into()),
-            ]),
-            record([
-                ("id", text("export")),
-                ("label", text("Export")),
-                (
+            menu_item(1, "Duplicate", [("shortcut", text("D"))]),
+            menu_item(2, "", [("separator", true.into())]),
+            menu_item(3, "Include grid", [("default_checked", false.into())]),
+            menu_item(
+                4,
+                "Export",
+                [(
                     "items",
-                    UiValue::List([item("png", "PNG"), item("jpeg", "JPEG")].into()),
-                ),
-            ]),
-            record([
-                ("id", text("archive")),
-                ("label", text("Archive")),
-                ("disabled", true.into()),
-            ]),
+                    UiValue::List([menu_item(5, "PNG", []), menu_item(6, "JPEG", [])].into()),
+                )],
+            ),
+            menu_item(7, "Archive", [("disabled", true.into())]),
         ],
     );
     list(
@@ -261,17 +269,17 @@ fn seed_craft(store: &mut DataStore) {
         "gallery.accordion",
         [
             (
-                "preview",
+                3,
                 "Export options",
                 "PNG previews use the current display profile.",
             ),
             (
-                "metadata",
+                4,
                 "Metadata",
                 "The project name is added to exported previews.",
             ),
         ]
-        .map(panel),
+        .map(|entry| record(panel_fields(entry))),
     );
 }
 
@@ -281,13 +289,19 @@ fn seed_tabs(store: &mut DataStore) {
         "gallery.tabs",
         [
             (
-                "overview",
+                1,
                 "Overview",
                 "Inspect the current project and its recent exports.",
             ),
-            ("history", "History", "Review changes to your workspace."),
+            (2, "History", "Review changes to your workspace."),
         ]
-        .map(panel),
+        .map(|entry| {
+            record(
+                panel_fields(entry)
+                    .into_iter()
+                    .chain([("closable", false.into())]),
+            )
+        }),
     );
 }
 
@@ -295,33 +309,33 @@ fn seed_collections(store: &mut DataStore) {
     list(
         store,
         "gallery.export_columns",
-        [item("name", "File"), item("status", "Status")],
+        [item(4, "File"), item(5, "Format"), item(6, "Status")],
     );
     for (path, rows) in [
         (
             "gallery.exports",
             [
-                ("review", "Review.png", "Ready"),
-                ("draft", "Draft.jpeg", "Saved"),
+                (1, "Review.png", "PNG", "Ready"),
+                (2, "Draft.jpeg", "JPEG", "Saved"),
             ],
         ),
         (
             "gallery.older_exports",
             [
-                ("cover", "Cover.png", "Ready"),
-                ("detail", "Detail.jpeg", "Saved"),
+                (3, "Cover.png", "PNG", "Ready"),
+                (4, "Detail.jpeg", "JPEG", "Saved"),
             ],
         ),
     ] {
         list(
             store,
             path,
-            rows.map(|(id, name, status)| {
+            rows.map(|(id, name, format, status)| {
                 record([
-                    ("id", text(id)),
+                    ("id", UiValue::U64(id)),
                     (
                         "cells",
-                        UiValue::List([item("name", name), item("status", status)].into()),
+                        UiValue::List([item(4, name), item(5, format), item(6, status)].into()),
                     ),
                 ])
             }),
@@ -334,44 +348,83 @@ fn seed_studio(store: &mut DataStore) {
         store,
         "gallery.dock_tabs",
         [
-            ("scene", "Scene", true, "Close Scene"),
-            ("timeline", "Timeline", false, ""),
+            (1, "Scene", true, Some("Close Scene")),
+            (2, "Timeline", false, None),
         ]
         .map(|(id, label, closable, close_label)| {
             record([
-                ("id", text(id)),
+                ("id", UiValue::U64(id)),
                 ("label", text(label)),
+                ("dirty", false.into()),
                 ("closable", closable.into()),
-                ("close_label", text(close_label)),
+                ("close_label", close_label.map_or(UiValue::Null, text)),
+                ("disabled", false.into()),
+                ("reorder_target", UiValue::Null),
             ])
         }),
     );
     list(
         store,
         "gallery.tools",
-        [
-            item("move", "Move"),
-            item("rotate", "Rotate"),
-            item("scale", "Scale"),
-        ],
+        [(3, "Move"), (4, "Rotate"), (5, "Scale")].map(|(id, label)| {
+            record([
+                ("id", UiValue::U64(id)),
+                ("label", text(label)),
+                ("icon", UiValue::Null),
+                ("shortcut", UiValue::Null),
+                ("checked", UiValue::Null),
+                ("disabled", false.into()),
+            ])
+        }),
     );
-    set(store, "gallery.active_tool", text("move"));
-    list(store, "gallery.outliner_selection", [text("camera")]);
+    set(store, "gallery.active_tool", UiValue::U64(3));
+    list(
+        store,
+        "gallery.outliner_selection",
+        [UiValue::U64(CAMERA_KEY)],
+    );
     if let Some(rows) = StoryFixture::StudioWorkspace.log_rows() {
         list(store, "gallery.log", rows);
     }
 }
 
-fn panel((id, label, content): (&str, &str, &str)) -> UiValue {
-    record([
-        ("id", text(id)),
-        ("label", text(label)),
-        ("content", text(content)),
-    ])
+fn menu_item(
+    id: u64,
+    label: &str,
+    overrides: impl IntoIterator<Item = (&'static str, UiValue)>,
+) -> UiValue {
+    record(
+        [
+            ("id", UiValue::U64(id)),
+            ("label", text(label)),
+            ("shortcut", UiValue::Null),
+            ("icon", UiValue::Null),
+            ("variant", text("default")),
+            ("disabled", false.into()),
+            ("checked", UiValue::Null),
+            ("default_checked", UiValue::Null),
+            ("group", UiValue::Null),
+            ("kind", text("item")),
+            ("separator", false.into()),
+            ("close_on_select", UiValue::Null),
+            ("items", UiValue::List([].into())),
+        ]
+        .into_iter()
+        .chain(overrides),
+    )
 }
 
-fn item(id: &str, label: &str) -> UiValue {
-    record([("id", text(id)), ("label", text(label))])
+fn panel_fields((id, label, content): (u64, &str, &str)) -> [(&'static str, UiValue); 4] {
+    [
+        ("id", UiValue::U64(id)),
+        ("label", text(label)),
+        ("disabled", false.into()),
+        ("content", text(content)),
+    ]
+}
+
+fn item(id: u64, label: &str) -> UiValue {
+    record([("id", UiValue::U64(id)), ("label", text(label))])
 }
 
 fn record(values: impl IntoIterator<Item = (&'static str, UiValue)>) -> UiValue {

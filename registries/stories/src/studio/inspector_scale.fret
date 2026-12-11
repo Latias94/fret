@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.inspector-scale", "title": "Inspector text scaling", "symbols": ["PropertyInspector", "PropertyRow"], "viewport": [720, 480]}
+// fret-story {"schema": 1, "title": "Inspector text scaling", "symbols": ["PropertyInspector", "PropertyRow"], "viewport": [720, 480]}
 @fret(1)
 @story("studio.inspector-scale")
 

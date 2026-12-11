@@ -1,24 +1,9 @@
 @fret(1)
 
-style (.label) {
-    text-shadow-offset-x: true
-    text-shadow-offset-y: 10000000000000000159028911097599180468360808563945281389781327557747838772170381060813469985856815104.0
-    text-shadow-color: "bogus"
-    text-stroke-width: -1
-    text-stroke-color: "bogus"
-    text-decoration: "none underline"
-    text-decoration-color: false
-    text-decoration-thickness: -1
-    text-underline-offset: 50%
-    font-style: "oblique NaNdeg"
-    font-features: "kern=65536"
-    font-variations: "wght NaN"
-    font-variant-numeric: "proportional"
+skin Label {
+    font_style: .oblique
+    font_size: true
+    text_outline: { width: -1dp, color: #123 }
+    text_shadow: { offset_x: 0dp, offset_y: 0dp, blur: -1dp, color: #123 }
 }
-template Main {
-    text {
-        value: "Invalid"
-        class: "label"
-        text-box-trim: "middle"
-    }
-}
+export component Main() { text("Invalid", skin: Label(), font_numeric: .random) }

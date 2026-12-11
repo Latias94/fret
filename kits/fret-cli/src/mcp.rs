@@ -20,13 +20,14 @@ use crate::{
     transaction::workspace_path,
 };
 
-pub(super) const USAGE: &str = "Usage: fret mcp --workspace <dir> [--allow-add]";
+pub(super) const USAGE: &str = "Usage: fret mcp --workspace <dir> [--catalog <path>] [--allow-add]";
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 const MAX_DRAFTS: usize = 32;
 const MAX_AUDIT_EVENTS: usize = 64;
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut workspace = None;
+    let mut catalog = None;
     let mut allow_add = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -40,12 +41,22 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
                 "--workspace",
             )?,
             Some("--allow-add") => allow_add = true,
+            Some("--catalog") => set_once(
+                &mut catalog,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--catalog",
+            )?,
             _ => return Err(format!("unknown option {arg:?}").into()),
         }
     }
     let root = PinnedDirectory::new(&workspace.ok_or(USAGE)?)?;
+    let catalog = catalog
+        .as_deref()
+        .map(|path| workspace_path(root.path(), path))
+        .transpose()?;
     let mut session = Session {
         root,
+        catalog,
         allow_add,
         drafts: BTreeMap::new(),
         revision: 0,
@@ -85,6 +96,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
 
 struct Session {
     root: PinnedDirectory,
+    catalog: Option<PathBuf>,
     allow_add: bool,
     drafts: BTreeMap<PathBuf, Vec<Draft>>,
     revision: u64,
@@ -174,6 +186,7 @@ impl Session {
         let sources = Sources {
             pinned_root: Some(self.root.clone()),
             builtin: true,
+            catalog: self.catalog.clone(),
             ..Sources::default()
         };
         match name {
@@ -182,14 +195,15 @@ impl Session {
                 let path = self.path(&args.path)?;
                 let (mut files, path) = sources.resolve(&path)?;
                 let (uris, project) = files.project_uris(&path)?;
-                let mut provider = files.into_provider()?;
+                let mut provider = files.provider()?;
                 let report = check::inspect(
+                    &files,
                     &mut *provider,
                     &uris,
                     project,
-                    &fret_tooling::standard_tags(),
                     args.template.as_deref(),
                     false,
+                    None,
                 )?;
                 let success = report.successful(args.deny_warnings);
                 Ok((
@@ -246,7 +260,8 @@ impl Session {
             "preview_check" => {
                 let args: PreviewArgs = decode(arguments)?;
                 let path = self.path(&args.entry)?;
-                let options = preview_options(args.options, args.template, args.data);
+                let mut options = preview_options(args.options, args.template, args.data);
+                options.restricted = true;
                 if let Some(draft) = self.drafts.get(&path).and_then(|drafts| drafts.last()) {
                     let preview = PreviewOptions {
                         entry: options.entry.or_else(|| draft.preview.entry.clone()),
@@ -269,8 +284,13 @@ impl Session {
                 }
                 let (files, path) = sources.resolve(&path)?;
                 let uri = files.project_uri(&path)?;
-                let mut provider = files.into_provider()?;
-                let result = preview::preview_uri(&mut *provider, &uri, &options)?;
+                options.catalog = files.catalog().clone();
+                let mut provider = files.provider()?;
+                let result = if let Some(project) = files.compile_entry(&uri)? {
+                    preview::preview_project(&mut *provider, &uri, &project, &options)?
+                } else {
+                    preview::preview_uri(&mut *provider, &uri, &options)?
+                };
                 Ok((
                     !result.report.has_failures(),
                     serde_json::to_value(result.report)?,
@@ -286,6 +306,7 @@ impl Session {
                     .as_deref()
                     .map(|path| self.path(path))
                     .transpose()?;
+                args.catalog = self.catalog.clone();
                 let result = add::install_scoped(&self.root, &args)?;
                 Ok((true, serde_json::to_value(result)?))
             }

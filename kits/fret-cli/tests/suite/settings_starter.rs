@@ -22,19 +22,24 @@ fn fret(dir: &Path, args: &[&str]) -> Vec<u8> {
 #[test]
 fn copied_settings_asset_passes_static_checks_and_renders_on_cpu() {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("ui")).unwrap();
-    fs::write(dir.path().join("ui/settings.fret"), SETTINGS).unwrap();
-    fs::write(dir.path().join("ui/preview.json"), PREVIEW_DATA).unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("fret.toml"),
+        "[package]\nname = 'settings_starter'\nversion = '0.1.0'\nrole = 'app'\nentry = 'src/settings.fret'\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("src/settings.fret"), SETTINGS).unwrap();
+    fs::write(dir.path().join("preview.json"), PREVIEW_DATA).unwrap();
 
     fret(
         dir.path(),
-        &["check", "ui/settings.fret", "--deny-warnings"],
+        &["check", "src/settings.fret", "--deny-warnings"],
     );
     let report = fret(
         dir.path(),
         &[
             "preview",
-            "ui/settings.fret",
+            "src/settings.fret",
             "--check",
             "--backend",
             "cpu",
@@ -43,7 +48,7 @@ fn copied_settings_asset_passes_static_checks_and_renders_on_cpu() {
             "--scale",
             "1",
             "--data",
-            "ui/preview.json",
+            "preview.json",
             "--format=json",
             "-o",
             "preview.png",

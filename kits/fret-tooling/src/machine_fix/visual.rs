@@ -1,11 +1,11 @@
-use fret_data::schema::{PropertyEffect, canonical_property};
+use fret_data::schema::PropertyEffect;
 
 use super::*;
 use crate::{
     catalog::{canonical_descriptor_property, general_descriptor_properties},
     semantic::{
         ReferenceKind,
-        index::{child, key, name, trimmed},
+        index::{child, name, trimmed},
     },
 };
 
@@ -21,7 +21,7 @@ struct External<'a> {
     symbol: &'a Symbol,
     syntax: SyntaxNode,
     visual: Visual,
-    reads: Vec<(TextRange, Option<TextEdit>)>,
+    reads: Vec<(TextRange, Option<Vec<TextEdit>>)>,
 }
 
 pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Vec<Proposal>) {
@@ -75,33 +75,20 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
         let Some(path) = paths.get_mut(&symbol.span.bytes.start) else {
             continue;
         };
-        if bindings::has_pattern_shadow(&expression, value.text()) {
-            continue;
-        }
-        let Some(site) = under(
-            &expression,
-            &[K::Property, K::DirectiveAttachment, K::Actual],
-        ) else {
+        let Some(site) = under(&expression, &[K::Property, K::Actual]) else {
             continue;
         };
-        let replacement = if site.kind() == K::DirectiveAttachment {
-            if !key(site).is_some_and(|key| matches!(trimmed(&key).0, "class" | "fact")) {
-                continue;
-            }
-            None
+        let Some((property, key_range)) = bindings::binding_key(site) else {
+            continue;
+        };
+        let (visual, paint_only) = visual_property(analysis, site, &property);
+        if !visual {
+            continue;
+        }
+        let replacement = if paint_only {
+            local_paint_edit(site, &property, key_range, &value, path.visual)
         } else {
-            let Some((property, key_range)) = bindings::binding_key(site) else {
-                continue;
-            };
-            let (visual, paint_only, retained_owner) = visual_property(analysis, site, &property);
-            if !visual {
-                continue;
-            }
-            if paint_only && retained_owner {
-                local_paint_edit(site, &property, key_range, &value, path.visual)
-            } else {
-                None
-            }
+            None
         };
         path.reads.push((value.range(), replacement));
     }
@@ -121,7 +108,7 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
             format!("Visual state `{name}` is read from a host `extern` path."),
             match path.visual {
                 Visual::Pseudo(pseudo) => format!(
-                    "Use `:{pseudo}` for the same node or a supported `@visual-from` projection on another node. Review which node owns the signal and whether the host still needs to publish it."
+                    "Use `when .{pseudo}` on the originating node or route a supported projection with `@visual_from`. Review which node owns the signal and whether the host still needs to publish it."
                 ),
                 Visual::Motion => String::from(
                     "Sample paint-only motion with keyframes or transitions instead of publishing each frame through the DataStore. Keep a host path if it represents domain progress.",
@@ -129,15 +116,16 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
             },
         );
         if references.get(name.as_str()) == Some(&path.reads.len())
-            && let Some(mut edits) = path
+            && let Some(edits) = path
                 .reads
                 .into_iter()
                 .map(|(_, edit)| edit)
                 .collect::<Option<Vec<_>>>()
             && let Some(declaration) = remove_extern(&path.syntax)
         {
+            let mut edits: Vec<_> = edits.into_iter().flatten().collect();
             edits.push(declaration);
-            proposal.fix.push_str(" The candidate removes the extern and moves paint into a local style; review host integration and cascade precedence.");
+            proposal.fix.push_str(" The candidate removes the extern and moves its paint response into a node-local `when` block. Review the host binding.");
             proposal = proposal.with_edits(FixConfidence::NeedsReview, edits);
         }
         out.push(proposal);
@@ -145,14 +133,11 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
 }
 
 fn signal(name: &str, ty: &str) -> Option<Visual> {
-    let normalized = name.replace('-', "_");
-    let name = normalized.strip_prefix("is_").unwrap_or(&normalized);
+    let name = name.strip_prefix("is_").unwrap_or(name);
     match (name, ty) {
         ("hover" | "hovered", "Bool") => Some(Visual::Pseudo("hover")),
-        ("focus" | "focused", "Bool") => Some(Visual::Pseudo("focus")),
-        ("focus_visible", "Bool") => Some(Visual::Pseudo("focus-visible")),
-        ("focus_within", "Bool") => Some(Visual::Pseudo("focus-within")),
-        ("focus_visible_within", "Bool") => Some(Visual::Pseudo("focus-visible-within")),
+        ("focus" | "focused", "Bool") => Some(Visual::Pseudo("focused")),
+        ("focus_visible", "Bool") => Some(Visual::Pseudo("focus_visible")),
         (
             "animation_progress" | "transition_progress" | "hover_progress" | "focus_progress",
             "Number" | "Int",
@@ -161,39 +146,33 @@ fn signal(name: &str, ty: &str) -> Option<Visual> {
     }
 }
 
-fn visual_property(
-    analysis: &Analysis<'_>,
-    site: &SyntaxNode,
-    property: &str,
-) -> (bool, bool, bool) {
-    let owner = under(site, &[K::Node, K::SharedStyle]);
-    let descriptor = owner
-        .filter(|node| node.kind() == K::Node)
+fn visual_property(analysis: &Analysis<'_>, site: &SyntaxNode, property: &str) -> (bool, bool) {
+    let descriptor = under(site, &[K::Node])
         .and_then(|node| analysis.tag(&name(node)?, node.range().start as usize))
         .flatten()
         .and_then(|tag| match tag {
             ProjectedTag::Descriptor(tag) => Some(tag),
-            ProjectedTag::Template { .. } => None,
+            _ => None,
         });
-    if site.kind() == K::Actual && descriptor.is_none() {
-        return (false, false, false);
-    }
     let prop = descriptor
         .and_then(|tag| canonical_descriptor_property(tag, property))
         .or_else(|| {
-            general_descriptor_properties()
-                .iter()
-                .find(|prop| prop.key == canonical_property("", property))
+            (site.kind() == K::Property)
+                .then(|| {
+                    general_descriptor_properties()
+                        .iter()
+                        .find(|prop| prop.key == property)
+                })
+                .flatten()
         });
-    let Some(prop) = prop else {
-        return (false, false, false);
-    };
-    let paint = prop.effects.contains(&PropertyEffect::Paint);
-    (
-        paint || prop.key == "class",
-        paint && prop.effects.len() == 1,
-        descriptor.is_some(),
-    )
+    if let Some(prop) = prop {
+        let paint = prop.effects.contains(&PropertyEffect::Paint);
+        return (paint, paint && prop.effects.len() == 1);
+    }
+    // `bg` is the v1 paint property. The runtime descriptor may expose the
+    // decoded paint slot under its full name.
+    let paint = descriptor.is_some() && property == "bg";
+    (paint, paint)
 }
 
 fn local_paint_edit(
@@ -202,24 +181,14 @@ fn local_paint_edit(
     key: TextRange,
     reading: &SyntaxToken,
     visual: Visual,
-) -> Option<TextEdit> {
+) -> Option<Vec<TextEdit>> {
     let Visual::Pseudo(pseudo) = visual else {
         return None;
     };
-    let parent = site.parent()?;
-    if site.kind() != K::Property {
+    if site.kind() != K::Actual {
         return None;
     }
-    let fixed = match parent.kind() {
-        K::Node => true,
-        K::InlineStyle
-            if parent.parent().is_some_and(|node| node.kind() == K::Node)
-                && child(parent, K::Selector).is_none() =>
-        {
-            false
-        }
-        _ => return None,
-    };
+    let node = under(site, &[K::Node])?;
     let (_, value) = bindings::read_binding(site)?;
     if value.kind() != K::TernaryExpr {
         return None;
@@ -232,32 +201,43 @@ fn local_paint_edit(
     let active = parts.next()?;
     let rest = parts.next()?;
     if parts.next().is_some()
-        || [active.kind(), rest.kind()]
+        || [&active, &rest]
             .iter()
-            .any(|kind| !matches!(kind, K::LiteralExpr | K::Query))
+            .any(|node| !matches!(node.kind(), K::LiteralExpr | K::Query | K::DotEnum))
     {
         return None;
     }
-    let (_, end) = trimmed(&rest);
-    let range = TextRange::new(key.start, end.end);
-    if comments(site, range) {
+    let (_, expr) = trimmed(&value);
+    if comments(site, TextRange::new(key.start, expr.end)) {
         return None;
     }
-    let body = format!(
-        "{property}: {}; :{pseudo} {{ {property}: {} }}",
-        rest.text().trim(),
-        active.text().trim()
-    );
-    let replacement = if fixed {
-        format!("style {{ {body} }}")
+    let when = format!("when .{pseudo} {{ {property}: {} }}", active.text().trim());
+    let (at, addition) = if let Some(body) = child(node, K::NodeBody) {
+        if body.children().any(|node| node.kind() == K::WhenBlock) {
+            return None;
+        }
+        let open = tokens(&body).find(|token| token.kind() == K::LBrace)?;
+        (open.range().end, format!(" {when} "))
     } else {
-        body
+        let end = node
+            .children_with_tokens()
+            .filter(|item| !item.kind().is_trivia() && item.kind() != K::Semicolon)
+            .last()?
+            .range()
+            .end;
+        (end, format!(" {{ {when} }}"))
     };
-    Some(edit(range, replacement))
+    Some(vec![
+        edit(expr, rest.text().trim()),
+        edit(TextRange::new(at, at), addition),
+    ])
 }
 
 fn remove_extern(node: &SyntaxNode) -> Option<TextEdit> {
-    if child(node, K::DirectiveAttachment).is_some() {
+    if child(node, K::DeclSuffix).is_some()
+        || child(node, K::PackageVisibility).is_some()
+        || !node.leading_doc_comments().is_empty()
+    {
         return None;
     }
     let start = tokens(node)

@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.virtual_collections", "title": "Windowed option lists", "symbols": ["Combobox", "Autocomplete", "Select", "CommandPalette"], "viewport": [480, 420]}
+// fret-story {"schema": 1, "title": "Windowed option lists", "symbols": ["Combobox", "Autocomplete", "Select", "CommandPalette"], "viewport": [480, 420]}
 @fret(1)
 @story("app.virtual_collections")
 

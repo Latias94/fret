@@ -2,7 +2,7 @@ use fret_data::{
     asset::AssetUri,
     schema::{BindingMode, PortDescriptor, TagDescriptor},
 };
-use fret_syntax::ast::{AstNode, Case};
+use fret_syntax::ast::{self, AstNode};
 
 use super::*;
 use crate::{
@@ -28,13 +28,12 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
             let Some((operator, expression)) = read_binding(&site) else {
                 continue;
             };
-            let Some(state) = bare_value(&expression) else {
+            let Some(state) = writable_root(&expression) else {
                 continue;
             };
             if !analysis
                 .value(state.text(), state.range().start as usize)
                 .is_some_and(|symbol| symbol.kind == SymbolKind::State)
-                || has_pattern_shadow(&site, state.text())
             {
                 continue;
             }
@@ -51,23 +50,24 @@ pub(super) fn proposals(analysis: &Analysis<'_>, root: &SyntaxNode, out: &mut Ve
                     false
                 }
                 ProjectedTag::Template { index, symbol } => {
-                    let Some(template) = declaration(index, &index.symbols()[symbol], K::Template)
+                    let Some(template) = declaration(index, &index.symbols()[symbol], K::Component)
                     else {
                         continue;
                     };
-                    let Some(param) = template.children().find(|param| {
-                        param.kind() == K::Param
-                            && tokens(param)
-                                .nth(1)
-                                .is_some_and(|mode| mode.text() == "inout")
-                            && tokens(param)
-                                .filter(|token| token.kind() == K::Ident)
-                                .nth(2)
-                                .is_some_and(|token| token.text() == property)
-                    }) else {
+                    let Some(param) = ast::Component::cast(template.clone())
+                        .and_then(|component| component.parameters())
+                        .and_then(|parameters| {
+                            parameters.parameters().find(|param| {
+                                matches!(
+                                    param.mode(),
+                                    ast::ParamMode::Inout | ast::ParamMode::RequiredInout
+                                ) && name(param.syntax()).as_deref() == Some(&property)
+                            })
+                        })
+                    else {
                         continue;
                     };
-                    let required = tokens(&param).any(|token| token.kind() == K::Bang);
+                    let required = param.mode() == ast::ParamMode::RequiredInout;
                     if !required
                         && handlers(&node).next().is_some()
                         && has_template_request(
@@ -136,38 +136,39 @@ pub(super) fn declaration(index: &DocumentIndex, symbol: &Symbol, kind: K) -> Op
 pub(crate) fn read_only(node: &SyntaxNode) -> bool {
     bindings(node).any(|site| {
         binding_key(&site).is_some_and(|(key, _)| {
-            matches!(key.as_str(), "read-only" | "read_only" | "disabled")
+            matches!(key.as_str(), "readonly" | "read_only" | "disabled")
                 && read_binding(&site).is_some_and(|(_, value)| value.text().trim() == "true")
         })
     })
 }
 
 pub(crate) fn bindings(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
-    node.children().flat_map(|child| match child.kind() {
-        K::Actuals => child
-            .children()
-            .filter(|node| node.kind() == K::Actual)
-            .collect(),
-        K::Property => vec![child],
-        _ => Vec::new(),
-    })
+    node.children()
+        .filter(|child| child.kind() == K::Actuals)
+        .flat_map(|child| {
+            child
+                .children()
+                .filter(|node| node.kind() == K::Actual)
+                .collect::<Vec<_>>()
+        })
 }
 
 pub(crate) fn binding_key(site: &SyntaxNode) -> Option<(String, TextRange)> {
-    if site.kind() == K::Property {
-        let key = key(site)?;
-        let (text, range) = trimmed(&key);
-        Some((text.to_owned(), range))
-    } else {
-        let token = tokens(site).find(|token| token.kind() == K::Ident)?;
-        Some((token.text().to_owned(), token.range()))
-    }
+    let key = key(site)?;
+    let token = ast::token(&key, K::Ident)?;
+    Some((token.text().to_owned(), token.range()))
 }
 
 pub(crate) fn read_binding(site: &SyntaxNode) -> Option<(SyntaxToken, SyntaxNode)> {
-    let binding = child(site, K::Binding)?;
-    let token = tokens(&binding).next()?;
-    (token.kind() == K::Colon).then_some((token, binding.children().next()?))
+    let node = if site.kind() == K::Actual {
+        child(site, K::Binding)?
+    } else {
+        site.clone()
+    };
+    let token =
+        tokens(&node).find(|token| matches!(token.kind(), K::Colon | K::Bind | K::BindForward))?;
+    let expression = ast::child::<ast::Expr>(&node)?;
+    (token.kind() == K::Colon).then_some((token, expression.syntax().clone()))
 }
 
 pub(crate) fn bare_value(expression: &SyntaxNode) -> Option<SyntaxToken> {
@@ -180,22 +181,32 @@ pub(crate) fn bare_value(expression: &SyntaxNode) -> Option<SyntaxToken> {
     (token.kind() == K::Ident && parts.next().is_none()).then_some(token)
 }
 
+fn writable_root(expression: &SyntaxNode) -> Option<SyntaxToken> {
+    match expression.kind() {
+        K::PostfixField if ast::token(expression, K::QuestionDot).is_none() => {
+            writable_root(&expression.children().next()?)
+        }
+        K::PostfixIndex => writable_root(&expression.children().next()?),
+        _ => bare_value(expression),
+    }
+}
+
 pub(crate) fn has_pattern_shadow(node: &SyntaxNode, name: &str) -> bool {
     std::iter::successors(node.parent(), |parent| parent.parent()).any(|parent| {
-        match parent.kind() {
-            K::ForNode => tokens(parent)
-                .skip(1)
-                .take_while(|token| token.text() != "in")
-                .any(|token| token.kind() == K::Ident && token.text() == name),
-            K::NodeArm => child(parent, K::Pattern).is_some_and(|pattern| {
+        parent
+            .children()
+            .filter(|child| {
+                matches!(
+                    child.kind(),
+                    K::LetPattern | K::Pattern | K::BindField | K::FillArg | K::IfCond
+                )
+            })
+            .any(|pattern| {
                 pattern
                     .descendants()
-                    .filter_map(Case::cast)
-                    .filter_map(|case| case.payload_binder())
-                    .any(|token| token.text() == name)
-            }),
-            _ => false,
-        }
+                    .filter(|node| node.kind() == K::LocalBind)
+                    .any(|binder| tokens(&binder).any(|token| token.text() == name))
+            })
     })
 }
 
@@ -210,8 +221,15 @@ pub(crate) fn writable_port<'a>(
     tag.ports.iter().find(|port| port.property == property.key)
 }
 
-fn handlers(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
-    node.children().filter(|child| child.kind() == K::On)
+pub(crate) fn handlers(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+    node.children()
+        .filter(|child| child.kind() == K::NodeBody)
+        .flat_map(|child| {
+            child
+                .children()
+                .filter(|node| node.kind() == K::On)
+                .collect::<Vec<_>>()
+        })
 }
 
 fn event_name(handler: &SyntaxNode) -> Option<String> {
@@ -297,17 +315,17 @@ fn has_template_request(
         let Some(event) = event_name(&handler) else {
             return false;
         };
-        let payload_binder = tokens(&handler)
-            .skip_while(|token| token.kind() != K::LParen)
-            .nth(1)
-            .filter(|token| token.kind() == K::Ident);
+        let payload_binder = ast::On::cast(handler.clone())
+            .and_then(|on| on.binding_fields().next())
+            .and_then(|field| field.binder())
+            .and_then(|binder| binder.identifier());
         payload_binder.is_some_and(|binder| {
-            template.children().any(|declaration| {
-                declaration.kind() == K::Event
-                    && tokens(&declaration)
-                        .nth(1)
-                        .is_some_and(|name| name.text() == event)
-                    && child(&declaration, K::TypeExpr).is_some()
+            child(template, K::ComponentBody).is_some_and(|body| {
+                body.children().any(|declaration| {
+                    declaration.kind() == K::Event
+                        && name(&declaration).as_deref() == Some(&event)
+                        && child(&declaration, K::PayloadDecl).is_some()
+                })
             }) && handler
                 .descendants()
                 .filter(|op| op.kind() == K::SetOp)

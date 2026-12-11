@@ -13,6 +13,12 @@ editor can both use `check_blueprint` and `check_error` for compiler diagnostics
 `docs::symbol_docs` and `docs::minimal_skin` consume tag descriptors. `ProjectSchema`
 exposes project-wide declarations and manifests.
 
+`project::read_manifest` delegates package validation to `fret-compiler`. Tooling
+uses `toml` to read and remove the authoring-only `[controls]` table before passing
+the manifest to the compiler, whose schema rejects unknown keys. It also uses
+`toml` to rewrite dependency paths and select App entries in the virtual filesystem
+for embedded packages. Both projections preserve the authored manifest on disk.
+
 Diagnostics can include `related_spans` with `uri`, a byte `span`, and a `message`
 for each supporting location. An edit may include `applicability` with one of
 `machine_applicable`, `maybe_incorrect`, `has_placeholders`, or `unspecified`.

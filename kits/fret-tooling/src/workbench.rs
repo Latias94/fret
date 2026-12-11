@@ -3,7 +3,7 @@
 use fret_devtools::workbench::literals::{ByteRange, DurationUnit, LiteralSite, LiteralValue};
 use fret_syntax::{
     SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken,
-    ast::{AstNode, DirectiveField},
+    ast::{self, AstNode},
 };
 
 impl From<fret_devtools::workbench::literals::TextEdit> for crate::TextEdit {
@@ -50,26 +50,37 @@ fn editable_position(parent: &SyntaxNode) -> bool {
         K::Property
         | K::Binding
         | K::Actual
-        | K::TokenDefinition
-        | K::TokenExport
-        | K::TokenOverride
+        | K::TokenField
+        | K::ThemeField
         | K::TrackField
-        | K::Track
-        | K::Handoff
+        | K::TrackOffset
         | K::ConstDecl
         | K::Let
-        | K::State
-        | K::DirectiveField => true,
-        K::RecordField => parent.parent().is_some_and(|record| {
-            record.kind() == K::RecordExpr
-                && record
-                    .parent()
-                    .cloned()
-                    .and_then(DirectiveField::cast)
-                    .and_then(|field| field.name())
-                    .and_then(|name| significant_tokens(name.syntax()).next())
-                    .is_some_and(|token| token.text() == "params")
+        | K::PureAlias
+        | K::State => true,
+        K::Arg => parent.parent().is_some_and(|owner| match owner.kind() {
+            K::DirectivePayload | K::MotionCue => true,
+            K::DotEnum => {
+                owner.parent().is_some_and(|node| node.kind() == K::Handoff)
+                    && ast::DotEnum::cast(owner.clone())
+                        .and_then(|value| value.member())
+                        .is_some_and(|member| member.text() == "overlap")
+            }
+            _ => false,
         }),
+        K::RecordField => {
+            parent
+                .parent()
+                .filter(|record| record.kind() == K::RecordExpr)
+                .and_then(|record| record.parent())
+                .and_then(|argument| {
+                    let directive = argument.parent()?.parent()?.clone();
+                    let key = ast::Arg::cast(argument.clone())?.key()?.identifier()?;
+                    (key.text() == "params").then_some(ast::DirectiveAttachment::cast(directive)?)
+                })
+                .and_then(|directive| directive.builtin())
+                == Some(fret_syntax::BuiltinDirective::Material)
+        }
         _ => false,
     }
 }
@@ -148,39 +159,32 @@ fn numeric_literal(node: &SyntaxNode) -> Option<(f64, &'static str)> {
 }
 
 fn expression_value(node: &SyntaxNode) -> Option<LiteralValue> {
-    if node.kind() == K::CallExpr {
-        let mut args = node.children();
-        let name = args.next()?;
-        if name.text().trim() != "oklch" {
+    if let Some(call) = ast::CallExpr::cast(node.clone()) {
+        let name = call.name()?;
+        let mut segments = name.segments();
+        if segments.next()?.text() != "oklch" || segments.next().is_some() {
             return None;
         }
-        let (lightness, "") = numeric_literal(&args.next()?)? else {
+        let mut args = call.arguments();
+        let mut numeric_arg = || numeric_literal(args.next()?.value()?.syntax());
+        let (lightness, "") = numeric_arg()? else {
             return None;
         };
-        let (chroma, "") = numeric_literal(&args.next()?)? else {
+        let (chroma, "") = numeric_arg()? else {
             return None;
         };
-        let (hue, unit) = numeric_literal(&args.next()?)?;
+        let (hue, unit) = numeric_arg()?;
         let hue_degrees = match unit {
             "" | "deg" => hue,
             "rad" => hue.to_degrees(),
             "turn" => hue * 360.0,
             _ => return None,
         };
-        let alpha = match args.next() {
-            Some(arg) => {
-                let (alpha, "") = numeric_literal(&arg)? else {
-                    return None;
-                };
-                Some(alpha)
-            }
-            None => None,
-        };
         return args.next().is_none().then_some(LiteralValue::Oklch {
             lightness,
             chroma,
             hue_degrees,
-            alpha,
+            alpha: None,
         });
     }
     let (amount, unit) = numeric_literal(node)?;

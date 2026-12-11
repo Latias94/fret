@@ -22,97 +22,67 @@ fn beginner_fixes_replace_only_the_authored_site() {
     let path = directory.path().join("main.fret");
     fs::write(
         directory.path().join("panel.fret"),
-        "@fret(1)\nexport template Panel { box }\n",
+        "@fret(1)\nexport component Panel() { row() }\n",
     )
     .unwrap();
     for (code, body, before, after) in [
         (
             "descriptor.unknown-property",
-            "template Main { box { widht /* keep */: 48px } }",
-            "widht",
-            "width",
-        ),
-        (
-            "descriptor.unknown-property",
-            "style (box) { opcaity /* keep */: 0.5 }\ntemplate Main { box }",
+            "export component Main() { row(opcaity /* keep */: 0.5) }",
             "opcaity",
             "opacity",
         ),
         (
-            "E012_INVALID_ENUM",
-            r#"template Main { box { align-items: /* keep */ "cetner" } }"#,
-            r#""cetner""#,
-            r#""center""#,
-        ),
-        (
-            "authoring.unquoted-enum",
-            "template Main { box { align-items: /* keep */ center } }",
-            "*/ center",
-            "*/ \"center\"",
-        ),
-        (
             "authoring.unknown-enum-case",
-            "enum Tone { Quiet, Strong }\ntemplate Chip { param tone: Tone; box }\ntemplate Main { Chip(tone: /* keep */ Qiuet) }",
+            "enum Tone { Quiet, Strong }\ncomponent Chip(tone: Tone) { row() }\nexport component Main() { Chip(tone: /* keep */ .Qiuet) }",
             "Qiuet",
             "Quiet",
         ),
         (
             "authoring.unknown-enum-case",
-            "enum Tone { Quiet, Strong }\ntemplate Chip { param tone: Tone; box }\ntemplate Main { Chip(tone: Tone::Qiuet) }",
+            "enum Tone { Quiet, Strong }\ncomponent Chip(tone: Tone) { row() }\nexport component Main() { Chip(tone: Tone::Qiuet) }",
             "::Qiuet",
             "::Quiet",
         ),
         (
             "authoring.unknown-enum-case",
-            "enum Tone { Quiet, Strong }\ntemplate Chip { param tone: Tone; box }\ntemplate Main { Chip(tone: \"Qiuet\") }",
-            "\"Qiuet\"",
-            "\"Quiet\"",
-        ),
-        (
-            "authoring.unknown-enum-case",
-            "enum Tone { Quiet, Strong }\ntemplate Chip { param tone: Tone = /* keep */ Qiuet; box }\ntemplate Main { Chip }",
+            "enum Tone { Quiet, Strong }\ncomponent Chip(tone: Tone = /* keep */ .Qiuet) { row() }\nexport component Main() { Chip() }",
             "Qiuet",
             "Quiet",
         ),
         (
             "syntax.unexpected-token",
-            "template Main { text('你好') /* keep */ }",
+            "export component Main() { text('你好') /* keep */ }",
             "'你好'",
             "\"你好\"",
         ),
         (
             "syntax.unterminated-string",
-            "template Main {\n    text { label: \"Hello\n    }\n}",
+            "export component Main() {\n    text(\"Hello\n    )\n}",
             "\"Hello",
             "\"Hello\"",
         ),
         (
             "syntax.unexpected-token",
-            "import /* keep */ panel.fret\ntemplate Main { Panel }",
-            "panel.fret",
-            "\"panel.fret\"",
+            "import /* keep */ ./panel.fret\nexport component Main() { Panel() }",
+            "./panel.fret",
+            "\"./panel.fret\"",
         ),
         (
             "syntax.unexpected-token",
-            "extern readonly caption: String = /* keep */ ui.caption\ntemplate Main { text(caption) }",
+            "extern readonly caption: String = /* keep */ ui.caption\nexport component Main() { text(caption) }",
             "ui.caption",
             "\"ui.caption\"",
         ),
         (
-            "W121_UNDECLARED_EXTERN",
-            "import \"panel.fret\"\nextern readonly caption: String\ntemplate Main { col { Panel; text(captoin) } }",
-            "captoin",
-            "caption",
-        ),
-        (
             "authoring.missing-inout-forwarding",
-            "template Inner { param inout! active: Bool; toggle { value <=>? active; box @part(trigger) } }\nexport template Main { param inout! enabled: Bool; Inner(active: /* keep */ enabled) }",
+            "component Inner(inout active: Bool = false) { text(f\"{active}\") }\nexport component Main(inout! enabled: Bool) { Inner(active: /* keep */ enabled) }",
             "active: /* keep */ enabled",
             "active <=>? /* keep */ enabled",
         ),
         (
             "authoring.missing-inout-forwarding",
-            "template Inner { param inout! active: Bool; toggle { value <=>? active; box @part(trigger) } }\ntemplate Main { state enabled: Bool = false; Inner(active:enabled) }",
+            "component Inner(inout! active: Bool) { text(f\"{active}\") }\nexport component Main() { state enabled: Bool = false; Inner(active:enabled) }",
             "active:enabled",
             "active <=> enabled",
         ),
@@ -144,48 +114,23 @@ fn ambiguous_beginner_mistakes_have_help_without_automatic_edits() {
     let path = directory.path().join("main.fret");
     for (code, body, help) in [
         (
-            "authoring.invalid-clip-polygon",
-            "template Main { box { clip-path: polygon([0%, 0%], [100%, 0%], [50%, 35%], [100%, 100%], [0%, 100%]) } }",
-            "convex",
-        ),
-        (
-            "authoring.invalid-clip-polygon",
-            r#"template Main { box { clip-path: "polygon(0% 0%, 100% 0%, 50% 35%, 100% 100%, 0% 100%)" } }"#,
-            "convex",
-        ),
-        (
-            "W121_UNDECLARED_EXTERN",
-            "template Main { text(caption) }",
-            "extern readonly caption",
-        ),
-        (
-            "W121_UNDECLARED_EXTERN",
-            "template Main { toggle { value <=> enabled; box @part(trigger) } }",
-            "extern enabled",
-        ),
-        (
-            "W121_UNDECLARED_EXTERN",
-            "template Main { text(\"Hello \" + profile.title) }",
-            "extern readonly name: Type = \"profile.title\"",
-        ),
-        (
             "authoring.missing-inout-forwarding",
-            "export template Main { param inout enabled: Bool; toggle { value: enabled; box @part(trigger) } }",
+            "component Inner(inout active: Bool = false) { row() }\nexport component Main(inout enabled: Bool = false) { Inner(active: enabled) }",
             "<=>?",
         ),
         (
             "descriptor.unknown-property",
-            "template Main { box { widht: 32px; width: 48px } }",
+            "export component Main() { row(opaciy: 0.5, opacity: 0.6) }",
             "fret docs",
         ),
         (
             "descriptor.unknown-property",
-            "template Main { box { widht: 32px; wdith: 48px } }",
+            "export component Main() { row(opaciy: 0.5, opcaity: 0.6) }",
             "fret docs",
         ),
         (
             "authoring.unknown-enum-case",
-            "enum Tone { On, In }\ntemplate Chip { param tone: Tone; box }\ntemplate Main { Chip(tone: An) }",
+            "enum Tone { On, In }\ncomponent Chip(tone: Tone) { row() }\nexport component Main() { Chip(tone: .An) }",
             "Tone",
         ),
     ] {
@@ -218,34 +163,31 @@ fn ambiguous_beginner_mistakes_have_help_without_automatic_edits() {
 }
 
 #[test]
-fn valid_paths_clips_and_controlled_reads_keep_their_authored_meaning() {
+fn valid_paths_skins_and_controlled_reads_keep_their_authored_meaning() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("main.fret");
     for body in [
         r#"
 extern readonly caption: String = "ui.caption"
-extern readonly alignment: String = "start"
 state local: String = "one"
 computed derived: String = local
-template Main {
+export component Main() {
     col {
         text(caption)
-        text(ui.caption)
         text(local)
         text(derived)
-        box { align-items: start }
+        row(align_x: .start)
     }
 }"#,
         r#"
-fn polygon(x: Int) -> String = x > 0 ? "none" : "none"
-template Main { box { clip-path: polygon(1) } }"#,
+skin Quiet { opacity: 0.5 }
+export component Main() { row(skin: Quiet()) }"#,
         r#"
-extern readonly inset: Length
-template Main { box { clip-path: polygon([inset, 0%], [100%, 0%], [0%, 100%]) } }"#,
-        r#"
-export template Main {
-    param inout enabled: Bool
-    toggle { value: enabled; disabled: true; box @part(trigger) }
+component ReadOnly(active: Bool) {
+    text(f"{active}")
+}
+export component Main(inout enabled: Bool = false) {
+    ReadOnly(active: enabled)
 }"#,
     ] {
         let original = format!("@fret(1)\n{body}\n");

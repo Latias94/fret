@@ -19,16 +19,14 @@ fn under_budget(text: &str, json: &str) {
 }
 
 #[test]
-fn pack_contains_descriptor_and_authored_template_contracts() {
+fn pack_contains_descriptor_and_authored_component_contracts() {
     let authored = parse_blueprint(
         r#"@fret(1)
-@tokens { export brand.surface: Color = #224488 }
-export template Panel {
-    param inout ratio: Number = 0.5
+tokens Brand as brand { surface: Color = #224488 }
+export component Panel(inout ratio: Number = 0.5, ...root: Props<Layout>) {
     event change(Number)
-    forward root: Props<Layout>
-    col ...root {
-        text("Panel") export @part(caption)
+    col(...root) {
+        text("Panel") as export part caption: Skin<Paint, Typography>
         slot detail { text("Default") }
     }
 }
@@ -47,17 +45,17 @@ export template Panel {
     assert_eq!(wire["unresolved_targets"], 0);
     for term in [
         "@fret(1)",
-        "$(space.md)",
+        "$AppTokens.space.md",
         "brand.surface",
-        "Panel [template]",
-        "param inout ratio: Number default",
+        "Panel [component]",
+        "inout ratio: Number (default)",
         "event change(Number)",
         "slot detail",
-        "::part(caption)",
+        "as export part caption",
         "timeline::Scrubber [descriptor v3]",
-        "port visible <=> Bool on visibility_change default via default-visible using change",
+        "port visible <=> Bool on visibility_change default via default_visible using .change",
         "event visibility_change(Bool)",
-        "@part(track) 1..1",
+        "as part track 1..1",
         "out scrubbing: Bool",
     ] {
         assert!(text.contains(term), "missing {term}\n{text}");
@@ -74,7 +72,7 @@ export template Panel {
         "font.ui",
     ] {
         assert!(SEMANTIC_TOKENS.contains(&sample));
-        assert!(tokens.contains(&Value::from(sample)));
+        assert!(tokens.contains(&Value::from(format!("AppTokens.{sample}"))));
     }
     under_budget(&text, &json);
 }
@@ -90,12 +88,12 @@ fn worst_case_payload_is_valid_bounded_and_order_independent() {
         .clone();
     extension.key = format!("Scrubber{oversized}");
     catalog.register(extension).unwrap();
-    let mut authored = String::from("@fret(1)\n@tokens {\n");
+    let mut authored = String::from("@fret(1)\ntokens Tokens as palette {\n    token {\n");
     for index in 0..400 {
-        authored.push_str(&format!("token.family-{index}: #fff\n"));
+        authored.push_str(&format!("        family_{index}: Color = #fff\n"));
     }
     authored.push_str(&format!(
-        "{oversized}.skin: #fff\n}}\ntemplate Main {{ box }}\n"
+        "        {oversized}: Color = #fff\n    }}\n}}\nexport component Main() {{ frame }}\n"
     ));
     let authored = parse_blueprint(&authored).unwrap();
     let ids: Vec<_> = catalog
@@ -103,13 +101,13 @@ fn worst_case_payload_is_valid_bounded_and_order_independent() {
         .map(|tag| format!("{}::{}", tag.package, tag.key))
         .collect();
     let unknown = format!("{}\"\\\u{2603}", "unknown_".repeat(300));
-    let explicit_token = format!("{oversized}.skin");
+    let explicit_token = format!("palette.token.{oversized}");
     let mut targets: Vec<_> = ids.iter().map(String::as_str).collect();
     targets.extend([
-        "box",
-        "box",
-        "token.family-399",
-        "$(token.family-399)",
+        "row",
+        "row",
+        "palette.token.family_399",
+        "$palette.token.family_399",
         &unknown,
         &explicit_token,
     ]);
@@ -127,7 +125,7 @@ fn worst_case_payload_is_valid_bounded_and_order_independent() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|token| **token == "token.family-399")
+            .filter(|token| **token == "palette.token.family_399")
             .count(),
         1
     );
@@ -158,11 +156,12 @@ fn unique_names_do_not_depend_on_catalog_precedence() {
     assert_eq!(wire["targets"].as_array().unwrap().len(), 1);
     let defaults = context_pack(&catalog, &[], &[]);
     let text = defaults.to_text();
-    for tag in ["box", "row", "col", "grid", "spacer", "text"] {
+    for tag in ["row", "col", "grid", "spacer", "text"] {
         assert!(
             text.contains(&format!("fret-data::{tag} [descriptor")),
             "{text}"
         );
     }
+    assert!(text.contains("row, col, flow, grid, stack or frame"));
     under_budget(&text, &defaults.to_json().unwrap());
 }

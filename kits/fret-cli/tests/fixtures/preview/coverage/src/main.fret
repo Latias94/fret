@@ -1,0 +1,16 @@
+@fret(1)
+
+component Table() wraps headless::DataTable {
+    col(w: 80px, h: 20px, row_height: 20px) {}
+}
+
+export component Coverage() {
+    col(w: 128px, h: 100px) {
+        render_slot(id: 8, key: "arena", w: 80px, h: 12px)
+        frame(w: 80px, h: 12px, bg: #5588dd) @material("glass")
+        frame(w: 80px, h: 12px, rotate: 5deg, bg: #5588dd)
+        image("assets/poster.svg", key: "poster", w: 80px, h: 12px, a11y: .decorative)
+        host_slot &extension(key: "extension", w: 80px, h: 12px)
+        Table()
+    }
+}

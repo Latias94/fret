@@ -1,0 +1,10 @@
+@fret(1)
+
+export(package) extern readonly message: String = "host.message"
+
+export component Hud() {
+    col {
+        text(message)
+        slot footer
+    }
+}

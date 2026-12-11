@@ -33,14 +33,14 @@ fn check_reports_damaged_sibling_and_transitive_imports_once() {
     let root = temp.path();
     fs::create_dir(root.join("nested")).unwrap();
     let first = "@fret(9)\n";
-    let second = "@fret(1)\nstyle (::part (option)) { opacity: 0.5 }\n";
+    let second = "@fret(1)\nexport component Child() { row(bg: #bogus) }\n";
     for (path, source) in [
         (
             "entry.fret",
-            "@fret(1)\nimport \"first.fret\" as first\nimport \"nested/bridge.fret\" as bridge\nimport \"first.fret\" as again\n",
+            "@fret(1)\nimport \"./first.fret\" as first\nimport \"./nested/bridge.fret\" as bridge\nimport \"./first.fret\" as again\n",
         ),
         ("first.fret", first),
-        ("nested/bridge.fret", "@fret(1)\nimport \"second.fret\"\n"),
+        ("nested/bridge.fret", "@fret(1)\nimport \"./second.fret\"\n"),
         ("nested/second.fret", second),
     ] {
         fs::write(root.join(path), source).unwrap();
@@ -56,7 +56,12 @@ fn check_reports_damaged_sibling_and_transitive_imports_once() {
             first,
             "9",
         ),
-        ("nested/second.fret", "syntax.invalid-selector", second, "("),
+        (
+            "nested/second.fret",
+            "syntax.invalid-color",
+            second,
+            "#bogus",
+        ),
     ]) {
         assert_eq!(item["uri"], uri);
         assert_eq!(item["code"], code);
@@ -75,13 +80,12 @@ fn check_preserves_loader_errors_after_a_damaged_import() {
     fs::write(root.join("damaged.fret"), "@fret(9)\n").unwrap();
     fs::write(root.join("invalid-utf8.fret"), [0xff]).unwrap();
     for (import, message) in [
-        ("missing.fret", "asset `missing.fret` not found"),
-        ("invalid-utf8.fret", "invalid utf-8 sequence"),
-        ("entry.fret", "import cycle"),
+        ("missing.fret", "source module `missing.fret` is missing"),
+        ("invalid-utf8.fret", "source contains invalid UTF-8"),
     ] {
         fs::write(
             root.join("entry.fret"),
-            format!("@fret(1)\nimport \"damaged.fret\"\nimport \"{import}\"\n"),
+            format!("@fret(1)\nimport \"./damaged.fret\"\nimport \"./{import}\"\n"),
         )
         .unwrap();
         let output = fret(root, &["check", "entry.fret", "--format=json"]);
@@ -100,54 +104,23 @@ fn check_preserves_loader_errors_after_a_damaged_import() {
 }
 
 #[test]
-fn check_keeps_loader_graph_limits_during_syntax_recovery() {
-    for (limit, count) in [("depth", 32), ("file", 256), ("projection", 512)] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        fs::write(root.join("damaged.fret"), "@fret(9)\n").unwrap();
-        let mut entry = "@fret(1)\nimport \"damaged.fret\"\n".to_owned();
-        match limit {
-            "depth" => {
-                entry.push_str("import \"node0.fret\"\n");
-                for i in 0..count {
-                    fs::write(
-                        root.join(format!("node{i}.fret")),
-                        format!("@fret(1)\nimport \"node{}.fret\"\n", i + 1),
-                    )
-                    .unwrap();
-                }
-            }
-            "file" => {
-                for i in 0..count {
-                    fs::write(root.join(format!("node{i}.fret")), "@fret(1)\n").unwrap();
-                    entry.push_str(&format!("import \"node{i}.fret\"\n"));
-                }
-            }
-            "projection" => {
-                for i in 0..count {
-                    entry.push_str(&format!("import \"damaged.fret\" as alias{i}\n"));
-                }
-            }
-            _ => unreachable!(),
-        }
-        fs::write(root.join("entry.fret"), entry).unwrap();
-        let output = fret(root, &["check", "entry.fret", "--format=json"]);
-        assert!(!output.status.success());
-        let items = diagnostics(&output);
-        assert_eq!(items.len(), 2, "{items:?}");
-        assert!(
-            items
-                .iter()
-                .any(|item| item["code"] == "syntax.unsupported-grammar-revision")
-        );
-        assert!(
-            items.iter().any(|item| item["message"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("import {limit}"))),
-            "{items:?}"
-        );
+fn check_keeps_the_source_file_limit_during_syntax_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("damaged.fret"), "@fret(9)\n").unwrap();
+    let mut entry = "@fret(1)\nimport \"./damaged.fret\"\n".to_owned();
+    for index in 0..256 {
+        let file = format!("node_{index}.fret");
+        fs::write(root.join(&file), "@fret(1)\n").unwrap();
+        entry.push_str(&format!("import \"./{file}\"\n"));
     }
+    fs::write(root.join("entry.fret"), entry).unwrap();
+    let output = fret(root, &["check", "entry.fret", "--format=json"]);
+    assert!(!output.status.success());
+    let items = diagnostics(&output);
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["code"], "syntax.unsupported-grammar-revision");
+    assert_eq!(items[1]["message"], "source file limit exceeded");
 }
 
 fn minimal_skin(docs: &str) -> Option<&str> {
@@ -159,7 +132,7 @@ fn minimal_skin(docs: &str) -> Option<&str> {
 fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    let original = "@fret(1)\ntemplate Entry { toggle { value: true; /* 🦊 */ text @part(trigge) { value: \"Relay\"; } } }\n";
+    let original = "@fret(1)\nexport component Entry() wraps headless::Toggle { row() { /* 🦊 */ row() as part trigge {} } }\n";
     fs::write(&path, original).unwrap();
     let output = fret(temp.path(), &["check", "entry.fret", "--format=json"]);
     assert!(!output.status.success());
@@ -192,7 +165,7 @@ fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
     assert!(diagnostics(&output).is_empty());
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        original.replace("@part(trigge)", "@part(trigger)")
+        original.replace("as part trigge", "as part trigger")
     );
 }
 
@@ -200,7 +173,7 @@ fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
 fn fix_leaves_the_original_source_when_the_candidate_does_not_compile() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    let original = "@fret(1)\ntemplate Entry { toggle { value: true; text @part(trigge) { value: \"Relay\"; } } box { bogus: true; } }\n";
+    let original = "@fret(1)\nexport component Entry() wraps headless::Toggle { row(bogus: true) { row() as part trigge {} } }\n";
     fs::write(&path, original).unwrap();
 
     let output = fret(
@@ -229,34 +202,24 @@ fn syntax_errors_and_property_hints_do_not_rewrite_source() {
     let path = temp.path().join("entry.fret");
     for (text, code, hints) in [
         (
-            "@fret(1)\nstyle (.box > text) { width: 1px; }\n",
-            "syntax.unexpected-token",
+            "@fret(1)\nexport component Entry() { row(bg: #oops) }\n",
+            "syntax.invalid-color",
             &[][..],
         ),
         (
-            "@fret(1)\n\ntemplate Entry {\n    box {\n        pointer-events: \"none\"\n    }\n}\n",
-            "E021_UNKNOWN_PROP",
-            &["pointer-filter"],
+            "@fret(1)\nexport component Entry() { row(w: 32) }\n",
+            "E205",
+            &["expression type"],
         ),
         (
-            "@fret(1)\n\ntemplate Entry {\n    box {\n        overflow: \"hidden\"\n    }\n}\n",
-            "E021_UNKNOWN_PROP",
-            &["clip-children"],
-        ),
-        (
-            "@fret(1)\n\ntemplate Entry {\n    box {\n        align-items: \"bottom-left\"\n    }\n}\n",
-            "E012_INVALID_ENUM",
-            &["end", "baseline"],
-        ),
-        (
-            "@fret(1)\ntemplate Entry { box { width: 16p; } }\n",
+            "@fret(1)\nexport component Entry() { row(w: 16p) }\n",
             "syntax.invalid-number-suffix",
             &[],
         ),
         (
-            "@fret(1)\n\ntemplate Entry {\n    text {\n        font-siz: \"not a length\"\n    }\n}\n",
-            "E021_UNKNOWN_PROP",
-            &["did you mean `font-size`?"],
+            "@fret(1)\nexport component Entry() { text(\"Sample\", font_siz: \"not a length\") }\n",
+            "descriptor.unknown-property",
+            &["font_size"],
         ),
     ] {
         fs::write(&path, text).unwrap();
@@ -280,7 +243,7 @@ fn syntax_errors_and_property_hints_do_not_rewrite_source() {
 }
 
 #[test]
-fn check_and_fmt_report_the_same_unsupported_revision_code() {
+fn check_rejects_a_future_revision_and_fmt_preserves_it() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     let source = "@fret(999999999999999999999999)\nfuture [item { here }]\n";
@@ -293,149 +256,125 @@ fn check_and_fmt_report_the_same_unsupported_revision_code() {
     assert!(items.iter().any(|item| item["code"] == code), "{items:?}");
 
     let formatted = fret(temp.path(), &["fmt", "entry.fret"]);
-    assert!(!formatted.status.success());
-    assert!(String::from_utf8_lossy(&formatted.stderr).contains(code));
+    assert_success(&formatted);
     assert_eq!(fs::read_to_string(path).unwrap(), source);
 }
 
 #[test]
-fn skin_lints_use_the_controller_contract_and_keep_working_drag_editors() {
+fn typed_skins_use_the_controller_part_and_key_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     fs::write(
         &path,
         r#"@fret(1)
-style (.option:focus-visible:not(:disabled)) { opacity: 0.6; }
-style (.number:indeterminate) { opacity: 0.5; }
-template Entry {
-    box {
-        select {
-            button @part(trigger) { label: "Choose"; }
-            box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
+skin OptionPaint {
+    when .active && !.disabled { opacity: 0.6 }
+}
+export component Entry() wraps headless::Select {
+    col {
+        row() as part trigger { text("Choose") }
+        col() as part content {
+            text("One", item_key: "one", skin: OptionPaint) as part option
         }
-        tabs { on close(request) => emit close_tab(request.key); button @part(tab) { item-key: "one"; label: "One"; } }
-        drag_number { box @part(input); }
-        drag_number { text @part(input) { class: "number"; } }
-        drag_number { text &plain_text @part(input); }
     }
 }
-action close_tab(Value) = "close-tab"
 "#,
     )
     .unwrap();
-    let output = fret(
-        temp.path(),
-        &["check", "entry.fret", "--deny-warnings", "--format=json"],
-    );
+    let args = ["check", "entry.fret", "--deny-warnings", "--format=json"];
+    assert_success(&fret(temp.path(), &args));
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace("as part option", "as part optio")).unwrap();
+    let output = fret(temp.path(), &args);
     assert!(!output.status.success());
     let items = diagnostics(&output);
-    let codes: Vec<_> = items
-        .iter()
-        .map(|item| item["code"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        codes,
-        [
-            "W101_UNSTYLED_CONTROL_STATE",
-            "W103_CONTROL_PART_AFFORDANCE",
-        ]
-    );
-    assert_eq!(
-        items[0]["fix"],
-        "use `.option[data-active=\"true\"]:not(:disabled)`"
-    );
-    assert!(items[1]["fix"].as_str().unwrap().contains("placeholder"));
     assert!(
-        items
+        items.iter().any(|item| {
+            item["code"] == "descriptor.unknown-part" && item["edits"][0]["replacement"] == "option"
+        }),
+        "{items:?}"
+    );
+    fs::write(&path, source.replace("item_key: \"one\", ", "")).unwrap();
+    let output = fret(temp.path(), &args);
+    assert!(!output.status.success());
+    assert!(
+        diagnostics(&output)
             .iter()
-            .all(|item| item["edits"].as_array().unwrap().is_empty())
+            .any(|item| { item["message"].as_str().unwrap().contains("item_key") }),
+        "{output:?}"
     );
 }
 
 #[test]
-fn select_focus_lint_checks_styles_visible_to_the_option() {
+fn select_option_skin_is_resolved_in_the_declaring_module() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("entry.fret"),
         r#"@fret(1)
-import "skin.fret"
-style (.option:focus-visible) { opacity: 0.3; }
-style (.option[data-active="true"]) { opacity: 0.5; }
-template Entry { Skin(); }
+import "./skin.fret"
+skin OptionPaint { when .focus_visible { opacity: 0.3 } }
+export component Entry() { SelectSkin() }
 "#,
     )
     .unwrap();
     let skin = temp.path().join("skin.fret");
     let source = r#"@fret(1)
-import "style.fret"
-style (.option:not(:focus-visible)) { opacity: 0.2; }
-export template Skin {
-    select {
-        button @part(trigger) { label: "Choose"; }
-        box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
+export component SelectSkin() wraps headless::Select {
+    col {
+        row() as part trigger { text("Choose") }
+        col() as part content {
+            text("One", item_key: "one", skin: OptionPaint) as part option
+        }
     }
 }
 "#;
     let rules = temp.path().join("style.fret");
-    fs::write(&rules, "@fret(1)\n// shared rules\n").unwrap();
     fs::write(&skin, source).unwrap();
     let check = || fret(temp.path(), &["check", "entry.fret", "--format=json"]);
-    let focus_warnings = |output: &Output| {
-        diagnostics(output)
-            .into_iter()
-            .filter(|item| item["code"] == "W101_UNSTYLED_CONTROL_STATE")
-            .collect::<Vec<_>>()
-    };
     let output = check();
-    assert_success(&output);
+    assert!(!output.status.success());
+    let items = diagnostics(&output);
     assert!(
-        focus_warnings(&output).is_empty(),
-        "{:?}",
-        diagnostics(&output)
+        items.iter().any(|item| {
+            item["uri"] == "skin.fret"
+                && item["severity"] == "error"
+                && item["message"].as_str().unwrap().contains("OptionPaint")
+        }),
+        "{items:?}"
     );
-
     fs::write(
         &rules,
-        "@fret(1)\nexport style (.option:focus-visible) { opacity: 0.5; }\n",
+        "@fret(1)\nexport skin OptionPaint { when .active && !.disabled { opacity: 0.5 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        &skin,
+        source.replacen(
+            "@fret(1)\n",
+            "@fret(1)\nimport { OptionPaint } from \"./style.fret\"\n",
+            1,
+        ),
     )
     .unwrap();
     let output = check();
     assert_success(&output);
-    let items = focus_warnings(&output);
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["uri"], "style.fret");
-
-    let active = r#"style (.option[data-active="true"]) { opacity: 0.5; }"#;
-    fs::write(&skin, format!("{source}\n{active}\n")).unwrap();
-    let output = check();
-    assert_success(&output);
-    assert!(
-        focus_warnings(&output).is_empty(),
-        "{:?}",
-        diagnostics(&output)
-    );
+    assert!(diagnostics(&output).is_empty());
 }
 
 #[test]
-fn tree_row_rename_reports_a_write_bound_editor() {
+fn tree_row_rename_rejects_writes_through_a_read_only_extern() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     let source = r#"@fret(1)
 
-extern caption: String = "caption"
-template Row {
-    box @part(item) {
-        text_input @part(input) {
-            value <=> caption
-        }
-    }
+extern readonly caption: String = "caption"
+component Row() {
+    text_input(value <=> caption, a11y_label: "Object name") as export part input
 }
-template Entry {
-    tree_view {
-        row-template: "Row"
-        scroll_view {
-            scroll-axis: "vertical"
-            host_slot &rows @part(content) { key: "rows" }
+export component Entry() wraps headless::TreeView {
+    col(row_template: "Row") {
+        scroll_view(axis: .y, h: 120px) {
+            host_slot &rows(key: "rows") as part content
         }
     }
 }
@@ -448,11 +387,14 @@ template Entry {
         )
     };
     let output = check();
-    assert_success(&output);
+    assert!(!output.status.success());
     let items = diagnostics(&output);
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["code"], "W103_CONTROL_PART_AFFORDANCE");
-    assert!(items[0]["fix"].as_str().unwrap().contains("bind:value"));
+    assert!(
+        items.iter().any(|item| {
+            item["severity"] == "error" && item["message"].as_str().unwrap().contains("caption")
+        }),
+        "{items:?}"
+    );
 
     fs::write(path, source.replace("value <=> caption", "value: caption")).unwrap();
     let output = check();
@@ -468,7 +410,8 @@ template Entry {
 fn docs_and_fmt_use_the_compiler_contract() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    fs::write(&path, "// authored\n@fret(1)\nextern readonly name: String\ntemplate Entry { text { value: name; } /* keep */ }\n").unwrap();
+    let original = "// authored\n@fret(1)\nextern readonly name: String\nexport component Entry() { text(name) /* keep */ }\n";
+    fs::write(&path, original).unwrap();
     assert!(
         !fret(temp.path(), &["fmt", "entry.fret", "--check"])
             .status
@@ -476,6 +419,7 @@ fn docs_and_fmt_use_the_compiler_contract() {
     );
     assert_success(&fret(temp.path(), &["fmt", "entry.fret"]));
     let formatted = fs::read_to_string(&path).unwrap();
+    assert_eq!(formatted, fret_tooling::format_source(original).unwrap());
     assert!(formatted.contains("// authored") && formatted.contains("/* keep */"));
     assert_success(&fret(temp.path(), &["fmt", "entry.fret", "--check"]));
     let docs = fret(temp.path(), &["docs", "name", "--entry", "entry.fret"]);
@@ -505,7 +449,7 @@ fn docs_show_examples_from_the_original_story_helper() {
             "_craft_page.fret",
             "CraftPage",
             "Drawer &bottom_drawer(",
-            include_str!("../../../../registries/stories/app/_craft_page.fret"),
+            include_str!("../../../../registries/stories/src/app/_craft_page.fret"),
         ),
         (
             "DataGrid",
@@ -513,16 +457,16 @@ fn docs_show_examples_from_the_original_story_helper() {
             "_collections_page.fret",
             "CollectionsPage",
             "DataGrid &preview_grid(",
-            include_str!("../../../../registries/stories/app/_collections_page.fret"),
+            include_str!("../../../../registries/stories/src/app/_collections_page.fret"),
         ),
     ] {
         let output = fret(temp.path(), &["docs", symbol]);
         assert_success(&output);
         let docs = std::str::from_utf8(&output.stdout).unwrap();
-        let heading = format!("{title} (@fret-ui/stories/app/{file})\n\n```fret\n");
+        let heading = format!("{title} (@fret_ui/stories/src/app/{file})\n\n```fret\n");
         let (_, example) = docs.split_once(&heading).expect(docs);
         let (snippet, _) = example.split_once("\n```").unwrap();
-        assert!(snippet.starts_with(&format!("export template {template} {{")));
+        assert!(snippet.starts_with(&format!("export component {template}(")));
         assert!(snippet.contains(usage), "{snippet}");
         assert!(source.contains(snippet), "{snippet}");
     }
@@ -535,11 +479,11 @@ fn docs_and_check_index_module_exports_visible_through_an_import_alias() {
     for (path, source) in [
         (
             "entry.fret",
-            "@fret(1)\nimport \"barrel.fret\" as ui\ntemplate Main { box }\n",
+            "@fret(1)\nimport \"./barrel.fret\" as ui\nexport component Main() { row() }\n",
         ),
         (
             "barrel.fret",
-            "@fret(1)\nexport import \"helpers.fret\"\nimport \"internal.fret\" as internal\n",
+            "@fret(1)\nexport import \"./helpers.fret\"\nimport \"./internal.fret\" as internal\n",
         ),
         (
             "internal.fret",
@@ -551,8 +495,9 @@ fn docs_and_check_index_module_exports_visible_through_an_import_alias() {
 export enum CaptionMode { Quiet, Named(String) }
 export struct CaptionSpec { text: String = "Ready" }
 struct PrivateSpec { text: String }
-export theme caption_palette @theme(palette: "light") {
-    @tokens { shade: #123 }
+export tokens Captions as caption { shade: Color = #123 }
+export theme caption_palette for Captions {
+    shade = #eee
 }
 export keyframes caption_enter {
     from { opacity: 0 }
@@ -599,9 +544,8 @@ keyframes private_motion {
     assert_eq!(modes[0]["members"][1]["type"], "String");
     assert_eq!(
         docs("CaptionSpec")[0]["members"][0]["default"]["value"],
-        "Ready"
+        "\"Ready\""
     );
-    assert_eq!(schema["themes"][0]["color_scheme"], "light");
     assert_eq!(schema["keyframes"][0]["frames"][1]["offset"], 1.0);
     for name in [
         "ui::PrivateSpec",
@@ -622,7 +566,7 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skin.fret");
-    fs::write(&path, "@fret(1)\n\ntemplate Skin {\n    box\n}\n").unwrap();
+    fs::write(&path, "@fret(1)\n\nexport component Skin() {\n    box\n}\n").unwrap();
     let output = fret(temp.path(), &["check", "skin.fret", "--schema-json"]);
     assert_success(&output);
     let schema: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -649,9 +593,7 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
                     let docs = fret(&work, &["docs", tag]);
                     assert_success(&docs);
                     let docs = std::str::from_utf8(&docs.stdout).unwrap();
-                    let Some(source) = minimal_skin(docs) else {
-                        continue;
-                    };
+                    let source = minimal_skin(docs).unwrap_or_else(|| panic!("{tag}: {docs}"));
                     let skin = work.join("skin.fret");
                     fs::write(&skin, source).unwrap();
                     for args in [
@@ -690,29 +632,37 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
             });
         }
     });
-    assert!(checked.load(Ordering::Relaxed) >= fret_base::CONTROL_TAGS.len());
+    assert_eq!(checked.load(Ordering::Relaxed), tags.len());
 }
 
 #[test]
-fn ineffective_scroll_warning_is_advisory_unless_denied() {
+fn unbounded_scroll_warning_is_advisory_unless_denied() {
     let temp = tempfile::tempdir().unwrap();
-    let source = "@fret(1)\ntemplate Main {\n    box { overscroll-behavior: \"contain\"; }\n}\n";
-    fs::write(temp.path().join("entry.fret"), source).unwrap();
-    let args = ["check", "entry.fret", "--format=json"];
+    fs::create_dir(temp.path().join("src")).unwrap();
+    fs::write(
+        temp.path().join("fret.toml"),
+        r#"[package]
+name = "scroll_test"
+version = "1.0.0"
+role = "app"
+entry = "src/entry.fret"
+[lints]
+unbounded_scroll_viewport = "warn"
+"#,
+    )
+    .unwrap();
+    let source = "@fret(1)\nexport component Main() { col(h: .fit) { scroll_view { row } } }\n";
+    fs::write(temp.path().join("src/entry.fret"), source).unwrap();
+    let args = ["check", "src/entry.fret", "--format=json"];
     let output = fret(temp.path(), &args);
     assert_success(&output);
     let items = diagnostics(&output);
     assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["code"], "W104_INEFFECTIVE_SCROLL_PROP");
+    assert_eq!(items[0]["code"], "unbounded_scroll_viewport");
     assert_eq!(items[0]["severity"], "warning");
-    assert_eq!(
-        items[0]["span"],
-        serde_json::json!({"start": 56, "end": 65})
-    );
-    assert_eq!(
-        items[0]["fix"],
-        "switch the container to scroll_view or remove the no-op scroll property"
-    );
+    let span = items[0]["span"]["start"].as_u64().unwrap() as usize
+        ..items[0]["span"]["end"].as_u64().unwrap() as usize;
+    assert!(source[span].contains("scroll_view"), "{items:?}");
 
     let denied = fret(temp.path(), &[&args[..], &["--deny-warnings"]].concat());
     assert!(!denied.status.success());

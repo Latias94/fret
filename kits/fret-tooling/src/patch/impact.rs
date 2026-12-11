@@ -1,19 +1,17 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use fret_core::{NodeId, UiTree};
 use fret_data::{
-    DataStore, SourceSnapshot,
-    patch::{CompiledModule, GpuAdmissionBudget, MountedBlueprint, patch_blueprint},
+    DataStore,
+    patch::{CompiledModule, GpuAdmissionBudget, MountedBlueprint},
+    runtime::FretBundle,
 };
 use serde::Serialize;
 
 use super::{PatchError, PatchPlan, PatchSnapshot, load_candidate};
 
 pub use fret_data::patch::{
-    CascadeTier, ReloadDecision, ReloadEvidence, ReloadResetReason, ReloadResources, ReloadSurvivor,
+    ReloadDecision, ReloadEvidence, ReloadResetReason, ReloadResources, ReloadSurvivor,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -23,30 +21,17 @@ pub struct Change<T> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CascadeRule {
-    pub property: String,
-    pub selector: Option<String>,
-    pub layer: Option<String>,
-    pub tier: Option<CascadeTier>,
-    pub matches: bool,
-    pub token_dependencies: Vec<String>,
-    pub source_uri: Option<String>,
-    pub source_digest: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CascadeState {
-    /// Rules in increasing precedence as exposed by the runtime's privacy-filtered trace.
-    pub declarations: Vec<CascadeRule>,
-    pub winner: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CascadeChange {
-    /// Node in the preview tree. Removed and entering nodes have one absent side.
+pub struct PresentationChange {
     pub node: NodeId,
     pub property: String,
-    pub change: Change<Option<CascadeState>>,
+    pub change: Change<Option<PresentationProperty>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PresentationProperty {
+    pub origin: &'static str,
+    pub value_digest: String,
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -65,7 +50,8 @@ pub struct PrivacyChange {
 pub struct PatchImpactReport {
     pub survivors: Vec<ReloadSurvivor>,
     pub entering: Vec<NodeId>,
-    pub cascade: Vec<CascadeChange>,
+    pub presentation: Vec<PresentationChange>,
+    pub bundle_hash: Change<String>,
     pub bindgen_abi: Vec<AbiChange>,
     /// Changes in effective path redaction, without exposing path values.
     pub privacy: Vec<PrivacyChange>,
@@ -92,6 +78,33 @@ pub fn preview_patch_impact(
     snapshot: &PatchSnapshot,
     plan: &PatchPlan,
     preview: PatchPreview,
+    bindgen: impl FnMut(&CompiledModule) -> Result<BTreeMap<String, String>, String>,
+) -> Result<PatchImpactReport, PatchError> {
+    let policy = preview.mount.sandbox_policy().cloned();
+    preview_patch_impact_with(
+        snapshot,
+        plan,
+        preview,
+        |draft| {
+            let sources = snapshot.sources.iter().map(|(uri, source)| {
+                let edited = draft.and_then(|drafts| drafts.get(uri)).unwrap_or(source);
+                (uri.as_str(), edited.text())
+            });
+            load_candidate(snapshot, sources, policy.as_ref())
+        },
+        bindgen,
+    )
+}
+
+/// Measures reload impact using a host's canonical package compiler and unchanged package inputs.
+/// The `load` callback reproduces the pinned baseline with `None` and overlays drafts otherwise.
+pub fn preview_patch_impact_with(
+    snapshot: &PatchSnapshot,
+    plan: &PatchPlan,
+    preview: PatchPreview,
+    mut load: impl FnMut(
+        Option<&BTreeMap<String, crate::Source>>,
+    ) -> Result<fret_data::UiBlueprint, String>,
     mut bindgen: impl FnMut(&CompiledModule) -> Result<BTreeMap<String, String>, String>,
 ) -> Result<PatchImpactReport, PatchError> {
     if plan.baseline != snapshot.baseline() || plan.edits.keys().ne(plan.drafts.keys()) {
@@ -112,13 +125,8 @@ pub fn preview_patch_impact(
         mut store,
         mut mount,
     } = preview;
-    let sources = snapshot
-        .sources
-        .iter()
-        .map(|(uri, source)| (uri.as_str(), source.text()));
-    let policy = mount.sandbox_policy();
-    let restricted = policy.is_some();
-    let baseline = load_candidate(snapshot, sources, policy).map_err(PatchError::Conflict)?;
+    let restricted = mount.sandbox_policy().is_some();
+    let baseline = load(None).map_err(PatchError::Conflict)?;
     let mounted = mount.module().documents();
     if baseline
         .source_snapshots
@@ -136,36 +144,34 @@ pub fn preview_patch_impact(
     {
         return Err(PatchError::Stale);
     }
-    let sources = snapshot
-        .sources
-        .iter()
-        .map(|(uri, source)| (uri.as_str(), plan.drafts.get(uri).unwrap_or(source).text()));
-    let candidate = load_candidate(snapshot, sources, policy).map_err(PatchError::Conflict)?;
-    let cascade_before = cascade(&mount, &tree, &store, &mounted.source_snapshots);
+    let candidate = load(Some(&plan.drafts)).map_err(PatchError::Conflict)?;
+    let presentation_before = presentation(&mount, &tree, &store);
+    let bundle_before = bundle_hash(mount.module())?;
     let abi_before = bindgen(mount.module()).map_err(PatchError::Conflict)?;
     let gpu_before = mount.gpu_admission_budget();
     let privacy_before = privacy(&store);
     let generation_before = store.privacy_generation();
 
-    patch_blueprint(&mut tree, &mut store, &mut mount, candidate)
+    store
+        .reload_mount_with(&mut tree, &mut mount, candidate, &mut ())
         .map_err(|error| PatchError::Conflict(error.to_string()))?;
     let reload = mount
         .reload_impact()
         .ok_or_else(|| PatchError::Conflict("reload omitted survivor decisions".into()))?;
-    let cascade_after = cascade(
-        &mount,
-        &tree,
-        &store,
-        &mount.module().documents().source_snapshots,
-    );
+    let presentation_after = presentation(&mount, &tree, &store);
+    let bundle_after = bundle_hash(mount.module())?;
     let abi_after = bindgen(mount.module()).map_err(PatchError::Conflict)?;
     let gpu_after = mount.gpu_admission_budget();
 
     Ok(PatchImpactReport {
         survivors: reload.survivors.clone(),
         entering: reload.entering.clone(),
-        cascade: diff(cascade_before, cascade_after)
-            .map(|((node, property), change)| CascadeChange {
+        bundle_hash: Change {
+            before: bundle_before,
+            after: bundle_after,
+        },
+        presentation: diff(presentation_before, presentation_after)
+            .map(|((node, property), change)| PresentationChange {
                 node,
                 property,
                 change,
@@ -211,50 +217,37 @@ fn projection_identity(
     )
 }
 
-fn cascade(
+fn bundle_hash(module: &CompiledModule) -> Result<String, PatchError> {
+    let bytes = module
+        .fretb_bytes()
+        .ok_or_else(|| PatchError::Conflict("missing ABI v1 bundle".into()))?;
+    FretBundle::from_fretb(bytes, &Default::default())
+        .map_err(|error| PatchError::Conflict(error.to_string()))?;
+    Ok(crate::sha256(bytes))
+}
+
+fn presentation(
     mount: &MountedBlueprint,
     tree: &UiTree,
     store: &DataStore,
-    sources: &[Arc<SourceSnapshot>],
-) -> BTreeMap<(NodeId, String), CascadeState> {
+) -> BTreeMap<(NodeId, String), PresentationProperty> {
     let mut states = BTreeMap::new();
     for node in mount.live_nodes() {
-        for trace in mount.cascade_trace(tree, store, node) {
-            let declarations = trace
-                .declarations
-                .into_iter()
-                .map(|rule| {
-                    let location = rule.source.and_then(|span| {
-                        let source = sources.get(span.file_id as usize)?;
-                        let text = source
-                            .bytes()
-                            .get(span.start..span.start.checked_add(span.len)?)?;
-                        Some((source.uri().map(ToString::to_string), crate::sha256(text)))
-                    });
-                    let (source_uri, source_digest) =
-                        location.map_or((None, None), |(uri, digest)| (uri, Some(digest)));
-                    CascadeRule {
-                        property: rule.property.to_string(),
-                        selector: rule.selector.map(|selector| selector.to_string()),
-                        layer: rule.layer.map(|layer| layer.to_string()),
-                        tier: rule.tier,
-                        matches: rule.matches,
-                        token_dependencies: rule
-                            .token_dependencies
-                            .into_iter()
-                            .filter(|&path| !store.is_diagnostic_redacted(path))
-                            .filter_map(|path| store.resolve_path(path).map(str::to_owned))
-                            .collect(),
-                        source_uri,
-                        source_digest,
-                    }
-                })
-                .collect();
+        let Some(trace) = mount.style_trace(tree, store, node) else {
+            continue;
+        };
+        for (property, value, origin, reads) in trace {
+            let Some(value) = value else { continue };
             states.insert(
-                (node, trace.property.to_string()),
-                CascadeState {
-                    declarations,
-                    winner: trace.winner,
+                (node, property.to_owned()),
+                PresentationProperty {
+                    origin,
+                    value_digest: crate::sha256(format!("{value:?}").as_bytes()),
+                    dependencies: reads
+                        .into_iter()
+                        .filter(|&path| !store.is_diagnostic_redacted(path))
+                        .filter_map(|path| store.resolve_path(path).map(str::to_owned))
+                        .collect(),
                 },
             );
         }

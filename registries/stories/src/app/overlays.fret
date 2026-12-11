@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.overlays", "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast", "UndoToast"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast", "UndoToast"], "viewport": [720, 760]}
 @fret(1)
 @story("app.overlays")
 

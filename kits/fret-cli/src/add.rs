@@ -31,7 +31,7 @@ use self::{
 };
 use super::{
     CliResult,
-    files::PinnedDirectory,
+    files::{PinnedDirectory, Sources},
     next, set_once,
     transaction::{Write, publish_checked},
     utf8,
@@ -40,7 +40,7 @@ use super::{
 pub(super) use projections::{InstalledRegistry, STORE as UPGRADE_STORE};
 
 pub(super) const USAGE: &str = "Usage: fret add <recipe> [--from <source>] [--mode copy|import] \
-[--root <dir>] [--dest <dir>] [--force]
+[--root <dir>] [--dest <dir>] [--catalog <path>] [--force]
 Sources are a local manifest or directory containing fret-registry.json, an HTTPS manifest URL,
 or git+https://<repo>[#<ref>]. Omit --from to use the embedded catalog.
 Package directories are <dest>/<org>/<pkg>. The defaults are ui for copy and .fret/packages for import.";
@@ -55,6 +55,8 @@ pub(super) struct AddOptions {
     pub dest: Option<PathBuf>,
     #[serde(default)]
     pub force: bool,
+    #[serde(skip)]
+    pub catalog: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -94,6 +96,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut root = None;
     let mut dest = None;
     let mut force = false;
+    let mut catalog = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -114,6 +117,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
                 set_once(&mut mode, selected, "--mode")?;
             }
             Some("--root") => set_once(&mut root, PathBuf::from(next(&mut args, &arg)?), "--root")?,
+            Some("--catalog") => set_once(
+                &mut catalog,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--catalog",
+            )?,
             Some("--dest") => set_once(&mut dest, PathBuf::from(next(&mut args, &arg)?), "--dest")?,
             Some("--lock" | "-o" | "--output" | "--out") => {
                 return Err(format!(
@@ -139,6 +147,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             mode: mode.unwrap_or_default(),
             dest,
             force,
+            catalog,
         },
         &CommandTransport,
     )?;
@@ -156,8 +165,15 @@ pub(super) fn install_scoped(root: &PinnedDirectory, options: &AddOptions) -> Cl
 pub(super) fn package_roots(
     root: &PinnedDirectory,
 ) -> CliResult<BTreeMap<String, PinnedDirectory>> {
-    let mappings = read_lock(root)?
-        .map(|bytes| read_package_mappings(&bytes))
+    package_roots_from_lock(root, read_lock(root)?.as_deref())
+}
+
+pub(super) fn package_roots_from_lock(
+    root: &PinnedDirectory,
+    lock: Option<&[u8]>,
+) -> CliResult<BTreeMap<String, PinnedDirectory>> {
+    let mappings = lock
+        .map(read_package_mappings)
         .transpose()?
         .unwrap_or_default();
     let packages = mappings
@@ -201,7 +217,16 @@ fn install_in(
     restrict_local: bool,
 ) -> CliResult<AddReport> {
     workspace.verify()?;
+    crate::transaction::recover(workspace)?;
     let root = workspace.path();
+    let sources = Sources {
+        root: Some(root.to_owned()),
+        pinned_root: restrict_local.then(|| workspace.clone()),
+        catalog: options.catalog.clone(),
+        ..Sources::default()
+    };
+    let (files, _) = sources.resolve(root)?;
+    let catalog = files.catalog();
     let dest = relative_output(
         root,
         absolute_root,
@@ -229,7 +254,7 @@ fn install_in(
         AddMode::Copy => join(&join(&dest, package_path(&selected.id)?), &selected.entry),
         AddMode::Import => format!("{}/{}", selected.id, selected.entry),
     };
-    let mut project = blueprints::project(&mut resolution, options.mode, &dest)?;
+    let mut project = blueprints::project(&mut resolution, &dest, catalog)?;
     let mut active_files = BTreeMap::new();
     let mut captures = Vec::new();
     if options.mode == AddMode::Import {
@@ -381,7 +406,7 @@ fn install_in(
     }
     if !report.preserved.is_empty() {
         project
-            .validate()
+            .validate(catalog)
             .map_err(|error| format!("install with preserved local edits is invalid: {error}"))?;
     }
     let (mut lock_after, mut writes) = capture(workspace, &lock, captures, &project.files)?;
@@ -493,7 +518,7 @@ struct LockIndex {
     files: BTreeMap<String, String>,
 }
 
-fn read_lock(root: &PinnedDirectory) -> CliResult<Option<Vec<u8>>> {
+pub(super) fn read_lock(root: &PinnedDirectory) -> CliResult<Option<Vec<u8>>> {
     root.verify()?;
     let before = read_file(root.path(), FRET_LOCK_FILE, MAX_JSON_BYTES)?;
     root.verify()?;
@@ -713,15 +738,14 @@ mod tests {
     const HTTPS: &str = "https://fixtures.example/catalog/";
     const GIT: &str = "https://fixtures.example/registry.git";
     const COMMIT: &str = "6d0d86d9f4f435ad91c439ce9eda785cd6babbb8a";
-    const ENTRY: &str =
-        "@fret(1)\n\nexport template Main {\n    box {\n        width: 19px\n    }\n}\n";
+    const ENTRY: &str = "@fret(1)\n\nexport component Main() {\n    row(w: 19dp)\n}\n";
     const FILE: &str = "sources/hello world.fret";
     const ENCODED_FILE: &str = "sources/hello%20world.fret";
 
     fn manifest() -> Vec<u8> {
         serde_json::to_vec(&json!({"schema_version": 1, "recipes": [{
-            "id": "@sample/hello", "version": "2026.1", "license": "MIT", "entry": "hello.fret",
-            "files": [{"path": "hello.fret", "uri": FILE, "sha256": fret_tooling::sha256(ENTRY.as_bytes())}]
+            "id": "@sample/hello", "version": "2026.1.0", "license": "MIT", "entry": "src/hello.fret",
+            "files": [{"path": "src/hello.fret", "uri": FILE, "sha256": fret_tooling::sha256(ENTRY.as_bytes())}]
         }]})).unwrap()
     }
 
@@ -786,9 +810,9 @@ mod tests {
 
     fn install(root: &Path, from: &str, transport: &FixtureTransport) -> Value {
         let report = install_with(root, &options(from), transport).unwrap();
-        assert_eq!(report.entry, "@sample/hello/hello.fret");
+        assert_eq!(report.entry, "@sample/hello/src/hello.fret");
         assert_eq!(
-            fs::read_to_string(root.join("vendor/sample/hello/hello.fret")).unwrap(),
+            fs::read_to_string(root.join("vendor/sample/hello/src/hello.fret")).unwrap(),
             ENTRY
         );
         assert_eq!(
@@ -863,7 +887,7 @@ mod tests {
             ..Default::default()
         };
         let (files, _) = sources
-            .resolve(Path::new("@sample/hello/hello.fret"))
+            .resolve(Path::new("@sample/hello/src/hello.fret"))
             .unwrap();
         let mut provider = files.into_provider().unwrap();
         let package = workspace.join("vendor/sample/hello");
@@ -872,7 +896,7 @@ mod tests {
         fs::create_dir(&package).unwrap();
         fs::write(package.join("hello.fret"), ENTRY).unwrap();
         assert!(matches!(
-            provider.fetch("@sample/hello/hello.fret"),
+            provider.fetch("@sample/hello/src/hello.fret"),
             AssetStatus::Error(_)
         ));
 

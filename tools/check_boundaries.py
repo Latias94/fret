@@ -110,7 +110,7 @@ KIT_DEPS: dict[str, set[str]] = {
     },
     "fret-timeline": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-tooling": {
-        "fret-base", "fret-core", "fret-data", "fret-datetime", "fret-devtools", "fret-grid",
+        "fret-base", "fret-compiler", "fret-core", "fret-data", "fret-datetime", "fret-devtools", "fret-grid",
         "fret-inspector", "fret-render", "fret-syntax", "fret-table",
     },
     "fret-ui-assets": {"fret-base", "fret-data", "fret-syntax"},
@@ -165,7 +165,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-driver": {"pollster", "raw-window-handle", "thiserror", "web-time", "wgpu"},
     "fret-graph": {"jellyflow", "rustc-hash", "smallvec", "smol_str", "thiserror"},
     "fret-lsp": {"dunce", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
-    "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
+    "fret-tooling": {"serde", "serde_json", "sha2", "thiserror", "toml"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }
 
