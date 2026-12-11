@@ -352,7 +352,7 @@ fn linked_studio_app_compiles_and_verifies() {
         "headless::ColorPicker",
         "headless::DataTable",
         "headless::GraphCanvas",
-        "headless::Grid",
+        "headless::DataGrid",
         "headless::Slider",
         "headless::TimelineCurveEditor",
         "headless::TimelineDopeSheet",

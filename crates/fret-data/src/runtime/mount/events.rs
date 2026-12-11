@@ -1370,6 +1370,38 @@ pub(super) fn host_value_reusing(
             .collect::<Option<BTreeMap<_, _>>>()
             .map(UiValue::from);
     }
+    if !fields.is_empty()
+        && value.taint() == TAINT_PUBLIC
+        && value.is_list_or_tuple()
+        && let Some(len) = value.len()
+    {
+        if let Some(UiValue::List(previous)) = previous
+            && previous.len() == len
+            && (0..len).all(|i| {
+                value.field(i).is_some_and(|item| {
+                    host_value_reusing(item, fields, tree, depth + 1, Some(&previous[i])).as_ref()
+                        == Some(&previous[i])
+                })
+            })
+        {
+            return Some(UiValue::List(previous.clone()));
+        }
+        return (0..len)
+            .map(|i| host_value(value.field(i)?, fields, tree, depth + 1))
+            .collect::<Option<Vec<_>>>()
+            .map(|items| UiValue::List(items.into()));
+    }
+    if !fields.is_empty()
+        && let Some((variant, payload)) = value.as_enum_variant()
+    {
+        let tag = UiValue::U64(u64::from(variant));
+        return match payload {
+            None => Some(tag),
+            Some(payload) => Some(UiValue::List(
+                [tag, host_value(payload, fields, tree, depth + 1)?].into(),
+            )),
+        };
+    }
     if let Some(previous @ (UiValue::Str(_) | UiValue::List(_))) = previous
         && value.taint() == TAINT_PUBLIC
         && value.matches_stored(tree, previous)

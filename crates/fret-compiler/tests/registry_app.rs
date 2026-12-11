@@ -447,7 +447,11 @@ fn linked_app_compiles_all_exports_and_preserves_secret_binding() {
         .find(|wrap| wrap.controller_tag_hash == blake3_64(b"headless::TextInput"))
         .expect("secret text input controller");
     assert_ne!(text_input.flags & CONTROL_WRAP_FLAG_ACCEPTS_SECRET, 0);
-    for tag in ["DataTable", "DataGrid", "DatePicker"] {
+    for tag in [
+        "headless::DataTable",
+        "headless::DataGrid",
+        "headless::DatePicker",
+    ] {
         let hash = blake3_64(tag.as_bytes());
         assert!(
             (0..bus.header.control_wrap_count as usize)

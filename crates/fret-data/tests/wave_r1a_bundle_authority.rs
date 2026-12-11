@@ -554,3 +554,52 @@ export component MisplacedCheck() wraps headless::Checkbox {
     .unwrap();
     assert!(misplaced.compile(&tags).is_err());
 }
+
+#[test]
+fn action_payload_serializes_nested_record_lists_as_named_objects() {
+    let source =
+        include_str!("../../../docs/ai-authoring-eval/tasks/wire-action-envelopes/reference.fret");
+    let bp = parse_blueprint(source).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let markers = store.path("replay.markers");
+    assert!(
+        store.set(
+            markers,
+            UiValue::List(
+                [UiValue::from(std::collections::BTreeMap::from([
+                    (smol_str::SmolStr::new_static("key"), UiValue::from("$u64")),
+                    (smol_str::SmolStr::new_static("tick"), UiValue::U64(7)),
+                ]))]
+                .into(),
+            ),
+        )
+    );
+    let mut mount =
+        fret_data::patch::mount_blueprint(&mut tree, &mut store, bp, "MarkerBridge", None).unwrap();
+    let trigger = mount.named_node("sync_index").unwrap();
+    assert!(tree.trigger(
+        trigger,
+        &EventKind::named("press"),
+        ChangeSource::Programmatic,
+    ));
+    let published = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    let [action] = published.actions.as_slice() else {
+        panic!("expected one published action, got {:?}", published.actions);
+    };
+    let UiAction::Trigger {
+        payload: Some(UiValue::Object(root)),
+        ..
+    } = &action.action
+    else {
+        panic!("expected object payload, got {:?}", action.action);
+    };
+    let Some(UiValue::List(items)) = root.get("markers") else {
+        panic!("expected markers list, got {root:?}");
+    };
+    let [UiValue::Object(first)] = items.as_ref() else {
+        panic!("expected named object elements inside markers, got {items:?}");
+    };
+    assert_eq!(first.get("key"), Some(&UiValue::from("$u64")));
+    assert_eq!(first.get("tick"), Some(&UiValue::U64(7)));
+}

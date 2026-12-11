@@ -185,6 +185,31 @@ impl<'a> Codecs<'a> {
             self.render_enum(&codec, cases)?;
             return Ok(codec);
         }
+        if let Some(list_id) = view.virtual_adapter_list() {
+            let elem_id = self
+                .compiled
+                .bundle_host_type(list_id)
+                .and_then(|list| list.element())
+                .ok_or(Error::InvalidHostMetadata("virtual adapter element"))?;
+            let elem_hint = self
+                .compiled
+                .bundle_host_type(elem_id)
+                .and_then(|elem| {
+                    elem.name()
+                        .and_then(|name| name.rsplit("::").next())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| hint.to_owned());
+            let elem = self.codec(elem_id, &elem_hint)?;
+            return Ok(self.emit(
+                id,
+                VALUE.to_owned(),
+                format!("VirtualAdapter<{}>", elem.signature),
+                "Some(value)",
+                "Some(value.clone())",
+            ));
+        }
         if let Some((fields, _)) = view.fields() {
             let name = self.nominal_name(hint);
             let codec = self.reserve(id, name.clone(), name);

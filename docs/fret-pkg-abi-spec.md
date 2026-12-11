@@ -48,7 +48,7 @@ External packages and third-party Mods cannot bypass `[exports]` to import priva
   - **48 B Header**: `0..8 magic = b"FRETPAK\0"`, `8..10 version = 1`, `10..12 flags = 0`, `12..16 entry_count: u32 ∈ 1..=4096`, `16..24 total_byte_len: u64` (`% 16 == 0`, `<= profile.max_mod_pak_bytes`, `== raw_pak.len()`), `24..32 reserved = 0`, `32..48 dir_blake3_128` (domain `*b"fretpak-v1-dir\0\0"` over `header[0..32] || dir_bytes`);
   - **`N × 32 B` Aligned Directory Entries**: `0..16 digest: [u8; 16]`, `16..24 byte_offset: u64` (`== align16(prev_end)`, all alignment/tail padding zero), `24..28 byte_len: u32 > 0`, `28 kind: u8`, `29..32 reserved = [0; 3]`;
   - **Uniform Payload Digest**: Every entry `0..N` satisfies **`digest == BLAKE3_128(payload)`** (natively supporting signed `mod.fretb` with trailing `64 B` Ed25519 signature). `entry[0]` must have `kind == 0` (`mod.fretb`, verified immediately on unpack); `entries[1..]` lock `1 <= kind <= 5` sorted strictly ascending by `(kind, digest)` with no duplicates.
-- **`[i18n]` & `[lints]`**: Bidirectional `t(...)` validation (`E607_I18N_CONTRACT_MISMATCH`) baked into `0x0C`; `[lints]` adjusts warning lints only and never disables `E1xx`–`E6xx` hard errors.
+- **`[i18n]`, `[controls]`, & `[lints]`**: Bidirectional `t(...)` validation (`E607_I18N_CONTRACT_MISMATCH`) baked into `0x0C`; optional `[controls] catalog = "<relative-path>"` declares a contained custom-control catalog path (`E604` on traversal/globs/symlink escape) shared identically across compiler, CLI, LSP, and preview tooling; `[lints]` adjusts warning lints only and never disables `E1xx`–`E6xx` hard errors.
 
 ### 1.5 Production `fret.toml` Exemplars
 

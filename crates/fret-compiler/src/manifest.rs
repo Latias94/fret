@@ -312,6 +312,7 @@ struct RawManifest {
     #[serde(default)]
     assets: RawAssets,
     i18n: Option<RawI18n>,
+    controls: Option<RawControls>,
     lints: Option<RawLints>,
 }
 
@@ -400,6 +401,12 @@ struct RawI18n {
     locales: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawControls {
+    catalog: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceLints {
@@ -481,6 +488,13 @@ pub struct I18nSpec {
     pub locales: Vec<String>,
 }
 
+/// Validated `[controls]` custom-control catalog contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlsSpec {
+    /// Contained custom-control catalog path inside package root.
+    pub catalog: String,
+}
+
 /// Validated `[mod]` section (required iff `role == PackageRole::Mod`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModTargetSpec {
@@ -530,6 +544,8 @@ pub struct PackageManifest {
     pub cursors: BTreeMap<String, CursorAssetSpec>,
     /// Optional `[i18n]` specification.
     pub i18n: Option<I18nSpec>,
+    /// Optional `[controls]` custom-control catalog specification.
+    pub controls: Option<ControlsSpec>,
     /// Resolved lint configuration (incorporating `[workspace.lints]` when `workspace = true`).
     pub lints: ResolvedLintConfig,
 }
@@ -763,6 +779,33 @@ pub fn parse_manifest(
             },
         );
 
+    let controls = raw.controls.and_then(|c| {
+        if c.catalog
+            .contains(['\\', ':', '*', '?', '[', ']', '{', '}'])
+            || c.catalog
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            diagnostics.push(CompilerDiagnostic::error(
+                "E604",
+                &manifest_path,
+                None,
+                format!(
+                    "catalog `{}` must be a literal relative path inside package root",
+                    c.catalog
+                ),
+            ));
+            return None;
+        }
+        match normalize_contained_path(fs, package_root, "", &c.catalog) {
+            Ok(catalog) => Some(ControlsSpec { catalog }),
+            Err(diag) => {
+                diagnostics.push(diag);
+                None
+            }
+        }
+    });
+
     let active_ws = workspace.or(parsed_ws.as_ref());
     let lints = match raw.lints {
         None => ResolvedLintConfig::default(),
@@ -807,6 +850,7 @@ pub fn parse_manifest(
         asset_includes: raw.assets.include,
         cursors,
         i18n,
+        controls,
         lints,
     };
 

@@ -229,3 +229,40 @@ export component Hidden() { frame(w: 10dp, h: 10dp) }
     );
     assert!(!selected.code.contains("STATUSBADGE"));
 }
+
+#[test]
+fn virtual_adapter_extern_emits_adapter_signature_without_field_collision() {
+    let source =
+        include_str!("../../../../docs/ai-authoring-eval/tasks/virtual-asset-list/reference.fret");
+    let generated = generate(
+        &blueprint(source),
+        &Options {
+            entry: Some("AssetList".into()),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        generated
+            .manifest
+            .paths
+            .iter()
+            .any(|path| path.name == "assets.catalog" && !path.writable)
+    );
+    assert!(generated.manifest.type_signatures.contains_key("AssetRow"));
+    let compiled = blueprint(source).compile(&[]).unwrap();
+    let signatures = abi_signatures(
+        &compiled,
+        &Options {
+            entry: Some("AssetList".into()),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        signatures
+            .values()
+            .any(|sig| sig.contains("VirtualAdapter<AssetRow>")),
+        "expected VirtualAdapter<AssetRow> in {signatures:?}"
+    );
+}
