@@ -106,10 +106,10 @@ export component Main() {
             row(w: 120px, h: 65px) as export part content {
                 scroll_view(key: "scroll", w: 120px, h: 65px, axis: .y) {
                     col(w: 120px, h: 128px) {
-                        menu_item(key: "one", h: 32px) as export part entry
-                        menu_item(key: "two", h: 32px) as export part entry
-                        menu_item(key: "three", h: 32px) as export part entry
-                        menu_item(h: 32px) as export part entry
+                        menu_item(key: "one", w: 120px, h: 32px) as export part entry
+                        menu_item(key: "two", w: 120px, h: 32px) as export part entry
+                        menu_item(key: "three", w: 120px, h: 32px) as export part entry
+                        menu_item(w: 120px, h: 32px) as export part entry
                     }
                 }
             }

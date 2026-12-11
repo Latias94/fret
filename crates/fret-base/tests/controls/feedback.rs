@@ -338,6 +338,7 @@ impl Harness {
         for (path, value) in [
             ("gate_open", UiValue::Bool(false)),
             ("level", UiValue::I64(10)),
+            ("shifted", UiValue::Bool(false)),
         ] {
             let path = store.path(path);
             let _ = store.set(path, value);
@@ -1205,7 +1206,7 @@ fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
     let source = source.replace("shifted ?", "(shifted ?? false) ?");
     let mut ui = Harness::from_source(&source, skin.template);
     let viewport = ui.control(skin.toasts);
-    let shifted = ui.store.path("shifted");
+    let shifted = ui.store.find_path("shifted").unwrap();
     let duration = Duration::from_secs(1);
     let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
     let card = ui.toast(viewport, toast).node.unwrap();
@@ -1476,7 +1477,6 @@ fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
 #[test]
 fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
     for authored_role in [false, true] {
-        let mut ui = Harness::new(&SKINS[0]);
         let mut source = QUARRY.replace("button &seal(", "button &seal(autofocus: true, ");
         if authored_role {
             source = source
@@ -1486,15 +1486,7 @@ fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
                     "role: .alert_dialog, w: 120px, h: 72px",
                 );
         }
-        ui.runtime
-            .reload(
-                &mut ui.tree,
-                &mut ui.store,
-                &mut ui.mount,
-                parse_blueprint(&source).unwrap(),
-            )
-            .unwrap();
-        ui.layout();
+        let mut ui = Harness::from_source(&source, "Quarry");
         let alert = ui.control("warning");
         ui.activate(ui.part(alert, "trigger"));
         let content = ui.part(alert, "content");

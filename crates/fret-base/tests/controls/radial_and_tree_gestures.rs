@@ -28,9 +28,9 @@ export component Main() {
 
 const OUTLINE: &str = r#"
 @fret(1)
-action toggled(key: RowKey, checked: Bool)
+action toggled(key: String, checked: Bool)
 component ToggleTree() wraps headless::TreeView {
-    event toggle(key: RowKey, checked: Bool)
+    event toggle(key: String, checked: Bool)
     tree_view(key: "control", row_template: "Row", row_height: 24, row_overscan: 0, w: 200px, h: 144px) {
         scroll_view(w: 100%, h: 100%, axis: .y) {
             host_slot(key: "content") as export part content

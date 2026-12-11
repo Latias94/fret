@@ -243,7 +243,7 @@ impl Ui {
             let path = store.path(key);
             assert!(store.set(path, value.into()));
         }
-        for key in ["replace_trigger", "edit_open"] {
+        for key in ["replace_trigger", "edit_open", "rtl"] {
             store.path(key);
         }
         let (base, tree, store, mount) = crate::common::mount(source, "Main", store);

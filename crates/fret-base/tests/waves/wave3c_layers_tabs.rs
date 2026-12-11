@@ -47,6 +47,9 @@ impl Scene {
         let mut tree = UiTree::new();
         tree.set_root_language(direction, None);
         let mut store = DataStore::new();
+        for extern_path in ["shown", "expanded"] {
+            store.path(extern_path);
+        }
         let mut base = BaseRuntime::default();
         let mount = base
             .mount(
@@ -101,7 +104,7 @@ impl Scene {
     }
 
     fn external(&mut self, path: &str, value: bool) {
-        let path = self.store.path(path);
+        let path = self.store.find_path(path).unwrap();
         assert!(self.store.set(path, UiValue::Bool(value)));
         self.flush();
         self.layout();

@@ -959,11 +959,12 @@ impl Choices {
             };
             root.attr("data-duplicate-item-key", label);
         }
-        let standalone = self.kind == ControlKind::Button && control.part(TRIGGER).is_none();
-        if !standalone && self.kind != ControlKind::Button {
+        let trigger = control.part(TRIGGER);
+        let standalone = self.kind == ControlKind::Button && trigger.is_none();
+        if self.kind != ControlKind::Button && trigger != Some(control.root) {
             projector.project(tree, control.spec, control.root, None, root);
         }
-        if let Some(trigger) = control.part(TRIGGER).or(standalone.then_some(control.root)) {
+        if let Some(trigger) = trigger.or(standalone.then_some(control.root)) {
             activation(tree, trigger, FocusMode::All, self.activation_keys());
             if matches!(
                 self.kind,

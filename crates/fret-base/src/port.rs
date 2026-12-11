@@ -154,6 +154,7 @@ impl ValuePort {
         let read = mount
             .read_binding(root, spec.name)
             .cloned()
+            .or_else(|| mount.binding_path(root, spec.name).map(BindingExpr::Direct))
             .or_else(|| write.map(|binding| BindingExpr::Direct(binding.path)))
             .map_or(ReadPort::Literal, ReadPort::Binding);
         if let Some(write) = write {

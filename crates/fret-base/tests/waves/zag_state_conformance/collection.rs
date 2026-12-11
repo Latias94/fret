@@ -36,10 +36,11 @@ export component Main() {{
 }}
 "#
     );
-    let mut values = vec![("shown", false.into()), ("disable_birch", false.into())];
-    if let Some(selected) = selected {
-        values.push(("selected", selected.into()));
-    }
+    let values = [
+        ("shown", false.into()),
+        ("disable_birch", false.into()),
+        ("selected", selected.map_or(UiValue::Null, UiValue::from)),
+    ];
     let mut scene = Scene::new(&source, &values);
     focus(&mut scene, "opener");
     advance(&mut scene, 1);

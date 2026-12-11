@@ -25,6 +25,8 @@ impl Scene {
         let mut store = DataStore::new();
         let show_b = store.path("show_b");
         assert!(store.set(show_b, UiValue::Bool(true)));
+        let selection = store.path("selection");
+        assert!(store.set(selection, UiValue::List([].into())));
         let (runtime, tree, store, mount) = crate::common::mount(source, "Main", store);
         let node = tree.find_by_key(mount.root(), "control").unwrap();
         let control = runtime.control(node).unwrap();
@@ -207,7 +209,7 @@ fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
         .replace("@fret(1)", "@fret(1)\nextern selection: List<String>")
         .replace("multiple: true", "multiple: true, value <=> selection");
     let mut scene = Scene::new(&source);
-    let path = scene.store.path("selection");
+    let path = scene.store.find_path("selection").unwrap();
     let accepted = UiValue::List([UiValue::from("a")].into());
     let first = scene.activate("a", SeatId::PRIMARY, false);
     drop(scene.store.publish_frame(&mut scene.tree, []).unwrap());

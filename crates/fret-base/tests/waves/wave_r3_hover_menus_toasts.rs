@@ -614,13 +614,15 @@ keyframes fade {
         opacity : 0
     }
 }
+skin FadeToast {
+    @animation(track: "fade", frames: fade, duration: 180ms, curve: .linear, phase: .exit)
+}
 export component Main() {
     col(w: 640px, h: 400px) {
         button(key: "before", w: 110px, h: 30px)
         col(key: "wrapper") {
             ToastDeck {
-                row(key: "slot-a", w: 140px, h: 40px) as export part item
-                    @animation(track: "fade", frames: fade, duration: 180ms, curve: .linear, phase: .exit) {
+                row(key: "slot-a", w: 140px, h: 40px, skin: FadeToast) as export part item {
                     row(key: "body-a", w: 100px, h: 40px)
                     button(key: "dismiss-a", w: 40px, h: 40px) as export part toast_dismiss
                 }
@@ -938,8 +940,9 @@ fn outside_click_closing_submenu_chain_emits_one_root_dismiss() {
     let source = MENUS
         .replace("@fret(1)", "@fret(1)\naction dismissed()")
         .replace(
-            "key: \"main-panel\";",
-            "key: \"main-panel\"; on dismiss => emit dismissed();",
+            r#"col(key: "main-panel", w: 120px, h: 110px) as export part content {"#,
+            r#"col(key: "main-panel", w: 120px, h: 110px) as export part content {
+                on dismiss => emit dismissed()"#,
         );
     let mut scene = Scene::new(&source, &[]);
     open_submenu(&mut scene, false);

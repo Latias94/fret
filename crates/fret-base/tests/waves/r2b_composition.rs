@@ -15,9 +15,9 @@ fn root_presentation_grants_reach_every_base_control_tag() {
         fret_data::schema::validate_descriptor(&descriptor)
             .unwrap_or_else(|error| panic!("{}: {error}", tag.tag));
         for (property, group) in [
-            ("w", StyleGroup::Layout),
+            ("width", StyleGroup::Layout),
             ("opacity", StyleGroup::Paint),
-            ("a11y_label", StyleGroup::A11y),
+            ("label", StyleGroup::A11y),
         ] {
             assert!(
                 descriptor.allows_forward(property, group, BindingMode::Fixed),
@@ -226,10 +226,10 @@ export component Main() {
 #[test]
 fn controlled_change_availability_and_generations_follow_the_live_handler() {
     let source = r#"@fret(1)
-extern request: Action<Bool>?
+action request(Bool)
 export component Main() {
     toggle(key: "toggle", value: false) {
-        on change(value) => emit request(value)
+        @HANDLER@
         row(key: "trigger", w: 40px, h: 24px) as export part trigger
     }
 }
@@ -241,7 +241,7 @@ export component Main() {
         .mount(
             &mut tree,
             &mut store,
-            parse_blueprint(source).unwrap(),
+            parse_blueprint(&source.replace("@HANDLER@", "")).unwrap(),
             "Main",
             Default::default(),
         )
@@ -251,16 +251,22 @@ export component Main() {
     let target = tree.find_by_key(surface, "trigger").unwrap();
     let event = EventKind::named("change");
     assert!(mount.event_route(&tree, root, &event).is_none());
-    let path = store.find_path("request").unwrap();
-    assert!(store.set(path, "requested".into()));
-    runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
+    let handler = "on change(value) => emit request(value)";
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&source.replace("@HANDLER@", handler)).unwrap(),
+        )
+        .unwrap();
     let before = mount.event_route(&tree, root, &event).unwrap();
     runtime
         .reload(
             &mut tree,
             &mut store,
             &mut mount,
-            parse_blueprint(&source.replace("request(value)", "request(!value)")).unwrap(),
+            parse_blueprint(&source.replace("@HANDLER@", &handler.replace("request(value)", "request(!value)"))).unwrap(),
         )
         .unwrap();
     assert_eq!(tree.find_by_key(surface, "toggle"), Some(root));
@@ -292,8 +298,15 @@ export component Main() {
             ..
         }]
     ));
-    assert!(store.set(path, UiValue::Null));
-    runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&source.replace("@HANDLER@", "")).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(tree.find_by_key(surface, "toggle"), Some(root));
     assert!(mount.event_route(&tree, root, &event).is_none());
 }
 
@@ -301,10 +314,8 @@ export component Main() {
 fn attachments_resolve_template_primaries_and_revoke_the_retired_generation() {
     let source = r#"@fret(1)
 extern visible: Bool
-export component PrimaryButton() {
-    base_button {
-        row(key: "target") as export part trigger
-    }
+export component PrimaryButton() wraps headless::Button {
+    row(key: "target") as export part trigger
 }
 export component Main() {
     if (visible) {

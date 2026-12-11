@@ -41,6 +41,7 @@ fn number_scene(value: &str) -> Scene {
             ("blocked", false.into()),
             ("locked", false.into()),
             ("replace_button", false.into()),
+            ("remote_count", UiValue::Null),
         ],
     )
 }

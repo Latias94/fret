@@ -20,11 +20,7 @@ impl Fixture {
         let source = format!(
             "@fret(1)\nextern shown: Bool\nextern disabled: Bool\nexport component Main() {{ col {{ {body} }} }}"
         );
-        Self::from_source(&source)
-    }
-
-    fn from_source(source: &str) -> Self {
-        Self::with_values(source, &[])
+        Self::with_values(&source, &[("shown", false.into()), ("disabled", false.into())])
     }
 
     fn with_values(source: &str, initial: &[(&str, UiValue)]) -> Self {
@@ -111,9 +107,7 @@ const CONTROLLED_SELECT: &str = r#"
 #[test]
 fn controlled_select_accumulates_typeahead_while_open_receipt_is_pending() {
     let mut fixture = Fixture::new(CONTROLLED_SELECT);
-    let shown = fixture.store.path("shown");
-    assert!(fixture.store.set(shown, false.into()));
-    fixture.flush();
+    let shown = fixture.store.find_path("shown").unwrap();
     fixture.focus("trigger");
     fixture.key(KeyCode::Character("p".into()));
     fixture
@@ -218,9 +212,7 @@ fn combobox_enter_uses_eligible_fallback_after_cursor_item_is_disabled() {
         }
     "#,
     );
-    let disabled = fixture.store.path("disabled");
-    assert!(fixture.store.set(disabled, false.into()));
-    fixture.flush();
+    let disabled = fixture.store.find_path("disabled").unwrap();
     let id = fixture.id();
     fixture.focus("search");
     assert!(fixture.runtime.open_collection(
@@ -260,7 +252,7 @@ fn decomposed_hangul_prefix_matches_a_composed_label() {
 
 #[test]
 fn authored_palette_enter_activates_the_projected_fallback() {
-    let mut fixture = Fixture::from_source(
+    let mut fixture = Fixture::with_values(
         r#"
     @fret(1)
     extern disabled: Bool
@@ -284,10 +276,9 @@ fn authored_palette_enter_activates_the_projected_fallback() {
         }
     }
     "#,
+        &[("disabled", false.into())],
     );
-    let disabled = fixture.store.path("disabled");
-    assert!(fixture.store.set(disabled, false.into()));
-    fixture.flush();
+    let disabled = fixture.store.find_path("disabled").unwrap();
     fixture.focus("editor");
     let id = fixture.id();
     assert!(fixture.runtime.open_collection(

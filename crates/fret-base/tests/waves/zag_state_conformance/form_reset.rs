@@ -9,9 +9,12 @@ use super::Scene;
 const FORM: &str = r#"@fret(1)
 extern native_value: String
 extern amount: Number
+component ResettableForm(disabled: Bool = false) wraps headless::Form {
+    col(key: "form", disabled: disabled) { slot }
+}
 export component Main() {
     col {
-        form(key: "form") {
+        ResettableForm {
             field(key: "checkbox-field") {
                 row as export part input {
                     checkbox(key: "checkbox", default_value: false) {
@@ -334,12 +337,12 @@ fn initial_reset_works_while_form_is_disabled_and_does_not_complete_pin() {
             "extern native_value: String\nextern disabled_form: Bool\naction completed(String)",
         )
         .replace(
-            "form { key: \"form\"",
-            "form { disabled: disabled_form; key: \"form\"",
+            "ResettableForm {",
+            "ResettableForm(disabled: disabled_form) {",
         )
         .replace(
-            "default-value: \"12\"; length: 4",
-            "default-value: \"1234\"; length: 4; on complete(value) => emit completed(value)",
+            "default_value: \"12\", length: 4) {",
+            "default_value: \"1234\", length: 4) {\n                        on complete(value) => emit completed(value)",
         );
     let mut scene = Scene::new(
         &source,
@@ -394,8 +397,11 @@ fn initial_reset_tracks_added_removed_and_replaced_field_members() {
         r#"@fret(1)
 extern swap: Bool
 extern added: Bool
+component ResettableForm() wraps headless::Form {
+    col(key: "form") { slot }
+}
 export component Main() {
-    form(key: "form") {
+    ResettableForm {
         field(key: "member") {
             row as export part input {
                 if (!swap) {

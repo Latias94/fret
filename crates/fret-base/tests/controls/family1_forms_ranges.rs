@@ -79,6 +79,13 @@ const RANGES: &str = r#"
 @fret(1)
 extern alternate: Bool
 extern values: List<Number>?
+component Split() wraps headless::SplitPane {
+    row(key: "split", default_value: 0.6, w: 220px, h: 28px) {
+        row as part first
+        row(key: "divider", w: 8px, h: 28px) as part handle
+        row as part second
+    }
+}
 export component Main() {
     col(gap: 12px) {
         slider &slider(
@@ -96,11 +103,7 @@ export component Main() {
                 row &high(key: "high", w: 10px, h: 12px) as export part thumb
             }
         }
-        split_pane &split(key: "split", default_value: 0.6, w: 220px, h: 28px) {
-            row as export part first
-            row &divider(key: "divider", w: 8px) as export part handle
-            row as export part second
-        }
+        Split()
         scroll_area &area(key: "area", w: 220px, h: 120px) {
             if !alternate {
                 scroll_view(key: "old-view", axis: .both, w: 220px, h: 120px) as export part viewport {
@@ -193,10 +196,12 @@ impl Ui {
     }
 
     fn layout(&mut self) {
-        self.tree.layout(
-            LayoutPass::new(ViewportMetrics::new([320.0, 260.0])).with_text(&mut self.text, 1.0),
-        );
-        self.base.sync_range_layout(&mut self.tree);
+        for _ in 0..2 {
+            self.tree.layout(
+                LayoutPass::new(ViewportMetrics::new([320.0, 260.0])).with_text(&mut self.text, 1.0),
+            );
+            self.base.sync_range_layout(&mut self.tree);
+        }
     }
 
     fn node(&self, key: &str) -> NodeId {
@@ -259,7 +264,12 @@ impl Ui {
 
     fn focus(&mut self, key: &str) {
         let node = self.node(key);
-        assert!(self.tree.set_focus_in(self.mount.root(), node));
+        assert!(
+            self.tree.set_focus_in(self.mount.root(), node),
+            "{key}: {:?}, {:?}",
+            self.tree.visual_bounds(node),
+            self.tree.semantic_node(node)
+        );
     }
 
     fn replace_text(&mut self, key: &str, text: &str) {

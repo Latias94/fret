@@ -719,10 +719,7 @@ export component Root() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let initial = store.path("initial_rows");
-    let rows = UiValue::from(vec![UiValue::from(std::collections::BTreeMap::from([
-        ("id".into(), UiValue::U64(2)),
-        ("enabled".into(), UiValue::Bool(false)),
-    ]))]);
+    let rows = UiValue::List([UiValue::List([UiValue::U64(2), UiValue::Bool(false)].into())].into());
     assert!(store.set(initial, rows.clone()));
     let mut fixtures = [(); 2].map(|_| {
         let mount = controls

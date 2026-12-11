@@ -100,6 +100,7 @@ pub struct ControlState {
     mount_instance: Option<InstanceId>,
     value_state: PortValueState,
     pub(crate) parts: SmallVec<[PartBinding; 6]>,
+    self_part: Option<PartId>,
     behavior: Behavior,
     keys: FxHashMap<NodeId, SmolStr>,
     decorator_anchor: Option<NodeId>,
@@ -196,7 +197,7 @@ impl ControlState {
     pub fn issue(&self) -> Option<&WriteIssue> {
         self.issue.as_ref()
     }
-    /// Lists the indexed authored part bindings for this control.
+    /// Lists the indexed descendant part bindings for this control.
     pub fn parts(&self) -> &[PartBinding] {
         &self.parts
     }
@@ -212,12 +213,13 @@ impl ControlState {
             _ => self.keys.get(&node).map(SmolStr::as_str),
         }
     }
-    /// Returns the first node bound to the role, including an implicit decorator trigger.
+    /// Returns the first node bound to the role, falling back to the root or decorator trigger.
     pub fn part(&self, part: PartId) -> Option<NodeId> {
         self.parts
             .iter()
             .find(|binding| binding.owner.part == part)
             .map(|binding| binding.node)
+            .or_else(|| (self.self_part == Some(part)).then_some(self.root))
             .or_else(|| {
                 (part == crate::registry::TRIGGER)
                     .then_some(self.decorator_anchor)
@@ -349,6 +351,13 @@ impl<'mount> ControlMount<'mount> {
         match self {
             Self::Source(mount) => mount.is_live_node(node).then(|| mount.part(node)).flatten(),
             Self::Bundle(mount) => mount.live_part(node),
+        }
+    }
+
+    fn self_part(self, node: NodeId) -> Option<&'mount str> {
+        match self {
+            Self::Source(mount) => mount.self_part(node),
+            Self::Bundle(mount) => mount.live_self_part(node),
         }
     }
 
@@ -982,7 +991,23 @@ impl BaseRuntime {
         candidates.dedup();
         for &node in &candidates {
             if let Some(spec) = mount.spec(node).filter(|_| tree.kind(node).is_some()) {
+                let previous = self.mount_control(instance, node);
                 let id = self.ensure_control(node, spec, instance);
+                let self_part = mount
+                    .self_part(node)
+                    .and_then(|name| spec.parts.iter().find(|part| part.name == name))
+                    .map(|part| part.id());
+                if previous == Some(id) && self.controls[id].self_part != self_part {
+                    if !delta.sessions_reset.contains(&node) {
+                        self.retire_control_lifecycle(tree, store, id, LifecycleRetire::SessionReset);
+                        tree.reset_interactive_state(node);
+                    }
+                    if let Some(projector) = &self.projector {
+                        projector.clear(tree, node);
+                    }
+                    tree.set_strict_pointer_tap(node, false);
+                }
+                self.controls[id].self_part = self_part;
                 self.mount_controls
                     .entry(instance)
                     .or_insert_with(|| MountedControls {
@@ -1444,6 +1469,7 @@ impl BaseRuntime {
                 mount_instance: Some(instance),
                 value_state: PortValueState::new(id),
                 parts: SmallVec::new(),
+                self_part: None,
                 behavior: Behavior::new(spec.kind),
                 keys: FxHashMap::default(),
                 decorator_anchor: None,
@@ -1669,6 +1695,9 @@ impl BaseRuntime {
         }
         if let Some(projector) = &self.projector {
             projector.clear(tree, control.root);
+        }
+        if control.self_part.is_some() {
+            tree.set_strict_pointer_tap(control.root, false);
         }
         for binding in control.parts {
             self.owners.remove(&binding.node);

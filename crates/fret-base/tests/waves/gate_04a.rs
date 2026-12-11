@@ -41,7 +41,7 @@ export component PaperMachine() {
         toggle &relay(key: "relay", disabled: muted, @TOGGLE@) {
             @TOGGLE_EVENT@
             row &cradle(key: "cradle", h: 28px) {
-                text &reed("Relay", key: "reed", skin: Relay, hit: .opaque, a11y_label: "Relay") as export part trigger
+                text &reed("Relay", key: "reed", w: 80px, h: 28px, skin: Relay, hit: .opaque, a11y_label: "Relay") as export part trigger
             }
         }
         tabs &folios(key: "folios", @TABS@) {
@@ -1583,9 +1583,15 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
 
     let from = ui.node("reed");
     let next = source
-        .replace("as export part trigger", "as export part trim")
+        .replace(
+            r#"a11y_label: "Relay") as export part trigger"#,
+            r#"a11y_label: "Relay") as export part trim"#,
+        )
         .replace(r#"key: "cradle", h: 28px) {"#, r#"key: "cradle", h: 28px) as export part trigger {"#)
-        .replace("as export part handle", "as export part trim");
+        .replace(
+            r#"key: "rail", w: 40px, h: 30px) as export part handle"#,
+            r#"key: "rail", w: 40px, h: 30px) as export part trim"#,
+        );
     ui.reload(&next).unwrap();
     let delta = ui.runtime.take_delta();
     let to = ui.node("cradle");
@@ -1700,6 +1706,10 @@ fn overlay_retirement_preserves_intent_and_only_an_accepted_attempt_dismisses() 
 fn attach_consumes_the_baseline_before_immediate_unmount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
+    for (name, value) in HOST_PATHS.into_iter().zip(defaults()) {
+        let path = store.path(name);
+        assert!(store.set(path, value));
+    }
     let mut runtime = BaseRuntime::default();
     let mut mount = parse_blueprint(&skin(TWO_WAY))
         .unwrap()

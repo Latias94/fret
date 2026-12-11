@@ -25,7 +25,15 @@ struct Scene {
 
 impl Scene {
     fn new(source: &str) -> Self {
-        let (base, tree, store, mount) = crate::common::mount(source, "Main", DataStore::new());
+        Self::with_externs(source, &[])
+    }
+
+    fn with_externs(source: &str, extern_paths: &[&str]) -> Self {
+        let mut store = DataStore::new();
+        for path in extern_paths {
+            store.path(path);
+        }
+        let (base, tree, store, mount) = crate::common::mount(source, "Main", store);
         let mut scene = Self {
             tree,
             store,
@@ -55,7 +63,7 @@ impl Scene {
     }
 
     fn set(&mut self, path: &str, value: bool) {
-        let path = self.store.path(path);
+        let path = self.store.find_path(path).unwrap();
         assert!(self.store.set(path, UiValue::Bool(value)));
     }
 
@@ -202,7 +210,7 @@ fn modal_backdrop_dismissal_blocks_background_checkbox_activation() {
 
 #[test]
 fn late_popover_close_receipt_preserves_a_new_child_dialog() {
-    let mut scene = Scene::new(
+    let mut scene = Scene::with_externs(
         r#"
     @fret(1)
     extern parent_open: Bool = "parent_open"
@@ -225,6 +233,7 @@ fn late_popover_close_receipt_preserves_a_new_child_dialog() {
         }
     }
     "#,
+        &["parent_open", "child_open"],
     );
     scene.set("parent_open", true);
     scene.set("child_open", false);
@@ -285,10 +294,10 @@ fn late_popover_close_receipt_preserves_a_new_child_dialog() {
 fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() {
     for prop in [
         "display: blocked ? .none : .auto",
-        "aria_hidden: blocked",
+        "a11y: blocked ? .decorative : .auto",
         "disabled: blocked",
     ] {
-        let mut scene = Scene::new(&format!(
+        let mut scene = Scene::with_externs(&format!(
             r#"
         @fret(1)
         extern shown: Bool = "shown"
@@ -309,7 +318,7 @@ fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() 
             }}
         }}
         "#
-        ));
+        ), &["shown", "blocked"]);
         let panel = scene.node("panel");
         scene.focus("background");
         scene.set("blocked", false);

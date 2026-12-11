@@ -78,9 +78,9 @@ export component Main() {
 "#;
 
 const TREE: &str = r#"@fret(1)
-action renamed(key: RowKey, label: String) = "tree.rename"
+action renamed(key: String, label: String) = "tree.rename"
 component RenameTree() wraps headless::TreeView {
-    event rename(key: RowKey, label: String)
+    event rename(key: String, label: String)
     col(key: "tree", row_height: 32, w: 500px, h: 96px, row_template: "RenameRow", row_capacity: 3, row_overscan: 0) {
         scroll_view(w: 500px, h: 96px, axis: .y) {
             host_slot(key: "rows") as export part content

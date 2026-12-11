@@ -638,6 +638,140 @@ fn secondary_press_retires_the_hold_before_context_input() {
 }
 
 #[test]
+fn wrapped_choices_activate_on_their_single_root_trigger() {
+    let mut ui = Harness::new(
+        r#"@fret(1)
+action activated()
+export component Checkbox() wraps headless::Checkbox {
+    row(key: "check", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Check", selectable: false)
+    }
+}
+export component Switch() wraps headless::Switch {
+    row(key: "switch", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Switch", selectable: false)
+    }
+}
+export component Toggle() wraps headless::Toggle {
+    row(key: "toggle", w: 120dp, h: 32dp) as export part trigger {
+        on click => emit activated()
+        text("Toggle", selectable: false)
+    }
+}
+export component Page() {
+    col {
+        Checkbox()
+        Switch()
+        Toggle()
+    }
+}
+"#,
+        "Page",
+    );
+    for (key, role) in [
+        ("check", SemanticsRole::CheckBox),
+        ("switch", SemanticsRole::Switch),
+        ("toggle", SemanticsRole::Button),
+    ] {
+        let node = ui.node(key);
+        assert_eq!(ui.mount.self_part(node), Some("trigger"));
+        assert_eq!(ui.control(key).part(fret_base::PartId("trigger")), Some(node));
+        assert_eq!(ui.semantics(key).role, role);
+        assert!(ui.semantics(key).actions.contains(SemanticsActions::ACTIVATE));
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(false));
+
+        ui.pointer(key, true);
+        ui.pointer(key, false);
+        assert_eq!(ui.tree.focused(), Some(node));
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(true));
+        assert!(ui.tree.pseudo_state(node).contains(PseudoState::CHECKED));
+        assert_eq!(ui.semantics(key).role, role);
+        assert_eq!(ui.action_count("activated"), 1);
+
+        ui.tap_space();
+        assert_eq!(ui.control(key).accepted_value(), &UiValue::Bool(false));
+        assert!(!ui.tree.pseudo_state(node).contains(PseudoState::CHECKED));
+        assert_eq!(ui.semantics(key).role, role);
+        assert_eq!(ui.action_count("activated"), 1);
+    }
+}
+
+#[test]
+fn verified_bundle_activates_single_root_button_and_hold_button() {
+    use fret_base::{CONTROL_TAGS, PartId};
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
+
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+action clicked()
+action held()
+component Button() wraps headless::Button {
+    row(key: "button", w: 120dp, h: 32dp) as part trigger {
+        on press => emit clicked()
+        text("Button", selectable: false)
+    }
+}
+component HoldButton() wraps headless::HoldButton {
+    row(key: "hold", w: 120dp, h: 32dp, hold_duration: 100ms) as part trigger {
+        on press => emit held()
+        text("Hold", selectable: false)
+    }
+}
+export component Page() {
+    col {
+        Button()
+        HoldButton()
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut runtime = BaseRuntime::default();
+    let mount = bundle
+        .mount(
+            "Page",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                actions: &["clicked", "held"],
+                tags: CONTROL_TAGS,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    runtime.attach_bundle(&mut tree, &mut store, &mount).unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 120.0])));
+    let surface = mount.root();
+    for (key, action, hold) in [("button", "clicked", false), ("hold", "held", true)] {
+        let node = tree.find_by_key(surface, key).unwrap();
+        let control = runtime.state(runtime.control(node).unwrap()).unwrap();
+        assert_eq!(mount.live_self_part(node), Some("trigger"));
+        assert_eq!(control.part(PartId("trigger")), Some(node));
+        assert_eq!(tree.semantic_node(node).unwrap().role, SemanticsRole::Button);
+        let [down, up] = crate::common::click_events(crate::common::center(&tree, node));
+        runtime.dispatch(&mut tree, &mut store, surface, down, Default::default());
+        assert_eq!(tree.focused(), Some(node));
+        if hold {
+            assert_eq!(tree.state_attr(node, "data-state"), Some("holding"));
+            let deadline = tree.next_gesture_deadline().unwrap();
+            let _ = tree.advance_gestures(deadline);
+            runtime.advance(&mut tree, &mut store, 1, Duration::ZERO);
+        }
+        runtime.dispatch(&mut tree, &mut store, surface, up, Default::default());
+        let actions: Vec<_> = store.publish_frame(&mut tree, []).unwrap().into_actions().collect();
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, action: id, .. }]
+                if *source == node && store.action_interner().resolve(*id) == Some(action)),
+            "{key}: {actions:?}"
+        );
+    }
+}
+
+#[test]
 fn touch_switch_yields_vertical_pan_and_uses_inherited_direction() {
     let source = r#"@fret(1)
 export component SwitchPage() {

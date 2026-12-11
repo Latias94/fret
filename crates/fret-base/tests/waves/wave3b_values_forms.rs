@@ -94,8 +94,10 @@ const NUMBER: &str = r#"
 @fret(1)
 export component Main() {
     drag_number(key: "number", default_value: 20.0, precision: 2) {
-        row(key: "handle", w: 40px, h: 24px) as export part handle
-        text_input(key: "editor", w: 100px, h: 24px) as export part input
+        row {
+            row(key: "handle", w: 40px, h: 24px, hit: .opaque) as export part handle
+            text_input(key: "editor", w: 100px, h: 24px) as export part input
+        }
     }
 }
 "#;

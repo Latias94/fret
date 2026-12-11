@@ -21,7 +21,7 @@ use crate::{
     LocalSlotId, MountedParts, PortDelta, PortKind, PortMode, ValuePort, WriteIssue, WriteOutcome,
     WriteRejection,
     controls::Behavior,
-    port::{ReadPort, WriteRoute},
+    port::WriteRoute,
     registry::INPUT,
     write::{Draft, DraftMode},
 };
@@ -296,10 +296,7 @@ impl PortTransaction<'_> {
             writer: None,
             address_revision: None,
             readback_prop: match self.control.port {
-                ValuePort::AuthoredControlled {
-                    read: ReadPort::Binding(_),
-                    ..
-                } => self.property,
+                ValuePort::AuthoredControlled { .. } => self.property,
                 _ => None,
             },
             submitted_frame: 0,

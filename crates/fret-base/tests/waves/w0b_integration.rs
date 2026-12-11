@@ -209,7 +209,9 @@ fn authored_seat_scopes_rebind_and_expire_with_the_seat_or_mount() {
     let mut store = DataStore::new();
     let source = r#"@fret(1)
 export component Main() {
-    row(key: "player") @input_seat(.player) @input_seat(.hud)
+    col &hud @input_seat(.hud) {
+        row(key: "player") @input_seat(.player)
+    }
 }
     "#;
     let options = || MountOptions {
@@ -227,7 +229,7 @@ export component Main() {
         .unwrap();
     let root = mount.root();
     let player = tree.find_by_key(root, "player").unwrap();
-    assert_eq!(tree.seat_default_scope(SeatId(1)), Some(root));
+    assert_eq!(tree.seat_default_scope(SeatId(1)), mount.named_node("hud"));
     assert_eq!(tree.seat_default_scope(SeatId(2)), Some(player));
     let mut other = runtime
         .mount(
@@ -255,7 +257,7 @@ export component Main() {
     runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
     assert_eq!(tree.seat_default_scope(SeatId(3)), Some(player));
     runtime.unmount(&mut tree, &mut store, &mut mount);
-    assert_eq!(tree.seat_default_scope(SeatId(1)), Some(other.root()));
+    assert_eq!(tree.seat_default_scope(SeatId(1)), other.named_node("hud"));
     assert_eq!(tree.seat_default_scope(SeatId(3)), None);
     runtime.unmount(&mut tree, &mut store, &mut other);
     assert_eq!(tree.seat_default_scope(SeatId(2)), None);

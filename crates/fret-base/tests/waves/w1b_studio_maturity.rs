@@ -2,7 +2,7 @@ use crate::common::center;
 
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, TreeRow};
+use fret_base::{BaseRuntime, TreeRow, TreeViewSkin};
 use fret_core::{
     ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, PointerButton, PointerId,
     UiAction, UiTree, UiValue,
@@ -34,20 +34,28 @@ export component Main() {
             step: 1.0,
             wrap_around: true,
         ) {
-            row(key: "angle_handle", w: 120px, h: 32px) as export part handle
-            text_input(key: "angle_input", w: 120px, h: 32px) as export part input
+            row {
+                row(key: "angle_handle", w: 120px, h: 32px, hit: .opaque) as export part handle
+                text_input(key: "angle_input", w: 120px, h: 32px) as export part input
+            }
         }
         drag_number &single_ctrl(key: "single", value <=> single, min: -100.0, max: 100.0, scrub_input: true) {
-            row(key: "single_handle", w: 120px, h: 32px) as export part handle
-            text_input(key: "single_input", w: 120px, h: 32px) as export part input
+            row {
+                row(key: "single_handle", w: 120px, h: 32px, hit: .opaque) as export part handle
+                text_input(key: "single_input", w: 120px, h: 32px) as export part input
+            }
         }
         drag_number &rel_ctrl(key: "rel", value <=> host_single, relative: true, min: -100.0, max: 100.0) {
-            row(key: "rel_handle", w: 120px, h: 32px) as export part handle
-            text_input(key: "rel_input", w: 120px, h: 32px) as export part input
+            row {
+                row(key: "rel_handle", w: 120px, h: 32px, hit: .opaque) as export part handle
+                text_input(key: "rel_input", w: 120px, h: 32px) as export part input
+            }
         }
         drag_number &mixed_ctrl(key: "mixed", value <=> host_mixed, relative: true) {
-            row(key: "mixed_handle", w: 120px, h: 32px) as export part handle
-            text_input(key: "mixed_input", w: 120px, h: 32px) as export part input
+            row {
+                row(key: "mixed_handle", w: 120px, h: 32px, hit: .opaque) as export part handle
+                text_input(key: "mixed_input", w: 120px, h: 32px) as export part input
+            }
         }
     }
 }
@@ -284,7 +292,7 @@ fn tree_view_visible_span_external_transfer_drop_and_spring_load_expand() {
 action on_drop(external: Bool, kind: u64, handles: List<u64>, text: String?, target: String, zone: String) = "tree.drop"
 component AssetTree() wraps headless::TreeView {
     event drop(external: Bool, kind: u64, handles: List<u64>, text: String?, target: String, zone: String)
-    col(key: "tv", w: 300px, h: 72px, row_height: 24, row_template: "Row", row_capacity: 5, external_drop_kind: 91) {
+    col(key: "tv", w: 300px, h: 72px, row_height: 24) {
         scroll_view(key: "scroll", w: 300px, h: 72px, axis: .y) {
             host_slot(key: "content", w: .fill, h: .fit) as part content
         }
@@ -324,6 +332,11 @@ export component Row() {
     let root = mount.root();
     let tv_node = tree.find_by_key(root, "tv").unwrap();
     let tv_id = runtime.control(tv_node).unwrap();
+    let skin = TreeViewSkin::new(mount.module().clone(), "Row", 5)
+        .with_external_drop_kind(ASSET_KIND);
+    runtime
+        .set_tree_view_skin(&mut tree, &mut store, &mount, tv_id, skin)
+        .unwrap();
 
     let mut rows = vec![TreeRow::new("folder", "Folder")];
     rows.push(TreeRow {

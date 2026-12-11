@@ -474,10 +474,9 @@ fn carousel_controls_swipe_and_deadline_pause() {
     let mut ui = Scene::new(
         r#"
     @fret(1)
-    export component Main() {
-        col(w: 320px, h: 240px) {
-            carousel(key: "carousel", w: 165px, loop: true, slides_per_page: 2, autoplay: 100) {
-                row(key: "one", w: 150px, h: 50px) as export part slide
+    component PreviewCarousel() wraps headless::Carousel {
+        col(key: "carousel", w: 165px, loop: true, slides_per_page: 2, autoplay: 100) {
+                row(key: "one", w: 150px, h: 50px, hit: .opaque) as export part slide
                 row(key: "two", w: 150px, h: 50px) as export part slide
                 row(key: "three", w: 150px, h: 50px) as export part slide
                 row {
@@ -486,7 +485,11 @@ fn carousel_controls_swipe_and_deadline_pause() {
                     button(key: "dot1", label: "First page", w: 18px, h: 28px) as export part dot
                     button(key: "dot2", label: "Second page", w: 18px, h: 28px) as export part dot
                 }
-            }
+        }
+    }
+    export component Main() {
+        col(w: 320px, h: 240px) {
+            PreviewCarousel()
         }
     }
     "#,

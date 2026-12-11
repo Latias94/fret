@@ -1507,7 +1507,7 @@ impl Range {
             } else {
                 FocusMode::None
             };
-            set_focus_mode(tree, part, focus);
+            tree.set_control_focus_mode(part, Some(focus));
             tree.set_control_activation(part, focus != FocusMode::None);
             tree.set_control_keys(
                 part,
@@ -1995,14 +1995,6 @@ fn absolute(tree: &mut UiTree, node: NodeId) {
         let _ = tree
             .node_mut(node)
             .and_then(|mut node| node.edit_style(|style| style.position = Position::Absolute));
-    }
-}
-
-fn set_focus_mode(tree: &mut UiTree, node: NodeId, focus: FocusMode) {
-    if tree.focus_mode(node) != focus {
-        let _ = tree
-            .node_mut(node)
-            .and_then(|mut node| node.edit_style(|style| style.focus_mode = focus));
     }
 }
 

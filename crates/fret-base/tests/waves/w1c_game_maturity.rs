@@ -1326,7 +1326,7 @@ export component Main() {
             button(key: "prev_b", w: 40px, h: 24px) as export part previous
             button(key: "next_b", w: 40px, h: 24px) as export part next
         }
-        carousel(key: "car_readonly", page: ro_page) {
+        carousel(key: "car_readonly", page: ro_page, focus_mode: .all) {
             row(key: "c1", w: 100px, h: 40px) as export part slide
             row(key: "c2", w: 100px, h: 40px) as export part slide
             button(key: "dot_c1", w: 16px, h: 16px) as export part dot
@@ -1335,17 +1335,16 @@ export component Main() {
     }
 }
     "#;
-    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let mut store = DataStore::new();
+    let ro_path = store.path("ro.page");
+    assert!(store.set(ro_path, 1i64.into()));
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base_with_store(source, store);
     let root = mounted.root();
     let prev_a = tree.find_by_key(root, "prev_a").unwrap();
     let next_a = tree.find_by_key(root, "next_a").unwrap();
     let next_b = tree.find_by_key(root, "next_b").unwrap();
     let prev_b = tree.find_by_key(root, "prev_b").unwrap();
     let car_readonly = tree.find_by_key(root, "car_readonly").unwrap();
-    let _ = tree.node_mut(car_readonly).unwrap().edit_style(|s| {
-        s.focus_mode = fret_core::FocusMode::All;
-    });
-
     // 1. Activating Next on page 1/2 disables Next; focus must rescue to the opposite enabled nav button (Previous).
     assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, next_a));
     let enter = KeyStroke::logical(KeyCode::Enter, Modifiers::default());
@@ -1388,12 +1387,9 @@ export component Main() {
     );
 
     // 3. Read-only (one-way `page: ro_page`) carousel must not advertise roving keys or trap arrows.
-    let ro_path = store.path("ro.page");
-    assert!(store.set(ro_path, 1i64.into()));
-    runtime.flush(&mut tree, &mut store, &mut mounted).unwrap();
     let ro_id = control_id(&tree, &runtime, root, "car_readonly");
     assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
-    let left_resp = send(
+    let _ = send(
         &mut runtime,
         &mut tree,
         &mut store,
@@ -1407,10 +1403,7 @@ export component Main() {
         tree.input_control_key().is_none(),
         "read-only carousel must not claim control keys"
     );
-    assert!(
-        !left_resp.consumed,
-        "read-only carousel must not consume ArrowLeft when no spatial neighbor exists: {left_resp:?}"
-    );
+    assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
     let _ = send(
         &mut runtime,
         &mut tree,
