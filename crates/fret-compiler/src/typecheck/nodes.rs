@@ -173,7 +173,7 @@ fn common_property(name: &str) -> bool {
         // Inherited typography and text leaf styling.
         | "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
         | "font_style" | "font_numeric" | "letter_spacing" | "lang" | "overflow_wrap" | "text_style"
-        | "max_lines" | "truncate" | "text_outline" | "text_shadow" | "typography_boundary" | "visible_ratio" | "visible_chars" | "visible_chars_mode"
+        | "max_lines" | "truncate" | "text_outline" | "text_shadow" | "typography_boundary" | "visible_ratio" | "visible_chars" | "visible_chars_mode" | "text_effect"
         // Accessibility, interaction and controller part metadata.
         | "a11y" | "a11y_label" | "a11y_role" | "a11y_live" | "a11y_invalid" | "a11y_description"
         | "a11y_keyshortcuts" | "role" | "tab_index" | "labelled_by" | "described_by" | "description"

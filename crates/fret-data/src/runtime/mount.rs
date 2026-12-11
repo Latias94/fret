@@ -745,6 +745,8 @@ struct Retained {
     transform: bool,
     gradient: bool,
     material: bool,
+    text_reveal_mask: u8,
+    media_mask: u8,
     motion: Option<Box<motion::Projection>>,
 }
 

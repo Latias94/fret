@@ -9,7 +9,7 @@ use fret_core::{
         ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector,
         GestureRegistration, GestureSpec, OwnerStamp, PointerLockCursor, SequencePhase,
     },
-    layout::{AxisSizing, ContainerTopology, FlexDirection, Length, Position},
+    layout::{AxisSizing, ContainerTopology, Length, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsNumeric,
         SemanticsRole as Role,
@@ -1152,18 +1152,6 @@ impl Range {
                 let topology = match self.axis {
                     Orientation::Horizontal => ContainerTopology::Row,
                     Orientation::Vertical => ContainerTopology::Col,
-                };
-                let topology = if tree.style(root).is_some_and(|style| {
-                    style.topology == Some(ContainerTopology::Flow)
-                        && style.flex_direction
-                            == match self.axis {
-                                Orientation::Horizontal => FlexDirection::Row,
-                                Orientation::Vertical => FlexDirection::Column,
-                            }
-                }) {
-                    ContainerTopology::Flow
-                } else {
-                    topology
                 };
                 LayoutOverride::apply(
                     &mut layout.topology,
