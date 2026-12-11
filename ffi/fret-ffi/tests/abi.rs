@@ -10,7 +10,21 @@ use fret_ffi::*;
 
 #[test]
 fn c99_and_rust_agree_on_public_structs() {
-    let mut c = String::from("#include <stdio.h>\n#include \"fret.h\"\nint main(void) {\n");
+    let mut c = String::from(
+        r#"#include <stdio.h>
+#include "fret.h"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+int main(void) {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+        return 1;
+    }
+#endif
+"#,
+    );
     let mut rust = String::new();
     macro_rules! layout {
         ($ty:ident, $($field:ident),* $(,)?) => {{
@@ -193,8 +207,11 @@ fn c99_and_rust_agree_on_public_structs() {
     layout!(FretShaderModule, code, vertex_entry, fragment_entry);
     c.push_str("return 0;\n}\n");
 
-    let target =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fret-abi-{}", std::process::id()));
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "fret-abi-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX,
+    ));
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
     let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-I"])

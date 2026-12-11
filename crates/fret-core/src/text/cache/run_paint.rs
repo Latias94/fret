@@ -16,19 +16,23 @@ use crate::text::{
     typography::VisualGroup,
 };
 
-use super::RevealGroup;
+use super::{RevealGroup, StyleBudget};
 
-pub(super) fn push_span_metrics(builder: &mut RangedBuilder<'_, Brush>, spans: &[LayoutSpan<'_>]) {
+pub(super) fn push_span_metrics(
+    builder: &mut RangedBuilder<'_, Brush>,
+    spans: &[LayoutSpan<'_>],
+    budget: &mut StyleBudget,
+) {
     for span in spans {
         let range = &span.range;
         if let Some(style) = span.style {
-            builder.push(style, range.clone());
+            budget.push(builder, style, range.clone());
         }
         if let Some(size) = span.size {
-            builder.push(StyleProperty::FontSize(size), range.clone());
+            budget.push(builder, StyleProperty::FontSize(size), range.clone());
         }
         if let Some(weight) = span.weight {
-            builder.push(weight, range.clone());
+            budget.push(builder, weight, range.clone());
         }
         if let Some(variations) = span.variations {
             let settings: SmallVec<[FontVariation; 2]> = variations
@@ -36,7 +40,8 @@ pub(super) fn push_span_metrics(builder: &mut RangedBuilder<'_, Brush>, spans: &
                 .filter(|(_, value)| value.is_finite())
                 .map(|(tag, value)| FontVariation::new(Tag::new(tag), *value))
                 .collect();
-            builder.push(
+            budget.push(
+                builder,
                 StyleProperty::FontVariations(FontVariations::from(settings.as_slice())),
                 range.clone(),
             );
@@ -44,7 +49,7 @@ pub(super) fn push_span_metrics(builder: &mut RangedBuilder<'_, Brush>, spans: &
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct SpanPaint {
     foreground: Option<Color>,
     background: Option<Color>,
@@ -52,12 +57,18 @@ pub(super) struct SpanPaint {
     lines: TextDecorationLine,
 }
 
-#[derive(Default)]
-pub(super) struct PaintSpans(SmallVec<[(Range<usize>, SpanPaint); 8]>);
+#[derive(Debug, Default)]
+pub(super) struct PaintSpans(Vec<(Range<usize>, SpanPaint)>);
 
 impl PaintSpans {
-    pub(super) fn new(rich: &RichText, map: Option<&DisplayMap>, len: usize) -> Self {
-        let mut spans = Self::default();
+    pub(super) fn rebuild(
+        &mut self,
+        rich: Option<&RichText>,
+        map: Option<&DisplayMap>,
+        len: usize,
+    ) {
+        self.0.clear();
+        let Some(rich) = rich else { return };
         span_segments(
             rich.spans_in_display(map, len),
             |s| {
@@ -81,17 +92,20 @@ impl PaintSpans {
                     decoration: color.and_then(|s| s.decoration_color),
                     lines,
                 };
-                if let Some((last, previous)) = spans.0.last_mut()
+                if let Some((last, previous)) = self.0.last_mut()
                     && last.end == range.start
                     && *previous == paint
                 {
                     last.end = range.end;
                 } else {
-                    spans.0.push((range, paint));
+                    self.0.push((range, paint));
                 }
             },
         );
-        spans
+    }
+
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(Range<usize>, SpanPaint)>()
     }
 
     pub(super) fn is_empty(&self) -> bool {

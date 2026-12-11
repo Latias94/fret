@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use super::{DocRevision, TextEditState, buffer::EditBuffer};
 use crate::{ChangeSource, NodeId, OccupantId, SeatId, SeatStamp, UiTree, behaviors::Interaction};
 
@@ -12,7 +10,7 @@ pub(super) struct EditorOwner {
 #[derive(Debug)]
 pub(super) struct EditorSession {
     pub owner: EditorOwner,
-    pub baseline: Arc<EditBuffer>,
+    pub baseline: EditBuffer,
 }
 
 /// Credentials for a deferred input operation against the current document and seat.

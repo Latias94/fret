@@ -1,16 +1,15 @@
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 use fret_render::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     Composition, RevisionRange, TextEditState, TextLayoutCache,
-    buffer::EditBuffer,
     edit::{
         LINE_BREAKS, grapheme_ceil, grapheme_floor, is_grapheme_boundary, replacement_caret,
         single_line_text,
     },
-    history::{EditKind, EditSelection},
+    history::{Edit, EditKind, EditSelection},
 };
 use crate::{
     NodeId, UiTree,
@@ -247,8 +246,8 @@ impl TextEditState {
                 selection: self.selection_state(),
             }
         });
-        let draft = EditBuffer::replacement(self.draft(), span, text);
-        let content = draft.as_deref().unwrap_or(self.draft());
+        let changed = self.document.draft.replace(span, text);
+        let content = self.draft();
         let selection = selected.map_or_else(
             || replacement_caret(content, marked.start, text),
             |range| {
@@ -261,7 +260,7 @@ impl TextEditState {
                 selection
             },
         );
-        self.apply_document(draft.map(Arc::new), selection);
+        self.apply_document(changed, selection);
         composition.owned = self.stamp_ime_range(marked);
         self.document.composition = Some(composition);
         self.ime_commit = ImeCommitState::Idle;
@@ -274,8 +273,8 @@ impl TextEditState {
         let Some(mark) = self.document.composition.take() else {
             return false;
         };
-        let draft = EditBuffer::replacement(self.draft(), range, &mark.replaced);
-        self.apply_document(draft.map(Arc::new), mark.selection);
+        let changed = self.document.draft.replace(range, &mark.replaced);
+        self.apply_document(changed, mark.selection);
         self.document.history.stop_coalescing();
         true
     }
@@ -283,21 +282,24 @@ impl TextEditState {
     pub(super) fn commit_mark(&mut self, text: Option<&str>) -> Option<bool> {
         let range = self.marked_range()?;
         let mark = self.document.composition.take()?;
-        let text = text.unwrap_or(&self.document.draft[range.clone()]);
-        let draft = EditBuffer::replacement(&self.document.draft, range.clone(), text);
-        let after = replacement_caret(
-            draft.as_deref().unwrap_or(&self.document.draft),
-            range.start,
-            text,
-        );
-        let changed = self.document.history.record(
-            range.start,
-            &mark.replaced,
-            text,
-            [mark.selection, after],
-            EditKind::Isolated,
-        );
-        self.apply_document(draft.map(Arc::new), after);
+        let start = range.start;
+        let len = text.map_or(range.len(), str::len);
+        let content_changed = text.is_some_and(|text| self.document.draft.replace(range, text));
+        let text = &self.document.draft[start..start + len];
+        let after = replacement_caret(&self.document.draft, start, text);
+        let changed = if mark.replaced.as_str() != text {
+            self.document.share_source = false;
+            self.document.history.record(
+                Edit::new(start, mark.replaced, text),
+                [mark.selection, after],
+                EditKind::Isolated,
+                &self.document.draft,
+            )
+        } else {
+            self.document.history.stop_coalescing();
+            false
+        };
+        self.apply_document(content_changed, after);
         Some(changed)
     }
 }
@@ -308,9 +310,10 @@ impl UiTree {
         &mut self,
         root: NodeId,
         id: NodeId,
-        text: &str,
+        candidate: &smol_str::SmolStr,
         selected: Option<Utf16Range>,
     ) -> bool {
+        let text = candidate.as_str();
         if text.is_empty() {
             return self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
         }
@@ -368,7 +371,7 @@ impl UiTree {
             return true;
         }
         edit.update_mark(span, text, selected);
-        self.sync_text_draft(id);
+        self.sync_text_draft_from(id, Some(candidate));
         true
     }
 
@@ -377,9 +380,10 @@ impl UiTree {
         let secret = self.secret_text(id);
         if let Some(edit) = self.text_edit_mut(id) {
             edit.reset_reveal();
-            edit.document.history.finish_groups();
             if secret {
                 edit.document.history.clear();
+            } else {
+                edit.document.history.stop_coalescing();
             }
         }
     }
@@ -402,7 +406,7 @@ impl UiTree {
             if matches!(end, PreeditEnd::AwaitCommit) || edit.pending_ime_range().is_none() {
                 return false;
             }
-            edit.apply_document(None, edit.selection_state());
+            edit.apply_document(false, edit.selection_state());
         }
         match end {
             PreeditEnd::AwaitCommit => {
@@ -747,6 +751,85 @@ mod tests {
             Default::default(),
         )
         .consumed
+    }
+
+    #[test]
+    fn inline_authoritative_updates_and_changing_preedit_do_not_allocate() {
+        use smol_str::SmolStr;
+
+        let (mut tree, id) = editor("");
+        let mut edit = TextEditState::default();
+        let authoritative = SmolStr::new_static("abcdefghijklmnopqrstuvwx");
+        let allocations = allocation_counter::measure(|| {
+            edit.sync_external_authoritative(authoritative);
+            assert_eq!(edit.draft().len(), 24);
+            edit.update_mark(0..24, "🦀🦀🦀🦀🦀🦀", None);
+            assert_eq!(edit.draft(), "🦀🦀🦀🦀🦀🦀");
+            assert!(edit.clear_mark());
+            for candidate in ["甲", "乙", "丙", "丁"] {
+                assert!(preedit(&mut tree, id, candidate, None));
+                assert_eq!(tree.text_edit(id).unwrap().draft(), candidate);
+            }
+            assert!(tree.discard_text_preedit(id, id));
+        });
+        assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn dispatch_reuses_the_incoming_text_for_full_draft_preedits_at_24_bytes() {
+        use smol_str::SmolStr;
+
+        let (mut tree, id) = editor("");
+        let authoritative = SmolStr::new("abcdefghijklmnopqrstuvwx");
+        let candidates = [
+            SmolStr::new("春夏秋冬春夏秋冬"),
+            SmolStr::new("🦀🦀🦀🦀🦀🦀"),
+        ];
+        let allocation = allocation_counter::measure(|| {
+            tree.set_text_authoritative(id, authoritative.clone())
+                .unwrap();
+            assert_eq!(tree.text_edit(id).unwrap().draft(), authoritative.as_str());
+            tree.set_text_authoritative(id, "").unwrap();
+            for candidate in &candidates {
+                assert_eq!(candidate.len(), 24);
+                let result = tree.dispatch(
+                    id,
+                    InputEvent::ImePreedit {
+                        text: candidate.clone(),
+                        selection_utf16: None,
+                    },
+                    Default::default(),
+                );
+                assert!(result.consumed);
+                assert_eq!(tree.text_edit(id).unwrap().draft(), candidate.as_str());
+                assert_eq!(tree.text_content(id).unwrap().as_str(), candidate.as_str());
+            }
+            assert!(tree.discard_text_preedit(id, id));
+        });
+        assert_eq!((allocation.count_total, allocation.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn window_blur_cancels_preedit_but_preserves_nested_undo_groups() {
+        let (mut tree, id) = editor("base");
+        assert!(tree.begin_undo_group(id));
+        assert!(tree.insert_text(id, id, "a", ChangeSource::Keyboard));
+        assert!(tree.begin_undo_group(id));
+        assert!(preedit(&mut tree, id, "編", None));
+        let _ = tree.dispatch(id, InputEvent::WindowFocus(false), Default::default());
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "basea");
+        assert!(tree.marked_range_utf16(id).is_none());
+        let _ = tree.dispatch(id, InputEvent::WindowFocus(true), Default::default());
+        assert!(tree.insert_text(id, id, "b", ChangeSource::Keyboard));
+        assert!(tree.end_undo_group(id));
+        assert!(tree.end_undo_group(id));
+        assert!(!tree.end_undo_group(id));
+        let undo = KeyStroke::logical(
+            KeyCode::Character("z".into()),
+            tree.shortcut_platform().primary_modifiers(),
+        );
+        assert!(tree.edit_history_key(id, id, &undo));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "base");
     }
 
     #[test]

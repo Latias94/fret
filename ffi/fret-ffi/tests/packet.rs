@@ -241,11 +241,14 @@ fn root_copy_layer_and_host_slot_keep_paint_order_with_exact_lifetimes() {
 
 #[test]
 fn real_glyphs_and_icons_share_a_guttered_dx12_shelf_and_replay_without_prior_uploads() {
-    let face = swash::FontRef::from_index(FONT, 0).unwrap();
+    use skrifa::MetadataProvider;
+
+    let face = skrifa::FontRef::from_index(FONT, 0).unwrap();
+    let charmap = face.charmap();
     let glyph = |character, x| PositionedGlyph {
         key: GlyphKey {
             font_id: 1,
-            glyph_id: face.charmap().map(character),
+            glyph_id: charmap.map(character).unwrap().to_u32().try_into().unwrap(),
             size_px_q4: 20 * 16,
         },
         x,

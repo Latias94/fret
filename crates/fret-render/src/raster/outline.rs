@@ -1,6 +1,8 @@
 use skrifa::outline::{DrawSettings, OutlineGlyph, OutlinePen};
 use zeno::{Bounds, Mask, Origin, Point, Scratch, Style, Transform, Vector, Verb};
 
+use crate::font::EMBOLDEN_MITER_LIMIT;
+
 use super::{MAX_RASTER_EXTENT, RasterImage, RasterPlacement};
 
 // Leave headroom before converting device coordinates to Zeno's fixed-point representation.
@@ -10,40 +12,72 @@ const MAX_COORDINATE: f32 = 65_536.0;
 pub(super) struct OutlinePath {
     pub(super) points: Vec<Point>,
     pub(super) verbs: Vec<Verb>,
+    limit: Option<usize>,
+    exhausted: bool,
 }
 
 impl OutlinePen for OutlinePath {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.points.push(Point::new(x, y));
-        self.verbs.push(Verb::MoveTo);
+        self.push(Verb::MoveTo, &[Point::new(x, y)]);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.points.push(Point::new(x, y));
-        self.verbs.push(Verb::LineTo);
+        self.push(Verb::LineTo, &[Point::new(x, y)]);
     }
 
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.points.extend([Point::new(cx, cy), Point::new(x, y)]);
-        self.verbs.push(Verb::QuadTo);
+        self.push(Verb::QuadTo, &[Point::new(cx, cy), Point::new(x, y)]);
     }
 
     fn curve_to(&mut self, cx: f32, cy: f32, dx: f32, dy: f32, x: f32, y: f32) {
-        self.points
-            .extend([Point::new(cx, cy), Point::new(dx, dy), Point::new(x, y)]);
-        self.verbs.push(Verb::CurveTo);
+        self.push(
+            Verb::CurveTo,
+            &[Point::new(cx, cy), Point::new(dx, dy), Point::new(x, y)],
+        );
     }
 
     fn close(&mut self) {
-        self.verbs.push(Verb::Close);
+        self.push(Verb::Close, &[]);
     }
 }
 
 impl OutlinePath {
+    fn push(&mut self, verb: Verb, points: &[Point]) {
+        if self.exhausted {
+            return;
+        }
+        if self
+            .limit
+            .is_some_and(|limit| self.work() + points.len() + 1 > limit)
+        {
+            self.exhausted = true;
+            return;
+        }
+        self.points.extend_from_slice(points);
+        self.verbs.push(verb);
+    }
+
+    pub(super) fn work(&self) -> usize {
+        self.points.len() + self.verbs.len()
+    }
+
     pub(super) fn draw(&mut self, glyph: &OutlineGlyph<'_>, settings: DrawSettings<'_>) -> bool {
         self.points.clear();
         self.verbs.clear();
+        self.exhausted = false;
         glyph.draw(settings, self).is_ok()
+    }
+
+    pub(super) fn draw_bounded(
+        &mut self,
+        glyph: &OutlineGlyph<'_>,
+        settings: DrawSettings<'_>,
+        limit: usize,
+    ) -> Option<bool> {
+        self.limit = Some(limit);
+        let drawn = self.draw(glyph, settings);
+        self.limit = None;
+        (!self.exhausted).then_some(drawn)
     }
 
     pub(super) fn data(&self) -> (&[Point], &[Verb]) {
@@ -166,14 +200,26 @@ fn expand_contour(points: &mut [Point], strength: f32, orientation: f32) {
         let after = if end == start { first } else { points[end] };
         let incoming = point - prior;
         let outgoing = after - point;
-        let (a, b) = (incoming.length(), outgoing.length());
-        let (a, b) = (incoming * a.recip(), outgoing * b.recip());
+        let (incoming_len, outgoing_len) = (incoming.length(), outgoing.length());
+        let (a, b) = (
+            incoming * incoming_len.recip(),
+            outgoing * outgoing_len.recip(),
+        );
         let cosine = a.x * b.x + a.y * b.y;
         let normal = Vector::new(a.y + b.y, -a.x - b.x);
         let offset = if cosine > -0.9396 {
             normal * (orientation * strength / (1.0 + cosine))
         } else {
             Vector::ZERO
+        };
+        // Two corners may move toward each other. Limit each to half the shorter
+        // incident edge so the ends of a tiny counter cannot cross along that edge.
+        let limit = (0.5 * incoming_len.min(outgoing_len)).min(EMBOLDEN_MITER_LIMIT * strength);
+        let length = offset.length();
+        let offset = if length > limit {
+            offset * (limit / length)
+        } else {
+            offset
         };
         let offset = offset + Vector::new(strength, strength);
         while index != end {
@@ -184,5 +230,72 @@ fn expand_contour(points: &mut [Point], strength: f32, orientation: f32) {
             break;
         }
         prior = point;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FontSource, font::EMBOLDEN_STRENGTH_EM};
+    use zeno::{Fill, Stroke};
+
+    #[test]
+    fn bold_fill_and_stroke_keep_a_tiny_counter_inside_its_original_edges() {
+        let mut path = OutlinePath::default();
+        for contour in [
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            [(4.0, 4.0), (4.0, 4.5), (4.5, 4.5), (4.5, 4.0)],
+        ] {
+            let [(x, y), rest @ ..] = contour;
+            path.move_to(x, y);
+            for (x, y) in rest {
+                path.line_to(x, y);
+            }
+            path.close();
+        }
+        path.embolden(1.0);
+        let counter = &path.points[4..];
+        assert!(signed_area(counter) < 0.0);
+        for &point in counter {
+            assert!((5.0..5.5).contains(&point.x) && (5.0..5.5).contains(&point.y));
+        }
+        let mut scratch = Scratch::new();
+        let mut image = RasterImage::new();
+        for style in [Style::Fill(Fill::NonZero), Style::Stroke(Stroke::new(1.0))] {
+            assert!(path.mask(
+                &mut scratch,
+                style,
+                Transform::IDENTITY,
+                Vector::ZERO,
+                &mut image
+            ));
+            assert!(image.data.iter().any(|&coverage| coverage > 0));
+        }
+    }
+
+    #[test]
+    fn acute_miter_stays_inside_the_shared_pre_skew_damage_bound() {
+        let original = [
+            Point::new(0.0, 0.0),
+            Point::new(200.0, 40.0),
+            Point::new(0.0, 80.0),
+        ];
+        let mut points = original;
+        let em = 256.0;
+        let strength = em * EMBOLDEN_STRENGTH_EM;
+        expand_contour(&mut points, strength, 1.0);
+        let source = FontSource {
+            data: &[],
+            index: 0,
+            normalized_coords: &[],
+            embolden: true,
+            skew_degrees: None,
+        };
+        let bound = em * source.embolden_outset_em();
+        assert!(points[1].x - original[1].x > em / 16.0);
+        for (original, bold) in original.into_iter().zip(points) {
+            let delta = bold - original;
+            assert!(delta.x.abs() <= bound && delta.y.abs() <= bound);
+        }
     }
 }

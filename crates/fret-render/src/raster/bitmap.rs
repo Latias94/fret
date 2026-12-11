@@ -4,24 +4,33 @@
 use std::io::Cursor;
 
 use skrifa::{
-    FontRef, GlyphId, MetadataProvider,
-    bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes, MaskData, Origin},
-    instance::Size,
-    raw::TableProvider,
+    FontRef, GlyphId, MetadataProvider, Tag,
+    bitmap::{
+        BitmapData, BitmapFormat, BitmapGlyph, BitmapStrike, BitmapStrikes, MaskData, Origin,
+    },
+    instance::{LocationRef, Size},
+    raw::{TableProvider, tables::sbix::Strike},
     string::StringId,
 };
+use smallvec::SmallVec;
 
 use super::{MAX_RASTER_EXTENT, RasterContent, RasterImage, RasterPlacement, image::encode_color};
 
 const MAX_SOURCE_EXTENT: u32 = 4096;
+const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn color_strikes<'a>(
     font: &FontRef<'a>,
     size: Size,
     glyph: GlyphId,
 ) -> impl Iterator<Item = BitmapGlyph<'a>> {
-    strikes(font, size, glyph, [BitmapFormat::Sbix, BitmapFormat::Cbdt])
-        .filter(|strike| matches!(strike.data, BitmapData::Png(_) | BitmapData::Bgra(_)))
+    strikes(
+        font,
+        size,
+        glyph,
+        [BitmapFormat::Sbix, BitmapFormat::Cbdt],
+        |data| matches!(data, BitmapData::Png(_) | BitmapData::Bgra(_)),
+    )
 }
 
 pub(super) fn alpha_strikes<'a>(
@@ -29,8 +38,13 @@ pub(super) fn alpha_strikes<'a>(
     size: Size,
     glyph: GlyphId,
 ) -> impl Iterator<Item = BitmapGlyph<'a>> {
-    strikes(font, size, glyph, [BitmapFormat::Ebdt, BitmapFormat::Cbdt])
-        .filter(|strike| matches!(strike.data, BitmapData::Mask(_)))
+    strikes(
+        font,
+        size,
+        glyph,
+        [BitmapFormat::Ebdt, BitmapFormat::Cbdt],
+        |data| matches!(data, BitmapData::Mask(_)),
+    )
 }
 
 fn strikes<'a>(
@@ -38,13 +52,98 @@ fn strikes<'a>(
     size: Size,
     glyph: GlyphId,
     formats: [BitmapFormat; 2],
+    accepts: impl Fn(&BitmapData<'a>) -> bool,
 ) -> impl Iterator<Item = BitmapGlyph<'a>> {
     let font = font.clone();
-    formats.into_iter().filter_map(move |format| {
-        BitmapStrikes::with_format(&font, format)?
-            .glyph_for_size(size, glyph)
-            .filter(|strike| strike.ppem_x > 0.0 && strike.ppem_y > 0.0)
+    let size = size.ppem().unwrap_or(f32::MAX);
+    formats.into_iter().flat_map(move |format| {
+        let mut candidates = SmallVec::<[(usize, BitmapGlyph<'a>); 4]>::new();
+        if let Some(strikes) = BitmapStrikes::with_format(&font, format) {
+            let sbix = matches!(format, BitmapFormat::Sbix)
+                .then(|| font.sbix().ok())
+                .flatten();
+            candidates.extend((0..strikes.len()).filter_map(|index| {
+                let strike = strikes.get(index)?;
+                let bitmap = strike.get(glyph).or_else(|| {
+                    let raw = sbix.as_ref()?.strikes().get(index).ok()?;
+                    sbix_alias(&font, &strike, &raw, glyph)
+                })?;
+                (bitmap.ppem_x > 0.0 && bitmap.ppem_y > 0.0 && accepts(&bitmap.data))
+                    .then_some((index, bitmap))
+            }));
+            // Exact match, nearest larger strike, then nearest smaller strike.
+            candidates.sort_unstable_by(|(ia, a), (ib, b)| {
+                let priority = |ppem: f32| (ppem < size, (ppem - size).abs());
+                let (a_smaller, a_distance) = priority(a.ppem_y);
+                let (b_smaller, b_distance) = priority(b.ppem_y);
+                a_smaller
+                    .cmp(&b_smaller)
+                    .then_with(|| a_distance.total_cmp(&b_distance))
+                    .then_with(|| ia.cmp(ib))
+            });
+        }
+        candidates.into_iter().map(|(_, bitmap)| bitmap)
     })
+}
+
+fn sbix_alias<'a>(
+    font: &FontRef<'a>,
+    strike: &BitmapStrike<'a>,
+    raw: &Strike<'a>,
+    glyph: GlyphId,
+) -> Option<BitmapGlyph<'a>> {
+    const DUPE: Tag = Tag::new(b"dupe");
+    let original = raw.glyph_data(glyph).ok()??;
+    if original.graphic_type() != DUPE {
+        return None;
+    }
+    const MAX_ALIASES: usize = 32;
+    let mut visited = SmallVec::<[GlyphId; MAX_ALIASES]>::new();
+    let mut id = glyph;
+    let mut entry = original.clone();
+    while entry.graphic_type() == DUPE {
+        if visited.len() == MAX_ALIASES || visited.contains(&id) {
+            return None;
+        }
+        visited.push(id);
+        let pointer = entry.data().try_into().ok()?;
+        id = GlyphId::from(u16::from_be_bytes(pointer));
+        entry = raw.glyph_data(id).ok()??;
+    }
+    let mut bitmap = strike.get(id)?;
+    let bounds = || {
+        let glyf = font.glyf().ok()?;
+        let entry = font.loca(None).ok()?.get(glyph, &glyf)?;
+        let outline = entry.glyph()?;
+        (outline.number_of_contours() != 0).then(|| f32::from(outline.y_min()))
+    };
+    (bitmap.bearing_x, bitmap.bearing_y) = bounds().map_or((0.0, 0.0), |bottom| {
+        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        (metrics.left_side_bearing(glyph).unwrap_or_default(), bottom)
+    });
+    bitmap.inner_bearing_x = f32::from(original.origin_offset_x());
+    bitmap.inner_bearing_y = f32::from(original.origin_offset_y());
+    Some(bitmap)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Dimensions {
+    source: [u32; 2],
+    target: [u32; 2],
+}
+
+impl Dimensions {
+    fn new(source: [u32; 2], scale: [f32; 2], channels: usize) -> Option<Self> {
+        let target = std::array::from_fn(|axis| (source[axis] as f32 * scale[axis]) as u32);
+        if !valid_size(source, MAX_SOURCE_EXTENT) || !valid_size(target, MAX_RASTER_EXTENT) {
+            return None;
+        }
+        let buffers = [source, [target[0], source[1]], target];
+        buffers
+            .into_iter()
+            .all(|[w, h]| w as usize * h as usize * channels <= MAX_BUFFER_BYTES)
+            .then_some(Self { source, target })
+    }
 }
 
 #[derive(Default)]
@@ -62,11 +161,7 @@ impl Decoder {
         image: &mut RasterImage,
     ) -> Option<()> {
         let scale = [size / strike.ppem_x, size / strike.ppem_y];
-        let (source, content) = self.decode(strike)?;
-        let target = std::array::from_fn(|axis| (source[axis] as f32 * scale[axis]) as u32);
-        if !valid_size(target, MAX_RASTER_EXTENT) {
-            return None;
-        }
+        let (Dimensions { source, target }, content) = self.decode(strike, scale)?;
         let [left, top] = bearings(font, strike, source[1], scale);
         image.clear();
         image.content = content;
@@ -92,15 +187,23 @@ impl Decoder {
         Some(())
     }
 
-    fn decode(&mut self, strike: &BitmapGlyph<'_>) -> Option<([u32; 2], RasterContent)> {
+    fn decode(
+        &mut self,
+        strike: &BitmapGlyph<'_>,
+        scale: [f32; 2],
+    ) -> Option<(Dimensions, RasterContent)> {
         let [width, height] = [strike.width, strike.height];
         self.decoded.clear();
         if let BitmapData::Png(bytes) = strike.data {
-            return decode_png(bytes, &mut self.decoded).map(|size| (size, RasterContent::Color));
+            return decode_png(bytes, scale, &mut self.decoded)
+                .map(|size| (size, RasterContent::Color));
         }
-        if !valid_size([width, height], MAX_SOURCE_EXTENT) {
-            return None;
-        }
+        let channels = if matches!(strike.data, BitmapData::Bgra(_)) {
+            4
+        } else {
+            1
+        };
+        let dimensions = Dimensions::new([width, height], scale, channels)?;
         let pixels = width as usize * height as usize;
         let content = match &strike.data {
             BitmapData::Bgra(bytes) => {
@@ -136,7 +239,7 @@ impl Decoder {
             }
             BitmapData::Png(_) => return None,
         };
-        Some(([width, height], content))
+        Some((dimensions, content))
     }
 
     fn resize<const N: usize>(
@@ -165,23 +268,23 @@ fn valid_size(size: [u32; 2], limit: u32) -> bool {
 }
 
 #[cfg(feature = "raster-png")]
-fn decode_png(bytes: &[u8], out: &mut Vec<u8>) -> Option<[u32; 2]> {
+fn decode_png(bytes: &[u8], scale: [f32; 2], out: &mut Vec<u8>) -> Option<Dimensions> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(
         png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
     );
     decoder.set_limits(png::Limits {
-        bytes: 32 * 1024 * 1024,
+        bytes: MAX_BUFFER_BYTES,
     });
     let header = decoder.read_header_info().ok()?;
-    let size = [header.width, header.height];
-    if !valid_size(size, MAX_SOURCE_EXTENT) {
-        return None;
-    }
+    let size = Dimensions::new([header.width, header.height], scale, 4)?;
     let mut reader = decoder.read_info().ok()?;
-    out.resize(reader.output_buffer_size()?, 0);
+    let len = reader
+        .output_buffer_size()
+        .filter(|len| *len <= MAX_BUFFER_BYTES)?;
+    out.resize(len, 0);
     let frame = reader.next_frame(out).ok()?;
-    if size != [frame.width, frame.height] {
+    if size.source != [frame.width, frame.height] {
         return None;
     }
     out.truncate(frame.buffer_size());
@@ -201,7 +304,7 @@ fn decode_png(bytes: &[u8], out: &mut Vec<u8>) -> Option<[u32; 2]> {
 }
 
 #[cfg(not(feature = "raster-png"))]
-fn decode_png(_bytes: &[u8], _out: &mut Vec<u8>) -> Option<[u32; 2]> {
+fn decode_png(_bytes: &[u8], _scale: [f32; 2], _out: &mut Vec<u8>) -> Option<Dimensions> {
     None
 }
 
@@ -333,8 +436,11 @@ mod tests {
         };
         let mut decoder = Decoder::default();
         assert_eq!(
-            decoder.decode(&strike),
-            Some(([2, 1], RasterContent::Color))
+            decoder.decode(&strike, [1.0; 2]),
+            Some((
+                Dimensions::new([2, 1], [1.0; 2], 4).unwrap(),
+                RasterContent::Color
+            ))
         );
         assert_eq!(decoder.decoded, [255, 0, 0, 128, 0, 0, 0, 0]);
     }
@@ -364,8 +470,171 @@ mod tests {
                 .write_image_data(source)
                 .unwrap();
             let mut decoded = Vec::new();
-            assert_eq!(decode_png(&bytes, &mut decoded), Some([1, 1]));
+            assert_eq!(
+                decode_png(&bytes, [1.0; 2], &mut decoded),
+                Dimensions::new([1, 1], [1.0; 2], 4)
+            );
             assert_eq!(decoded, expected);
+        }
+    }
+
+    type TestStrike<'a> = (u16, &'a [([u8; 4], &'a [u8])]);
+
+    fn sbix_font(glyphs: u16, strikes: &[TestStrike<'_>]) -> Vec<u8> {
+        let header_len = 8 + 4 * strikes.len();
+        let mut sbix = vec![0, 1, 0, 1];
+        sbix.extend((strikes.len() as u32).to_be_bytes());
+        sbix.resize(header_len, 0);
+        for (i, (ppem, images)) in strikes.iter().enumerate() {
+            assert_eq!(images.len(), usize::from(glyphs));
+            let start = sbix.len();
+            sbix[8 + i * 4..12 + i * 4].copy_from_slice(&(start as u32).to_be_bytes());
+            sbix.extend(ppem.to_be_bytes());
+            sbix.extend(72_u16.to_be_bytes());
+            let offsets = sbix.len();
+            sbix.resize(offsets + 4 * (images.len() + 1), 0);
+            for (i, (tag, bytes)) in images.iter().enumerate() {
+                let offset = (sbix.len() - start) as u32;
+                sbix[offsets + i * 4..offsets + (i + 1) * 4].copy_from_slice(&offset.to_be_bytes());
+                let origin: [i16; 2] = if tag == b"dupe" { [5, -3] } else { [0; 2] };
+                sbix.extend(origin.into_iter().flat_map(i16::to_be_bytes));
+                sbix.extend(tag);
+                sbix.extend_from_slice(bytes);
+            }
+            let last = offsets + 4 * images.len();
+            let len = (sbix.len() - start) as u32;
+            sbix[last..last + 4].copy_from_slice(&len.to_be_bytes());
+        }
+        let mut font = vec![0, 1, 0, 0, 0, 2, 0, 32, 0, 1, 0, 0];
+        for (tag, offset, len) in [(b"maxp", 44_u32, 6_u32), (b"sbix", 52, sbix.len() as u32)] {
+            font.extend(tag);
+            font.extend([0; 4]);
+            font.extend(offset.to_be_bytes());
+            font.extend(len.to_be_bytes());
+        }
+        font.extend([0, 0, 0x50, 0]);
+        font.extend(glyphs.to_be_bytes());
+        font.extend([0; 2]);
+        font.extend(sbix);
+        font
+    }
+
+    #[test]
+    fn sbix_follows_aliases_with_local_origins_and_rejects_cycles_and_excess_depth() {
+        let mut header = [0; 24];
+        header[16..20].copy_from_slice(&4_u32.to_be_bytes());
+        header[20..24].copy_from_slice(&8_u32.to_be_bytes());
+        let mut records = vec![
+            (*b"dupe", &[0, 1][..]),
+            (*b"dupe", &[0, 2][..]),
+            (*b"png ", &header[..]),
+            (*b"dupe", &[0, 4][..]),
+            (*b"dupe", &[0, 3][..]),
+        ];
+        let chain: Vec<_> = (6..=39_u16).map(u16::to_be_bytes).collect();
+        records.extend(chain.iter().map(|id| (*b"dupe", id.as_slice())));
+        records.push((*b"png ", &header));
+        let font = sbix_font(records.len() as u16, &[(32, &records)]);
+        let face = FontRef::new(&font).unwrap();
+        let bitmap = color_strikes(&face, Size::new(32.0), GlyphId::new(0))
+            .next()
+            .unwrap();
+        assert_eq!([bitmap.width, bitmap.height], [4, 8]);
+        assert_eq!(
+            [bitmap.inner_bearing_x, bitmap.inner_bearing_y],
+            [5.0, -3.0]
+        );
+        for id in [3, 4, 5] {
+            assert!(
+                color_strikes(&face, Size::new(32.0), GlyphId::new(id))
+                    .next()
+                    .is_none()
+            );
+        }
+        assert!(
+            color_strikes(&face, Size::new(32.0), GlyphId::new(7))
+                .next()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "raster-png")]
+    #[test]
+    fn scaler_retries_a_larger_strike_in_the_same_table_after_failed_decode() {
+        use crate::{
+            FontScope, FontSource, GlyphKey,
+            raster::{GlyphRasterizer, GlyphVariant},
+        };
+
+        let mut valid = Vec::new();
+        png::Encoder::new(&mut valid, 2, 2)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255; 4])
+            .unwrap();
+        let bad = &valid[..33];
+        let font = sbix_font(
+            1,
+            &[
+                (24, &[(*b"png ", &valid)]),
+                (12, &[(*b"png ", &valid)]),
+                (16, &[(*b"png ", bad)]),
+                (20, &[(*b"png ", &valid)]),
+            ],
+        );
+        let face = FontRef::new(&font).unwrap();
+        assert_eq!(
+            color_strikes(&face, Size::new(16.0), GlyphId::new(0))
+                .map(|strike| strike.ppem_y)
+                .collect::<Vec<_>>(),
+            [16.0, 20.0, 24.0, 12.0]
+        );
+        let source = FontSource {
+            data: &font,
+            index: 0,
+            normalized_coords: &[],
+            embolden: false,
+            skew_degrees: None,
+        };
+        let variant = GlyphVariant {
+            glyph: GlyphKey {
+                font_id: 0,
+                glyph_id: 0,
+                size_px_q4: 16 * 16,
+            },
+            stroke_q4: 0,
+            subpixel_x: 0,
+            hint_mode: false,
+        };
+        let mut image = RasterImage::new();
+        let bitmap = GlyphRasterizer::default()
+            .scale(FontScope::new(0, 0), source, variant, 2048)
+            .unwrap()
+            .render_into(&mut image)
+            .unwrap();
+        assert_eq!([bitmap.bounds.width, bitmap.bounds.height], [1.0, 1.0]);
+        assert_eq!(image.data, [255; 4]);
+    }
+
+    #[cfg(feature = "raster-png")]
+    #[test]
+    fn png_checks_header_and_scaled_dimensions_before_output_allocation() {
+        fn png_header(width: u32, height: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            drop(encoder.write_header().unwrap());
+            bytes
+        }
+        for (width, height, scale) in [
+            (4097, 1, [0.25, 1.0]),
+            (1025, 1, [2.0, 1.0]),
+            (4096, 4096, [0.5; 2]),
+        ] {
+            let png = png_header(width, height);
+            let mut out = Vec::new();
+            assert!(decode_png(&png, scale, &mut out).is_none());
+            assert_eq!(out.capacity(), 0);
         }
     }
 }

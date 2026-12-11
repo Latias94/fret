@@ -970,7 +970,11 @@ impl UiTree {
             let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
             while let Some(id) = pending.pop() {
                 if self.kinds[id].text_content().is_some() {
-                    if let Some(edit) = self.text_edits.get_mut(id) { edit.invalidate_geometry(); }
+                    let secret = self.text_edits.contains_key(id) && self.text_presentation(id).is_masked();
+                    if let Some(edit) = self.text_edits.get_mut(id) {
+                        if secret { edit.protect_shared_text(); }
+                        edit.invalidate_geometry();
+                    }
                     self.mark_dirty(id, TEXT_LAYOUT);
                 }
                 pending.extend_from_slice(self.children(id));
@@ -1688,8 +1692,8 @@ impl UiTree {
         if edit.consume_controlled_text_echo(&next) {
             return false;
         }
-        edit.sync_external_authoritative(next);
-        self.sync_text_draft(id);
+        edit.sync_external_authoritative(next.clone());
+        self.sync_text_draft_from(id, Some(&next));
         true
     }
 

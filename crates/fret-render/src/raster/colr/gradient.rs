@@ -167,7 +167,19 @@ impl Gradient {
         let t = match self.extend {
             Extend::Repeat => t.rem_euclid(1.0),
             Extend::Reflect => 1.0 - (1.0 - t.rem_euclid(2.0)).abs(),
-            _ => t.clamp(0.0, 1.0),
+            _ => {
+                if let Some(&(offset, color)) = self.stops.first()
+                    && t <= offset
+                {
+                    return color;
+                }
+                if let Some(&(offset, color)) = self.stops.last()
+                    && t >= offset
+                {
+                    return color;
+                }
+                t
+            }
         };
         let upper = self.stops.partition_point(|&(offset, _)| offset <= t);
         match (
@@ -207,4 +219,32 @@ fn radial(point: Vector, direction: Vector, r0: f32, dr: f32) -> f32 {
         .into_iter()
         .find(|&t| valid(t))
         .unwrap_or(f32::NAN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_uses_the_outside_color_at_coincident_endpoint_stops() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let white = [1.0; 4];
+        let gradient = Gradient {
+            stops: [(0.0, red), (0.0, blue), (1.0, green), (1.0, white)]
+                .into_iter()
+                .collect(),
+            extend: Extend::Pad,
+            geometry: Geometry::Linear {
+                start: Point::ZERO,
+                direction: Vector::new(1.0, 0.0),
+            },
+        };
+        assert_eq!(gradient.color(-0.5), red);
+        assert_eq!(gradient.color(0.0), red);
+        assert_eq!(gradient.color(0.5), [0.0, 0.5, 0.5, 1.0]);
+        assert_eq!(gradient.color(1.0), white);
+        assert_eq!(gradient.color(1.5), white);
+    }
 }

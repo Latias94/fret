@@ -464,19 +464,20 @@ records! {
     struct Composition { owned: ime::ImeRange, replaced: buffer::EditBuffer, selection: history::EditSelection }
     #[derive()]
     struct TextDocument {
-        draft: Arc<buffer::EditBuffer>, selection: history::EditSelection, revision: DocRevision,
+        draft: buffer::EditBuffer, selection: history::EditSelection, revision: DocRevision,
         content_revision: u64, composition: Option<Composition>, history: history::EditHistory,
+        share_source: bool,
     }
     #[derive()]
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
         document: TextDocument, occupant_epoch: OccupantEpoch, editor_incarnation: u64,
         config: Option<TextEditConfig>, session: Option<session::EditorSession>, caret_elapsed: f32,
-        pending_change_echoes: std::collections::VecDeque<Arc<buffer::EditBuffer>>,
+        pending_change_echoes: std::collections::VecDeque<buffer::EditBuffer>,
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         preferred_x: Option<f32>, published: bool, viewport: EditViewport,
         ime_commit: ime::ImeCommitState, ime_epoch: u64, text_run_epoch: u64,
-        secret_baseline: Option<Arc<buffer::EditBuffer>>,
+        secret_baseline: Option<buffer::EditBuffer>,
     }
 }
 

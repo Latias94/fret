@@ -152,7 +152,9 @@ records! {
         font_rev: Option<u64>, text: String, style: TextStyle, layout: Arc<TextLayout>,
         numeric: Option<NumericLine>, canonical_width: Option<f32>,
         presentation: TextPresentation, map: Option<Arc<DisplayMap>>, text_x: [f32; 2],
+        explicit_isolates: bool,
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, ellipsis: Option<Arc<TextLayout>>,
+        paint_spans: PaintSpans, paint_spans_valid: bool,
         content_widths: Option<ContentWidths>,
         intrinsic_sizes: [Option<MeasuredText>; 2], line_width: Option<WidthKey>, cap_trim: Option<CapTrim>,
         editor_line: Option<EditorLine>,
@@ -166,7 +168,7 @@ records! {
 
 #[derive(Debug)]
 struct ProbeLayout {
-    layout: Box<TextLayout>,
+    layout: Arc<TextLayout>,
     width: WidthKey,
     cap_trim: Option<CapTrim>,
 }
@@ -400,6 +402,7 @@ impl CachedTextLayout {
                 self.text.capacity()
                     + self.glyphs.capacity() * size_of::<PositionedGlyph>()
                     + self.runs.capacity() * size_of::<GlyphRunPaint>()
+                    + self.paint_spans.allocated_bytes()
                     + self.reveal_groups.capacity() * size_of::<RevealGroup>()
                     + self.style.font_family.len()
                     + self.style.locale.as_ref().map_or(0, SmolStr::len)
@@ -414,6 +417,28 @@ impl CachedTextLayout {
 
 fn spilled_bytes<A: smallvec::Array>(values: &SmallVec<A>) -> usize {
     usize::from(values.spilled()) * values.capacity() * size_of::<A::Item>()
+}
+
+// A ranged property can introduce two boundaries. Leave room for the first run
+// and Parley's separate default style at index zero.
+const MAX_STYLE_PUSHES: usize = (u16::MAX as usize - 1) / 2;
+
+struct StyleBudget(usize);
+
+impl StyleBudget {
+    fn push<'a>(
+        &mut self,
+        builder: &mut RangedBuilder<'_, Brush>,
+        property: impl Into<StyleProperty<'a, Brush>>,
+        range: Range<usize>,
+    ) {
+        if !range.is_empty()
+            && let Some(left) = self.0.checked_sub(1)
+        {
+            self.0 = left;
+            builder.push(property, range);
+        }
+    }
 }
 
 /// Charges for Parley's private shape and line buffers from their source size.
@@ -789,10 +814,11 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
         regions: &[FontRange<'_>],
+        budget: &mut StyleBudget,
     ) -> RangedBuilder<'a, Brush> {
         // Parley quantizes vertical metrics. Glyph advances and pen x remain fractional
         // for the renderer's quarter-pixel x masks, including at fractional surface scales.
-        let mut builder = self.font_builder(text, style, scale, regions);
+        let mut builder = self.font_builder(text, style, scale, regions, budget);
         builder.set_base_direction(match style.direction {
             TextDirection::Auto | TextDirection::Inherit => BaseDirection::Auto,
             TextDirection::Ltr => BaseDirection::Ltr,
@@ -897,6 +923,14 @@ impl TextShaper {
         });
         let presentation = presentation.shaping_key();
         let (style, scale) = style.normalized(scale);
+        let ranges = if presentation.is_masked() {
+            &[][..]
+        } else {
+            isolates()
+                .filter(|s| s.source == full_text)
+                .map_or(&[][..], |s| &s.ranges)
+        };
+        let explicit_isolates = !ranges.is_empty();
         let rich = rich.filter(|_| !presentation.is_masked());
         let same_rich = match (entry.rich.as_ref(), rich) {
             (None, None) => true,
@@ -911,6 +945,7 @@ impl TextShaper {
                 .is_some_and(|(a, b)| a.same_shape(b));
         if same_shape
             && entry.presentation == presentation
+            && entry.explicit_isolates == explicit_isolates
             && entry.matches(text, style, scale, self.font_db_rev)
             && entry
                 .numeric
@@ -918,6 +953,7 @@ impl TextShaper {
         {
             if !same_rich {
                 entry.rich = rich.cloned();
+                entry.paint_spans_valid = false;
                 entry.glyph_key = None;
                 return true;
             }
@@ -930,9 +966,6 @@ impl TextShaper {
                 presentation.single_line,
             )))),
             None => {
-                let ranges = isolates()
-                    .filter(|s| s.source == full_text)
-                    .map_or(&[][..], |s| &s.ranges);
                 let clipped;
                 let ranges = if text.len() < full_text.len() && !ranges.is_empty() {
                     clipped = ranges
@@ -961,7 +994,9 @@ impl TextShaper {
         let text_changed = entry.font_rev.is_some() && entry.text != text;
         entry.font_rev = Some(self.font_db_rev);
         entry.presentation = presentation;
+        entry.explicit_isolates = explicit_isolates;
         entry.rich = rich.cloned();
+        entry.paint_spans_valid = false;
         text.clone_into(&mut entry.text);
         entry.style = style.to_cached();
         entry.content_widths = None;
@@ -1077,7 +1112,7 @@ impl TextShaper {
             .iter()
             .map(|region| {
                 features::FeatureRange::new(region.range.clone(), region.features, style, || {
-                    self.primary_family_for(style, region.features.and(region.family))
+                    self.feature_family(style, region.features.and(region.family))
                 })
             })
             .collect();
@@ -1097,11 +1132,12 @@ impl TextShaper {
                 style.font_size * positive_or(ratio.unwrap_or_default(), FALLBACK_CAP_HEIGHT_RATIO)
             });
         for pass in 0..2 {
-            let mut builder = self.builder(text, style, scale, &regions);
+            let mut budget = StyleBudget(MAX_STYLE_PUSHES);
+            let mut builder = self.builder(text, style, scale, &regions, &mut budget);
             for features in &features {
-                features.apply(&mut builder);
+                features.apply(&mut builder, &mut budget);
             }
-            run_paint::push_span_metrics(&mut builder, &spans);
+            run_paint::push_span_metrics(&mut builder, &spans, &mut budget);
             Self::build_layout(
                 builder,
                 layout,
@@ -1179,18 +1215,36 @@ impl TextShaper {
         if entry.line_width == Some(width) {
             return;
         }
-        let cap_trim = if let Some(layout) = Arc::get_mut(&mut entry.layout) {
+        // Keep one alternate line layout for styled text. Parley reuses its line
+        // storage but allocates breaker state each time it computes new breaks.
+        let previous_width = entry.line_width.filter(|_| {
+            entry
+                .rich
+                .as_ref()
+                .is_some_and(|rich| !rich.spans.is_empty())
+        });
+        if previous_width.is_none()
+            && let Some(layout) = Arc::get_mut(&mut entry.layout)
+        {
             layout.break_all_lines(width.map(f32::from_bits));
-            self.layout_trim(entry, &entry.layout)
-        } else {
-            self.reflow_probe(entry, width);
-            let Some(probe) = entry.probe.take() else {
-                return;
-            };
-            entry.layout_bytes = layout_bytes(&probe.layout);
-            entry.layout = Arc::from(probe.layout);
-            probe.cap_trim
+            let cap_trim = self.layout_trim(entry, &entry.layout);
+            entry.set_line_width(width, cap_trim);
+            return;
+        }
+        self.reflow_probe(entry, width);
+        let Some(mut probe) = entry.probe.take() else {
+            return;
         };
+        let cap_trim = probe.cap_trim;
+        if let Some(previous_width) = previous_width {
+            std::mem::swap(&mut entry.layout, &mut probe.layout);
+            probe.width = previous_width;
+            probe.cap_trim = entry.cap_trim;
+            entry.probe = Some(probe);
+        } else {
+            entry.layout_bytes = layout_bytes(&probe.layout);
+            entry.layout = probe.layout;
+        }
         entry.set_line_width(width, cap_trim);
     }
 
@@ -1224,9 +1278,9 @@ impl TextShaper {
         let mut layout = match entry.probe.take() {
             Some(probe) if probe.width == width => return entry.probe.insert(probe),
             Some(probe) => probe.layout,
-            None => Box::new((*entry.layout).clone()),
+            None => Arc::clone(&entry.layout),
         };
-        layout.break_all_lines(width.map(f32::from_bits));
+        Arc::make_mut(&mut layout).break_all_lines(width.map(f32::from_bits));
         let cap_trim = self.layout_trim(entry, &layout);
         entry.probe.insert(ProbeLayout {
             layout,
@@ -2095,12 +2149,15 @@ impl TextLayoutCache {
         entry.runs.clear();
         entry.reveal_groups.clear();
         let decoration = entry.style.decoration;
-        let paint_spans = entry
-            .rich
-            .as_ref()
-            .map_or_else(PaintSpans::default, |rich| {
-                PaintSpans::new(rich, entry.map.as_deref(), entry.layout.text_len())
-            });
+        if !entry.paint_spans_valid {
+            entry.paint_spans.rebuild(
+                entry.rich.as_deref(),
+                entry.map.as_deref(),
+                entry.layout.text_len(),
+            );
+            entry.paint_spans_valid = true;
+        }
+        let paint_spans = &entry.paint_spans;
         let styled = !paint_spans.is_empty() || !decoration.line.is_empty();
         let track_clusters = track_groups || !paint_spans.is_empty();
         let editor_line = entry.editor_line(&entry.layout);
@@ -2717,6 +2774,149 @@ mod tests {
 
     const INTER_VARIABLE: &[u8] =
         include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
+
+    #[test]
+    fn before_shaping_rebuilds_explicit_isolates_when_the_hidden_suffix_changes() {
+        let mut tree = UiTree::new();
+        let mut cache = TextLayoutCache::new();
+        let original = Arc::new(RichText {
+            text: "א-12 ב one".into(),
+            ..Default::default()
+        });
+        let changed = Arc::new(RichText {
+            text: "א-12 ב two".into(),
+            ..Default::default()
+        });
+        let id = tree.spawn(NodeKind::RichText(original.clone()), NodeStyle::default());
+        assert!(cache.set_bidi_isolates(&mut tree, id, std::slice::from_ref(&(0..'א'.len_utf8()))));
+        let style = TextStyle::default().with(|style| {
+            style.visible_chars_mode = VisibleCharsMode::BeforeShaping;
+            style.visible_chars = Some(6);
+        });
+        let shape = |cache: &mut TextLayoutCache, rich| {
+            let entry = cache.shape(
+                (tree.id(), id),
+                TextContent::Rich(rich),
+                style.resolved(16.0),
+                (None, 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Display, false),
+            );
+            let display = entry
+                .map
+                .as_deref()
+                .map_or(entry.text.as_str(), DisplayMap::text);
+            (entry.explicit_isolates, display.to_owned())
+        };
+        let explicit = shape(&mut cache, &original);
+        assert!(explicit.0);
+        let automatic = shape(&mut cache, &changed);
+        assert!(!automatic.0);
+        assert_ne!(automatic.1, explicit.1);
+        assert_eq!(automatic, shape(&mut TextLayoutCache::new(), &changed));
+        assert_eq!(shape(&mut cache, &original), explicit);
+    }
+
+    #[test]
+    fn warmed_rich_reflows_reuse_the_paint_span_index_without_allocations() {
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        let mut tree = UiTree::new();
+        let rich = Arc::new(RichText {
+            text: "ab cd ef gh ij kl mn op qr st uv wx".into(),
+            spans: (0..12)
+                .map(|i| super::super::TextSpan {
+                    range: i * 3..i * 3 + 2,
+                    color: Some(if i % 2 == 0 {
+                        fret_render::Color::WHITE
+                    } else {
+                        fret_render::Color::BLACK
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let id = tree.spawn(NodeKind::RichText(rich.clone()), NodeStyle::default());
+        let style = TextStyle::default();
+        let shape = |cache: &mut TextLayoutCache, width| {
+            let entry = cache.shape(
+                (tree.id(), id),
+                TextContent::Rich(&rich),
+                style.resolved(14.0),
+                (Some(width), 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Display, false),
+            );
+            assert!(entry.runs.len() >= 12);
+            entry.layout.lines().count()
+        };
+        for _ in 0..4 {
+            assert_ne!(shape(&mut cache, 62.0), shape(&mut cache, 114.0));
+        }
+        let allocation = allocation_counter::measure(|| {
+            for _ in 0..8 {
+                assert_ne!(shape(&mut cache, 62.0), shape(&mut cache, 114.0));
+            }
+        });
+        assert_eq!((allocation.count_total, allocation.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn warmed_changing_emoji_labels_reuse_spilled_routes_without_allocations() {
+        let mut cache = TextLayoutCache::new();
+        cache.register_font_bytes(font_test_data::AHEM);
+        cache.register_font_bytes(font_test_data::CBDT);
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Text(Default::default()), NodeStyle::default());
+        let style = TextStyle::default().with(|style| style.wrap = false);
+        let labels = ['a', 'b', 'c', 'd'].map(|ch| format!("{ch}😀").repeat(14));
+        let frame = |cache: &mut TextLayoutCache, label: &str| {
+            let glyphs =
+                cache.shape_glyph_runs((tree.id(), id), label, style.resolved(14.0), None, 1.0);
+            assert_eq!(glyphs.len(), 28);
+            assert_ne!(glyphs[0].key.font_id, glyphs[1].key.font_id);
+        };
+        for label in labels.iter().cycle().take(16) {
+            frame(&mut cache, label);
+        }
+        let mut sample = TextLayout::new();
+        let style_at_size = style.resolved(14.0);
+        for label in labels.iter().cycle().take(16) {
+            cache
+                .shaper
+                .build(&mut sample, label, None, None, style_at_size, 1.0);
+            sample.break_all_lines(None);
+        }
+        let shaping = allocation_counter::measure(|| {
+            for label in labels.iter().cycle().take(16) {
+                cache
+                    .shaper
+                    .build(&mut sample, label, None, None, style_at_size, 1.0);
+            }
+        });
+        assert_eq!((shaping.count_total, shaping.bytes_total), (0, 0));
+        // Parley's line breaker owns temporary vectors even when all shaping storage is warm.
+        let with_breaking = allocation_counter::measure(|| {
+            for label in labels.iter().cycle().take(16) {
+                cache
+                    .shaper
+                    .build(&mut sample, label, None, None, style_at_size, 1.0);
+                sample.break_all_lines(None);
+            }
+        });
+        let shapes = cache.shaper.shapes;
+        let allocations = allocation_counter::measure(|| {
+            for label in labels.iter().cycle().take(16) {
+                frame(&mut cache, label);
+            }
+        });
+        assert_eq!(cache.shaper.shapes - shapes, 16);
+        assert_eq!(
+            (allocations.count_total, allocations.bytes_total),
+            (with_breaking.count_total, with_breaking.bytes_total)
+        );
+    }
 
     #[test]
     fn proportional_hud_formats_match_parley_and_reuse_proven_subsets() {

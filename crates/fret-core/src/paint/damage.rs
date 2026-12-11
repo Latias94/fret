@@ -834,11 +834,8 @@ fn font_ink_bounds(fonts: &TextLayoutCache, id: u32) -> Option<Rect> {
     if left >= right || bottom >= top {
         return None;
     }
-    let bounds = Rect::new(left, -top, right - left, top - bottom);
+    let bounds = Rect::new(left, -top, right - left, top - bottom)
+        .outset(Default::default(), source.embolden_outset_em());
     let skew = -source.skew_degrees.unwrap_or(0.0).to_radians().tan();
-    let bounds = Affine2d::from_cols([1.0, 0.0], [skew, 1.0], [0.0; 2]).bounds(bounds);
-    Some(bounds.outset(
-        Default::default(),
-        if source.embolden { 1.0 / 16.0 } else { 0.0 },
-    ))
+    Some(Affine2d::from_cols([1.0, 0.0], [skew, 1.0], [0.0; 2]).bounds(bounds))
 }

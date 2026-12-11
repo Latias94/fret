@@ -7,7 +7,7 @@ use parley::{
 };
 use smallvec::SmallVec;
 
-use super::{Brush, TextLayout};
+use super::{Brush, StyleBudget, TextLayout};
 use crate::text::{FontFeatureSettings, ResolvedTextStyle};
 
 const TABULAR_NUMS: [u8; 4] = *b"tnum";
@@ -74,17 +74,19 @@ impl FeatureRange {
         }
     }
 
-    pub(super) fn apply(&self, builder: &mut RangedBuilder<'_, Brush>) {
+    pub(super) fn apply(&self, builder: &mut RangedBuilder<'_, Brush>, budget: &mut StyleBudget) {
         let settings = self.local.as_ref().map_or(&self.global, |l| &l.settings);
         if !settings.is_empty() {
-            builder.push(
+            budget.push(
+                builder,
                 StyleProperty::FontFeatures(FontFeatures::from(settings.as_slice())),
                 self.range.clone(),
             );
         }
         if let Some(local) = &self.local {
             for range in &local.excluded {
-                builder.push(
+                budget.push(
+                    builder,
                     StyleProperty::FontFeatures(FontFeatures::from(self.global.as_slice())),
                     range.clone(),
                 );

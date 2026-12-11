@@ -3,11 +3,10 @@ use fret_render::{
     GlyphRunSource, GradientColorSpace, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS,
     PositionedGlyph, QuadPaintId, Rect, TextureId, TexturePaintId, UvRect, linear_srgb_to_oklab,
     raster::{
-        GlyphPlacement, GlyphRaster, GlyphRasterizer, IconRasterSize, IconRasterizer, fit_image,
-        premultiply_color_image,
+        GlyphPlacement, GlyphRaster, GlyphRasterizer, IconRasterSize, IconRasterizer, RasterImage,
+        fit_image,
     },
 };
-use swash::scale::image::{Content, Image};
 
 use crate::abi::{FRET_ERR_INVALID_ARGUMENT, FRET_ERR_UNSUPPORTED, FretResult};
 
@@ -22,7 +21,7 @@ pub(super) struct TextRaster {
     public: GlyphRasterizer,
     private: GlyphRasterizer,
     icon: IconRasterizer,
-    image: Image,
+    image: RasterImage,
 }
 
 impl PacketBuilder {
@@ -344,11 +343,6 @@ impl PacketBuilder {
             return Ok(None);
         }
         let image = &mut self.text.image;
-        match image.content {
-            Content::Mask => {}
-            Content::Color => premultiply_color_image(image),
-            Content::SubpixelMask => return Err(FRET_ERR_UNSUPPORTED),
-        }
         fit_image(image, TILE_LIMIT);
         let tile = self.atlas.insert(image, bitmap.bounds, private)?;
         self.atlas.remember(key, Some(tile));
@@ -515,4 +509,76 @@ fn gradient_record(gradient: GradientView<'_>) -> FretResult<GradientRecord<'_>>
         finite(args)?,
         &stops[..stops.len().min(MAX_GRADIENT_STOPS)],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_render::{Affine2d, FontSource, GlyphKey, font_resolver, raster::RasterContent};
+    use skrifa::{FontRef, MetadataProvider};
+
+    #[test]
+    fn color_glyph_upload_preserves_the_rasterizers_premultiplied_pixels() {
+        let data = font_test_data::CBDT;
+        let face = FontRef::new(data).unwrap();
+        let source = FontSource {
+            data,
+            index: 0,
+            normalized_coords: &[],
+            embolden: false,
+            skew_degrees: None,
+        };
+        let glyph = PositionedGlyph {
+            key: GlyphKey {
+                font_id: 0,
+                glyph_id: face
+                    .charmap()
+                    .map('😀')
+                    .unwrap()
+                    .to_u32()
+                    .try_into()
+                    .unwrap(),
+                size_px_q4: 32 * 16,
+            },
+            x: 12.0,
+            y: 50.0,
+        };
+        let mut list = DrawList::new();
+        list.push_glyph_run(&[glyph], Color::WHITE);
+        let placement = GlyphRaster::screen(1.0, Affine2d::IDENTITY)
+            .unwrap()
+            .placement(glyph, 0.0)
+            .unwrap();
+        let mut expected = RasterImage::default();
+        let mut rasterizer = GlyphRasterizer::default();
+        rasterizer
+            .scale(list.font_scope(), source, placement.variant, TILE_LIMIT)
+            .unwrap()
+            .render_into(&mut expected)
+            .unwrap();
+        assert_eq!(expected.content, RasterContent::Color);
+        assert!(
+            expected
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|[r, g, b, a]| { (1..255).contains(a) && (*r > 0 || *g > 0 || *b > 0) })
+        );
+
+        let mut builder = PacketBuilder::default();
+        builder
+            .prepare(&list, &font_resolver(|_| Some(source)), [128.0; 2], 1.0)
+            .unwrap();
+        assert_eq!(builder.atlas.ops.len(), 1);
+        let op = builder.atlas.ops[0];
+        assert_eq!(op.format, FRET_FORMAT_RGBA8_UNORM_SRGB);
+        let pitch = op.row_pitch as usize;
+        let start = op.staging.start as usize + pitch + 4;
+        let row_bytes = expected.placement.width as usize * 4;
+        for (row, pixels) in expected.data.chunks_exact(row_bytes).enumerate() {
+            let offset = start + row * pitch;
+            assert_eq!(&builder.atlas.staging[offset..offset + row_bytes], pixels);
+        }
+    }
 }

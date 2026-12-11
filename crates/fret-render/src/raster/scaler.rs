@@ -8,7 +8,7 @@ use skrifa::{
 use smallvec::SmallVec;
 use zeno::{Angle, Cap, Fill, Join, Scratch, Stroke, Style, Transform, Vector};
 
-use crate::{FontScope, FontSource, GlyphKey, Rect};
+use crate::{FontScope, FontSource, GlyphKey, Rect, font::EMBOLDEN_STRENGTH_EM};
 
 use super::{GlyphVariant, RasterImage, bitmap, colr, hinting::VerticalHinter};
 
@@ -80,7 +80,11 @@ impl GlyphRasterizer {
             skew: source.skew_degrees.map_or(Transform::IDENTITY, |skew| {
                 Transform::skew(Angle::from_degrees(skew), Angle::ZERO)
             }),
-            bold: if source.embolden { size / 32.0 } else { 0.0 },
+            bold: if source.embolden {
+                size * EMBOLDEN_STRENGTH_EM
+            } else {
+                0.0
+            },
             stroke: f32::from(variant.stroke_q4) / (16.0 * restore_scale),
             offset: Vector::new(f32::from(variant.subpixel_x) * 0.25 / restore_scale, 0.0),
         })

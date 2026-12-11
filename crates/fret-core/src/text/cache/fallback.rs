@@ -2,19 +2,23 @@ use std::ops::Range;
 
 use icu_properties::{
     CodePointSetData,
-    props::{Emoji, EmojiModifier, EmojiPresentation, Script},
+    props::{
+        Emoji, EmojiModifier, EmojiModifierBase, EmojiPresentation, ExtendedPictographic, Script,
+    },
     script::ScriptWithExtensions,
 };
 use parley::{
     FontFamilyName, FontWidth, GenericFamily, RangedBuilder, StyleProperty,
-    fontique::{Attributes, Collection, FamilyInfo, Language, QueryFamily, QueryFont},
+    fontique::{
+        Attributes, Collection, FamilyInfo, Language, Query, QueryFamily, QueryFont, QueryStatus,
+    },
 };
 use skrifa::{FontRef, Tag};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{Brush, ResolvedTextStyle, TextLayoutCache, TextShaper};
+use super::{Brush, MAX_STYLE_PUSHES, ResolvedTextStyle, StyleBudget, TextLayoutCache, TextShaper};
 use crate::text::{
     FontFeatureSettings,
     rich::{LayoutSpan, span_segments},
@@ -148,6 +152,7 @@ impl FamilyChain {
 pub(super) struct FontFallbacks {
     regional: [FamilyChain; 4],
     general: FamilyChain,
+    routes: RouteRanges,
 }
 
 impl TextLayoutCache {
@@ -248,13 +253,30 @@ impl TextShaper {
         &mut self,
         style: ResolvedTextStyle<'_>,
     ) -> Option<(QueryFont, FamilyInfo)> {
-        self.primary_family_for(style, None)
+        self.first_family(style, None, |query| query.first_available_font())
     }
 
-    pub(super) fn primary_family_for(
+    pub(super) fn feature_family(
         &mut self,
         style: ResolvedTextStyle<'_>,
         span: Option<&str>,
+    ) -> Option<(QueryFont, FamilyInfo)> {
+        self.first_family(style, span, |query| {
+            let mut primary = None;
+            // A Unicode subset can own family-local features even when space uses a fallback.
+            query.matches_with(|font| {
+                primary = Some(font.clone());
+                QueryStatus::Stop
+            });
+            primary
+        })
+    }
+
+    fn first_family(
+        &mut self,
+        style: ResolvedTextStyle<'_>,
+        span: Option<&str>,
+        select: impl FnOnce(&mut Query<'_>) -> Option<QueryFont>,
     ) -> Option<(QueryFont, FamilyInfo)> {
         let fonts = &mut self.fonts;
         let general =
@@ -283,7 +305,7 @@ impl TextShaper {
                 weight: style.font_weight,
                 style: style.font_style,
             });
-            query.first_available_font()?
+            select(&mut query)?
         };
         let family = fonts.collection.family(primary.family.0)?;
         Some((primary, family))
@@ -295,9 +317,15 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
         regions: &[FontRange<'_>],
+        budget: &mut StyleBudget,
     ) -> RangedBuilder<'a, Brush> {
         let language = style.locale.and_then(|tag| tag.parse::<Language>().ok());
-        let routes = routes(text, language.and_then(CjkLocale::from_language).is_some());
+        let routes = &mut self.fallbacks.routes;
+        scan_routes(
+            routes,
+            text,
+            language.and_then(CjkLocale::from_language).is_some(),
+        );
         let general =
             self.fallbacks
                 .general
@@ -329,6 +357,9 @@ impl TextShaper {
         }
         let mut routes = routes.iter().peekable();
         for region in regions {
+            if budget.0 == 0 {
+                break;
+            }
             let mut start = region.range.start;
             while let Some((range, route)) = routes
                 .peek()
@@ -337,6 +368,7 @@ impl TextShaper {
                 if start < range.start {
                     stack.push(
                         &mut builder,
+                        budget,
                         start..range.start,
                         region.family,
                         Route::Default,
@@ -345,6 +377,7 @@ impl TextShaper {
                 start = range.end.min(region.range.end);
                 stack.push(
                     &mut builder,
+                    budget,
                     range.start.max(region.range.start)..start,
                     region.family,
                     *route,
@@ -356,6 +389,7 @@ impl TextShaper {
             }
             stack.push(
                 &mut builder,
+                budget,
                 start..region.range.end,
                 region.family,
                 Route::Default,
@@ -377,6 +411,19 @@ impl FallbackStack<'_> {
         span: Option<&'a str>,
         route: Route,
     ) -> SmallVec<[FontFamilyName<'a>; 8]> {
+        let emoji = FontFamilyName::Generic(GenericFamily::Emoji);
+        let general = self.general.iter().map(|name| FontFamilyName::named(name));
+        let regional = self.regional.iter().map(|name| FontFamilyName::named(name));
+        if let Some(span) = span {
+            let mut families: SmallVec<_> = parse_families(span).collect();
+            if route == Route::Emoji {
+                families.push(emoji);
+            } else if route == Route::Cjk {
+                families.extend(regional);
+            }
+            families.extend(general);
+            return families;
+        }
         let authored: SmallVec<[_; 4]> = parse_families(self.authored).collect();
         let general_slot = authored
             .iter()
@@ -393,9 +440,8 @@ impl FallbackStack<'_> {
             .unwrap_or(authored.len());
         let mut families = SmallVec::new();
         if route == Route::Emoji {
-            families.push(FontFamilyName::Generic(GenericFamily::Emoji));
+            families.push(emoji);
         }
-        families.extend(span.into_iter().flat_map(parse_families));
         let regional_slot = if route == Route::Cjk {
             authored[..general_slot]
                 .iter()
@@ -414,10 +460,10 @@ impl FallbackStack<'_> {
         let mut authored = authored.into_iter();
         families.extend(authored.by_ref().take(regional_slot));
         if route == Route::Cjk {
-            families.extend(self.regional.iter().map(|name| FontFamilyName::named(name)));
+            families.extend(regional);
         }
         families.extend(authored.by_ref().take(general_slot - regional_slot));
-        families.extend(self.general.iter().map(|name| FontFamilyName::named(name)));
+        families.extend(general);
         families.extend(authored);
         families
     }
@@ -425,18 +471,24 @@ impl FallbackStack<'_> {
     fn push(
         &self,
         builder: &mut RangedBuilder<'_, Brush>,
+        budget: &mut StyleBudget,
         range: Range<usize>,
         family: Option<&str>,
         route: Route,
     ) {
-        if range.is_empty()
+        if budget.0 == 0
+            || range.is_empty()
             || (family.is_none()
                 && (route == Route::Default || route == Route::Cjk && self.regional.is_empty()))
         {
             return;
         }
         let families = self.compose(family, route);
-        builder.push(StyleProperty::FontFamily(families.as_slice().into()), range);
+        budget.push(
+            builder,
+            StyleProperty::FontFamily(families.as_slice().into()),
+            range,
+        );
     }
 }
 
@@ -457,8 +509,14 @@ enum Route {
     Emoji,
 }
 
-fn routes(text: &str, regional: bool) -> SmallVec<[(Range<usize>, Route); 8]> {
-    let mut out = SmallVec::<[(Range<usize>, Route); 8]>::new();
+type RouteRanges = SmallVec<[(Range<usize>, Route); 8]>;
+
+// Keep part of the style table available for authored spans, including explicit
+// family ranges that can straddle both sides of an automatic route.
+const MAX_AUTO_ROUTES: usize = MAX_STYLE_PUSHES / 2;
+
+fn scan_routes(out: &mut RouteRanges, text: &str, regional: bool) {
+    out.clear();
     let mut cursor = 0;
     while let Some(next) = non_ascii(&text.as_bytes()[cursor..]) {
         let non_ascii = cursor + next;
@@ -486,11 +544,13 @@ fn routes(text: &str, regional: bool) -> SmallVec<[(Range<usize>, Route); 8]> {
             {
                 range.end = cursor;
             } else {
+                if out.len() == MAX_AUTO_ROUTES {
+                    return;
+                }
                 out.push((byte..cursor, route));
             }
         }
     }
-    out
 }
 
 fn non_ascii(bytes: &[u8]) -> Option<usize> {
@@ -515,10 +575,28 @@ fn emoji(grapheme: &str) -> bool {
     if !CodePointSetData::new::<Emoji>().contains(base) || grapheme.contains('\u{fe0e}') {
         return false;
     }
-    CodePointSetData::new::<EmojiPresentation>().contains(base)
-        || chars.any(|ch| {
-            matches!(ch, '\u{fe0f}' | '\u{20e3}' | '\u{200d}')
-                || CodePointSetData::new::<EmojiModifier>().contains(ch)
+    let rest = chars.as_str();
+    if CodePointSetData::new::<EmojiPresentation>().contains(base) || rest.starts_with('\u{fe0f}') {
+        return true;
+    }
+    if matches!(base, '0'..='9' | '#' | '*') {
+        return rest == "\u{20e3}";
+    }
+    if CodePointSetData::new::<EmojiModifierBase>().contains(base)
+        && chars
+            .next()
+            .is_some_and(|ch| CodePointSetData::new::<EmojiModifier>().contains(ch))
+    {
+        return true;
+    }
+    grapheme.contains('\u{200d}')
+        && grapheme.split('\u{200d}').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|ch| {
+                CodePointSetData::new::<Emoji>().contains(ch)
+                    && CodePointSetData::new::<ExtendedPictographic>().contains(ch)
+            }) && chars
+                .all(|ch| ch == '\u{fe0f}' || CodePointSetData::new::<EmojiModifier>().contains(ch))
         })
 }
 
@@ -546,6 +624,35 @@ fn is_cjk_grapheme(grapheme: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn routes(text: &str, regional: bool) -> RouteRanges {
+        let mut out = RouteRanges::new();
+        scan_routes(&mut out, text, regional);
+        out
+    }
+
+    #[test]
+    fn incomplete_keycaps_and_joiners_keep_text_presentation() {
+        for text in ["1\u{200d}", "#\u{200d}", "☺\u{200d}", "☺\u{20e3}"] {
+            assert!(routes(text, false).is_empty(), "{text:?}");
+        }
+        for text in ["1\u{fe0f}", "1\u{20e3}", "#\u{fe0f}\u{20e3}", "☺‍🚀"] {
+            assert_eq!(
+                routes(text, false).as_slice(),
+                &[(0..text.len(), Route::Emoji)]
+            );
+        }
+    }
+
+    #[test]
+    fn separated_emoji_routes_leave_headroom_for_parleys_style_table() {
+        let text = "a😀".repeat(usize::from(u16::MAX) + 2);
+        let ranges = routes(&text, false);
+        assert_eq!(ranges.len(), MAX_AUTO_ROUTES);
+        assert!(2 * ranges.len() < MAX_STYLE_PUSHES + 1);
+        assert_eq!(ranges[0], (1..5, Route::Emoji));
+        assert!(ranges.last().unwrap().0.end < text.len());
+    }
 
     #[test]
     fn swar_routes_match_a_full_unicode_grapheme_scan_across_word_boundaries() {
