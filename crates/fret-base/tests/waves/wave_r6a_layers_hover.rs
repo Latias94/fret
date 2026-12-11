@@ -206,6 +206,74 @@ fn hover_card_corridor_survives_the_clock_switch_and_secondary_seat_retirement()
 }
 
 #[test]
+fn hover_card_corridor_reaches_an_interactive_portaled_child() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+extern child_ready: Bool
+export component Main() {
+    col &host(w: 480px, h: 360px, pad_start: 80px, pad_top: 60px)
+        @portal_host(space: .local, clip: .surface, modal: .local) {
+        hover_card(delay_ms: 25, close_delay: 60, placement_gap: 40) {
+            row(key: "trigger", w: 100px, h: 30px) as export part trigger
+            col(key: "panel", w: 120px, h: 40px) as export part content {
+                row &anchor(w: 110px, h: 38px)
+            }
+        }
+        row(key: "child-portal", w: 110px, h: 32px, visible: child_ready)
+            @portal(to: &host) @anchor_to(&anchor, placement: .bottom_start) {
+            button(key: "child", value: "Details", w: 110px, h: 32px)
+        }
+    }
+}"#,
+        &[("child_ready", false.into())],
+    );
+    scene.motion(PRIMARY_MOUSE, scene.point("trigger"));
+    scene.advance(25);
+    let opening = scene
+        .base
+        .floating_opening(&scene.tree, scene.node("panel"))
+        .unwrap();
+    let ready = scene.store.path("child_ready");
+    assert!(scene.store.set(ready, true.into()));
+    scene
+        .base
+        .flush(&mut scene.tree, &mut scene.store, &mut scene.mount)
+        .unwrap();
+    scene.layout();
+    let child = scene.node("child");
+    let portal = scene.node("child-portal");
+    let child_opening = scene.tree.opening_id(portal).unwrap();
+    assert_eq!(
+        scene
+            .tree
+            .presentation_layer(child_opening)
+            .unwrap()
+            .parent_layer,
+        Some(opening.root().node)
+    );
+    assert!(scene.tree.opening_contains(opening, child));
+
+    scene.motion(PRIMARY_MOUSE, scene.hover_bridge());
+    assert!(
+        scene
+            .tree
+            .floating_hover_held(opening, (PRIMARY_MOUSE, PointerId::Mouse))
+    );
+    scene.advance(100);
+    let point = scene.point("child");
+    assert_eq!(scene.tree.hit_test(scene.mount.root(), point), Some(child));
+    scene.motion(PRIMARY_MOUSE, point);
+    scene.advance(400);
+    assert_eq!(scene.tree.opening_id(opening.root().node), Some(opening));
+    assert_eq!(scene.tree.opening_id(portal), Some(child_opening));
+
+    scene.motion(PRIMARY_MOUSE, [450.0, 350.0]);
+    scene.advance(60);
+    assert_eq!(scene.tree.opening_id(opening.root().node), None);
+    assert_eq!(scene.tree.opening_id(portal), None);
+}
+
+#[test]
 fn retiring_the_secondary_seat_immediately_clears_its_corridor_only() {
     let mut scene = Scene::new(HOVER_CARD, &[]);
     scene

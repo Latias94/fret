@@ -499,9 +499,11 @@ impl VirtualWindows {
         !self.dirty.is_empty()
     }
 
-    pub(super) fn in_item(&self, tree: &UiTree, node: NodeId) -> bool {
-        !self.windows.is_empty()
-            && ancestors(tree, node).any(|node| self.slot(tree, node).is_some())
+    pub(super) fn item_containing(&self, tree: &UiTree, node: NodeId) -> Option<&WindowItem> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        ancestors(tree, node).find_map(|node| self.slot(tree, node).map(|(_, item)| item))
     }
 
     pub(super) fn get(&self, container: NodeId) -> Option<&Window> {

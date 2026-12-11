@@ -1,3 +1,5 @@
+use fret_core::behaviors::PanelPresence;
+
 use std::{collections::hash_map::Entry, time::Duration};
 
 use fret_core::{
@@ -301,7 +303,21 @@ impl Reveal {
         let axis_index = usize::from(axis == Orientation::Vertical);
         tree.set_reveal_start_extent(node, axis_index, self.open_from.map(|(_, extent)| extent));
         tree.set_reveal_start_extent(node, 1 - axis_index, None);
-        tree.set_control_hidden(node, !self.open && !moving);
+        if let Some(owner) = tree
+            .occupant_id(node)
+            .filter(|owner| owner.epoch == self.occupant)
+        {
+            tree.set_panel_presence(
+                owner,
+                if self.open || moving {
+                    PanelPresence::InFlowReveal
+                } else {
+                    PanelPresence::Park {
+                        reserve_layout: false,
+                    }
+                },
+            );
+        }
         if let Ok(mut slot) = tree.node_mut(node) {
             if self
                 .frozen

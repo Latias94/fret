@@ -5,28 +5,14 @@ use fret_core::{
 };
 use fret_data::patch::SubtreeBindings;
 
-use crate::{OverlayOpenState, PortDelta, overlay::present_managed_layer, projector::activation};
+use crate::{
+    OverlayOpenState, PortDelta,
+    overlay::{self, FloatingRequest},
+    projector::activation,
+};
 
-use super::dismissal::DismissalInvalidation;
 use super::*;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LayerOpening {
-    surface: NodeId,
-    generation: u64,
-    surface_parent: Option<NodeId>,
-}
-
-impl LayerOpening {
-    fn current(tree: &UiTree, content: NodeId) -> Option<Self> {
-        let surface = tree.layer_surface(content)?;
-        Some(Self {
-            surface,
-            generation: tree.layer_open_generation(content)?,
-            surface_parent: tree.parent(surface),
-        })
-    }
-}
+use crate::overlay::DismissalInvalidation;
 
 impl Layers {
     pub(super) fn presented(&self, tree: &UiTree) -> bool {
@@ -97,26 +83,6 @@ impl Layers {
             })
     }
 
-    pub(super) fn surface(&self, tree: &UiTree, root: NodeId) -> NodeId {
-        let surface = tree.interaction_root(root);
-        let Some(opening) = self.opening else {
-            return surface;
-        };
-        if self.presented(tree) {
-            if within(tree, surface, opening.surface) {
-                return opening.surface;
-            }
-        } else if surface == opening.surface
-            && let Some(parent) = tree
-                .parent(surface)
-                .filter(|&parent| Some(parent) != opening.surface_parent)
-        {
-            // The former standalone input root may still be the last dispatch root.
-            return tree.interaction_root(parent);
-        }
-        surface
-    }
-
     fn spec(
         &self,
         tree: &UiTree,
@@ -133,7 +99,6 @@ impl Layers {
             _ => LayerKind::Modal,
         };
         let mut placement = self.placement;
-        let cursor = self.cursor_follow_point();
         let target = if self.at_edge() {
             let extent = tree
                 .surface_mapping(surface)
@@ -170,13 +135,11 @@ impl Layers {
             }
         } else if self.modal() || self.kind == ControlKind::Dialog {
             PlacementTarget::ViewportCenter
-        } else if let Some(point) = cursor {
-            PlacementTarget::Point(point)
         } else {
             anchor.map_or(PlacementTarget::ViewportCenter, PlacementTarget::Anchor)
         };
         let alert = self.alert(tree, content);
-        Layer::new(content, kind).with(|layer| {
+        overlay::layer(content, kind).with(|layer| {
             layer.anchor = anchor;
             layer.placement_target = Some(target);
             layer.placement = Some(placement);
@@ -184,8 +147,11 @@ impl Layers {
                 .then_some(safe)
                 .flatten();
             layer.initial_focus_or_root = alert;
+            layer.auto_focus = self.kind != ControlKind::Popover || self.auto_focus;
+            layer.dismiss_on_focus_outside = self.kind == ControlKind::Popover && self.dismiss_blur;
+
             layer.occlude = self.interactive;
-            layer.safe_corridor = self.kind == ControlKind::Popover;
+            layer.safe_corridor = self.hover_kind() || self.interactive && !self.modal();
             crate::overlay::apply_managed_layer_policy(
                 layer,
                 if kind == LayerKind::Popover {
@@ -297,13 +263,13 @@ impl BaseRuntime {
                 .edit_key()
                 .is_some_and(|key| pending.matches_key(&key))
         {
-            let surface = layers.surface(tree, control.root);
+            let surface = self.floating.surface(tree, control.root, layers.content);
             let content = control.part(CONTENT);
             let trigger = control.part(TRIGGER);
             let anchor_changed = !layers.modal()
                 && (layers.trigger != trigger.and_then(|node| tree.occupant_id(node))
                     || trigger.is_some_and(|node| !anchor_visible(tree, surface, node)));
-            let invalidation = pending.invalidation(tree, surface, content);
+            let invalidation = pending.invalidation(tree, surface, content, control.generation);
             if layers.content != content
                 || anchor_changed
                 || invalidation.is_some()
@@ -335,6 +301,7 @@ impl BaseRuntime {
             .filter(|&node| content.is_some_and(|content| within(tree, node, content)));
         let mut requested = control.controlled_value().accepted.as_bool() == Some(true);
         let revision = control.revision;
+        let generation = control.generation;
         let key = control.edit_key();
         let issue = control.issue.is_some();
         let draft_busy = hover::hover_draft_busy(control);
@@ -344,19 +311,18 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
-        layers.hover.reposition_cursor = false;
-        let was_presented = layers.opening.is_some();
+        let was_presented = layers
+            .content
+            .and_then(|node| self.floating.expected_opening(node))
+            .is_some();
         let was_requested = layers.requested_open;
         layers.reconcile_swipe(tree, content);
         if layers.content != content {
             if let Some(previous) = layers.content {
                 tree.set_control_description_anchor(previous, None);
-                tree.unregister_layer(previous);
+                self.floating.unregister(tree, previous);
             }
-            layers.restore_popover_autofocus(tree);
-            layers.autofocus_handled = false;
             layers.content = content;
-            layers.opening = None;
             layers.reset_swipe(tree);
             if !layers.close_delay.is_zero() {
                 layers.hover = Hover::default();
@@ -368,7 +334,7 @@ impl BaseRuntime {
             self.sync_wrapped_trigger(tree, id);
             return;
         };
-        let surface = layers.surface(tree, root);
+        let surface = self.floating.surface(tree, root, layers.content);
         let trigger_identity = trigger.and_then(|node| tree.occupant_id(node));
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
         if let Some(pending) = layers
@@ -376,12 +342,14 @@ impl BaseRuntime {
             .take_if(|pending| issue || !live || !key.is_some_and(|key| pending.matches_key(&key)))
         {
             let accepted = key.is_none() && !requested && !issue;
-            let accept = accepted && pending.invalidation(tree, surface, Some(content)).is_none();
-            let committed = if let Some(attempt) = pending.payload.attempt {
-                tree.resolve_managed_dismiss_attempt(attempt, accept) && accept
-            } else {
-                accept
-            };
+            let accept = accepted
+                && pending
+                    .invalidation(tree, surface, Some(content), generation)
+                    .is_none();
+            let committed = pending
+                .payload
+                .dismissal
+                .settle(tree, surface, generation, accept);
             if accepted && !committed && live {
                 layers.guarded_revision = Some(revision);
                 control.value_state.source = pending.payload.previous_source;
@@ -400,6 +368,13 @@ impl BaseRuntime {
                 layers.hover.close_attempted = true;
             }
         }
+        if !requested
+            && let Some(dismissal) = layers.close_readback.take()
+            && !dismissal.settle(tree, surface, generation, true)
+            && live
+        {
+            layers.guarded_revision = Some(revision);
+        }
         if layers.guarded_revision != Some(revision) {
             layers.guarded_revision = None;
         } else {
@@ -407,17 +382,19 @@ impl BaseRuntime {
             requested = true;
         }
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
-        if let Some(opening) = layers.opening.filter(|_| !live) {
-            let attached = opening.surface != surface
-                && within(tree, root, opening.surface)
-                && within(tree, opening.surface, surface);
+        if !live
+            && self.floating.expected_opening(content).is_some()
+            && tree.controlled_portal(content).is_none()
+        {
+            let previous = self.floating.previous_surface(content);
+            let attached = previous.is_some_and(|previous| {
+                previous != surface
+                    && within(tree, root, previous)
+                    && within(tree, previous, surface)
+            });
             layers.retired =
                 requested && !attached && (layers.modal() || layers.trigger != trigger_identity);
-            layers.opening = None;
-        }
-        if !requested || layers.auto_focus {
-            layers.restore_popover_autofocus(tree);
-            layers.autofocus_handled = false;
+            self.floating.forget(content);
         }
         if !requested {
             layers.retired = false;
@@ -509,7 +486,6 @@ impl BaseRuntime {
             && !layers.anchor_hidden
             && (layers.modal() || !layers.requires_trigger() || trigger.is_some())
         {
-            layers.suppress_popover_autofocus(tree, content);
             if !live && layers.release.is_some() {
                 let release = layers.release.take();
                 if tree.pseudo_state(content).contains(P::EXITING) {
@@ -524,37 +500,25 @@ impl BaseRuntime {
             {
                 layer.dismiss_open_target = Some(root);
             }
-            let same_kind = tree
-                .surface_layers(surface)
-                .find(|existing| existing.root == content)
-                .is_some_and(|existing| existing.kind == layer.kind);
-            if live && same_kind {
-                let _ = tree.update_open_layer(surface, layer);
-                layers.opening = LayerOpening::current(tree, content);
-            } else {
-                if live
-                    || tree
-                        .layer_surface(content)
-                        .is_some_and(|previous| previous != surface)
-                {
-                    let _ = tree.close_layer(content);
-                }
-                if present_managed_layer(tree, surface, layer, layers.opening_seat).is_ok() {
-                    layers.opening = LayerOpening::current(tree, content);
-                    layers.trigger = trigger_identity;
-                    if layers.hover_kind() {
-                        layers.hover.clear_dwell();
-                        layers.hover.patient_after = Some(now.saturating_add(PATIENT_CLICK));
-                        layers.hover.warm = None;
-                    }
+            let seat = layers.opening_seat.unwrap_or_else(|| {
+                self.floating
+                    .seat_for_request(tree, content, SeatId::PRIMARY)
+            });
+            let mut request = FloatingRequest::new(surface, seat, layer);
+            request.anchor = layers.cursor_anchor();
+            if self.floating.present(tree, request).is_ok() {
+                layers.trigger = trigger_identity;
+                if !live && layers.hover_kind() {
+                    layers.hover.clear_dwell();
+                    layers.hover.patient_after = Some(now.saturating_add(PATIENT_CLICK));
+                    layers.hover.warm = None;
                 }
             }
         } else {
-            let exiting = live && !requested && tree.retire_layer(content);
-            if !exiting && (live || !tree.layers().is_layer_root(content)) {
-                let _ = tree.park_layer(content);
+            let exiting = live && !requested && self.floating.retire(tree, content);
+            if !exiting {
+                self.floating.park(tree, content);
             }
-            layers.opening = None;
             cancel_swipe(tree, &mut layers.swipe);
             if !tree.pseudo_state(content).contains(P::EXITING) {
                 layers.release = None;
@@ -625,30 +589,32 @@ impl BaseRuntime {
             .filter_map(|&id| {
                 let control = self.controls.get(id)?;
                 let owner = match &control.behavior {
-                    Behavior::Layers(layers) => layers.surface(tree, control.root),
+                    Behavior::Layers(layers) => {
+                        self.floating.surface(tree, control.root, layers.content)
+                    }
                     _ => tree.interaction_root(control.root),
                 };
                 if surface.is_some_and(|surface| owner != surface) {
                     return None;
                 }
                 let Behavior::Layers(layers) = &control.behavior else {
-                    return (self.detached_menu(tree, id) || self.detached_collection(tree, id))
-                        .then_some(id);
+                    return (self.menu_presence_changed(tree, id)
+                        || self.detached_collection(tree, id))
+                    .then_some(id);
                 };
                 let trigger = control
                     .part(TRIGGER)
                     .filter(|&node| tree.kind(node).is_some());
-                let opening = layers
-                    .content
-                    .and_then(|node| LayerOpening::current(tree, node));
+                let opening_changed = layers.content.is_some_and(|node| {
+                    self.floating.opening(tree, node) != self.floating.expected_opening(node)
+                });
                 let anchor_changed = layers.requested_open
                     && !layers.modal()
                     && (layers.trigger.is_some_and(|identity| {
                         Some(identity) != trigger.and_then(|node| tree.occupant_id(node))
                     }) || layers.anchor_hidden
                         != trigger.is_some_and(|node| !anchor_visible(tree, owner, node)));
-                (opening != layers.opening
-                    || opening.is_some_and(|opening| opening.surface != owner)
+                (opening_changed
                     || layers.find_wrapped_trigger(tree, trigger) != layers.wrapped_trigger
                     || layers.modal_exit_changed(tree, control)
                     || layers.lost_swipe_capture(tree)
@@ -710,7 +676,6 @@ impl BaseRuntime {
             if layers.kind != ControlKind::Tooltip {
                 wrapped_popup = wrapped_trigger;
             }
-            layers.restore_popover_autofocus(tree);
             if let Some(target) = layers.spring_target.take() {
                 self.spring_loads.remove(&target);
                 tree.set_spring_load(target, None);
@@ -721,7 +686,7 @@ impl BaseRuntime {
             }
             if let Some(content) = layers.content {
                 tree.set_control_description_anchor(content, None);
-                tree.unregister_layer(content);
+                self.floating.unregister(tree, content);
             }
         }
         if let Some(target) = wrapped_popup {

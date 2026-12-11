@@ -47,7 +47,7 @@ use context_menu::{ContextHold, ContextInvocation};
 pub(super) use dismissal::MenuSwitch;
 use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
 pub(super) use hover::MenuPointerFocusTable;
-use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
+use hover::{MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
 use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpenPayload};
 pub(super) use menu_bar::{MenuBarPress, MenuKeyEntry};
@@ -254,7 +254,8 @@ pub(crate) struct Menus {
     dismiss_handler: Option<u64>,
     completion: Option<(EditKey, MenuClose)>,
     delegated_close: Option<Box<MenuClose>>,
-    presentation: u64,
+    delegated_dismissal: Option<crate::overlay::PendingDismiss>,
+    guarded_revision: Option<u64>,
     closing: bool,
     opening: Option<MenuOpening>,
     direction: fret_core::layout::LayoutDirection,
@@ -264,14 +265,13 @@ pub(crate) struct Menus {
     hover: Option<MenuHover>,
     hover_leave: Option<MenuLeave>,
     branch_hovers: HoverTracker,
-    corridor_hovers: Vec<MenuCorridorHover>,
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
     trigger: Option<OccupantId>,
     pending_open: PendingIntentSlot<PendingMenuOpenPayload>,
     context_anchor: Option<Option<NodeId>>,
-    context_point: Option<[f32; 2]>,
+    context_anchor_source: Option<crate::AnchorSource>,
     context_authored_focus: bool,
     select_args: FxHashMap<NodeId, UiValue>,
     focus_order: SmallVec<[NodeId; 12]>,
@@ -299,7 +299,8 @@ impl Menus {
             dismiss_handler: None,
             completion: None,
             delegated_close: None,
-            presentation: 0,
+            delegated_dismissal: None,
+            guarded_revision: None,
             closing: false,
             opening: None,
             direction: fret_core::layout::LayoutDirection::Inherit,
@@ -309,14 +310,13 @@ impl Menus {
             hover: None,
             hover_leave: None,
             branch_hovers: HoverTracker::default(),
-            corridor_hovers: Vec::new(),
             context_hold: None,
             parent: None,
             children: SmallVec::new(),
             trigger: None,
             pending_open: PendingIntentSlot::default(),
             context_anchor: None,
-            context_point: None,
+            context_anchor_source: None,
             context_authored_focus: false,
             select_args: FxHashMap::default(),
             focus_order: SmallVec::new(),
@@ -337,7 +337,9 @@ impl Menus {
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         if self.kind == ControlKind::ContextMenu {
-            self.context_point = prop("placement-point").as_vec2();
+            self.context_anchor_source = prop("placement-point")
+                .as_vec2()
+                .map(crate::AnchorSource::Point);
         }
         self.close_on_select = prop("close-on-select").as_bool();
         self.group = prop(if self.popup() { "menu-group" } else { "group" })

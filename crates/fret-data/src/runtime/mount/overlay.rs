@@ -64,6 +64,19 @@ impl MountedBundle {
             .then_some(owner)
     }
 
+    pub(super) fn portal_controller(&self, index: usize) -> Option<(usize, TagSpec)> {
+        // A presence port governs the controller's content part. Trigger and action
+        // parts can still declare independent portals of their own.
+        let node = &self.nodes[index];
+        if node.part_name.as_deref() != Some("content") {
+            return None;
+        }
+        let owner = self.layer_part_owner(index)?;
+        let spec = crate::schema::registered_tag(&self.tags, &self.nodes[owner].tag)?;
+        spec.presence_property()?;
+        Some((owner, *spec))
+    }
+
     pub(super) fn freeze_closing_layers(&mut self, tree: &UiTree, owner: usize) {
         let closing: SmallVec<[_; 4]> = tree
             .layers()

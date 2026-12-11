@@ -2,16 +2,19 @@ use crate::fixture::find_by_key;
 
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, ControlId, EditKey, PartId, Toast, WriteOutcome, WriteRejection};
+use fret_base::{
+    AnchorSource, BaseRuntime, ControlId, EditKey, PartId, Toast, WriteOutcome, WriteRejection,
+};
 use fret_core::{
     ChangeReason, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
     PseudoState, UiAction, UiTree,
-    behaviors::DismissReason,
+    behaviors::{DismissReason, PlacementTarget},
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
+use fret_render::Rect;
 
 struct Scene {
     tree: UiTree,
@@ -851,6 +854,45 @@ export component Main() {
     }
 }
 "#;
+
+#[test]
+fn a_live_popover_keeps_its_rectangle_reference_when_its_policy_changes() {
+    let source = DELEGATED_POPOVER.replace("open: shown", "open: shown, dismiss_on_backdrop: true");
+    let mut scene = Scene::new(&source);
+    scene.set("shown", true);
+    scene.pump(0);
+    let panel = scene.node("panel");
+    let opening = scene.base.floating_opening(&scene.tree, panel).unwrap();
+    assert!(
+        scene
+            .tree
+            .presentation_layer(opening)
+            .unwrap()
+            .dismiss_on_backdrop
+    );
+    let rect = Rect::new(220.0, 160.0, 12.0, 18.0);
+    assert!(
+        scene
+            .base
+            .set_floating_anchor(&mut scene.tree, opening, AnchorSource::Rect(rect))
+    );
+
+    let edited = source.replace("dismiss_on_backdrop: true", "dismiss_on_backdrop: false");
+    scene
+        .base
+        .reload(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mount,
+            fret_data::parse_blueprint(&edited).unwrap(),
+        )
+        .unwrap();
+    scene.pump(0);
+    assert_eq!(scene.tree.opening_id(panel), Some(opening));
+    let policy = scene.tree.presentation_layer(opening).unwrap();
+    assert!(!policy.dismiss_on_backdrop);
+    assert_eq!(policy.placement_target, Some(PlacementTarget::Rect(rect)));
+}
 
 #[test]
 fn read_only_popover_delegates_focus_leave_to_its_content() {

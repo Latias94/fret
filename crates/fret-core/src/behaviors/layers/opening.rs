@@ -224,6 +224,8 @@ pub struct PresentationUpdate {
     pub click_through_dismiss: Option<bool>,
     /// Replaces or clears the initial focus target.
     pub initial_focus: Option<Option<NodeId>>,
+    /// Searches for authored autofocus targets when settling the opening.
+    pub auto_focus: Option<bool>,
     /// Allows a modal's root to receive initial focus when needed.
     pub initial_focus_or_root: Option<bool>,
     /// Prefers the invoker on focus recovery.
@@ -263,6 +265,7 @@ impl PresentationUpdate {
             dismiss_open_target,
             click_through_dismiss,
             initial_focus,
+            auto_focus,
             initial_focus_or_root,
             prefer_anchor_focus_on_close,
             block_shortcuts,
@@ -370,6 +373,17 @@ impl UiTree {
             .open_layer(root)?
             .seat
             .filter(|&seat| self.is_seat_stamp_live(seat))
+    }
+
+    /// The opening that contains this node on the given surface.
+    pub fn containing_opening(&self, surface: NodeId, node: NodeId) -> Option<OpeningId> {
+        let scope = self.routed_layer_scope(surface, node)?;
+        self.opening_id(scope.node)
+    }
+
+    /// Reads interaction and geometry policy for this live opening.
+    pub fn presentation_layer(&self, opening: OpeningId) -> Option<Layer> {
+        self.layers.layer(self.require_opening(opening).ok()?)
     }
 
     /// Validates and opens a layer atomically, returning its live opening credential.
@@ -1132,7 +1146,7 @@ impl UiTree {
             for seat in seats {
                 if layer.initial_focus_or_root && trapping {
                     if !self
-                        .autofocus_in(surface, id, seat)
+                        .opening_autofocus(layer, surface, seat)
                         .or(layer.initial_focus)
                         .is_some_and(|child| {
                             self.is_within(child, id)
@@ -1156,7 +1170,7 @@ impl UiTree {
                     })
                     .or_else(|| {
                         (layer.kind == LayerKind::Modal || layer.kind.is_popover())
-                            .then(|| self.autofocus_in(surface, id, seat))
+                            .then(|| self.opening_autofocus(layer, surface, seat))
                             .flatten()
                     })
                     .is_some_and(|child| {
@@ -1180,6 +1194,13 @@ impl UiTree {
             root,
             generation: open_generation,
         }
+    }
+
+    fn opening_autofocus(&self, layer: Layer, surface: NodeId, seat: SeatId) -> Option<NodeId> {
+        layer
+            .auto_focus
+            .then(|| self.autofocus_in(surface, layer.root, seat))
+            .flatten()
     }
 
     fn validate_layer_geometry(

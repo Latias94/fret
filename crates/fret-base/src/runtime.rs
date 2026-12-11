@@ -523,6 +523,7 @@ pub struct BaseRuntime {
     autoplay_carousels: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
+    pub(crate) floating: crate::overlay::FloatingTree,
     tabs_count: usize,
     tabs_lifecycle: FxHashSet<ControlId>,
     tab_close_width_locks: FxHashMap<ControlId, InputDeviceId>,
@@ -759,6 +760,7 @@ impl BaseRuntime {
         if self.owns(tree, store) && self.check_bundle_owner(tree, store, mount).is_ok() {
             let delta = mount.take_delta();
             self.reconcile_controls(tree, store, ControlMount::Bundle(mount), &delta);
+            self.floating.refresh(tree);
             self.retire_stale_edits(tree);
             self.settle_logical_focus(tree);
         }
@@ -2191,8 +2193,7 @@ impl BaseRuntime {
         input_capture::InputCapture::advance(self, tree);
         slot_transfer::SlotTransfer::advance(self, tree);
         self.reconcile_number_step_holds(tree);
-        self.advance_menu_corridors(tree);
-        self.reconcile_pending_layer_hover(tree);
+        self.settle_floating_hover(tree, store);
         carousel::Carousel::refresh_timers(self, tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();

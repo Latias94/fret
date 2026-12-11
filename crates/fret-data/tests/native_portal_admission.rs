@@ -773,10 +773,10 @@ fn dual_seat_local_modal_portal_isolates_and_blocks_stale_reopen_after_retiremen
 extern open_p1: Bool = "open_p1"
 extern open_p2: Bool = "open_p2"
 
-component LocalModalPane(open: Bool) wraps headless::Dialog {
+component LocalModalPane(open: Bool) {
     frame &pane(w: 200px, h: 200px)
         @portal_host(space: .local, clip: .panel, modal: .local) {
-        frame &modal(w: 200px, h: 200px, visible: open) as part content
+        frame &modal(w: 200px, h: 200px, visible: open, layer: .modal)
             @portal(to: &pane)
     }
 }
@@ -931,6 +931,8 @@ export component ControlledAlert() wraps headless::AlertDialog {
         )
         .unwrap();
     let panel = mount.named_node("panel").unwrap();
+    let spec = tree.declarative_portal_spec(panel).unwrap();
+    assert_eq!(Some(spec.host.panel()), mount.named_node("host"));
     assert_eq!(
         tree.layer_surface(panel),
         None,

@@ -1159,6 +1159,14 @@ impl UiTree {
         }
     }
 
+    pub(super) fn restore_idle_seat_surface(&mut self, seat: SeatId, surface: Option<NodeId>) {
+        let surface = surface.filter(|&surface| self.is_available(surface));
+        let focus = self.focus.seats.get_mut(seat);
+        if focus.target.is_none() {
+            focus.surface = surface;
+        }
+    }
+
     pub(crate) fn sync_focus_surface(&mut self, root: NodeId, seat: SeatId) {
         // Dispatch synchronizes the seat before reactivating an inactive window.
         if !self.focus.logical_requests.is_empty() && !self.window_has_focus(root) {
@@ -1910,6 +1918,7 @@ impl UiTree {
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
+        self.forget_declarative_portal(id);
         self.layers.next_command_openers.remove(&id);
         self.layers.outside_exempt.remove(&id);
         self.scope_tree.retire_node(id);

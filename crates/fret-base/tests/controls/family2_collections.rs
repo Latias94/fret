@@ -1,14 +1,14 @@
 use crate::fixture::find_by_key;
 
 use fret_base::{
-    BaseRuntime, Collection, CollectionItem, ControlId, RowKey, WriteOutcome, WriteRejection,
-    fuzzy_match,
+    AnchorSource, BaseRuntime, Collection, CollectionItem, ControlId, RowKey, WriteOutcome,
+    WriteRejection, fuzzy_match,
 };
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandDescriptor, InputEvent, KeyCode, KeyStroke,
     Modifiers, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction,
     UiTree,
-    behaviors::{Interaction, PlacementTarget},
+    behaviors::{DismissReason, Interaction, PlacementTarget},
     input::ActiveInputDevice,
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
@@ -17,6 +17,7 @@ use fret_data::{
     DataStore, UiValue, VirtualRowPool, frame::SettlementOutcome, parse_blueprint,
     patch::MountedBlueprint,
 };
+use fret_render::Rect;
 
 struct Fixture {
     tree: UiTree,
@@ -1469,11 +1470,6 @@ button &after(key: "after", value: "After", h: 24px)
     assert_eq!(fixture.tree.state_attr(popup, "data-count"), Some("1"));
     fixture.tree.set_exit_transition(popup, true);
     fixture.focus("after");
-    fixture.runtime.settle_collection_focus(
-        &mut fixture.tree,
-        fixture.mount.root(),
-        SeatId::PRIMARY,
-    );
     assert_eq!(fixture.collection().filter_query(), "Ced");
     assert!(
         fixture
@@ -1520,6 +1516,313 @@ button &after(key: "after", value: "After", h: 24px)
     assert_eq!(fixture.collection().filter_query(), "");
     assert_eq!(fixture.tree.state_attr(popup, "data-empty"), Some("true"));
     assert!(fixture.collection().open_state(&fixture.tree).presented);
+}
+
+#[test]
+fn modal_select_and_tooltip_share_one_opening_branch() {
+    let mut ui = Fixture::new(
+        r#"
+dialog {
+    button(key: "open-dialog", w: 100px, h: 28px) as export part trigger
+    col(key: "dialog", w: 220px, h: 160px) as export part content {
+        select(key: "collection") {
+            button(key: "trigger", w: 100px, h: 24px) as export part trigger
+            col(key: "select", w: 100px, h: 44px) as export part content {
+                row(item_key: "a", h: 24px) as export part option {
+                    tooltip(open: true) {
+                        row(w: 80px, h: 24px) as export part trigger
+                        text("Option help", key: "tooltip", w: 100px, h: 20px) as export part content
+                    }
+                }
+            }
+        }
+    }
+}
+"#,
+    );
+    let root = ui.mount.root();
+    ui.focus("open-dialog");
+    ui.key(KeyCode::Enter);
+    ui.layout();
+    let [modal, select, tooltip] = ["dialog", "select", "tooltip"].map(|key| ui.node(key));
+    let id = ui.id();
+    assert!(
+        ui.runtime
+            .open_collection(&mut ui.tree, root, id, SeatId::PRIMARY)
+    );
+    ui.layout();
+    ui.runtime.sync_layout(&mut ui.tree);
+    ui.layout();
+
+    let [modal_opening, select_opening, tooltip_opening] =
+        [modal, select, tooltip].map(|root| ui.runtime.floating_opening(&ui.tree, root).unwrap());
+    assert_eq!(
+        ui.tree
+            .presentation_layer(select_opening)
+            .unwrap()
+            .parent_layer,
+        Some(modal)
+    );
+    assert_eq!(
+        ui.tree
+            .presentation_layer(tooltip_opening)
+            .unwrap()
+            .parent_layer,
+        Some(select)
+    );
+    assert!(ui.tree.opening_contains(modal_opening, tooltip));
+
+    ui.focus("trigger");
+    ui.key(KeyCode::Escape);
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one Escape dismissal, got {attempts:?}");
+    };
+    assert_eq!(
+        (attempt.root, attempt.reason),
+        (select, DismissReason::Escape)
+    );
+    assert!(
+        ui.runtime
+            .dismiss_attempt(&mut ui.tree, &mut ui.store, *attempt)
+    );
+    assert_eq!(ui.tree.opening_id(modal), Some(modal_opening));
+    assert_eq!(ui.tree.opening_id(select), None);
+    assert_eq!(ui.tree.opening_id(tooltip), None);
+}
+
+#[test]
+fn seat_two_gamepad_back_closes_combobox_with_focus_on_its_invoker() {
+    let mut ui = Fixture::new(
+        r#"
+dialog {
+    button(key: "open-dialog", w: 100px, h: 28px) as export part trigger
+    col(key: "dialog", w: 240px, h: 150px) as export part content {
+        combobox(key: "collection") {
+            text_input(key: "editor", w: 120px, h: 28px) as export part input
+            col(key: "popup", w: 140px, h: 60px) as export part content {
+                text("Option", item_key: "opt", h: 24px) as export part option
+            }
+        }
+    }
+}
+"#,
+    );
+    let seat = SeatId(2);
+    let root = ui.mount.root();
+    ui.focus("open-dialog");
+    ui.key(KeyCode::Enter);
+    ui.layout();
+    let [modal, editor, popup] = ["dialog", "editor", "popup"].map(|key| ui.node(key));
+    let modal_opening = ui.tree.opening_id(modal).unwrap();
+    assert!(ui.tree.set_focus_for_seat(root, seat, editor));
+    let id = ui.id();
+    assert!(ui.runtime.open_collection(&mut ui.tree, root, id, seat));
+    ui.layout();
+    let popup_opening = ui.runtime.floating_opening(&ui.tree, popup).unwrap();
+    assert_eq!(ui.tree.presentation_seat(popup).unwrap().seat, seat);
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(editor));
+    assert!(!ui.tree.opening_contains(popup_opening, editor));
+
+    let response = ui.runtime.dispatch(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        },
+        Default::default(),
+    );
+    assert!(response.consumed);
+    assert_eq!(response.seat, seat);
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one Gamepad Back dismissal, got {attempts:?}");
+    };
+    assert_eq!(
+        (attempt.root, attempt.seat, attempt.reason),
+        (popup, seat, DismissReason::Escape)
+    );
+    assert!(
+        ui.runtime
+            .dismiss_attempt(&mut ui.tree, &mut ui.store, *attempt)
+    );
+    assert_eq!(ui.tree.opening_id(popup), None);
+    assert_eq!(ui.tree.opening_id(modal), Some(modal_opening));
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(editor));
+}
+
+#[test]
+fn controlled_portal_updates_placement_replaces_host_and_recovers_an_endpoint() {
+    let source = r#"@fret(1)
+extern readonly host_visible: Bool
+export component Main() {
+    col {
+        frame &first(key: "first", w: 360px, h: 120px, visible: host_visible)
+            @portal_host(space: .local, clip: .surface, modal: .surface)
+        frame &second(key: "second", w: 360px, h: 120px)
+            @portal_host(space: .local, clip: .surface, modal: .surface)
+        select(key: "collection") {
+            button &trigger(key: "trigger", w: 100px, h: 24px) as export part trigger
+            col(key: "popup", w: 100px, h: 36px) as export part content
+                @portal(to: &first) @anchor_to(&trigger, placement: .top_start) {
+                text("Aster", item_key: "a", h: 24px) as export part option
+            }
+        }
+    }
+}
+"#;
+    let mut ui = Fixture::from_source(source);
+    let root = ui.mount.root();
+    let popup = ui.node("popup");
+    let visible = ui.store.path("host_visible");
+    assert!(ui.store.set(visible, true.into()));
+    ui.flush();
+    ui.layout();
+    let id = ui.id();
+    assert!(
+        ui.runtime
+            .open_collection(&mut ui.tree, root, id, SeatId::PRIMARY)
+    );
+    ui.layout();
+    let first = ui.runtime.floating_opening(&ui.tree, popup).unwrap();
+    assert_eq!(
+        ui.tree.portal_host(popup).unwrap().panel(),
+        ui.node("first")
+    );
+    let before = ui.tree.layer_placement(popup).unwrap();
+
+    let shifted = source.replace(".top_start", ".bottom_end");
+    ui.runtime
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&shifted).unwrap(),
+        )
+        .unwrap();
+    ui.layout();
+    assert_eq!(ui.runtime.floating_opening(&ui.tree, popup), Some(first));
+    assert_ne!(ui.tree.layer_placement(popup).unwrap(), before);
+
+    assert!(ui.store.set(visible, false.into()));
+    ui.flush();
+    ui.layout();
+    ui.runtime.sync_layout(&mut ui.tree);
+    assert_eq!(ui.tree.opening_id(popup), None);
+    assert!(ui.collection().open_state(&ui.tree).requested_open);
+    assert!(!ui.collection().open_state(&ui.tree).presented);
+    assert!(ui.store.set(visible, true.into()));
+    ui.flush();
+    ui.layout();
+    ui.runtime.sync_layout(&mut ui.tree);
+    let restored = ui.runtime.floating_opening(&ui.tree, popup).unwrap();
+    assert_ne!(restored, first);
+    assert!(ui.collection().open_state(&ui.tree).presented);
+
+    let other_host = shifted.replace("@portal(to: &first)", "@portal(to: &second)");
+    ui.runtime
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&other_host).unwrap(),
+        )
+        .unwrap();
+    ui.layout();
+    let moved = ui.runtime.floating_opening(&ui.tree, popup).unwrap();
+    assert_ne!(moved, restored);
+    assert_eq!(
+        ui.tree.portal_host(popup).unwrap().panel(),
+        ui.node("second")
+    );
+    for rect in [
+        Rect::new(40.0, 50.0, 12.0, 14.0),
+        Rect::new(95.0, 85.0, 18.0, 18.0),
+    ] {
+        let before = ui.tree.layer_placement(popup).unwrap();
+        assert!(
+            ui.runtime
+                .set_floating_anchor(&mut ui.tree, moved, AnchorSource::Rect(rect))
+        );
+        ui.layout();
+        assert_eq!(ui.tree.opening_id(popup), Some(moved));
+        assert_ne!(ui.tree.layer_placement(popup).unwrap(), before);
+    }
+
+    ui.tree.retire_input_seat(SeatId::PRIMARY);
+    ui.flush();
+    ui.runtime.sync_layout(&mut ui.tree);
+    assert_eq!(ui.tree.opening_id(popup), None);
+}
+
+#[test]
+fn palette_close_readback_is_invalidated_by_a_child_modal_even_after_it_closes() {
+    for close_child_before_readback in [false, true] {
+        let mut ui = Fixture::from_source(
+            r#"@fret(1)
+extern shown: Bool
+export component Main() {
+    command_palette(key: "collection", open <=> shown, authored_results: true) {
+        col(key: "palette", w: 260px, h: 170px) as export part content {
+            text_input(w: 180px, h: 26px) as export part input
+            row as export part results { text("Delete", item_key: "delete") as export part option }
+            dialog {
+                button(key: "open-confirmation", w: 120px, h: 26px) as export part trigger
+                col(key: "confirmation", w: 100px, h: 60px) as export part content {
+                    button(value: "Keep project", w: 90px, h: 20px) as export part close
+                }
+            }
+        }
+    }
+}"#,
+        );
+        let shown = ui.store.path("shown");
+        assert!(ui.store.set(shown, true.into()));
+        ui.flush();
+        ui.layout();
+        let [palette, child] = ["palette", "confirmation"].map(|key| ui.node(key));
+        let opening = ui.runtime.floating_opening(&ui.tree, palette).unwrap();
+
+        ui.key(KeyCode::Escape);
+        let actions: Vec<_> = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect();
+        assert!(actions.iter().any(|action| matches!(action,
+            UiAction::SetPath { path, phase: fret_core::EditPhase::Commit, .. } if *path == shown
+        )));
+        assert_eq!(ui.tree.opening_id(palette), Some(opening));
+
+        ui.focus("open-confirmation");
+        ui.key(KeyCode::Enter);
+        ui.layout();
+        let child_opening = ui.tree.opening_id(child).unwrap();
+        assert!(ui.tree.opening_contains(opening, child));
+        if close_child_before_readback {
+            ui.key(KeyCode::Escape);
+            assert_eq!(ui.tree.opening_id(child), None);
+        }
+        let focus = ui.tree.focused();
+        assert!(ui.store.set(shown, false.into()));
+        ui.flush();
+        assert_eq!(ui.tree.opening_id(palette), Some(opening));
+        assert_eq!(
+            ui.tree.opening_id(child),
+            (!close_child_before_readback).then_some(child_opening)
+        );
+        assert_eq!(ui.tree.focused(), focus);
+
+        assert!(ui.store.set(shown, true.into()));
+        ui.flush();
+        assert!(ui.store.set(shown, false.into()));
+        ui.flush();
+        assert_eq!(ui.tree.opening_id(palette), None);
+        assert_eq!(ui.tree.opening_id(child), None);
+    }
 }
 
 #[test]

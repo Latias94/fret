@@ -3,11 +3,11 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use fret_core::{
-    CommandContext, NodeId, OccupantId, PseudoState, SeatStamp, UiTree,
+    NodeId, PseudoState, SeatStamp, UiTree,
     behaviors::{
         BehindPolicy, FallbackStrategy, FloatingSpec, Layer, LayerKind, OffscreenPolicy,
         OpenPresentation, OpeningId, PlacementPipeline, PlacementStep, PlacementTarget, PortalClip,
-        PortalHost, PortalModal, PresentationSeat, PresentationSource, PresentationUpdate,
+        PortalModal, PortalSpec, PresentationSource, PresentationUpdate,
     },
     layout::AnchorPlacement,
 };
@@ -21,46 +21,33 @@ pub(super) enum PortalBinding {
     #[default]
     Parked,
     SeatRetired,
+    Controlled,
     Open {
         opening: OpeningId,
-        policy: Box<PortalPolicy>,
+        policy: Box<PortalSpec>,
     },
 }
 
-#[derive(PartialEq)]
-pub(super) struct PortalPolicy {
-    host: PortalHost,
-    seat: PresentationSeat,
-    anchor: Option<OccupantId>,
-    floating: Option<FloatingSpec>,
-    kind: LayerKind,
-    initial_focus: Option<NodeId>,
-    dismiss_on_escape: bool,
-    dismiss_on_backdrop: bool,
-    command: Option<Arc<CommandContext>>,
+fn portal_layer(node: NodeId, spec: &PortalSpec) -> Layer {
+    let kind = spec.kind.unwrap_or(LayerKind::Persistent);
+    Layer::new(node, kind).with(|layer| {
+        layer.initial_focus = spec.initial_focus;
+        layer.dismiss_on_escape = spec.dismiss_on_escape.unwrap_or(kind == LayerKind::Modal);
+        layer.dismiss_on_backdrop = spec.dismiss_on_backdrop.unwrap_or(false);
+    })
 }
 
-impl PortalPolicy {
-    fn request(&self, node: NodeId) -> OpenPresentation<'_> {
-        let layer = Layer::new(node, self.kind).with(|layer| {
-            layer.initial_focus = self.initial_focus;
-            layer.dismiss_on_escape = self.dismiss_on_escape;
-            layer.dismiss_on_backdrop = self.dismiss_on_backdrop;
-        });
-        let mut request = OpenPresentation::portal_overlay(self.host, layer, self.seat);
-        request.floating = self.floating;
-        if let Some(context) = &self.command {
-            request.source = PresentationSource::CommandContext(Arc::clone(context));
-        }
-        request
+fn portal_request(tree: &UiTree, node: NodeId, spec: &PortalSpec) -> OpenPresentation<'static> {
+    let mut request =
+        OpenPresentation::portal_overlay(spec.host, portal_layer(node, spec), spec.seat);
+    request.floating = spec.floating;
+    if let Some(context) = &spec.command {
+        request.source = PresentationSource::CommandContext(Arc::clone(context));
     }
-
-    fn can_update(&self, prior: &Self) -> bool {
-        self.host == prior.host
-            && self.seat == prior.seat
-            && self.kind == prior.kind
-            && self.command == prior.command
-    }
+    request.parent_opening = spec
+        .anchor
+        .and_then(|anchor| tree.containing_opening(spec.host.surface(), anchor.node));
+    request
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,10 +61,21 @@ struct PortalTargets {
     host: Option<usize>,
     anchor: Option<usize>,
     anchored: bool,
-    owner: usize,
 }
 
 impl MountedBundle {
+    /// Returns the current resolved declaration, including for controller-owned portals.
+    pub fn portal_spec(
+        &self,
+        node: NodeId,
+        tree: &UiTree,
+        store: &DataStore,
+    ) -> Option<PortalSpec> {
+        (self.is_live_node(node) && self.check_owner(tree, store).is_ok())
+            .then(|| tree.declarative_portal_spec(node).cloned())
+            .flatten()
+    }
+
     pub(super) fn foreign_portal_opening(&self, node: NodeId, tree: &UiTree) -> bool {
         let owned = self.portal_bindings.get(&node);
         tree.layer_surface(node).is_some()
@@ -113,20 +111,38 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Result<(), BundleError> {
-        for position in 0..self.portal_sites.len() {
-            let index = self.portal_sites[position];
+        tree.retain_declarative_portals(self.root, |id| {
+            self.node_index(id).is_some_and(|index| {
+                self.nodes[index]
+                    .features
+                    .has(super::dirty::Features::PORTAL)
+            })
+        });
+        for &index in &self.portal_sites {
             let node = &self.nodes[index];
             let id = node.node;
             if tree.kind(id).is_none() || tree.is_exiting_snapshot(id) || node.exiting {
                 continue;
             }
-            // Presence controllers own these parts before their first opening, too.
-            if self
-                .layer_part_owner(index)
-                .and_then(|owner| self.presence_property(owner))
-                .is_some()
-                || self.foreign_portal_opening(id, tree)
-            {
+            let controller = self.portal_controller(index);
+            let stamp = self.live_portal_seat_stamp(tree, index);
+            let targets = self.portal_targets(index, tree, store)?;
+            let policy = match stamp {
+                Some(stamp) => self.resolve_portal_spec(index, targets, stamp, tree, store)?,
+                None => None,
+            };
+            tree.publish_declarative_portal(self.root, id, controller.is_some(), policy.clone());
+            if controller.is_some() {
+                if let Some(PortalBinding::Open { opening, .. }) = self.portal_bindings.get(&id) {
+                    let _ = tree.close_presentation(*opening);
+                }
+                if tree.layer_surface(id).is_none() {
+                    tree.park_layer(id).map_err(tree_error)?;
+                }
+                self.portal_bindings.insert(id, PortalBinding::Controlled);
+                continue;
+            }
+            if self.foreign_portal_opening(id, tree) {
                 continue;
             }
             let authored_open = self.portal_bool(index, "open", tree, store).unwrap_or(true);
@@ -135,7 +151,6 @@ impl MountedBundle {
                 self.portal_bindings.insert(id, PortalBinding::Parked);
                 continue;
             }
-            let stamp = self.live_portal_seat_stamp(tree, index);
             let prior = self.portal_bindings.get(&id);
             let owned = match prior {
                 Some(PortalBinding::SeatRetired) => continue,
@@ -149,40 +164,43 @@ impl MountedBundle {
                 }
                 _ => None,
             };
-            let Some(stamp) = stamp else {
-                tree.park_layer(id).map_err(tree_error)?;
-                continue;
-            };
-            let targets = self.portal_targets(index, tree, store)?;
-            let Some(policy) = self.portal_policy(index, targets, stamp, tree, store)? else {
+            let Some(policy) = policy else {
                 tree.park_layer(id).map_err(tree_error)?;
                 self.portal_bindings.insert(id, PortalBinding::Parked);
                 continue;
             };
+            let request = portal_request(tree, id, &policy);
             let opening = if let Some((opening, prior)) = owned {
-                if policy == *prior {
+                let same_parent = request.parent_opening.is_none_or(|parent| {
+                    tree.presentation_layer(opening)
+                        .and_then(|layer| layer.parent_layer)
+                        == Some(parent.root().node)
+                });
+                if policy == *prior && same_parent {
                     continue;
-                } else if policy.can_update(prior) {
+                } else if policy.host == prior.host
+                    && policy.seat == prior.seat
+                    && policy.kind == prior.kind
+                    && policy.command == prior.command
+                    && same_parent
+                {
+                    let mut layer = portal_layer(id, &policy);
+                    if let Some(previous) = tree.presentation_layer(opening) {
+                        layer.parent_layer = previous.parent_layer;
+                        layer.anchor = previous.anchor;
+                    }
                     tree.update_presentation(
                         opening,
                         PresentationUpdate {
-                            floating: (policy.floating != prior.floating)
-                                .then_some(policy.floating),
-                            initial_focus: (policy.initial_focus != prior.initial_focus)
-                                .then_some(policy.initial_focus),
-                            dismiss_on_escape: (policy.dismiss_on_escape
-                                != prior.dismiss_on_escape)
-                                .then_some(policy.dismiss_on_escape),
-                            dismiss_on_backdrop: (policy.dismiss_on_backdrop
-                                != prior.dismiss_on_backdrop)
-                                .then_some(policy.dismiss_on_backdrop),
+                            layer: Some(layer),
+                            floating: Some(policy.floating),
                             ..Default::default()
                         },
                     )
                     .map_err(tree_error)?;
                     opening
                 } else {
-                    tree.replace_presentation(opening, policy.request(id))
+                    tree.replace_presentation(opening, request)
                         .map_err(tree_error)?
                 }
             } else {
@@ -190,8 +208,7 @@ impl MountedBundle {
                     // The owned opening can still be retained while its input route is inactive.
                     continue;
                 }
-                tree.open_presentation(policy.request(id))
-                    .map_err(tree_error)?
+                tree.open_presentation(request).map_err(tree_error)?
             };
             match self.portal_bindings.entry(id).or_default() {
                 PortalBinding::Open {
@@ -256,7 +273,6 @@ impl MountedBundle {
             host,
             anchor,
             anchored: anchor_prop.is_some(),
-            owner: host_ref.0,
         })
     }
 
@@ -341,14 +357,14 @@ impl MountedBundle {
         false
     }
 
-    fn portal_policy(
+    fn resolve_portal_spec(
         &self,
         index: usize,
         targets: PortalTargets,
         stamp: SeatStamp,
         tree: &mut UiTree,
         store: &DataStore,
-    ) -> Result<Option<PortalPolicy>, BundleError> {
+    ) -> Result<Option<PortalSpec>, BundleError> {
         let Some(host_index) = targets.host else {
             return Ok(None);
         };
@@ -404,20 +420,16 @@ impl MountedBundle {
         } else {
             None
         };
-        let (kind, initial_focus) = self.portal_layer(index, targets.owner, tree, store);
-        Ok(Some(PortalPolicy {
+        let (kind, initial_focus) = self.portal_anatomy(index, tree, store);
+        Ok(Some(PortalSpec {
             host,
             seat: tree.capture_presentation_seat(stamp.seat),
             anchor,
             floating,
             kind,
             initial_focus,
-            dismiss_on_escape: self
-                .portal_bool(index, "dismiss_on_escape", tree, store)
-                .unwrap_or(kind == LayerKind::Modal),
-            dismiss_on_backdrop: self
-                .portal_bool(index, "dismiss_on_backdrop", tree, store)
-                .unwrap_or(false),
+            dismiss_on_escape: self.portal_bool(index, "dismiss_on_escape", tree, store),
+            dismiss_on_backdrop: self.portal_bool(index, "dismiss_on_backdrop", tree, store),
             command,
         }))
     }
@@ -433,63 +445,59 @@ impl MountedBundle {
         self.evaluate_directive(property, index, tree, store, |value| value.as_bool())
     }
 
-    fn portal_layer(
+    fn portal_anatomy(
         &self,
         index: usize,
-        owner_frame: usize,
         tree: &mut UiTree,
         store: &DataStore,
-    ) -> (LayerKind, Option<NodeId>) {
-        use super::anatomy::ModalPart;
+    ) -> (Option<LayerKind>, Option<NodeId>) {
+        use fret_core::semantics::SemanticsRole;
 
         let node = &self.nodes[index];
         let explicit = self
-            .directive(node, index, "@portal:layer", tree, store)
-            .or_else(|| self.directive(node, index, "layer", tree, store))
+            .directive(node, index, "layer", tree, store)
             .map(|(_, hash)| layer_kind(hash));
-        if let Some(kind) = explicit
-            && kind != LayerKind::Modal
-        {
-            return (kind, None);
-        }
-        let owner_frame = self.instances[owner_frame].state_scope;
-        let owner = &self.rom.owners[&self.instances[owner_frame].owner];
-        let inferred = super::anatomy::modal_portal_part(
-            &self.bundle,
-            owner,
-            &self.tags,
-            node.part_name.as_deref(),
-        );
-        let in_owner =
-            |index: usize| self.instances[self.nodes[index].instance].state_scope == owner_frame;
-        if explicit.is_none() {
-            let Some(ModalPart { always_modal, .. }) = inferred else {
-                return (LayerKind::Persistent, None);
-            };
-            if !always_modal
-                && std::iter::successors(node.parent, |&index| self.nodes[index].parent)
-                    .skip_while(|&index| !in_owner(index))
-                    .take_while(|&index| in_owner(index))
-                    .last()
-                    .is_some_and(|root| self.portal_bool(root, "modal", tree, store) == Some(false))
-            {
-                return (LayerKind::Popover, None);
-            }
-        }
-        let focus_part = inferred
-            .and_then(|part| part.focus_part)
-            .or(explicit.map(|_| "safe_action"));
-        let focus = focus_part.and_then(|focus_part| {
-            self.nodes.iter().enumerate().find_map(|(index, part)| {
-                ((in_owner(index) || explicit.is_some() && part.instance == node.instance)
-                    && part.visible
-                    && part.part_name.as_deref() == Some(focus_part)
-                    && std::iter::successors(tree.parent(part.node), |&node| tree.parent(node))
-                        .any(|id| id == node.node))
-                .then_some(part.node)
+        let controller = self.portal_controller(index);
+        let role = controller
+            .and_then(|(_, spec)| {
+                super::anatomy::projected_part_role(spec, node.part_name.as_deref()?)
             })
-        });
-        (LayerKind::Modal, focus)
+            .or_else(|| {
+                tree.authored_semantics(node.node)
+                    .map(|semantic| semantic.role)
+                    .filter(|role| *role != SemanticsRole::Auto)
+            })
+            .or_else(|| self.standalone_portal_role(index));
+        // The controller chooses the presentation kind for its own semantic part.
+        // A dialog role alone can describe several kinds, including a popover.
+        let inferred = match role.filter(|_| controller.is_none()) {
+            Some(SemanticsRole::AlertDialog) => Some(LayerKind::Modal),
+            Some(SemanticsRole::Dialog) => Some(LayerKind::Modal),
+            _ => None,
+        };
+        let kind = explicit.or(inferred);
+        let focus = (kind == Some(LayerKind::Modal) || role == Some(SemanticsRole::AlertDialog))
+            .then(|| {
+                let focus = controller
+                    .and_then(|(_, spec)| spec.control_metadata().focus_owner.map(|part| part.0))
+                    .filter(|&part| Some(part) != node.part_name.as_deref())
+                    .or_else(|| {
+                        (role == Some(SemanticsRole::AlertDialog) || explicit.is_some())
+                            .then_some("safe_action")
+                    })?;
+                self.nodes.iter().enumerate().find_map(|(index, part)| {
+                    (part.visible
+                        && part.part_name.as_deref() == Some(focus)
+                        && controller.map_or(part.instance == node.instance, |(owner, _)| {
+                            self.layer_part_owner(index) == Some(owner)
+                        })
+                        && std::iter::successors(tree.parent(part.node), |&node| tree.parent(node))
+                            .any(|id| id == node.node))
+                    .then_some(part.node)
+                })
+            })
+            .flatten();
+        (kind, focus)
     }
 
     pub(super) fn has_portal_exit(&self, tree: &UiTree) -> bool {

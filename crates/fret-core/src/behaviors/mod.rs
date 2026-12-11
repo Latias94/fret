@@ -11,6 +11,7 @@ pub mod tooltip;
 pub mod wake;
 
 pub use crate::layout::{AnchorPlacement, AnchorPlacementSpec};
+pub use crate::tree::{PanelExit, PanelPresence};
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
     TransactionTargetStatus, WriterAuthority,
@@ -23,7 +24,7 @@ pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
     ChildExitPolicy, DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec,
     Layer, LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy,
-    PortalClip, PortalHost, PortalModal, PresentationDestination, PresentationSeat,
+    PortalClip, PortalHost, PortalModal, PortalSpec, PresentationDestination, PresentationSeat,
     PresentationSource, PresentationUpdate,
 };
 pub use motion::{
