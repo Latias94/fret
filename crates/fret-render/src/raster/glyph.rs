@@ -1,5 +1,5 @@
 use crate::glyph::{GlyphMaskKind, GlyphMaskMeta};
-use crate::{Affine2d, GlyphKey, PositionedGlyph, Rect};
+use crate::{Affine2d, GlyphKey, PositionedGlyph, Rect, SnapMode};
 
 /// Largest default raster extent, excluding the transparent atlas filter border.
 pub const MAX_MASK_EXTENT: u32 = 1022;
@@ -87,6 +87,20 @@ impl GlyphRaster {
 
     /// Quantizes a pen position and stroke in physical pixels before rasterization.
     pub fn placement(self, glyph: PositionedGlyph, stroke_width: f32) -> Option<GlyphPlacement> {
+        self.placement_with_snap(glyph, stroke_width, SnapMode::Pixel)
+    }
+
+    /// Places a glyph using the scope's geometry policy. Preserved runs use the pen's
+    /// local phase for the mask and carry the continuous translation in the transform.
+    pub fn placement_with_snap(
+        mut self,
+        glyph: PositionedGlyph,
+        stroke_width: f32,
+        mode: SnapMode,
+    ) -> Option<GlyphPlacement> {
+        if mode == SnapMode::Preserve {
+            self.offset = [0.0; 2];
+        }
         let mut key = glyph.key;
         if key.size_px_q4 == 0 || !glyph.x.is_finite() || !glyph.y.is_finite() {
             return None;
@@ -122,7 +136,7 @@ impl GlyphRaster {
             pen: [x, y],
             offset: [dx, dy],
             scale,
-            snapped: snap,
+            snapped: snap && mode == SnapMode::Pixel,
         })
     }
 }

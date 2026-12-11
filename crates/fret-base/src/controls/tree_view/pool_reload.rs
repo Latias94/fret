@@ -301,7 +301,7 @@ impl BaseRuntime {
                             };
                             Some(host.measure(tree, None, row_height).offset)
                         })
-                        .unwrap_or_else(|| f64::from(tree.scroll_offset(viewport)[1]));
+                        .unwrap_or_else(|| tree.scroll_offset_f64(viewport)[1]);
                     let measured = tree
                         .style(viewport)
                         .filter(|style| style.h == height)
@@ -454,8 +454,17 @@ impl BaseRuntime {
                     })
                 })
                 .expect("admitted tree canvas");
-            rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
-                .expect("admitted tree row parts");
+            let origin = VirtualAxis::scene_origin(rows.viewport(tree, view.row_height).offset);
+            let geometry: (&VirtualAxis, f64) = (&axis, origin);
+            rows.bind_window(
+                tree,
+                store,
+                &view.model,
+                geometry,
+                view.indentation,
+                indices,
+            )
+            .expect("admitted tree row parts");
             rows.install_owners(tree, &view.model, &mut self.owners, root, id);
             view.rows = Some(rows);
             view.pending_skin = None;
@@ -503,8 +512,7 @@ impl BaseRuntime {
                                     store,
                                     row,
                                     parts,
-                                    axis,
-                                    visible.index,
+                                    Rows::row_geometry(axis, visible.index, rows.scene_origin),
                                     entry.depth as f32 * view.indentation,
                                 );
                             }
@@ -520,8 +528,16 @@ impl BaseRuntime {
                     let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
                     rows.pool.publish_window(tree, store, *prepared);
                     rows.string_row_key = string_row_key;
-                    rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
-                        .expect("admitted tree row window");
+                    let geometry: (&VirtualAxis, f64) = (&axis, rows.scene_origin);
+                    rows.bind_window(
+                        tree,
+                        store,
+                        &view.model,
+                        geometry,
+                        view.indentation,
+                        indices,
+                    )
+                    .expect("admitted tree row window");
                     for node in previous
                         .into_iter()
                         .filter(|node| !rows.by_node.contains_key(node))

@@ -2424,6 +2424,27 @@ impl UiTree {
         self.presented_layout(id).snap
     }
 
+    /// Sets the physical pixel grid for caller-managed screen bounds, before extraction and input.
+    /// The origin is measured in physical pixels. Use the same density for extraction and rendering.
+    /// A subsequent layout pass replaces this grid.
+    /// Returns false for a missing surface or an invalid density or origin.
+    pub fn set_screen_pixel_grid(&mut self, surface: NodeId, scale: f32, origin: [f32; 2]) -> bool {
+        if self.kind(surface).is_none()
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !origin.into_iter().all(f32::is_finite)
+        {
+            return false;
+        }
+        let scope = LayoutScope {
+            surface: Some(surface),
+            all_roots: false,
+        };
+        self.set_layout_mapping(&scope, Some((scale, origin)), self.surface_mapping(surface));
+        self.mark_dirty(surface, DirtyFlags::PAINT | DirtyFlags::HIT);
+        true
+    }
+
     /// Returns the mapping last laid out for this surface, if it was mapped explicitly.
     pub fn surface_mapping(&self, id: NodeId) -> Option<SurfaceMapping> {
         self.presented_layout(id).mapping
@@ -2553,6 +2574,17 @@ impl UiTree {
         let edges = fret_render::BorderWidths(std::array::from_fn(|i| insets[i].max(border.0[i])));
         (edges != border)
             .then(|| fret_render::ClipBox::padding_box(outer, Default::default(), edges, axes))
+    }
+
+    pub(crate) fn content_in_box(&self, id: NodeId, outer: Rect) -> Rect {
+        let padding = self
+            .layout
+            .nodes
+            .get(id)
+            .map_or_else(Edges::default, |node| {
+                Edges::from_solver(node.measured.padding)
+            });
+        inset_rect(outer, padding + self.viewport_insets(id))
     }
 
     /// Margin, border, padding, and content boxes in surface coordinates.
@@ -3852,6 +3884,7 @@ fn solve_layout_root(
             baselines: leaves.baselines,
             a11y_changes,
             overlay_scroll_geometry: overlay.then_some(&mut *overlay_scroll_geometry),
+            work: solve::LayoutWork::default(),
         };
         if let Some(input) = contained.filter(|_| parent.is_some()) {
             parent_affected |= solve.compute_contained(root, input);
@@ -4265,6 +4298,7 @@ mod tests {
             baselines: false,
             a11y_changes: &mut tree.a11y_changes,
             overlay_scroll_geometry: None,
+            work: solve::LayoutWork::default(),
         };
         let probe_input = |width, run_mode| LayoutInput {
             known_dimensions: SolverSize {

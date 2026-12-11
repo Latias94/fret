@@ -20,8 +20,7 @@ pub fn admit_publication<A>(
     fallback: impl FnOnce(&mut A, &mut UiSurfaceRuntime<'_>) -> Result<PublishedBatch, BlueprintError>,
 ) -> Result<(PublishedBatch, Option<BlueprintError>), BlueprintError> {
     if let Some((input, clock)) = frame {
-        runtime = runtime.with_clock(clock);
-        runtime.set_frame_metrics(input);
+        runtime.set_frame_metrics(input.with_wall_clock(clock));
         runtime.advance(std::time::Duration::ZERO);
     }
     runtime.capture_publication();

@@ -1083,6 +1083,7 @@ impl UiTree {
             let hidden = next.contains(F::HIDDEN);
             let pseudo = if changed.is_empty() { PseudoState::empty() } else { self.refresh_pseudo_sources(id) };
             if hidden_changed {
+                self.refresh_motion_visibility(id);
                 self.semantic_visibility_changed(id, hidden);
             } else if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
                 self.mark_semantics(parent);

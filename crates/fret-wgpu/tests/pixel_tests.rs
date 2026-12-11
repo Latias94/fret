@@ -2042,6 +2042,89 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
 }
 
 #[test]
+fn glide_uses_both_resident_coverage_glyphs_with_one_cold_raster_available() {
+    use fret_core::behaviors::{Curve, MotionProperty, TransitionSpec};
+    use fret_render::SnapMode;
+    use std::num::NonZeroU32;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 128.0, 128.0))
+        .unwrap();
+    let text_node = spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Text("AB".into()),
+        Rect::new(12.0, 12.0, 48.0, 32.0),
+        NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+    );
+    tree.node_mut(text_node)
+        .unwrap()
+        .set_text_style(Some(
+            TextStyle::default().with(|style| style.font_size = Length::Px(14.0)),
+        ))
+        .unwrap();
+    assert!(tree.set_screen_pixel_grid(root, 1.0, [0.0; 2]));
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    let baseline = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+        .unwrap();
+    assert_eq!(
+        (baseline.glyph_instances, baseline.atlas_rasterizations),
+        (2, 2)
+    );
+    renderer.set_max_new_glyphs_per_frame(NonZeroU32::MIN);
+    tree.set_transitions(
+        root,
+        &[(
+            MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(root)
+            .unwrap()
+            .apply_property("translate-x", &3.0_f64.into())
+    );
+    assert!(tree.tick_animations(0.5));
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    assert!(list.commands().iter().any(|cmd| matches!(*cmd, DrawCmd::PushTransform(id) if list.transform_snap(id) == Some(SnapMode::Preserve))));
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+        .unwrap();
+    assert_eq!(
+        (
+            stats.glyph_instances,
+            stats.atlas_rasterizations,
+            stats.deferred_glyph_rasters
+        ),
+        (2, 0, 0)
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert!((14..23).any(|x| (12..42).any(|y| at(&pixels, x, y)[3] > 128)));
+    assert!((24..35).any(|x| (12..42).any(|y| at(&pixels, x, y)[3] > 128)));
+}
+
+#[test]
 fn shared_atlas_isolates_font_namespaces_and_revisions() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

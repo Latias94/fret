@@ -2184,7 +2184,7 @@ impl UiTree {
                         projected.height + margin.top + margin.bottom,
                     )
                 });
-                let scroll = self.scroll_offset(parent).map(|offset| -offset);
+                let scroll = self.scene_scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(projected.translated(scroll));
                 let view = rect_axes(view);
                 let delta = std::array::from_fn(|axis| {
@@ -2210,7 +2210,7 @@ impl UiTree {
                 }
             }
             // Project the original rectangle into the next viewport using the clamped offset.
-            let offset = self.scroll_offset(parent);
+            let offset = self.scene_scroll_offset(parent);
             if offset != [0.0; 2] {
                 transform =
                     TransformSpace::Affine(Affine2d::translation(offset.map(|offset| -offset)))

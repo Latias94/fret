@@ -400,7 +400,7 @@ impl GlyphAtlas {
         &mut self,
         device: &wgpu::Device,
         (font_scope, glyph, stroke_width): (FontScope, PositionedGlyph, f32),
-        (raster, distance): (GlyphRaster, GlyphDistance),
+        (raster, distance, snap): (GlyphRaster, GlyphDistance, fret_render::SnapMode),
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
         (pins, ink): (&mut Vec<GlyphPagePin>, &mut ClippedInk),
         mut visible: impl FnMut(Rect) -> bool,
@@ -415,7 +415,7 @@ impl GlyphAtlas {
             snap: false,
             ..raster
         });
-        let Some(mut placement) = nominal.placement(glyph, stroke_width) else {
+        let Some(mut placement) = nominal.placement_with_snap(glyph, stroke_width, snap) else {
             return Ok(None);
         };
         let mut variant = Variant {
@@ -427,7 +427,7 @@ impl GlyphAtlas {
             return Ok(self.visible_tile(tile, placement, pins, visible));
         }
         let projected = ppem
-            .and_then(|_| raster.placement(glyph, stroke_width))
+            .and_then(|_| raster.placement_with_snap(glyph, stroke_width, snap))
             .map(|projected| {
                 (
                     projected,

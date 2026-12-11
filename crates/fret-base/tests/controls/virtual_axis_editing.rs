@@ -79,6 +79,43 @@ fn rebasing_preserves_fractional_viewport_and_band_edges_past_thirty_two_million
 }
 
 #[test]
+fn branch_summaries_keep_a_representable_tail_after_a_large_band() {
+    let large = (1_u64 << 53) as f64;
+    let mut sizes = SegmentTree::new(vec![large, 1.0, 0.75, 1.0]).unwrap();
+    assert_eq!(sizes.total(), large + 2.0);
+    assert_eq!(sizes.lookup(large), 2);
+    assert_eq!(sizes.prefix(sizes.lookup(large)), large);
+    assert_eq!(sizes.lookup(large + 2.0), 4);
+    assert_eq!(sizes.resize(3, 2.0), Some(1.0));
+    assert_eq!(sizes.total(), large + 4.0);
+    assert_eq!(sizes.lookup(large + 2.0), 3);
+}
+
+#[test]
+fn dense_variable_bands_bulk_build_and_resize_single_runs_without_allocating() {
+    const COUNT: usize = 4097;
+    let mut sizes = None;
+    let builds = allocation_counter::measure(|| {
+        sizes = SegmentTree::new((0..COUNT).map(|index| 12.0 + (index % 2) as f64).collect());
+    });
+    let mut sizes = sizes.unwrap();
+    assert!(builds.count_total < (COUNT / 2) as u64, "{builds:?}");
+    assert_eq!(sizes.len(), COUNT);
+    assert_eq!(sizes.total(), 51_212.0);
+    assert_eq!(sizes.lookup(sizes.prefix(4096)), 4096);
+    let band = 2048;
+    let updates = allocation_counter::measure(|| {
+        for _ in 0..64 {
+            assert_eq!(sizes.resize(band, 14.0), Some(2.0));
+            assert_eq!(sizes.total(), 51_214.0);
+            assert_eq!(sizes.lookup(sizes.prefix(band + 1)), band + 1);
+            assert_eq!(sizes.resize(band, 12.0), Some(-2.0));
+        }
+    });
+    assert_eq!(updates.count_total, 0, "{updates:?}");
+}
+
+#[test]
 fn scrolls_to_bands_with_item_alignment_and_clamps_page_offsets() {
     let axis = VirtualAxis::new(
         7,

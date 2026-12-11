@@ -424,8 +424,12 @@ impl ScopeTree {
     }
 
     pub(super) fn clear_presentation_seat(&mut self, root: NodeId) {
+        self.set_presentation_seat(root, None);
+    }
+
+    pub(super) fn set_presentation_seat(&mut self, root: NodeId, seat: Option<SeatId>) {
         if let Some(mut scope) = self.presentation(root) {
-            scope.opening_seat = None;
+            scope.opening_seat = seat;
             self.update(scope);
         }
     }

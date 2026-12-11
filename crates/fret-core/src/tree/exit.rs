@@ -4,7 +4,7 @@ use slotmap::SparseSecondaryMap;
 use fret_render::{BlendMode, ClipBox, Rect};
 
 use crate::runtime::{ExitSnapshotId, ExitingSnapshotQueue};
-use crate::{NodeId, OccupantId, PseudoState, UiTree, spatial::TransformSpace};
+use crate::{NodeId, NodeKind, OccupantId, PseudoState, UiTree, spatial::TransformSpace};
 
 type PortalPaintSpace = ((TransformSpace, Option<ClipBox>), Rect);
 
@@ -48,24 +48,34 @@ pub(super) struct ExitSnapshots {
 impl UiTree {
     pub(crate) const EXIT_ALPHA_FLOOR: f32 = 1.0 / 255.0;
 
-    pub(crate) fn exit_paint_ancestor_opacity(&self, root: NodeId) -> Option<f32> {
-        let mut opacity = 1.0;
-        for node in self.ancestors(root) {
-            let flags = self.styles.flags.get(node)?;
-            if flags.blend_mode != BlendMode::SrcOver || self.color_matrix(node).is_some() {
-                return None;
-            }
-            if node != root {
-                opacity *= flags.opacity.clamp(0.0, 1.0);
-            }
-        }
-        Some(opacity)
+    pub(crate) fn exit_alpha_factor(&self, node: NodeId) -> Option<f32> {
+        let flags = self.styles.flags.get(node)?;
+        (flags.blend_mode == BlendMode::SrcOver && self.color_matrix(node).is_none())
+            .then(|| flags.opacity.clamp(0.0, 1.0))
     }
 
-    pub(crate) fn has_separately_presented_exit_descendant(&self, root: NodeId) -> bool {
-        self.layers
-            .paint_order()
-            .any(|layer| layer.root != root && self.is_lexically_within(layer.root, root))
+    pub(crate) fn exit_subtree_respects_alpha(
+        &self,
+        root: NodeId,
+        pending: &mut Vec<NodeId>,
+    ) -> bool {
+        pending.push(root);
+        while let Some(node) = pending.pop() {
+            if !self.eligibility(node).is_painted() {
+                continue;
+            }
+            if self.exit_alpha_factor(node).is_none()
+                || matches!(
+                    self.kind(node),
+                    Some(NodeKind::RenderSlot { .. } | NodeKind::Custom { .. })
+                )
+            {
+                pending.clear();
+                return false;
+            }
+            pending.extend_from_slice(self.children(node));
+        }
+        true
     }
 
     /// Updates panel presence for its current occupant, returning the ticket for a retained exit.

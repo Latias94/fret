@@ -190,6 +190,67 @@ fn caret(tree: &UiTree, id: NodeId, text: &mut TextLayoutCache) -> Rect {
 }
 
 #[test]
+fn redraw_editor_paints_and_clicks_the_same_unscaled_ime_caret() {
+    use fret_core::{
+        PointerButton, PointerId,
+        behaviors::{Curve, TransitionSpec},
+    };
+
+    let mut tree = UiTree::new();
+    let id = editor(&mut tree, "MMMMMMM", false, 40.0, 30.0);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    solve(&mut tree, &mut text);
+    tree.set_layout_transition(
+        id,
+        Some(TransitionSpec {
+            duration: 1.0,
+            curve: Curve::Linear,
+        }),
+    );
+    tree.node_mut(id)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(120.0))
+        .unwrap();
+    solve(&mut tree, &mut text);
+    assert!(tree.tick_animations(0.5));
+    assert!(tree.set_text_selection_utf16(id, [5, 5]));
+    let area = tree.ime_query(id, &mut text).unwrap().cursor_area;
+    let position = caret(&tree, id, &mut text);
+    assert!((45.0..80.0).contains(&position.x), "{position:?}");
+    assert_eq!(area.x, position.x);
+    let point = [area.x, area.y + area.height * 0.5];
+    assert_eq!(
+        tree.char_index_for_point_utf16(id, point, &mut text),
+        Some(5)
+    );
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, id, &mut text, &mut PaintCache::new(), 1.0, &mut out);
+    assert!(out.commands().iter().any(|cmd| {
+        matches!(cmd, DrawCmd::SdfQuad { bounds, .. } if (bounds.x - area.x).abs() < 1.0 && bounds.width <= 1.0)
+    }));
+    let _ = tree.dispatch(
+        id,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        id,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        Default::default(),
+    );
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(5, 5)));
+}
+
+#[test]
 fn length_limit_counts_scalars_after_selection_replacement_on_all_input_paths() {
     let mut tree = UiTree::new();
     let id = editor(&mut tree, "a", false, 180.0, 30.0);

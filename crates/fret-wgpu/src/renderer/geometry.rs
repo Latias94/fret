@@ -145,10 +145,21 @@ impl WgpuUiRenderer {
         let world_space = pass.signature.world_space;
         let depthless = pass.signature.target.depth_format().is_none();
         let screen_scale = (!world_space).then_some(scale);
-        let mut raster = glyph_raster(scale, IDENTITY, world_space);
+        let scope_raster = |matrix| {
+            let mut raster = glyph_raster(scale, matrix, world_space);
+            raster.offset =
+                std::array::from_fn(|axis| raster.offset[axis] + list.pixel_origin()[axis]);
+            raster
+        };
+        let mut raster = scope_raster(IDENTITY);
         let mut distance = glyph_distance(IDENTITY, world_space);
-        let scope_snap = |matrix| screen_scale.and_then(|scale| screen_snap(scale, matrix));
-        let mut snap = scope_snap(IDENTITY);
+        let mut snap_mode = fret_render::SnapMode::Pixel;
+        let scope_snap = |matrix, mode| {
+            screen_scale
+                .filter(|_| mode == fret_render::SnapMode::Pixel)
+                .and_then(|scale| screen_snap(scale, matrix, list.pixel_origin()))
+        };
+        let mut snap = scope_snap(IDENTITY, snap_mode);
         for cmd in list.commands() {
             geometry.check_sandbox_flux(pass)?;
             let hidden = geometry.layers.is_hidden();
@@ -535,7 +546,7 @@ impl WgpuUiRenderer {
                                 let tile = atlas.tile(
                                     &self.device,
                                     (font_scope, glyph, stroke_width),
-                                    (raster, distance),
+                                    (raster, distance, snap_mode),
                                     fonts,
                                     (pins, ink),
                                     |bounds| {
@@ -674,13 +685,22 @@ impl WgpuUiRenderer {
                 }
                 DrawCmd::PushTransform(id) => {
                     let local = list.transform(id).ok_or(RenderError::InvalidDrawPayload)?;
-                    geometry.transform_stack.push(transform);
-                    if !hidden && *local != IDENTITY {
-                        let world = mul(geometry.transforms[transform], *local);
-                        transform = geometry.intern_transform(world);
-                        raster = glyph_raster(scale, world, world_space);
+                    let mode = list
+                        .transform_snap(id)
+                        .ok_or(RenderError::InvalidDrawPayload)?;
+                    geometry.transform_stack.push((transform, snap_mode));
+                    if !hidden {
+                        let world = if *local == IDENTITY {
+                            geometry.transforms[transform]
+                        } else {
+                            let world = mul(geometry.transforms[transform], *local);
+                            transform = geometry.intern_transform(world);
+                            world
+                        };
+                        snap_mode = snap_mode.inherit(mode);
+                        raster = scope_raster(world);
                         distance = glyph_distance(world, world_space);
-                        snap = scope_snap(world);
+                        snap = scope_snap(world, snap_mode);
                     }
                 }
                 DrawCmd::PopTransform => {
@@ -691,15 +711,15 @@ impl WgpuUiRenderer {
                     {
                         return Err(RenderError::UnbalancedDrawList);
                     }
-                    transform = geometry
+                    (transform, snap_mode) = geometry
                         .transform_stack
                         .pop()
                         .ok_or(RenderError::UnbalancedDrawList)?;
                     if !hidden {
                         let world = geometry.transforms[transform];
-                        raster = glyph_raster(scale, world, world_space);
+                        raster = scope_raster(world);
                         distance = glyph_distance(world, world_space);
-                        snap = scope_snap(world);
+                        snap = scope_snap(world, snap_mode);
                     }
                 }
                 DrawCmd::PushLayer {

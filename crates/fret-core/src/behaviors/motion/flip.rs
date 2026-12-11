@@ -13,7 +13,6 @@ pub(crate) struct LayoutTransitions {
     tracks: FxHashMap<NodeId, Flip>,
     changed_scratch: Vec<NodeId>,
     completed_scratch: Vec<(NodeId, OccupantEpoch)>,
-    tick_count: u64,
 }
 
 /// A FLIP sample in the layout parent's coordinates, before inherited transforms.
@@ -61,10 +60,8 @@ impl LayoutTransitions {
         self.tracks.contains_key(&id)
     }
 
-    pub(super) fn running_within(&self, tree: &UiTree, root: NodeId) -> bool {
-        self.tracks
-            .keys()
-            .any(|&node| tree.is_lexically_within(node, root))
+    pub(super) fn active_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tracks.keys().copied()
     }
 
     pub(crate) fn projection(&self, id: NodeId, bounds: Rect) -> Option<FlipProjection> {
@@ -98,7 +95,7 @@ impl UiTree {
 
     /// Counts accepted Core animation ticks, including zero-delta ticks.
     pub fn animation_tick_count(&self) -> u64 {
-        self.motion.flips.tick_count
+        self.motion.tick_count
     }
 
     /// The most recent explicit frame epoch accepted by the animation clock.
@@ -252,7 +249,6 @@ impl UiTree {
     }
 
     pub(super) fn tick_layout_transitions(&mut self, deltas: [f32; 2]) -> bool {
-        self.motion.flips.tick_count = self.motion.flips.tick_count.wrapping_add(1);
         let reduced = self.reduced_motion();
         let mut changed = std::mem::take(&mut self.motion.flips.changed_scratch);
         let mut completed = std::mem::take(&mut self.motion.flips.completed_scratch);

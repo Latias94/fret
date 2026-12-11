@@ -111,7 +111,13 @@ fn fill_shadow_and_stroke_use_local_baseline_and_translation_snap() {
     let transform = Affine2d::translation([0.25, 0.5]);
     let mut raster = |offset, stroke| {
         cache
-            .glyph(SCOPE, glyph, offset, stroke, transform, 1.0, &fonts)
+            .glyph(
+                SCOPE,
+                glyph,
+                (offset, stroke),
+                (transform, 1.0, SnapMode::Pixel, [0.0; 2]),
+                &fonts,
+            )
             .unwrap()
             .unwrap()
     };
@@ -167,7 +173,13 @@ fn glyph_scale_animation_reuses_masks_and_keeps_resting_dpr_size() {
         glyph.key.size_px_q4 = (23.25 * dpr * 16.0) as u16;
         let render = |cache: &mut CpuGlyphCache, transform| {
             cache
-                .glyph(SCOPE, glyph, [0.0; 2], 0.0, transform, dpr, &fonts)
+                .glyph(
+                    SCOPE,
+                    glyph,
+                    ([0.0; 2], 0.0),
+                    (transform, dpr, SnapMode::Pixel, [0.0; 2]),
+                    &fonts,
+                )
                 .unwrap()
                 .unwrap()
         };
@@ -214,7 +226,13 @@ fn same_glyph_id_isolated_by_font_namespace_and_revision() {
     let revision = FontScope::new(SCOPE.namespace, 1);
     let other = FontScope::new(2, 1);
     let mut raster = |scope, fonts: &dyn FontResolver| {
-        cache.glyph(scope, glyph, [0.0; 2], 0.0, Affine2d::IDENTITY, 1.0, fonts)
+        cache.glyph(
+            scope,
+            glyph,
+            ([0.0; 2], 0.0),
+            (Affine2d::IDENTITY, 1.0, SnapMode::Pixel, [0.0; 2]),
+            fonts,
+        )
     };
     assert!(raster(SCOPE, &ahem).unwrap().is_none());
     let colored = raster(revision, &emoji).unwrap().unwrap();
@@ -270,6 +288,8 @@ fn icons_fit_and_snap_the_view_box_and_keep_stroke_overhang() {
             Rect::new(2.25, 3.25, 24.0, 24.0),
             Affine2d::translation([0.25, 0.25]),
             1.0,
+            SnapMode::Pixel,
+            [0.0; 2],
         )
         .unwrap();
     let sample = |point| mask.sample(point, Color::WHITE, false, coverage(Color::WHITE))[3];
@@ -288,7 +308,16 @@ fn lru_evicts_cold_masks_and_keeps_prepared_samples_alive() {
     let (a, b, c) = (square(), square(), square());
     let bounds = Rect::new(0.0, 0.0, 24.0, 24.0);
     let raster = |cache: &mut CpuGlyphCache, icon| {
-        cache.icon(icon, bounds, Affine2d::IDENTITY, 1.0).unwrap()
+        cache
+            .icon(
+                icon,
+                bounds,
+                Affine2d::IDENTITY,
+                1.0,
+                SnapMode::Pixel,
+                [0.0; 2],
+            )
+            .unwrap()
     };
     let mut cache = CpuGlyphCache::default();
     raster(&mut cache, &a);
@@ -324,7 +353,13 @@ fn empty_glyphs_share_the_byte_budget() {
         let scope = FontScope::new(SCOPE.namespace, revision);
         assert!(
             cache
-                .glyph(scope, space, [0.0; 2], 0.0, Affine2d::IDENTITY, 1.0, &fonts)
+                .glyph(
+                    scope,
+                    space,
+                    ([0.0; 2], 0.0),
+                    (Affine2d::IDENTITY, 1.0, SnapMode::Pixel, [0.0; 2]),
+                    &fonts
+                )
                 .unwrap()
                 .is_none()
         );
@@ -346,10 +381,25 @@ fn warm_mask_reads_and_lru_updates_do_not_allocate() {
     let bounds = Rect::new(0.0, 0.0, 24.0, 24.0);
     let mut prepare = || {
         let glyph = cache
-            .glyph(SCOPE, glyph, [0.0; 2], 0.0, Affine2d::IDENTITY, 1.0, &fonts)
+            .glyph(
+                SCOPE,
+                glyph,
+                ([0.0; 2], 0.0),
+                (Affine2d::IDENTITY, 1.0, SnapMode::Pixel, [0.0; 2]),
+                &fonts,
+            )
             .unwrap()
             .unwrap();
-        let icon = cache.icon(&icon, bounds, Affine2d::IDENTITY, 1.0).unwrap();
+        let icon = cache
+            .icon(
+                &icon,
+                bounds,
+                Affine2d::IDENTITY,
+                1.0,
+                SnapMode::Pixel,
+                [0.0; 2],
+            )
+            .unwrap();
         std::hint::black_box(glyph.sample(
             center(glyph.bounds),
             Color::WHITE,

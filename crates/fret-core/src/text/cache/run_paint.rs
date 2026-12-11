@@ -274,6 +274,7 @@ pub(super) fn restrict_x(rect: Rect, x: Option<&Range<f32>>) -> Option<Rect> {
 
 pub(super) struct GlyphPaint<'a> {
     pub(super) origin: [f32; 2],
+    pub(super) glide_scale: Option<f32>,
     pub(super) style: ResolvedTextStyle<'a>,
     pub(super) opacity: f32,
     pub(super) effect: Option<EffectSample>,
@@ -312,13 +313,20 @@ impl GlyphPaint<'_> {
         let effect = self
             .effect
             .filter(|effect| !matches!(effect.effect, TextEffect::Pulse { .. }));
+        let origin = self.glide_scale.map_or(self.origin, |scale| {
+            self.origin.map(|coord| (coord * scale).round() / scale)
+        });
+        let delta = [self.origin[0] - origin[0], self.origin[1] - origin[1]];
+        if delta != [0.0; 2] {
+            out.push_transform(fret_render::Affine2d::translation(delta).matrix());
+        }
         let source = if effect.is_none() && modifier.is_none() {
-            out.append_glyphs_at(run, self.origin)
+            out.append_glyphs_at(run, origin)
         } else {
             let mut groups = &self.modifier_groups[self
                 .modifier_groups
                 .partition_point(|group| group.glyphs.end <= range.start)..];
-            out.append_modulated_glyphs_at(run, self.origin, |ordinal| {
+            out.append_modulated_glyphs_at(run, origin, |ordinal| {
                 let index = range.start + ordinal;
                 let mut sample = GlyphModulation::IDENTITY;
                 if let Some(effect) = effect {
@@ -377,6 +385,9 @@ impl GlyphPaint<'_> {
         }
         if ink.a > 0.0 {
             out.push_glyph_pass(source, ink, [0.0; 2], 0.0);
+        }
+        if delta != [0.0; 2] {
+            out.push(fret_render::DrawCmd::PopTransform);
         }
     }
 }

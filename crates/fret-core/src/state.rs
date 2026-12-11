@@ -167,7 +167,7 @@ pub enum FrameStage {
 pub struct FrameClockSample {
     /// Host frame serial shared by stage and surface calls for this tree.
     pub frame_epoch: u64,
-    /// Elapsed frame time in seconds for advancing retained motion.
+    /// Caller-supplied elapsed step in seconds. Monotonic presenters use this for Sim.
     pub dt_seconds: f32,
     /// Monotonic time in nanoseconds from the caller's clock domain.
     pub monotonic_ns: u64,

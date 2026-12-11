@@ -317,16 +317,20 @@ impl CachedTextLayout {
 
     fn projected_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
         let edit = tree.text_edit(id);
+        let sample = tree.text_projection(id);
+        let visible = sample.map_or(content, |sample| tree.content_in_box(id, sample.outer));
         let scroll = edit
             .zip(tree.text_selection_surface(id))
             .map_or([0.0; 2], |(edit, root)| {
                 edit.project_scroll(
-                    &self.edit_geometry(content),
+                    &self.edit_geometry(visible),
                     tree.is_text_selection_visible(root, id),
                 )
             });
         let align = tree.text_alignment(id, edit, tree.authored_semantics(id));
-        self.origin(align, content, scroll, tree.text_snap(id), edit.is_some())
+        tree.presented_text_origin(id, sample, visible, |bounds, snap| {
+            self.origin(align, bounds, scroll, snap, edit.is_some())
+        })
     }
 
     fn inline_rects(
@@ -1657,14 +1661,20 @@ impl TextLayoutCache {
     ) -> Option<EditorView> {
         let edit = tree.text_edit(id)?;
         let (entry, content) = self.geometry(tree, id, false)?;
-        let geometry = entry.edit_geometry(content);
+        let sample = tree.text_projection(id);
+        let visible = sample.map_or(content, |sample| tree.content_in_box(id, sample.outer));
+        let geometry = entry.edit_geometry(visible);
         let scroll = edit.project_scroll(&geometry, tree.is_text_selection_visible(root, id));
         let align = tree.text_alignment(id, Some(edit), tree.authored_semantics(id));
-        let origin = entry.origin(align, content, scroll, tree.text_snap(id), true);
+        let origin = tree.presented_text_origin(id, sample, visible, |bounds, snap| {
+            entry.origin(align, bounds, scroll, snap, true)
+        });
         self.entries.discard_transient();
         Some(EditorView {
             geometry,
-            content,
+            content: sample.map_or(visible, |sample| {
+                tree.content_in_box(id, sample.draw_bounds())
+            }),
             origin,
             scroll,
         })
@@ -2362,12 +2372,29 @@ impl TextLayoutCache {
         &mut self,
         tree: &UiTree,
         root: NodeId,
-        (id, outer): (NodeId, Rect),
+        (id, outer, sample): (NodeId, Rect, Option<crate::spatial::ProjectedBox>),
         (content, scale, root_font_size, snap): (TextContent<'_>, f32, f32, Option<PixelSnap>),
         opacity: f32,
         out: &mut DrawList,
     ) {
         let (bounds, style) = tree.text_layout_inputs_at(id, outer, root_font_size);
+        let visible = sample.map_or(bounds, |sample| {
+            if sample.outer == outer {
+                bounds
+            } else {
+                tree.content_in_box(id, sample.outer)
+            }
+        });
+        let origin_for = |entry: &CachedTextLayout, scroll, editing, align| {
+            if sample.is_none() {
+                entry.origin(align, visible, scroll, snap, editing)
+            } else {
+                tree.presented_text_origin(id, sample, visible, |bounds, snap| {
+                    entry.origin(align, bounds, scroll, snap, editing)
+                })
+            }
+        };
+        let glide_scale = sample.and_then(|sample| sample.glide).map(|_| scale);
         let edit = tree.text_edit(id);
         let semantic = tree.authored_semantics(id);
         let presentation =
@@ -2401,16 +2428,17 @@ impl TextLayoutCache {
             ),
         );
         let (axes, clip_y, edit_overflow) =
-            text_clip_axes(tree, id, bounds, (style, presentation), entry);
+            text_clip_axes(tree, id, visible, (style, presentation), entry);
         if edit.is_none()
             && axes == [false; 2]
             && entry.runs.is_empty()
             && reveal.is_none()
             && style.inline_token_paints.is_empty()
         {
-            let origin = entry.origin(align, bounds, [0.0; 2], snap, false);
+            let origin = origin_for(entry, [0.0; 2], false, align);
             GlyphPaint {
                 origin,
+                glide_scale,
                 style,
                 opacity,
                 effect,
@@ -2431,24 +2459,28 @@ impl TextLayoutCache {
                             .is_some_and(|config| !config.deselect_on_focus_loss))
             })
             .map(|edit| {
-                let geometry = entry.edit_geometry(bounds);
+                let geometry = entry.edit_geometry(visible);
                 let scroll = edit.project_scroll(&geometry, focused);
                 (edit, geometry, scroll)
             });
         let [sx, sy] = selection_geometry
             .as_ref()
             .map_or([0.0; 2], |(_, _, scroll)| *scroll);
-        let origin = entry.origin(align, bounds, [sx, sy], snap, edit.is_some());
+        let origin = origin_for(entry, [sx, sy], edit.is_some(), align);
         let placeholder = TextPresentation::placeholder(edit, semantic);
         let content_overflow =
             placeholder.is_some() || edit_overflow || presentation.editable && [sx, sy] != [0.0; 2];
-        let outer_clip = (axes != [false; 2]).then(|| tree.padding_clip(id, outer, axes));
+        let clip_outer = sample.map_or(outer, |sample| sample.outer);
+        let sample_clip = |shape| sample.map_or(shape, |sample| sample.clip(shape));
+        let outer_clip =
+            (axes != [false; 2]).then(|| sample_clip(tree.padding_clip(id, clip_outer, axes)));
         if let Some(shape) = outer_clip {
             out.push(DrawCmd::PushClip(fret_render::ClipShape::Box(shape)));
         }
         let content_clip = content_overflow
-            .then(|| tree.text_content_clip(id, outer, [true, clip_y]))
-            .flatten();
+            .then(|| tree.text_content_clip(id, clip_outer, [true, clip_y]))
+            .flatten()
+            .map(sample_clip);
         if let Some(shape) = content_clip {
             out.push(DrawCmd::PushClip(fret_render::ClipShape::Box(shape)));
         }
@@ -2481,6 +2513,7 @@ impl TextLayoutCache {
             entry,
             GlyphPaint {
                 origin,
+                glide_scale,
                 style,
                 opacity,
                 effect,
@@ -2516,7 +2549,7 @@ impl TextLayoutCache {
                 },
                 (ShapePurpose::Placeholder, false),
             );
-            let origin = hint.origin(align, bounds, [sx, sy], snap, false);
+            let origin = origin_for(hint, [sx, sy], false, align);
             let (hint_fill, hint_opacity) = style
                 .placeholder_color
                 .map_or((fill, opacity * 0.55), |color| (color, opacity));
@@ -2525,6 +2558,7 @@ impl TextLayoutCache {
                 hint,
                 GlyphPaint {
                     origin,
+                    glide_scale,
                     style,
                     opacity: hint_opacity,
                     effect,

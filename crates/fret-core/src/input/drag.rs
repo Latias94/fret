@@ -6,7 +6,7 @@ use std::{
 
 use smallvec::SmallVec;
 
-use fret_render::{Affine2d, Color, Rect};
+use fret_render::{Color, Rect};
 
 use super::{
     ButtonPress, ButtonState, CueTrigger, DispatchOptions, DragEffect, DragKindId, DragPayload,
@@ -26,7 +26,6 @@ use crate::{
     behaviors::{Interaction, Layer, LayerKind, wake::OneShotDeadline},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
-    spatial::TransformSpace,
     tree::{accessors, next_identity, records},
 };
 
@@ -1065,7 +1064,7 @@ impl UiTree {
     pub(crate) fn drag_subtree_previews(
         &self,
         root: NodeId,
-    ) -> impl Iterator<Item = (NodeId, NodeId, TransformSpace)> + '_ {
+    ) -> impl Iterator<Item = (NodeId, NodeId, crate::spatial::ProjectionSpace, bool)> + '_ {
         self.input
             .arena
             .transfers()
@@ -1076,15 +1075,19 @@ impl UiTree {
                 let subtree = transfer.session.local_preview_subtree(self)?;
                 let preview = transfer.preview;
                 let anchor = self.visual_bounds(preview)?;
-                let from = self.visual_bounds(subtree)?;
-                let offset = TransformSpace::Affine(Affine2d::translation([
-                    anchor.x - from.x,
-                    anchor.y - from.y,
-                ]));
+                let (sample, parent) = self.projected_surface_box(
+                    subtree,
+                    crate::spatial::ProjectionDomain::Paint,
+                    self.screen_snap(root),
+                )?;
+                let from = sample.space.world.bounds(sample.draw_bounds())?;
+                let includes_root = !self.motion.flips.contains(subtree) && sample.glide.is_none();
+                let space = if includes_root { sample.space } else { parent };
                 Some((
                     subtree,
                     preview,
-                    offset.compose(self.node_to_surface(subtree)?),
+                    space.translated([anchor.x - from.x, anchor.y - from.y]),
+                    includes_root,
                 ))
             })
     }

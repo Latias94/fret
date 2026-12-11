@@ -162,6 +162,7 @@ pub struct SurfaceFrameInput {
     mapping: Option<SurfaceMapping>,
     frame_epoch: Option<u64>,
     monotonic_ns: Option<u64>,
+    wall_clock_motion: bool,
     /// Elapsed time supplied by the host, in seconds.
     pub delta_seconds: f32,
     /// Sizing strategy used by the surface root.
@@ -185,6 +186,7 @@ impl SurfaceFrameInput {
             mapping: None,
             frame_epoch: None,
             monotonic_ns: None,
+            wall_clock_motion: false,
             delta_seconds,
             root_sizing: RootSizing::Surface,
             force_extract: false,
@@ -207,6 +209,26 @@ impl SurfaceFrameInput {
         self.monotonic_ns = Some(clock.monotonic_ns);
         self.delta_seconds = clock.dt_seconds;
         self
+    }
+
+    /// Uses successive monotonic timestamps for Real motion and the supplied step for Sim.
+    #[must_use]
+    pub fn with_wall_clock(self, clock: fret_core::FrameClockSample) -> Self {
+        Self {
+            wall_clock_motion: true,
+            ..self.with_clock(clock)
+        }
+    }
+
+    /// Samples the frame's chosen clock before publishing new motion targets.
+    pub fn catch_up_motion(self, tree: &mut UiTree) {
+        if let Some(clock) = self.clock() {
+            if self.wall_clock_motion {
+                tree.catch_up_frame_clock(clock);
+            } else {
+                tree.catch_up_frame_step(clock);
+            }
+        }
     }
 
     /// Returns the injected frame clock, when present.
@@ -344,8 +366,10 @@ impl SurfaceFrameLayout<'_> {
 pub struct SurfaceFrameResult {
     /// Whether the frame rebuilt its draw list.
     pub repainted: bool,
-    /// Whether active motion needs a later frame.
+    /// Whether the surface needs continuous frames.
     pub motion_busy: bool,
+    /// Complete scheduling demand, including a future one-shot deadline.
+    pub wake: fret_core::WakeDemand,
 }
 
 /// Borrows the state shared by frames with or without a widget controller.
@@ -392,8 +416,8 @@ impl SurfaceFrame<'_> {
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.tree.admit_anim_frame_requests(input.root);
         self.text.prune_removed(self.tree);
-        if let Some(now) = input.monotonic_ns {
-            self.tree.sample_frame_time(now);
+        if input.clock().is_some() {
+            input.catch_up_motion(self.tree);
             let _ = self.tree.resolve_keymap_deadlines();
         }
         let publication = self
@@ -469,11 +493,7 @@ impl SurfaceFrame<'_> {
     ) -> SurfaceFrameResult {
         use fret_core::{FrameStage, WakeDemand};
 
-        if let Some(now) = input.monotonic_ns {
-            self.tree.sample_frame_time(now);
-        }
-        self.store
-            .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
+        self.store.advance_frame(self.tree, input);
         let overlay = layout(&mut self);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
@@ -524,6 +544,7 @@ impl SurfaceFrame<'_> {
         SurfaceFrameResult {
             repainted,
             motion_busy: wake.demand == WakeDemand::ContinuousFrame,
+            wake: wake.demand,
         }
     }
 
@@ -563,6 +584,103 @@ fn settle_container_metrics(
 mod tests {
     use super::*;
     use fret_core::{FrameClockSample, NodeStyle, WakeDemand};
+
+    #[test]
+    fn idle_wakeup_catches_up_real_tracks_before_a_new_target_and_caps_sim_independently() {
+        use fret_core::{
+            ClockDomain,
+            behaviors::{Animation, KeyframeTrack, MotionProperty},
+        };
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let [real, sim, new] = [(); 3].map(|_| {
+            tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+                .unwrap()
+        });
+        let animation = |delay| Animation {
+            delay,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, 0.25.into()), (1.0, 1.0.into())],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        };
+        let mut caches = (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+        let mut step =
+            |tree: &mut UiTree, store: &mut DataStore, clock, publish: fn(&mut UiTree, NodeId)| {
+                SurfaceFrame {
+                    tree,
+                    store,
+                    text: &mut caches.0,
+                    paint_cache: &mut caches.1,
+                    draw_list: &mut caches.2,
+                }
+                .step(
+                    SurfaceFrameInput::new(root, ViewportMetrics::new([60.0, 30.0]), 1.0, 0.0)
+                        .with_wall_clock(clock),
+                    [],
+                    |tree| publish(tree, new),
+                )
+                .unwrap()
+            };
+        tree.sample_frame_time(1_000_000_000);
+        tree.set_animation(real, Some(animation(0.5)));
+        let first = step(
+            &mut tree,
+            &mut store,
+            FrameClockSample {
+                frame_epoch: 1,
+                monotonic_ns: 1_000_000_000,
+                dt_seconds: 0.0,
+            },
+            |_, _| {},
+        );
+        assert_eq!(
+            first.wake,
+            WakeDemand::OneShotDeadline {
+                deadline_ns: 1_500_000_000
+            }
+        );
+        assert!(!first.motion_busy);
+        tree.set_motion_clock_domain(sim, ClockDomain::Sim);
+        tree.set_animation(sim, Some(animation(0.0)));
+        let second = step(
+            &mut tree,
+            &mut store,
+            FrameClockSample {
+                frame_epoch: 2,
+                monotonic_ns: 1_500_000_000,
+                dt_seconds: 0.1,
+            },
+            |tree, new| {
+                assert_eq!(tree.motion_time_in(ClockDomain::Real).as_secs_f32(), 0.5);
+                assert_eq!(tree.motion_time_in(ClockDomain::Sim).as_secs_f32(), 0.1);
+                tree.set_animation(
+                    new,
+                    Some(Animation {
+                        duration: 0.05,
+                        tracks: vec![
+                            KeyframeTrack::new(
+                                MotionProperty::Opacity,
+                                vec![(0.0, 0.25.into()), (1.0, 1.0.into())],
+                            )
+                            .unwrap(),
+                        ],
+                        ..Animation::default()
+                    }),
+                );
+            },
+        );
+        assert_eq!(second.wake, WakeDemand::ContinuousFrame);
+        assert_eq!(tree.style(real).unwrap().opacity, 0.25);
+        assert!((tree.style(sim).unwrap().opacity - 0.325).abs() < 1e-6);
+        assert_eq!(tree.style(new).unwrap().opacity, 0.25);
+    }
 
     #[test]
     fn frame_clock_advances_caret_and_publishes_expired_shortcut_prefixes() {

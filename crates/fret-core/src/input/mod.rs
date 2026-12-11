@@ -1846,6 +1846,9 @@ impl UiTree {
             self.input.cue_capacity = capacity.min(MAX_PENDING_CUES);
             if capacity == 0 { self.input.cues = Vec::new(); }
             else { self.input.cues.truncate(self.input.cue_capacity); }
+            if self.input.cue_capacity == 0 || self.input.cues.len() < self.input.cue_capacity {
+                self.resume_motion_cues();
+            }
         };
         /// Attempts to queue the node's cue and reports whether one was configured.
         #[must_use]
@@ -1866,7 +1869,10 @@ impl UiTree {
             self.input.cue_capacity == 0
         };
         /// Drains the sensory feedback queue in emission order.
-        pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
+        pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = {
+            self.resume_motion_cues();
+            self.input.cues.drain(..)
+        };
         /// Checks whether a queued action meets the source node's output constraints.
         pub fn accepts_action(&self, action: &UiAction) -> bool = {
             // Check on admission so a queued write stays bounded after its source is removed.

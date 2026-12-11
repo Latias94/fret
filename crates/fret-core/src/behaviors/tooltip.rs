@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 
 use super::{
     FocusCause, Interaction, Layer, LayerKind, MountTimer, Placement, PlacementTarget, finite,
+    scope::{ScopeId, ScopeKind},
 };
 use crate::{
     NodeId, PointerId, SeatId, SeatStamp, TreeError, UiTree,
@@ -102,8 +103,14 @@ struct Dwell {
 struct Shown {
     anchor: NodeId,
     content: NodeId,
-    seat: SeatStamp,
+    owner: TooltipOwner,
     trigger: Trigger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TooltipOwner {
+    seat: SeatStamp,
+    mount: Option<ScopeId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +224,7 @@ enum TooltipEvent {
     },
     Focus {
         anchor: NodeId,
+        owner: TooltipOwner,
         open: Option<OpenRequest>,
         transfer: Option<Warm>,
         now: u64,
@@ -235,6 +243,7 @@ enum TooltipEvent {
 #[derive(Debug, Clone, Copy)]
 enum TooltipEffect {
     Close(Shown),
+    Transfer(Shown),
     Reserve(Dwell),
     Open {
         attempt: Attempt,
@@ -319,13 +328,21 @@ fn step(seq: &mut Seq, state: &mut TooltipPhase, event: TooltipEvent) -> Effects
         }
         TooltipEvent::Focus {
             anchor,
+            owner,
             open: request,
             transfer,
             now,
         } => {
             let rest = rest(now, transfer);
-            if let Some(mut tip) = state.shown().filter(|tip| tip.anchor == anchor) {
-                tip.trigger = Trigger::Focus;
+            if let Some(mut tip) = state
+                .shown()
+                .filter(|tip| tip.anchor == anchor && tip.owner.mount == owner.mount)
+            {
+                if tip.owner != owner || !matches!(tip.trigger, Trigger::Focus) {
+                    tip.trigger = Trigger::Focus;
+                    tip.owner = owner;
+                    effects.push(TooltipEffect::Transfer(tip));
+                }
                 TooltipPhase::Shown {
                     tip,
                     suppressed: rest.suppressed,
@@ -798,6 +815,12 @@ impl UiTree {
         for effect in surface.step(&mut self.tooltips.attempts, event) {
             match effect {
                 TooltipEffect::Close(tip) => changed |= self.close_tooltip(root, tip),
+                TooltipEffect::Transfer(tip) => {
+                    self.transfer_tooltip_seat(tip.content, tip.owner.seat);
+                    let channel = self.intern_state_attr_channel("core-tooltip");
+                    self.set_state_attr(tip.content, channel, "data-instant", None);
+                    changed = true;
+                }
                 TooltipEffect::Reserve(dwell) => match self.reserve_mount_timer(dwell.hover.anchor)
                 {
                     Ok(timer) => surface.timer = timer,
@@ -846,9 +869,22 @@ impl UiTree {
 
     fn can_open_focus_tooltip(&self, anchor: NodeId, shown: Option<Shown>) -> bool {
         let provider = self.tooltips.providers[&anchor];
-        !self.layers().contains(provider.spec.content)
+        (!self.layers().contains(provider.spec.content)
+            || shown.is_some_and(|tip| tip.content == provider.spec.content))
             && self
                 .can_admit_mount_overlay(provider.layer(anchor), shown.map(|shown| shown.content))
+    }
+
+    fn tooltip_mount(&self, anchor: NodeId) -> Option<ScopeId> {
+        self.live_scope_at(self.mount_scope(anchor)?, ScopeKind::Mount)
+            .map(|scope| scope.id)
+    }
+
+    fn tooltip_owner(&self, anchor: NodeId, seat: SeatId) -> TooltipOwner {
+        TooltipOwner {
+            seat: self.seat_stamp(seat),
+            mount: self.tooltip_mount(anchor),
+        }
     }
 
     fn open_tooltip(
@@ -884,7 +920,7 @@ impl UiTree {
         Some(Shown {
             anchor,
             content: spec.content,
-            seat: self.seat_stamp(seat),
+            owner: self.tooltip_owner(anchor, seat),
             trigger,
         })
     }
@@ -896,7 +932,7 @@ impl UiTree {
         let mut surface = self.tooltips.surfaces.remove(&root).unwrap_or_default();
         let reuse = surface.shown().is_some_and(|tip| {
             tip.anchor == anchor
-                && tip.seat == self.seat_stamp(SeatId::PRIMARY)
+                && tip.owner == self.tooltip_owner(anchor, SeatId::PRIMARY)
                 && self.tooltip_is_open(root, tip)
         });
         surface.suppressed_focus.clear();
@@ -957,10 +993,11 @@ impl UiTree {
             .get(&root)
             .and_then(SurfaceTooltips::shown)
             .is_some_and(|shown| {
-                shown.seat == self.seat_stamp(seat)
+                shown.owner.seat == self.seat_stamp(seat)
                     && self.tooltip_is_open(root, shown)
-                    && self.mount_scope(shown.anchor).is_none_or(|owner| {
-                        target.and_then(|node| self.mount_scope(node)) == Some(owner)
+                    && shown.owner.mount == self.tooltip_mount(shown.anchor)
+                    && shown.owner.mount.is_none_or(|owner| {
+                        target.and_then(|node| self.tooltip_mount(node)) == Some(owner)
                     })
             });
         if opened {
@@ -1028,18 +1065,15 @@ impl UiTree {
         seat: SeatId,
     ) {
         if let Some(surface) = self.tooltips.surfaces.get(&root)
-            && let Some((anchor, presenter)) = surface
-                .shown()
-                .map(|shown| (shown.anchor, shown.seat))
-                .or_else(|| {
-                    surface
-                        .phase
-                        .dwell()
-                        .map(|pending| (pending.hover.anchor, pending.hover.seat))
+            && let Some(owner) = surface.shown().map(|shown| shown.owner).or_else(|| {
+                surface.phase.dwell().map(|pending| TooltipOwner {
+                    seat: pending.hover.seat,
+                    mount: self.tooltip_mount(pending.hover.anchor),
                 })
-            && (presenter != self.seat_stamp(seat)
-                || self.mount_scope(anchor).is_some_and(|owner| {
-                    target.and_then(|node| self.mount_scope(node)) != Some(owner)
+            })
+            && (owner.seat != self.seat_stamp(seat)
+                || owner.mount.is_some_and(|mount| {
+                    target.and_then(|node| self.tooltip_mount(node)) != Some(mount)
                 }))
         {
             return;
@@ -1140,6 +1174,7 @@ impl UiTree {
                 surface,
                 TooltipEvent::Focus {
                     anchor,
+                    owner: self.tooltip_owner(anchor, seat),
                     open,
                     transfer,
                     now,

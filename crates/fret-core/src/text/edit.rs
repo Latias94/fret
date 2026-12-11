@@ -329,10 +329,15 @@ impl TextEditState {
         Some(changed)
     }
     pub(super) fn project_scroll(&self, geometry: &EditGeometry, reveal: bool) -> [f32; 2] {
+        self.project_scroll_in(geometry, reveal, geometry.size)
+    }
+
+    fn project_scroll_in(&self, geometry: &EditGeometry, reveal: bool, size: [f32; 2]) -> [f32; 2] {
         if reveal {
             geometry.reveal(
                 self.selection_in(geometry).focus(),
                 self.viewport.edit_scroll,
+                size,
             )
         } else {
             [0.0; 2]
@@ -1007,7 +1012,7 @@ impl UiTree {
         origin: [f32; 2],
         scale: f32,
     ) -> Option<[f32; 2]> {
-        let [x, y] = self.layout_point(id, point)?;
+        let [x, y] = self.content_to_surface(id)?.unproject(point)?;
         Some([(x - origin[0]) * scale, (y - origin[1]) * scale])
     }
 
@@ -1015,16 +1020,23 @@ impl UiTree {
         &self,
         id: NodeId,
         point: [f32; 2],
+        edit: &TextEditState,
         geometry: &EditGeometry,
         scroll: [f32; 2],
     ) -> Option<[f32; 2]> {
-        let origin = self.text_vertical_align(id).origin(
-            self.content_bounds(id)?,
-            scroll,
-            self.text_snap(id),
-            geometry.block,
-            !geometry.single_line,
-        );
+        let sample = self.text_projection(id);
+        let scroll = sample.map_or(scroll, |sample| {
+            let visible = self.content_in_box(id, sample.outer);
+            let focused = self
+                .text_selection_surface(id)
+                .is_some_and(|root| self.is_text_selection_visible(root, id));
+            edit.project_scroll_in(geometry, focused, [visible.width, visible.height])
+        });
+        let align = self.text_vertical_align(id);
+        let origin =
+            self.presented_text_origin(id, sample, self.content_bounds(id)?, |bounds, snap| {
+                align.origin(bounds, scroll, snap, geometry.block, !geometry.single_line)
+            });
         self.parley_point(id, point, origin, geometry.layout.scale())
     }
 
@@ -1035,7 +1047,7 @@ impl UiTree {
         point: [f32; 2],
     ) -> Option<Caret> {
         edit.geometry(|geometry, scroll| {
-            let point = self.installed_text_point(id, point, geometry, scroll)?;
+            let point = self.installed_text_point(id, point, edit, geometry, scroll)?;
             Some(edit.caret_at(geometry, point))
         })?
     }

@@ -170,6 +170,7 @@ pub(super) struct Rows {
     pub(super) swipe: Option<RowSwipe>,
     window: Vec<usize>,
     last_viewport: Option<RowViewport>,
+    pub(super) scene_origin: f64,
     pub(super) failed_window: Option<FailedWindow>,
     pub(super) dirty: bool,
     pub(super) pending_scroll: Option<f64>,
@@ -200,7 +201,7 @@ pub(super) struct RowViewport {
     pub(super) offset: f64,
     pub(super) extent: f64,
     origin: f64,
-    limit: f32,
+    limit: f64,
 }
 
 impl RowViewport {
@@ -208,16 +209,16 @@ impl RowViewport {
         canvas_window(axis, offset, self.extent)
     }
 
-    fn native(self, offset: f64) -> f32 {
-        (offset + self.origin) as f32
+    fn native(self, offset: f64) -> f64 {
+        offset + self.origin
     }
 
-    fn clamp_native(self, offset: f32) -> f32 {
+    fn clamp_native(self, offset: f64) -> f64 {
         offset.clamp(self.limit.min(0.0), self.limit.max(0.0))
     }
 
     pub(super) fn reachable(self, offset: f64) -> f64 {
-        f64::from(self.clamp_native(self.native(offset))) - self.origin
+        self.clamp_native(self.native(offset)) - self.origin
     }
 }
 
@@ -422,6 +423,7 @@ impl Rows {
             swipe: None,
             window: Vec::new(),
             last_viewport: None,
+            scene_origin: 0.0,
             failed_window: None,
             dirty: true,
             pending_scroll: None,
@@ -479,9 +481,9 @@ impl Rows {
 
     pub(super) fn scroll_to(&self, tree: &mut UiTree, offset: f64, geometry: RowViewport) {
         let viewport = self.host.viewport;
-        let mut requested = tree.scroll_offset(viewport);
+        let mut requested = tree.scroll_offset_f64(viewport);
         requested[1] = geometry.clamp_native(geometry.native(offset));
-        let _ = tree.set_scroll_offset_for_reveal(viewport, requested);
+        let _ = tree.set_scroll_offset_for_reveal_f64(viewport, requested);
     }
 
     pub(super) fn bound_parts(&self, tree: &UiTree, key: &RowKey) -> Option<RowParts> {
@@ -596,8 +598,7 @@ impl Rows {
         store: &DataStore,
         mount: &MountedBlueprint,
         parts: RowParts,
-        axis: &VirtualAxis,
-        index: usize,
+        [top, height]: [f32; 2],
         indentation: f32,
     ) -> Result<(), fret_core::TreeError> {
         if let Some(indent) = parts.indent {
@@ -614,7 +615,7 @@ impl Rows {
         }
         tree.node_mut(mount.root())?.edit_style(|style| {
             style.position = Position::Absolute;
-            style.inset.top = Length::Px(axis.prefix(index) as f32);
+            style.inset.top = Length::Px(top);
             style.inset.start = Length::Px(if parts.indent.is_some() {
                 0.0
             } else {
@@ -622,12 +623,17 @@ impl Rows {
             });
             style.inset.end = Length::Px(0.0);
             style.w = None;
-            style.h = Some(AxisSizing::Fixed(Length::Px(
-                (axis.prefix(index + 1) - axis.prefix(index)) as f32,
-            )));
+            style.h = Some(AxisSizing::Fixed(Length::Px(height)));
             style.overflow_anchor = OverflowAnchor::None;
             style.pointer_filter = PointerFilter::IgnoreSelf;
         })
+    }
+
+    pub(super) fn row_geometry(axis: &VirtualAxis, index: usize, scene_origin: f64) -> [f32; 2] {
+        [
+            axis.local_prefix(index, scene_origin),
+            (axis.prefix(index + 1) - axis.prefix(index)) as f32,
+        ]
     }
 
     pub(super) fn bind_window(
@@ -635,7 +641,7 @@ impl Rows {
         tree: &mut UiTree,
         store: &DataStore,
         model: &Model,
-        axis: &VirtualAxis,
+        (axis, scene_origin): (&VirtualAxis, f64),
         indentation: f32,
         window: Vec<usize>,
     ) -> Result<(), TreeViewError> {
@@ -667,8 +673,7 @@ impl Rows {
                 store,
                 mount,
                 parts,
-                axis,
-                index,
+                Self::row_geometry(axis, index, scene_origin),
                 entry.depth as f32 * indentation,
             )?;
             self.by_node
@@ -684,6 +689,8 @@ impl Rows {
         }
         self.register_drag_rows(tree, model);
         self.window = window;
+        self.scene_origin = scene_origin;
+        tree.set_scroll_scene_origin(self.host.viewport, [0.0, scene_origin]);
         self.dirty = false;
         Ok(())
     }
@@ -731,6 +738,7 @@ impl Rows {
         let viewport = self.viewport(tree, row_height);
         let reachable = self.pending_scroll.map(|offset| viewport.reachable(offset));
         let plan = self.plan(tree, model, axis, row_height, rename, reachable)?;
+        let origin = VirtualAxis::scene_origin(reachable.unwrap_or(viewport.offset));
         let mut window: Vec<_> = plan.indices().collect();
         window.sort_unstable();
         if self.dirty || self.window != window {
@@ -778,7 +786,29 @@ impl Rows {
             } else {
                 result?;
             }
-            self.bind_window(tree, store, model, axis, indentation, window)?;
+            self.bind_window(tree, store, model, (axis, origin), indentation, window)?;
+        } else if self.scene_origin != origin {
+            for &index in &self.window {
+                let entry = &model.entries[model.visible[index]];
+                let mount = self
+                    .pool
+                    .row_mount(&entry.key)
+                    .ok_or(VirtualRowPoolError::Detached)?;
+                let parts = *self
+                    .live
+                    .get(&entry.key)
+                    .ok_or(VirtualRowPoolError::Detached)?;
+                Self::position_row(
+                    tree,
+                    store,
+                    mount,
+                    parts,
+                    Self::row_geometry(axis, index, origin),
+                    entry.depth as f32 * indentation,
+                )?;
+            }
+            self.scene_origin = origin;
+            tree.set_scroll_scene_origin(self.host.viewport, [0.0, origin]);
         }
         let height = Some(AxisSizing::Fixed(Length::Px(axis.total_size() as f32)));
         let layout = tree.settled_layout_revision();
@@ -815,6 +845,7 @@ impl Rows {
     }
 
     fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) -> VirtualRowPool<RowKey> {
+        tree.set_scroll_scene_origin(self.host.viewport, [0.0; 2]);
         let _ = self.pool.unmount(tree, store);
         let _ = tree.remove_subtree(self.canvas);
         self.pool
@@ -856,13 +887,15 @@ impl RowHost {
             .or_else(|| tree.bounds(self.content))
             .zip(tree.bounds(self.viewport))
             .map_or(0.0, |(content, viewport)| {
-                f64::from(content.y - viewport.y - measured.map_or(0.0, |rect| rect.y))
+                f64::from(content.y)
+                    - f64::from(viewport.y)
+                    - f64::from(measured.map_or(0.0, |rect| rect.y))
             });
         RowViewport {
-            offset: f64::from(tree.scroll_offset(self.viewport)[1]) - origin,
+            offset: tree.scroll_offset_f64(self.viewport)[1] - origin,
             extent: f64::from(extent),
             origin,
-            limit: tree.scroll_limit(self.viewport)[1],
+            limit: f64::from(tree.scroll_limit(self.viewport)[1]),
         }
     }
 }

@@ -376,7 +376,7 @@ impl UiTree {
         let mut viewport = Rect::new(0.0, 0.0, metrics.size[0], metrics.size[1]);
         while let Some(ancestor) = current {
             parent_to_view = self
-                .child_space(ancestor, TransformSpace::IDENTITY)
+                .scrolled_space(ancestor, TransformSpace::IDENTITY)
                 .compose(parent_to_view);
             if let Some(scrollport) = self.scroll_viewport_rect(ancestor) {
                 viewport = scrollport;
@@ -384,7 +384,7 @@ impl UiTree {
             }
             current = self.layout.parent(ancestor);
             parent_to_view = self
-                .parent_space(ancestor, current)?
+                .content_parent_space(ancestor, current)?
                 .compose(parent_to_view);
         }
         let containing = if let Some(parent) = self.layout.box_parent(id) {
@@ -484,11 +484,13 @@ impl UiTree {
             .iter()
             .filter_map(|(scroller, &offset)| {
                 if self.layout.is_exiting(scroller)
+                    || self.scroll_scene_origins.contains_key(scroller)
                     || self.styles.overflow_anchors.get(scroller) == Some(&OverflowAnchor::None)
                     || !scope.includes(&self.layout.nodes, &self.layers, scroller)
                 {
                     return None;
                 }
+                let offset = offset.map(|offset| offset as f32);
                 let rect = self.bounds(scroller)?;
                 let viewport = self
                     .scroll_viewport_rect(scroller)?

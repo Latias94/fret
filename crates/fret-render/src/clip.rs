@@ -18,25 +18,30 @@ impl PixelSnap {
     /// Builds a snap rule for a finite, axis-aligned transform and positive surface scale.
     #[inline]
     pub fn new(scale: f32, transform: Affine2d) -> Option<Self> {
+        Self::with_origin(scale, transform, [0.0; 2])
+    }
+
+    /// Builds a snap rule whose surface origin is offset in physical pixels.
+    pub fn with_origin(scale: f32, transform: Affine2d, origin: [f32; 2]) -> Option<Self> {
         let [a, b, c, d, x, y] = transform.to_cols_array();
-        let (axes, offset) = if b == 0.0 && c == 0.0 {
-            ([a, d], [x, y])
+        let (axes, offset, origin) = if b == 0.0 && c == 0.0 {
+            ([a, d], [x, y], origin)
         } else if a == 0.0 && d == 0.0 {
-            ([b, c], [y, x])
+            ([b, c], [y, x], [origin[1], origin[0]])
         } else {
             return None;
         };
         if !scale.is_finite()
             || scale <= 0.0
             || axes.into_iter().any(|v| v == 0.0 || !v.is_finite())
-            || offset.into_iter().any(|v| !v.is_finite())
+            || offset.into_iter().chain(origin).any(|v| !v.is_finite())
         {
             return None;
         }
         let scale = f64::from(scale);
         Some(Self {
             scale: axes.map(|v| f64::from(v) * scale),
-            offset: offset.map(|v| f64::from(v) * scale),
+            offset: std::array::from_fn(|i| f64::from(offset[i]) * scale + f64::from(origin[i])),
         })
     }
 
@@ -66,26 +71,52 @@ impl PixelSnap {
     /// at both endpoints. Past an endpoint, a spring keeps that endpoint's correction.
     #[must_use]
     pub fn glide_rect(self, bounds: Rect, start: (Self, Rect), rest: (Self, Rect)) -> Rect {
+        self.glide_rect_from(bounds, start, rest, None)
+    }
+
+    /// Projects moving edges, using a previously displayed local box for an interrupted start.
+    #[must_use]
+    pub fn glide_rect_from(
+        self,
+        bounds: Rect,
+        start: (Self, Rect),
+        rest: (Self, Rect),
+        displayed_start: Option<Rect>,
+    ) -> Rect {
         let axes = |r: Rect| [[r.x, r.x + r.width], [r.y, r.y + r.height]];
-        let current = axes(bounds);
-        let from = axes(start.1);
-        let to = axes(rest.1);
+        let project = |(snap, rect): (Self, Rect)| {
+            std::array::from_fn::<_, 2, _>(|axis| {
+                axes(rect)[axis].map(|edge| snap.project(edge, axis))
+            })
+        };
+        let from = project(start);
+        let to = project(rest);
+        let now = project((self, bounds));
+        let progress = |axis: usize, edge: usize| {
+            let span = to[axis][edge] - from[axis][edge];
+            (span != 0.0).then(|| ((now[axis][edge] - from[axis][edge]) / span).clamp(0.0, 1.0))
+        };
+        let fallback = (0..2)
+            .flat_map(|axis| (0..2).map(move |edge| (axis, edge)))
+            .max_by(|&(a, i), &(b, j)| {
+                (to[a][i] - from[a][i])
+                    .abs()
+                    .total_cmp(&(to[b][j] - from[b][j]).abs())
+            })
+            .and_then(|(axis, edge)| progress(axis, edge))
+            .unwrap_or(1.0);
+        let displayed = displayed_start.map(|rect| project((start.0, rect)));
         let [[left, right], [top, bottom]] = std::array::from_fn(|axis| {
-            let now = current[axis].map(|edge| self.project(edge, axis));
-            let from = from[axis].map(|edge| start.0.project(edge, axis));
-            let to = to[axis].map(|edge| rest.0.project(edge, axis));
-            let from_snap = snap_edges(from, start.0.scale[axis]);
-            let to_snap = snap_edges(to, rest.0.scale[axis]);
+            let from_snap = displayed.map_or_else(
+                || snap_edges(from[axis], start.0.scale[axis]),
+                |edges| edges[axis],
+            );
+            let to_snap = snap_edges(to[axis], rest.0.scale[axis]);
             std::array::from_fn(|edge| {
-                let span = from[edge] - to[edge];
-                let left = if span == 0.0 {
-                    0.0
-                } else {
-                    ((now[edge] - to[edge]) / span).clamp(0.0, 1.0)
-                };
-                let correction = (to_snap[edge] - to[edge]) * (1.0 - left)
-                    + (from_snap[edge] - from[edge]) * left;
-                (now[edge] + correction - self.offset[axis]) / self.scale[axis]
+                let t = progress(axis, edge).unwrap_or(fallback);
+                let correction = (to_snap[edge] - to[axis][edge]) * t
+                    + (from_snap[edge] - from[axis][edge]) * (1.0 - t);
+                (now[axis][edge] + correction - self.offset[axis]) / self.scale[axis]
             })
         });
         if ![left, right, top, bottom].into_iter().all(f64::is_finite) {
@@ -106,15 +137,6 @@ impl PixelSnap {
 
     fn project(self, edge: f32, axis: usize) -> f64 {
         f64::from(edge) * self.scale[axis] + self.offset[axis]
-    }
-
-    /// Enters the general affine raster path for geometry with a precomputed snap correction.
-    /// The off-axis terms are below layout precision at ordinary scene extents. They let
-    /// consumers of the existing transform commands preserve fractional edges and glyph placement.
-    #[must_use]
-    pub const fn subpixel_transform() -> Affine2d {
-        let shear = f32::EPSILON * f32::EPSILON;
-        Affine2d::from_cols([1.0, shear], [shear, 1.0], [0.0; 2])
     }
 
     /// Snaps painted widths along each axis and returns them in local coordinates.
@@ -181,10 +203,24 @@ fn moving_edges_keep_their_endpoint_grid_and_glide_between_pixels() {
                 }
                 previous = Some(edge);
             }
-            let unsnapped = transform(4.55).compose(PixelSnap::subpixel_transform());
-            assert!(PixelSnap::new(density, unsnapped).is_none());
+            assert!(PixelSnap::new(density, transform(4.55)).is_some());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn glide_interpolates_the_snap_of_a_stationary_thin_edge() {
+    let snap = PixelSnap::new(1.0, Affine2d::IDENTITY).unwrap();
+    let start = Rect::new(10.25, 0.0, 0.125, 4.0);
+    let end = Rect::new(9.25, 0.0, 1.125, 4.0);
+    let at = |bounds| snap.glide_rect(bounds, (snap, start), (snap, end));
+    assert_eq!(at(start), Rect::new(10.0, 0.0, 1.0, 4.0));
+    assert_eq!(
+        at(Rect::new(9.75, 0.0, 0.625, 4.0)),
+        Rect::new(9.5, 0.0, 1.0, 4.0)
+    );
+    assert_eq!(at(end), Rect::new(9.0, 0.0, 1.0, 4.0));
 }
 
 fn snap_stroke(width: f32, scale: f64) -> f32 {

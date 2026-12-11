@@ -226,7 +226,7 @@ fn adjust_count(count: u32, old: u32, next: u32) -> u32 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct SplitFrame {
     pub(super) frame: SplitScopeFrame,
     pub(super) direction: Direction,

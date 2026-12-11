@@ -6,6 +6,7 @@ use std::fmt;
 
 use fret_render::{
     Affine2d, FontResolver, FontScope, FontSource, Icon, IconId, PixelSnap, PositionedGlyph, Rect,
+    SnapMode,
     raster::{
         GlyphRaster, GlyphRasterizer, GlyphVariant, IconRasterSize, IconRasterizer,
         MAX_MASK_EXTENT, RasterImage, fit_image,
@@ -112,18 +113,12 @@ impl CpuGlyphCache {
         self.rasterizer = GlyphRasterizer::default();
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The renderer supplies one glyph and its draw state"
-    )]
     pub(crate) fn glyph(
         &mut self,
         scope: FontScope,
         glyph: PositionedGlyph,
-        offset: [f32; 2],
-        stroke_width: f32,
-        transform: Affine2d,
-        scale: f32,
+        (offset, stroke_width): ([f32; 2], f32),
+        (transform, scale, snap, origin): (Affine2d, f32, SnapMode, [f32; 2]),
         fonts: &dyn FontResolver,
     ) -> Result<Option<PlacedMask>, GlyphError> {
         let glyph = PositionedGlyph {
@@ -131,9 +126,10 @@ impl CpuGlyphCache {
             y: glyph.y + offset[1],
             ..glyph
         };
-        let Some(placement) = GlyphRaster::screen(scale, transform)
-            .and_then(|raster| raster.placement(glyph, stroke_width))
-        else {
+        let Some(placement) = GlyphRaster::screen(scale, transform).and_then(|mut raster| {
+            raster.offset = std::array::from_fn(|axis| raster.offset[axis] + origin[axis]);
+            raster.placement_with_snap(glyph, stroke_width, snap)
+        }) else {
             return Ok(None);
         };
         let key = MaskKey::Text(scope, placement.variant);
@@ -180,10 +176,18 @@ impl CpuGlyphCache {
         bounds: Rect,
         transform: Affine2d,
         scale: f32,
+        mode: SnapMode,
+        origin: [f32; 2],
     ) -> Option<PlacedMask> {
         let bounds = icon.fit_rect(bounds);
-        let (bounds, density) = if let Some(snap) = PixelSnap::new(scale, transform) {
-            (snap.rect(bounds), snap.density())
+        let (bounds, density) = if let Some(snap) = PixelSnap::with_origin(scale, transform, origin)
+        {
+            let bounds = if mode == SnapMode::Pixel {
+                snap.rect(bounds)
+            } else {
+                bounds
+            };
+            (bounds, snap.density())
         } else {
             let raster = GlyphRaster::screen(scale, transform)?;
             (bounds, [scale * raster.zoom; 2])

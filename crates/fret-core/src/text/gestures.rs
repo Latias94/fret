@@ -387,7 +387,7 @@ impl UiTree {
             return make_caret();
         }
         edit.geometry(|g, scroll| {
-            let [x, y] = self.installed_text_point(id, point, g, scroll)?;
+            let [x, y] = self.installed_text_point(id, point, edit, g, scroll)?;
             let selection = match unit {
                 SelectionUnit::Word => Selection::word_from_point(&g.layout, x, y),
                 SelectionUnit::Line => Selection::hard_line_from_point(&g.layout, x, y),

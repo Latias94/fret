@@ -1562,11 +1562,18 @@ impl DataStore {
         })
     }
 
-    pub(crate) fn advance_frame(&mut self, tree: &mut UiTree, epoch: Option<u64>, dt: f32) {
-        if let Some(epoch) = epoch {
-            let _ = tree.tick_animations_for_frame(epoch, dt);
+    pub(crate) fn advance_frame(
+        &mut self,
+        tree: &mut UiTree,
+        input: crate::frame::SurfaceFrameInput,
+    ) {
+        if let Some(clock) = input.clock() {
+            input.catch_up_motion(tree);
+            let _ = tree.tick_animations_domains_for_frame(clock.frame_epoch, 0.0, 0.0);
+        } else if let Some(epoch) = input.frame_epoch() {
+            let _ = tree.tick_animations_for_frame(epoch, input.delta_seconds);
         } else {
-            let _ = tree.tick_animations(dt);
+            let _ = tree.tick_animations(input.delta_seconds);
         }
         // A drained cue queue can accept pending markers at the existing time sample.
         self.advance_choreography(tree);

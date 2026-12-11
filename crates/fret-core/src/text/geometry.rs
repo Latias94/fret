@@ -156,12 +156,40 @@ impl UiTree {
     }
 
     pub(crate) fn text_snap(&self, id: NodeId) -> Option<PixelSnap> {
-        let world = if self.has_visual_transforms() {
-            self.node_to_surface(id)?
-        } else {
-            crate::spatial::TransformSpace::IDENTITY
+        self.space_snap(id, self.content_to_surface(id)?)
+    }
+
+    pub(super) fn text_projection(&self, id: NodeId) -> Option<crate::spatial::ProjectedBox> {
+        if !self.motion.flips.running() && !self.has_translation_motion() {
+            return None;
+        }
+        self.projected_surface_box(
+            id,
+            crate::spatial::ProjectionDomain::Content,
+            self.screen_snap(id),
+        )
+        .map(|(sample, _)| sample)
+    }
+
+    pub(super) fn presented_text_origin(
+        &self,
+        id: NodeId,
+        sample: Option<crate::spatial::ProjectedBox>,
+        content: Rect,
+        origin: impl Fn(Rect, Option<PixelSnap>) -> [f32; 2],
+    ) -> [f32; 2] {
+        let Some(sample) = sample else {
+            return origin(content, self.text_snap(id));
         };
-        self.space_snap(id, world)
+        let Some(glide) = sample.glide else {
+            return origin(content, sample.snap);
+        };
+        let pen = |bounds| {
+            let [x, y] = origin(self.content_in_box(id, bounds), None);
+            Rect::new(x, y, 1.0, 1.0)
+        };
+        let current = glide.rect(pen(sample.outer), sample.endpoints.map(pen));
+        [current.x, current.y]
     }
 }
 
@@ -465,17 +493,17 @@ impl EditGeometry {
         ]
     }
 
-    pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2]) -> [f32; 2] {
+    pub(super) fn reveal(&self, cursor: Cursor, scroll: [f32; 2], size: [f32; 2]) -> [f32; 2] {
         let caret = self.caret_rect(cursor);
         let caret_top = (caret.y - self.block.top_trim).clamp(0.0, self.block.height);
         let caret_bottom =
             (caret.y + caret.height - self.block.top_trim).clamp(caret_top, self.block.height);
         let axes = [
-            (caret.x, caret.width, self.size[0], self.text_x),
+            (caret.x, caret.width, size[0], self.text_x),
             (
                 caret_top,
                 caret_bottom - caret_top,
-                self.size[1],
+                size[1],
                 [0.0, self.block.height],
             ),
         ];

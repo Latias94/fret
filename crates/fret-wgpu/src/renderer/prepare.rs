@@ -913,9 +913,12 @@ impl Geometry {
                 return Err(RenderError::InvalidDrawPayload);
             }
             let matrix = self.transforms[transform];
-            let snap = screen_snap(scale, matrix);
+            let snap = screen_snap(scale, matrix, list.pixel_origin());
             match *cmd {
                 DrawCmd::PushTransform(id) if group_depth.is_none() => {
+                    if list.transform_snap(id) != Some(fret_render::SnapMode::Pixel) {
+                        return Err(RenderError::UnsupportedDrawCommand);
+                    }
                     let anchor =
                         translation(*list.transform(id).ok_or(RenderError::InvalidDrawPayload)?)
                             .ok_or(RenderError::UnsupportedDrawCommand)?;
@@ -939,7 +942,8 @@ impl Geometry {
                     if !world[3].into_iter().all(f32::is_finite) {
                         return Err(RenderError::InvalidDrawPayload);
                     }
-                    self.transform_stack.push(transform);
+                    self.transform_stack
+                        .push((transform, fret_render::SnapMode::Pixel));
                     transform = if world == IDENTITY {
                         0
                     } else {
@@ -958,7 +962,8 @@ impl Geometry {
                     transform = self
                         .transform_stack
                         .pop()
-                        .ok_or(RenderError::UnbalancedDrawList)?;
+                        .ok_or(RenderError::UnbalancedDrawList)?
+                        .0;
                 }
                 DrawCmd::PushClip(clip_shape) if group_depth.is_none() => {
                     self.clips.push(clip);

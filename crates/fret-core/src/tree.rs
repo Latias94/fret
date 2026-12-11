@@ -722,8 +722,9 @@ tree_columns! {
         transform_origin_sources: SparseSecondaryMap<NodeId, TransformOriginSources>,
         pub(crate) layer_projections: SparseSecondaryMap<NodeId, LayerProjection>,
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
-        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]>
-            => "Returns the horizontal and vertical scroll offsets in logical pixels, defaulting to zero." scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f64; 2]>
+            => "Returns the horizontal and vertical logical scroll offsets at full precision." scroll_offset_f64 -> [f64; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_scene_origins: SparseSecondaryMap<NodeId, [f64; 2]>,
         pub(crate) scroll_content_extents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_shrink: SparseSecondaryMap<NodeId, f32>,
@@ -954,7 +955,7 @@ impl UiTree {
             self.finished_editing.extract_if(matches);
         pub(crate) fn reset_scroll(&mut self, id: NodeId) -> () = {
             self.stop_scroll_motion(id);
-            let scrolled = self.scroll_offsets.remove(id).is_some();
+            let scrolled = self.scroll_offsets.remove(id).is_some() | self.scroll_scene_origins.remove(id).is_some();
             self.scroll_geometry_changed(id, scrolled);
         };
         /// Invalidates text measurements when the caller changes the font database.
@@ -987,7 +988,7 @@ impl UiTree {
         /// including when the draft already has the supplied bytes.
         pub fn set_text_authoritative(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> =
             self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.scroll_scene_origins.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -1666,6 +1667,9 @@ impl UiTree {
             self.request_placement_refresh(id);
         }
         let changed = self.style_changed(id, flags, old.order != new.order, old.hit != new.hit);
+        if (old.order.0 == Display::None) != (new.order.0 == Display::None) {
+            self.refresh_motion_visibility(id);
+        }
         if old.order.0 != Display::None && new.order.0 == Display::None {
             self.on_lifecycle_transition(Transition::NodeHidden(id));
         } else if old.order.0 != Display::Contents && new.order.0 == Display::Contents {
@@ -2163,6 +2167,11 @@ impl UiTree {
                 id, TransformOriginSources::TRANSFORM, transform.origin != Transform2d::default().origin,
             );
             let old = self.transform(id).unwrap_or_default();
+            if self.interrupts_translation(id, transform.translate.map(Some)) {
+                self.retain_glide_start(id);
+            } else if self.translation_motion_endpoints(id).is_none() && !self.motion.flips.contains(id) {
+                self.motion.glide_starts.remove(&id);
+            }
             self.motion.retarget_transform(id, old, &mut transform);
             Ok(self.write_transform(id, transform) || origin_changed)
         };

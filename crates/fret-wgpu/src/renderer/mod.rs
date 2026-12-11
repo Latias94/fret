@@ -394,7 +394,7 @@ struct Geometry {
     clips: Vec<ClipState>,
     clip_records: Vec<clip::ClipRecord>,
     polygon_planes: Vec<clip::GpuClip>,
-    transform_stack: Vec<usize>,
+    transform_stack: Vec<(usize, fret_render::SnapMode)>,
     transforms: Vec<Matrix>,
     transform_ids: FxHashMap<[u32; 16], usize>,
     layers: LayerGeometry,
@@ -768,7 +768,7 @@ impl WgpuUiRenderer {
                 .tile(
                     &self.device,
                     (scope, glyph, 0.0),
-                    (raster, distance),
+                    (raster, distance, fret_render::SnapMode::Pixel),
                     &|id| fonts.resolve_font(id),
                     (&mut guard.pins, &mut ink),
                     |_| true,

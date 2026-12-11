@@ -554,6 +554,29 @@ fn a_saturated_cue_queue_retries_the_crossing_once() {
 }
 
 #[test]
+fn choreography_reports_the_crossing_inside_a_split_real_frame() {
+    let source = SOURCE.replace("handoff: .wait_exit", "").replace(
+        "cue(\"motion/late\") at 350ms",
+        "cue(\"motion/late\") at 250ms",
+    );
+    let mut ui = Harness::new(&source);
+    ui.frame(1, 0.0);
+    ui.mode("Second");
+    ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap();
+    assert!(
+        ui.tree
+            .drain_cues()
+            .any(|cue| cue.cue.0.as_str() == "motion/arrival")
+    );
+    assert!(ui.tree.catch_up_animations(0.5, 0.1));
+    ui.frame(2, 0.0);
+    let cues: Vec<_> = ui.tree.drain_cues().collect();
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].cue.0.as_str(), "motion/late");
+    assert_eq!(cues[0].subframe_offset_s, 0.25);
+}
+
+#[test]
 fn unrelated_reload_preserves_a_queued_crossing_after_the_exit_lease_ends() {
     let source = SOURCE.replace(
         "cue(\"motion/late\") at 350ms",

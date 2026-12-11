@@ -90,8 +90,11 @@ impl Scene {
         self.transforms.clear();
         self.clip_stack.clear();
         self.layer_stack.clear();
-        self.transforms
-            .push(Space::new(Affine2d::IDENTITY, setup.scale));
+        self.transforms.push(Space::new(
+            Affine2d::IDENTITY,
+            setup.scale,
+            fret_render::SnapMode::Pixel,
+        ));
         let surface = setup.logical_extent();
         let mut stats = CpuFrameStats::default();
         for (index, command) in setup.list.commands().iter().enumerate() {
@@ -109,11 +112,19 @@ impl Scene {
                         .transform(id)
                         .ok_or(CpuRenderError::InvalidDrawList)?;
                     let transform = affine(matrix);
+                    let snap = setup
+                        .list
+                        .transform_snap(id)
+                        .ok_or(CpuRenderError::InvalidDrawList)?;
                     stats.unsupported_transforms +=
                         usize::from(space.is_some() && transform.is_none());
                     self.transforms
                         .push(space.zip(transform).and_then(|(parent, local)| {
-                            Space::new(parent.world.compose(local), setup.scale)
+                            Space::new(
+                                parent.world.compose(local),
+                                setup.scale,
+                                parent.snap.inherit(snap),
+                            )
                         }));
                 }
                 DrawCmd::PopTransform => {
@@ -123,7 +134,8 @@ impl Scene {
                     self.transforms.pop();
                 }
                 DrawCmd::PushClip(shape) => {
-                    let snap = space.and_then(|s| PixelSnap::new(setup.scale, s.world));
+                    let snap =
+                        space.and_then(|s| s.pixel_snap(setup.scale, setup.list.pixel_origin()));
                     let contour = setup
                         .list
                         .resolve_clip(shape, snap)
@@ -255,7 +267,9 @@ impl Scene {
         mut draw: Draw,
     ) {
         let command = &setup.list.commands()[draw.command];
-        let snap = PixelSnap::new(setup.scale, draw.space.world);
+        let snap = draw
+            .space
+            .pixel_snap(setup.scale, setup.list.pixel_origin());
         let draw_bounds = |rect, pad| draw.space.bounds(rect, draw.bounds, setup.scale, pad);
         let snapped = |rect| snap.map_or(rect, |snap| snap.rect(rect));
         let mut blur = 0;
@@ -349,10 +363,13 @@ impl Scene {
                             match cache.glyph(
                                 setup.list.font_scope(),
                                 glyph,
-                                offset,
-                                stroke_width,
-                                draw.space.world,
-                                setup.scale,
+                                (offset, stroke_width),
+                                (
+                                    draw.space.world,
+                                    setup.scale,
+                                    draw.space.snap,
+                                    setup.list.pixel_origin(),
+                                ),
                                 setup.fonts,
                             ) {
                                 Ok(Some(mask)) => include(mask, color),
@@ -363,9 +380,14 @@ impl Scene {
                     }
                     GlyphRunSource::Icon { index, bounds } => {
                         if let Some(icon) = setup.list.icons().get(index as usize) {
-                            if let Some(mask) =
-                                glyphs.icon(icon, bounds, draw.space.world, setup.scale)
-                            {
+                            if let Some(mask) = glyphs.icon(
+                                icon,
+                                bounds,
+                                draw.space.world,
+                                setup.scale,
+                                draw.space.snap,
+                                setup.list.pixel_origin(),
+                            ) {
                                 include(mask, color);
                             }
                         } else {

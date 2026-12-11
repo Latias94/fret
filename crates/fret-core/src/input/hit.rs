@@ -1,6 +1,8 @@
 use super::{RoutingReason, SkippedHit, trace::TRACE_CAPACITY};
 use crate::{
-    NodeId, PointerFilter, SeatId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
+    NodeId, PointerFilter, SeatId, UiTree,
+    semantics::SemanticsFlags,
+    spatial::{ProjectionDomain, ProjectionSpace, TransformSpace},
     tree::accessors,
 };
 use fret_render::Rect;
@@ -318,8 +320,8 @@ impl UiTree {
         count_visit: &impl Fn(),
     ) -> Option<NodeId> {
         enum Visit {
-            Branch(NodeId, Rect, TransformSpace),
-            Sibling(NodeId, usize, [f32; 2], TransformSpace),
+            Branch(NodeId, Rect, ProjectionSpace),
+            Sibling(NodeId, usize, [f32; 2], ProjectionSpace),
             Target(NodeId, [f32; 2], Rect, TransformSpace),
         }
         let mut scope_path = SmallVec::<[NodeId; 16]>::new();
@@ -334,23 +336,21 @@ impl UiTree {
         let mut nearest: Option<(NodeId, f64)> = None;
         let root_bounds = self.bounds(root)?;
         let has_clip_paths = !self.styles.clip_paths.is_empty();
-        let local = self
-            .space_for_bounds(root, root_bounds)
-            .unwrap_or(TransformSpace::IDENTITY);
-        let world = self
+        let grid = self.screen_snap(root);
+        let domain = self
+            .has_visual_transforms()
+            .then_some(ProjectionDomain::Content);
+        let base = self
             .portal_space(root)
-            .map_or(local, |(panel, _)| panel.compose(local));
-        pending.push(Visit::Branch(root, root_bounds, world));
-        let child_branch = |child, origin, space: TransformSpace| {
+            .map_or(TransformSpace::IDENTITY, |(panel, _)| panel);
+        pending.push(Visit::Branch(root, root_bounds, ProjectionSpace::new(base)));
+        let child_branch = |child, origin, space| {
             let bounds = self.local_bounds(child)?.translated(origin);
-            let world = self
-                .space_for_bounds(child, bounds)
-                .map_or(space, |local| space.compose(local));
-            Some(Visit::Branch(child, bounds, world))
+            Some(Visit::Branch(child, bounds, space))
         };
         while let Some(visit) = pending.pop() {
             count_visit();
-            let (id, bounds, world) = match visit {
+            let (id, layout, parent) = match visit {
                 Visit::Branch(id, bounds, world) => (id, bounds, world),
                 Visit::Sibling(parent, end, origin, space) => {
                     let Some(index) = end.checked_sub(1) else {
@@ -398,6 +398,9 @@ impl UiTree {
                     continue;
                 }
             };
+            let sample = self.project_box(id, layout, parent, grid, domain);
+            let bounds = sample.draw_bounds();
+            let world = sample.space.world;
             let eligibility = self.eligibility(id);
             if if INSPECT {
                 !eligibility.is_inspectable()
@@ -430,7 +433,7 @@ impl UiTree {
                 }
                 continue;
             }
-            let origin = [bounds.x, bounds.y];
+            let origin = [layout.x, layout.y];
             if TRACE
                 && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreSelf
                 && layout_point.is_some_and(|[x, y]| bounds.contains(x, y))
@@ -441,20 +444,23 @@ impl UiTree {
                 && (INSPECT || eligibility.is_pointer_hittable())
                 && let Some(layout_point) = layout_point
             {
-                let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
+                let local = [layout_point[0] - bounds.x, layout_point[1] - bounds.y];
                 pending.push(Visit::Target(id, local, bounds, world));
             }
-            if self.child_clip_shape(id, bounds).is_some_and(|shape| {
-                !layout_point.is_some_and(|point| {
-                    shape.resolve(self.space_snap(root, world)).contains(point)
+            if self
+                .child_clip_shape(id, sample.outer)
+                .is_some_and(|shape| {
+                    !layout_point.is_some_and(|point| {
+                        sample.clip(shape).resolve(sample.snap).contains(point)
+                    })
                 })
-            }) {
+            {
                 if TRACE && !self.children(id).is_empty() {
                     skipped(id, RoutingReason::Clip);
                 }
                 continue;
             }
-            let space = self.child_space(id, world);
+            let space = self.scroll_projection(id, sample.space);
             if let Some(child) = scope_path.pop() {
                 pending.extend(child_branch(child, origin, space));
             } else if self.has_non_zero_z(id) {

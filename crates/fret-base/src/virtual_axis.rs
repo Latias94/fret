@@ -24,7 +24,49 @@ struct Run {
 #[derive(Debug, Clone, Copy, Default)]
 struct Extent {
     count: usize,
-    size: f64,
+    size: ExtentSum,
+}
+
+/// Keep the rounding residual when folding runs and branch summaries. Round
+/// only at the public boundary so prefix and lookup see the same coordinates.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExtentSum {
+    high: f64,
+    low: f64,
+}
+
+impl ExtentSum {
+    fn run(count: usize, size: f64) -> Self {
+        let count = count as f64;
+        let high = count * size;
+        Self {
+            high,
+            low: if high.is_finite() {
+                count.mul_add(size, -high)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        let high = self.high + other.high;
+        if !high.is_finite() {
+            return Self { high, low: 0.0 };
+        }
+        let other_part = high - self.high;
+        let error = (self.high - (high - other_part)) + (other.high - other_part);
+        let low = self.low + other.low + error;
+        let rounded = high + low;
+        Self {
+            high: rounded,
+            low: low - (rounded - high),
+        }
+    }
+
+    fn rounded(self) -> f64 {
+        self.high
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +88,7 @@ impl Node {
         match self {
             Self::Run(run) => Extent {
                 count: run.count,
-                size: run.count as f64 * run.size,
+                size: ExtentSum::run(run.count, run.size),
             },
             Self::Branch(branch) => branch.extent,
         }
@@ -184,9 +226,10 @@ impl Node {
         Self::join(Self::join(left, Some(combined)), right)
     }
 
-    fn descend(&self, right: impl Fn(usize, f64) -> bool) -> (Run, usize, f64, f64) {
+    fn descend(&self, right: impl Fn(usize, f64) -> bool) -> (Run, usize, ExtentSum, f64) {
         let mut node = self;
-        let (mut band, mut lower, mut upper) = (0, 0.0, self.extent().size);
+        let (mut band, mut lower, mut upper) =
+            (0, ExtentSum::default(), self.extent().size.rounded());
         loop {
             match node {
                 Self::Run(run) => return (*run, band, lower, upper),
@@ -206,16 +249,41 @@ impl Node {
                     node = last;
                     for child in siblings {
                         let extent = child.extent();
-                        let boundary = (lower + extent.size).min(upper);
+                        let end = lower.add(extent.size);
+                        let boundary = end.rounded().min(upper);
                         let next = band + extent.count;
                         if !right(next, boundary) {
                             node = child;
                             upper = boundary;
                             break;
                         }
-                        (band, lower) = (next, boundary);
+                        (band, lower) = (next, end);
                     }
                 }
+            }
+        }
+    }
+
+    fn resize_single(&mut self, mut band: usize, size: f64) -> bool {
+        match self {
+            Self::Run(run) if run.count == 1 => {
+                run.size = size;
+                true
+            }
+            Self::Run(_) => false,
+            Self::Branch(branch) => {
+                for child in &mut branch.children {
+                    let count = child.extent().count;
+                    if band < count {
+                        if child.resize_single(band, size) {
+                            branch.refresh();
+                            return true;
+                        }
+                        break;
+                    }
+                    band -= count;
+                }
+                false
             }
         }
     }
@@ -228,7 +296,7 @@ impl Branch {
             let extent = child.extent();
             Extent {
                 count: sum.count + extent.count,
-                size: sum.size + extent.size,
+                size: sum.size.add(extent.size),
             }
         });
     }
@@ -276,7 +344,7 @@ impl SegmentTree {
     }
 
     fn from_sizes(sizes: impl IntoIterator<Item = f64>) -> Result<Self, VirtualAxisError> {
-        let mut root = None;
+        let mut level = Vec::new();
         let mut run: Option<Run> = None;
         for size in sizes {
             if !valid_size(size) {
@@ -287,12 +355,27 @@ impl SegmentTree {
             {
                 last.count += 1;
             } else if let Some(last) = run.replace(Run { count: 1, size }) {
-                root = Node::join(root, Some(Node::Run(last)));
+                level.push(Node::Run(last));
             }
         }
-        let tree = Self {
-            root: Node::join(root, run.map(Node::Run)),
-        };
+        if level.is_empty() {
+            return run.map_or(Ok(Self::default()), |run| {
+                Self::uniform(run.count, run.size).ok_or(VirtualAxisError::Overflow)
+            });
+        }
+        level.extend(run.map(Node::Run));
+        while level.len() > 1 {
+            let count = level.len();
+            let parents = count.div_ceil(BRANCH_CAPACITY);
+            let mut children = level.into_iter();
+            level = (0..parents)
+                .map(|index| {
+                    let width = count / parents + usize::from(index < count % parents);
+                    Node::branch(children.by_ref().take(width).collect())
+                })
+                .collect();
+        }
+        let tree = Self { root: level.pop() };
         if tree.total().is_finite() {
             Ok(tree)
         } else {
@@ -312,7 +395,9 @@ impl SegmentTree {
 
     /// Returns the full extent in the caller's units.
     pub fn total(&self) -> f64 {
-        self.root.as_ref().map_or(0.0, |node| node.extent().size)
+        self.root
+            .as_ref()
+            .map_or(0.0, |node| node.extent().size.rounded())
     }
 
     /// Returns the size of a zero-based band, if present.
@@ -327,7 +412,10 @@ impl SegmentTree {
             return self.total();
         };
         let (run, first, lower, upper) = root.descend(|next, _| next <= band);
-        (lower + (band - first) as f64 * run.size).min(upper)
+        lower
+            .add(ExtentSum::run(band - first, run.size))
+            .rounded()
+            .min(upper)
     }
 
     /// Finds the containing band, or `len()` at or beyond the end.
@@ -337,8 +425,13 @@ impl SegmentTree {
             return self.len();
         };
         let (run, first, lower, upper) = root.descend(|_, boundary| boundary <= offset);
-        let boundary = |band: usize| (lower + band as f64 * run.size).min(upper);
-        let estimate = (((offset - lower) / run.size) as usize).min(run.count - 1);
+        let boundary = |band: usize| {
+            lower
+                .add(ExtentSum::run(band, run.size))
+                .rounded()
+                .min(upper)
+        };
+        let estimate = (((offset - lower.rounded()) / run.size) as usize).min(run.count - 1);
         if boundary(estimate) <= offset
             && (estimate + 1 == run.count || boundary(estimate + 1) > offset)
         {
@@ -359,8 +452,16 @@ impl SegmentTree {
 
     /// Replaces one band's size. Invalid requests leave the index intact.
     pub fn resize(&mut self, band: usize, size: f64) -> Option<f64> {
+        if !valid_size(size) {
+            return None;
+        }
         let old = self.size(band)?;
-        if old != size {
+        if old != size
+            && !(self.total().max(size) < f64::MAX / 2.0
+                && band.checked_sub(1).and_then(|left| self.size(left)) != Some(size)
+                && self.size(band + 1) != Some(size)
+                && self.root.as_mut()?.resize_single(band, size))
+        {
             self.replace(band..band + 1, Self::uniform(1, size)?).ok()?;
         }
         Some(size - old)
@@ -385,7 +486,7 @@ impl SegmentTree {
         let root = Node::concat(Node::concat(before, insert.root), after);
         if root
             .as_ref()
-            .is_some_and(|node| !node.extent().size.is_finite())
+            .is_some_and(|node| !node.extent().size.rounded().is_finite())
         {
             return Err(VirtualAxisError::Overflow);
         }

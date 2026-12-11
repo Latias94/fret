@@ -1831,6 +1831,15 @@ impl UiTree {
             })
     }
 
+    pub(super) fn transfer_tooltip_seat(&mut self, root: NodeId, seat: crate::SeatStamp) {
+        if let Some(entry) = self.layers.open_layer_mut(root)
+            && entry.layer.kind == LayerKind::Tooltip
+        {
+            entry.seat = Some(seat);
+            self.scope_tree.set_presentation_seat(root, Some(seat.seat));
+        }
+    }
+
     pub(crate) fn retire_seat_layers(&mut self, seat: SeatId) {
         self.layers
             .dismiss_attempts

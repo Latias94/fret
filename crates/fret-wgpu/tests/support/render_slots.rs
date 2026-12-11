@@ -1,9 +1,10 @@
 use fret_core::{
     NodeKind, NodeStyle, UiTree,
+    behaviors::{Curve, MotionProperty, TransitionSpec},
     paint::{PaintCache, extract_draw_list},
     text::TextLayoutCache,
 };
-use fret_render::{DrawList, Isolation, Rect};
+use fret_render::{DrawCmd, DrawList, Isolation, Rect, SnapMode};
 use fret_wgpu::{RenderError, RenderSlotCall, UiRenderPass, WgpuUiRenderer};
 use wgpu::util::DeviceExt;
 
@@ -11,6 +12,69 @@ use super::{
     BLUE, GREEN, RED, SIDE, SURFACE, TARGET, at, headless_gpu, pipeline, projection, quad,
     read_pixels, record_pixels, spawn_bounded_child,
 };
+
+#[test]
+fn glide_keeps_the_only_inline_slot_of_a_translucent_container_in_the_root_pass() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.opacity = 0.5),
+    );
+    let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
+    tree.node_mut(root).unwrap().set_bounds(bounds).unwrap();
+    spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::RenderSlot { id: 8 },
+        bounds,
+        NodeStyle::default(),
+    );
+    assert!(tree.set_screen_pixel_grid(root, 1.0, [0.0; 2]));
+    tree.set_transitions(
+        root,
+        &[(
+            MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(root)
+            .unwrap()
+            .apply_property("translate-x", &1.0_f64.into())
+    );
+    assert!(tree.tick_animations(0.5));
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
+    assert!(list.commands().iter().any(|cmd| matches!(*cmd, DrawCmd::PushTransform(id) if list.transform_snap(id) == Some(SnapMode::Preserve))));
+    assert!(
+        list.commands()
+            .iter()
+            .any(|cmd| matches!(*cmd, DrawCmd::RenderSlot { id: 8, .. }))
+    );
+    assert!(
+        !list
+            .commands()
+            .iter()
+            .any(|cmd| matches!(*cmd, DrawCmd::PushLayer { .. }))
+    );
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .unwrap();
+    assert_eq!(stats.layer_pass_count, 0);
+}
 
 #[test]
 fn render_slots_interleave_scene_draws_and_restore_ui_and_caller_state() {

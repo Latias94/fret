@@ -546,10 +546,14 @@ impl UiTree {
             let view = text.editor_view(self, root, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
-            let world = self.node_to_surface(node)?;
+            let world = self.content_to_surface(node)?;
             let candidate = edit.range_bounds(&view.geometry, marked.clone().unwrap_or(caret..caret))
                 .translated(view.origin);
-            let content_clip = self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content));
+            let content_clip = if self.text_projection(node).is_some_and(|sample| sample.glide.is_some()) {
+                view.content
+            } else {
+                self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content))
+            };
             let area = clip_cursor_area(world.bounds(candidate)?, world.bounds(content_clip)?);
             let mut cursor_area = self.clip_in_surface(node).map_or_else(
                 || Rect::new(area.x, area.y, 0.0, 0.0),
@@ -638,7 +642,7 @@ impl UiTree {
             let bytes = edit.utf16_byte_range(range)?;
             let view = text.editor_view(self, self.interaction_root(id), id)?;
             let area = edit.range_bounds(&view.geometry, bytes).translated(view.origin);
-            self.node_to_surface(id)?.bounds(area)
+            self.content_to_surface(id)?.bounds(area)
         };
     }
 

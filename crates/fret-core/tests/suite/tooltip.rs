@@ -131,6 +131,48 @@ fn escape_only_dismisses_the_presenting_seats_tooltip_in_a_shared_mount() {
 }
 
 #[test]
+fn same_anchor_focus_adopts_the_open_tooltip_from_another_seat() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions, SeatId};
+    use std::sync::Arc;
+
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(root, Arc::downgrade(&lifetime), 1, 1)
+        .unwrap();
+    let (anchor, content) = tooltip(&mut tree, root, 24.0);
+    let seat = SeatId(2);
+    let keyboard = InputDeviceId(2);
+    tree.set_pointer_device_seat(keyboard, seat);
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, anchor));
+    assert_eq!(hover(&mut tree, root, [30.0, 20.0]).target, Some(anchor));
+    assert!(tree.tick_tooltips(root, 1.0));
+    let opening = tree.opening_id(content).unwrap();
+    let dispatch = |tree: &mut UiTree, code| {
+        tree.dispatch_with_pointer_options(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(code, Modifiers::default()),
+                repeat: false,
+            },
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(keyboard),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(dispatch(&mut tree, KeyCode::Tab).consumed);
+    assert_eq!(tree.focused_for_seat(seat), Some(anchor));
+    assert_eq!(tree.opening_id(content), Some(opening));
+    assert_eq!(tree.presentation_seat(content), Some(tree.seat_stamp(seat)));
+    assert!(!key(&mut tree, root, KeyCode::Escape, false).consumed);
+    assert_eq!(tree.opening_id(content), Some(opening));
+    assert!(dispatch(&mut tree, KeyCode::Escape).consumed);
+    assert_eq!(tree.opening_id(content), None);
+}
+
+#[test]
 fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
     let mut tree = UiTree::new();
     let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);

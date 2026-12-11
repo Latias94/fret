@@ -66,6 +66,11 @@ impl<'a> UiSurfaceRuntime<'a> {
             return;
         }
         if let Some(clock) = self.clock {
+            if let Some(input) = self.metrics {
+                input.with_clock(clock).catch_up_motion(self.frame.tree);
+            } else {
+                self.frame.tree.catch_up_frame_step(clock);
+            }
             self.controls
                 .advance_for_frame(self.frame.tree, self.frame.store, clock);
         } else if self
@@ -409,6 +414,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         if let Some(clock) = self.clock.or(input.clock()) {
             self.clock = Some(clock);
             input = input.with_clock(clock);
+            self.metrics = self.metrics.or(Some(input));
             self.advance(Duration::ZERO);
         }
         self.refresh_input_state();

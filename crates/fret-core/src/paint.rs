@@ -5,14 +5,14 @@ use std::{cmp::Reverse, ops::Range};
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
     Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners, DamageRegion,
-    DrawCmd, DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
+    DrawCmd, DrawList, Icon, Isolation, QuadDecoration, QuadPaint, Rect, SnapMode, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
-use crate::spatial::TransformSpace;
+use crate::spatial::{ProjectedBox, ProjectionDomain, ProjectionSpace, TransformSpace, snap_world};
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
@@ -234,14 +234,15 @@ struct PreviewCache {
 struct ActivePreview {
     order: usize,
     anchor: NodeId,
-    world: TransformSpace,
+    space: ProjectionSpace,
+    includes_root: bool,
 }
 
 impl PreviewCache {
     fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>) {
         self.active.clear();
         let mut used = 0;
-        for (subtree, anchor, world) in tree.drag_subtree_previews(root) {
+        for (subtree, anchor, space, includes_root) in tree.drag_subtree_previews(root) {
             let key = (tree.id(), subtree);
             let index = self.orders[..used]
                 .iter()
@@ -267,7 +268,8 @@ impl PreviewCache {
                 self.active.push(ActivePreview {
                     order: index,
                     anchor,
-                    world,
+                    space,
+                    includes_root,
                 });
             }
         }
@@ -287,24 +289,10 @@ struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
     focus_clip_count: usize,
-    world: TransformSpace,
-    motion_worlds: Option<[TransformSpace; 2]>,
+    space: ProjectionSpace,
     subpixel: bool,
     layout_origin: Option<[f32; 2]>,
     scroll_group: bool,
-}
-
-#[derive(Clone, Copy)]
-struct PaintGlide {
-    current: PixelSnap,
-    start: (PixelSnap, Rect),
-    rest: (PixelSnap, Rect),
-}
-
-impl PaintGlide {
-    fn bounds(self, bounds: Rect) -> Rect {
-        self.current.glide_rect(bounds, self.start, self.rest)
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -661,7 +649,13 @@ fn extract_impl<const PUBLIC: bool>(
     focus_clips.clear();
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
-    let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
+    let grid = tree.screen_snap(root);
+    if mapping.is_none()
+        && let Some((_, origin)) = grid
+    {
+        out.set_pixel_origin(origin);
+    }
+    let plain_snap = grid.and_then(|grid| snap_world(grid, Affine2d::IDENTITY));
     let styles = &tree.styles;
     let track_focus_clips = !styles.decorations.is_empty() && tree.focused_seats().next().is_some();
     let mapped_clip = mapping.and_then(|map| {
@@ -701,14 +695,14 @@ fn extract_impl<const PUBLIC: bool>(
         opacity: 1.0,
         clip: mapped_clip,
         focus_clip_count: focus_clips.len(),
-        world: TransformSpace::IDENTITY,
-        motion_worlds: None,
+        space: ProjectionSpace::new(TransformSpace::IDENTITY),
         subpixel: false,
         layout_origin: None,
         scroll_group: false,
     };
     let mut index = 0;
     let mut preview = None;
+    let mut preview_includes_root = false;
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
@@ -744,17 +738,18 @@ fn extract_impl<const PUBLIC: bool>(
         let Some(&node) = order.get(index) else {
             if let Some(next) = remaining_previews.next() {
                 let nodes = previews.orders[next.order].1.nodes.as_slice();
-                out.push_transform(next.world.matrix());
+                out.push_transform(next.space.world.matrix());
                 scopes.push(PaintScope {
                     end: nodes.len(),
                     pops: [true, false, false, false, false, false],
                     parent: ctx,
                     overlay: None,
                 });
-                ctx.world = next.world;
+                ctx.space = next.space;
                 order = nodes;
                 index = 0;
                 preview = nodes.first().map(|node| (node.id, next.anchor));
+                preview_includes_root = next.includes_root;
                 footprints.clear();
                 hooks = ExtractionHooks::default();
                 continue;
@@ -840,8 +835,7 @@ fn extract_impl<const PUBLIC: bool>(
                 });
                 ctx.focus_clip_count = focus_clips.len();
             }
-            ctx.world = world;
-            ctx.motion_worlds = None;
+            ctx.space = ProjectionSpace::new(world);
             ctx.subpixel = false;
             ctx.clip = Some(ctx.clip.map_or(viewport, |clip| {
                 clip.intersection(viewport).unwrap_or_default()
@@ -873,7 +867,7 @@ fn extract_impl<const PUBLIC: bool>(
             [false; 2]
         };
         if plain_geometry
-            && ctx.world == TransformSpace::IDENTITY
+            && ctx.space.world == TransformSpace::IDENTITY
             && !clips
             && path.is_none()
             && ctx.clip.is_none()
@@ -920,7 +914,7 @@ fn extract_impl<const PUBLIC: bool>(
                         text_cache.paint(
                             tree,
                             root,
-                            (id, bounds),
+                            (id, bounds, None),
                             (content, scale_factor, root_font_size, plain_snap),
                             opacity,
                             out,
@@ -934,7 +928,7 @@ fn extract_impl<const PUBLIC: bool>(
                         id,
                         (&style, bounds, bounds, opacity, true, text_allowed),
                         (&mut *text_cache, scale_factor, root_font_size),
-                        || plain_snap,
+                        None,
                         out,
                     );
                 }
@@ -945,38 +939,23 @@ fn extract_impl<const PUBLIC: bool>(
             }
             continue;
         }
-        let apply_local = has_transforms && Some(id) != preview.map(|(subtree, _)| subtree);
-        let (box_bounds, local) = if apply_local {
-            tree.paint_projection(id, bounds)
-        } else {
-            (bounds, None)
-        };
-        let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
-        let endpoints = apply_local
-            .then(|| tree.paint_motion_endpoints(id, bounds))
-            .flatten();
-        let motion = (endpoints.is_some() || ctx.motion_worlds.is_some()).then(|| {
-            let parents = ctx.motion_worlds.unwrap_or([ctx.world; 2]);
-            let endpoints = endpoints.unwrap_or([(box_bounds, local); 2]);
-            std::array::from_fn::<_, 2, _>(|i| {
-                let (bounds, local) = endpoints[i];
-                (
-                    bounds,
-                    local.map_or(parents[i], |local| parents[i].compose(local)),
-                )
-            })
-        });
-        let glide = motion.and_then(|[(start, from), (rest, to)]| {
-            let snap = |world| tree.paint_snap(root, scale_factor, world);
-            Some(PaintGlide {
-                current: snap(world)?,
-                start: (snap(from)?, start),
-                rest: (snap(to)?, rest),
-            })
-        });
-        let draw_bounds = glide.map_or(box_bounds, |glide| glide.bounds(box_bounds));
-        let enters_subpixel = glide.is_some() && !ctx.subpixel;
+        let transforms = has_transforms
+            && !(preview_includes_root && preview.is_some_and(|(root, _)| root == id));
+        let mut sample = tree.project_box(
+            id,
+            bounds,
+            ctx.space,
+            grid,
+            transforms.then_some(ProjectionDomain::Paint),
+        );
+        let local = sample.local;
+        let world = sample.space.world;
+        let draw_bounds = sample.draw_bounds();
+        let enters_subpixel = sample.glide.is_some() && !ctx.subpixel;
         let subpixel = ctx.subpixel || enters_subpixel;
+        if subpixel {
+            sample.snap = None;
+        }
         let mut polygon = path.and_then(|path| path.resolve(draw_bounds));
         let invalid_path = path.is_some() && polygon.is_none();
         if invalid_path && flags.blend_mode != BlendMode::DstIn {
@@ -984,13 +963,9 @@ fn extract_impl<const PUBLIC: bool>(
             continue;
         }
         let mut style = PaintStyle::new(tree, id);
-        let mut child_clip = clips.then(|| {
-            let shape = tree.padding_clip(id, box_bounds, clip_axes);
-            glide.map_or(shape, |glide| {
-                shape.with_snapped_bounds(draw_bounds, glide.current)
-            })
-        });
-        if let Some(glide) = glide {
+        let mut child_clip =
+            clips.then(|| sample.clip(tree.padding_clip(id, sample.outer, clip_axes)));
+        if let Some(glide) = sample.glide {
             style.border = glide.current.border(style.border);
         }
         if !focus_clips.is_empty()
@@ -999,13 +974,8 @@ fn extract_impl<const PUBLIC: bool>(
                 .pseudo_state(id)
                 .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE_WITHIN)
         {
-            style.ring_offset = focus_ring::inset_offset(
-                decoration,
-                draw_bounds,
-                world,
-                (!subpixel).then(|| tree.space_snap(root, world)).flatten(),
-                focus_clips,
-            );
+            style.ring_offset =
+                focus_ring::inset_offset(decoration, draw_bounds, world, sample.snap, focus_clips);
         }
         let translation = match world.affine().map(Affine2d::to_cols_array) {
             Some([1.0, 0.0, 0.0, 1.0, x, y]) => Some([x, y]),
@@ -1015,13 +985,7 @@ fn extract_impl<const PUBLIC: bool>(
         let mut descendant_clip = active_clip;
         let child_contour = child_clip
             .filter(|_| translation.is_some() || track_focus_clips)
-            .map(|shape| {
-                shape.resolve(if subpixel {
-                    None
-                } else {
-                    tree.space_snap(root, world)
-                })
-            });
+            .map(|shape| shape.resolve(sample.snap));
         if let Some(contour) = child_contour.filter(|_| translation.is_some()) {
             descendant_clip = world.contour_bounds(contour).and_then(|scissor| {
                 active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
@@ -1037,7 +1001,7 @@ fn extract_impl<const PUBLIC: bool>(
             .filter(|v| *v != [0.0; 2])
             .map(|v| TransformSpace::Affine(Affine2d::translation(v.map(|v| -v))));
         let offset = translation.unwrap_or_default();
-        let mut child_world = scroll.map_or(world, |scroll| world.compose(scroll));
+        let mut child_space = scroll.map_or(sample.space, |scroll| sample.space.compose(scroll));
         let paints_overlay =
             overlay_bounds(hooks.overlay.as_deref(), id, draw_bounds).is_some_and(|rect| {
                 active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
@@ -1055,14 +1019,13 @@ fn extract_impl<const PUBLIC: bool>(
             || color_matrix.is_some()
             || opacity < 1.0
                 && (paints_overlay
-                    || subpixel && branch
                     || footprints.overlap(
                         tree,
                         order,
-                        (id, draw_bounds),
+                        (id, bounds, sample),
                         index..end,
-                        (has_transforms, hooks.overlay.as_deref()),
-                        [(active_clip, world), (descendant_clip, child_world)],
+                        (has_transforms, grid, hooks.overlay.as_deref()),
+                        (active_clip, descendant_clip, child_space),
                     ));
 
         if let Some(state) = scroll_paint.as_deref_mut()
@@ -1110,7 +1073,9 @@ fn extract_impl<const PUBLIC: bool>(
             ]);
             let anchor_transform = Affine2d::translation(anchor.map(|value| -value));
             scroll = Some(TransformSpace::Affine(anchor_transform));
-            child_world = world.compose(TransformSpace::Affine(anchor_transform));
+            child_space = sample
+                .space
+                .compose(TransformSpace::Affine(anchor_transform));
             descendant_clip = Some(real_clip.outset(insets, 0.0));
             if !shift.into_iter().chain(anchor).all(f32::is_finite) || !pad.is_finite() {
                 state.unsupported = true;
@@ -1123,17 +1088,14 @@ fn extract_impl<const PUBLIC: bool>(
             });
         }
 
-        let draw_space = if enters_subpixel {
-            Some(
-                local
-                    .unwrap_or(TransformSpace::IDENTITY)
-                    .compose(TransformSpace::Affine(PixelSnap::subpixel_transform())),
-            )
-        } else {
-            local
-        };
+        let draw_space = local.or_else(|| enters_subpixel.then_some(TransformSpace::IDENTITY));
         if let Some(local) = draw_space {
-            out.push_transform(local.matrix());
+            let snap = if enters_subpixel {
+                SnapMode::Preserve
+            } else {
+                SnapMode::Pixel
+            };
+            out.push_transform_with_snap(local.matrix(), snap);
         }
         let outer_path = polygon.is_some() && flags.blend_mode != BlendMode::DstIn;
         let inner_path = polygon.is_some() && flags.blend_mode == BlendMode::DstIn;
@@ -1183,8 +1145,8 @@ fn extract_impl<const PUBLIC: bool>(
                 };
                 visible(draw_bounds)
                     || !subpixel
-                        && tree
-                            .clip_snap(root, Affine2d::translation(offset))
+                        && sample
+                            .snap
                             .is_some_and(|snap| visible(snap.rect(draw_bounds)))
             });
         let hidden_text = text_allowed && !visible && drawable && tree.text_content(id).is_some();
@@ -1203,11 +1165,6 @@ fn extract_impl<const PUBLIC: bool>(
         } else {
             false
         };
-        let text_snap = || {
-            glide
-                .map(|glide| glide.rest.0)
-                .or_else(|| tree.space_snap(root, world))
-        };
         if visible
             || visible_stroke
             || hidden_text
@@ -1217,7 +1174,7 @@ fn extract_impl<const PUBLIC: bool>(
                         (id, bounds),
                         offset,
                         clip,
-                        (scale_factor, root_font_size, text_snap()),
+                        (scale_factor, root_font_size, sample.snap),
                     )
                 })
         {
@@ -1228,7 +1185,7 @@ fn extract_impl<const PUBLIC: bool>(
                 id,
                 (&style, draw_bounds, bounds, opacity, visible, text_allowed),
                 text,
-                text_snap,
+                Some(sample),
                 out,
             );
         }
@@ -1282,10 +1239,7 @@ fn extract_impl<const PUBLIC: bool>(
                 opacity,
                 clip: descendant_clip,
                 focus_clip_count: focus_clips.len(),
-                world: child_world,
-                motion_worlds: motion.map(|endpoints| {
-                    endpoints.map(|(_, world)| scroll.map_or(world, |scroll| world.compose(scroll)))
-                }),
+                space: child_space,
                 subpixel,
                 layout_origin,
                 scroll_group: ctx.scroll_group || group.is_some(),
@@ -1740,7 +1694,7 @@ fn paint_node(
         bool,
     ),
     (text_cache, scale, root_font_size): (&mut TextLayoutCache, f32, f32),
-    text_snap: impl FnOnce() -> Option<PixelSnap>,
+    sample: Option<ProjectedBox>,
     out: &mut DrawList,
 ) {
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
@@ -1780,8 +1734,16 @@ fn paint_node(
         text_cache.paint(
             tree,
             root,
-            (id, text_bounds),
-            (content, scale, root_font_size, text_snap()),
+            (id, text_bounds, sample),
+            (
+                content,
+                scale,
+                root_font_size,
+                sample.map_or_else(
+                    || tree.clip_snap(root, Affine2d::IDENTITY),
+                    |sample| sample.snap,
+                ),
+            ),
             opacity,
             out,
         );
@@ -1797,13 +1759,52 @@ fn paint_node(
                 && content.width > 0.0
                 && content.height > 0.0
             {
-                let reflection = icon_reflection(tree, id, content);
-                if let Some(reflection) = reflection {
-                    out.push_transform(reflection.matrix());
-                }
-                out.push_icon(icon, content, color);
-                if reflection.is_some() {
-                    out.push(PopTransform);
+                let moving = sample.and_then(|sample| {
+                    sample.glide.map(|glide| {
+                        let fitted = |bounds| {
+                            let content = tree.content_in_box(id, bounds);
+                            let fit = icon.fit_rect(content);
+                            let reflection = icon_reflection(tree, id, content);
+                            (fit, reflection)
+                        };
+                        let reflect = |(fit, reflection): (Rect, Option<Affine2d>)| {
+                            reflection.map_or(fit, |reflection| reflection.bounds(fit))
+                        };
+                        let local = fitted(sample.outer);
+                        let edges = glide.rect(
+                            reflect(local),
+                            sample.endpoints.map(|bounds| reflect(fitted(bounds))),
+                        );
+                        (local, edges)
+                    })
+                });
+                if let Some(((local, reflection), edges)) = moving {
+                    if edges.width > 0.0
+                        && edges.height > 0.0
+                        && local.width > 0.0
+                        && local.height > 0.0
+                    {
+                        let fit = reflection.map_or(local, |reflection| reflection.bounds(local));
+                        let [sx, sy] = [edges.width / local.width, edges.height / local.height];
+                        let map = Affine2d::from_cols(
+                            [sx, 0.0],
+                            [0.0, sy],
+                            [edges.x - fit.x * sx, edges.y - fit.y * sy],
+                        );
+                        let map = reflection.map_or(map, |reflection| map.compose(reflection));
+                        out.push_transform(map.matrix());
+                        out.push_icon(icon, local, color);
+                        out.push(PopTransform);
+                    }
+                } else {
+                    let reflection = icon_reflection(tree, id, content);
+                    if let Some(reflection) = reflection {
+                        out.push_transform(reflection.matrix());
+                    }
+                    out.push_icon(icon, content, color);
+                    if reflection.is_some() {
+                        out.push(PopTransform);
+                    }
                 }
             }
         }

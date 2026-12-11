@@ -7,7 +7,7 @@ use std::{
 
 use fret_render::{
     Affine2d, BlendMode, ClipContour, ClipShape, DamageRegion, DrawCmd, DrawList, FontResolver,
-    FontScope, GlyphRunSource, PixelSnap, Rect,
+    FontScope, GlyphRunSource, PixelSnap, Rect, SnapMode,
 };
 use rustc_hash::FxHashMap;
 
@@ -337,15 +337,17 @@ impl Footprint {
 struct Transform {
     world: TransformSpace,
     fingerprint: u64,
+    snap: SnapMode,
 }
 
 impl Transform {
     const ROOT: Self = Self {
         world: TransformSpace::IDENTITY,
         fingerprint: 0,
+        snap: SnapMode::Pixel,
     };
 
-    fn push(self, matrix: [[f32; 4]; 4], fingerprint: u64) -> Self {
+    fn push(self, matrix: [[f32; 4]; 4], fingerprint: u64, snap: SnapMode) -> Self {
         let [x, y, z, t] = matrix;
         let local = if [x[2], x[3], y[2], y[3], t[2], t[3]] == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
             && z == [0.0, 0.0, 1.0, 0.0]
@@ -361,6 +363,7 @@ impl Transform {
         Self {
             world: self.world.compose(local),
             fingerprint,
+            snap: self.snap.inherit(snap),
         }
     }
 
@@ -463,9 +466,11 @@ impl CommandScan {
                 hash.finish()
             };
             match *command {
-                DrawCmd::PushTransform(id) => self
-                    .transforms
-                    .push(transform.push(*frame.list.transform(id)?, fingerprint())),
+                DrawCmd::PushTransform(id) => self.transforms.push(transform.push(
+                    *frame.list.transform(id)?,
+                    fingerprint(),
+                    frame.list.transform_snap(id)?,
+                )),
                 DrawCmd::PopTransform => {
                     self.transforms.pop()?;
                 }
@@ -551,6 +556,11 @@ impl CommandScan {
                     }
                     paint.bounds = paint.bounds.union(bounds);
                     context.hash(&mut paint.hash);
+                    frame
+                        .list
+                        .pixel_origin()
+                        .map(f32::to_bits)
+                        .hash(&mut paint.hash);
                     frame.list.hash_command(command, &mut paint.hash);
                     let mut extent = bounds;
                     let is_blur = if let DrawCmd::BackdropBlur { radius, .. } = *command {
@@ -631,12 +641,23 @@ impl Commands<'_> {
             }
         };
         let unsnapped = projected(contour);
-        Some(match (shape, PixelSnap::new(self.scale, world)) {
+        Some(match (shape, self.snap(transform)) {
             (ClipShape::Box(clip), Some(snap)) => {
                 unsnapped.union(projected(clip.resolve(Some(snap))))
             }
             _ => unsnapped,
         })
+    }
+
+    fn snap(&self, transform: Transform) -> Option<PixelSnap> {
+        if transform.snap != SnapMode::Pixel {
+            return None;
+        }
+        PixelSnap::with_origin(
+            self.scale,
+            transform.world.affine()?,
+            self.list.pixel_origin(),
+        )
     }
 
     fn paint_bounds(
@@ -647,10 +668,7 @@ impl Commands<'_> {
         fonts: &mut FontBounds,
     ) -> Footprint {
         let pixel = self.pixel();
-        let snap = transform
-            .world
-            .affine()
-            .and_then(|world| PixelSnap::new(self.scale, world));
+        let snap = self.snap(transform);
         let projected = |rect: Rect, padding: f32| {
             let bound = |rect: Rect| transform.project(rect.outset(Default::default(), padding));
             let raw = bound(rect);

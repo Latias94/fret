@@ -802,6 +802,50 @@ fn revealing_an_unrealized_tree_row_preserves_a_horizontal_scrollbar_lease() {
 }
 
 #[test]
+fn tree_row_pool_preserves_subpixel_wheel_motion_past_thirty_two_million_pixels() {
+    use fret_core::input::PointerPhase;
+
+    let mut scene = Scene::new(
+        80.0,
+        6,
+        None,
+        (0..10).map(|index| TreeRow::new_typed(format!("row{index}"), "Row")),
+    );
+    // One tall band gives the same distant scene as a million ordinary rows.
+    let start = 32_125_000.0;
+    assert!(
+        scene
+            .runtime
+            .set_tree_row_height(
+                &mut scene.tree,
+                &mut scene.store,
+                scene.id,
+                "row0",
+                Some(start),
+            )
+            .unwrap()
+    );
+    scene.layout();
+    assert!(scene.tree.set_scroll_offset(scene.viewport, [0.0, start]));
+    scene.refresh();
+    scene.layout();
+    let row = scene.view().row_node("row1").unwrap();
+    let before = scene.tree.visual_bounds(row).unwrap();
+    assert_eq!(before.y, 0.0);
+    assert!(scene.dispatch(
+        PointerPhase::Wheel([0.0, 0.0625], Modifiers::default()).at(PointerId::Mouse, [20.0, 8.0])
+    ));
+    scene.refresh();
+    scene.layout();
+    assert_eq!(scene.view().row_node("row1"), Some(row));
+    assert_eq!(
+        scene.tree.scroll_offset_f64(scene.viewport)[1],
+        f64::from(start) + 0.0625
+    );
+    assert_eq!(scene.tree.visual_bounds(row).unwrap().y, before.y - 0.0625);
+}
+
+#[test]
 fn string_row_key_projection_keeps_typed_item_identity() {
     let numeric = RowKey::Int(1);
     let text = RowKey::from("1");

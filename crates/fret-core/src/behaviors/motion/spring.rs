@@ -159,6 +159,9 @@ impl Oscillator {
     // Find the first time both monotone envelopes stay within tolerance. A crossing
     // of the target by an underdamped spring is insufficient to retire it.
     pub(super) fn end_time(self, from: f32, to: f32, velocity: f32, eps: Epsilon) -> f64 {
+        if ![from, to, velocity].into_iter().all(f32::is_finite) {
+            return f64::INFINITY;
+        }
         let x = f64::from(from) - f64::from(to);
         let v = f64::from(velocity) / self.frequency;
         let speed = eps.velocity / self.frequency;
@@ -193,25 +196,41 @@ fn settle_time(within: impl Fn(f64) -> bool) -> f64 {
     if within(0.0) {
         return 0.0;
     }
-    let (mut lower, mut upper) = (0.0, 1.0);
-    while !within(upper) {
+    let (mut lower, mut upper) = (0.0_f64, 1.0_f64);
+    // Even the slow root for f32::MAX damping fits in this range. If no
+    // envelope can be proved, callers must not use this as a settled time.
+    for _ in 0..144 {
+        if within(upper) {
+            for _ in 0..24 {
+                let middle = lower.midpoint(upper);
+                if within(middle) {
+                    upper = middle;
+                } else {
+                    lower = middle;
+                }
+            }
+            return upper;
+        }
         lower = upper;
         upper *= 2.0;
     }
-    for _ in 0..24 {
-        let middle = lower.midpoint(upper);
-        if within(middle) {
-            upper = middle;
-        } else {
-            lower = middle;
-        }
-    }
-    upper
+    f64::INFINITY
 }
 
 #[cfg(test)]
 mod tests {
     use crate::ValueSmoother;
+
+    #[test]
+    fn an_unprovable_envelope_has_a_bounded_search() {
+        let probes = std::cell::Cell::new(0);
+        let time = super::settle_time(|_| {
+            probes.set(probes.get() + 1);
+            false
+        });
+        assert_eq!(time, f64::INFINITY);
+        assert_eq!(probes.get(), 145);
+    }
 
     #[test]
     fn smoother_retargets_without_discarding_momentum() {
