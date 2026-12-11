@@ -256,11 +256,8 @@ fn parse_angle(text: &str) -> Option<f32> {
     finite(text.strip_suffix("rad").unwrap_or(text))
 }
 
-fn filter(value: &UiValue) -> Option<Option<ColorMatrix>> {
-    if *value == Null {
-        return Some(None);
-    }
-    let mut source = value.as_str()?.trim();
+pub(crate) fn parse_color_matrix(source: &str) -> Option<Option<ColorMatrix>> {
+    let mut source = source.trim();
     if source == "none" {
         return Some(None);
     }
@@ -303,4 +300,11 @@ fn filter(value: &UiValue) -> Option<Option<ColorMatrix>> {
         .flatten()
         .all(|value| value.is_finite())
         .then_some((matrix != ColorMatrix::IDENTITY).then_some(matrix))
+}
+
+fn filter(value: &UiValue) -> Option<Option<ColorMatrix>> {
+    if *value == Null {
+        return Some(None);
+    }
+    parse_color_matrix(value.as_str()?)
 }

@@ -168,7 +168,7 @@ fn common_property(name: &str) -> bool {
         | "border_start_color" | "border_end_color" | "border_left_color" | "border_right_color"
         | "border_top_color" | "border_bottom_color"
         | "radius" | "radius_top_start" | "radius_top_end" | "radius_bottom_start" | "radius_bottom_end"
-        | "backdrop_blur" | "box_shadow" | "clip_path" | "blend_mode" | "isolation"
+        | "backdrop_blur" | "backdrop_saturation" | "box_shadow" | "clip_path" | "blend_mode" | "isolation" | "color_matrix" | "filter"
         | "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" | "origin_x" | "origin_y" | "mirror_rtl"
         // Inherited typography and text leaf styling.
         | "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
@@ -330,8 +330,8 @@ impl Controller {
             (Tabs, "selection_fallback") => Keyword(&["adjacent", "recent"]),
             (Tabs, "keep_lifecycle") => Keyword(&["keep", "release", "destroy"]),
             (Tabs, "indicator_space") => Keyword(&["layout", "transformed"]),
-            (Button | RadialMenu, "cue_asset") => Exact(TY_ASSET_CUE_ID),
-            (Button | RadialMenu, "cue_haptic") => Keyword(&[
+            (Button | HoldButton | RadialMenu, "cue_asset") => Exact(TY_ASSET_CUE_ID),
+            (Button | HoldButton | RadialMenu, "cue_haptic") => Keyword(&[
                 "none",
                 "light",
                 "medium",
