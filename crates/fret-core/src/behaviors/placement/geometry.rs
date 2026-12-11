@@ -216,6 +216,8 @@ impl FloatingEngine {
         input.local_to_collision = input
             .local_to_collision
             .filter(|&transform| transform != Homography2d::IDENTITY);
+        let computed_center =
+            matches!(input.target, PlacementTarget::ViewportCenter) && input.reference.is_none();
         let raw = reference_rect(&input);
         input.reference = raw;
         let view = inset(rect_axes(input.viewport), pipeline.margin);
@@ -250,7 +252,8 @@ impl FloatingEngine {
         let flip_reference = visible
             .or(raw)
             .map(|reference| translate(reference, offset));
-        let reference = if pipeline.stages.contains(Stage::UNCLIPPED_ATTACHMENT) {
+        let unclipped = pipeline.stages.contains(Stage::UNCLIPPED_ATTACHMENT);
+        let reference = if unclipped {
             raw.map(|reference| translate(reference, offset))
         } else {
             flip_reference
@@ -279,8 +282,17 @@ impl FloatingEngine {
         {
             attachment = flip(attachment, input.rtl, reference, sample, view, pipeline);
         }
+        let computed_center = computed_center
+            && (unclipped || input.visible_reference.is_none() || visible.is_none());
         let available_size = reference.map_or([0.0; 2], |reference| {
-            available_space(reference, view, attachment, &input, pipeline)
+            available_space(
+                reference,
+                view,
+                attachment,
+                &input,
+                pipeline,
+                computed_center,
+            )
         });
         let (constraints, fit_status) = measurement(
             &input,
@@ -379,7 +391,7 @@ impl FitPlan {
         let attachment = if is_viewport_target(input.target) {
             Attachment {
                 origin: viewport_position(input, reference, size, pipeline),
-                edge: None,
+                contacts: [None; 2],
             }
         } else {
             position(placement, input.rtl, reference, size, pipeline)
@@ -626,20 +638,25 @@ fn cross_offset(side: PlacementSide, rtl: bool, pipeline: &PlacementPipeline) ->
 #[derive(Clone, Copy)]
 struct Attachment {
     origin: [f32; 2],
-    edge: Option<(PlacementSide, f64)>,
+    contacts: [Option<AxisContact>; 2],
 }
 
 impl Attachment {
     fn moved_to(self, origin: [f32; 2]) -> Self {
-        let edge = self.edge.map(|(side, contact)| {
-            let axis = side.axis();
-            (
-                side,
-                contact + (f64::from(origin[axis]) - f64::from(self.origin[axis])),
-            )
-        });
-        Self { origin, edge }
+        let mut contacts = self.contacts;
+        for (axis, contact) in contacts.iter_mut().enumerate() {
+            if let Some(contact) = contact {
+                contact.coordinate += f64::from(origin[axis]) - f64::from(self.origin[axis]);
+            }
+        }
+        Self { origin, contacts }
     }
+}
+
+#[derive(Clone, Copy)]
+struct AxisContact {
+    align: PlacementAlign,
+    coordinate: f64,
 }
 
 fn position(
@@ -656,10 +673,16 @@ fn position(
     let [start, span] = axes[main];
     let mut position = [0.0; 2];
     let offset = f64::from(pipeline.offset[0]);
-    let contact = if side.before() {
-        f64::from(start) - offset
+    let main_contact = if side.before() {
+        AxisContact {
+            align: PlacementAlign::End,
+            coordinate: f64::from(start) - offset,
+        }
     } else {
-        f64::from(start) + f64::from(span) + offset
+        AxisContact {
+            align: PlacementAlign::Start,
+            coordinate: f64::from(start) + f64::from(span) + offset,
+        }
     };
     position[main] = if side.before() {
         start - size[main] - pipeline.offset[0]
@@ -667,11 +690,33 @@ fn position(
         start + span + pipeline.offset[0]
     };
     let [start, span] = axes[cross];
-    position[cross] =
-        start + (span - size[cross]) * align.fraction() + cross_offset(side, rtl, pipeline);
+    let offset = cross_offset(side, rtl, pipeline);
+    position[cross] = start + (span - size[cross]) * align.fraction() + offset;
+    let mut contacts = [None; 2];
+    contacts[main] = Some(main_contact);
+    // The declarative AnchorPlacementSpec adapter retains its local-origin cross alignment.
+    if !pipeline.stages.contains(Stage::UNCLIPPED_ATTACHMENT) {
+        contacts[cross] = Some(AxisContact {
+            align,
+            coordinate: f64::from(start)
+                + f64::from(span) * f64::from(align.fraction())
+                + f64::from(offset),
+        });
+    }
     Attachment {
         origin: position.map(saturated),
-        edge: Some((side, contact)),
+        contacts,
+    }
+}
+
+fn viewport_offset(rtl: bool, pipeline: &PlacementPipeline) -> [f32; 2] {
+    if pipeline.stages.contains(Stage::OFFSET) {
+        [
+            cross_offset(PlacementSide::Below, rtl, pipeline),
+            pipeline.offset[0],
+        ]
+    } else {
+        [0.0; 2]
     }
 }
 
@@ -686,14 +731,7 @@ fn viewport_position(
     } else {
         0.0
     };
-    let (main, cross) = if pipeline.stages.contains(Stage::OFFSET) {
-        (
-            pipeline.offset[0],
-            cross_offset(PlacementSide::Below, input.rtl, pipeline),
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let [cross, main] = viewport_offset(input.rtl, pipeline);
     [
         saturated(reference.x - size[0] * 0.5 + cross),
         saturated(reference.y - size[1] * bias + main),
@@ -851,6 +889,7 @@ fn available_space(
     placement: AnchorPlacement,
     input: &GeometryInput,
     pipeline: &PlacementPipeline,
+    computed_center: bool,
 ) -> [f32; 2] {
     let (side, align) = placement.resolve_side_align(input.rtl);
     let main = side.axis();
@@ -864,9 +903,15 @@ fn available_space(
     };
     if matches!(input.target, PlacementTarget::ViewportCenter) {
         let center = viewport_position(input, reference, [0.0; 2], pipeline);
+        let [inline, block] = pipeline.reference_offset;
+        let offset = [if input.rtl { -inline } else { inline }, block];
+        let placement_offset = viewport_offset(input.rtl, pipeline);
         return std::array::from_fn(|axis| {
             if shift[axis] {
                 boundary[axis][1]
+            } else if computed_center {
+                let offset = f64::from(offset[axis]) + f64::from(placement_offset[axis]);
+                (f64::from(view[axis][1]) - 2.0 * offset.abs()).max(0.0) as f32
             } else {
                 let [start, span] = view[axis].map(f64::from);
                 let center = f64::from(center[axis]);
@@ -1337,19 +1382,11 @@ impl PlacementSample {
             if axes == [false; 2] {
                 return None;
             }
-            let rows = homography_rows(transform);
-            let lock = locked_axis(axes).map(|axis| {
-                let point = seed.map(f64::from);
-                coordinate_plane(
-                    rows,
-                    axis,
-                    evaluate(rows[axis], point) / evaluate(rows[2], point),
-                )
-            });
+            // Recover a size sample independently of the lock on the final attachment.
             let limits = ShiftLimits { axes, tether: None };
-            ProjectiveFit::new(transform, size, Some(viewport), limits)
-                .clamp(seed, lock)
-                .or_else(|| ProjectiveFit::new(transform, size, None, limits).clamp(seed, lock))
+            ProjectiveFit::new(transform, size, Some(viewport), limits, None)
+                .clamp(seed)
+                .or_else(|| ProjectiveFit::new(transform, size, None, limits, None).clamp(seed))
         })?;
         Some(Self {
             local_size: size,
@@ -1391,31 +1428,121 @@ struct ProjectionSample {
 }
 
 impl ProjectionSample {
-    fn attachment_planes(self, attachment: Attachment, size: [f32; 2]) -> [[f64; 3]; 2] {
+    fn sampled_coordinate(self, attachment: Attachment, axis: usize) -> f64 {
+        f64::from(attachment.origin[axis]) + self.corner_offset[axis]
+    }
+
+    fn attached_origin(self, attachment: Attachment, size: [f32; 2]) -> Option<Point> {
         let rows = homography_rows(self.transform);
-        let mut planes = std::array::from_fn(|axis| {
-            let coordinate = f64::from(attachment.origin[axis]) + self.corner_offset[axis];
-            coordinate_plane(rows, axis, coordinate)
+        let size = size.map(f64::from);
+        let planes: [[f64; 3]; 2] = std::array::from_fn(|axis| {
+            attachment.contacts[axis].map_or_else(
+                || coordinate_plane(rows, axis, self.sampled_coordinate(attachment, axis)),
+                |contact| contact.plane(rows, axis, size),
+            )
         });
-        if let Some((side, contact)) = attachment.edge {
-            let axis = side.axis();
-            let sign = if side.before() { -1.0 } else { 1.0 };
-            planes[axis] = CornerPlane {
-                row: coordinate_plane(rows, axis, contact).map(|coefficient| sign * coefficient),
-                support: CornerSupport::Inside,
+        if varies_in_depth(rows[2], size) {
+            for (axis, contact) in attachment.contacts.into_iter().enumerate() {
+                if let Some(contact) = contact
+                    && contact.align == PlacementAlign::Center
+                {
+                    return self.centered_origin(
+                        rows,
+                        axis,
+                        contact.coordinate,
+                        size,
+                        planes[1 - axis],
+                    );
+                }
             }
-            .continuous(size.map(f64::from));
         }
-        planes
+        intersect_lines(planes[0], planes[1])
+    }
+
+    fn centered_origin(
+        self,
+        rows: [[f64; 3]; 3],
+        axis: usize,
+        contact: f64,
+        size: Point,
+        main: [f64; 3],
+    ) -> Option<Point> {
+        let line = ParametricLine::new(main)?;
+        let seed = self.seed.map(f64::from);
+        let base = line.point(seed[line.axis]);
+        let numerator = coordinate_plane(rows, axis, contact);
+        let depth = rows[2];
+        let dn = line.rate(numerator);
+        let dw = line.rate(depth);
+        let corners = |point: Point| quad_corners(point, [point[0] + size[0], point[1] + size[1]]);
+        let terms = corners(base).map(|point| [evaluate(numerator, point), evaluate(depth, point)]);
+        // On the main contact line each corner is a ratio of two linear functions.
+        // Setting the midpoint of the extreme corners gives a quadratic for their pair.
+        terms
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &[n0, w0])| {
+                terms[index + 1..].iter().flat_map(move |&[n1, w1]| {
+                    quadratic_roots(
+                        2.0 * dn * dw,
+                        dn * (w0 + w1) + dw * (n0 + n1),
+                        n0 * w1 + n1 * w0,
+                    )
+                    .into_iter()
+                    .flatten()
+                })
+            })
+            .map(|delta| line.point(base[line.axis] + delta))
+            .filter(|&point| {
+                ProjectedBox::project(self.transform, corners(point)).is_some_and(|quad| {
+                    let [start, end] = range(quad.corners.iter().map(|point| point[axis]));
+                    let error = (start.midpoint(end) - contact).abs();
+                    error <= start.abs().max(end.abs()).max(1.0) * (64.0 * f64::EPSILON)
+                })
+            })
+            .min_by(|&left, &right| {
+                distance_squared(left, seed).total_cmp(&distance_squared(right, seed))
+            })
     }
 
     fn project(self, attachment: Attachment, size: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
-        let [first, second] = self.attachment_planes(attachment, size);
-        project_at(
-            self.transform,
-            finite_origin(intersect_lines(first, second)?)?,
-            size,
-        )
+        let origin = finite_origin(self.attached_origin(attachment, size)?)?;
+        project_at(self.transform, origin, size)
+    }
+
+    fn collision_lock(
+        self,
+        attachment: Attachment,
+        size: [f32; 2],
+        axis: usize,
+        origin: Option<Point>,
+    ) -> Option<CollisionLock> {
+        let rows = homography_rows(self.transform);
+        let coordinate = if let Some(contact) = attachment.contacts[axis] {
+            let size = size.map(f64::from);
+            if contact.align != PlacementAlign::Center || !varies_in_depth(rows[2], size) {
+                return Some(CollisionLock {
+                    axis,
+                    coordinate: contact.coordinate,
+                    align: Some(contact.align),
+                    line: contact.plane(rows, axis, size),
+                });
+            }
+            // For a perspective midpoint, shift parallel to the attached origin in collision space.
+            let depth =
+                |point| front_depth(rows[2], point).map(|w| evaluate(rows[axis], point) / w);
+            origin
+                .and_then(depth)
+                .or_else(|| depth(self.seed.map(f64::from)))?
+        } else {
+            self.sampled_coordinate(attachment, axis)
+        };
+        Some(CollisionLock {
+            axis,
+            coordinate,
+            align: None,
+            line: coordinate_plane(rows, axis, coordinate),
+        })
     }
 
     fn place(
@@ -1429,27 +1556,29 @@ impl ProjectionSample {
         if limits.axes == [false; 2] {
             return self.project(attachment, size);
         }
-        let planes = self.attachment_planes(attachment, size);
-        let lock = locked_axis(limits.axes).map(|axis| planes[axis]);
-        let [first, second] = if shifted == attachment.origin {
-            planes
+        let origin = self.attached_origin(attachment, size);
+        let lock = if let Some(axis) = locked_axis(limits.axes) {
+            Some(self.collision_lock(attachment, size, axis, origin)?)
         } else {
-            self.attachment_planes(attachment.moved_to(shifted), size)
+            None
         };
-        let unshifted = || intersect_lines(planes[0], planes[1]).and_then(finite_origin);
-        let desired = intersect_lines(first, second)
+        let unshifted = origin.and_then(finite_origin);
+        let shifted_origin = (shifted != attachment.origin)
+            .then(|| self.attached_origin(attachment.moved_to(shifted), size))
+            .flatten();
+        let desired = shifted_origin
             .and_then(finite_origin)
-            .or_else(unshifted)
+            .or(unshifted)
             .unwrap_or(self.seed);
-        ProjectiveFit::new(self.transform, size, Some(viewport), limits)
-            .clamp(desired, lock)
+        ProjectiveFit::new(self.transform, size, Some(viewport), limits, lock)
+            .clamp(desired)
             .or_else(|| {
-                let fit = ProjectiveFit::new(self.transform, size, None, limits);
+                let fit = ProjectiveFit::new(self.transform, size, None, limits, lock);
                 let view = rect_axes(viewport);
-                [Some(desired), unshifted(), Some(self.seed)]
+                [Some(desired), unshifted, Some(self.seed)]
                     .into_iter()
                     .flatten()
-                    .filter_map(|origin| fit.clamp(origin, lock))
+                    .filter_map(|origin| fit.clamp(origin))
                     .min_by(|(left, left_quad), (right, right_quad)| {
                         left_quad
                             .overflow(view, [true; 2])
@@ -1457,6 +1586,77 @@ impl ProjectionSample {
                             .then_with(|| nearest_rect(left, right, desired.map(f64::from)))
                     })
             })
+    }
+}
+
+impl AxisContact {
+    fn plane(self, rows: [[f64; 3]; 3], axis: usize, size: Point) -> [f64; 3] {
+        let row = coordinate_plane(rows, axis, self.coordinate);
+        if self.align == PlacementAlign::Center {
+            return [row[0], row[1], evaluate(row, size.map(|span| span * 0.5))];
+        }
+        let sign = if self.align == PlacementAlign::Start {
+            1.0
+        } else {
+            -1.0
+        };
+        CornerPlane {
+            row: row.map(|coefficient| sign * coefficient),
+            support: CornerSupport::Inside,
+        }
+        .continuous(size)
+    }
+}
+
+fn varies_in_depth(depth: [f64; 3], size: Point) -> bool {
+    depth[0] * size[0] != 0.0 || depth[1] * size[1] != 0.0
+}
+
+fn quadratic_roots(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
+    if a == 0.0 {
+        return [
+            if b == 0.0 {
+                (c == 0.0).then_some(0.0)
+            } else {
+                Some(-c / b)
+            },
+            None,
+        ];
+    }
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    let [a, b, c] = [a / scale, b / scale, c / scale];
+    let discriminant = b.mul_add(b, -4.0 * a * c);
+    if discriminant < 0.0 {
+        return [None; 2];
+    }
+    let q = -0.5 * (b + discriminant.sqrt().copysign(b));
+    if q == 0.0 {
+        [Some(-0.5 * b / a), None]
+    } else {
+        [Some(q / a), Some(c / q)]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CollisionLock {
+    axis: usize,
+    coordinate: f64,
+    align: Option<PlacementAlign>,
+    line: [f64; 3],
+}
+
+impl CollisionLock {
+    fn matches(self, quad: ProjectedBox) -> bool {
+        let axis = self.axis;
+        let [start, end] = range(quad.corners.iter().map(|point| point[axis]));
+        let coordinate = match self.align {
+            Some(PlacementAlign::Start) => start,
+            Some(PlacementAlign::End) => end,
+            Some(PlacementAlign::Center) => start.midpoint(end),
+            None => quad.corners[0][axis],
+        };
+        coordinate as f32 == self.coordinate as f32
+            || (coordinate - self.coordinate).abs() <= PROJECTED_TOLERANCE
     }
 }
 
@@ -1579,6 +1779,35 @@ fn intersect_lines([ax, ay, offset_a]: [f64; 3], [bx, by, offset_b]: [f64; 3]) -
     })
 }
 
+#[derive(Clone, Copy)]
+struct ParametricLine {
+    axis: usize,
+    intercept: f64,
+    slope: f64,
+}
+
+impl ParametricLine {
+    fn new(line: [f64; 3]) -> Option<Self> {
+        let fixed = usize::from(line[1].abs() > line[0].abs());
+        let axis = 1 - fixed;
+        (line[fixed] != 0.0 && line.into_iter().all(f64::is_finite)).then(|| Self {
+            axis,
+            intercept: -line[2] / line[fixed],
+            slope: -line[axis] / line[fixed],
+        })
+    }
+
+    fn point(self, coordinate: f64) -> Point {
+        let mut point = [self.slope.mul_add(coordinate, self.intercept); 2];
+        point[self.axis] = coordinate;
+        point
+    }
+
+    fn rate(self, row: [f64; 3]) -> f64 {
+        row[1 - self.axis].mul_add(self.slope, row[self.axis])
+    }
+}
+
 fn segment_fraction(point: Point, start: Point, end: Point) -> f64 {
     let delta = [end[0] - start[0], end[1] - start[1]];
     let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
@@ -1668,6 +1897,7 @@ struct ProjectiveFit {
     size: [f32; 2],
     viewport: Option<Rect>,
     limits: ShiftLimits,
+    lock: Option<CollisionLock>,
     planes: [[f64; 3]; 9],
 }
 
@@ -1677,36 +1907,39 @@ impl ProjectiveFit {
         size: [f32; 2],
         viewport: Option<Rect>,
         limits: ShiftLimits,
+        lock: Option<CollisionLock>,
     ) -> Self {
         Self {
             transform,
             size,
             viewport,
             limits,
+            lock,
             planes: shift_planes(transform, viewport, limits)
                 .map(|plane| plane.continuous(size.map(f64::from))),
         }
     }
 
-    fn clamp(&self, wanted: [f32; 2], lock: Option<[f64; 3]>) -> Option<(Rect, ProjectedBox)> {
+    fn clamp(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
         if !wanted.into_iter().all(f32::is_finite) {
             return None;
         }
-        let placed = if let Some(lock) = lock {
-            self.on_line(lock, wanted)
-        } else {
-            self.verify(wanted).or_else(|| self.on_plane(wanted))
-        }?;
+        let placed = self.verify(wanted).or_else(|| self.search(wanted))?;
         if self.rounded_corners_fit(placed.0) {
             return Some(placed);
         }
         self.with_rounding_margin(placed.0)
-            .and_then(|inset| match lock {
-                Some(lock) => inset.on_line(lock, wanted),
-                None => inset.on_plane(wanted),
-            })
+            .and_then(|inset| inset.search(wanted))
             .filter(|(local, _)| self.rounded_corners_fit(*local))
             .or(Some(placed))
+    }
+
+    fn search(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        match self.lock {
+            Some(lock) => self.on_line(lock.line, wanted),
+            None => self.on_plane(wanted),
+        }
+        .or_else(|| self.on_lattice(wanted))
     }
 
     fn rounded_corners_fit(&self, local: Rect) -> bool {
@@ -1724,6 +1957,7 @@ impl ProjectiveFit {
             .is_some_and(|quad| {
                 self.viewport
                     .is_none_or(|viewport| quad.fits(viewport, 0.0))
+                    && self.lock.is_none_or(|lock| lock.matches(quad))
             })
     }
 
@@ -1753,6 +1987,7 @@ impl ProjectiveFit {
         (self
             .viewport
             .is_none_or(|viewport| quad.fits(viewport, 0.0))
+            && self.lock.is_none_or(|lock| lock.matches(quad))
             && quad.respects_tether(self.limits))
         .then_some((local, quad))
     }
@@ -1824,19 +2059,19 @@ impl ProjectiveFit {
 
     /// Intersect the placement half-planes along a collision-space lock or a local slice.
     fn on_line(&self, line: [f64; 3], wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
-        let fixed = usize::from(line[1].abs() > line[0].abs());
-        let axis = 1 - fixed;
-        if line[fixed] == 0.0 || !line.into_iter().all(f64::is_finite) {
-            return None;
-        }
-        let intercept = -line[2] / line[fixed];
-        let slope = -line[axis] / line[fixed];
+        let line = ParametricLine::new(line)?;
+        let ParametricLine {
+            axis,
+            intercept,
+            slope,
+        } = line;
+        let fixed = 1 - axis;
         let mut interval = ORIGIN_RANGE;
         for plane in self.planes {
             clip_interval(
                 &mut interval,
-                plane[axis] + plane[fixed] * slope,
-                plane[2] + plane[fixed] * intercept,
+                line.rate(plane),
+                plane[fixed].mul_add(intercept, plane[2]),
             )?;
         }
         let [low, high] = interval;
@@ -1845,11 +2080,7 @@ impl ProjectiveFit {
         let nearest = aim.clamp(low, high) as f32;
         [nearest, nearest.next_down(), nearest.next_up()]
             .into_iter()
-            .filter_map(|coordinate| {
-                let mut point = [(intercept + slope * f64::from(coordinate)) as f32; 2];
-                point[axis] = coordinate;
-                self.verify(point)
-            })
+            .filter_map(|coordinate| self.verify(finite_origin(line.point(f64::from(coordinate)))?))
             .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted))
     }
 
@@ -1873,9 +2104,276 @@ impl ProjectiveFit {
             })
             .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted.map(f64::from)))
     }
+
+    /// Search the integer lattice in each intersecting pair of f32 exponent bins.
+    fn on_lattice(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        let mut planes = [[0.0; 3]; 13];
+        planes[..self.planes.len()].copy_from_slice(&self.planes);
+        if let Some(lock) = self.lock {
+            planes[9] = lock.line;
+            planes[10] = lock.line.map(|value| -value);
+        }
+        let x_range = slice_interval(&planes, 0)?;
+        for x in float_bins(x_range) {
+            // Clip the paired exponent bins to those that can meet this x bin.
+            let [low, high] = x.bounds;
+            planes[11] = [1.0, 0.0, -low];
+            planes[12] = [-1.0, 0.0, high];
+            if let Some(y_range) = slice_interval(&planes, 1) {
+                let wanted = wanted.map(f64::from);
+                if let Some(placed) = float_bins(y_range)
+                    .find_map(|y| self.lattice_in_bin(&planes[..11], [x, y], wanted))
+                {
+                    return Some(placed);
+                }
+            }
+        }
+        None
+    }
+
+    fn lattice_in_bin(
+        &self,
+        planes: &[[f64; 3]],
+        bins: [FloatBin; 2],
+        wanted: Point,
+    ) -> Option<(Rect, ProjectedBox)> {
+        let [x, y] = bins;
+        let [low, high] = y.indices();
+        let mut lattice = [[0; 3]; 13];
+        for (entry, &[a, b, c]) in lattice.iter_mut().zip(planes) {
+            *entry = integer_plane([a * x.step, b * y.step, c])?;
+        }
+        // The front-plane inequality is strict. Its integer value must be at least one.
+        lattice[0][2] = lattice[0][2].checked_sub(1)?;
+        lattice[11] = [0, 1, -low];
+        lattice[12] = [0, -1, high];
+        let mut interval = x.indices();
+        for &[a, b, c] in &lattice {
+            if b == 0 {
+                clip_lattice(&mut interval, a, c)?;
+            }
+        }
+        let aim = std::array::from_fn(|axis| (wanted[axis] / bins[axis].step).round() as i128);
+        lattice
+            .iter()
+            .filter(|plane| plane[1] > 0)
+            .filter_map(|&lower| {
+                let interval = active_lattice_bound(&lattice, lower, interval)?;
+                lattice
+                    .iter()
+                    .filter(|plane| plane[1] < 0)
+                    .filter_map(|&upper| {
+                        let interval = active_lattice_bound(&lattice, upper, interval)?;
+                        let point = lattice_point(lower, upper, interval, aim)?;
+                        self.verify(std::array::from_fn(|axis| {
+                            (point[axis] as f64 * bins[axis].step) as f32
+                        }))
+                    })
+                    .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted))
+            })
+            .min_by(|(left, _), (right, _)| nearest_rect(left, right, wanted))
+    }
 }
 
 const ORIGIN_RANGE: Point = [-(f32::MAX as f64), f32::MAX as f64];
+
+#[derive(Clone, Copy)]
+struct FloatBin {
+    bounds: Point,
+    step: f64,
+}
+
+impl FloatBin {
+    fn indices(self) -> [i128; 2] {
+        self.bounds.map(|value| (value / self.step) as i128)
+    }
+}
+
+fn float_bins([low, high]: Point) -> impl Iterator<Item = FloatBin> {
+    // Round outwards to include endpoints affected by continuous clipping arithmetic.
+    let mut next = float_down(low, false);
+    let end = float_up(high, false);
+    std::iter::from_fn(move || {
+        if next > end || !next.is_finite() {
+            return None;
+        }
+        let exponent = next.to_bits() & 0x7f80_0000;
+        let base = f32::from_bits(exponent);
+        let last = if next < 0.0 {
+            -base
+        } else {
+            f32::from_bits(exponent | 0x007f_ffff)
+        }
+        .min(end);
+        let bin = FloatBin {
+            bounds: [next, last].map(f64::from),
+            step: f64::from(base.next_up()) - f64::from(base),
+        };
+        next = last.next_up();
+        Some(bin)
+    })
+}
+
+type LatticePlane = [i128; 3];
+
+/// Convert dyadic coefficients to integers by factoring out a common power of two.
+fn integer_plane(row: [f64; 3]) -> Option<LatticePlane> {
+    let parts = row.map(|value| {
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
+        if mantissa == 0 {
+            return (0, 0);
+        }
+        let zeros = mantissa.trailing_zeros();
+        let significand = i128::from(mantissa >> zeros);
+        let significand = if value < 0.0 {
+            -significand
+        } else {
+            significand
+        };
+        (significand, exponent.max(1) - 1075 + zeros as i32)
+    });
+    let Some(common) = parts
+        .iter()
+        .filter(|part| part.0 != 0)
+        .map(|part| part.1)
+        .min()
+    else {
+        return Some([0; 3]);
+    };
+    let integer = |(significand, exponent): (i128, i32)| {
+        if significand == 0 {
+            Some(0)
+        } else {
+            significand.checked_mul(2_i128.checked_pow((exponent - common) as u32)?)
+        }
+    };
+    let [a, b, c] = parts.map(integer);
+    Some([a?, b?, c?])
+}
+
+fn clip_lattice(interval: &mut [i128; 2], normal: i128, offset: i128) -> Option<()> {
+    if normal > 0 {
+        interval[0] = interval[0].max(offset.div_euclid(normal).checked_neg()?);
+    } else if normal < 0 {
+        interval[1] = interval[1].min(offset.div_euclid(normal.checked_neg()?));
+    } else if offset < 0 {
+        return None;
+    }
+    (interval[0] <= interval[1]).then_some(())
+}
+
+/// Find the x interval on which this lower or upper line bounds the polygon.
+fn active_lattice_bound(
+    planes: &[LatticePlane],
+    bound: LatticePlane,
+    mut interval: [i128; 2],
+) -> Option<[i128; 2]> {
+    let denominator = bound[1].checked_abs()?;
+    for &plane in planes {
+        if plane != bound && plane[1].signum() == bound[1].signum() {
+            let other = plane[1].checked_abs()?;
+            let eliminate = |axis: usize| {
+                plane[axis]
+                    .checked_mul(denominator)?
+                    .checked_sub(bound[axis].checked_mul(other)?)
+            };
+            clip_lattice(&mut interval, eliminate(0)?, eliminate(2)?)?;
+        }
+    }
+    Some(interval)
+}
+
+#[derive(Clone, Copy)]
+struct FloorLine {
+    slope: i128,
+    offset: i128,
+    divisor: i128,
+}
+
+impl FloorLine {
+    fn at(self, x: i128) -> Option<i128> {
+        Some(
+            self.slope
+                .checked_mul(x)?
+                .checked_add(self.offset)?
+                .div_euclid(self.divisor),
+        )
+    }
+}
+
+fn lattice_point(
+    lower: LatticePlane,
+    upper: LatticePlane,
+    [low, high]: [i128; 2],
+    wanted: [i128; 2],
+) -> Option<[i128; 2]> {
+    let ceiling = FloorLine {
+        slope: lower[0],
+        offset: lower[2],
+        divisor: lower[1],
+    };
+    let floor = FloorLine {
+        slope: upper[0],
+        offset: upper[2],
+        divisor: upper[1].checked_neg()?,
+    };
+    let candidate = |x| {
+        let min_y = ceiling.at(x)?.checked_neg()?;
+        let max_y = floor.at(x)?;
+        (min_y <= max_y).then(|| [x, wanted[1].clamp(min_y, max_y)])
+    };
+    candidate(wanted[0].clamp(low, high)).or_else(|| {
+        // At a fixed x, the highest integer y maximizes the lower half-plane slack.
+        let from_low = FloorLine {
+            offset: floor.slope.checked_mul(low)?.checked_add(floor.offset)?,
+            ..floor
+        };
+        let x = maximize_floor_linear(from_low, [lower[0], lower[1]], high - low)? + low;
+        candidate(x)
+    })
+}
+
+/// Maximize `p*x + q*line.at(x)` on integer `0..=end` by Euclidean reduction.
+fn maximize_floor_linear(line: FloorLine, [p, q]: [i128; 2], end: i128) -> Option<i128> {
+    let d = line.divisor;
+    let a = line.slope.rem_euclid(d);
+    let b = line.offset.rem_euclid(d);
+    let p = p.checked_add(q.checked_mul(line.slope.div_euclid(d))?)?;
+    let reduced = FloorLine {
+        slope: a,
+        offset: b,
+        divisor: d,
+    };
+    let last = reduced.at(end)?;
+    if last == 0 || q == 0 {
+        return Some(if p >= 0 { end } else { 0 });
+    }
+    if p >= 0 && q >= 0 {
+        return Some(end);
+    }
+    if p <= 0 && q <= 0 {
+        return Some(0);
+    }
+    // When the terms oppose one another, only the first or last x of each
+    // staircase step can win. Inverting those steps replaces d by a < d.
+    let (endpoint, offset) = if p > 0 {
+        (end, d - 1 - b)
+    } else {
+        (0, (d - b).checked_add(a - 1)?)
+    };
+    let inverse = FloorLine {
+        slope: d,
+        offset,
+        divisor: a,
+    };
+    let x = inverse.at(maximize_floor_linear(inverse, [q, p], last - 1)?)?;
+    let delta = p
+        .checked_mul(x - endpoint)?
+        .checked_add(q.checked_mul(reduced.at(x)? - reduced.at(endpoint)?)?)?;
+    Some(if delta > 0 { x } else { endpoint })
+}
 
 fn clip_interval(interval: &mut Point, normal: f64, offset: f64) -> Option<()> {
     if normal > 0.0 {

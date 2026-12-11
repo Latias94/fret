@@ -33,6 +33,11 @@ const RECEDING_Y: Homography2d =
     Homography2d([[1.0, 0.0, 0.0], [0.0, 1.0, 1.0 / 16.0], [0.0, 0.0, 1.0]]);
 const THIN_FIT: Homography2d =
     Homography2d([[7168.0, 0.0, 0.0], [13312.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+const LARGE_SHEAR: Homography2d = Homography2d([
+    [257.0, 0.0, 0.0],
+    [263.0, 16.0, 0.0],
+    [0.0, -6_316_012.0, 1.0],
+]);
 
 fn pipeline(steps: &[PlacementStep]) -> PlacementPipeline {
     PlacementPipeline::try_from_steps(steps).unwrap()
@@ -427,6 +432,31 @@ fn viewport_center_fit_is_symmetric_about_the_offset_on_each_locked_axis() {
 }
 
 #[test]
+fn viewport_center_fit_keeps_the_span_when_the_exact_center_is_between_floats() {
+    let input = GeometryInput::new(
+        NodeId::default(),
+        PlacementTarget::ViewportCenter,
+        Rect::new(16_777_216.0, 0.0, 2.0, 10.0),
+        [2.0, 4.0],
+    );
+    let stages = pipeline(&[Size(PlacementSize::FIT_AVAILABLE_CROSS)]);
+    let plan = FloatingEngine::resolve(input, &stages);
+    assert_eq!(plan.available_size(), [2.0, 10.0]);
+    assert_eq!(plan.constraints().max, [Some(2.0), None]);
+
+    let stages = pipeline(&[
+        Offset {
+            main: 0.0,
+            cross: 0.25,
+        },
+        Size(PlacementSize::FIT_AVAILABLE_CROSS),
+    ]);
+    let plan = FloatingEngine::resolve(input, &stages);
+    assert_eq!(plan.available_size(), [1.5, 10.0]);
+    assert_eq!(plan.constraints().max, [Some(1.5), None]);
+}
+
+#[test]
 fn explicit_flip_resolves_outward_offset_before_size_shift_and_arrow() {
     let stages = pipeline(&[
         Arrow { padding: 5.0 },
@@ -765,6 +795,52 @@ fn perspective_flip_keeps_a_fitting_top_start_flush_with_the_anchor() {
 }
 
 #[test]
+fn perspective_cross_axis_flip_scores_exact_projected_alignment() {
+    let viewport = Rect::new(6.0, 10.0, 4.0, 5.0);
+    let mut input = point_input([6.0, 12.0], viewport, [4.0, 16.0]);
+    input.placement = A::TopStart;
+    input.local_to_collision = Some(RECEDING_Y);
+    let stages = pipeline(&[Flip {
+        cross_axis: true,
+        fallback: FallbackStrategy::OppositeOnly,
+    }]);
+    let plan = FloatingEngine::resolve(input, &stages);
+    assert_eq!((plan.side(), plan.align()), (Above, PlacementAlign::Start));
+    let placed = FloatingEngine::finish(&plan, input.natural_local)
+        .placed()
+        .unwrap();
+    assert_eq!(placed.side, Above);
+    assert_eq!(placed.local_bounds(), Rect::new(24.0, 32.0, 4.0, 16.0));
+    assert_eq!(placed.bounds.x, 6.0);
+    assert_eq!(RECEDING_Y.point([24.0, 48.0]), Some([6.0, 12.0]));
+    assert_projected_inside(RECEDING_Y, placed.local_bounds(), viewport);
+    assert!(!placed.overflowed_viewport());
+
+    input.viewport = Rect::new(5.0, 10.0, 4.0, 5.0);
+    for (placement, x) in [(A::TopEnd, 8.0), (A::Top, 6.5)] {
+        input.placement = placement;
+        input.target = PlacementTarget::Point([x, 12.0]);
+        let placed = place(input, &stages);
+        assert_eq!(placed.side, Above);
+        assert_eq!(placed.local_bounds(), Rect::new(20.0, 32.0, 4.0, 16.0));
+        assert_eq!(placed.bounds.x, 5.0);
+        assert_eq!(placed.bounds.width, 3.0);
+        assert_projected_inside(RECEDING_Y, placed.local_bounds(), input.viewport);
+    }
+
+    let receding_x = Homography2d([[1.0, 0.0, 1.0 / 16.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let viewport = Rect::new(8.0, 2.0, 4.0, 10.0);
+    let mut input = point_input([10.0, 12.0], viewport, [32.0, 16.0]);
+    input.placement = A::Top;
+    input.local_to_collision = Some(receding_x);
+    let placed = place(input, &stages);
+    assert_eq!(placed.side, Above);
+    assert_eq!(placed.local_bounds(), Rect::new(16.0, 8.0, 32.0, 16.0));
+    assert_eq!(placed.bounds, viewport);
+    assert_projected_inside(receding_x, placed.local_bounds(), viewport);
+}
+
+#[test]
 fn projective_shift_can_fit_along_only_the_permitted_axis() {
     let mut input = point_input([100.0, 0.0], SQUARE_VIEW, [32.0, 8.0]);
     input.local_to_collision = Some(X_PERSPECTIVE);
@@ -772,6 +848,43 @@ fn projective_shift_can_fit_along_only_the_permitted_axis() {
     assert_eq!(placed.local_bounds().y, 0.0);
     assert_eq!(placed.bounds.y, 0.0);
     assert_projected_inside(X_PERSPECTIVE, placed.local_bounds(), SQUARE_VIEW);
+}
+
+#[test]
+fn single_axis_shift_finds_a_representable_origin_on_the_collision_lock() {
+    let viewport = Rect::new(-10.0, 80.0, 540.0, 160.0);
+    let mut input = point_input([0.0, 20.0], viewport, [1.0; 2]);
+    input.local_to_collision = Some(LARGE_SHEAR);
+    let witness = [-403_976.22, 394_760.03];
+    assert_eq!(LARGE_SHEAR.point(witness), Some([0.0, 148.5]));
+
+    let placed = place(input, &pipeline(&[shift(false, true)]));
+    let local = placed.local_bounds();
+    assert_eq!(LARGE_SHEAR.point([local.x, local.y]), Some([0.0, 148.5]));
+    assert_eq!(placed.bounds.x, 0.0);
+    assert_projected_inside(LARGE_SHEAR, local, viewport);
+    assert!(!placed.overflowed_viewport());
+}
+
+#[test]
+fn single_axis_shift_recovers_a_seed_on_the_view_plane() {
+    let mut input = point_input([0.0, 0.0], SQUARE_VIEW, [32.0, 8.0]);
+    input.local_to_collision = Some(X_PERSPECTIVE);
+    input.local_origin = [64.0, 0.0];
+    assert_eq!(X_PERSPECTIVE.point(input.local_origin), None);
+
+    let stages = pipeline(&[shift(true, false)]);
+    let placed = place(input, &stages);
+    assert_eq!(placed.bounds, Rect::new(0.0, 0.0, 64.0, 16.0));
+    assert_eq!(placed.bounds.y, 0.0);
+    assert_projected_inside(X_PERSPECTIVE, placed.local_bounds(), SQUARE_VIEW);
+    assert!(!placed.overflowed_viewport());
+
+    input.natural_local[1] = 200.0;
+    let overflow = place(input, &stages);
+    assert_eq!(overflow.bounds.y, 0.0);
+    assert_eq!(overflow.local_bounds().height, 200.0);
+    assert!(overflow.overflowed_viewport());
 }
 
 #[test]
@@ -1065,11 +1178,7 @@ fn projective_shift_finds_a_representable_origin_on_a_thin_fit() {
 
 #[test]
 fn thin_fit_search_reaches_representable_slices_beyond_the_nearest_vertices() {
-    let transform = Homography2d([
-        [257.0, 0.0, 0.0],
-        [263.0, 16.0, 0.0],
-        [0.0, -6_316_012.0, 1.0],
-    ]);
+    let transform = LARGE_SHEAR;
     let viewport = Rect::new(0.0, 0.0, 520.0, 126.0);
     let witness = Rect::new(-403_968.0, 394_752.0, 1.0, 1.0);
     assert_eq!(
@@ -1085,6 +1194,37 @@ fn thin_fit_search_reaches_representable_slices_beyond_the_nearest_vertices() {
         assert!(!placed.overflowed_viewport());
     });
     assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+}
+
+#[test]
+fn widening_a_thin_fit_retains_an_exact_representable_origin_without_allocating() {
+    let stages = pipeline(&[shift(true, true)]);
+    for (viewport, witness, projection) in [
+        (
+            Rect::new(0.0, 0.0, 520.0, 2200.0),
+            Rect::new(-403_968.0, 394_752.0, 1.0, 1.0),
+            Rect::new(0.0, 20.0, 520.0, 16.0),
+        ),
+        (
+            Rect::new(1.0 / 64.0, 0.0, 520.0 + 1.0 / 32.0, 2200.0),
+            Rect::new(-403_969.38, 394_753.34, 1.0, 1.0),
+            Rect::new(1.0 / 32.0, 41.5, 520.0, 16.0),
+        ),
+    ] {
+        assert_eq!(LARGE_SHEAR.bounds(witness), Some(projection));
+        let mut input = point_input([0.0, 80.0], viewport, [1.0; 2]);
+        input.local_to_collision = Some(LARGE_SHEAR);
+        let allocations = measure(|| {
+            let placed = black_box(place(black_box(input), &stages));
+            assert_projected_inside(LARGE_SHEAR, placed.local_bounds(), viewport);
+            assert_eq!(
+                (placed.bounds.x, placed.bounds.width),
+                (projection.x, 520.0)
+            );
+            assert!(!placed.overflowed_viewport());
+        });
+        assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+    }
 }
 
 #[test]
@@ -1105,7 +1245,9 @@ fn projective_shift_rounds_the_far_endpoint_away_from_the_near_plane() {
 
 #[test]
 fn exact_projective_clamp_finds_the_nearest_local_origin_on_the_feasible_edge() {
-    let input = projective_input();
+    let mut input = projective_input();
+    // At local (75, 70) the projected left edge is 28.8 and the arrow still aims at x = 36.
+    input.target = PlacementTarget::Rect(Rect::new(28.8, 120.0, 14.4, 0.0));
     let unclamped = place(input, &pipeline(&[]));
     close(unclamped.local_bounds().x, 75.0);
     close(unclamped.local_bounds().y, 70.0);
