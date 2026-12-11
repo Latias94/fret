@@ -1,8 +1,6 @@
 //! Three-way registry import upgrades over exact projection bytes and the Fret CST.
 
 mod merge;
-#[cfg(not(target_arch = "wasm32"))]
-mod native;
 mod syntax;
 
 use std::{
@@ -25,8 +23,6 @@ use crate::{
 pub use merge::{
     ChangeKind, ConflictKind, MergeResult, SemanticChange, UpgradeConflict, diff, merge,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::{NativeStage, NativeUpgradeFs};
 
 /// Exact file bytes, keyed by portable paths relative to one import package.
 pub type FileTree = BTreeMap<String, Vec<u8>>;
@@ -211,6 +207,7 @@ pub struct UpgradePlan {
     after: UpgradeState,
     drift: Vec<FileDrift>,
     files: Vec<FileUpgrade>,
+    input_digest: Option<String>,
 }
 
 impl UpgradePlan {
@@ -236,6 +233,24 @@ impl UpgradePlan {
 
     pub fn candidate(&self) -> &UpgradeState {
         &self.after
+    }
+
+    pub fn pin_inputs(&mut self, digest: String) {
+        self.input_digest = Some(digest);
+    }
+
+    pub fn verify_inputs(&self, digest: &str) -> Result<(), UpgradeError> {
+        if self.input_digest.as_deref() != Some(digest) {
+            return Err(UpgradeError::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn receipt(&self) -> Result<UpgradeReceipt, UpgradeError> {
+        Ok(UpgradeReceipt {
+            before: self.before.clone(),
+            after_sha256: state_digest(&self.after)?,
+        })
     }
 }
 
@@ -319,6 +334,7 @@ pub fn plan(
         after: current.clone(),
         drift,
         files: Vec::new(),
+        input_digest: None,
     };
     if snapshot.source == *upstream {
         return Ok(plan);
@@ -458,6 +474,12 @@ pub struct UpgradeReceipt {
     after_sha256: String,
 }
 
+impl UpgradeReceipt {
+    pub fn is_restored(&self, current: &UpgradeState) -> bool {
+        current == &self.before
+    }
+}
+
 /// Stage and compile a self-contained package.
 pub fn apply(
     fs: &mut impl UpgradeFs,
@@ -509,18 +531,15 @@ pub fn apply_checked(
         })?;
     }
     validate(&plan.source, &staged)?;
-    let after_sha256 = state_digest(&plan.after)?;
+    let receipt = plan.receipt()?;
     fs.publish(stage, &current, &plan.after)?;
-    Ok(Some(UpgradeReceipt {
-        before: current,
-        after_sha256,
-    }))
+    Ok(Some(receipt))
 }
 
 /// Restore exact pre-apply bytes without trying to recompile the old local tree.
 pub fn rollback(fs: &mut impl UpgradeFs, receipt: &UpgradeReceipt) -> Result<(), UpgradeError> {
     let current = fs.read()?;
-    if current == receipt.before {
+    if receipt.is_restored(&current) {
         return Ok(());
     }
     if state_digest(&current)? != receipt.after_sha256

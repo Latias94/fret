@@ -25,6 +25,62 @@ fn check(dir: &Path, path: &str, success: bool) -> Value {
 }
 
 #[test]
+fn package_facades_check_the_base_and_named_themes_and_report_missing_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("palette/src")).unwrap();
+    fs::write(root.join("palette/fret.toml"), "[package]\nname = '@vendor/palette'\nversion = '1.0.0'\nrole = 'library'\n[exports]\n'.' = 'src/theme.fret'\n'./colors' = 'src/theme.fret'\n").unwrap();
+    fs::write(
+        root.join("palette/src/theme.fret"),
+        r#"@fret(1)
+export tokens Palette {
+    surface { base: Color = #ffffff }
+    text { primary: Color = #eeeeee }
+}
+export theme light for Palette {
+    text { primary = #111111 }
+}
+"#,
+    )
+    .unwrap();
+    let inspect = |uri| {
+        serde_json::from_str::<Value>(&fret(
+            root,
+            &[
+                "tokens",
+                "check",
+                uri,
+                "--package",
+                "@vendor/palette=palette",
+                "--json",
+            ],
+            false,
+        ))
+        .unwrap()
+    };
+    for uri in ["@vendor/palette", "@vendor/palette/colors"] {
+        let report = inspect(uri);
+        let pairs = report["pairs"].as_array().unwrap();
+        for (theme, status) in [("base", "failed"), ("light", "passed")] {
+            assert!(
+                pairs.iter().any(|pair| pair["theme"] == theme
+                    && pair["status"] == status
+                    && pair["foreground_source"]["uri"] == "@vendor/palette/src/theme.fret"),
+                "{report}"
+            );
+        }
+    }
+    let report = inspect("@vendor/palette/missing");
+    assert_eq!(report["status"], "failed");
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("missing from [exports]"),
+        "{report}"
+    );
+}
+
+#[test]
 fn wcag_option_applies_to_text_in_every_theme() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -411,6 +467,73 @@ fn assert_app_button_fills(dir: &Path, fills: [Color; 2]) {
             "{mode} Button fill {expected:?} covered {count} pixels"
         );
     }
+}
+
+#[test]
+fn all_modes_uses_entry_bindings_and_preserves_dp_and_module_local_colors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("palette.fret"),
+        r#"@fret(1)
+const base_color: Color = #112233
+const mode_color: Color = #445566
+export tokens Palette {
+    ink: Color = base_color
+    gap: Length = 12dp
+}
+export theme shown for Palette { ink = mode_color }
+theme hidden for Palette { ink = #8899aa }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("entry.fret"),
+        r#"@fret(1)
+import { Palette, shown } from "./palette.fret"
+const base_color: Color = #ffffff
+const mode_color: Color = #ffffff
+"#,
+    )
+    .unwrap();
+    let report = fret(
+        root,
+        &[
+            "tokens",
+            "fret-to-dtcg",
+            "entry.fret",
+            "--all-modes",
+            "--out",
+            "modes.json",
+        ],
+        true,
+    );
+    assert!(report.is_empty());
+    let document: Value =
+        serde_json::from_slice(&fs::read(root.join("modes.json")).unwrap()).unwrap();
+    let modes = document["$extensions"]["fret"]["modes"]
+        .as_object()
+        .unwrap();
+    assert_eq!(modes.len(), 1, "{modes:?}");
+    let base = document
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| *key != "$extensions")
+        .map(|(_, value)| value.to_string())
+        .collect::<String>();
+    assert!(base.contains("#112233"), "{document}");
+    assert!(
+        modes
+            .values()
+            .next()
+            .unwrap()
+            .to_string()
+            .contains("#445566"),
+        "{modes:?}"
+    );
+    let restored = fret(root, &["tokens", "dtcg-to-fret", "modes.json"], true);
+    assert!(restored.contains("12dp"), "{restored}");
 }
 
 #[test]

@@ -3,6 +3,7 @@
 mod add;
 mod ai;
 mod author;
+mod build;
 mod check;
 mod color;
 mod files;
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
     let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("bindgen") => source_command(args, false),
         Some("check") => source_command(args, true),
+        Some("build") => build::run(args),
         Some("fmt") => author::fmt_run(args),
         Some("docs") => author::docs_run(args),
         Some("add") => add::run(args),
@@ -108,6 +110,7 @@ fn print_help() {
     println!("Usage: fret <command> ...\n\nUsage: fret bindgen {BINDGEN_USAGE}");
     for usage in [
         CHECK_USAGE,
+        build::USAGE,
         author::FMT_USAGE,
         author::DOCS_USAGE,
         preview::USAGE,

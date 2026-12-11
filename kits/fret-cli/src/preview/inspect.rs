@@ -1,14 +1,17 @@
 mod accessibility;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 use fret_base::BaseRuntime;
 use fret_core::{NodeId, NodeKind, UiTree, text::TextLayoutCache};
 use fret_data::{DataStore, UiBlueprint, UiValue, patch::MountedBlueprint, runtime::FretBundle};
-use fret_render::{Color, Rect};
+use fret_render::{Color, DrawList, Rect};
 use fret_tooling::oracle::{
     LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, OracleVerdict,
-    TextContrastInput, inspect_layout, inspect_layout_in_viewport, inspect_text_contrast,
+    TextContrastInput, TextContrastPaint, inspect_layout_with_file_uris, inspect_text_contrast,
     public_key,
 };
 use fret_tooling::syntax::{
@@ -57,6 +60,8 @@ pub(super) struct LayoutNode {
 
 pub(super) struct LayoutFixture<'a> {
     pub blueprint: &'a UiBlueprint,
+    pub file_uris: &'a BTreeMap<u32, &'a str>,
+    pub draw: &'a DrawList,
     pub bundle: Option<&'a FretBundle>,
     pub root_font_size: f32,
     pub text_scale: f32,
@@ -89,11 +94,17 @@ pub(super) fn collect_layout(
         text_scale: fixture.text_scale,
         policy: LayoutPolicy::Preview,
     };
-    let inspection = match fixture.audit_bounds {
-        Some(bounds) => inspect_layout_in_viewport(layout, bounds),
-        None => inspect_layout(layout),
-    };
+    let inspection = inspect_layout_with_file_uris(layout, fixture.audit_bounds, fixture.file_uris);
     let contrast = fixture.audit_bounds.map(|viewport| {
+        let paint = TextContrastPaint::capture(
+            tree,
+            mounted.root(),
+            text,
+            fixture.draw,
+            report.fixture.scale,
+            viewport,
+            Color::TRANSPARENT,
+        );
         inspection
             .nodes
             .iter()
@@ -102,8 +113,9 @@ pub(super) fn collect_layout(
                     tree,
                     node: node.node,
                     source: Some(source),
+                    file_uris: fixture.file_uris,
                     viewport,
-                    backdrop: Color::TRANSPARENT,
+                    paint: &paint,
                     root_font_size: fixture.root_font_size,
                     high_contrast: fixture.high_contrast,
                 })

@@ -75,18 +75,10 @@ pub enum StoryError {
     UnknownFixture(String),
     MissingDirective,
     DuplicateDirective,
-    ConflictingId {
-        directive: String,
-        legacy: String,
-        span: SourceSpan,
-    },
     Source(BlueprintError),
     MissingEntry,
     DuplicateEntry,
-    DuplicateId {
-        id: String,
-        first: AssetUri,
-    },
+    DuplicateId { id: String, first: AssetUri },
 }
 
 impl fmt::Display for StoryError {
@@ -105,12 +97,6 @@ impl fmt::Display for StoryError {
                 write!(formatter, "expected a module `@story(\"id\")` directive")
             }
             Self::DuplicateDirective => write!(formatter, "multiple module `@story` directives"),
-            Self::ConflictingId {
-                directive, legacy, ..
-            } => write!(
-                formatter,
-                "`@story` id `{directive}` conflicts with legacy story header id `{legacy}`"
-            ),
             Self::Source(error) => error.fmt(formatter),
             Self::MissingEntry => write!(formatter, "missing `export component {STORY_ENTRY}()`"),
             Self::DuplicateEntry => write!(formatter, "multiple components named `{STORY_ENTRY}`"),
@@ -148,7 +134,6 @@ pub fn parse_story_header(source: &str) -> Result<StoryHeader, StoryError> {
 }
 
 struct StoryMetadata {
-    legacy_id: Option<String>,
     title: String,
     symbols: Vec<String>,
     viewport: [u32; 2],
@@ -198,7 +183,6 @@ impl StoryMetadata {
             })
             .transpose()?;
         Ok(Self {
-            legacy_id: header.get("id").map(|_| string("id")).transpose()?,
             title: string("title")?,
             symbols,
             viewport,
@@ -207,21 +191,12 @@ impl StoryMetadata {
     }
 
     fn with_identity(self, source: &str) -> Result<StoryHeader, StoryError> {
-        let (id, span) = parse_story_id(source)
+        let (id, _) = parse_story_id(source)
             .map_err(|error| match error {
                 StoryIdError::Duplicate => StoryError::DuplicateDirective,
                 _ => StoryError::InvalidField("@story"),
             })?
             .ok_or(StoryError::MissingDirective)?;
-        if let Some(legacy) = self.legacy_id
-            && id != legacy
-        {
-            return Err(StoryError::ConflictingId {
-                directive: id,
-                legacy,
-                span,
-            });
-        }
         Ok(StoryHeader {
             id,
             title: self.title,

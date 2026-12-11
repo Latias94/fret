@@ -6,16 +6,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_data::{
-    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
-    parse_blueprint,
+use fret_data::asset::AssetUri;
+use fret_tooling::{
+    Severity,
+    catalog::ProjectCatalog,
+    format_source,
+    project::{ProjectFiles, compile_project},
 };
-use fret_tooling::{catalog::ProjectCatalog, format_source};
 use serde_json::json;
 
 use crate::{
     CliResult,
-    files::{Sources, read_source},
+    files::{Sources, builtin, read_source},
     next, set_once, source_option,
     transaction::{Write, publish},
     utf8,
@@ -128,55 +130,82 @@ fn scaffold(
     force: bool,
     catalog: &ProjectCatalog,
 ) -> CliResult<()> {
+    let studio = base == "studio";
+    let schema = if studio {
+        "StudioTokens"
+    } else {
+        "BrandTokens"
+    };
     let mut theme = format!("@fret(1)\n\n// {name:?} palette for the {base} kit.\n\n");
+    if studio {
+        theme.push_str(STUDIO_THEME_IMPORTS);
+    }
     for (index, (mode, colors)) in PALETTES.iter().enumerate() {
-        if index == 0 {
-            writeln!(theme, "export tokens BrandTokens {{")?;
+        let defines_schema = index == 0 && !studio;
+        if defines_schema {
+            writeln!(theme, "export tokens {schema} {{")?;
+        } else if studio {
+            writeln!(
+                theme,
+                "\nexport theme {mode} for {schema} extends studio_{mode} {{"
+            )?;
         } else {
-            writeln!(theme, "\nexport theme {mode} for BrandTokens {{")?;
+            writeln!(theme, "\nexport theme {mode} for {schema} {{")?;
         }
         for &(group, entries) in *colors {
             writeln!(theme, "    {group} {{")?;
             for &(key, value) in entries {
-                let assignment = if index == 0 { ": Color =" } else { " =" };
+                let assignment = if defines_schema { ": Color =" } else { " =" };
                 writeln!(theme, "        {key}{assignment} {value}")?;
+                if studio && group == "border" && key == "default" {
+                    writeln!(theme, "        control = {value}")?;
+                }
             }
             theme.push_str("    }\n");
         }
         theme.push_str("}\n");
-        if index == 0 {
-            writeln!(theme, "\nexport theme {mode} for BrandTokens {{}}")?;
+        if defines_schema {
+            writeln!(theme, "\nexport theme {mode} for {schema} {{}}")?;
         }
     }
     let theme = format_source(&theme)?;
-    let companion = if let Some(skin) = skin {
-        let filename = theme_uri.as_str();
+    let (entry, companion) = if let Some(skin) = skin {
         let label = format!("{name:?}");
-        let reference = format!("./{filename}");
-        let source = format_source(&format!(
-            "@fret(1)\n\nimport {{ BrandTokens }} from {reference:?}\n{}",
-            STARTER_SKIN.replace("__BRAND_LABEL__", &label)
-        ))?;
+        let reference = format!("./{theme_uri}");
+        let mut source = STARTER_SKIN.replace("__BRAND_LABEL__", &label);
+        let imports = if studio {
+            source = source
+                .replace("$BrandTokens", "$StudioTokens")
+                .replace(
+                    "$StudioTokens.surface.base) {",
+                    "$StudioTokens.surface.base) @theme(apply: light) {",
+                )
+                .replace(
+                    "col(w: .fit, value <=>? checked) {",
+                    "col(w: .fit, value <=>? checked) @theme(apply: light) {",
+                );
+            format!("{STUDIO_TOKENS}import {{ light }} from {reference:?}")
+        } else {
+            format!("import {{ BrandTokens }} from {reference:?}")
+        };
+        let source = format_source(&format!("@fret(1)\n\n{imports}\n{source}"))?;
         let skin_uri = AssetUri::new(
             skin.file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("expected a skin filename")?,
         )?;
-        let mut assets = MemoryAssetProvider::default();
-        assets.insert(filename, AssetBytes::Shared(theme.as_bytes().into()))?;
-        assets.insert(
-            skin_uri.as_str(),
-            AssetBytes::Shared(source.as_bytes().into()),
-        )?;
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &skin_uri)? else {
-            return Err("generated skin imports are not ready".into());
-        };
-        blueprint.compile(catalog.tags())?;
-        Some(source)
+        (skin_uri, Some(source))
     } else {
-        parse_blueprint(&theme)?.compile(catalog.tags())?;
-        None
+        (theme_uri.clone(), None)
     };
+    validate_scaffold(
+        &entry,
+        theme_uri,
+        &theme,
+        companion.as_deref(),
+        studio,
+        catalog,
+    )?;
 
     let out = env::current_dir()?.join(out);
     let ancestor = out
@@ -215,6 +244,73 @@ fn scaffold(
         )?);
     }
     publish(&root, writes)
+}
+
+fn validate_scaffold(
+    entry: &AssetUri,
+    theme_uri: &AssetUri,
+    theme: &str,
+    companion: Option<&str>,
+    studio: bool,
+    catalog: &ProjectCatalog,
+) -> CliResult<()> {
+    let parent = Path::new("registry");
+    let embedded = studio.then(|| builtin::packages(parent)).transpose()?;
+    let root = parent.join("theme-preview");
+    let manifest = root.join("fret.toml");
+    let sources = root.join("src");
+    let theme_path = sources.join(theme_uri.rel_path());
+    let entry_path = sources.join(entry.rel_path());
+    let mut manifest_source = format!(
+        "[package]\nname = 'theme-preview'\nversion = '0.0.0'\nrole = 'app'\nentry = {}\n",
+        serde_json::to_string(&format!("src/{}", entry.rel_path()))?,
+    );
+    if studio {
+        manifest_source
+            .push_str("[dependencies]\n\"@fret_ui/studio\" = { path = '../@fret_ui/studio' }\n");
+    }
+    let fs = ProjectFiles::new(
+        |path: &Path| {
+            if path == manifest {
+                Some(manifest_source.as_bytes().to_vec())
+            } else if path == theme_path {
+                Some(theme.as_bytes().to_vec())
+            } else if path == entry_path {
+                companion.map(|source| source.as_bytes().to_vec())
+            } else {
+                embedded.as_ref()?.read(path)
+            }
+        },
+        |path: &Path| Some(embedded.as_ref()?.list(path).cloned().collect()),
+        |_| false,
+    );
+    let compiled = compile_project(&fs, &root, |path| {
+        embedded
+            .as_ref()
+            .and_then(|assets| assets.uri(path))
+            .map_or_else(
+                || {
+                    path.strip_prefix(&sources)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                },
+                ToString::to_string,
+            )
+    })
+    .ok_or("could not compile the generated theme")?;
+    if let Some(error) = compiled
+        .diagnostics
+        .iter()
+        .find(|item| item.severity == Severity::Error)
+    {
+        return Err(error.to_string().into());
+    }
+    compiled
+        .blueprint()?
+        .ok_or("could not build the generated theme")?
+        .compile(catalog.tags())?;
+    Ok(())
 }
 
 type Colors = &'static [(&'static str, &'static str)];
@@ -338,3 +434,10 @@ export component BrandToggle(inout checked: Bool = false) wraps headless::Toggle
     }
 }
 "#;
+
+const STUDIO_TOKENS: &str = "import { StudioTokens } from \"@fret_ui/studio/themes/dark.fret\"\n";
+
+const STUDIO_THEME_IMPORTS: &str = "\
+import { StudioTokens, studio_dark } from \"@fret_ui/studio/themes/dark.fret\"\n\
+import { studio_light } from \"@fret_ui/studio/themes/light.fret\"\n\
+import { studio_high_contrast } from \"@fret_ui/studio/themes/high_contrast.fret\"\n";

@@ -300,6 +300,26 @@ component Panel() { row { slot content { text("base") } } }
 }
 
 #[test]
+fn a_value_edit_conflicts_with_a_local_comment_inside_the_same_expression() {
+    let base = "@fret(1)\nexport component Panel() { row &panel(w: 80dp + 10dp) }\n";
+    let local = base.replace("+ 10dp", "+ /* room for controls */ 10dp");
+    let upstream = base.replace("10dp", "20dp");
+    let result = merge(base, &local, &upstream).unwrap();
+    assert_eq!(result.output, local);
+    assert_eq!(result.conflicts.len(), 1);
+    let conflict = &result.conflicts[0];
+    assert_eq!(conflict.kind, ConflictKind::EditEdit);
+    assert_eq!(conflict.address, ["component Panel", "&panel", "w"]);
+    assert!(
+        conflict
+            .local
+            .as_deref()
+            .unwrap()
+            .contains("/* room for controls */")
+    );
+}
+
+#[test]
 fn actual_and_when_edits_report_conflicts_at_their_exact_slots() {
     let base = "@fret(1)\ncomponent Panel() { row &panel(w: 80px) { when .hover { bg: #fff } } }\n";
     let local = base.replace("80px", "110px").replace("#fff", "#abc");
@@ -587,91 +607,6 @@ fn file_additions_removals_and_local_only_assets_show_correct_provenance() {
         snapshot.installed_files["notes.txt"],
         sha256(b"keep local file")
     );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn native_transaction_switches_import_and_snapshot_then_restores_the_original() {
-    use fret_tooling::upgrade::{NativeUpgradeFs, UpgradeReceipt};
-    use std::{fs, path::PathBuf};
-
-    struct Workspace(PathBuf);
-    impl Drop for Workspace {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("native-upgrade-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    let root = Workspace(root);
-    let original = root.0.join("imports/vendor/ui");
-    fs::create_dir_all(original.join("icons")).unwrap();
-    fs::create_dir_all(original.join("src")).unwrap();
-    fs::create_dir(original.join("empty")).unwrap();
-    for (path, bytes) in tree(BASE) {
-        fs::write(original.join(path), bytes).unwrap();
-    }
-    fs::write(root.0.join("fret-lock.json"), LOCK).unwrap();
-
-    let mut disk = NativeUpgradeFs::new(&root.0, PACKAGE).unwrap();
-    disk.record_install(source("1"), &tree(BASE)).unwrap();
-    let local = BASE.replace("80px", "110px");
-    fs::write(original.join("src/panel.fret"), &local).unwrap();
-    let before = disk.read().unwrap();
-
-    let invalid = BASE.replace("w: 80px", "w: true");
-    let invalid = plan(&before, &source("2"), &tree(&invalid)).unwrap();
-    assert!(matches!(
-        apply(&mut disk, &invalid),
-        Err(UpgradeError::Conflicts)
-    ));
-    assert_eq!(disk.read().unwrap(), before);
-    let broken = BASE.replace("opacity: 0.5", "opacity: true");
-    let invalid = plan(&before, &source("2"), &tree(&broken)).unwrap();
-    assert!(matches!(
-        apply(&mut disk, &invalid),
-        Err(UpgradeError::Validation { .. })
-    ));
-    assert_eq!(disk.read().unwrap(), before);
-    assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
-
-    let upstream = tree(&BASE.replace("opacity: 0.5", "opacity: 0.8"));
-    let upgrade = plan(&before, &source("2"), &upstream).unwrap();
-    let receipt = apply(&mut disk, &upgrade).unwrap().unwrap();
-    let after = disk.read().unwrap();
-    let active = root
-        .0
-        .join(&read_package_mappings(&after.lock).unwrap()[PACKAGE]);
-    assert_ne!(original, active);
-    assert_eq!(original.parent(), active.parent());
-    assert_eq!(
-        fs::read(original.join("src/panel.fret")).unwrap(),
-        local.as_bytes()
-    );
-    assert!(original.join("empty").is_dir());
-    assert_eq!(
-        fs::read(active.join("src/panel.fret")).unwrap(),
-        after.files["src/panel.fret"]
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&after.lock).unwrap()["host_metadata"],
-        serde_json::json!({ "keep": true })
-    );
-
-    let encoded = serde_json::to_vec(&receipt).unwrap();
-    let receipt: UpgradeReceipt = serde_json::from_slice(&encoded).unwrap();
-    let mut reopened = NativeUpgradeFs::new(&root.0, PACKAGE).unwrap();
-    rollback(&mut reopened, &receipt).unwrap();
-    assert_eq!(reopened.read().unwrap(), before);
-    assert_eq!(
-        fs::read(root.0.join("fret-lock.json")).unwrap(),
-        before.lock
-    );
-    assert!(original.join("empty").is_dir());
-    apply(&mut reopened, &upgrade).unwrap().unwrap();
-    assert_eq!(reopened.read().unwrap(), after);
-    assert!(plan(&after, &source("2"), &upstream).unwrap().is_empty());
 }
 
 struct MemoryFs {

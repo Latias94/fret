@@ -119,6 +119,11 @@ impl Project {
             .or_else(|| self.catalog.path())
     }
 
+    pub(crate) fn mis_cased_input(&self) -> Option<&Path> {
+        let error = self.catalog_error.as_ref()?;
+        (error.code == "E601").then_some(error.path.as_path())
+    }
+
     pub(crate) fn refresh(
         &mut self,
         overlays: &Overlays<'_>,
@@ -164,12 +169,13 @@ impl Project {
                 if let Some(path) = self.files.source_path(&uri) {
                     self.identities.insert(uri.clone(), path);
                 }
-                let source = self
+                let source = match self
                     .files
                     .overlay_path(&uri, |path| overlays.contains_key(path))
                     .and_then(|path| overlays.get(path.as_path()))
-                    .map(|(_, doc)| doc.source.with_uri(uri.as_str()))
-                    .or_else(|| {
+                {
+                    Some((_, doc)) => (!doc.desynced).then(|| doc.source.with_uri(uri.as_str())),
+                    None => (|| {
                         let AssetStatus::Ready { bytes, .. } = self.files.fetch(uri.as_str())
                         else {
                             return None;
@@ -177,7 +183,8 @@ impl Project {
                         std::str::from_utf8(bytes.as_ref())
                             .ok()
                             .map(|text| Source::new(uri.as_str(), text))
-                    });
+                    })(),
+                };
                 if let Some(source) = source {
                     self.index.insert(uri.clone(), source, |from, path| {
                         self.files.resolve_import(from, path)
@@ -417,7 +424,7 @@ impl Project {
             |path: &Path| {
                 if eligible(path) {
                     if let Some((_, open)) = overlays.get(path) {
-                        return Some(open.source.text().as_bytes().to_vec());
+                        return (!open.desynced).then(|| open.source.text().as_bytes().to_vec());
                     }
                     if let Ok(bytes) = read(boundary, path, 64 * 1024 * 1024) {
                         return Some(bytes);
@@ -465,7 +472,7 @@ impl Project {
             .files
             .overlay_path(uri, |path| overlays.contains_key(path))?;
         let (_, open) = overlays.get(path.as_path())?;
-        Some(open.source.text().as_bytes().to_vec())
+        (!open.desynced).then(|| open.source.text().as_bytes().to_vec())
     }
 
     pub(crate) fn uri(&self, logical: &AssetUri) -> Option<Uri> {
@@ -567,12 +574,14 @@ impl AssetProvider for Tracking<'_, '_> {
                 let source = self
                     .files
                     .overlay_path(&uri, |path| self.overlays.contains_key(path))
-                    .and_then(|path| self.overlays.get(path.as_path()))
-                    .map(|(_, doc)| &doc.source);
+                    .and_then(|path| self.overlays.get(path.as_path()));
                 if let Some(path) = self.files.source_path(&uri) {
                     self.identities.entry(uri).or_insert(path);
                 }
-                source
+                if source.is_some_and(|(_, doc)| doc.desynced) {
+                    return AssetStatus::Pending;
+                }
+                source.map(|(_, doc)| &doc.source)
             };
             if let Some(source) = source {
                 return AssetStatus::Ready {

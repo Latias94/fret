@@ -3,7 +3,7 @@ use fret_data::asset::{
 };
 use fret_tooling::stories::{StoryCatalog, StoryError, StoryFixture, parse_story_header};
 
-const SOURCE: &str = r#"// fret-story {"schema":1,"id":"app.workspace","title":"Workspace","symbols":["NumberField"],"viewport":[960,720],"fixture":"app.workspace"}
+const SOURCE: &str = r#"// fret-story {"schema":1,"title":"Workspace","symbols":["NumberField"],"viewport":[960,720],"fixture":"app.workspace"}
 // This is not part of the component.
 @fret(1)
 @story("app.workspace")
@@ -74,7 +74,7 @@ fn header_and_component_spans_follow_fret_line_endings_and_utf8_bytes() {
 
 #[test]
 fn standalone_snippets_only_search_components_called_from_story() {
-    let source = r#"// fret-story {"schema":1,"id":"standalone","title":"Standalone","symbols":["Text","Chip"],"viewport":[320,240]}
+    let source = r#"// fret-story {"schema":1,"title":"Standalone","symbols":["Text","Chip"],"viewport":[320,240]}
 @fret(1)
 @story("standalone")
 component Unused() { Chip() }
@@ -95,7 +95,7 @@ export component Story() { Helper() }
 
 #[test]
 fn linked_snippets_resolve_the_reachable_same_named_helper_and_its_original_span() {
-    let source = r#"// fret-story {"schema":1,"id":"linked","title":"Linked","symbols":["widgets::Chip","Unused"],"viewport":[320,240]}
+    let source = r#"// fret-story {"schema":1,"title":"Linked","symbols":["widgets::Chip","Unused"],"viewport":[320,240]}
 @fret(1)
 @story("linked")
 import "./_unused.fret" as spare
@@ -229,31 +229,13 @@ fn legacy_id_does_not_replace_a_missing_story_directive() {
 }
 
 #[test]
-fn story_identity_conflicts_are_reported_during_symbol_discovery() {
-    let source = SOURCE.replace("@story(\"app.workspace\")", "@story(\"app.other\")");
-    let asset = uri("conflict");
-    let error = StoryCatalog::discover_symbol([(asset.clone(), source.as_str())], "NumberField")
-        .unwrap_err();
-    assert_eq!(error.uri, asset);
-    let message = error.kind.to_string();
-    assert!(
-        message.contains("@story") && message.contains("app.other"),
-        "{message}"
-    );
-    assert!(message.contains("app.workspace"), "{message}");
-    assert!(parse_story_header(&source).is_err());
-    assert_eq!(
-        StoryCatalog::discover_symbol([(uri("unrelated"), source.as_str())], "Switch")
-            .unwrap()
-            .iter()
-            .count(),
-        0
-    );
-
-    let StoryError::ConflictingId { span, .. } = parse_story_header(&source).unwrap_err() else {
-        panic!("expected an identity conflict");
-    };
-    assert_eq!(&source[span.start..span.start + span.len], "\"app.other\"");
+fn story_identity_comes_only_from_the_directive() {
+    let source = SOURCE.replace("\"title\"", "\"id\":\"legacy\",\"title\"");
+    assert_eq!(parse_story_header(&source).unwrap().id, "app.workspace");
+    let catalog =
+        StoryCatalog::discover_symbol([(uri("story"), source.as_str())], "NumberField").unwrap();
+    assert!(catalog.get("app.workspace").is_some());
+    assert!(catalog.get("legacy").is_none());
 }
 
 #[test]

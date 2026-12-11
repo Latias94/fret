@@ -2,7 +2,6 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fmt::Write as _,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -182,6 +181,13 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
     let mut unchanged = true;
     for path in files {
         let parent = path.parent().ok_or("expected a source path")?;
+        if !check
+            && output
+                .as_ref()
+                .is_none_or(|out| out.canonicalize().as_ref().is_ok_and(|out| out == &path))
+        {
+            crate::transaction::recover(&crate::transaction::output_root(parent)?)?;
+        }
         let original = String::from_utf8(read_source(parent, &path)?)?;
         let formatted = format_source(&original).map_err(|error| {
             let path = path.display();
@@ -194,8 +200,16 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
             }
         })?;
         if let Some(output) = &output {
-            if fs::read(output).ok().as_deref() != Some(formatted.as_bytes()) {
-                fs::write(output, formatted)?;
+            if output.canonicalize().ok().as_ref() == Some(&path) {
+                if original != formatted {
+                    candidates.push(Write {
+                        path,
+                        before: Some(original.into_bytes()),
+                        after: formatted.into_bytes(),
+                    });
+                }
+            } else {
+                crate::transaction::replace(output, formatted.into_bytes())?;
             }
         } else if original != formatted {
             unchanged = false;
@@ -222,7 +236,8 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
             })
             .ok_or("formatted files must share a filesystem root")?
             .to_owned();
-        publish(&root, candidates)?;
+        let root = crate::transaction::output_root(&root)?;
+        publish(root.path(), candidates)?;
     }
     Ok(!check || unchanged)
 }

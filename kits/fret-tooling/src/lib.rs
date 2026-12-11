@@ -30,6 +30,7 @@ pub mod workbench;
 pub use catalog::{
     load_descriptor_catalog_json, merge_descriptor_catalogs, standard_descriptor_catalog,
 };
+pub use compiler_diagnostics::check_error_with_file_uris;
 pub use diagnostics::{
     Applicability, Diagnostic, RelatedSpan, Severity, SourceDiagnostic, apply_fixes,
     check_blueprint, check_error, projection_diagnostics, source_diagnostics,

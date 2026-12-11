@@ -45,6 +45,30 @@ fn builtin_docs_show_the_canonical_story_source() {
 }
 
 #[test]
+fn fmt_output_replaces_a_file_without_truncating_its_other_links() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("main.fret");
+    let output = root.path().join("out.fret");
+    let other = root.path().join("previous.fret");
+    let original = "@fret(1)\nexport component Main(){row()}\n";
+    fs::write(&source, original).unwrap();
+    fs::write(&output, "previous output").unwrap();
+    fs::hard_link(&output, &other).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(root.path())
+        .args(["fmt", "main.fret", "--output", "out.fret"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
+    assert_eq!(fs::read_to_string(other).unwrap(), "previous output");
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        fret_tooling::format_source(original).unwrap()
+    );
+}
+
+#[test]
 fn disk_and_package_entries_have_the_same_identity() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");

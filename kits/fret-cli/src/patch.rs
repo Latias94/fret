@@ -7,15 +7,15 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintDraft, SandboxLimits, SandboxPolicy, UiBlueprint,
+    SandboxLimits, UiBlueprint,
     asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint},
 };
 use fret_tooling::{
     Source, SourceOverlay,
     catalog::TagScope,
     patch::{
-        PatchBatch, PatchImport, PatchPlan, PatchSnapshot, plan_patch_checked,
-        preview_patch_impact, preview_patch_impact_with,
+        PatchBatch, PatchImport, PatchPlan, PatchSnapshot, patch_approval,
+        preview_patch_impact_with,
     },
     plan_patch,
     project::ProjectCompilation,
@@ -26,11 +26,11 @@ use serde_json::{Value, json};
 
 use crate::{
     CliResult,
-    files::{Files, Sources, read_source},
+    files::{Files, Sources},
     next,
     preview::{self, PreviewOptions},
     set_once, source_option,
-    transaction::{Write, publish, publish_checked, workspace_path},
+    transaction::{Write, publish_checked, workspace_path},
     utf8,
 };
 
@@ -190,13 +190,18 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     {
         return Err("patch batch exceeds the maximum operation count".into());
     }
-    let (files, input) = options.sources.resolve(options.input)?;
+    let (files, input) = if options.commit {
+        options.sources.resolve_for_write(options.input)?
+    } else {
+        options.sources.resolve(options.input)?
+    };
     let root = files.root();
     let uri = files.project_uri(&input)?;
     let mut provider = files.provider()?;
-    let disk = LoadedPatch::read(&files, &mut *provider, &uri, &BTreeMap::new())?;
+    let mut provider = crate::ai::ReadSet::new(&mut *provider);
+    let disk = LoadedPatch::read(&files, &mut provider, &uri, &BTreeMap::new())?;
     let backing = disk.backing(&files);
-    let disk_snapshot = snapshot(&files, &*provider, &uri, &disk, &backing)?;
+    let disk_snapshot = snapshot(&files, &provider, &uri, &disk, &backing)?;
     let baseline = disk_snapshot.baseline();
     if options
         .baseline
@@ -206,7 +211,7 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     }
     let mut current = options.draft.cloned().unwrap_or_default();
     let mut existing = SourceOverlay {
-        provider: &mut *provider,
+        provider: &mut provider,
         sources: &current,
     };
     let authored;
@@ -279,24 +284,7 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         ops: Vec::new(),
     };
     let batch = options.batch.unwrap_or(&empty_batch);
-    let plan = if blueprint.project.is_some() {
-        plan_patch(
-            snapshot,
-            batch,
-            Some(&mut |candidate| {
-                let edited = candidate
-                    .iter()
-                    .map(|(uri, text)| (uri.clone(), Source::new(uri, text)))
-                    .collect();
-                compile_patch_project(&files, &*existing.provider, &uri, &edited)
-                    .and_then(|project| project.ok_or_else(|| "package disappeared".into()))
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            }),
-        )?
-    } else {
-        plan_patch_checked(snapshot, batch, files.catalog().tags())?
-    };
+    let plan = plan_patch(snapshot, batch, None)?;
     for name in plan.drafts.keys() {
         let name = name.as_str();
         if !permitted.contains(name) {
@@ -310,11 +298,9 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
             return Err(format!("aliased patch source {name}: {alias}").into());
         }
     }
-    if options.commit && options.approval != plan.approval.as_deref() {
-        return Err("patch approval does not match the baseline and operation batch".into());
-    }
     let mut before_options = options.preview.clone();
     before_options.catalog = files.catalog().clone();
+    before_options.restricted = true;
     before_options.png = false;
     let (before, baseline_mount) = preview::preview_patch_baseline(
         &mut existing,
@@ -322,78 +308,80 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         &blueprint.blueprint,
         &before_options,
     )?;
-    let impact = baseline_mount
-        .filter(|_| !plan.drafts.is_empty())
-        .map(|mount| {
-            let bindgen = fret_bindgen::Options::default();
-            let signatures = |module: &fret_data::patch::CompiledModule| {
-                fret_bindgen::abi_signatures(module, &bindgen).map_err(|error| error.to_string())
-            };
-            if blueprint.project.is_some() {
-                preview_patch_impact_with(
-                    snapshot,
-                    &plan,
-                    mount,
-                    |drafts| {
-                        let mut sources = current.clone();
-                        if let Some(drafts) = drafts {
-                            sources.extend(drafts.clone());
-                        }
-                        let project =
-                            compile_patch_project(&files, &*existing.provider, &uri, &sources)
-                                .map_err(|error| error.to_string())?
-                                .ok_or("package disappeared")?;
-                        Ok(project.0)
-                    },
-                    signatures,
-                )
-            } else {
-                preview_patch_impact(snapshot, &plan, mount, signatures)
-            }
-            .map_or_else(
-                |error| json!({"error": error.to_string()}),
-                |report| json!(report),
-            )
-        });
     current.extend(
         plan.drafts
             .iter()
             .map(|(uri, source)| (uri.clone(), source.clone())),
     );
     let mut overlay = SourceOverlay {
-        provider: &mut *provider,
+        provider: &mut provider,
         sources: &current,
     };
-    // The preview uses isolated tree and store instances with no host action handlers.
-    let candidate = LoadedPatch::read(&files, &mut overlay, &uri, &current)?;
+    let mut verified = crate::ai::ReadSet::new(&mut overlay);
+    let candidate = LoadedPatch::read(&files, &mut verified, &uri, &current)?;
+    blueprint.verify_shared_inputs(&candidate, &current)?;
     let after_options = PreviewOptions {
         catalog: files.catalog().clone(),
+        restricted: true,
         ..options.preview.clone()
     };
     let after = if let Some(project) = &candidate.project {
-        preview::preview_project(&mut overlay, &uri, project, &after_options)?
+        preview::preview_project(&mut verified, &uri, project, &after_options)?
     } else {
-        preview::preview_draft(
-            &mut overlay,
-            &uri,
-            &BlueprintDraft::new(candidate.blueprint.clone()),
-            &after_options,
-            &SandboxPolicy::trusted(),
-            None,
-        )?
+        preview::preview_loaded(&mut verified, &uri, &candidate.blueprint, &after_options)?
     };
     let next_baseline = self::snapshot(
         &files,
-        &overlay,
+        &verified,
         &uri,
         &candidate,
         &candidate.backing(&files),
     )?
     .baseline();
-    let success = !after.report.has_failures();
+    let asset_digest = verified.digest(&files);
+    let verify_assets = |files: &Files, provider: &mut dyn AssetProvider| -> CliResult<()> {
+        let mut evidence = crate::ai::ReadSet::new(provider);
+        evidence.replay(verified.assets.keys());
+        if evidence.digest(files) != asset_digest {
+            return Err("verified candidate assets changed during patch publication".into());
+        }
+        Ok(())
+    };
+    let success = !before.has_failures() && !after.report.has_failures();
+    let approval =
+        success.then(|| patch_approval(batch, &format!("{next_baseline}{asset_digest}")));
+    if options.commit && options.approval != approval.as_deref() {
+        return Err("patch approval does not match the verified candidate read-set".into());
+    }
+    let impact = baseline_mount
+        .filter(|_| !plan.drafts.is_empty())
+        .map(|mount| {
+            let bindgen = fret_bindgen::Options::default();
+            preview_patch_impact_with(
+                snapshot,
+                &plan,
+                mount,
+                |drafts| {
+                    Ok(if drafts.is_some() {
+                        &candidate.blueprint
+                    } else {
+                        &blueprint.blueprint
+                    }
+                    .clone())
+                },
+                |module| {
+                    fret_bindgen::abi_signatures(module, &bindgen)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .map_or_else(
+                |error| json!({"error": error.to_string()}),
+                |report| json!(report),
+            )
+        });
     // Publish the requested preview first so an unwritable image cannot leave an applied patch.
     if let (Some(path), Some(png)) = (options.preview_output, after.png) {
-        publish_preview(path, png)?;
+        crate::transaction::replace(path, png)?;
     }
     if success && options.commit {
         let mut writes = Vec::with_capacity(plan.drafts.len());
@@ -443,11 +431,28 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
                 {
                     return Err("stale patch baseline: entry or imported source changed".into());
                 }
-                Ok(())
+                let mut overlay = SourceOverlay {
+                    provider: &mut *fresh_provider,
+                    sources: &current,
+                };
+                let proposed = LoadedPatch::read(&fresh_files, &mut overlay, &fresh_uri, &current)?;
+                if self::snapshot(
+                    &fresh_files,
+                    &overlay,
+                    &fresh_uri,
+                    &proposed,
+                    &proposed.backing(&fresh_files),
+                )?
+                .baseline()
+                    != next_baseline
+                {
+                    return Err("verified candidate inputs changed before patch publication".into());
+                }
+                verify_assets(&fresh_files, &mut overlay)
             },
             || {
                 let (fresh_files, fresh_input) = fresh_sources()?;
-                if disk.project.is_some() {
+                {
                     let fresh_uri = fresh_files.project_uri(&fresh_input)?;
                     let mut provider = fresh_files.provider()?;
                     let fresh = LoadedPatch::read(
@@ -468,7 +473,7 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
                     {
                         return Err("package inputs changed during patch publication".into());
                     }
-                    return Ok(());
+                    verify_assets(&fresh_files, &mut *provider)?;
                 }
                 verify_read_only_sources(&fresh_files, &disk.blueprint, &backing, |uri| {
                     plan.drafts.contains_key(uri)
@@ -481,7 +486,7 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         "protocol": 2,
         "baseline": plan.baseline,
         "draft_baseline": next_baseline,
-        "approval": plan.approval,
+        "approval": approval,
         "status": if !success { "failed" } else if options.commit { "committed" } else { "sandboxed" },
         "sources": current.keys().collect::<Vec<_>>(),
         "diff": diff,
@@ -507,10 +512,18 @@ pub(super) fn plan_for_verification(
     if batch.ops.len() > SandboxLimits::default().max_patch_ops_per_batch {
         return Err("patch batch exceeds the maximum operation count".into());
     }
-    let loaded = LoadedPatch::read(files, provider, uri, &BTreeMap::new())?;
-    let snapshot = snapshot(files, provider, uri, &loaded, &loaded.backing(files))?;
+    let snapshot = planning_snapshot(files, provider, uri)?;
     let plan = plan_patch(&snapshot, batch, None)?;
     Ok((snapshot, plan))
+}
+
+pub(super) fn planning_snapshot(
+    files: &Files,
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+) -> CliResult<PatchSnapshot> {
+    let loaded = LoadedPatch::read(files, provider, uri, &BTreeMap::new())?;
+    snapshot(files, provider, uri, &loaded, &loaded.backing(files))
 }
 
 struct LoadedPatch {
@@ -520,6 +533,31 @@ struct LoadedPatch {
 }
 
 impl LoadedPatch {
+    fn verify_shared_inputs(
+        &self,
+        next: &Self,
+        drafts: &BTreeMap<String, Source>,
+    ) -> CliResult<()> {
+        if let (Some(before), Some(after)) = (&self.project, &next.project) {
+            let inputs: BTreeMap<_, _> = before.input_fingerprints().collect();
+            for (path, digest) in after.input_fingerprints() {
+                if let Some(expected) = inputs.get(&path)
+                    && *expected != digest
+                    && !after
+                        .sources
+                        .get(&path)
+                        .is_some_and(|source| drafts.get(source.uri()) == Some(source))
+                {
+                    return Err(format!(
+                        "package input changed during patch planning: {}",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
     fn read(
         files: &Files,
         provider: &mut dyn AssetProvider,
@@ -559,16 +597,24 @@ impl LoadedPatch {
     }
 
     fn backing(&self, files: &Files) -> BackingPaths {
-        if let Some(project) = &self.project {
-            return project
-                .sources
-                .iter()
-                .filter_map(|(path, source)| {
-                    Some((AssetUri::new(source.uri()).ok()?, Some(path.clone())))
-                })
-                .collect();
-        }
-        backing_paths(files, &self.blueprint)
+        self.sources
+            .keys()
+            .map(|uri| {
+                (
+                    uri.clone(),
+                    backing_path(files, uri).or_else(|| {
+                        self.project
+                            .as_ref()?
+                            .sources
+                            .iter()
+                            .find_map(|(path, source)| {
+                                (source.uri() == uri.as_str() && path.is_absolute())
+                                    .then(|| path.clone())
+                            })
+                    }),
+                )
+            })
+            .collect()
     }
 }
 
@@ -578,12 +624,7 @@ fn compile_patch_project(
     uri: &AssetUri,
     overlay: &BTreeMap<String, Source>,
 ) -> CliResult<Option<(UiBlueprint, ProjectCompilation)>> {
-    let Some(project) = files.compile_project_with(|path| {
-        let uri = files.project_uri(path).ok()?;
-        overlay
-            .get(uri.as_str())
-            .map(|source| source.text().as_bytes().to_vec())
-    }) else {
+    let Some(project) = files.compile_target(std::slice::from_ref(uri), overlay)? else {
         return Ok(None);
     };
     let (blueprint, diagnostics) =
@@ -603,6 +644,7 @@ fn backing_path(files: &Files, uri: &AssetUri) -> Option<PathBuf> {
     files.disk_path(uri)?.canonicalize().ok()
 }
 
+#[cfg(test)]
 fn backing_paths(files: &Files, blueprint: &UiBlueprint) -> BackingPaths {
     blueprint
         .dependencies
@@ -623,28 +665,12 @@ fn snapshot(
         catalog: files.catalog().descriptors().clone(),
         ..PatchSnapshot::default()
     };
-    let lock = files
-        .root()
-        .join(fret_tooling::registry_lock::FRET_LOCK_FILE);
-    match read_source(files.root(), &lock) {
-        Ok(bytes) => {
-            snapshot.context.lock_digests.insert(
-                fret_tooling::registry_lock::FRET_LOCK_FILE.into(),
-                sha256(&bytes),
-            );
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    snapshot.context.catalog_digest = files.resolution_digest();
     if let Some(project) = &loaded.project {
-        for (path, bytes) in project.input_files() {
-            if path.extension().is_none_or(|ext| ext != "fret") {
-                snapshot
-                    .context
-                    .lock_digests
-                    .insert(path.display().to_string(), sha256(bytes));
-            }
-        }
+        snapshot
+            .context
+            .lock_digests
+            .insert("package-inputs".into(), project.input_digest());
     }
     for (uri, source) in &loaded.sources {
         let text = source.text();
@@ -661,9 +687,11 @@ fn snapshot(
         };
         for import in DocumentIndex::new(uri.as_str(), text).imports() {
             let target = if let Some(project) = &loaded.project {
-                let Some(target) = backing[uri]
-                    .as_deref()
-                    .and_then(|path| project.import_target(path, &import.path))
+                let Some(target) = project
+                    .sources
+                    .iter()
+                    .find(|(_, source)| source.uri() == uri.as_str())
+                    .and_then(|(path, _)| project.import_target(path, &import.path))
                 else {
                     continue;
                 };
@@ -721,30 +749,6 @@ fn verify_read_only_sources(
         if bytes.as_ref() != original.bytes() || backing_path(files, uri) != backing[uri] {
             return Err(stale().into());
         }
-    }
-    Ok(())
-}
-
-fn publish_preview(path: &Path, png: Vec<u8>) -> CliResult<()> {
-    let parent = path
-        .parent()
-        .ok_or("expected a preview directory")?
-        .canonicalize()?;
-    let path = parent.join(path.file_name().ok_or("expected a preview filename")?);
-    let before = match read_source(&parent, &path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if before.as_deref() != Some(&png) {
-        publish(
-            &parent,
-            vec![Write {
-                path,
-                before,
-                after: png,
-            }],
-        )?;
     }
     Ok(())
 }

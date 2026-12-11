@@ -6,7 +6,9 @@ use std::{
 };
 
 use crate::{
-    CliResult, next, set_once,
+    CliResult,
+    files::PinnedDirectory,
+    next, set_once,
     transaction::{Write, publish},
 };
 
@@ -89,6 +91,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
 
 fn scaffold(template: &Template, destination: &Path) -> CliResult<()> {
     let destination = std::path::absolute(destination)?;
+    for dir in destination
+        .ancestors()
+        .filter(|dir| dir.join(".fret-transaction.json").is_file())
+    {
+        crate::transaction::recover(&PinnedDirectory::new(dir)?)?;
+    }
     let ancestor = destination
         .ancestors()
         .find(|path| path.is_dir())

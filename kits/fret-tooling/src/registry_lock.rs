@@ -73,7 +73,8 @@ impl ProjectionLock {
     }
 }
 
-pub(crate) fn valid_sha256(digest: &str) -> bool {
+/// Checks a canonical SHA-256 object address before it is used as a filename.
+pub fn valid_sha256(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()

@@ -261,6 +261,7 @@ impl Session {
                 let args: PreviewArgs = decode(arguments)?;
                 let path = self.path(&args.entry)?;
                 let mut options = preview_options(args.options, args.template, args.data);
+                options.restricted = true;
                 if let Some(draft) = self.drafts.get(&path).and_then(|drafts| drafts.last()) {
                     let preview = PreviewOptions {
                         entry: options.entry.or_else(|| draft.preview.entry.clone()),

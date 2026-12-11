@@ -73,6 +73,7 @@ struct Backend {
     client: Client,
     workspace: Arc<Mutex<Workspace>>,
     watch_files: AtomicBool,
+    catalog: Option<PathBuf>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -80,8 +81,9 @@ impl Backend {
     fn new(client: Client, shutdown: Arc<AtomicBool>, catalog: Option<PathBuf>) -> Self {
         Self {
             client,
-            workspace: Arc::new(Mutex::new(Workspace::new(catalog))),
+            workspace: Arc::new(Mutex::new(Workspace::new(catalog.clone()))),
             watch_files: false.into(),
+            catalog,
             shutdown,
         }
     }
@@ -219,10 +221,12 @@ impl LanguageServer for Backend {
     async fn initialized(&self, _: InitializedParams) {
         if self.watch_files.load(Ordering::Relaxed) {
             let client = self.client.clone();
+            let catalog = self.catalog.clone();
             tokio::spawn(async move {
-                let watchers = [
+                let mut watchers: Vec<_> = [
                     "**/*.fret".to_owned(),
                     format!("**/{FRET_LOCK_FILE}"),
+                    "**/fret.lock".to_owned(),
                     format!("**/{MANIFEST_FILENAME}"),
                     format!("**/*{CONTROL_CATALOG_SUFFIX}"),
                 ]
@@ -232,6 +236,28 @@ impl LanguageServer for Backend {
                     kind: None,
                 })
                 .collect();
+                if let Some(path) = catalog.and_then(|path| std::path::absolute(path).ok())
+                    && let Some(parent) = path.parent().and_then(Uri::from_file_path)
+                    && let Some(name) = path.file_name().and_then(|name| name.to_str())
+                {
+                    let pattern = name
+                        .chars()
+                        .map(|character| {
+                            if "[]*?{}".contains(character) {
+                                format!("[{character}]")
+                            } else {
+                                character.to_string()
+                            }
+                        })
+                        .collect::<String>();
+                    watchers.push(FileSystemWatcher {
+                        glob_pattern: GlobPattern::Relative(RelativePattern {
+                            base_uri: OneOf::Right(parent),
+                            pattern,
+                        }),
+                        kind: None,
+                    });
+                }
                 let registration = Registration {
                     id: "fret-workspace-sources".to_owned(),
                     method: "workspace/didChangeWatchedFiles".to_owned(),

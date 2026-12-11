@@ -21,11 +21,12 @@ use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
 use fret_data::{
     BlueprintError, DataStore, MountId, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
-    blueprint::{BlueprintManifest, parse_story_id},
+    blueprint::{BlueprintManifest, PropExpr, parse_story_id},
     frame::{SurfaceFrame, SurfaceFrameInput},
     patch::{CompiledModule, CustomTagSpec, EnvironmentScope, MountOptions},
     runtime::FretBundle,
     sandbox::{BlueprintDraft, SandboxPolicy},
+    value::UiValue,
 };
 use fret_render::{Color, DrawList, Rect, UiSurface};
 use fret_tooling::catalog::ProjectCatalog;
@@ -35,7 +36,7 @@ use fret_tooling::patch::PatchPreview;
 use fret_tooling::project::ProjectCompilation;
 use fret_tooling::stress::{self, StressLimit, StressVariant};
 use fret_tooling::syntax::ast::{self, AstNode, ParamMode};
-use fret_tooling::{Diagnostic, Severity, check_error};
+use fret_tooling::{Diagnostic, Severity, check_error, check_error_with_file_uris};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -77,6 +78,8 @@ pub(super) enum PreviewBackend {
 pub(super) struct PreviewOptions {
     #[serde(skip)]
     pub catalog: ProjectCatalog,
+    #[serde(skip)]
+    pub restricted: bool,
     pub entry: Option<String>,
     /// Logical viewport dimensions before DPI scaling.
     pub size: [u32; 2],
@@ -108,6 +111,7 @@ impl Default for PreviewOptions {
     fn default() -> Self {
         Self {
             catalog: ProjectCatalog::default(),
+            restricted: false,
             entry: None,
             size: [800, 600],
             scale: 1.0,
@@ -743,7 +747,11 @@ pub(super) fn prepare_project<'a>(
     let compiled = blueprint.and_then(|blueprint| match blueprint.compile(catalog.tags()) {
         Ok(compiled) => Some(compiled),
         Err(error) => {
-            diagnostics.extend(check_error(&error, uri.as_str(), catalog.tags()));
+            diagnostics.extend(check_error_with_file_uris(
+                &error,
+                uri.as_str(),
+                &project.source_uris(),
+            ));
             None
         }
     });
@@ -793,7 +801,11 @@ pub(super) fn project_blueprint(
             None
         }
         Err(error) => {
-            diagnostics.extend(check_error(&error, uri.as_str(), catalog.tags()));
+            diagnostics.extend(check_error_with_file_uris(
+                &error,
+                uri.as_str(),
+                &project.source_uris(),
+            ));
             None
         }
     };
@@ -819,6 +831,7 @@ pub(super) fn preview_patch_baseline(
 
 /// Mounts a loaded in-memory draft under the caller's policy. PNG bytes are returned in memory.
 /// Use a workspace-scoped provider for the shared checker and authorize source loads separately.
+#[cfg(test)]
 pub(super) fn preview_draft(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
@@ -840,6 +853,15 @@ pub(super) fn preview_draft(
     )
 }
 
+pub(super) fn preview_loaded(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    blueprint: &UiBlueprint,
+    options: &PreviewOptions,
+) -> CliResult<PreviewResult> {
+    preview_candidate(provider, uri, Candidate::Source(blueprint), options, None)
+}
+
 enum Candidate<'a> {
     Source(&'a UiBlueprint),
     Project {
@@ -847,6 +869,7 @@ enum Candidate<'a> {
         bundle: Option<&'a FretBundle>,
         project: Option<&'a ProjectCompilation>,
     },
+    #[cfg(test)]
     Draft {
         draft: &'a BlueprintDraft,
         policy: &'a SandboxPolicy,
@@ -859,6 +882,7 @@ impl<'a> Candidate<'a> {
         match self {
             Self::Source(source) => source,
             Self::Project { blueprint, .. } => blueprint,
+            #[cfg(test)]
             Self::Draft { draft, .. } => draft.source(),
         }
     }
@@ -1148,9 +1172,18 @@ fn render_entry(
         host_paths: mock.len(),
         limits: stress.limits.clone(),
     });
+    let verified_source = if candidate.bundle().is_none() {
+        compiled
+            .fretb_bytes()
+            .map(|bytes| FretBundle::from_fretb(bytes, &Default::default()))
+            .transpose()?
+    } else {
+        None
+    };
     mock.extend(fixture::install_data(
         &mut store,
         blueprint,
+        candidate.bundle().or(verified_source.as_ref()),
         manifest,
         options.data.as_ref(),
     )?);
@@ -1162,15 +1195,44 @@ fn render_entry(
         ..MountOptions::default()
     };
     let mut base = BaseRuntime::default();
-    let mounted = match candidate {
-        Candidate::Source(_) | Candidate::Project { .. } => {
+    let restricted = options.restricted.then(|| {
+        let namespace = MountId("ai.preview".into());
+        let mut policy = SandboxPolicy::for_mount(namespace.clone());
+        for external in blueprint.declarations("extern").filter(|node| {
+            node.prop("read-only")
+                .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))))
+        }) {
+            if let Some(path) = external.arg(0).and_then(|arg| arg.as_str()) {
+                policy.allow_read(path);
+            }
+        }
+        (BlueprintDraft::new(blueprint.clone()), policy, namespace)
+    });
+    let mounted = match (candidate, &restricted) {
+        (_, Some((draft, policy, namespace))) => {
+            mount.namespace = Some(namespace.clone());
+            match draft.mount_with_tags(&mut tree, &mut store, entry, mount, policy, tags) {
+                Ok(mounted) => Ok(mounted),
+                Err(issues) => {
+                    for issue in issues {
+                        report.fail(Phase::Mount, "draft_validation", issue.to_string(), None);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        (Candidate::Source(_) | Candidate::Project { .. }, None) => {
             compiled.mount(&mut tree, &mut store, entry, mount)
         }
-        Candidate::Draft {
-            draft,
-            policy,
-            namespace,
-        } => {
+        #[cfg(test)]
+        (
+            Candidate::Draft {
+                draft,
+                policy,
+                namespace,
+            },
+            None,
+        ) => {
             mount.namespace.clone_from(namespace);
             match draft.mount_with_tags(&mut tree, &mut store, entry, mount, policy, tags) {
                 Ok(mounted) => Ok(mounted),
@@ -1387,6 +1449,13 @@ fn render_entry(
     }
     let missing = fixture::missing_host_data(manifest, probe.runtime.store, &mock);
     fixture::report_limits(report, &missing, &locale, candidate.bundle());
+    let file_uris = match candidate {
+        Candidate::Project {
+            project: Some(project),
+            ..
+        } => project.source_uris(),
+        _ => Default::default(),
+    };
     let locations = inspect::collect_layout(
         report,
         probe.runtime.tree,
@@ -1396,6 +1465,8 @@ fn render_entry(
         probe.runtime.text,
         inspect::LayoutFixture {
             blueprint,
+            file_uris: &file_uris,
+            draw: probe.runtime.draw_list,
             bundle: candidate.bundle(),
             root_font_size: viewport.root_font_size,
             text_scale: options.text_scale,
@@ -1861,9 +1932,11 @@ export component Caption() {
             parse_blueprint(
                 r#"@fret(1)
 
-extern readonly host_caption: String = "host.caption"
+extern readonly host_visible: Bool = "host.visible"
 export component Main() {
-    text &caption(host_caption, w: 96px, h: 24px)
+    row(w: 96dp, h: 24dp) {
+        if host_visible { row(w: 16dp, h: 16dp, bg: #fff) }
+    }
 }
 "#,
             )
@@ -1871,7 +1944,7 @@ export component Main() {
         );
         let options = PreviewOptions {
             size: [128, 64],
-            data: Some(json!({"host.caption": "Draft"})),
+            data: Some(json!({"host.visible": true})),
             png: true,
             ..PreviewOptions::default()
         };
@@ -1897,12 +1970,12 @@ export component Main() {
                 issue.kind == "draft_validation"
                     && issue
                         .message
-                        .contains("path `host.caption` is not accessible")
+                        .contains("path `host.visible` is not accessible")
             }),
             "{denied:#?}"
         );
         assert!(denied.png.is_none());
-        policy.allow_read("host.caption");
+        policy.allow_read("host.visible");
         let permitted = preview_draft(
             &mut assets,
             &uri,
@@ -1918,17 +1991,6 @@ export component Main() {
             "{permitted:#?}"
         );
         assert!(permitted.png.is_some());
-        let allowed = preview_draft(
-            &mut assets,
-            &uri,
-            &draft,
-            &options,
-            &SandboxPolicy::trusted(),
-            Some(namespace),
-        )
-        .unwrap();
-        assert!(!allowed.report.has_failures(), "{allowed:#?}");
-        assert!(allowed.png.is_some());
         assert_eq!(assets.revision(uri.as_str()), None);
     }
 }

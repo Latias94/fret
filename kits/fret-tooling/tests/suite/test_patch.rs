@@ -403,7 +403,7 @@ fn approval_requires_one_validation_of_the_complete_candidate_snapshot() {
         assert_eq!(candidate[untouched], "@fret(1)\n");
         assert!(candidate[URI].contains("opacity: 0.9"));
         if candidate[peer] == candidate[URI] {
-            Ok(())
+            Ok(fret_tooling::sha256(b"verified imports"))
         } else {
             Err("opacity differs across projections".into())
         }
@@ -593,6 +593,39 @@ fn replacement_rejects_leading_and_trailing_comments() {
             matches!(plan_patch(&original, &batch(&original, vec![operation]), None), Err(PatchError::Conflict(message)) if message.contains("outer comments"))
         );
     }
+}
+
+#[test]
+fn positional_replacements_use_the_leaf_tag_and_the_original_argument_index() {
+    let source = "@fret(1)\nexport component Dialog() { text &caption(\"Before\", w: 80dp) }\n";
+    let parsed = parse(source);
+    let actuals = parsed
+        .root()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::Actual)
+        .collect::<Vec<_>>();
+    let target = at_path(source, PatchRole::Actual, SyntaxKind::Actual);
+    let replace = |target, node| PatchOp::Replace {
+        target,
+        expect: PatchNodeExpect {
+            kind: PatchRole::Actual,
+            digest: patch_declaration_digest(node),
+        },
+        replacement: "\"After\"".into(),
+    };
+    let (draft, _) = apply(source, vec![replace(target.clone(), &actuals[0])]);
+    assert_eq!(draft, source.replace("Before", "After"));
+    let mut second = target;
+    *second.path.as_mut().unwrap().last_mut().unwrap() += 1;
+    let snapshot = snapshot(source);
+    assert!(matches!(
+        plan_patch(
+            &snapshot,
+            &batch(&snapshot, vec![replace(second, &actuals[1])]),
+            None
+        ),
+        Err(PatchError::Conflict(_))
+    ));
 }
 
 #[test]

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
+use crate::upgrade::native::NativeUpgradeFs;
 use fret_tooling::{
     sha256,
     upgrade::{
-        FileTree, NativeUpgradeFs, ProjectionSnapshot, ProjectionSource, UpgradeError, UpgradeFs,
-        UpgradeState,
+        FileTree, ProjectionSnapshot, ProjectionSource, UpgradeError, UpgradeFs, UpgradeState,
     },
 };
 

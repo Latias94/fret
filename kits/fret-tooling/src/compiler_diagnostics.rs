@@ -259,7 +259,7 @@ impl Diagnostic {
     }
 }
 
-fn compiler_code(code: &str) -> &'static str {
+pub(crate) fn compiler_code(code: &str) -> &'static str {
     const CODES: &[&str] = &[
         "E101", "E102", "E103", "E104", "E105", "E108", "E109", "E201", "E202", "E204", "E205",
         "E206", "E207", "E210", "E211", "E212", "E213", "E214", "E215", "E216", "E301", "E309",
@@ -293,7 +293,17 @@ impl fmt::Display for Diagnostic {
 
 /// Adapts parser, loader, and compiler diagnostics to one public wire format.
 pub fn check_error(error: &BlueprintError, uri: &str, _tags: &[CustomTagSpec]) -> Vec<Diagnostic> {
+    check_error_with_file_uris(error, uri, &BTreeMap::new())
+}
+
+/// Resolves file IDs for package-compiled snapshots that carry no embedded URI.
+pub fn check_error_with_file_uris(
+    error: &BlueprintError,
+    uri: &str,
+    file_uris: &BTreeMap<u32, &str>,
+) -> Vec<Diagnostic> {
     if error.diagnostics.is_empty() {
+        let uri = file_uris.get(&error.span.file_id).copied().unwrap_or(uri);
         let mut result = Diagnostic::unresolved(uri, &error.message);
         result.span = error.span.into();
         apply_code_prefix(&mut result);
@@ -302,7 +312,13 @@ pub fn check_error(error: &BlueprintError, uri: &str, _tags: &[CustomTagSpec]) -
     error
         .diagnostics
         .iter()
-        .map(|diagnostic| adapt_source(diagnostic, uri, Severity::Error))
+        .map(|diagnostic| {
+            let uri = file_uris
+                .get(&diagnostic.span.file_id)
+                .copied()
+                .unwrap_or(uri);
+            adapt_source(diagnostic, uri, Severity::Error)
+        })
         .collect()
 }
 

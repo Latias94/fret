@@ -123,6 +123,41 @@ fn validates_all_touched_sources_and_only_publishes_a_verified_set() {
 }
 
 #[test]
+fn apply_and_verify_rejects_a_candidate_action_without_a_sandbox_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = "@fret(1)\nexport component Main() { row(w: 50dp, h: 30dp) }\n";
+    let proposed = r#"@fret(1)
+action save() = "host.save"
+export component Main() {
+    row(w: 50dp, h: 30dp, role: .button, a11y_label: "Save") {
+        on press => emit save()
+    }
+}
+"#;
+    fs::write(root.join("main.fret"), source).unwrap();
+    let result = edit(
+        root,
+        vec![replacement("main.fret", source, source, proposed)],
+        false,
+    );
+    assert_eq!(result["status"], "rolled_back", "{result}");
+    assert!(
+        result["verification"][0]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "draft_validation"
+                && issue["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("action is not allowed")),
+        "{result}"
+    );
+    assert_eq!(fs::read_to_string(root.join("main.fret")).unwrap(), source);
+}
+
+#[test]
 fn applies_a_protocol_two_patch_through_the_same_verifier() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

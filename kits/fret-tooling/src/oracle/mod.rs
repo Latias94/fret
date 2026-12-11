@@ -13,7 +13,7 @@ mod visual;
 mod wake;
 
 pub use annotate::{OverlayMark, append_overlay, overlay_marks};
-pub use contrast::{TextContrastInput, inspect_text_contrast};
+pub use contrast::{TextContrastInput, TextContrastPaint, inspect_text_contrast};
 pub use descenders::{DescenderCheck, inspect_glyph_descenders};
 pub use geometry::inspect_geometry;
 pub use interactive::{
@@ -30,6 +30,7 @@ pub use interactive::{
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
+    inspect_layout_with_file_uris,
 };
 pub use renderer::{RestingQuads, inspect_resting_quads, inspect_zero_ink, warmed_upload_finding};
 pub use text_scale::{

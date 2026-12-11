@@ -223,7 +223,12 @@ impl Planner<'_> {
         }
         check_expect(old.as_ref(), expect, false)?;
         let parent = &list;
-        let fragment = Fragment::in_parent(parent, replacement)?;
+        let fragment = Fragment::in_parent(
+            parent,
+            old.as_ref().unwrap_or(parent),
+            old.is_some(),
+            replacement,
+        )?;
         if fragment.node.kind() != kind || declaration_name(&fragment.node).as_deref() != Some(name)
         {
             return Err(conflict("replacement changes the declaration slot"));

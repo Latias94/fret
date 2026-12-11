@@ -14,7 +14,7 @@ use fret_data::{
 use fret_tooling::{
     Applicability, Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes,
     catalog::{ProjectCatalog, ProjectCatalogError, TagScope},
-    check_blueprint, check_error,
+    check_blueprint, check_error, check_error_with_file_uris,
     diagnostics::{
         SourceDiagnostic, deprecation_diagnostics, distinct_compiler_diagnostics,
         projection_diagnostics, source_diagnostics,
@@ -27,7 +27,7 @@ use fret_tooling::{
 use crate::{
     CliResult,
     files::{Files, Sources, read_source},
-    transaction::{Write, publish, workspace_path},
+    transaction::{Write, workspace_path},
     write_output,
 };
 
@@ -97,7 +97,12 @@ pub(super) fn run(
     entry: Option<&str>,
     options: Options,
 ) -> CliResult<bool> {
-    let (mut files, path) = match sources.resolve(input) {
+    let resolved = if options.fix {
+        sources.resolve_for_write(input)
+    } else {
+        sources.resolve(input)
+    };
+    let (mut files, path) = match resolved {
         Ok(files) => files,
         Err(error) => {
             let error = error.downcast::<ProjectCatalogError>()?;
@@ -110,7 +115,19 @@ pub(super) fn run(
     let catalog = files.catalog();
     let mut provider = files.provider()?;
     let report = if options.fix {
-        fix(&files, &mut *provider, &uris, project, entry, &options)?
+        fix(
+            &files,
+            &mut *provider,
+            &uris,
+            project,
+            entry,
+            &options,
+            || {
+                let (mut fresh, path) = sources.resolve(input)?;
+                let (uris, project) = fresh.project_uris(&path)?;
+                Ok((fresh, uris, project))
+            },
+        )?
     } else {
         inspect(
             &files,
@@ -174,43 +191,95 @@ pub(super) fn inspect(
     schema: bool,
     policy: Option<&SandboxPolicy>,
 ) -> CliResult<Report> {
-    let package = if let [uri] = uris {
-        files.compile_entry(uri)?
-    } else {
-        files.compile_project()
-    };
-    if let Some(package) = package {
-        return inspect_package(
-            package,
-            files.catalog(),
-            provider.package_roots(),
-            uris,
+    inspect_target(
+        files,
+        provider,
+        uris,
+        Inspection {
+            project,
             entry,
             schema,
             policy,
-        );
-    }
-    inspect_sources_with_policy(
-        provider,
-        uris,
+        },
+        &BTreeMap::new(),
+    )
+    .map(|(report, _)| report)
+}
+
+#[derive(Clone, Copy)]
+struct Inspection<'a> {
+    project: bool,
+    entry: Option<&'a str>,
+    schema: bool,
+    policy: Option<&'a SandboxPolicy>,
+}
+
+fn inspect_target(
+    files: &Files,
+    provider: &mut dyn AssetProvider,
+    uris: &[AssetUri],
+    inspection: Inspection<'_>,
+    overlay: &BTreeMap<String, Source>,
+) -> CliResult<(Report, String)> {
+    let Inspection {
         project,
-        files.catalog(),
         entry,
         schema,
         policy,
-    )
+    } = inspection;
+    let mut provider = SourceOverlay {
+        provider,
+        sources: overlay,
+    };
+    let mut evidence = crate::ai::ReadSet::new(&mut provider);
+    let package = files.compile_target(uris, overlay)?;
+    let inputs = package.as_ref().map(ProjectCompilation::input_digest);
+    let catalog = files.catalog();
+    let report = if let Some(package) = package {
+        inspect_package(package, catalog, &mut evidence, uris, entry, schema, policy)?
+    } else {
+        inspect_sources_with_policy(&mut evidence, uris, project, catalog, entry, schema, policy)?
+    };
+    let digest = fret_tooling::sha256(&serde_json::to_vec(&(
+        uris.iter().map(AssetUri::as_str).collect::<Vec<_>>(),
+        files.resolution_digest(),
+        inputs,
+        evidence.digest(files),
+    ))?);
+    Ok((report, digest))
 }
 
 fn inspect_package(
     package: ProjectCompilation,
     catalog: &ProjectCatalog,
-    roots: &PackageRoots,
+    provider: &mut dyn AssetProvider,
     uris: &[AssetUri],
     entry: Option<&str>,
     schema: bool,
     policy: Option<&SandboxPolicy>,
 ) -> CliResult<Report> {
-    let mut diagnostics = project_diagnostics(&package, roots, catalog);
+    let mut diagnostics = project_diagnostics(&package, provider.package_roots(), catalog);
+    let read: BTreeSet<_> = package.sources.values().map(Source::uri).collect();
+    for uri in uris.iter().filter(|uri| {
+        uri.rel_path().ends_with(".fret")
+            && !read.contains(uri.as_str())
+            && package.export_source(uri).is_none()
+            && !package.matches_entry(uri)
+    }) {
+        match provider.fetch(uri.as_str()) {
+            AssetStatus::Ready { bytes, .. } => {
+                diagnostics.extend(syntax_diagnostics(
+                    uri.as_str(),
+                    bytes.as_ref(),
+                    catalog.descriptors(),
+                ));
+            }
+            _ => diagnostics.push(Diagnostic::unresolved(
+                uri.as_str(),
+                "requested source was not read by the package compiler and could not be loaded",
+            )),
+        }
+    }
     limit_package_warnings(&mut diagnostics, uris);
     let mut schema =
         schema.then(|| ProjectSchema::with_catalog(catalog.tags(), catalog.descriptors()));
@@ -255,13 +324,11 @@ fn inspect_package(
                     }
                 }
             }
-            Err(error) => {
-                let uri = package
-                    .source_file_ids()
-                    .find_map(|(id, source)| (id == error.span.file_id).then(|| source.uri()))
-                    .unwrap_or("fret.toml");
-                diagnostics.extend(check_error(&error, uri, catalog.tags()));
-            }
+            Err(error) => diagnostics.extend(check_error_with_file_uris(
+                &error,
+                "fret.toml",
+                &package.source_uris(),
+            )),
         }
     }
     sort_diagnostics(&mut diagnostics);
@@ -680,45 +747,23 @@ fn fix(
     project: bool,
     entry: Option<&str>,
     options: &Options,
+    resolve: impl Fn() -> CliResult<(Files, Vec<AssetUri>, bool)>,
 ) -> CliResult<Report> {
-    let root = files.root();
-    let catalog = files.catalog();
+    let pinned = files.fix_root(uris);
+    let root = pinned.path();
     let mut originals = BTreeMap::new();
     let mut overlay = BTreeMap::<String, Source>::new();
     let mut applied = BTreeSet::new();
     let mut original_report = None;
     let policy = options.policy();
-    let report = loop {
-        let mut provider = SourceOverlay {
-            provider,
-            sources: &overlay,
-        };
-        let schema = options.schema_output.is_some();
-        let package = files.compile_project_with(|path| {
-            let uri = files.project_uri(path).ok()?;
-            Some(overlay.get(uri.as_str())?.text().as_bytes().to_vec())
-        });
-        let report = if let Some(package) = package {
-            inspect_package(
-                package,
-                catalog,
-                provider.package_roots(),
-                uris,
-                entry,
-                schema,
-                policy.as_ref(),
-            )?
-        } else {
-            inspect_sources_with_policy(
-                &mut provider,
-                uris,
-                project,
-                catalog,
-                entry,
-                schema,
-                policy.as_ref(),
-            )?
-        };
+    let inspection = Inspection {
+        project,
+        entry,
+        schema: options.schema_output.is_some(),
+        policy: policy.as_ref(),
+    };
+    let (report, digest) = loop {
+        let (report, digest) = inspect_target(files, provider, uris, inspection, &overlay)?;
         let mut edits = BTreeMap::<_, Vec<_>>::new();
         for item in report.diagnostics.iter().filter(|item| {
             !item.edits.is_empty()
@@ -762,17 +807,17 @@ fn fix(
                 // Every returned span and version must describe the files still on disk.
                 return Ok(original_report.unwrap_or(report));
             }
-            break report;
+            break (report, digest);
         }
         if original_report.is_none() {
             original_report = Some(report);
         }
     };
     let writes = overlay
-        .into_iter()
+        .iter()
         .filter_map(|(uri, edited)| {
-            let (path, original) = originals.remove(&uri)?;
-            (original != edited).then(|| Write {
+            let (path, original) = originals.remove(uri)?;
+            (original != *edited).then(|| Write {
                 path,
                 before: Some(original.text().as_bytes().to_vec()),
                 after: edited.text().as_bytes().to_vec(),
@@ -780,7 +825,90 @@ fn fix(
         })
         .collect::<Vec<_>>();
     if !writes.is_empty() {
-        publish(root, writes)?;
+        let verify = |overlay: &BTreeMap<String, Source>| -> CliResult<()> {
+            let (fresh, uris, project) = resolve()?;
+            let mut provider = fresh.provider()?;
+            let (_, actual) = inspect_target(
+                &fresh,
+                &mut *provider,
+                &uris,
+                Inspection {
+                    project,
+                    ..inspection
+                },
+                overlay,
+            )?;
+            if actual != digest {
+                return Err("check inputs changed before fixes could be published".into());
+            }
+            Ok(())
+        };
+        let transaction_root = if pinned.path().starts_with(files.root()) {
+            files.pinned_root()
+        } else {
+            pinned
+        };
+        crate::transaction::publish_checked(
+            transaction_root,
+            writes,
+            || verify(&overlay),
+            || verify(&BTreeMap::new()),
+        )?;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, fs};
+
+    use super::*;
+
+    #[test]
+    fn fixes_roll_back_if_the_final_compiler_read_set_changes() {
+        for recheck in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let source = root.join("src/main.fret");
+            let dependency = root.join("src/panel.fret");
+            let original = "@fret(1)\nimport \"./panel.fret\" as panel\nexport component Main() { row(opacit: 0.7) { panel::Panel() } }\n";
+            let panel = "@fret(1)\nexport component Panel() { row(w: 20dp) }\n";
+            fs::create_dir(root.join("src")).unwrap();
+            fs::write(root.join("fret.toml"), "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n").unwrap();
+            fs::write(&source, original).unwrap();
+            fs::write(&dependency, panel).unwrap();
+            let sources = Sources::default();
+            let (mut files, path) = sources.resolve(&source).unwrap();
+            let (uris, project) = files.project_uris(&path).unwrap();
+            let mut provider = files.provider().unwrap();
+            let checks = Cell::new(0);
+            let error = fix(
+                &files,
+                &mut *provider,
+                &uris,
+                project,
+                None,
+                &Options::default(),
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == recheck {
+                        fs::write(&dependency, panel.replace("20dp", "40dp"))?;
+                    }
+                    let (mut fresh, path) = sources.resolve(&source)?;
+                    let (uris, project) = fresh.project_uris(&path)?;
+                    Ok((fresh, uris, project))
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("check inputs changed"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), original);
+            assert_eq!(
+                fs::read_to_string(&dependency).unwrap(),
+                panel.replace("20dp", "40dp")
+            );
+        }
+    }
 }

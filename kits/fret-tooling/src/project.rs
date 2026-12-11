@@ -12,14 +12,14 @@ use fret_data::{
     runtime::{BundleError, FretBundle},
 };
 
-use crate::{Diagnostic, Source, catalog::compiler_manifest};
+use crate::{Diagnostic, Source};
 
 mod embedded;
 
 pub use embedded::EmbeddedPackages;
 pub use fret_compiler::{
-    AbiSnapshot, MANIFEST_FILENAME, MemoryPackageFs, PackageManifest, PackageRole, diff_app_abi,
-    normalize_contained_path, parse_manifest,
+    AbiSnapshot, MANIFEST_FILENAME, MemoryPackageFs, PackageManifest, PackageRole, blake3_64,
+    diff_app_abi, normalize_contained_path, parse_manifest,
 };
 
 /// Splits a v1 package import into its package ID and `[exports]` key.
@@ -47,12 +47,8 @@ pub fn package_import(path: &str) -> Option<(&str, String)> {
 
 /// Parses a package manifest when only its authored metadata is needed.
 pub fn read_manifest(source: &str) -> Result<PackageManifest, String> {
-    let (package, _, diagnostics) = parse_manifest(
-        &fret_compiler::MemoryPackageFs::new(),
-        "",
-        &compiler_manifest(source),
-        None,
-    );
+    let (package, _, diagnostics) =
+        parse_manifest(&fret_compiler::MemoryPackageFs::new(), "", source, None);
     if let Some(error) = diagnostics
         .iter()
         .find(|item| item.severity == fret_compiler::Severity::Error)
@@ -110,11 +106,13 @@ where
 pub struct ProjectCompilation {
     pub diagnostics: Vec<Diagnostic>,
     pub bundle: Option<FretBundle>,
+    pub fretb: Option<Vec<u8>>,
     pub abi: Option<AbiSnapshot>,
     pub sources: BTreeMap<PathBuf, Source>,
     anchor: PathBuf,
     package: String,
     files: BTreeMap<String, Vec<u8>>,
+    origins: BTreeMap<PathBuf, String>,
     manifests: BTreeMap<PathBuf, PackageManifest>,
     entry: Option<String>,
 }
@@ -125,27 +123,20 @@ impl ProjectCompilation {
     }
 
     pub fn matches_entry(&self, uri: &AssetUri) -> bool {
-        if self
-            .entry_source()
-            .is_some_and(|source| source.uri() == uri.as_str())
-        {
-            return true;
-        }
-        let Some(manifest) = self.manifests.get(&self.anchor.join(&self.package)) else {
-            return false;
-        };
-        if uri.package_id() != Some(&manifest.name) {
-            return false;
-        }
-        let export = if uri.rel_path().is_empty() {
-            ".".to_owned()
-        } else {
-            format!("./{}", uri.rel_path())
-        };
-        manifest
-            .exports
-            .get(&export)
-            .is_some_and(|path| Some(path) == manifest.entry.as_ref())
+        self.entry_source().is_some_and(|entry| {
+            entry.uri() == uri.as_str() || self.export_source(uri) == Some(entry)
+        })
+    }
+
+    /// Identifies the compiler input behind a public package facade.
+    pub fn export_source(&self, uri: &AssetUri) -> Option<&Source> {
+        let package = uri.package_id()?;
+        let (root, manifest) = self
+            .manifests
+            .iter()
+            .find(|(_, manifest)| manifest.name == package)?;
+        let (_, export) = package_import(uri.as_str())?;
+        self.sources.get(&root.join(manifest.exports.get(&export)?))
     }
 
     /// Builds a source-backed adapter for consumers needing `MountedBlueprint` and bindgen metadata.
@@ -155,7 +146,7 @@ impl ProjectCompilation {
         }
         let files = self
             .package_files()
-            .map(|(name, bytes)| (name.clone(), compiler_input(Path::new(name), bytes)));
+            .map(|(name, bytes)| (name.clone(), bytes.clone()));
         UiBlueprint::from_package_files(&self.package, files).map(Some)
     }
 
@@ -168,11 +159,39 @@ impl ProjectCompilation {
             })
     }
 
+    pub fn source_uris(&self) -> BTreeMap<u32, &str> {
+        self.source_file_ids()
+            .map(|(id, source)| (id, source.uri()))
+            .collect()
+    }
+
     /// Exact compiler inputs, including manifests and non-source assets.
     pub fn input_files(&self) -> impl Iterator<Item = (PathBuf, &[u8])> {
         self.files
             .iter()
             .map(|(path, bytes)| (self.anchor.join(path), bytes.as_slice()))
+    }
+
+    pub fn set_input_origins(&mut self, origins: BTreeMap<PathBuf, String>) {
+        self.origins = origins;
+    }
+
+    pub fn input_digest(&self) -> String {
+        let inputs = self.input_fingerprints().collect::<Vec<_>>();
+        crate::sha256(&serde_json::to_vec(&inputs).expect("inputs are JSON serializable"))
+    }
+
+    pub fn input_fingerprints(&self) -> impl Iterator<Item = (PathBuf, String)> + '_ {
+        self.input_files().map(|(path, bytes)| {
+            let input = (
+                self.origins.get(&path),
+                self.sources.get(&path).map(Source::uri),
+                crate::sha256(bytes),
+            );
+            let digest =
+                crate::sha256(&serde_json::to_vec(&input).expect("input is JSON serializable"));
+            (path, digest)
+        })
     }
 
     pub(crate) fn app_source_pair(&self, file: u32) -> Option<(&str, &str)> {
@@ -276,17 +295,6 @@ fn join_relative(root: &Path, relative: &str) -> Option<PathBuf> {
         })
 }
 
-fn compiler_input(path: &Path, bytes: &[u8]) -> Vec<u8> {
-    if path
-        .file_name()
-        .is_some_and(|name| name == MANIFEST_FILENAME)
-        && let Ok(text) = std::str::from_utf8(bytes)
-    {
-        return compiler_manifest(text).into_owned().into_bytes();
-    }
-    bytes.to_vec()
-}
-
 /// Compiles the actual package and captures the authored modules read by the compiler.
 pub fn compile_project(
     fs: &impl PackageFs,
@@ -307,7 +315,7 @@ pub fn compile_project(
         |relative: &Path| {
             let relative = relative.to_str()?;
             if let Some(bytes) = files.borrow().get(relative) {
-                return Some(compiler_input(Path::new(relative), bytes));
+                return Some(bytes.clone());
             }
             let physical = path(relative);
             let bytes = fs.read_bytes(physical.to_str()?)?;
@@ -319,9 +327,10 @@ pub fn compile_project(
                     .entry(physical.clone())
                     .or_insert_with(|| Source::new(source_uri(&physical), text));
             }
-            let input = compiler_input(&physical, &bytes);
-            files.borrow_mut().insert(relative.to_owned(), bytes);
-            Some(input)
+            files
+                .borrow_mut()
+                .insert(relative.to_owned(), bytes.clone());
+            Some(bytes)
         },
         |directory: &Path| fs.list_dir(anchor.join(directory).to_str()?),
         |relative: &Path| {
@@ -379,12 +388,14 @@ pub fn compile_project(
         .collect();
     Some(ProjectCompilation {
         diagnostics,
+        fretb: bundle.as_ref().and(fretb),
         bundle,
         abi: abi_snapshot,
         sources: sources.into_inner(),
         anchor: anchor.to_owned(),
         package,
         files,
+        origins: BTreeMap::new(),
         manifests,
         entry,
     })

@@ -8,7 +8,8 @@ use std::{
 };
 
 use fret_data::asset::{
-    AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, PackageRoots,
+    load_blueprint,
 };
 use fret_tooling::{
     DocumentIndex, SourceOverlay,
@@ -84,7 +85,7 @@ pub(super) fn context(
     if input.is_none() {
         return Ok(context_pack(catalog, &targets, &[]));
     }
-    if let Some(package) = files.compile_project() {
+    if let Some(package) = files.compile_target(&[files.project_uri(&path)?], &BTreeMap::new())? {
         if let Some(issue) = package
             .diagnostics
             .iter()
@@ -148,7 +149,7 @@ pub(super) fn fixes(input: &Path, sources: &Sources) -> CliResult<Value> {
     let uri = files.project_uri(&path)?;
     let mut provider = files.provider()?;
     let mut evidence = ReadSet::new(&mut *provider);
-    let package = files.compile_project();
+    let package = files.compile_target(std::slice::from_ref(&uri), &BTreeMap::new())?;
     let indexes: Vec<_> = if let Some(package) = &package {
         package
             .sources
@@ -204,16 +205,17 @@ pub(super) fn fixes(input: &Path, sources: &Sources) -> CliResult<Value> {
             catalog,
             &scope,
             |candidate| {
-                if let Some(proposed) = files.compile_project_with(|path| {
-                    let uri = files.project_uri(path).ok()?;
-                    (uri.as_str() == candidate.uri()).then(|| candidate.text().as_bytes().to_vec())
-                }) {
-                    return proposed
-                        .diagnostics
-                        .iter()
-                        .all(|item| item.severity != fret_tooling::Severity::Error);
-                }
                 let drafts = BTreeMap::from([(candidate.uri().to_owned(), candidate.clone())]);
+                match files.compile_target(std::slice::from_ref(&uri), &drafts) {
+                    Ok(Some(proposed)) => {
+                        return proposed
+                            .diagnostics
+                            .iter()
+                            .all(|item| item.severity != fret_tooling::Severity::Error);
+                    }
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
                 let mut overlay = SourceOverlay {
                     provider: &mut evidence,
                     sources: &drafts,
@@ -368,16 +370,53 @@ fn print_json(output: &impl Serialize) -> CliResult<()> {
     Ok(())
 }
 
-struct ReadSet<'a> {
+pub(super) struct ReadSet<'a> {
     provider: &'a mut dyn AssetProvider,
-    assets: BTreeMap<String, AssetStatus>,
+    pub(super) assets: BTreeMap<String, AssetStatus>,
 }
 
 impl<'a> ReadSet<'a> {
-    fn new(provider: &'a mut dyn AssetProvider) -> Self {
+    pub(super) fn new(provider: &'a mut dyn AssetProvider) -> Self {
         Self {
             provider,
             assets: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn digest(&self, files: &crate::files::Files) -> String {
+        let inputs = self
+            .assets
+            .iter()
+            .map(|(name, status)| {
+                let origin = match status {
+                    AssetStatus::Ready {
+                        bytes: AssetBytes::Static(_),
+                        ..
+                    } => Some("embedded".to_owned()),
+                    AssetStatus::Ready { .. } => AssetUri::new(name)
+                        .ok()
+                        .and_then(|uri| files.disk_path(&uri))
+                        .and_then(|path| path.canonicalize().ok())
+                        .map(|path| fret_tooling::sha256(path.as_os_str().as_encoded_bytes())),
+                    _ => None,
+                };
+                let (kind, detail) = match status {
+                    AssetStatus::Ready { bytes, .. } => {
+                        ("ready", fret_tooling::sha256(bytes.as_ref()))
+                    }
+                    AssetStatus::NotFound => ("missing", String::new()),
+                    AssetStatus::Pending => ("pending", String::new()),
+                    AssetStatus::Error(error) => ("error", error.to_string()),
+                };
+                (name, origin, kind, detail)
+            })
+            .collect::<Vec<_>>();
+        fret_tooling::sha256(&serde_json::to_vec(&inputs).expect("inputs are JSON serializable"))
+    }
+
+    pub(super) fn replay(&mut self, names: impl IntoIterator<Item = impl AsRef<str>>) {
+        for name in names {
+            self.fetch(name.as_ref());
         }
     }
 }
@@ -389,6 +428,10 @@ impl AssetProvider for ReadSet<'_> {
 
     fn supports_scheme(&self, scheme: &str) -> bool {
         self.provider.supports_scheme(scheme)
+    }
+
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        self.provider.companion_palette_candidates(package)
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {

@@ -56,6 +56,97 @@ fn check_fix_applies_parser_and_property_edits_in_one_run() {
 }
 
 #[test]
+fn check_fix_uses_the_requested_package_and_its_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = root.join("app");
+    let panel = root.join("panel");
+    let app_source = "@fret(1)\nexport component Main() { text('Unchanged') }\n";
+    let panel_source = "@fret(1)\nexport component Panel() { text('Fixed') }\n";
+    for (package, entry, source) in [(&app, "main", app_source), (&panel, "panel", panel_source)] {
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join(format!("src/{entry}.fret")), source).unwrap();
+    }
+    std::fs::write(
+        app.join("fret.toml"),
+        "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[controls]\ncatalog = 'absent.json'\n",
+    ).unwrap();
+    std::fs::write(
+        panel.join("fret.toml"),
+        "[package]\nname = '@vendor/panel'\nversion = '1.0.0'\nrole = 'library'\n[exports]\n'.' = 'src/panel.fret'\n[controls]\ncatalog = 'panel.json'\n",
+    ).unwrap();
+    std::fs::write(panel.join("panel.json"), "[]").unwrap();
+    let check = |options: &[&str]| {
+        Command::new(FRET)
+            .current_dir(&app)
+            .args([
+                "check",
+                "@vendor/panel/src/panel.fret",
+                "--package",
+                "@vendor/panel=../panel",
+                "--format",
+                "json",
+            ])
+            .args(options)
+            .output()
+            .unwrap()
+    };
+    let before = check(&[]);
+    assert!(!before.status.success());
+    let diagnostics: Vec<Value> = serde_json::from_slice(&before.stdout).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|item| item["uri"] == "@vendor/panel/src/panel.fret"),
+        "{diagnostics:?}"
+    );
+    success(&check(&["--fix"]));
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/main.fret")).unwrap(),
+        app_source
+    );
+    assert_eq!(
+        std::fs::read_to_string(panel.join("src/panel.fret")).unwrap(),
+        panel_source.replace('\'', "\"")
+    );
+}
+
+#[test]
+fn check_reports_syntax_errors_in_a_requested_unreferenced_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("fret.toml"),
+        "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.fret"),
+        "@fret(1)\nexport component Main() { row }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/unused.fret"),
+        "@fret(1)\ncomponent Broken(\n",
+    )
+    .unwrap();
+    let output = Command::new(FRET)
+        .current_dir(root)
+        .args(["check", "src/unused.fret", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let diagnostics: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|item| item["uri"] == "src/unused.fret" && item["severity"] == "error"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn check_sandbox_reports_capabilities_and_top_module_contributions() {
     let dir = tempfile::tempdir().unwrap();
     for (file, text) in [

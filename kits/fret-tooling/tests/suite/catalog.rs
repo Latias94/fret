@@ -24,6 +24,14 @@ entry = "src/main.fret"
 [controls]
 catalog = "controls/scrubber.fret-controls.json"
 "#;
+    assert_eq!(
+        fret_tooling::project::read_manifest(manifest)
+            .unwrap()
+            .controls
+            .unwrap()
+            .catalog,
+        "controls/scrubber.fret-controls.json",
+    );
     let load = |explicit: Option<&Path>| {
         ProjectCatalog::load(
             Some(Path::new("project/fret.toml")),
@@ -127,6 +135,48 @@ fn project_catalog_rejects_malformed_content_and_controller_collisions() {
         assert_eq!(error.path, path);
         assert!(error.message.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn runtime_catalog_snapshots_preserve_types_and_survive_many_hot_edits() {
+    use fret_data::schema::PropType;
+    use std::path::Path;
+
+    let project = |name: &str| {
+        ProjectCatalog::load(None, Some(Path::new("controls.json")), |_| {
+            Ok(scrubber_json().replace("Scrubber", name).replace(
+                r#""properties": ["#,
+                r#""properties": [{"key":"custom-label","type":"String","nullable":true,"modes":["fixed"],"forward":false,"effects":["control"]},"#,
+            ))
+        })
+        .unwrap()
+    };
+    let original = project("Scrubber");
+    let runtime = original
+        .tags()
+        .iter()
+        .find(|tag| tag.tag == "scrubber")
+        .unwrap();
+    assert_eq!(
+        runtime
+            .properties()
+            .find(|prop| prop.name == "custom-label")
+            .unwrap()
+            .kind,
+        PropType::Value(fret_data::ValueKind::Str)
+    );
+    for index in 0..1025 {
+        let name = format!("Scrubber{index}");
+        let edited = project(&name);
+        assert!(
+            edited
+                .tags()
+                .iter()
+                .any(|tag| tag.tag == name.to_ascii_lowercase())
+        );
+        assert!(!edited.tags().iter().any(|tag| tag.tag == "scrubber"));
+    }
+    assert_eq!(runtime.tag, "scrubber");
 }
 
 fn scrubber_json() -> &'static str {

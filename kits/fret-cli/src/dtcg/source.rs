@@ -51,18 +51,19 @@ pub(super) fn position(source: &str, start: u32) -> (usize, usize) {
     (line, column)
 }
 
+fn import_literals(module: &ast::Module) -> impl Iterator<Item = syntax::SyntaxToken> + '_ {
+    module.items().filter_map(|item| {
+        let node = item.syntax().clone();
+        if let Some(import) = ast::Import::cast(node.clone()) {
+            import.source()
+        } else {
+            ast::Reexport::cast(node)?.source()
+        }
+    })
+}
+
 fn import_paths(module: &ast::Module) -> impl Iterator<Item = String> + '_ {
-    module
-        .items()
-        .filter_map(|item| {
-            let node = item.syntax().clone();
-            if let Some(import) = ast::Import::cast(node.clone()) {
-                import.source()
-            } else {
-                ast::Reexport::cast(node)?.source()
-            }
-        })
-        .filter_map(|token| decode_string_literal(token.text()))
+    import_literals(module).filter_map(|token| decode_string_literal(token.text()))
 }
 
 pub(super) fn standalone(source: &str) -> Result<Module, Error> {
@@ -93,7 +94,8 @@ pub fn load_modules(
     Ok(loader.modules)
 }
 
-pub(super) fn load_entry(
+#[doc(hidden)]
+pub fn load_entry(
     provider: &mut dyn AssetProvider,
     uri: &AssetUri,
 ) -> Result<(AssetUri, BTreeMap<AssetUri, Module>), Error> {
@@ -101,6 +103,65 @@ pub(super) fn load_entry(
     let entry = loader.entry_target(uri.clone())?;
     loader.load(entry.clone())?;
     Ok((entry, loader.modules))
+}
+
+pub(super) fn color_probe(
+    modules: &BTreeMap<AssetUri, Module>,
+    entry: &AssetUri,
+    query: &str,
+    theme: Option<&str>,
+) -> Option<fret_render::Color> {
+    use fret_tooling::project::{MemoryPackageFs, compile_project};
+    use std::{fmt::Write as _, path::Path};
+
+    let names: BTreeMap<_, _> = modules
+        .keys()
+        .enumerate()
+        .map(|(index, uri)| (uri, format!("module_{index}.fret")))
+        .collect();
+    let mut fs = MemoryPackageFs::new();
+    let entry_name = names.get(entry)?;
+    fs.insert_bytes("probe/fret.toml", format!(
+        "[package]\nname = 'probe'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/{entry_name}'\n"
+    ).into_bytes());
+    for (uri, module) in modules {
+        let name = names.get(uri)?;
+        let mut text = module.syntax.syntax().text().to_owned();
+        let literals = import_literals(&module.syntax).collect::<Vec<_>>();
+        for token in literals.into_iter().rev() {
+            let target = module.imports.get(&decode_string_literal(token.text())?)?;
+            let span = token.range();
+            let name = names.get(target)?;
+            text.replace_range(
+                span.start as usize..span.end as usize,
+                &format!("\"./{name}\""),
+            );
+        }
+        if uri == entry {
+            let theme = theme.map_or_else(String::new, |name| format!(" @theme(apply: {name})"));
+            writeln!(text, "\nexport component DtcgColorProbe() {{ row{theme} {{ text(\"probe\", color: {query}) }} }}").ok()?;
+        }
+        fs.insert_bytes(format!("probe/src/{name}"), text.into_bytes());
+    }
+    let bundle =
+        compile_project(&fs, Path::new("probe"), |path| path.display().to_string())?.bundle?;
+    let mut tree = fret_core::UiTree::new();
+    let mount = bundle
+        .mount(
+            "DtcgColorProbe",
+            &mut tree,
+            &mut fret_data::DataStore::new(),
+            Default::default(),
+        )
+        .ok()?;
+    let [parent] = tree.children(mount.root()) else {
+        return None;
+    };
+    let [node] = tree.children(*parent) else {
+        return None;
+    };
+    tree.node_typography_ink(*node)?;
+    Some(tree.node_foreground(*node))
 }
 
 struct Loader<'a> {

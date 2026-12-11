@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use fret_core::{
     NodeId, NodeKind, NodeStyle, PointerFilter, UiTree,
     layout::{AvailableSpace, Direction, Display, LayoutDirection, Length, ViewportMetrics},
@@ -75,6 +77,7 @@ impl LayoutSource<'_> {
         node: NodeId,
         property: Option<&str>,
         message: &str,
+        file_uris: &BTreeMap<u32, &str>,
     ) -> Option<RelatedSpan> {
         let span = property
             .and_then(|prop| self.mount.property_source(node, prop))
@@ -82,10 +85,12 @@ impl LayoutSource<'_> {
         let snapshot = self
             .blueprint
             .and_then(|blueprint| blueprint.source_snapshot(span.file_id));
-        if span.file_id != 0 && snapshot.is_none() {
-            return None;
-        }
-        Some(RelatedSpan::at(snapshot, span, self.uri, message))
+        let uri = file_uris
+            .get(&span.file_id)
+            .copied()
+            .or_else(|| snapshot?.uri().map(|uri| uri.as_str()))
+            .or_else(|| (span.file_id == 0).then_some(self.uri))?;
+        Some(RelatedSpan::at(snapshot, span, uri, message))
     }
 }
 
@@ -123,15 +128,20 @@ struct Clip {
 }
 
 pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
-    inspect(input, None)
+    inspect_layout_with_file_uris(input, None, &BTreeMap::new())
 }
 
 /// Includes the actual surface edge in overflow checks, independent of the root box size.
 pub fn inspect_layout_in_viewport(input: LayoutInput<'_>, viewport: Rect) -> LayoutInspection {
-    inspect(input, Some(viewport))
+    inspect_layout_with_file_uris(input, Some(viewport), &BTreeMap::new())
 }
 
-fn inspect(input: LayoutInput<'_>, viewport: Option<Rect>) -> LayoutInspection {
+/// Uses physical URIs for package-compiled source snapshots.
+pub fn inspect_layout_with_file_uris(
+    input: LayoutInput<'_>,
+    viewport: Option<Rect>,
+    file_uris: &BTreeMap<u32, &str>,
+) -> LayoutInspection {
     let LayoutInput {
         tree,
         root,
@@ -221,7 +231,7 @@ fn inspect(input: LayoutInput<'_>, viewport: Option<Rect>) -> LayoutInspection {
         let mut zero_axes = intentional_zero;
         if inspect && style.display != Display::Contents {
             let mut issue = |kind, measurements, overflow_px| {
-                let mut issue = layout_issue(tree, source, node, kind, measurements);
+                let mut issue = layout_issue(tree, source, node, kind, measurements, file_uris);
                 issue.finding.overflow_px = overflow_px;
                 result.issues.push(issue);
             };
@@ -398,6 +408,7 @@ fn layout_issue(
     node: NodeId,
     kind: LayoutIssueKind,
     measurements: Measurements,
+    file_uris: &BTreeMap<u32, &str>,
 ) -> LayoutIssue {
     use LayoutIssueKind::*;
     let (rule, message, property, container, status) = match kind {
@@ -468,12 +479,13 @@ fn layout_issue(
     if let Some(source) = source {
         finding
             .related_spans
-            .extend(source.related(node, property, "Inspected node"));
+            .extend(source.related(node, property, "Inspected node", file_uris));
         if let Some(container) = container {
             finding.related_spans.extend(source.related(
                 container,
                 Some("clip-children"),
                 "Clipping container",
+                file_uris,
             ));
         }
     }

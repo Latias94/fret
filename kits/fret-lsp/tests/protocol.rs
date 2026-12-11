@@ -1863,6 +1863,138 @@ fn app_with_tile(path: &str) -> String {
 }
 
 #[tokio::test]
+async fn file_rename_refuses_to_leave_a_manifest_export_pointing_at_the_old_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let main =
+        "@fret(1)\nimport \"./tile.fret\" as tile\nexport component Main() { tile::Tile() }\n";
+    let tile = "@fret(1)\nexport component Tile() { row() }\n";
+    let manifest = format!("{APP_MANIFEST}[exports]\n\"./tile.fret\" = \"src/tile.fret\"\n");
+    package(
+        &root,
+        &manifest,
+        &[("main.fret", main), ("tile.fret", tile)],
+    );
+    let file = uri(&root.join("src/main.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&file, 1, main).await;
+    let diagnostics = lsp.diagnostics(&file, Some(1)).await;
+    assert!(
+        diagnostics.iter().all(|issue| issue["severity"] != 1),
+        "{diagnostics:?}"
+    );
+    let params = at(&file, main, main.find("./tile.fret").unwrap() + 2);
+    assert!(
+        lsp.request("textDocument/prepareRename", params.clone())
+            .await
+            .is_null()
+    );
+    let mut rename = params;
+    rename["newName"] = json!("other.fret");
+    let response = lsp.response("textDocument/rename", rename).await;
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("entry or exports"),
+        "{response}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("fret.toml")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/tile.fret")).unwrap(),
+        tile
+    );
+}
+
+#[tokio::test]
+async fn mis_cased_manifest_offers_a_two_step_case_rename() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let main = "@fret(1)\nexport component Main() { row() }\n";
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.fret"), main).unwrap();
+    let mis_cased = root.join("Fret.toml");
+    fs::write(&mis_cased, APP_MANIFEST).unwrap();
+    let file = uri(&root.join("src/main.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&file, 1, main).await;
+    let diagnostics = lsp.diagnostics(&file, Some(1)).await;
+    let diagnostic = diagnostics
+        .iter()
+        .find(|item| item["code"] == "E601")
+        .unwrap();
+    let actions = lsp
+        .request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": file}, "range": diagnostic["range"],
+                "context": {"diagnostics": [diagnostic], "only": ["quickfix"]}
+            }),
+        )
+        .await;
+    let edits = actions[0]["edit"]["documentChanges"].as_array().unwrap();
+    assert_eq!(edits.len(), 2, "{actions}");
+    assert_eq!(edits[0]["oldUri"], uri(&mis_cased).as_str());
+    assert_eq!(edits[0]["newUri"], edits[1]["oldUri"]);
+    assert_eq!(edits[1]["newUri"], uri(&root.join("fret.toml")).as_str());
+}
+
+#[tokio::test]
+async fn utf16_desync_invalidates_importers_until_a_full_resync() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let main =
+        "@fret(1)\nimport \"./tile.fret\" as tile\nexport component Main() { tile::Tile() }\n";
+    let tile = "@fret(1)\n// 🦊\nexport component Tile() { row() }\n";
+    package(
+        &root,
+        APP_MANIFEST,
+        &[("main.fret", main), ("tile.fret", tile)],
+    );
+    let entry = uri(&root.join("src/main.fret"));
+    let imported = uri(&root.join("src/tile.fret"));
+    let lookup = at(&entry, main, main.find("::Tile").unwrap() + 2);
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&imported, 1, tile).await;
+    lsp.diagnostics(&imported, Some(1)).await;
+    lsp.open(&entry, 1, main).await;
+    assert!(lsp.diagnostics(&entry, Some(1)).await.is_empty());
+    assert_eq!(
+        lsp.request("textDocument/definition", lookup.clone()).await[0]["uri"],
+        imported.as_str()
+    );
+    let split = json!({"line": 1,"character": 4});
+    lsp.change(
+        &imported,
+        2,
+        json!([{"range":{"start":split,"end":split},"text":"x"}]),
+    )
+    .await;
+    assert!(lsp.diagnostics(&imported, Some(2)).await.is_empty());
+    assert!(
+        lsp.diagnostics(&entry, Some(1))
+            .await
+            .iter()
+            .any(|issue| issue["severity"] == 1)
+    );
+    lsp.change(&imported, 3, json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":" "}])).await;
+    assert!(
+        lsp.request("textDocument/definition", lookup.clone())
+            .await
+            .is_null()
+    );
+    lsp.change(&imported, 4, json!([{"text":tile}])).await;
+    assert!(lsp.diagnostics(&entry, Some(1)).await.is_empty());
+    assert_eq!(
+        lsp.request("textDocument/definition", lookup).await[0]["uri"],
+        imported.as_str()
+    );
+}
+
+#[tokio::test]
 async fn manifest_updates_open_imports_through_the_registered_watcher() {
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
@@ -1883,11 +2015,14 @@ async fn manifest_updates_open_imports_through_the_registered_watcher() {
     let main_uri = uri(&app.join("src/main.fret"));
     let definition = at(&main_uri, main, main.find("Tile").unwrap());
     let watch = |kind| json!({"changes": [{"uri": uri(&manifest), "type": kind}]});
-    let mut lsp = Session::with_capabilities(
+    let catalog = root.join("custom-catalog.json");
+    let mut lsp = Session::with_catalog(
         &root,
         json!({"workspace": {
             "didChangeWatchedFiles": {"dynamicRegistration": true}
         }}),
+        Value::Null,
+        Some(catalog.clone()),
     )
     .await;
     let registration = lsp.accept_registration().await;
@@ -1895,12 +2030,24 @@ async fn manifest_updates_open_imports_through_the_registered_watcher() {
     let watchers = registration[0]["registerOptions"]["watchers"]
         .as_array()
         .unwrap();
-    for pattern in ["**/*.fret", "**/fret.toml"] {
+    for pattern in [
+        "**/*.fret",
+        "**/fret.toml",
+        "**/fret.lock",
+        "**/fret-lock.json",
+    ] {
         assert!(
             watchers.contains(&json!({"globPattern": pattern})),
             "{watchers:?}"
         );
     }
+    assert!(
+        watchers.contains(
+            &json!({"globPattern": {"baseUri": uri(&root), "pattern": "custom-catalog.json"}})
+        ),
+        "{watchers:?}"
+    );
+    fs::write(catalog, "[]").unwrap();
 
     lsp.open(&main_uri, 1, main).await;
     assert!(

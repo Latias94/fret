@@ -180,7 +180,7 @@ fn checked_package_patch_and_impact_use_manifest_exports() {
     let plan = plan_patch(
         &snapshot,
         &batch,
-        Some(&mut |candidate| load(candidate, SKIN).map(|_| ())),
+        Some(&mut |candidate| load(candidate, SKIN).map(|_| sha256(SKIN.as_bytes()))),
     )
     .unwrap();
     assert!(plan.approval.is_some());
@@ -217,7 +217,7 @@ fn checked_package_patch_and_impact_use_manifest_exports() {
 
     let private = SKIN.replace("'./panel'", "'./other'");
     assert!(matches!(
-        plan_patch(&snapshot, &batch, Some(&mut |candidate| load(candidate, &private).map(|_| ()))),
+        plan_patch(&snapshot, &batch, Some(&mut |candidate| load(candidate, &private).map(|_| sha256(private.as_bytes())))),
         Err(PatchError::Conflict(message)) if message.contains("E603")
     ));
 }

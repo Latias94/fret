@@ -105,7 +105,7 @@ fn import_layer(
 pub fn fret_to_dtcg(source: &str, theme: Option<&str>) -> Result<String, Error> {
     let uri = AssetUri::new("src/tokens.fret").map_err(|error| invalid("", error.to_string()))?;
     let modules = BTreeMap::from([(uri.clone(), source::standalone(source)?)]);
-    export(fret::Interchange::new(&uri, &modules)?.read(theme)?)
+    export(fret::Interchange::new(&uri, &modules)?.read(theme, &modules)?)
 }
 
 /// Loads the entry and its imports, then exports its base tokens and optional named theme.
@@ -117,7 +117,7 @@ pub fn fret_to_dtcg_with_provider(
     theme: Option<&str>,
 ) -> Result<String, Error> {
     let (entry, modules) = source::load_entry(provider, root)?;
-    export(fret::Interchange::new(&entry, &modules)?.read(theme)?)
+    export(fret::Interchange::new(&entry, &modules)?.read(theme, &modules)?)
 }
 
 /// Exports base tokens and each named token theme in `$extensions.fret.modes`.
@@ -131,14 +131,14 @@ pub fn fret_to_dtcg_modes_with_provider(
     let (entry, modules) = source::load_entry(provider, root)?;
     let interchange = fret::Interchange::new(&entry, &modules)?;
     let mut modes = Object::new();
-    for name in interchange.theme_names() {
-        let mode = interchange.read(Some(&name))?;
+    for (name, id) in interchange.visible_themes() {
+        let mode = interchange.read_visible(Some(id), &modules)?;
         modes.insert(name, export_json(mode)?);
     }
-    let mut base = if !modes.is_empty() && !interchange.has_base() {
+    let mut base = if !modes.is_empty() && !interchange.has_visible_base() {
         Value::Object(Object::new())
     } else {
-        export_json(interchange.read(None)?)?
+        export_json(interchange.read_visible(None, &modules)?)?
     };
     modes::attach(&mut base, modes)?;
     Ok(format!("{}\n", json::to_string_pretty(&base)))
@@ -168,9 +168,8 @@ pub struct ColorSlot {
 pub fn color_layers(
     root: &AssetUri,
     modules: &BTreeMap<AssetUri, source::Module>,
-    color_literal: impl FnMut(&str) -> Option<Color>,
 ) -> Result<Vec<ColorLayer>, Error> {
-    fret::Interchange::new(root, modules)?.color_layers(color_literal)
+    fret::Interchange::new(root, modules)?.color_layers(modules)
 }
 
 fn export(document: Document) -> Result<String, Error> {

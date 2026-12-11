@@ -55,6 +55,57 @@ fn cli_baseline(root: &Path, more: &[&str]) -> Value {
 }
 
 #[test]
+fn patch_and_mcp_preview_restrict_actions_in_loose_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = r#"@fret(1)
+action save() = "host.save"
+export component Entry() {
+    row(w: 50dp, h: 30dp, role: .button, a11y_label: "Save") {
+        on press => emit save()
+    }
+}
+"#;
+    fs::write(root.join("entry.fret"), source).unwrap();
+    let output = command(
+        root,
+        &["patch", "entry.fret", "--sandbox", "--format=json"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["approval"].is_null());
+    let replies = session(
+        root,
+        false,
+        &[
+            json!({"jsonrpc":"2.0", "id":"init", "method":"initialize", "params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            tool(1, "preview_check", json!({"entry":"entry.fret"})),
+        ],
+    );
+    assert_eq!(replies[1]["result"]["isError"], true);
+    for issues in [
+        &report["preview"]["issues"],
+        &replies[1]["result"]["structuredContent"]["issues"],
+    ] {
+        assert!(
+            issues
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "draft_validation"
+                    && item["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("action is not allowed")),
+            "{issues}"
+        );
+    }
+    assert_eq!(fs::read_to_string(root.join("entry.fret")).unwrap(), source);
+}
+
+#[test]
 fn patch_reports_a_change_to_the_generated_nominal_type() {
     let temp = tempfile::tempdir().unwrap();
     let declaration = "export enum Mode { Idle, Running(u64) }";
@@ -93,6 +144,62 @@ fn patch_reports_a_change_to_the_generated_nominal_type() {
     assert_eq!(
         fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
         source
+    );
+}
+
+#[test]
+fn patch_approval_pins_imports_introduced_by_the_candidate() {
+    use fret_tooling::{
+        patch::patch_declaration_digest,
+        syntax::{SyntaxKind, parse},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let entry = "@fret(1)\nimport \"./skin.fret\"\nexport component Entry() { Screen() }\n";
+    let skin = "@fret(1)\nexport component Screen() { row(w: 20dp, h: 20dp) }\n";
+    fs::write(root.join("entry.fret"), entry).unwrap();
+    fs::write(root.join("skin.fret"), skin).unwrap();
+    fs::write(root.join("new_skin.fret"), skin).unwrap();
+    let baseline = cli_baseline(root, &[]);
+    let (index, import) = parse(entry)
+        .root()
+        .children()
+        .enumerate()
+        .find(|(_, node)| node.kind() == SyntaxKind::Import)
+        .unwrap();
+    let operation = json!({
+        "op": "Replace",
+        "target": {"document": "entry.fret", "owner": "$module", "kind": "import", "path": [index]},
+        "expect": {"kind": "import", "digest": patch_declaration_digest(&import)},
+        "replacement": "import \"./new_skin.fret\""
+    });
+    let body = serde_json::to_vec(&batch(&baseline, operation)).unwrap();
+    let common = ["patch", "entry.fret", "--ops", "-", "--format=json"];
+    let approved = output_json(&command(root, &common, &body));
+    let commit = [
+        common.as_slice(),
+        &[
+            "--commit",
+            "--writable",
+            "entry.fret",
+            "--approval",
+            approved["approval"].as_str().unwrap(),
+        ],
+    ]
+    .concat();
+    fs::write(root.join("new_skin.fret"), skin.replace("20dp", "40dp")).unwrap();
+    let stale = command(root, &commit, &body);
+    assert!(!stale.status.success(), "{stale:?}");
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("verified candidate read-set"),
+        "{stale:?}"
+    );
+    assert_eq!(fs::read_to_string(root.join("entry.fret")).unwrap(), entry);
+    fs::write(root.join("new_skin.fret"), skin).unwrap();
+    assert_eq!(
+        output_json(&command(root, &commit, &body))["status"],
+        "committed"
     );
 }
 

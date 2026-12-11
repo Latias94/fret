@@ -555,16 +555,18 @@ impl<'a, 'b> Merged<'a, 'b> {
                 } else {
                     ConflictKind::AddAdd
                 };
-                let content = if local.own == upstream.own
-                    || base.is_some_and(|base| base.own == upstream.own)
-                {
-                    LOCAL
-                } else if base.is_some_and(|base| base.own == local.own) {
-                    UPSTREAM
-                } else {
-                    self.push_conflict(id, kind);
-                    LOCAL
+                let same = |left: &Site, right: &Site| {
+                    left.own == right.own && left.comments == right.comments
                 };
+                let content =
+                    if same(local, upstream) || base.is_some_and(|base| same(base, upstream)) {
+                        LOCAL
+                    } else if base.is_some_and(|base| same(base, local)) {
+                        UPSTREAM
+                    } else {
+                        self.push_conflict(id, kind);
+                        LOCAL
+                    };
                 let old = align.parent(id, BASE);
                 let local = align.parent(id, LOCAL);
                 let upstream = align.parent(id, UPSTREAM);

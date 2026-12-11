@@ -170,3 +170,25 @@ fn pair(value: (Int, Int)) -> Int = match value {
         ["spare", "unused"]
     );
 }
+
+#[test]
+fn theme_directive_reads_the_nearest_binding() {
+    let source = r#"@fret(1)
+export tokens Palette { color: Color = #ffffff }
+export theme light for Palette {}
+export component Main() {
+    let choice = light
+    col {
+        let choice = light
+        row @theme(apply: choice) { text("Themed") }
+    }
+}
+"#;
+    let diagnostics = naming("theme.fret", source);
+    assert_eq!(subjects(source, &diagnostics, "unused_binding"), ["choice"]);
+    let issue = diagnostics
+        .iter()
+        .find(|item| item.code == "unused_binding")
+        .unwrap();
+    assert_eq!(issue.span.start, source.find("choice").unwrap());
+}

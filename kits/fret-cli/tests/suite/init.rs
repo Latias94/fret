@@ -73,6 +73,23 @@ fn each_template_creates_a_standalone_project_with_checkable_fret_source() {
                 "--deny-warnings",
             ],
         ));
+        assert_success(&fret(
+            &target,
+            &["build", "src/main.fret", "--builtin", "-o", "ui.fretb"],
+        ));
+        let bundle = fret_data::runtime::FretBundle::from_fretb(
+            &fs::read(target.join("ui.fretb")).unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        bundle
+            .mount(
+                "Main",
+                &mut fret_core::UiTree::new(),
+                &mut fret_data::DataStore::new(),
+                Default::default(),
+            )
+            .unwrap();
     }
 }
 

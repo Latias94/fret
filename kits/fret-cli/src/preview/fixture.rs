@@ -221,10 +221,24 @@ impl Localizer for FixtureLocalizer {
 pub(super) fn install_data(
     store: &mut DataStore,
     blueprint: &UiBlueprint,
+    bundle: Option<&FretBundle>,
     manifest: &BlueprintManifest,
     data: Option<&Value>,
 ) -> CliResult<BTreeSet<String>> {
+    // The verified v1 HostBusBindings flags include taint propagated through
+    // aliases and composite types. The source supplies the spelling of host keys.
+    const SECRET_EXTERN_FLAGS: u16 = (1 << 1) | (1 << 2);
+    let secret_externs = bundle
+        .and_then(FretBundle::host_bus)
+        .map_or_else(BTreeSet::new, |bus| {
+            (0..bus.header.extern_count as usize)
+                .filter_map(|index| bus.extern_slot(index))
+                .filter(|slot| slot.flags & SECRET_EXTERN_FLAGS != 0)
+                .map(|slot| slot.key_hash)
+                .collect()
+        });
     let mut extern_types = BTreeMap::new();
+    let mut private_paths = BTreeSet::new();
     for snapshot in &blueprint.source_snapshots {
         let source = std::str::from_utf8(snapshot.bytes())?;
         let Some(module) = super::source_module(source) else {
@@ -244,24 +258,22 @@ pub(super) fn install_data(
             let Some(mut ty) = declaration.type_expr().filter(|_| host_path(&name)) else {
                 continue;
             };
-            let mut secret = declaration.is_secret();
             if ty
                 .name()
                 .and_then(|name| name.segments().next())
                 .is_some_and(|name| name.text() == "Secret")
+                && let Some(inner) = ty.arguments().and_then(|args| args.types().next())
             {
-                secret = true;
-                if let Some(inner) = ty.arguments().and_then(|args| args.types().next()) {
-                    ty = inner;
-                }
+                ty = inner;
             }
             let kind = ty
                 .name()
                 .and_then(|name| name.segments().next())
                 .map(|token| token.text().to_owned());
             let path = store.path(&name);
-            if secret {
+            if secret_externs.contains(&fret_tooling::project::blake3_64(name.as_bytes())) {
                 let _ = store.set_privacy(path, PathPrivacy::Secret);
+                private_paths.insert(name.clone());
             }
             extern_types.insert(name, (kind, ty.is_nullable()));
         }
@@ -296,6 +308,15 @@ pub(super) fn install_data(
             let value = mock_value(value, kind)
                 .map_err(|error| format!("preview data {path:?}: {error}"))?;
             let id = store.path(path);
+            // Fixtures accept both dotted paths and nested objects. Preserve the
+            // verified privacy contract even when the fixture repeats a value.
+            if private_paths.iter().any(|private| {
+                path.strip_prefix(private.as_str())
+                    .or_else(|| private.strip_prefix(path))
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+            }) {
+                let _ = store.set_privacy(id, PathPrivacy::Secret);
+            }
             let _ = store.set(id, value);
             supplied.insert(path.to_owned());
         }
@@ -434,5 +455,59 @@ pub(super) fn report_limits(
         if locales.peek().is_some() && !locales.any(|entry| entry.eq_ignore_ascii_case(locale)) {
             report.limit(RUNTIME_PHASES, "localization_catalog", locale, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mocked_extern_privacy_uses_verified_alias_and_nested_field_taint() {
+        let blueprint = fret_data::blueprint::parse_blueprint(
+            r#"@fret(1)
+type Password = Secret<String>
+struct Credentials { code: Password }
+struct Account { credentials: Credentials }
+extern readonly direct: Password = "host.direct"
+extern readonly account: Account = "host.account"
+extern readonly label: String = "host.label"
+export component Main() { row() }
+"#,
+        )
+        .unwrap();
+        let compiled = blueprint.clone().compile(&[]).unwrap();
+        let bundle =
+            FretBundle::from_fretb(compiled.fretb_bytes().unwrap(), &Default::default()).unwrap();
+        let manifest = compiled.manifest("Main").unwrap();
+        let mut store = DataStore::new();
+        let data = serde_json::json!({
+            "host.direct": "secret",
+            "host.account": {"credentials": {"code": "secret"}},
+            "host.account.credentials.code": "secret",
+            "host": {"direct": "secret"},
+            "host.label": "visible"
+        });
+        install_data(
+            &mut store,
+            &blueprint,
+            Some(&bundle),
+            &manifest,
+            Some(&data),
+        )
+        .unwrap();
+        for name in [
+            "host.direct",
+            "host.account",
+            "host.account.credentials.code",
+            "host",
+        ] {
+            let path = store.find_path(name).unwrap();
+            assert_eq!(store.privacy(path), Some(PathPrivacy::Secret));
+            assert!(store.public_value(path).is_none());
+        }
+        let public = store.find_path("host.label").unwrap();
+        assert_eq!(store.privacy(public), Some(PathPrivacy::Public));
+        assert!(store.public_value(public).is_some());
     }
 }

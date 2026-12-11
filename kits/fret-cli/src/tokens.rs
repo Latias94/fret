@@ -2,11 +2,9 @@ mod color;
 mod contrast;
 mod palette;
 
-use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
+use std::{ffi::OsString, fs, path::PathBuf};
 
-use fret_cli::dtcg::{self, ColorLayer, ColorSlot, source::load_modules};
-use fret_core::UiTree;
-use fret_data::{DataStore, runtime::FretBundle};
+use fret_cli::dtcg::{self, ColorLayer, ColorSlot, source::load_entry};
 use fret_render::Color;
 use fret_tooling::{ByteSpan, Diagnostic, Severity};
 use serde::Serialize;
@@ -130,53 +128,54 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
         wcag,
         apca: apca.then_some(threshold),
     };
-    let (files, entry) = sources.resolve(&entry.ok_or(CHECK_USAGE)?)?;
-    let uri = files.project_uri(&entry)?;
-    let mut provider = files.provider()?;
-    let checked = check::inspect(
-        &files,
-        &mut *provider,
-        std::slice::from_ref(&uri),
-        false,
-        None,
-        false,
-        None,
-    )?;
+    let entry = entry.ok_or(CHECK_USAGE)?;
     let mut report = Report {
-        uri: uri.as_str(),
+        uri: entry.display().to_string(),
         status: "failed",
         apca: apca.then_some("0.0.98G-4g"),
         pairs: Vec::new(),
-        diagnostics: checked.diagnostics,
+        diagnostics: Vec::new(),
     };
-    if !report
-        .diagnostics
-        .iter()
-        .any(|item| item.severity == Severity::Error)
-    {
-        let mut colors = BTreeMap::new();
-        match load_modules(&mut *provider, [uri.clone()]).and_then(|modules| {
-            dtcg::color_layers(&uri, &modules, |expression| {
-                *colors
-                    .entry(expression.to_owned())
-                    .or_insert_with(|| static_color(expression))
-            })
-        }) {
-            Ok(layers) => {
-                for layer in &layers {
-                    inspect_layer(&mut report, layer, options);
-                }
-                if report.pairs.is_empty() {
-                    report.diagnostics.push(Diagnostic::unresolved(
-                        uri.as_str(),
-                        "no supported semantic color pairs",
-                    ));
-                }
-            }
-            Err(error) => report
-                .diagnostics
-                .push(Diagnostic::unresolved(uri.as_str(), error.to_string())),
+    let inspected = (|| -> CliResult<()> {
+        let (files, path) = sources.resolve(&entry)?;
+        let uri = files.project_uri(&path)?;
+        report.uri = uri.to_string();
+        let mut provider = files.provider()?;
+        report.diagnostics = check::inspect(
+            &files,
+            &mut *provider,
+            std::slice::from_ref(&uri),
+            false,
+            None,
+            false,
+            None,
+        )?
+        .diagnostics;
+        if report
+            .diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        {
+            return Ok(());
         }
+        let (entry, modules) = load_entry(&mut *provider, &uri)?;
+        for layer in dtcg::color_layers(&entry, &modules)? {
+            inspect_layer(&mut report, &layer, options);
+        }
+        if report.pairs.is_empty() {
+            return Err("no supported semantic color pairs".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = inspected {
+        let diagnostic = if let Some(catalog) =
+            error.downcast_ref::<fret_tooling::catalog::ProjectCatalogError>()
+        {
+            catalog.diagnostic(&catalog.path.to_string_lossy())
+        } else {
+            Diagnostic::unresolved(&report.uri, error.to_string())
+        };
+        report.diagnostics.push(diagnostic);
     }
     let success = !report.pairs.is_empty()
         && report.pairs.iter().all(|pair| pair.status == "passed")
@@ -195,41 +194,16 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     Ok(success)
 }
 
-fn static_color(expression: &str) -> Option<Color> {
-    if let Some(color) = Color::from_hex(expression) {
-        return Some(color);
-    }
-    // The token declaration folds v1 color operators with the same precision as a real mount.
-    let source = format!(
-        "@fret(1)\ntokens ProbeInk {{ ink: Color = {expression} }}\nexport component Probe() {{ row(color: $ProbeInk.ink) }}\n"
-    );
-    let bundle = FretBundle::compile_single_module(&source).ok()?;
-    let mut tree = UiTree::new();
-    let mount = bundle
-        .mount(
-            "Probe",
-            &mut tree,
-            &mut DataStore::new(),
-            Default::default(),
-        )
-        .ok()?;
-    let [node] = tree.children(mount.root()) else {
-        return None;
-    };
-    tree.node_typography_ink(*node)?;
-    Some(tree.node_foreground(*node))
-}
-
 #[derive(Serialize)]
-struct Report<'a> {
-    uri: &'a str,
+struct Report {
+    uri: String,
     status: &'static str,
     apca: Option<&'static str>,
     pairs: Vec<Pair>,
     diagnostics: Vec<Diagnostic>,
 }
 
-impl Report<'_> {
+impl Report {
     fn write_text(&self) {
         for diagnostic in &self.diagnostics {
             eprintln!("{diagnostic}");
@@ -325,7 +299,7 @@ struct ContrastOptions {
     apca: Option<f64>,
 }
 
-fn inspect_layer(report: &mut Report<'_>, layer: &ColorLayer, options: ContrastOptions) {
+fn inspect_layer(report: &mut Report, layer: &ColorLayer, options: ContrastOptions) {
     let ColorLayer {
         theme,
         high_contrast,

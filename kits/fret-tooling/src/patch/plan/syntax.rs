@@ -197,13 +197,42 @@ impl Fragment {
         Ok(())
     }
 
-    pub(super) fn in_parent(parent: &SyntaxNode, text: &str) -> Result<Self> {
+    pub(super) fn in_parent(
+        parent: &SyntaxNode,
+        site: &SyntaxNode,
+        replace: bool,
+        text: &str,
+    ) -> Result<Self> {
+        if parent.kind() == K::Actuals {
+            let owner = parent
+                .parent()
+                .ok_or_else(|| conflict("argument list has no node"))?;
+            let actuals = parent.text();
+            let node = owner.text();
+            let start = (parent.range().start - owner.range().start) as usize;
+            let offset = (site.range().start - parent.range().start) as usize;
+            let end = if replace {
+                (site.range().end - parent.range().start) as usize
+            } else {
+                offset
+            };
+            let prefix = format!(
+                "component Fragment() {{ {}{}",
+                &node[..start],
+                &actuals[..offset]
+            );
+            let comma = if replace { "" } else { "," };
+            let suffix = format!("{comma}{}\n}}\n", &actuals[end..]);
+            return Self::wrapped(text, &prefix, &suffix, |node| {
+                node.parent()
+                    .is_some_and(|parent| parent.kind() == K::Actuals)
+            });
+        }
         let (prefix, suffix) = match parent.kind() {
             K::Module => ("", "\n"),
             K::ComponentBody => ("component Fragment() {\n", "\n}\n"),
             K::NodeBody => ("component Fragment() { row {\n", "\n} }\n"),
             K::CompParams => ("component Fragment(", "\n) {}\n"),
-            K::Actuals => ("component Fragment() { row(", "\n) }\n"),
             K::Body => ("component Fragment() { if true {\n", "\n} }\n"),
             K::MatchNode => ("component Fragment() { match true {\n", "\n} }\n"),
             K::Theme | K::ThemeGroup => ("theme fragment for Sample {\n", "\n}\n"),

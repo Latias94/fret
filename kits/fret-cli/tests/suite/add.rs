@@ -126,6 +126,45 @@ fn failure(output: &Output, detail: &str) {
 }
 
 #[test]
+fn recipe_manifest_relocation_preserves_semver_and_rejects_a_private_entry() {
+    let mut fixture = Fixture::new();
+    let manifest = r#"[package]
+name = "@test/panel"
+version = "1.0.0"
+role = "library"
+[exports]
+"." = "src/nested/panel.fret"
+[dependencies]
+"@test/widgets" = { version = "^2.0", path = "../elsewhere" }
+"#;
+    let recipe = &mut fixture.manifest["recipes"][0];
+    recipe["files"].as_array_mut().unwrap().push(asset(
+        &fixture.registry,
+        "fret.toml",
+        "panel.toml",
+        manifest,
+    ));
+    recipe["entry"] = json!("src/local.fret");
+    fixture.write_manifest();
+    failure(
+        &fixture.install(&["--mode", "import"]),
+        "registry entry differs",
+    );
+    fixture.assert_clean();
+    fixture.manifest["recipes"][0]["entry"] = json!("src/nested/panel.fret");
+    fixture.write_manifest();
+    let installed = report(&fixture.install(&["--mode", "import"]));
+    let directory = installed["packages"]["@test/panel"].as_str().unwrap();
+    let projected: toml::Table = toml::from_str(
+        &fs::read_to_string(fixture.workspace.join(directory).join("fret.toml")).unwrap(),
+    )
+    .unwrap();
+    let dependency = &projected["dependencies"]["@test/widgets"];
+    assert_eq!(dependency["version"].as_str(), Some("^2.0"));
+    assert_eq!(dependency["path"].as_str(), Some("../widgets"));
+}
+
+#[test]
 fn third_party_consumer_mounts_in_copy_and_import_modes() {
     let fixture = Fixture::new();
     let copied_install = report(&fixture.install(&["--mode", "copy", "--dest", "editable/ui"]));

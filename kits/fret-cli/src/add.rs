@@ -165,8 +165,15 @@ pub(super) fn install_scoped(root: &PinnedDirectory, options: &AddOptions) -> Cl
 pub(super) fn package_roots(
     root: &PinnedDirectory,
 ) -> CliResult<BTreeMap<String, PinnedDirectory>> {
-    let mappings = read_lock(root)?
-        .map(|bytes| read_package_mappings(&bytes))
+    package_roots_from_lock(root, read_lock(root)?.as_deref())
+}
+
+pub(super) fn package_roots_from_lock(
+    root: &PinnedDirectory,
+    lock: Option<&[u8]>,
+) -> CliResult<BTreeMap<String, PinnedDirectory>> {
+    let mappings = lock
+        .map(read_package_mappings)
         .transpose()?
         .unwrap_or_default();
     let packages = mappings
@@ -210,6 +217,7 @@ fn install_in(
     restrict_local: bool,
 ) -> CliResult<AddReport> {
     workspace.verify()?;
+    crate::transaction::recover(workspace)?;
     let root = workspace.path();
     let sources = Sources {
         root: Some(root.to_owned()),
@@ -510,7 +518,7 @@ struct LockIndex {
     files: BTreeMap<String, String>,
 }
 
-fn read_lock(root: &PinnedDirectory) -> CliResult<Option<Vec<u8>>> {
+pub(super) fn read_lock(root: &PinnedDirectory) -> CliResult<Option<Vec<u8>>> {
     root.verify()?;
     let before = read_file(root.path(), FRET_LOCK_FILE, MAX_JSON_BYTES)?;
     root.verify()?;

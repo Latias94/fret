@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
@@ -13,7 +14,7 @@ use fret_tooling::syntax::{
 
 use super::json::{self, Number, Value};
 use super::reference::{MAX_REFERENCE_DEPTH, Reference, ResolvedToken};
-use super::source::{Module, position};
+use super::source::{Module, color_probe, position};
 use super::value::{self, Kind, Projection};
 use super::{ColorLayer, ColorSlot, Document, Error, Object, Token, invalid, join, validate_path};
 
@@ -300,7 +301,20 @@ fn write_token(
             metadata.original = Some(token.value.clone());
         }
     } else {
-        match value::project(kind, &resolved.value, path)? {
+        let projection = if kind == Kind::Dimension && logical_pixels(&token.properties) {
+            let value = resolved
+                .value
+                .get("value")
+                .and_then(Value::as_number)
+                .ok_or_else(|| invalid(path, "the dp extension requires a numeric dimension"))?;
+            if resolved.value.get("unit").and_then(Value::as_str) != Some("px") {
+                return Err(invalid(path, "the dp extension requires a px dimension"));
+            }
+            Projection::Text(format!("{}dp", value.fret_literal()))
+        } else {
+            value::project(kind, &resolved.value, path)?
+        };
+        match projection {
             Projection::Number(number) => output.push_str(&number.fret_literal()),
             Projection::Text(text)
                 if matches!(kind, Kind::Color | Kind::Dimension | Kind::Duration) =>
@@ -435,7 +449,9 @@ impl Interchange {
             namespace: namespace.to_owned(),
             ..Scope::default()
         });
-        let module = &modules[uri];
+        let module = modules
+            .get(uri)
+            .ok_or_else(|| invalid(uri.as_str(), "missing token source module"))?;
         for item in module.syntax.items() {
             let node = item.syntax().clone();
             let exported = item.visibility().is_some();
@@ -478,7 +494,10 @@ impl Interchange {
             let imported_namespace = alias
                 .as_ref()
                 .map_or_else(|| namespace.to_owned(), |alias| join(namespace, alias));
-            let imported = self.load_scope(&module.imports[&path], &imported_namespace, modules)?;
+            let target = module.imports.get(&path).ok_or_else(|| {
+                invalid(uri.as_str(), format!("unresolved token import `{path}`"))
+            })?;
+            let imported = self.load_scope(target, &imported_namespace, modules)?;
             if let Some(alias) = alias {
                 let exports = self.scopes[imported].exports.clone();
                 let schemas: BTreeSet<_> = exports
@@ -565,11 +584,32 @@ impl Interchange {
             .any(|layer| layer.theme.is_none() && !mode_schema(&layer.name))
     }
 
-    pub(super) fn theme_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.layers
-            .iter()
-            .filter(|layer| layer.theme.is_some())
-            .map(|layer| self.theme_name(layer))
+    fn visible(&self) -> BTreeSet<usize> {
+        self.scopes[0].names.values().copied().collect()
+    }
+
+    pub(super) fn has_visible_base(&self) -> bool {
+        self.visible().iter().any(|&id| {
+            let layer = &self.layers[id];
+            layer.theme.is_none() && !mode_schema(&layer.name)
+        })
+    }
+
+    pub(super) fn visible_themes(&self) -> impl Iterator<Item = (String, usize)> + '_ {
+        let mut names = BTreeMap::new();
+        for (binding, &id) in &self.scopes[0].names {
+            let layer = &self.layers[id];
+            if layer.theme.is_some() {
+                let name = self.theme_name(layer);
+                let binding = if binding.rsplit("::").next() == Some(layer.name.as_str()) {
+                    name
+                } else {
+                    binding.clone()
+                };
+                names.entry(id).or_insert(binding);
+            }
+        }
+        names.into_iter().map(|(id, name)| (name, id))
     }
 
     fn theme_name(&self, layer: &Layer) -> String {
@@ -648,43 +688,29 @@ impl Interchange {
 
     pub(super) fn color_layers(
         &self,
-        mut color_literal: impl FnMut(&str) -> Option<Color>,
+        modules: &BTreeMap<AssetUri, Module>,
     ) -> Result<Vec<ColorLayer>, Error> {
-        let visible: BTreeSet<_> = self.scopes[0].names.values().copied().collect();
+        let probe = self.probe(modules);
         let mut layers = Vec::new();
-        let mut light = BTreeSet::new();
-        for &id in &visible {
-            let layer = &self.layers[id];
-            if layer.theme.is_some() {
-                let name = self.theme_name(layer);
-                let (schema, chain) = self.theme_chain_from(id, &name)?;
-                if layer.name == "light" {
-                    light.insert(schema);
-                }
-                let high_contrast = layer.name == "high_contrast";
-                let name = if high_contrast {
-                    name.replace("high_contrast", "high-contrast")
-                } else {
-                    name
-                };
-                layers.push(self.color_layer(
-                    schema,
-                    &chain,
-                    name,
-                    high_contrast,
-                    &mut color_literal,
-                ));
-            }
+        let mut schemas = self.visible();
+        schemas.retain(|&id| self.layers[id].theme.is_none());
+        let mut themes = Vec::new();
+        for (name, id) in self.visible_themes() {
+            let (schema, chain) = self.theme_chain_from(id, &name)?;
+            schemas.insert(schema);
+            let high_contrast = self.layers[id].name.ends_with("high_contrast");
+            let name = if high_contrast {
+                name.replace("high_contrast", "high-contrast")
+            } else {
+                name
+            };
+            themes.push(self.color_layer(schema, &chain, name, high_contrast, &probe));
         }
-        let mut base = Vec::new();
-        for id in visible {
-            let layer = &self.layers[id];
-            if layer.theme.is_none() && !light.contains(&id) {
-                base.push(self.color_layer(id, &[], "base".to_owned(), false, &mut color_literal));
-            }
+        for id in schemas {
+            layers.push(self.color_layer(id, &[], "base".to_owned(), false, &probe));
         }
-        base.extend(layers);
-        Ok(base)
+        layers.extend(themes);
+        Ok(layers)
     }
 
     fn color_layer(
@@ -693,7 +719,7 @@ impl Interchange {
         chain: &[usize],
         theme: String,
         high_contrast: bool,
-        color_literal: &mut impl FnMut(&str) -> Option<Color>,
+        probe: &impl Fn(usize, &str, Option<usize>) -> Option<Color>,
     ) -> ColorLayer {
         let base = &self.layers[schema];
         let scope = &self.scopes[base.scope].namespace;
@@ -710,7 +736,7 @@ impl Interchange {
                 root = parent;
             }
             let (line, column) = position(root.text(), range.start);
-            let color = self.resolve_color(schema, path, schema, chain, color_literal, 0);
+            let color = self.resolve_color(schema, path, schema, chain, probe, 0);
             slots.insert(
                 path.clone(),
                 ColorSlot {
@@ -749,7 +775,7 @@ impl Interchange {
         path: &str,
         themed_schema: usize,
         chain: &[usize],
-        color_literal: &mut impl FnMut(&str) -> Option<Color>,
+        probe: &impl Fn(usize, &str, Option<usize>) -> Option<Color>,
         depth: usize,
     ) -> Option<Color> {
         if depth >= MAX_REFERENCE_DEPTH {
@@ -760,20 +786,51 @@ impl Interchange {
         match expr {
             ast::Expr::Token(query) => {
                 let (target, path) = self.reference_target(layer.scope, path, query).ok()?;
-                self.resolve_color(
-                    target,
-                    &path,
-                    themed_schema,
-                    chain,
-                    color_literal,
-                    depth + 1,
-                )
+                self.resolve_color(target, &path, themed_schema, chain, probe, depth + 1)
             }
-            _ => color_literal(expr.syntax().text().trim()),
+            _ => Color::from_hex(expr.syntax().text().trim())
+                .or_else(|| probe(schema, path, chain_for_slot.last().copied())),
         }
     }
 
-    pub(super) fn read(&self, theme: Option<&str>) -> Result<Document, Error> {
+    fn probe<'a>(
+        &'a self,
+        modules: &'a BTreeMap<AssetUri, Module>,
+    ) -> impl Fn(usize, &str, Option<usize>) -> Option<Color> + 'a {
+        let cache = RefCell::new(BTreeMap::new());
+        move |schema, path, theme| {
+            let base = &self.layers[schema];
+            let key = (schema, path.to_owned(), theme);
+            *cache.borrow_mut().entry(key).or_insert_with(|| {
+                let (uri, name, theme) = if let Some(layer) = theme.map(|id| &self.layers[id]) {
+                    (
+                        &layer.uri,
+                        layer.theme.as_ref()?.schema.as_str(),
+                        Some(layer.name.as_str()),
+                    )
+                } else {
+                    (&base.uri, base.name.as_str(), None)
+                };
+                let query = path.split('.').fold(format!("${name}"), |mut query, part| {
+                    if is_value_name(part) {
+                        write!(query, ".{part}").ok();
+                    } else {
+                        query.push('[');
+                        quote(&mut query, part);
+                        query.push(']');
+                    }
+                    query
+                });
+                color_probe(modules, uri, &query, theme)
+            })
+        }
+    }
+
+    pub(super) fn read(
+        &self,
+        theme: Option<&str>,
+        modules: &BTreeMap<AssetUri, Module>,
+    ) -> Result<Document, Error> {
         let (selected, themes) = match theme {
             Some(name) => {
                 let (selected, themes) = self.theme_chain(name)?;
@@ -784,6 +841,31 @@ impl Interchange {
             }
             None => (None, Vec::new()),
         };
+        self.read_layers(None, selected, &themes, modules)
+    }
+
+    pub(super) fn read_visible(
+        &self,
+        theme: Option<usize>,
+        modules: &BTreeMap<AssetUri, Module>,
+    ) -> Result<Document, Error> {
+        let (selected, themes) = match theme {
+            Some(id) => {
+                let (schema, chain) = self.theme_chain_from(id, &self.layers[id].name)?;
+                (Some(schema), chain)
+            }
+            None => (None, Vec::new()),
+        };
+        self.read_layers(Some(&self.visible()), selected, &themes, modules)
+    }
+
+    fn read_layers(
+        &self,
+        visible: Option<&BTreeSet<usize>>,
+        selected: Option<usize>,
+        themes: &[usize],
+        modules: &BTreeMap<AssetUri, Module>,
+    ) -> Result<Document, Error> {
         let mut document = Document::default();
         let mut active = BTreeMap::new();
         let mode_scope = selected
@@ -792,6 +874,7 @@ impl Interchange {
             .map(|layer| layer.scope);
         for (id, layer) in self.layers.iter().enumerate() {
             if layer.theme.is_none()
+                && (Some(id) == selected || visible.is_none_or(|visible| visible.contains(&id)))
                 && (!mode_schema(&layer.name) || Some(id) == selected)
                 && !(layer.name == SCHEMA && Some(layer.scope) == mode_scope)
             {
@@ -799,12 +882,15 @@ impl Interchange {
             }
         }
         if let Some(schema) = selected {
-            for id in themes {
+            for &id in themes {
                 self.apply_layer(&mut document, &mut active, schema, id)?;
             }
         }
+        let probe = self.probe(modules);
         for (path, (schema, layer, local)) in &active {
-            let token = self.read_token(&document, path, *schema, *layer, local)?;
+            let theme = themes.last().copied().filter(|_| selected == Some(*schema));
+            let color = || probe(*schema, local, theme);
+            let token = self.read_token(&document, path, *schema, *layer, local, color)?;
             document.tokens.insert(path.clone(), token);
         }
         Ok(document)
@@ -854,6 +940,7 @@ impl Interchange {
         schema: usize,
         id: usize,
         local: &str,
+        color: impl FnOnce() -> Option<Color>,
     ) -> Result<Token, Error> {
         let base = &self.layers[schema];
         let layer = &self.layers[id];
@@ -900,8 +987,15 @@ impl Interchange {
                         .map_err(|error| invalid(path, format!("invalid token JSON: {error}")))?,
                 )
             } else {
-                read_literal(ty, &field.expr, expected, original, preview, path)?
+                read_literal(ty, &field.expr, expected, original, preview, path, color)?
             };
+            if kind == Kind::Dimension {
+                set_logical_pixels(
+                    &mut properties,
+                    field.expr.syntax().text().trim().ends_with("dp"),
+                    path,
+                )?;
+            }
             if expected.is_none()
                 || document.inherited_kind(path)? != Some(kind) && !properties.contains_key("$type")
             {
@@ -1081,6 +1175,7 @@ fn read_literal(
     original: Option<&Value>,
     preview: Option<&Value>,
     path: &str,
+    resolve_color: impl FnOnce() -> Option<Color>,
 ) -> Result<(Kind, Value), Error> {
     let raw = expr.syntax().text().trim();
     let invalid_value = || invalid(path, "expected a typed literal or a bare token reference");
@@ -1100,7 +1195,17 @@ fn read_literal(
                     _ => value::color_json(rgba),
                 }
             } else {
-                value::read_color_expression(raw, path)?.ok_or_else(invalid_value)?
+                match value::read_color_expression(raw, path) {
+                    Ok(Some(color)) => color,
+                    literal => match resolve_color() {
+                        Some(color) => {
+                            let [r, g, b, a] = color.to_array().map(f64::from);
+                            let [r, g, b] = [r, g, b].map(value::linear_to_srgb);
+                            value::color_json([r, g, b, a].map(value::byte_channel))
+                        }
+                        None => return Err(literal.err().unwrap_or_else(invalid_value)),
+                    },
+                }
             };
             (Kind::Color, color)
         }
@@ -1166,6 +1271,43 @@ fn read_literal(
         return Err(invalid(path, "token value does not match its DTCG type"));
     }
     Ok((kind, value))
+}
+
+fn logical_pixels(properties: &Object) -> bool {
+    properties
+        .get("$extensions")
+        .and_then(|value| value.get("fret"))
+        .and_then(|value| value.get("unit"))
+        .and_then(Value::as_str)
+        == Some("dp")
+}
+
+fn set_logical_pixels(properties: &mut Object, dp: bool, path: &str) -> Result<(), Error> {
+    if !dp && !logical_pixels(properties) {
+        return Ok(());
+    }
+    let extensions = properties
+        .entry("$extensions".into())
+        .or_insert_with(|| Value::Object(Object::new()))
+        .as_object_mut()
+        .ok_or_else(|| invalid(path, "expected a token extension object"))?;
+    let fret = extensions
+        .entry("fret".into())
+        .or_insert_with(|| Value::Object(Object::new()))
+        .as_object_mut()
+        .ok_or_else(|| invalid(path, "expected a Fret extension object"))?;
+    if dp {
+        fret.insert("unit".into(), Value::from("dp"));
+    } else {
+        fret.remove("unit");
+        if fret.is_empty() {
+            extensions.remove("fret");
+        }
+        if extensions.is_empty() {
+            properties.remove("$extensions");
+        }
+    }
+    Ok(())
 }
 
 fn read_number(raw: &str) -> Option<Number> {

@@ -6,7 +6,7 @@ use std::{
 
 use fret_tooling::project::{ProjectCompilation, ProjectFiles, compile_project};
 
-use super::{PinnedDirectory, read_source};
+use super::{PinnedDirectory, disk_origin, read_source};
 
 /// Compiles a registry package against the exact generations named by the install lock.
 /// The staged package supplies its entire tree, including removals.
@@ -14,6 +14,15 @@ pub(crate) fn compile<'a>(
     package: &str,
     directories: impl IntoIterator<Item = (&'a str, &'a PinnedDirectory)>,
     staged: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Option<ProjectCompilation> {
+    compile_with_overlay(package, directories, staged, |_| None)
+}
+
+pub(super) fn compile_with_overlay<'a>(
+    package: &str,
+    directories: impl IntoIterator<Item = (&'a str, &'a PinnedDirectory)>,
+    staged: Option<&BTreeMap<String, Vec<u8>>>,
+    overlay: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<ProjectCompilation> {
     let root = Path::new(package.strip_prefix('@')?);
     let directories: Vec<_> = directories.into_iter().collect();
@@ -23,6 +32,13 @@ pub(crate) fn compile<'a>(
             Some((*directory, directory.path().join(relative)))
         })
     };
+    let uri = |path: &Path| {
+        format!(
+            "@{}",
+            path.to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        )
+    };
     let fs = ProjectFiles::new(
         |path: &Path| {
             if let Some(staged) = staged
@@ -30,9 +46,13 @@ pub(crate) fn compile<'a>(
             {
                 return staged.get(relative.to_str()?).cloned();
             }
+            let name = uri(path);
             let (directory, path) = installed(path)?;
             directory.verify().ok()?;
-            read_source(directory.path(), &path).ok()
+            if path.canonicalize().ok()? != path {
+                return None;
+            }
+            overlay(&name).or_else(|| read_source(directory.path(), &path).ok())
         },
         |path: &Path| {
             if let Some(staged) = staged
@@ -65,5 +85,14 @@ pub(crate) fn compile<'a>(
                     .is_some_and(|(_, disk)| disk.canonicalize().is_ok_and(|path| path != disk))
         },
     );
-    compile_project(&fs, root, |path| format!("@{}", path.display()))
+    let mut project = compile_project(&fs, root, uri)?;
+    let origins = project
+        .input_files()
+        .filter_map(|(path, _)| {
+            let (_, disk) = installed(&path)?;
+            Some((path, disk_origin(&disk)))
+        })
+        .collect();
+    project.set_input_origins(origins);
+    Some(project)
 }

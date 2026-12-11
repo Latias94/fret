@@ -18,7 +18,7 @@ pub use impact::{
     ReloadDecision, ReloadEvidence, ReloadResetReason, ReloadResources, ReloadSurvivor,
     preview_patch_impact, preview_patch_impact_with,
 };
-pub use plan::{patch_declaration_digest, plan_patch};
+pub use plan::{patch_approval, patch_declaration_digest, plan_patch};
 
 use fret_syntax::{SyntaxKind as K, SyntaxNode};
 
@@ -354,25 +354,42 @@ pub struct PatchPlan {
     pub drafts: BTreeMap<String, Source>,
 }
 
-/// Compiler hook called once with the complete, strictly parsed candidate snapshot.
-pub type SemanticValidator<'a> = dyn FnMut(&BTreeMap<String, String>) -> Result<(), String> + 'a;
+/// Compiles the candidate and returns a digest of all inputs read during verification.
+/// The digest includes newly resolved imports as well as the original sources.
+pub type SemanticValidator<'a> =
+    dyn FnMut(&BTreeMap<String, String>) -> Result<String, String> + 'a;
 
 /// Compiles a complete candidate snapshot through `fret-data`'s Fret loader and compiler.
 pub fn validate_patch_compile(
     snapshot: &PatchSnapshot,
     candidate: &BTreeMap<String, String>,
     custom_tags: &[fret_data::patch::CustomTagSpec],
-) -> Result<(), String> {
-    load_candidate(
+) -> Result<String, String> {
+    let blueprint = load_candidate(
         snapshot,
         candidate
             .iter()
             .map(|(uri, text)| (uri.as_str(), text.as_str())),
         None,
-    )?
-    .compile(custom_tags)
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    )?;
+    let compiled = blueprint
+        .compile(custom_tags)
+        .map_err(|error| error.to_string())?;
+    let sources = compiled.documents();
+    let reads = sources
+        .dependencies
+        .iter()
+        .map(|dependency| {
+            let bytes = sources
+                .source_snapshot(dependency.file_id)
+                .ok_or("missing verified source")?
+                .bytes();
+            Ok((dependency.uri.as_str(), sha256(bytes)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(sha256(
+        &serde_json::to_vec(&reads).expect("verified sources are JSON serializable"),
+    ))
 }
 
 fn load_candidate<'a>(

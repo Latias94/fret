@@ -6,7 +6,7 @@ use fret_ui_assets::BuiltinAssetProvider;
 
 use crate::CliResult;
 
-pub(super) fn packages(parent: &Path) -> Result<EmbeddedPackages, String> {
+pub(crate) fn packages(parent: &Path) -> Result<EmbeddedPackages, String> {
     let mut provider = BuiltinAssetProvider::new();
     let paths: Vec<_> = provider
         .manifest()
@@ -17,7 +17,10 @@ pub(super) fn packages(parent: &Path) -> Result<EmbeddedPackages, String> {
     EmbeddedPackages::new(parent, &mut provider, paths.iter().map(String::as_str))
 }
 
-pub(super) fn compile(uri: &AssetUri) -> CliResult<Option<ProjectCompilation>> {
+pub(super) fn compile(
+    uri: &AssetUri,
+    overlay: impl Fn(&AssetUri) -> Option<Vec<u8>>,
+) -> CliResult<Option<ProjectCompilation>> {
     let parent = Path::new("registry");
-    Ok(packages(parent)?.compile_entry(uri, |_| None)?)
+    Ok(packages(parent)?.compile_entry(uri, overlay)?)
 }

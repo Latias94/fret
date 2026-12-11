@@ -1,9 +1,8 @@
 use std::{
-    borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -91,6 +90,7 @@ pub struct ProjectCatalog {
 struct ProjectControls {
     descriptors: DescriptorCatalog,
     tags: Vec<CustomTagSpec>,
+    digest: Option<String>,
 }
 
 impl Default for ProjectCatalog {
@@ -122,6 +122,7 @@ impl ProjectCatalog {
                 controls: Arc::new(ProjectControls {
                     descriptors: build_standard_catalog(&tags),
                     tags,
+                    digest: None,
                 }),
                 path: None,
             }
@@ -156,7 +157,15 @@ impl ProjectCatalog {
             .iter()
             .map(|descriptor| (controller_key(&descriptor.key), identity(descriptor)))
             .collect();
-        let source = read(&path).map_err(|error| ProjectCatalogError::new(&path, "E608", error))?;
+        let source = read(&path).map_err(|error| {
+            let code = if override_path.is_none() && error.kind() == io::ErrorKind::PermissionDenied
+            {
+                "E604"
+            } else {
+                "E608"
+            };
+            ProjectCatalogError::new(&path, code, error)
+        })?;
         let supplied = load_descriptor_catalog_json(&source)
             .map_err(|error| ProjectCatalogError::new(&path, "E608", error))?;
         for descriptor in supplied.iter() {
@@ -179,7 +188,11 @@ impl ProjectCatalog {
             );
         }
         Ok(Self {
-            controls: Arc::new(ProjectControls { descriptors, tags }),
+            controls: Arc::new(ProjectControls {
+                descriptors,
+                tags,
+                digest: Some(crate::sha256(source.as_bytes())),
+            }),
             path: Some(path),
         })
     }
@@ -195,55 +208,28 @@ impl ProjectCatalog {
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
-}
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestControls {
-    catalog: String,
-}
-
-fn split_manifest(text: &str) -> Result<(toml::Table, Option<ManifestControls>), toml::de::Error> {
-    let mut manifest: toml::Table = toml::from_str(text)?;
-    let controls = manifest
-        .remove("controls")
-        .map(toml::Value::try_into)
-        .transpose()?;
-    Ok((manifest, controls))
-}
-
-/// Catalog metadata belongs to authoring hosts. The compiler sees the frozen package manifest.
-pub(crate) fn compiler_manifest(text: &str) -> Cow<'_, str> {
-    if let Ok((manifest, Some(_))) = split_manifest(text)
-        && let Ok(projected) = toml::to_string(&manifest)
-    {
-        return Cow::Owned(projected);
+    pub fn digest(&self) -> Option<&str> {
+        self.controls.digest.as_deref()
     }
-    Cow::Borrowed(text)
 }
 
 fn manifest_catalog_path(path: &Path, text: &str) -> Result<Option<PathBuf>, ProjectCatalogError> {
-    let (_, controls) =
-        split_manifest(text).map_err(|error| ProjectCatalogError::new(path, "E608", error))?;
-    let Some(ManifestControls { catalog }) = controls else {
-        return Ok(None);
-    };
-    let name = Path::new(&catalog);
-    if catalog.contains(['\\', ':', '*', '?', '[', ']', '{', '}'])
-        || catalog
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-        || !name
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+    let (package, _, diagnostics) =
+        fret_compiler::parse_manifest(&fret_compiler::MemoryPackageFs::new(), "", text, None);
+    if let Some(error) = diagnostics
+        .iter()
+        .find(|item| item.severity == fret_compiler::Severity::Error)
     {
         return Err(ProjectCatalogError::new(
             path,
-            "E604",
-            format!("catalog `{catalog}` must be a literal path relative to the package"),
+            crate::compiler_diagnostics::compiler_code(&error.code),
+            &error.message,
         ));
     }
-    Ok(Some(path.with_file_name(name)))
+    Ok(package
+        .and_then(|package| package.controls)
+        .map(|controls| path.with_file_name(controls.catalog)))
 }
 
 fn identity(descriptor: &TagDescriptor) -> String {
@@ -253,7 +239,6 @@ fn identity(descriptor: &TagDescriptor) -> String {
 pub(crate) fn controller_key(name: &str) -> String {
     let name = match name {
         "base_button" => "button",
-        "data_grid" => "grid",
         _ => name,
     };
     name.chars()
@@ -262,11 +247,8 @@ pub(crate) fn controller_key(name: &str) -> String {
         .collect()
 }
 
-fn kind(name: &str, nullable: bool) -> PropType {
+fn kind(name: &str) -> PropType {
     let name = name.strip_suffix('?').unwrap_or(name);
-    if nullable {
-        return PropType::Any;
-    }
     match name {
         "Bool" => PropType::Bool,
         "Int" => PropType::Value(ValueKind::I64),
@@ -280,43 +262,65 @@ fn kind(name: &str, nullable: bool) -> PropType {
     }
 }
 
+#[derive(Default)]
+struct RuntimeMetadata {
+    names: BTreeSet<&'static str>,
+    properties: Vec<&'static [PropSpec]>,
+    parts: Vec<&'static [PartSpec]>,
+    ports: Vec<&'static [ControlPortSpec]>,
+    routes: Vec<&'static [&'static str]>,
+}
+
+impl RuntimeMetadata {
+    fn name(&mut self, name: &str) -> &'static str {
+        if let Some(&name) = self.names.get(name) {
+            return name;
+        }
+        let name = Box::leak(name.to_owned().into_boxed_str());
+        self.names.insert(name);
+        name
+    }
+
+    fn routes(&mut self, part: &fret_data::schema::PartDescriptor) -> &'static [&'static str] {
+        let routes = part.routes.iter().map(|route| self.name(route)).collect();
+        intern_slice(&mut self.routes, routes)
+    }
+}
+
+fn intern_slice<T: PartialEq>(slices: &mut Vec<&'static [T]>, value: Vec<T>) -> &'static [T] {
+    if value.is_empty() {
+        return &[];
+    }
+    if let Some(&existing) = slices.iter().find(|&&slice| slice == value) {
+        return existing;
+    }
+    let value = Box::leak(value.into_boxed_slice());
+    slices.push(value);
+    value
+}
+
 fn runtime_tag(descriptor: &TagDescriptor) -> Result<CustomTagSpec, &'static str> {
-    static REGISTRATIONS: OnceLock<Mutex<BTreeMap<String, CustomTagSpec>>> = OnceLock::new();
-    let mut cache = REGISTRATIONS
+    // TagSpec copies share static metadata with live mounts. Keep the registrations
+    // in each snapshot and intern only the immutable data required by that ABI.
+    static METADATA: OnceLock<Mutex<RuntimeMetadata>> = OnceLock::new();
+    let mut metadata = METADATA
         .get_or_init(Mutex::default)
         .lock()
         .map_err(|_| "control registration cache is unavailable")?;
-    let digest = descriptor.digest();
-    if let Some(tag) = cache.get(&digest) {
-        return Ok(*tag);
-    }
-    if cache.len() >= 1024 {
-        return Err("too many distinct project control registrations in this process");
-    }
-    let fixed = |name: &str| -> &'static str { Box::leak(name.to_owned().into_boxed_str()) };
     let properties = descriptor
         .properties
         .iter()
         .map(|property| PropSpec {
-            name: fixed(&property.key),
-            kind: kind(&property.kind, property.nullable),
+            name: metadata.name(&property.key),
+            kind: kind(&property.kind),
             required: property.required,
         })
         .collect::<Vec<_>>();
-    let routes = |part: &fret_data::schema::PartDescriptor| -> &'static [&'static str] {
-        Box::leak(
-            part.routes
-                .iter()
-                .map(|route| fixed(route))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        )
-    };
     let parts = descriptor
         .parts
         .iter()
         .filter_map(|part| {
-            let parent = || fixed(part.parent.as_deref().unwrap_or_default());
+            let mut parent = || metadata.name(part.parent.as_deref().unwrap_or_default());
             let placement = match part.placement {
                 Placement::Root => return None,
                 Placement::Descendant => PartPlacement::Descendant,
@@ -325,15 +329,18 @@ fn runtime_tag(descriptor: &TagDescriptor) -> Result<CustomTagSpec, &'static str
                 Placement::ChildOrChildOf => PartPlacement::DirectChildOrChildOf(parent()),
             };
             Some(PartSpec {
-                name: fixed(&part.id),
+                name: metadata.name(&part.id),
                 min_count: part.min as usize,
                 max_count: part.max.map(|maximum| maximum as usize),
-                required_when: part.required_when.as_deref().map(fixed),
+                required_when: part
+                    .required_when
+                    .as_deref()
+                    .map(|name| metadata.name(name)),
                 placement,
                 live_bindings: false,
-                paired_key: part.pair.as_deref().map(fixed),
+                paired_key: part.pair.as_deref().map(|name| metadata.name(name)),
                 role: part.role,
-                routes: routes(part),
+                routes: metadata.routes(part),
             })
         })
         .collect::<Vec<_>>();
@@ -342,9 +349,9 @@ fn runtime_tag(descriptor: &TagDescriptor) -> Result<CustomTagSpec, &'static str
         .iter()
         .map(|port| ControlPortSpec {
             phase: port.phase,
-            name: fixed(&port.property),
-            default_prop: port.default.as_deref().map(fixed),
-            request_action: port.request.as_deref().map(fixed),
+            name: metadata.name(&port.property),
+            default_prop: port.default.as_deref().map(|name| metadata.name(name)),
+            request_action: port.request.as_deref().map(|name| metadata.name(name)),
             kind: match properties
                 .iter()
                 .find(|property| property.name == port.property)
@@ -359,18 +366,29 @@ fn runtime_tag(descriptor: &TagDescriptor) -> Result<CustomTagSpec, &'static str
             },
         })
         .collect::<Vec<_>>();
-    let mut tag = CustomTagSpec::new(fixed(&descriptor.key.to_ascii_lowercase()), &[])
-        .with_properties(Box::leak(properties.into_boxed_slice()))
-        .with_parts(Box::leak(parts.into_boxed_slice()))
-        .with_control_metadata(Box::leak(ports.into_boxed_slice()), &[])
-        .with_projected_contract(fixed(&descriptor.package), descriptor.contract);
+    let mut tag = CustomTagSpec::new(metadata.name(&descriptor.key.to_ascii_lowercase()), &[])
+        .with_properties(intern_slice(&mut metadata.properties, properties))
+        .with_parts(intern_slice(&mut metadata.parts, parts))
+        .with_control_metadata(intern_slice(&mut metadata.ports, ports), &[])
+        .with_projected_contract(metadata.name(&descriptor.package), descriptor.contract);
     if let Some(root) = descriptor
         .parts
         .iter()
         .find(|part| part.placement == Placement::Root)
     {
-        tag = tag.with_root_part(root.role, routes(root));
+        tag = tag.with_root_part(root.role, metadata.routes(root));
     }
-    cache.insert(digest, tag);
     Ok(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::controller_key;
+
+    #[test]
+    fn data_grid_and_grid_keep_distinct_controller_identities() {
+        assert_eq!(controller_key("DataGrid"), controller_key("data_grid"));
+        assert_eq!(controller_key("Grid"), controller_key("grid"));
+        assert_ne!(controller_key("DataGrid"), controller_key("Grid"));
+    }
 }

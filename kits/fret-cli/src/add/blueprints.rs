@@ -126,6 +126,17 @@ fn projected_manifest(
         if authored.name != recipe.id || format!("{major}.{minor}.{patch}") != recipe.version {
             return Err(format!("{}: registry identity differs from fret.toml", recipe.id).into());
         }
+        let entry = authored
+            .entry
+            .as_ref()
+            .or_else(|| authored.exports.get("."));
+        if entry != Some(&recipe.entry) {
+            return Err(format!(
+                "{}: registry entry differs from the manifest entry or public facade",
+                recipe.id
+            )
+            .into());
+        }
         if !authored
             .dependencies
             .keys()
@@ -160,16 +171,28 @@ fn projected_manifest(
         ])
     };
     let root = &packages[&recipe.id];
-    let dependencies = recipe.dependencies.iter().map(|dependency| {
-        let destination = &packages[&dependency.recipe];
-        let spec = Table::from_iter([
-            ("path".into(), relative_reference(root, destination).into()),
-            ("version".into(), dependency.version.clone().into()),
-        ]);
-        (dependency.recipe.clone(), Value::Table(spec))
-    });
     if !recipe.dependencies.is_empty() {
-        manifest.insert("dependencies".into(), Value::Table(dependencies.collect()));
+        let dependencies = manifest
+            .entry("dependencies")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .ok_or("expected manifest dependencies table")?;
+        for dependency in &recipe.dependencies {
+            let destination = &packages[&dependency.recipe];
+            let path = relative_reference(root, destination);
+            let spec = dependencies
+                .entry(dependency.recipe.clone())
+                .or_insert_with(|| Value::String(dependency.version.clone()));
+            if let Value::String(version) = spec {
+                *spec = Value::Table(Table::from_iter([(
+                    "version".into(),
+                    Value::String(version.clone()),
+                )]));
+            }
+            spec.as_table_mut()
+                .ok_or("expected manifest dependency table")?
+                .insert("path".into(), path.into());
+        }
     }
     Ok(toml::to_string(&manifest)?.into_bytes())
 }

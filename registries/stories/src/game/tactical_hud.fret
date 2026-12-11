@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "game.tactical-hud", "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
+// fret-story {"schema": 1, "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
 @fret(1)
 @story("game.tactical-hud")
 

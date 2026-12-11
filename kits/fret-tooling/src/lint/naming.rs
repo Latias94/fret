@@ -705,7 +705,6 @@ impl<'a> BindingUses<'a> {
                 }
                 self.visit_children(node);
             }
-            K::DirectivePayload => {}
             _ => self.visit_children(node),
         }
         // A value declaration's initializer reads the environment before its binding.

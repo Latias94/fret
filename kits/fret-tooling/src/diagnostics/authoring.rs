@@ -266,7 +266,7 @@ fn forwarding(
         } else {
             parent
         };
-        if node.children().any(|child| child.kind() == K::On) || bindings::read_only(node) {
+        if bindings::handlers(node).next().is_some() || bindings::read_only(node) {
             return None;
         }
     }

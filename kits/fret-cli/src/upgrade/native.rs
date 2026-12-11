@@ -1,18 +1,22 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{
-    FileTree, ProjectionSnapshot, ProjectionSource, UpgradeError, UpgradeFs, UpgradeState,
-};
-use crate::{
+use fret_tooling::{
     registry_lock::{
-        FRET_LOCK_FILE, ProjectionLock, read_package_mappings, valid_sha256, validate_relative_path,
+        FRET_LOCK_FILE, read_package_mappings, read_projection_hashes, valid_sha256,
+        validate_relative_path,
     },
     sha256,
+    upgrade::{FileTree, ProjectionSnapshot, UpgradeError, UpgradeFs, UpgradeState},
+};
+
+use crate::{
+    files::PinnedDirectory,
+    transaction::{WorkspaceLock, sync_dir},
 };
 
 const STORE: &str = ".fret-upgrade";
@@ -21,10 +25,10 @@ static STAGES: AtomicU64 = AtomicU64::new(0);
 /// Native import storage rooted at a workspace. The registry lock is the
 /// publication pointer: one rename switches the package directory and snapshot
 /// address together. Previous directories remain available as rollback backups.
-#[derive(Debug)]
-pub struct NativeUpgradeFs {
+pub(crate) struct NativeUpgradeFs<'a> {
     root: PathBuf,
     package: String,
+    precommit: Option<Box<dyn FnOnce() -> Result<(), UpgradeError> + 'a>>,
 }
 
 #[derive(Debug)]
@@ -62,7 +66,7 @@ impl Drop for NativeStage {
     }
 }
 
-impl NativeUpgradeFs {
+impl<'a> NativeUpgradeFs<'a> {
     pub fn new(
         workspace: impl AsRef<Path>,
         package: impl Into<String>,
@@ -72,15 +76,27 @@ impl NativeUpgradeFs {
         let package = package.into();
         fret_data::asset::PackageRoots::new()
             .insert(&package)
-            .map_err(crate::registry_lock::LockReadError::from)?;
-        Ok(Self { root, package })
+            .map_err(fret_tooling::registry_lock::LockReadError::from)?;
+        Ok(Self {
+            root,
+            package,
+            precommit: None,
+        })
+    }
+
+    pub(super) fn before_activate(
+        &mut self,
+        check: impl FnOnce() -> Result<(), UpgradeError> + 'a,
+    ) {
+        self.precommit = Some(Box::new(check));
     }
 
     /// Persist the first install projection. `base` is the exact trusted
     /// projection received from the registry, not a read of customized files.
-    pub fn record_install(
+    #[cfg(test)]
+    fn record_install(
         &mut self,
-        source: ProjectionSource,
+        source: fret_tooling::upgrade::ProjectionSource,
         base: &FileTree,
     ) -> Result<(), UpgradeError> {
         if self.package != source.package {
@@ -134,22 +150,9 @@ impl NativeUpgradeFs {
         read_file(&self.root.join(FRET_LOCK_FILE))
     }
 
-    fn lock_workspace(&self) -> io::Result<File> {
-        #[cfg(unix)]
-        let lock = File::open(&self.root)?;
-        #[cfg(not(unix))]
-        let lock = {
-            let path = self.store()?.join("transaction.lock");
-            reject_alias_if_present(&path)?;
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?
-        };
-        lock.lock()?;
-        Ok(lock)
+    fn lock_workspace(&self) -> io::Result<WorkspaceLock> {
+        let error = |error: Box<dyn std::error::Error>| io::Error::other(error.to_string());
+        WorkspaceLock::new(&PinnedDirectory::new(&self.root).map_err(error)?).map_err(error)
     }
 
     fn store(&self) -> io::Result<PathBuf> {
@@ -184,23 +187,21 @@ impl NativeUpgradeFs {
         fs::rename(
             pending.path().join(FRET_LOCK_FILE),
             self.root.join(FRET_LOCK_FILE),
-        )
+        )?;
+        sync_dir(&self.root)
     }
 }
 
-impl UpgradeFs for NativeUpgradeFs {
+impl UpgradeFs for NativeUpgradeFs<'_> {
     type Stage = NativeStage;
 
     fn read(&self) -> Result<UpgradeState, UpgradeError> {
         let lock = self.read_lock()?;
         let path = self.import_path(&lock)?;
-        let parsed = ProjectionLock::read(&lock)?;
-        let address = parsed
-            .install_projections
-            .get(&self.package)
-            .ok_or_else(|| {
-                UpgradeError::Integrity(format!("{} has no recorded projection", self.package))
-            })?;
+        let parsed = read_projection_hashes(&lock)?;
+        let address = parsed.get(&self.package).ok_or_else(|| {
+            UpgradeError::Integrity(format!("{} has no recorded projection", self.package))
+        })?;
         let store = self.root.join(STORE);
         directory(&store)?;
         let bytes = read_object(&store, address)?;
@@ -282,13 +283,22 @@ impl UpgradeFs for NativeUpgradeFs {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                sync_tree(stage.path())?;
                 fs::rename(stage.path(), &destination)?;
-                stage.path = Some(destination);
-                self.activate_lock(&pending)?;
                 stage.path = None;
-                return Ok(());
+                sync_dir(
+                    destination
+                        .parent()
+                        .ok_or_else(|| invalid("missing generation parent"))?,
+                )?;
             }
             Err(error) => return Err(error.into()),
+        }
+        if let Some(precommit) = self.precommit.take() {
+            precommit()?;
+        }
+        if &self.read()? != expected || read_tree(&destination)? != replacement.files {
+            return Err(UpgradeError::Stale);
         }
         self.activate_lock(&pending)?;
         Ok(())
@@ -318,16 +328,6 @@ fn alias(metadata: &fs::Metadata) -> bool {
         }
     }
     metadata.file_type().is_symlink()
-}
-
-#[cfg(not(unix))]
-fn reject_alias_if_present(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if alias(&metadata) => Err(invalid("path alias in upgrade store")),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn directory(path: &Path) -> io::Result<()> {
@@ -389,10 +389,21 @@ fn write_object(store: &Path, digest: &str, bytes: &[u8]) -> Result<(), UpgradeE
             let object = stage.path().join(digest);
             write_file(&object, bytes)?;
             fs::rename(object, path)?;
+            sync_dir(store)?;
         }
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+fn sync_tree(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        }
+    }
+    sync_dir(root)
 }
 
 fn read_tree(root: &Path) -> io::Result<FileTree> {
@@ -424,4 +435,138 @@ fn read_tree(root: &Path) -> io::Result<FileTree> {
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_tooling::upgrade::{ProjectionSource, UpgradeReceipt, apply, plan, rollback};
+    use std::collections::BTreeMap;
+    const PACKAGE: &str = "@vendor/ui";
+    const LOCK: &[u8] = br#"{
+  "schema_version": 1,
+  "packages": { "@vendor/ui": "imports/vendor/ui" },
+  "installs": [],
+  "host_metadata": { "keep": true }
+}"#;
+    const BASE: &str = concat!(
+        "@fret(1)\r\n",
+        "skin PanelSkin {\r\n",
+        "    when .hover {\r\n",
+        "        color: #fff\r\n",
+        "        opacity: 0.5\r\n",
+        "    }\r\n",
+        "}\r\n",
+        "\r\n",
+        "export component Panel() {\r\n",
+        "    /// The public panel.\r\n",
+        "    row &panel(skin: PanelSkin, w: 80px) {\r\n",
+        "        text(\"base\") as export part caption: Skin<Typography>\r\n",
+        "    }\r\n",
+        "}\r\n",
+    );
+
+    fn source(version: &str) -> ProjectionSource {
+        ProjectionSource {
+            package: PACKAGE.into(),
+            version: version.into(),
+            revision: format!("registry-{version}"),
+            entry: "src/panel.fret".into(),
+        }
+    }
+
+    const MANIFEST: &str = r#"[package]
+name = "@vendor/ui"
+version = "1.0.0"
+role = "library"
+[exports]
+"." = "src/panel.fret"
+"#;
+
+    fn tree(text: &str) -> FileTree {
+        BTreeMap::from([
+            ("fret.toml".into(), MANIFEST.as_bytes().to_vec()),
+            ("src/panel.fret".into(), text.as_bytes().to_vec()),
+            ("icons/mark.bin".into(), vec![0xff, 0, 0xfe]),
+        ])
+    }
+
+    #[test]
+    fn native_transaction_switches_import_and_snapshot_then_restores_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let original = root.join("imports/vendor/ui");
+        fs::create_dir_all(original.join("icons")).unwrap();
+        fs::create_dir_all(original.join("src")).unwrap();
+        fs::create_dir(original.join("empty")).unwrap();
+        for (path, bytes) in tree(BASE) {
+            fs::write(original.join(path), bytes).unwrap();
+        }
+        fs::write(root.join("fret-lock.json"), LOCK).unwrap();
+
+        let mut disk = NativeUpgradeFs::new(&root, PACKAGE).unwrap();
+        disk.record_install(source("1"), &tree(BASE)).unwrap();
+        let local = BASE.replace("80px", "110px");
+        fs::write(original.join("src/panel.fret"), &local).unwrap();
+        let before = disk.read().unwrap();
+
+        let invalid = BASE.replace("w: 80px", "w: true");
+        let invalid = plan(&before, &source("2"), &tree(&invalid)).unwrap();
+        assert!(matches!(
+            apply(&mut disk, &invalid),
+            Err(UpgradeError::Conflicts)
+        ));
+        assert_eq!(disk.read().unwrap(), before);
+        let broken = BASE.replace("opacity: 0.5", "opacity: true");
+        let invalid = plan(&before, &source("2"), &tree(&broken)).unwrap();
+        assert!(matches!(
+            apply(&mut disk, &invalid),
+            Err(UpgradeError::Validation { .. })
+        ));
+        assert_eq!(disk.read().unwrap(), before);
+        assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+
+        let upstream = tree(&BASE.replace("opacity: 0.5", "opacity: 0.8"));
+        let mut upgrade = plan(&before, &source("2"), &upstream).unwrap();
+        let dependency = root.join("dependency.fret");
+        fs::write(&dependency, b"original dependency").unwrap();
+        upgrade.pin_inputs(sha256(&fs::read(&dependency).unwrap()));
+        let mut guarded = NativeUpgradeFs::new(&root, PACKAGE).unwrap();
+        guarded.before_activate(|| upgrade.verify_inputs(&sha256(&fs::read(&dependency)?)));
+        let stale = fret_tooling::upgrade::apply_checked(&mut guarded, &upgrade, |_, _| {
+            fs::write(&dependency, b"changed after staging")?;
+            Ok(())
+        });
+        assert!(matches!(stale, Err(UpgradeError::Stale)));
+        assert_eq!(disk.read().unwrap(), before);
+        let receipt = apply(&mut disk, &upgrade).unwrap().unwrap();
+        let after = disk.read().unwrap();
+        let active = root.join(&read_package_mappings(&after.lock).unwrap()[PACKAGE]);
+        assert_ne!(original, active);
+        assert_eq!(original.parent(), active.parent());
+        assert_eq!(
+            fs::read(original.join("src/panel.fret")).unwrap(),
+            local.as_bytes()
+        );
+        assert!(original.join("empty").is_dir());
+        assert_eq!(
+            fs::read(active.join("src/panel.fret")).unwrap(),
+            after.files["src/panel.fret"]
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&after.lock).unwrap()["host_metadata"],
+            serde_json::json!({ "keep": true })
+        );
+
+        let encoded = serde_json::to_vec(&receipt).unwrap();
+        let receipt: UpgradeReceipt = serde_json::from_slice(&encoded).unwrap();
+        let mut reopened = NativeUpgradeFs::new(&root, PACKAGE).unwrap();
+        rollback(&mut reopened, &receipt).unwrap();
+        assert_eq!(reopened.read().unwrap(), before);
+        assert_eq!(fs::read(root.join("fret-lock.json")).unwrap(), before.lock);
+        assert!(original.join("empty").is_dir());
+        apply(&mut reopened, &upgrade).unwrap().unwrap();
+        assert_eq!(reopened.read().unwrap(), after);
+        assert!(plan(&after, &source("2"), &upstream).unwrap().is_empty());
+    }
 }

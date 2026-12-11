@@ -84,9 +84,13 @@ pub fn plan_patch(
                 )
             })
             .collect();
-        validate(&candidate).map_err(conflict)?;
-        Some(sha256(
-            &serde_json::to_vec(batch).expect("patch batch is JSON serializable"),
+        let reads = validate(&candidate).map_err(conflict)?;
+        Some(patch_approval(
+            batch,
+            &sha256(
+                &serde_json::to_vec(&(candidate, reads))
+                    .expect("candidate sources are JSON serializable"),
+            ),
         ))
     } else {
         None
@@ -97,6 +101,13 @@ pub fn plan_patch(
         edits,
         drafts,
     })
+}
+
+pub fn patch_approval(batch: &PatchBatch, candidate_digest: &str) -> String {
+    sha256(
+        &serde_json::to_vec(&(batch, candidate_digest))
+            .expect("approval inputs are JSON serializable"),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -245,7 +256,7 @@ impl Planner<'_> {
                     .node
                     .parent()
                     .ok_or_else(|| conflict("anchor has no parent"))?;
-                let fragment = Fragment::in_parent(parent, replacement)?;
+                let fragment = Fragment::in_parent(parent, &anchor.node, false, replacement)?;
                 if is_rich_text_inline_list(parent) {
                     require_inline_entry(parent, &fragment.node)?;
                 }
@@ -349,7 +360,7 @@ impl Planner<'_> {
                     K::DirectiveAttachment => Fragment::attachment(parent.kind(), replacement)?,
                     K::DeclSuffix => Fragment::suffix(parent.kind(), replacement)?,
                     K::PartSpec => Fragment::part_spec(replacement)?,
-                    _ => Fragment::in_parent(parent, replacement)?,
+                    _ => Fragment::in_parent(parent, &target.node, true, replacement)?,
                 };
                 if is_rich_text_inline_list(parent) {
                     require_inline_entry(parent, &fragment.node)?;

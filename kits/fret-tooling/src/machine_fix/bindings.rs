@@ -221,7 +221,7 @@ pub(crate) fn writable_port<'a>(
     tag.ports.iter().find(|port| port.property == property.key)
 }
 
-fn handlers(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+pub(crate) fn handlers(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
     node.children()
         .filter(|child| child.kind() == K::NodeBody)
         .flat_map(|child| {

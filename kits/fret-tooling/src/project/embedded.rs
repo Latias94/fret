@@ -11,7 +11,7 @@ use super::{MANIFEST_FILENAME, ProjectCompilation, ProjectFiles, compile_project
 #[derive(Debug)]
 pub struct EmbeddedPackages {
     parent: PathBuf,
-    assets: BTreeMap<PathBuf, (AssetUri, AssetBytes)>,
+    assets: BTreeMap<PathBuf, (AssetUri, AssetBytes, String)>,
     children: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
@@ -36,6 +36,7 @@ impl EmbeddedPackages {
             let AssetStatus::Ready { mut bytes, .. } = provider.fetch(name) else {
                 return Err(format!("{uri}: missing embedded asset"));
             };
+            let origin = format!("embedded:{uri}:{}", crate::sha256(bytes.as_ref()));
             if uri.rel_path() == MANIFEST_FILENAME {
                 let mut manifest: toml::Table = parse_table(&uri, bytes.as_ref())?;
                 if let Some(dependencies) = manifest
@@ -74,7 +75,7 @@ impl EmbeddedPackages {
                         .insert(name.to_string_lossy().into_owned());
                 }
             }
-            assets.insert(path, (uri, bytes));
+            assets.insert(path, (uri, bytes, origin));
         }
         Ok(Self {
             parent: parent.to_owned(),
@@ -93,6 +94,10 @@ impl EmbeddedPackages {
 
     pub fn uri(&self, file: &Path) -> Option<&AssetUri> {
         Some(&self.assets.get(file)?.0)
+    }
+
+    pub fn origin(&self, file: &Path) -> Option<&str> {
+        Some(&self.assets.get(file)?.2)
     }
 
     /// Compiles a specific source (or its public facade) as the entry of a preview App.
@@ -158,13 +163,21 @@ impl EmbeddedPackages {
             |directory: &Path| Some(self.list(directory).cloned().collect()),
             |_| false,
         );
-        Ok(compile_project(&fs, &root, |source| {
+        let mut project = compile_project(&fs, &root, |source| {
             if source == entry {
                 return uri.to_string();
             }
             self.uri(source)
                 .map_or_else(|| source.display().to_string(), ToString::to_string)
-        }))
+        });
+        if let Some(project) = &mut project {
+            let origins = project
+                .input_files()
+                .filter_map(|(file, _)| Some((file.clone(), self.origin(&file)?.to_owned())))
+                .collect();
+            project.set_input_origins(origins);
+        }
+        Ok(project)
     }
 }
 

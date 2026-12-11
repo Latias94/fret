@@ -474,7 +474,9 @@ pub(crate) fn canonical_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn lock_path(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == FRET_LOCK_FILE)
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == FRET_LOCK_FILE || name.eq_ignore_ascii_case("fret.lock"))
 }
 
 pub(crate) fn project_manifest(

@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.workspace", "title": "Studio workspace", "symbols": ["DockTabBar", "ToolStrip", "TreeOutliner", "AssetGrid", "AssetTile", "InspectorSection", "Vec3Row", "PropertyRow", "ScrubNumber", "ColorField", "AssetReferenceField", "LogConsole", "StatusBar"], "viewport": [672, 560], "fixture": "studio.workspace"}
+// fret-story {"schema": 1, "title": "Studio workspace", "symbols": ["DockTabBar", "ToolStrip", "TreeOutliner", "AssetGrid", "AssetTile", "InspectorSection", "Vec3Row", "PropertyRow", "ScrubNumber", "ColorField", "AssetReferenceField", "LogConsole", "StatusBar"], "viewport": [672, 560], "fixture": "studio.workspace"}
 @fret(1)
 @story("studio.workspace")
 

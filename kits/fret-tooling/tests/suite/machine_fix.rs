@@ -240,6 +240,32 @@ export component Widget(inout active: Bool = false) {
 "#;
 
 #[test]
+fn wrapper_change_handler_suppresses_automatic_forwarding() {
+    let source = r#"@fret(1)
+export component Wrapper(inout active: Bool = false) {
+    toggle(value: active) {
+        on change(next) => set active = next
+        frame as part trigger
+    }
+}
+"#;
+    let diagnostics = |text| {
+        fret_tooling::source_diagnostics(
+            &DocumentIndex::new(URI, text),
+            &standard_descriptor_catalog(),
+            &TagScope::default(),
+        )
+    };
+    let without_handler = source.replace("        on change(next) => set active = next\n", "");
+    let forwarding = |issue: &fret_tooling::diagnostics::SourceDiagnostic| {
+        issue.code.as_str() == "authoring.missing-inout-forwarding"
+    };
+    assert!(diagnostics(&without_handler).iter().any(forwarding));
+    assert!(!diagnostics(source).iter().any(forwarding));
+    assert!(!proposals(source).iter().any(|issue| issue.code == INOUT));
+}
+
+#[test]
 fn resolved_component_request_is_not_confused_with_an_unrelated_handler() {
     const BARREL: &str = "@fret(1)\nexport import \"./widget.fret\"\n";
     const ALIASED_BARREL: &str = "@fret(1)\nexport import \"./index.fret\" as inner\n";
