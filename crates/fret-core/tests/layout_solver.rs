@@ -1224,7 +1224,7 @@ fn floating_legacy_resize_caps_local_layout_in_a_scaled_portal() {
         let mut request = OpenPresentation::portal_overlay(
             host,
             Layer::new(popup, LayerKind::Persistent),
-            tree.seat_stamp(SeatId::PRIMARY),
+            tree.capture_presentation_seat(SeatId::PRIMARY),
         );
         request.floating = Some(spec);
         tree.open_presentation(request).unwrap();
@@ -1302,7 +1302,7 @@ fn panel_local_floating_hide_and_flip_respect_the_inner_scrollport() {
     let mut request = OpenPresentation::portal_panel(
         host,
         Layer::new(popup, LayerKind::Persistent),
-        tree.seat_stamp(SeatId::PRIMARY),
+        tree.capture_presentation_seat(SeatId::PRIMARY),
     );
     request.floating = Some(bottom_start_floating(
         PlacementTarget::Anchor(anchor),
@@ -1412,7 +1412,7 @@ fn scaled_overlay_panel_matches_the_surface_anchor_in_popup_local_units() {
     let mut request = OpenPresentation::portal_overlay(
         host,
         Layer::new(popup, LayerKind::Persistent),
-        tree.seat_stamp(SeatId::PRIMARY),
+        tree.capture_presentation_seat(SeatId::PRIMARY),
     );
     request.floating = Some(bottom_start_floating(
         PlacementTarget::Anchor(anchor),
@@ -1528,7 +1528,7 @@ fn a_declarative_portal_preserves_its_intrinsic_cap_without_placement_caps() {
     tree.open_presentation(OpenPresentation::portal_overlay(
         host,
         Layer::new(popup, LayerKind::Persistent),
-        tree.seat_stamp(SeatId::PRIMARY),
+        tree.capture_presentation_seat(SeatId::PRIMARY),
     ))
     .unwrap();
 

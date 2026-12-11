@@ -178,6 +178,7 @@ struct DismissOpenBinding {
     occupant: OccupantId,
     mount: Option<NodeId>,
     binding: WriteBinding,
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -1685,7 +1686,7 @@ impl UiTree {
         required_mount: Option<NodeId>,
     ) -> Option<DismissOpenBinding> {
         let mount = self.mount_scope(occupant.node);
-        let binding = self.write_binding(occupant.node, "open")?;
+        let (binding, generation) = self.write_binding_with_generation(occupant.node, "open")?;
         (occupant.is_live_in(self)
             && self.interaction_mount_live(occupant.node)
             && required_mount.is_none_or(|owner| mount == Some(owner))
@@ -1694,6 +1695,7 @@ impl UiTree {
                 occupant,
                 mount,
                 binding,
+                generation,
             })
     }
 

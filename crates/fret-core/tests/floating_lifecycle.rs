@@ -1984,32 +1984,65 @@ fn dismissal_does_not_write_to_a_recycled_binding_owner() {
 
 #[test]
 fn dismissal_does_not_write_to_a_rebound_open_path_on_the_same_occupant() {
-    let mut tree = UiTree::new();
-    let root = surface(&mut tree);
-    let target = child(&mut tree, root, [0.0, 0.0, 20.0, 20.0]);
-    let popup = child(&mut tree, root, [35.0, 35.0, 50.0, 50.0]);
-    let bind = |tree: &mut UiTree, path| {
-        tree.set_write_bindings(
-            target,
-            &[(
-                "open".into(),
-                WriteBinding {
+    for mode in ["rebind", "aba_rebind", "clear_and_rebind", "noop_same"] {
+        let mut tree = UiTree::new();
+        let root = surface(&mut tree);
+        let target = child(&mut tree, root, [0.0, 0.0, 20.0, 20.0]);
+        let popup = child(&mut tree, root, [35.0, 35.0, 50.0, 50.0]);
+        let bind = |tree: &mut UiTree, path| {
+            tree.set_write_bindings(
+                target,
+                &[(
+                    "open".into(),
+                    WriteBinding {
+                        path,
+                        commit: CommitPolicy::Change,
+                    },
+                )],
+            );
+        };
+        bind(&mut tree, PathId(7));
+        let owner = tree.occupant_id(target).unwrap();
+        let layer = managed(popup, LayerKind::Popover)
+            .with(|layer| layer.dismiss_open_target = Some(target));
+        tree.open_layer(root, layer).unwrap();
+        let attempt = receipt(&mut tree, root, SeatId::PRIMARY);
+        match mode {
+            "rebind" => bind(&mut tree, PathId(8)),
+            "aba_rebind" => {
+                bind(&mut tree, PathId(8));
+                bind(&mut tree, PathId(7));
+            }
+            "clear_and_rebind" => {
+                tree.set_write_bindings(target, &[]);
+                bind(&mut tree, PathId(7));
+            }
+            "noop_same" => bind(&mut tree, PathId(7)),
+            _ => unreachable!(),
+        }
+        assert_eq!(tree.occupant_id(target), Some(owner));
+        assert!(tree.resolve_dismiss_attempt(attempt, true));
+        let writes: Vec<_> = tree
+            .drain_actions()
+            .filter_map(|action| match action {
+                UiAction::SetPath {
                     path,
-                    commit: CommitPolicy::Change,
-                },
-            )],
+                    mode: EditMode::Absolute(UiValue::Bool(false)),
+                    ..
+                } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            if mode == "noop_same" {
+                &[PathId(7)][..]
+            } else {
+                &[][..]
+            },
+            "unexpected dismissal writes for mode={mode}"
         );
-    };
-    bind(&mut tree, PathId(7));
-    let owner = tree.occupant_id(target).unwrap();
-    let layer =
-        managed(popup, LayerKind::Popover).with(|layer| layer.dismiss_open_target = Some(target));
-    tree.open_layer(root, layer).unwrap();
-    let attempt = receipt(&mut tree, root, SeatId::PRIMARY);
-    bind(&mut tree, PathId(8));
-    assert_eq!(tree.occupant_id(target), Some(owner));
-    assert!(tree.resolve_dismiss_attempt(attempt, true));
-    assert!(tree.drain_actions().next().is_none());
+    }
 }
 
 #[test]
