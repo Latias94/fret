@@ -143,6 +143,8 @@ export component Meter(
         text_style: $AppTokens.font.body,
         ...root,
         value: value,
+        minimum: min,
+        maximum: max,
         low: low,
         high: high,
         optimum: optimum,

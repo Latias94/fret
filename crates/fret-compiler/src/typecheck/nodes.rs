@@ -747,8 +747,7 @@ impl Controller {
             "PinInput" | "pin_input" => PinInput,
             "Slider" | "slider" => Slider,
             "DragNumber" | "drag_number" => DragNumber,
-            "Meter" => Meter,
-            "meter" if explicit => Meter,
+            "Meter" | "meter" => Meter,
             "ScrollBar" | "scroll_bar" => ScrollBar,
             "ScrollArea" | "scroll_area" => ScrollArea,
             "SplitPane" | "split_pane" => SplitPane,
@@ -908,7 +907,7 @@ impl Controller {
             | (SlotTransfer, "enabled" | "preview_rejected" | "drop_rejected")
             | (InputCapture, "allow_modifiers")
             | (TextEdit, "multiline" | "secret") => Exact(TY_BOOL_ID),
-            (Slider | DragNumber | Meter, "min" | "max")
+            (Slider | DragNumber | Meter, "min" | "max" | "minimum" | "maximum")
             | (Slider | DragNumber | ScrollBar | ScrollArea | SplitPane, "step")
             | (DragNumber | Meter | ScrollBar | SplitPane, "value" | "default_value")
             | (HoldButton, "hold_ms" | "decay_rate")

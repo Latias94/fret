@@ -3099,7 +3099,7 @@ impl Checker<'_> {
                     }
                     if matches!(k.as_str(), "extent" | "row_extent" | "col_extent")
                         && (v.ty != TY_LENGTH_ID
-                            || scalar(&v).is_none_or(|bits| {
+                            || scalar(&v).is_some_and(|bits| {
                                 let (unit, size) = super::expr::length_parts(bits);
                                 let size = f32::from_bits(size);
                                 unit == super::expr::LENGTH_PERCENT

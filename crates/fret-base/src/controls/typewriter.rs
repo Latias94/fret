@@ -248,6 +248,7 @@ impl Typewriter {
             projector.project(tree, &SPEC, text_node, Some(TEXT), text_proj);
         }
         if let Some(advance) = control.part(ADVANCE) {
+            tree.set_control_focus_mode(advance, Some(fret_core::FocusMode::All));
             tree.set_control_activation(advance, true);
             let surface = tree.interaction_root(control.root);
             let interactive = tree.can_interact_for_seat(

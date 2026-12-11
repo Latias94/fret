@@ -2388,23 +2388,50 @@ impl Build<'_> {
         if !(1..=MAX_MOUNT_NODES).contains(&capacity) {
             return Err(QUOTA.into());
         }
-        let extent = |name| -> Result<Option<u64>, BundleError> {
+        let mut extent = |name| -> Result<Option<u64>, BundleError> {
             let Some(binding) = binding(name) else {
                 return Ok(None);
             };
-            let Some(crate::runtime::bundle::Constant {
+            if let Some(crate::runtime::bundle::Constant {
                 ty: fret_loader::TY_LENGTH_ID,
                 value: crate::runtime::bundle::ConstantValue::Bits(bits),
             }) = rom::literal(&bundle, binding.dag)
-            else {
-                return Err(rom::INVALID.into());
-            };
+            {
+                return Ok(Some(bits));
+            }
+            let input = style::Inputs::app(
+                self.mount,
+                self.store,
+                Some(site.instance),
+                site.parent,
+                Some(self.tree),
+            );
+            let bits =
+                super::vm::evaluate_with(&bundle, binding.dag, &input, self.tree, |value, _| {
+                    let length = value.value().as_length()?;
+                    match length {
+                        super::vm::LengthValue::Unit(unit, amount)
+                            if amount.is_finite() && amount > 0.0 && unit.tag() != 6 =>
+                        {
+                            Some(
+                                (u64::from(unit.tag()) << 32)
+                                    | u64::from((amount as f32).to_bits()),
+                            )
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten()
+                .ok_or(rom::INVALID)?;
             Ok(Some(bits))
         };
-        let extents = [
-            extent("@virtual:extent")?.or(extent("@virtual:row_extent")?),
-            extent("@virtual:col_extent")?,
-        ];
+        let row_extent = match extent("@virtual:extent")? {
+            Some(bits) => Some(bits),
+            None => extent("@virtual:row_extent")?,
+        };
+        let col_extent = extent("@virtual:col_extent")?;
+        let extents = [row_extent, col_extent];
         let grid = extents[1].is_some();
         let budget = WindowBudget {
             rows: integer("@virtual:rows", capacity)?,
