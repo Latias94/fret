@@ -446,13 +446,6 @@ impl VirtualAdapterSnapshot {
         }
     }
 
-    pub(crate) fn index_of_key(
-        &self,
-        key: &VirtualItemKey,
-    ) -> Result<Option<(usize, Option<usize>)>, VirtualAdapterError> {
-        self.item_indices(key)
-    }
-
     pub(crate) fn axis_offset(
         &self,
         axis: VirtualAxis,
@@ -467,7 +460,7 @@ impl VirtualAdapterSnapshot {
             SnapshotData::Eager(data) if axis == VirtualAxis::Row && index <= data.rows.len() => {
                 let offset = match &data.sizes {
                     super::VirtualRowSize::Fixed(size) => estimate.unwrap_or(*size) * index as f32,
-                    super::VirtualRowSize::Measured(sizes) => sizes[..index].iter().copied().sum(),
+                    super::VirtualRowSize::Measured(_) => *data.offsets.get(index)?,
                 };
                 offset.is_finite().then_some(offset)
             }

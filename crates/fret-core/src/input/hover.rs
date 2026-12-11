@@ -465,7 +465,7 @@ impl UiTree {
         &self,
         root: NodeId,
         accepts: impl Fn(NodeId) -> bool,
-    ) -> Option<(PointerId, NodeId, [f32; 2])> {
+    ) -> Option<(InputDeviceId, PointerId, NodeId, [f32; 2])> {
         self.input
             .pointer_positions
             .iter()
@@ -478,7 +478,7 @@ impl UiTree {
                     .iter()
                     .find(|(pointer, _)| *pointer == p.key())?;
                 let id = path.iter().copied().find(|&id| accepts(id))?;
-                Some((p.id, id, p.point))
+                Some((p.device, p.id, id, p.point))
             })
     }
 

@@ -401,12 +401,13 @@ impl FloatingTree {
             let current = tree
                 .presentation_layer(live)
                 .ok_or(TreeError::InvalidLayer)?;
+            let current_parent = current.parent_layer.and_then(|node| tree.opening_id(node));
             if tree.presentation_destination(root) == Some(destination)
                 && tree.presentation_seat(root) == Some(request.seat.stamp())
                 && command == previous_command
                 && current.kind == layer.kind
                 && current.anchor == layer.anchor
-                && parent.is_none_or(|parent| current.parent_layer == Some(parent.root().node))
+                && current_parent == tree.resolved_presentation_parent(&typed)?
             {
                 layer.parent_layer = current.parent_layer;
                 tree.update_presentation(

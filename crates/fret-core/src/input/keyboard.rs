@@ -72,6 +72,23 @@ fn composition_key(stroke: &KeyStroke) -> bool {
 }
 
 impl UiTree {
+    /// Returns the editors with outstanding dispatched IME work on this tree.
+    pub fn active_ime_editors(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.input
+            .ime
+            .dispatched
+            .iter()
+            .map(|(_, stamp)| stamp.editor())
+            .chain(
+                self.input
+                    .ime
+                    .ending
+                    .iter()
+                    .map(|ending| ending.editor.node),
+            )
+            .filter(|&editor| self.text_commit_is_ime(editor))
+    }
+
     pub(crate) fn finish_dispatched_composition(&mut self, editor: NodeId) {
         self.clear_dispatched_composition_for_seat(self.event_seat(), editor);
     }
@@ -699,7 +716,7 @@ impl UiTree {
                         && editing.is_some_and(|id| self.cancel_text_draft(root, id, source));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
-                    if self.dismiss_visible_tooltip(root, branch_target) {
+                    if self.dismiss_visible_tooltip(root, branch_target, seat) {
                         return (ControlDefault, InputResponse::routed(target, true));
                     }
                     if protected_child {

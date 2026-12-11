@@ -401,7 +401,11 @@ def production_runtime_violations(
             yield path, line, api
 
 
-RAW_PRESENTATION_METHODS = {"open_layer", "open_layer_for_seat", "open_presentation"}
+RAW_PRESENTATION_METHODS = {
+    "open_layer", "open_layer_for_seat", "open_layer_with_command_context",
+    "open_portal_overlay", "open_portal_overlay_for_seat", "open_presentation",
+    "replace_presentation",
+}
 
 
 def raw_presentation_call(tokens: list[str], index: int) -> str | None:

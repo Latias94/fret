@@ -24,6 +24,10 @@ fn present() {
     tree . open_layer(surface, layer);
     UiTree::open_layer_for_seat(tree, surface, layer, seat);
     tree.r#open_presentation(request);
+    tree.open_layer_with_command_context(surface, layer, context);
+    UiTree::open_portal_overlay_for_seat(tree, host, layer, anchor, seat);
+    tree.replace_presentation(opening, request);
+    tree.open_portal_overlay(host, layer, anchor);
     floating.present(tree, request);
     let label = "tree.open_layer(surface, layer)";
 }
@@ -41,6 +45,10 @@ fn test_open() { tree.open_presentation(request); }
             ["3", " Layer"], ["4", " open_layer; use BaseRuntime's floating subsystem"],
             ["5", " open_layer_for_seat; use BaseRuntime's floating subsystem"],
             ["6", " open_presentation; use BaseRuntime's floating subsystem"],
+            ["7", " open_layer_with_command_context; use BaseRuntime's floating subsystem"],
+            ["8", " open_portal_overlay_for_seat; use BaseRuntime's floating subsystem"],
+            ["9", " replace_presentation; use BaseRuntime's floating subsystem"],
+            ["10", " open_portal_overlay; use BaseRuntime's floating subsystem"],
         ])
         self.assertTrue(all("src/controls/menu.rs" in message for message in errors))
 

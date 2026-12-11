@@ -1413,7 +1413,7 @@ impl UiTree {
         if cause == FocusCause::Restored
             && id.is_some_and(|id| self.ancestors(id).any(|node| self.has_tooltip(node)))
         {
-            self.cancel_tooltip_for_target(root, id, None);
+            self.cancel_tooltip_for_target(root, id, None, seat);
         }
         true
     }

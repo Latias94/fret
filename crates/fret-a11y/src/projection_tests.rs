@@ -579,6 +579,174 @@ fn announcements_are_incremental_repeated_and_independent_per_surface_and_consum
 }
 
 #[test]
+fn virtual_status_updates_keep_the_first_announcement_deadline() {
+    use super::A11yFrame;
+    use std::time::Duration;
+
+    for (priority, interval) in [(LiveRegion::Polite, 1000), (LiveRegion::Assertive, 400)] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let row = add_box(&mut tree, root);
+        let label = |tree: &mut UiTree, step| {
+            set_semantics(
+                tree,
+                row,
+                SemanticsNode::new(SemanticsRole::Status).with(|semantics| {
+                    semantics.label = Some(format!("Progress {step}").into());
+                    semantics.live = Some(priority);
+                }),
+            );
+        };
+        label(&mut tree, 0);
+        let mut bridge = active_bridge();
+        stage_live_rows(&mut bridge, &tree, root, &[row], 0..1);
+        let mut text = TextLayoutCache::new();
+        let mut publish = |tree: &UiTree, ms| {
+            bridge
+                .update_with_dt(
+                    tree,
+                    root,
+                    &mut text,
+                    WINDOW,
+                    A11yFrame {
+                        dt: Duration::from_millis(ms),
+                        ..Default::default()
+                    },
+                )
+                .into_iter()
+                .flat_map(|update| update.nodes)
+                .filter_map(|(_, node)| {
+                    node.live().filter(|&live| live != Live::Off)?;
+                    node.label().map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(publish(&tree, 0).is_empty());
+        for step in 1..=5 {
+            label(&mut tree, step);
+            let messages = publish(&tree, if step == 1 { 0 } else { interval / 4 });
+            if step < 5 {
+                assert!(messages.is_empty());
+            } else {
+                assert_eq!(messages, ["Progress 5"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn realized_plain_virtual_rows_block_inherited_live_announcements() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let row = add_box(&mut tree, root);
+    set_semantics(
+        &mut tree,
+        root,
+        SemanticsNode::new(SemanticsRole::Status).with(|semantics| {
+            semantics.live = Some(LiveRegion::Polite);
+        }),
+    );
+    let mut bridge = active_bridge();
+    let mut check_row = |tree: &mut UiTree, label: &str| {
+        set_semantics(
+            tree,
+            row,
+            SemanticsNode::new(SemanticsRole::Row).with(|semantics| {
+                semantics.label = Some(label.into());
+            }),
+        );
+        bridge.set_virtual_viewport(
+            tree,
+            super::VirtualViewport {
+                container: root,
+                total_count: 1,
+                visible: 0..1,
+                fixed_nodes: &[],
+                a11y_focused_item: None,
+            },
+            |_| {
+                Some(super::VirtualItem {
+                    key: label.into(),
+                    node: Some(row),
+                })
+            },
+        );
+        let update = window_update(&mut bridge, tree, root);
+        let access = bridge.published_id(row).unwrap();
+        assert_eq!(node(&update, access).live(), Some(Live::Off));
+        access
+    };
+    let first = check_row(&mut tree, "First");
+    tree.retire_occupant(row).unwrap();
+    assert_ne!(check_row(&mut tree, "Second"), first);
+}
+
+#[test]
+fn revealing_an_overscan_row_refreshes_nested_live_descendants() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let [first, row] = [add_box(&mut tree, root), add_box(&mut tree, root)];
+    let middle = add_box(&mut tree, row);
+    let status = add_box(&mut tree, middle);
+    let set_status = |tree: &mut UiTree, label: &str| {
+        set_semantics(
+            tree,
+            status,
+            SemanticsNode::new(SemanticsRole::Status).with(|semantics| {
+                semantics.label = Some(label.into());
+                semantics.live = Some(LiveRegion::Polite);
+            }),
+        );
+    };
+    set_status(&mut tree, "Queued");
+    let mut bridge = active_bridge();
+    stage_live_rows(&mut bridge, &tree, root, &[first, row], 0..1);
+    let _ = window_update(&mut bridge, &tree, root);
+    assert!(bridge.published_id(status).is_some());
+    stage_live_rows(&mut bridge, &tree, root, &[first, row], 1..2);
+    let reveal = window_update(&mut bridge, &tree, root);
+    assert!(
+        !reveal
+            .nodes
+            .iter()
+            .any(|(_, node)| node.live() == Some(Live::Polite))
+    );
+    set_status(&mut tree, "Running");
+    let change = window_update(&mut bridge, &tree, root);
+    assert!(
+        change
+            .nodes
+            .iter()
+            .any(|(_, node)| node.live() == Some(Live::Polite) && node.label() == Some("Running"))
+    );
+}
+
+fn stage_live_rows(
+    bridge: &mut Accessibility,
+    tree: &UiTree,
+    root: NodeId,
+    rows: &[NodeId],
+    visible: std::ops::Range<usize>,
+) {
+    bridge.set_virtual_viewport(
+        tree,
+        super::VirtualViewport {
+            container: root,
+            total_count: rows.len(),
+            visible,
+            fixed_nodes: &[],
+            a11y_focused_item: None,
+        },
+        |index| {
+            Some(super::VirtualItem {
+                key: index.to_string().into(),
+                node: Some(rows[index]),
+            })
+        },
+    );
+}
+
+#[test]
 fn announcements_survive_structural_lag_and_expire_on_reset_or_surface_removal() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());

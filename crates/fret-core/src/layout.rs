@@ -1446,6 +1446,7 @@ pub(crate) struct LayoutState {
     pending: FxHashMap<NodeId, PendingLayout>,
     default_surface: SurfaceLayout,
     surfaces: SparseSecondaryMap<NodeId, SurfaceLayout>,
+    surface_geometry: SparseSecondaryMap<NodeId, u64>,
     root_sizing: SparseSecondaryMap<NodeId, RootSizing>,
     reveal_natural_boxes: SparseSecondaryMap<NodeId, RevealBox>,
     reveal_start_extents: SparseSecondaryMap<NodeId, [Option<f32>; 2]>,
@@ -1458,6 +1459,7 @@ pub(crate) struct LayoutState {
     deferring_sticky_offsets: bool,
     feedback_revision: u64,
     settled_revision: u64,
+    geometry_revision: u64,
     placement_metrics_revision: u64,
     relative: FxHashMap<NodeId, UnitFlags>,
     parent_placements: SparseSecondaryMap<NodeId, ParentPlacement>,
@@ -1624,6 +1626,7 @@ impl LayoutState {
         release_column(record, "layout.roots", self.roots);
         release_column(record, "layout.pending", self.pending);
         release_column(record, "layout.surfaces", self.surfaces);
+        release_column(record, "layout.surface_geometry", self.surface_geometry);
         release_column(record, "layout.root_sizing", self.root_sizing);
         release_column(
             record,
@@ -1779,6 +1782,7 @@ impl LayoutState {
 
     pub(crate) fn retire_surface(&mut self, root: NodeId) -> bool {
         self.placement_work.remove(&root);
+        self.surface_geometry.remove(root);
         self.surfaces.remove(root).is_some()
     }
 
@@ -3422,7 +3426,7 @@ fn layout_surface(
     layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.defer_overlay_posts(&tree.layers);
     let mut bounds_changed = tree.with_layout_geometry_feedback(|tree| {
-        let changed = publish_layout(tree, &mut on_layout, true);
+        let changed = publish_layout(tree, scope, &mut on_layout, true);
         tree.restore_scroll_anchors(anchors);
         tree.refresh_layout_sticky_offsets(None);
         changed
@@ -3506,7 +3510,8 @@ fn layout_placements(
 
         // The post queue spans both solves so each node publishes its final geometry once.
         if (queued || remeasured)
-            && tree.with_layout_geometry_feedback(|tree| publish_layout(tree, on_layout, false))
+            && tree
+                .with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, false))
         {
             changed = true;
             tree.invalidate_affines();
@@ -3525,8 +3530,8 @@ fn layout_placements(
         Some(metrics_changed)
     });
     if tree.layout.resume_overlay_posts(None) {
-        changed |=
-            tree.with_layout_geometry_feedback(|tree| publish_layout(tree, on_layout, false));
+        changed |= tree
+            .with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, false));
     }
     (solved, changed)
 }
@@ -3841,6 +3846,7 @@ fn solve_layout_root(
             caches,
             changed,
             scroll_modes: &tree.styles.scroll_modes,
+            scroll_content_extents: &tree.scroll_content_extents,
             gutter_changes: (probe && overlay_size.is_none()).then_some(&mut *gutter_changes),
             measure: &mut leaf,
             baselines: leaves.baselines,
@@ -3884,11 +3890,15 @@ fn intrinsic_space(caps: SolverSize<Option<f32>>) -> SolverSize<SolverSpace> {
 
 fn publish_layout(
     tree: &mut UiTree,
+    scope: &LayoutScope,
     on_layout: &mut impl FnMut(&UiTree, NodeId),
     trim: bool,
 ) -> bool {
     let mut changed = std::mem::take(&mut tree.layout.changed);
     let mut bounds_changed = false;
+    tree.layout.geometry_revision = tree.layout.geometry_revision.wrapping_add(1);
+    let revision = tree.layout.geometry_revision;
+    let mut last_surface = None;
     for id in changed.drain(..) {
         let previous_scroll = if tree.layout.overlay_scroll_geometry.is_empty() {
             None
@@ -3898,7 +3908,7 @@ fn publish_layout(
         let Some(entry) = tree.layout.nodes.get_mut(id) else {
             continue;
         };
-        entry.post = PostState::Clean;
+        let post = std::mem::take(&mut entry.post);
         if entry.flags.contains(LayoutFlags::EXITING) {
             continue;
         }
@@ -3906,6 +3916,15 @@ fn publish_layout(
         let scroll_changed =
             previous_scroll.is_some_and(|old| old != ScrollGeometry::from(entry.measured));
         let geometry_changed = tree.write_local_bounds(id, bounds);
+        if geometry_changed || scroll_changed || post == PostState::ScrollChanged {
+            let surface = scope
+                .surface
+                .unwrap_or_else(|| tree.layout_surface_root(id));
+            if last_surface != Some(surface) {
+                last_surface = Some(surface);
+                tree.layout.surface_geometry.insert(surface, revision);
+            }
+        }
         bounds_changed |= geometry_changed;
         if scroll_changed && !geometry_changed {
             tree.mark_semantic_geometry(id);
@@ -3953,6 +3972,38 @@ mod tests {
         NodeStyle, Transform2d,
         behaviors::{Layer, LayerKind, Placement, PlacementSize},
     };
+
+    #[test]
+    fn default_layout_tracks_changed_surface_geometry_and_visual_dirtiness() {
+        let mut tree = UiTree::new();
+        let [left, right] = [(); 2].map(|()| {
+            tree.spawn(
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(60.0);
+                    style.height = Length::Px(40.0);
+                }),
+            )
+        });
+        let pass = || LayoutPass::new(ViewportMetrics::new([240.0, 180.0]));
+        tree.layout(pass());
+        let [left_revision, right_revision] = [left, right].map(|root| {
+            assert!(tree.has_dirty_surface_visuals(root));
+            tree.surface_geometry_revision(root)
+        });
+        assert_ne!(left_revision, 0);
+        assert_ne!(right_revision, 0);
+        tree.clear_dirty();
+        assert!(!tree.has_dirty_surface_visuals(left));
+        tree.node_mut(left)
+            .unwrap()
+            .edit_style(|style| style.width = Length::Px(90.0))
+            .unwrap();
+        tree.layout(pass());
+        assert!(tree.has_dirty_surface_visuals(left));
+        assert_ne!(tree.surface_geometry_revision(left), left_revision);
+        assert_eq!(tree.surface_geometry_revision(right), right_revision);
+    }
 
     #[test]
     fn a_clean_overlay_pass_does_not_order_the_placement_graph() {
@@ -4208,6 +4259,7 @@ mod tests {
             caches: &mut layout.caches,
             changed: &mut layout.changed,
             scroll_modes: &tree.styles.scroll_modes,
+            scroll_content_extents: &tree.scroll_content_extents,
             gutter_changes: None,
             measure: &mut measure,
             baselines: false,

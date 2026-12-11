@@ -483,6 +483,9 @@ impl UiTree {
         let stall = self.input.safe_corridor_stall.unwrap_or(STALL);
         let (layer, anchor, hover) = self.corridor_layers(key.root, point).find_map(|layer| {
             let opening = self.opening_id(layer.root)?;
+            if !self.corridor_seat_matches(layer.root, key.device) {
+                return None;
+            }
             let edges = self.corridor_edges(key.root, layer, hit)?;
             let retained = previous.corridor.filter(|hover| {
                 hover.opening == opening
@@ -801,6 +804,7 @@ impl UiTree {
 
     fn safe_corridor_valid(&self, position: PointerPosition, hover: HoverCorridor) -> bool {
         self.window_has_focus(position.root)
+            && self.corridor_seat_matches(hover.opening.root().node, position.device)
             && self.pointer_hover_eligible_for_device(position.device, position.id)
             && self.capture_for(position.device, position.id).is_none()
             && self
@@ -810,6 +814,13 @@ impl UiTree {
             && self
                 .corridor_layers(position.root, position.point)
                 .any(|layer| layer.root == hover.opening.root().node)
+    }
+
+    fn corridor_seat_matches(&self, root: NodeId, device: InputDeviceId) -> bool {
+        let owner = self
+            .presentation_seat(root)
+            .unwrap_or_else(|| self.seat_stamp(crate::SeatId::PRIMARY));
+        self.seat_stamp(self.pointer_device_seat(device)) == owner
     }
 
     /// Takes a settled submenu hover after the caller advances time and lays out the tree.

@@ -63,6 +63,61 @@ export component Main() {
 }
 
 #[test]
+fn structural_queries_use_the_latest_settled_width_in_one_flush() {
+    let bundle = app(r#"@fret(1)
+export component Main() {
+    col &host(w: 100vw, h: 80px) @container(axis: .inline) {
+        col &body {
+            when container.w > 1px { opacity: 0.8 }
+            if container.w > 100px { text &wide("Wide") }
+            else { text &narrow("Narrow") }
+        }
+    }
+}
+"#);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let host = mount.named_node("host").unwrap();
+    for (width, visible, hidden) in [(80.0, "narrow", "wide"), (160.0, "wide", "narrow")] {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([width, 80.0])));
+        assert_eq!(tree.local_bounds(host).unwrap().width, width);
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert!(mount.named_node(visible).is_some());
+        assert!(mount.named_node(hidden).is_none());
+    }
+}
+
+#[test]
+fn exact_size_readers_refresh_without_a_breakpoint_crossing() {
+    let bundle = app(r#"@fret(1)
+export component Main() {
+    col &host(w: 100vw, h: 80px) @container(axis: .inline) {
+        frame &reader(w: 20px, h: 20px, opacity: container.w / 400px) {
+            when container.w > 1px { radius: 4px }
+        }
+        frame &exact_only(w: 20px, h: 20px, opacity: container.w / 400px)
+    }
+}
+"#);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let host = mount.named_node("host").unwrap();
+    let readers = ["reader", "exact_only"].map(|name| mount.named_node(name).unwrap());
+    for (width, opacity) in [(100.0, 0.25), (200.0, 0.5)] {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([width, 80.0])));
+        assert_eq!(tree.container_query_matches(host), Some(1));
+        mount.flush(&mut tree, &mut store).unwrap();
+        for reader in readers {
+            assert_eq!(tree.style(reader).unwrap().opacity, opacity);
+        }
+    }
+}
+
+#[test]
 fn structural_reload_reinstalls_only_its_live_query_scopes() {
     let bundle = app(r#"@fret(1)
 extern readonly extra: Bool = "extra"

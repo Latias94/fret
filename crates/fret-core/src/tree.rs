@@ -724,6 +724,7 @@ tree_columns! {
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
         pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]>
             => "Returns the horizontal and vertical scroll offsets in logical pixels, defaulting to zero." scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_content_extents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_shrink: SparseSecondaryMap<NodeId, f32>,
         sprite_fits: SparseSecondaryMap<NodeId, TextureFit>
@@ -2168,6 +2169,17 @@ impl UiTree {
         /// Returns the full fitted image in layout coordinates, before cropping Cover at the border box.
         pub fn viewport_content_rect(&self, id: NodeId) -> Option<Rect> =
             self.viewport_fit_rect(id, self.bounds(id)?);
+        pub(crate) fn set_scroll_content_extent(&mut self, id: NodeId, extent: [f32; 2]) -> Result<(), TreeError> = {
+            if extent.into_iter().any(|size| !size.is_finite() || size < 0.0) {
+                return Err(TreeError::InvalidGeometry);
+            }
+            let extent = (extent != [0.0; 2]).then_some(extent);
+            if update_sparse(&mut self.scroll_content_extents, id, extent) {
+                self.mark_dirty(id, Dirty::LAYOUT | PAINT_HIT);
+            }
+            Ok(())
+        };
+
         /// Uses this aspect ratio to fit both the viewport image and its interactive region.
         pub(crate) fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) -> Result<(), TreeError> = {
             if !matches!(self.kind(id).ok_or(TreeError::MissingNode)?, NodeKind::Viewport { .. }) {

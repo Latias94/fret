@@ -111,13 +111,6 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Result<(), BundleError> {
-        tree.retain_declarative_portals(self.root, |id| {
-            self.node_index(id).is_some_and(|index| {
-                self.nodes[index]
-                    .features
-                    .has(super::dirty::Features::PORTAL)
-            })
-        });
         for &index in &self.portal_sites {
             let node = &self.nodes[index];
             let id = node.node;
@@ -171,11 +164,13 @@ impl MountedBundle {
             };
             let request = portal_request(tree, id, &policy);
             let opening = if let Some((opening, prior)) = owned {
-                let same_parent = request.parent_opening.is_none_or(|parent| {
-                    tree.presentation_layer(opening)
-                        .and_then(|layer| layer.parent_layer)
-                        == Some(parent.root().node)
-                });
+                let parent = tree
+                    .presentation_layer(opening)
+                    .and_then(|layer| tree.opening_id(layer.parent_layer?));
+                let same_parent = parent
+                    == tree
+                        .resolved_presentation_parent(&request)
+                        .map_err(tree_error)?;
                 if policy == *prior && same_parent {
                     continue;
                 } else if policy.host == prior.host
@@ -472,6 +467,12 @@ impl MountedBundle {
         // A dialog role alone can describe several kinds, including a popover.
         let inferred = match role.filter(|_| controller.is_none()) {
             Some(SemanticsRole::AlertDialog) => Some(LayerKind::Modal),
+            Some(SemanticsRole::Dialog)
+                if self.standalone_portal_role(index) == Some(SemanticsRole::Dialog)
+                    && self.standalone_dialog_modal(index, tree, store) == Some(false) =>
+            {
+                Some(LayerKind::Popover)
+            }
             Some(SemanticsRole::Dialog) => Some(LayerKind::Modal),
             _ => None,
         };
@@ -482,8 +483,11 @@ impl MountedBundle {
                     .and_then(|(_, spec)| spec.control_metadata().focus_owner.map(|part| part.0))
                     .filter(|&part| Some(part) != node.part_name.as_deref())
                     .or_else(|| {
-                        (role == Some(SemanticsRole::AlertDialog) || explicit.is_some())
-                            .then_some("safe_action")
+                        (matches!(
+                            role,
+                            Some(SemanticsRole::Dialog | SemanticsRole::AlertDialog)
+                        ) || explicit.is_some())
+                        .then_some("safe_action")
                     })?;
                 self.nodes.iter().enumerate().find_map(|(index, part)| {
                     (part.visible
@@ -498,6 +502,19 @@ impl MountedBundle {
             })
             .flatten();
         (kind, focus)
+    }
+
+    fn standalone_dialog_modal(
+        &self,
+        index: usize,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Option<bool> {
+        let instance = self.nodes[index].instance;
+        let root = std::iter::successors(Some(index), |&index| self.nodes[index].parent)
+            .take_while(|&index| self.nodes[index].instance == instance)
+            .last()?;
+        self.portal_bool(root, "modal", tree, store)
     }
 
     pub(super) fn has_portal_exit(&self, tree: &UiTree) -> bool {

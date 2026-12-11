@@ -6,6 +6,7 @@ use fret_base::{BaseRuntime, ControlId, EditKey, TreeRow, WriteOutcome};
 use fret_core::{
     FrameClockSample, InputDeviceId, InputEvent, InputResponse, KeyCode, KeyStroke, NavDirection,
     NodeId, PointerButton, PointerId, SeatId, UiTree,
+    behaviors::{Layer, LayerKind, Placement, PlacementSide},
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
 };
@@ -149,8 +150,12 @@ impl Scene {
     }
 
     fn hover_bridge(&self) -> [f32; 2] {
-        let trigger = self.tree.visual_bounds(self.node("trigger")).unwrap();
-        let panel = self.tree.visual_bounds(self.node("panel")).unwrap();
+        self.bridge_between("trigger", "panel")
+    }
+
+    fn bridge_between(&self, trigger: &str, panel: &str) -> [f32; 2] {
+        let trigger = self.tree.visual_bounds(self.node(trigger)).unwrap();
+        let panel = self.tree.visual_bounds(self.node(panel)).unwrap();
         [
             trigger.x + trigger.width * 0.5,
             (trigger.y + trigger.height + panel.y) * 0.5,
@@ -275,24 +280,74 @@ export component Main() {
 
 #[test]
 fn retiring_the_secondary_seat_immediately_clears_its_corridor_only() {
-    let mut scene = Scene::new(HOVER_CARD, &[]);
+    let mut scene = Scene::new(
+        r#"@fret(1)
+export component Main() {
+    row(w: 480px, h: 360px, pad_start: 80px, pad_top: 60px, gap: 80px) {
+        hover_card(delay_ms: 25, placement_gap: 40) {
+            row(key: "trigger", w: 100px, h: 30px) as export part trigger
+            row(key: "panel", w: 120px, h: 70px) as export part content
+        }
+        row(key: "secondary-trigger", w: 100px, h: 30px)
+        row(key: "secondary-panel", w: 120px, h: 70px)
+    }
+}"#,
+        &[],
+    );
     scene
         .tree
         .set_pointer_device_seat(SECONDARY_MOUSE, SECONDARY);
     scene.clock(0);
     scene.motion(PRIMARY_MOUSE, scene.point("trigger"));
+    scene.motion(SECONDARY_MOUSE, scene.point("secondary-trigger"));
     let opened_at = 25 * NS_PER_MS;
     scene.clock(opened_at);
     let opening = scene.opening().unwrap();
+    let secondary_trigger = scene.node("secondary-trigger");
+    let secondary_panel = scene.node("secondary-panel");
+    scene
+        .tree
+        .open_layer_for_seat(
+            scene.mount.root(),
+            Layer::new(secondary_panel, LayerKind::HoverCard).with(|layer| {
+                layer.anchor = Some(secondary_trigger);
+                layer.safe_corridor = true;
+                layer.placement = Some(Placement {
+                    side: PlacementSide::Below,
+                    gap: 40.0,
+                    ..Default::default()
+                });
+            }),
+            SECONDARY,
+        )
+        .unwrap();
+    scene.layout();
+    let secondary_opening = scene.tree.opening_id(secondary_panel).unwrap();
+    assert_eq!(
+        scene.tree.presentation_seat(secondary_panel),
+        Some(scene.tree.seat_stamp(SECONDARY))
+    );
     scene.motion(PRIMARY_MOUSE, scene.point("panel"));
-    scene.motion(SECONDARY_MOUSE, scene.point("trigger"));
-    scene.motion(SECONDARY_MOUSE, scene.hover_bridge());
+    scene.motion(
+        SECONDARY_MOUSE,
+        scene.bridge_between("secondary-trigger", "secondary-panel"),
+    );
+    assert!(
+        scene
+            .tree
+            .floating_hover_held(secondary_opening, (SECONDARY_MOUSE, PointerId::Mouse))
+    );
     assert!(scene.deadline(opened_at).is_some());
 
     scene.tree.retire_input_seat(SECONDARY);
     let now = opened_at + NS_PER_MS;
     scene.clock(now);
     assert_eq!(scene.deadline(now), None);
+    assert!(
+        !scene
+            .tree
+            .floating_hover_held(secondary_opening, (SECONDARY_MOUSE, PointerId::Mouse))
+    );
     assert_eq!(scene.opening(), Some(opening));
     scene.dispatch(
         PRIMARY_MOUSE,

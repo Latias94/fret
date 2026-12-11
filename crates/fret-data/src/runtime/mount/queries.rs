@@ -13,6 +13,7 @@ use fret_loader::{
     OP_BRANCH_FALSE, OP_CONST_SCALAR, OP_EQ_NE_CMP, OP_LOAD_CONTAINER, OP_LOAD_PSEUDO_STATE,
     OP_LOAD_TOKEN, OP_PHI_MERGE, OP_PURE_ARITH, TAINT_PUBLIC, TY_BOOL_ID, TY_LENGTH_ID,
 };
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
@@ -27,7 +28,10 @@ pub(super) struct Queries {
     scopes: BTreeMap<NodeId, Scope>,
     layout_revision: u64,
     needs_refresh: bool,
+    staged_extents: SettledExtents,
 }
+
+pub(super) type SettledExtents = FxHashMap<u64, [Option<f32>; 2]>;
 
 struct Subscriber {
     hosts: [Option<NodeId>; 2],
@@ -58,6 +62,8 @@ struct Scope {
     subscribers: Vec<Subscription>,
     mask: Option<u8>,
     settled: Option<[f32; 2]>,
+    exact_readers: Vec<(usize, u8)>,
+    geometry_revision: u64,
     needs_refresh: bool,
 }
 
@@ -97,6 +103,31 @@ impl Definition {
 }
 
 impl Queries {
+    pub(super) fn with_settled_extents(extents: SettledExtents) -> Self {
+        Self {
+            staged_extents: extents,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn snapshot(&self, nodes: &[super::Retained], tree: &UiTree) -> SettledExtents {
+        self.subscribers
+            .keys()
+            .map(|&index| {
+                let identity = nodes[index].identity;
+                (identity, self.extents(index, identity, tree))
+            })
+            .collect()
+    }
+
+    pub(super) fn clear_staging_scopes(&mut self) {
+        *self = Self::with_settled_extents(std::mem::take(&mut self.staged_extents));
+    }
+
+    pub(super) fn clear_staged_extents(&mut self) {
+        self.staged_extents = SettledExtents::default();
+    }
+
     pub(super) fn has_subscribers(&self) -> bool {
         !self.subscribers.is_empty()
     }
@@ -126,21 +157,17 @@ impl Queries {
         (projection.native_layout, Some(matched))
     }
 
-    pub(super) fn extents(&self, index: usize, tree: &UiTree) -> [Option<f32>; 2] {
+    pub(super) fn extents(&self, index: usize, identity: u64, tree: &UiTree) -> [Option<f32>; 2] {
+        if let Some(&sample) = self.staged_extents.get(&identity) {
+            return sample;
+        }
         let Some(subscriber) = self.subscribers.get(&index) else {
             return [None; 2];
         };
         std::array::from_fn(|axis| {
             let host = subscriber.hosts[axis]?;
-            self.scopes
-                .get(&host)?
-                .settled
-                .map(|size| size[axis])
-                .or_else(|| {
-                    tree.container_query_matches(host)?;
-                    let bounds = tree.local_bounds(host)?;
-                    [bounds.width, bounds.height].get(axis).copied()
-                })
+            let bounds = tree.local_bounds(host)?;
+            Some([bounds.width, bounds.height][axis])
         })
     }
 
@@ -151,12 +178,29 @@ impl Queries {
         }
         self.layout_revision = revision;
         for (&host, scope) in &mut self.scopes {
+            let geometry = tree.surface_geometry_revision(host);
+            if !scope.exact_readers.is_empty()
+                && (scope.geometry_revision != geometry || scope.settled.is_none())
+            {
+                scope.geometry_revision = geometry;
+                let next = tree
+                    .local_bounds(host)
+                    .map(|bounds| [bounds.width, bounds.height]);
+                let axes = [0, 1].into_iter().fold(0u8, |bits, axis| {
+                    bits | (u8::from(
+                        scope.settled.map(|size| size[axis]) != next.map(|size| size[axis]),
+                    ) << axis)
+                });
+                scope.settled = next;
+                for &(node, mask) in &scope.exact_readers {
+                    if axes & mask != 0 {
+                        dirty.mark_node(node);
+                    }
+                }
+            }
             let Some(mask) = tree.container_query_matches(host) else {
                 continue;
             };
-            scope.settled = tree
-                .local_bounds(host)
-                .map(|bounds| [bounds.width, bounds.height]);
             let changed = scope.mask.replace(mask).map_or(u8::MAX, |old| old ^ mask);
             for subscriber in &scope.subscribers {
                 if subscriber.bits & changed != 0 {
@@ -393,6 +437,13 @@ fn size_axes(name: &str) -> u8 {
     }
 }
 
+fn container_axes(bundle: &FretBundle, dag: u32) -> u8 {
+    let Some(dag) = bundle.dag(dag) else { return 0 };
+    dag.sources()
+        .filter(|source| source.opcode == OP_LOAD_CONTAINER && source.a < 2)
+        .fold(0, |axes, source| axes | (1 << source.a))
+}
+
 impl MountedBundle {
     pub(super) fn install_queries(
         &mut self,
@@ -400,10 +451,23 @@ impl MountedBundle {
         store: &DataStore,
     ) -> Result<(), BundleError> {
         let mut queries = Queries::default();
+        let mut branch_axes = FxHashMap::<usize, u8>::default();
+        for branch in &self.branches {
+            if let Some(parent) = branch.parent {
+                let axes = branch
+                    .dags(self)
+                    .fold(0, |axes, dag| axes | container_axes(&self.bundle, dag));
+                if axes != 0 {
+                    *branch_axes.entry(parent).or_default() |= axes;
+                }
+            }
+        }
         for (index, node) in self.nodes.iter().enumerate() {
             let mut hosts = [None; 2];
             let mut declarations = Vec::new();
+            let mut exact = branch_axes.remove(&index).unwrap_or_default();
             for (property, prop) in node.props.iter().enumerate() {
+                exact |= container_axes(&self.bundle, prop.binding.dag);
                 let mut tests = SmallVec::<[Test; 2]>::new();
                 let mut conjunction = true;
                 for guard in &prop.guards {
@@ -454,8 +518,28 @@ impl MountedBundle {
                     projection: None,
                 });
             }
-            if !declarations.is_empty() {
-                for host in hosts.into_iter().flatten() {
+            if !declarations.is_empty() || exact != 0 {
+                for (axis, host) in hosts.iter_mut().enumerate() {
+                    let bit = 1 << axis;
+                    if exact & bit != 0 {
+                        if host.is_none() {
+                            *host = Some(self.lexical_container(index, axis, tree, store)?);
+                        }
+                        if let Some(host) = *host {
+                            queries
+                                .scopes
+                                .entry(host)
+                                .or_default()
+                                .exact_readers
+                                .push((index, bit));
+                        }
+                    }
+                }
+                for host in hosts
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| !declarations.is_empty())
+                {
                     let scope = queries.scopes.entry(host).or_default();
                     if scope.subscribers.last().is_none_or(|sub| sub.node != index) {
                         scope.subscribers.push(Subscription {
@@ -478,6 +562,7 @@ impl MountedBundle {
             if let Some(scope) = queries.scopes.get_mut(&host) {
                 scope.definition = previous.definition;
                 scope.settled = previous.settled;
+                scope.geometry_revision = previous.geometry_revision;
             } else if previous.definition.is_some() && tree.kind(host).is_some() {
                 tree.set_container_query_scope(host, None)
                     .map_err(tree_error)?;
@@ -487,6 +572,7 @@ impl MountedBundle {
         for scope in queries.scopes.values_mut() {
             scope.needs_refresh = true;
         }
+        queries.staged_extents = std::mem::take(&mut self.queries.staged_extents);
         self.queries = queries;
         self.refresh_query_scopes(tree, store, |_| {})
     }

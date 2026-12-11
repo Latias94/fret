@@ -889,7 +889,7 @@ pub struct MountedBundle {
     virtual_revisions: BTreeMap<SmolStr, Option<VirtualRevision>>,
     virtual_windows: BTreeMap<SmolStr, SmallVec<[build::VirtualWindow; 1]>>,
     virtual_placements: FxHashMap<NodeId, virtual_window::Placement>,
-    virtual_scrolls: FxHashSet<NodeId>,
+    virtual_scrolls: FxHashMap<NodeId, [f32; 2]>,
     structural_virtual_rows: BTreeSet<usize>,
     #[cfg(feature = "source")]
     virtual_budgets: BTreeMap<usize, BTreeMap<SmolStr, crate::patch::WindowBudget>>,
@@ -1231,7 +1231,7 @@ impl FretBundle {
             virtual_sources,
             virtual_windows: BTreeMap::new(),
             virtual_placements: FxHashMap::default(),
-            virtual_scrolls: FxHashSet::default(),
+            virtual_scrolls: FxHashMap::default(),
             structural_virtual_rows: BTreeSet::new(),
             #[cfg(feature = "source")]
             virtual_budgets: BTreeMap::new(),
@@ -1276,7 +1276,12 @@ impl FretBundle {
             decorators: Vec::new(),
             portal_sites: Vec::new(),
             portal_bindings: BTreeMap::new(),
-            queries: queries::Queries::default(),
+            queries: queries::Queries::with_settled_extents(
+                prior
+                    .and_then(|(_, reconcile)| reconcile.settled_extents)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),

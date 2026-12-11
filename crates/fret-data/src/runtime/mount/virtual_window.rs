@@ -1,13 +1,13 @@
 //! Projects the admitted adapter coordinates onto retained layout nodes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, hash_map::Entry};
 
 use fret_core::{
-    ClipPath, Direction, NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter, UiTree,
+    ClipPath, Direction, NodeId, NodeStyle, OccupantId, UiTree,
     layout::{EdgeInsets, Length, OverflowAnchor, Position},
     runtime::AxisSizing,
 };
-use fret_loader::blake3_64;
+use fret_loader::{Blake3Hasher, blake3_64};
 use fret_render::Rect;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -91,7 +91,7 @@ pub(crate) struct EditPin {
 }
 
 impl EditPin {
-    fn active(&self, tree: &UiTree) -> bool {
+    pub(super) fn active(&self, tree: &UiTree) -> bool {
         self.editor.is_live_in(tree)
             && (tree.text_commit_is_ime(self.editor.node)
                 || tree
@@ -119,16 +119,17 @@ impl MountedBundle {
     pub(super) fn capture_edit_pins(
         &self,
         tree: &UiTree,
-        adapters: &mut VirtualAdapters,
-    ) -> Result<EditPins, BundleError> {
-        let mut result = EditPins::default();
-        for (id, windows) in &self.virtual_windows {
+        id: &str,
+        adapters: &VirtualAdapters,
+        result: &mut EditPins,
+    ) -> Result<(), BundleError> {
+        if let Some(windows) = self.virtual_windows.get(id) {
             let Some((old, next)) = self.virtual_adapters.get(id).zip(adapters.get(id).cloned())
             else {
-                continue;
+                return Ok(());
             };
             if old.generation() != next.generation() {
-                continue;
+                return Ok(());
             }
             for window in windows {
                 let previous = window
@@ -136,18 +137,12 @@ impl MountedBundle {
                     .iter()
                     .filter(|pin| pin.active(tree))
                     .map(|pin| pin.editor.node);
-                let composing = window
-                    .rows
-                    .iter()
-                    .flat_map(|row| &self.nodes[row.nodes.clone()])
-                    .map(|node| node.node)
-                    .filter(|&node| tree.text_commit_is_ime(node));
                 let mut pin_rows = SmallVec::<[&VirtualItemKey; 2]>::new();
                 for editor in tree
                     .focused_seats()
                     .map(|(_, editor)| editor)
                     .chain(previous)
-                    .chain(composing)
+                    .chain(tree.active_ime_editors())
                 {
                     let Some(index) = self.node_index(editor) else {
                         continue;
@@ -162,8 +157,8 @@ impl MountedBundle {
                     let Some(editor) = tree.occupant_id(editor) else {
                         continue;
                     };
-                    let Some((row_index, column)) = next
-                        .index_of_key(&row.occupant.key)
+                    let Some((row_index, column)) = adapters
+                        .resolve_key_lease(id, &row.lease)
                         .map_err(BundleError::VirtualAdapter)?
                     else {
                         continue;
@@ -180,26 +175,14 @@ impl MountedBundle {
                         })
                         .ok_or(rom::INVALID)?
                         .clone();
-                    let Some(lease) = adapters
-                        .lease_key(id, row.occupant.key.clone())
-                        .map_err(BundleError::VirtualAdapter)?
-                    else {
-                        continue;
-                    };
-                    let Some((row_index, column)) = adapters
-                        .resolve_key_lease(id, &lease)
-                        .map_err(BundleError::VirtualAdapter)?
-                    else {
-                        continue;
-                    };
                     let address = Occupant {
                         row: row_index,
                         column,
-                        key: lease.key().clone(),
+                        key: row.lease.key().clone(),
                     };
                     pin_rows.push(&row.occupant.key);
                     result.entry(window.identity).or_default().push(EditPin {
-                        lease,
+                        lease: row.lease.clone(),
                         address,
                         editor,
                         value,
@@ -207,7 +190,7 @@ impl MountedBundle {
                 }
             }
         }
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -224,21 +207,49 @@ pub(super) fn admit_window<'a>(
             .map_err(BundleError::VirtualAdapter)
     };
     let mut admitted = admit(budget)?;
-    let occupants = match select_occupants(&admitted, budget, &pins) {
-        Err(BundleError::VirtualAdapter(VirtualAdapterError::Capacity)) if budget.overscan != 0 => {
-            admitted = admit(WindowBudget {
-                overscan: 0,
-                ..budget
-            })?;
-            select_occupants(&admitted, budget, &pins)?
-        }
-        selected => selected?,
-    };
-    pins.retain(|pin| !pin.is_admitted(&admitted));
+    let (mut occupants, skipped) = select_occupants(&admitted, budget, &pins)?;
+    if skipped && budget.overscan != 0 {
+        admitted = admit(WindowBudget {
+            overscan: 0,
+            ..budget
+        })?;
+        (occupants, _) = select_occupants(&admitted, budget, &pins)?;
+    }
+    pins.retain(|pin| !pin.is_admitted(&admitted) && occupants.contains(&pin.address));
+    let grid_placements = snapshot
+        .as_window()
+        .map(|snapshot| snapshot.grid_placement(&admitted, budget))
+        .transpose()
+        .map_err(BundleError::VirtualAdapter)?
+        .flatten()
+        .map(|grid| {
+            let columns = admitted.columns.as_ref().map_or(0, Vec::len);
+            occupants
+                .iter()
+                .map(|occupant| {
+                    let cell = admitted
+                        .ordinal(occupant.row, occupant.column)
+                        .filter(|_| columns != 0)
+                        .map(|ordinal| grid.cell(ordinal / columns, ordinal % columns));
+                    let rect = cell.map_or(Rect::new(-2.0, -2.0, 1.0, 1.0), |cell| cell.rect);
+                    Placement {
+                        origin: [rect.x, rect.y],
+                        size: [Length::Px(rect.width), Length::Px(rect.height)].map(Some),
+                        rtl: false,
+                        bands: 0,
+                        clip: cell
+                            .and_then(|cell| cell.clip)
+                            .and_then(rect_clip)
+                            .or_else(|| rect_clip(Rect::new(-2.0, -2.0, 1.0, 1.0))),
+                    }
+                })
+                .collect()
+        });
     Ok(AdmittedItems {
         admitted,
         occupants,
         pins,
+        grid_placements,
     })
 }
 
@@ -246,18 +257,20 @@ pub(super) struct AdmittedItems {
     pub(super) admitted: std::sync::Arc<AdmittedWindow>,
     pub(super) occupants: Vec<Occupant>,
     pub(super) pins: SmallVec<[EditPin; 1]>,
+    pub(super) grid_placements: Option<Vec<Placement>>,
 }
 
 fn select_occupants(
     admitted: &AdmittedWindow,
     budget: WindowBudget,
     pins: &[EditPin],
-) -> Result<Vec<Occupant>, BundleError> {
+) -> Result<(Vec<Occupant>, bool), BundleError> {
     let mut occupants = (0..admitted.item_count())
         .map(|index| Occupant::at(admitted, index).ok_or(rom::INVALID))
         .collect::<Result<Vec<_>, _>>()?;
     let mut added_rows = SmallVec::<[usize; 2]>::new();
     let mut added_columns = SmallVec::<[usize; 2]>::new();
+    let mut skipped = false;
     for pin in pins {
         if occupants
             .iter()
@@ -265,34 +278,41 @@ fn select_occupants(
         {
             continue;
         }
-        if !added_rows.contains(&pin.address.row)
+        let new_row = !added_rows.contains(&pin.address.row)
             && admitted
                 .rows
                 .binary_search_by_key(&pin.address.row, |(row, _)| *row)
-                .is_err()
-        {
-            added_rows.push(pin.address.row);
-        }
-        if let Some((columns, column)) = admitted.columns.as_ref().zip(pin.address.column)
-            && !added_columns.contains(&column)
-            && columns
-                .binary_search_by_key(&column, |(column, _)| *column)
-                .is_err()
-        {
-            added_columns.push(column);
-        }
-        let row_count = admitted.rows.len() + added_rows.len();
-        let column_count = admitted.columns.as_ref().map_or(0, Vec::len) + added_columns.len();
+                .is_err();
+        let new_column = admitted
+            .columns
+            .as_ref()
+            .zip(pin.address.column)
+            .filter(|(columns, column)| {
+                !added_columns.contains(column)
+                    && columns
+                        .binary_search_by_key(column, |(column, _)| *column)
+                        .is_err()
+            })
+            .map(|(_, column)| column);
+        let row_count = admitted.rows.len() + added_rows.len() + usize::from(new_row);
+        let column_count = admitted.columns.as_ref().map_or(0, Vec::len)
+            + added_columns.len()
+            + usize::from(new_column.is_some());
         if occupants.len() == budget.cells
             || row_count > budget.rows
             || column_count > budget.columns.unwrap_or(0)
         {
-            return Err(BundleError::VirtualAdapter(VirtualAdapterError::Capacity));
+            skipped = true;
+            continue;
         }
+        if new_row {
+            added_rows.push(pin.address.row);
+        }
+        added_columns.extend(new_column);
         occupants.push(pin.address.clone());
     }
     occupants.sort_by_key(|occupant| (occupant.row, occupant.column));
-    Ok(occupants)
+    Ok((occupants, skipped))
 }
 
 pub(super) fn occupant_value<'a>(
@@ -314,10 +334,17 @@ pub(super) fn occupant_value<'a>(
 
 fn public_key(key: &ValueKey) -> Result<u64, BundleError> {
     // ROM uses the engine's u64 RowKey domain. Reconciliation compares the original keys.
+    let hash = |tag, bytes: &[u8]| {
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(&[tag]);
+        hasher.update(bytes);
+        let [a, b, c, d, e, f, g, h, ..] = hasher.finalize();
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    };
     match key {
         ValueKey::U64(value) => Ok(*value),
-        ValueKey::I64(value) => Ok(blake3_64(&value.to_le_bytes())),
-        ValueKey::Str(value) => Ok(blake3_64(value.as_bytes())),
+        ValueKey::I64(value) => Ok(hash(0, &value.to_le_bytes())),
+        ValueKey::Str(value) => Ok(hash(1, value.as_bytes())),
         _ => Err(rom::INVALID.into()),
     }
 }
@@ -339,13 +366,17 @@ pub(super) struct WindowGeometry {
     measured: BTreeMap<usize, f32>,
     adjustments: Vec<(usize, f64)>,
     provider_measurements: bool,
-    tail: Option<(NodeId, [f32; 2])>,
+    scroll_extent: [f32; 2],
     sample: Option<Sample>,
     anchor: Option<PendingAnchor>,
+    reading: [Option<SavedReading>; 2],
+    reading_scroll: Option<[f32; 2]>,
+    measurement_scratch: Vec<(usize, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Sample {
+    axes: [Option<VirtualAxis>; 2],
     size: [f32; 2],
     scroll: [f32; 2],
     layout: u64,
@@ -361,6 +392,7 @@ struct PendingAnchor {
 pub(super) struct Placement {
     origin: [f32; 2],
     size: [Option<Length>; 2],
+    rtl: bool,
     bands: i32,
     clip: Option<ClipPath>,
 }
@@ -370,7 +402,8 @@ impl Placement {
         style.position = Position::Absolute;
         style.margin = EdgeInsets::ZERO;
         style.inset = EdgeInsets {
-            left: Some(Length::Px(self.origin[0])),
+            left: (!self.rtl).then_some(Length::Px(self.origin[0])),
+            right: self.rtl.then_some(Length::Px(self.origin[0])),
             top: Length::Px(self.origin[1]),
             ..EdgeInsets::default()
         };
@@ -533,114 +566,226 @@ impl WindowGeometry {
             })
     }
 
-    pub(super) fn remove_tail(&mut self, tree: &mut UiTree) {
-        if let Some((tail, _)) = self.tail.take() {
-            let _ = tree.remove_subtree(tail);
-        }
-    }
-
-    pub(super) fn keep_tail(&mut self, prior: &mut Self) {
-        self.tail = prior.tail.take();
-    }
-
     pub(super) fn restore_from(
         &mut self,
-        prior: &Self,
+        prior: &VirtualWindow,
         old: &VirtualAdapterSnapshot,
-        next: &VirtualAdapterSnapshot,
-        scroll: [f32; 2],
-        axes: [Option<VirtualAxis>; 2],
-        layout: u64,
+        next: WindowTracks<'_>,
+        view: ReadingView,
     ) -> Result<(), BundleError> {
-        if old.generation() != next.generation() || prior.sample.is_none() && prior.anchor.is_none()
+        let geometry = &prior.geometry;
+        if old.generation() != next.snapshot.generation()
+            || geometry.sample.is_none() && geometry.anchor.is_none()
         {
             return Ok(());
         }
-        self.constraints.clone_from(&prior.constraints);
-        self.revision = Some(super::adapter_revision(next));
-        if super::adapter_revision(old) == super::adapter_revision(next) {
-            self.provider_measurements = prior.provider_measurements;
-            self.measured.clone_from(&prior.measured);
-            self.adjustments.clone_from(&prior.adjustments);
+        self.constraints.clone_from(&geometry.constraints);
+        let revision = super::adapter_revision(next.snapshot);
+        self.revision = Some(revision);
+        if super::adapter_revision(old) == revision {
+            self.provider_measurements = geometry.provider_measurements;
+            self.measured.clone_from(&geometry.measured);
+            self.adjustments.clone_from(&geometry.adjustments);
         } else {
             self.provider_measurements = true;
         }
-        self.anchor = prior.reading_anchor(old, next, self, scroll, axes, layout)?;
+        let fallback;
+        let reading = if geometry.reading_scroll == Some(view.scroll) {
+            &geometry.reading
+        } else {
+            // Input can scroll between the last flush and adapter publication. In that
+            // case use keys admitted under the previous revision, even if its oracle advanced.
+            fallback = geometry.sample_reading(prior.tracks(old), view, false)?;
+            &fallback
+        };
+        self.anchor = self.resolve_reading(next, view, reading)?;
         Ok(())
     }
 
-    fn reading_anchor(
+    fn inline_sign(&self) -> f32 {
+        if self
+            .constraints
+            .as_ref()
+            .is_some_and(|constraints| constraints.direction.is_rtl())
+        {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    fn sample_reading(
         &self,
-        old: &VirtualAdapterSnapshot,
-        next: &VirtualAdapterSnapshot,
-        next_geometry: &Self,
-        scroll: [f32; 2],
-        axes: [Option<VirtualAxis>; 2],
-        layout: u64,
-    ) -> Result<Option<PendingAnchor>, BundleError> {
-        let reading = self
+        tracks: WindowTracks<'_>,
+        view: ReadingView,
+        lookup_unrealized: bool,
+    ) -> Result<[Option<SavedReading>; 2], BundleError> {
+        let scroll = self
             .anchor
             .as_ref()
-            .filter(|anchor| anchor.scroll == scroll)
-            .map_or(scroll, |anchor| anchor.target);
-        let mut target = reading;
-        for (component, axis) in axes.into_iter().enumerate() {
+            .filter(|anchor| anchor.scroll == view.scroll)
+            .map_or(view.scroll, |anchor| anchor.target);
+        let mut reading = [None, None];
+        let signs = [self.inline_sign(), 1.0];
+        for (component, axis) in view.axes.into_iter().enumerate() {
             let Some(axis) = axis else { continue };
-            if reading[component] <= 0.0 {
+            let scroll = scroll[component] * signs[component];
+            if scroll <= 0.0 {
                 continue;
             }
+            let past_band = scroll + tracks.band_extent(self, axis)?;
+            let count = axis_count(tracks.snapshot, axis);
             let mut first = 0;
-            let mut end = axis_count(old, axis);
+            let mut end = count;
             while first < end {
                 let mid = first + (end - first) / 2;
-                if self.offset(old, axis, mid + 1)? <= reading[component] {
+                if self.offset(tracks.snapshot, axis, mid + 1)? <= past_band {
                     first = mid + 1;
                 } else {
                     end = mid;
                 }
             }
-            if first == axis_count(old, axis) {
+            while first < count && tracks.is_in_band(axis, first) {
+                first += 1;
+            }
+            if first == count {
                 continue;
             }
-            let neighbors = [Some(first), first.checked_add(1), first.checked_sub(1)]
-                .into_iter()
-                .flatten();
-            for index in neighbors {
-                let key = if let Some(window) = old.as_window() {
-                    window
-                        .key_at(axis, index)
-                        .map_err(BundleError::VirtualAdapter)?
+            let after = (first + 1..count).find(|&index| !tracks.is_in_band(axis, index));
+            let before = (0..first)
+                .rev()
+                .find(|&index| !tracks.is_in_band(axis, index));
+            let mut keys = [None, None, None];
+            for (slot, index) in [Some(first), after, before].into_iter().enumerate() {
+                let Some(index) = index else { continue };
+                keys[slot] = tracks.key(axis, index, lookup_unrealized)?;
+            }
+            reading[component] = Some(SavedReading {
+                keys,
+                within: (past_band - self.offset(tracks.snapshot, axis, first)?).max(0.0),
+            });
+        }
+        Ok(reading)
+    }
+
+    fn resolve_reading(
+        &self,
+        tracks: WindowTracks<'_>,
+        view: ReadingView,
+        reading: &[Option<SavedReading>; 2],
+    ) -> Result<Option<PendingAnchor>, BundleError> {
+        let mut target = view.scroll;
+        let signs = [self.inline_sign(), 1.0];
+        for (component, axis) in view.axes.into_iter().enumerate() {
+            let Some((axis, reading)) = axis.zip(reading[component].as_ref()) else {
+                continue;
+            };
+            for (slot, key) in reading.keys.iter().enumerate() {
+                let Some(key) = key else { continue };
+                let found = if let Some(window) = tracks.snapshot.as_window() {
+                    match window.index_of(axis, key) {
+                        Ok(found) => found,
+                        // The active revision can briefly lag a shared oracle during a host flush.
+                        Err(VirtualAdapterError::StaleRevision) => tracks
+                            .positions(axis)
+                            .iter()
+                            .find_map(|(index, candidate)| (candidate == key).then_some(*index)),
+                        Err(error) => return Err(BundleError::VirtualAdapter(error)),
+                    }
                 } else {
-                    old.key_at(index).cloned()
+                    tracks.snapshot.lookup(key)
                 };
-                let Some(key) = key else {
-                    continue;
-                };
-                let found = if let Some(window) = next.as_window() {
-                    window
-                        .index_of(axis, &key)
-                        .map_err(BundleError::VirtualAdapter)?
-                } else {
-                    next.lookup(&key)
-                };
-                if let Some(found) = found {
-                    let start = next_geometry.offset(next, axis, found)?;
-                    let within = if index == first {
-                        (reading[component] - self.offset(old, axis, first)?)
-                            .clamp(0.0, next_geometry.size(next, axis, found)?)
+                if let Some(index) = found.filter(|&index| !tracks.is_in_band(axis, index)) {
+                    let start = self.offset(tracks.snapshot, axis, index)?;
+                    let within = if slot == 0 {
+                        reading.within.min(self.size(tracks.snapshot, axis, index)?)
                     } else {
                         0.0
                     };
-                    target[component] = start + within;
+                    let band = tracks.band_extent(self, axis)?;
+                    target[component] = (start + within - band).max(0.0) * signs[component];
                     break;
                 }
             }
         }
-        Ok((target != scroll).then_some(PendingAnchor {
-            scroll,
+        Ok((target != view.scroll).then_some(PendingAnchor {
+            scroll: view.scroll,
             target,
-            layout,
+            layout: view.layout,
         }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadingView {
+    pub(super) scroll: [f32; 2],
+    pub(super) axes: [Option<VirtualAxis>; 2],
+    pub(super) layout: u64,
+}
+
+struct SavedReading {
+    keys: [Option<ValueKey>; 3],
+    within: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WindowTracks<'a> {
+    pub(super) snapshot: &'a VirtualAdapterSnapshot,
+    pub(super) admitted: &'a AdmittedWindow,
+    pub(super) budget: WindowBudget,
+}
+
+impl<'a> WindowTracks<'a> {
+    fn positions(self, axis: VirtualAxis) -> &'a [(usize, ValueKey)] {
+        match axis {
+            VirtualAxis::Row => &self.admitted.rows,
+            VirtualAxis::Column => self.admitted.columns.as_deref().unwrap_or_default(),
+        }
+    }
+
+    fn is_in_band(self, axis: VirtualAxis, index: usize) -> bool {
+        let frozen = match axis {
+            VirtualAxis::Row => self.budget.frozen_rows,
+            VirtualAxis::Column => self.budget.frozen_columns,
+        };
+        index < frozen
+            || self
+                .snapshot
+                .as_window()
+                .and_then(|window| window.axis(axis))
+                .is_some_and(|axis| axis.sticky.binary_search(&index).is_ok())
+    }
+
+    fn band_extent(self, geometry: &WindowGeometry, axis: VirtualAxis) -> Result<f32, BundleError> {
+        self.positions(axis)
+            .iter()
+            .filter(|(index, _)| self.is_in_band(axis, *index))
+            .try_fold(0.0, |band, &(index, _)| {
+                Ok(band + geometry.size(self.snapshot, axis, index)?)
+            })
+    }
+
+    fn key(
+        self,
+        axis: VirtualAxis,
+        index: usize,
+        lookup_unrealized: bool,
+    ) -> Result<Option<ValueKey>, BundleError> {
+        let Some(window) = self.snapshot.as_window() else {
+            return Ok(self.snapshot.key_at(index).cloned());
+        };
+        let positions = self.positions(axis);
+        if let Ok(slot) = positions.binary_search_by_key(&index, |&(index, _)| index) {
+            return Ok(Some(positions[slot].1.clone()));
+        }
+        if !lookup_unrealized {
+            return Ok(None);
+        }
+        match window.key_at(axis, index) {
+            Ok(key) => Ok(key),
+            Err(VirtualAdapterError::StaleRevision) => Ok(None),
+            Err(error) => Err(BundleError::VirtualAdapter(error)),
+        }
     }
 }
 
@@ -649,6 +794,14 @@ fn geometry_error() -> BundleError {
 }
 
 impl VirtualWindow {
+    fn tracks<'a>(&'a self, snapshot: &'a VirtualAdapterSnapshot) -> WindowTracks<'a> {
+        WindowTracks {
+            snapshot,
+            admitted: &self.admitted,
+            budget: self.budget,
+        }
+    }
+
     pub(super) fn scroll_axes(
         &self,
         nodes: &[Retained],
@@ -673,7 +826,11 @@ impl MountedBundle {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-    ) -> Result<(), BundleError> {
+    ) -> Result<bool, BundleError> {
+        let mut released = false;
+        for extent in self.virtual_scrolls.values_mut() {
+            *extent = [0.0; 2];
+        }
         for (adapter, windows) in &mut self.virtual_windows {
             let snapshot = self.virtual_adapters.get(adapter).ok_or(rom::INVALID)?;
             for window in windows {
@@ -687,9 +844,20 @@ impl MountedBundle {
                     .or_else(|| tree.local_bounds(parent))
                     .map_or([0.0; 2], |rect| [rect.width, rect.height]);
                 let mut sample = Sample {
+                    axes,
                     size,
                     scroll,
-                    layout: tree.settled_layout_revision(),
+                    layout: tree.surface_geometry_revision(parent),
+                };
+                let tracks = WindowTracks {
+                    snapshot,
+                    admitted: &window.admitted,
+                    budget: window.budget,
+                };
+                let mut view = ReadingView {
+                    scroll,
+                    axes,
+                    layout: sample.layout,
                 };
                 let geometry = &mut window.geometry;
                 let environment = self.environment;
@@ -733,14 +901,8 @@ impl MountedBundle {
                         provider_measurements: false,
                         ..Default::default()
                     };
-                    geometry.anchor = geometry.reading_anchor(
-                        snapshot,
-                        snapshot,
-                        &next,
-                        scroll,
-                        axes,
-                        sample.layout,
-                    )?;
+                    let reading = geometry.sample_reading(tracks, view, true)?;
+                    geometry.anchor = next.resolve_reading(tracks, view, &reading)?;
                     geometry.provider_measurements = false;
                     geometry.measured.clear();
                     geometry.adjustments.clear();
@@ -759,91 +921,102 @@ impl MountedBundle {
                             std::array::from_fn(|i| pending.target[i] - sample.scroll[i]),
                         );
                         sample.scroll = tree.scroll_offset(parent);
+                        view.scroll = sample.scroll;
                     }
                     geometry.anchor = None;
                 }
-                if !constraints_changed && geometry.sample == Some(sample) {
-                    continue;
-                }
-                if !constraints_changed
-                    && geometry
+                if constraints_changed || geometry.sample != Some(sample) {
+                    if geometry
                         .sample
                         .is_some_and(|prior| prior.layout != sample.layout)
-                    && let Some(component) =
-                        axes.iter().position(|axis| *axis == Some(VirtualAxis::Row))
-                {
-                    let mut measured = BTreeMap::<usize, f32>::new();
-                    for row in &window.rows {
-                        if row.public_geometry && geometry.intrinsic(snapshot, row.occupant.row) {
-                            for node in self.nodes[row.nodes.clone()]
-                                .iter()
-                                .filter(|node| node.parent == window.parent && !node.secret)
+                        && let Some(component) =
+                            axes.iter().position(|axis| *axis == Some(VirtualAxis::Row))
+                    {
+                        let mut measured = std::mem::take(&mut geometry.measurement_scratch);
+                        measured.clear();
+                        for row in &window.rows {
+                            if row.public_geometry && geometry.intrinsic(snapshot, row.occupant.row)
                             {
-                                let size = tree
-                                    .local_bounds(node.node)
-                                    .map(|bounds| [bounds.width, bounds.height][component]);
-                                if let Some(size) =
-                                    size.filter(|size| size.is_finite() && *size > 0.0)
-                                {
-                                    let prior = measured.entry(row.occupant.row).or_default();
-                                    *prior = prior.max(size);
+                                let size = self.nodes[row.nodes.clone()]
+                                    .iter()
+                                    .filter(|node| node.parent == window.parent && !node.secret)
+                                    .filter_map(|node| tree.local_bounds(node.node))
+                                    .map(|bounds| [bounds.width, bounds.height][component])
+                                    .filter(|size| size.is_finite() && *size > 0.0)
+                                    .fold(0.0, f32::max);
+                                if size > 0.0 {
+                                    if let Some((_, prior)) = measured
+                                        .last_mut()
+                                        .filter(|(index, _)| *index == row.occupant.row)
+                                    {
+                                        *prior = prior.max(size);
+                                    } else {
+                                        measured.push((row.occupant.row, size));
+                                    }
                                 }
                             }
                         }
+                        if measured
+                            .iter()
+                            .any(|(row, size)| geometry.measured.get(row) != Some(size))
+                        {
+                            let reading = if geometry.anchor.is_none() {
+                                Some(geometry.sample_reading(tracks, view, true)?)
+                            } else {
+                                None
+                            };
+                            geometry.measured.extend(measured.iter().copied());
+                            while geometry.measured.len() > window.budget.rows {
+                                geometry.measured.pop_first();
+                            }
+                            geometry.rebuild_adjustments(snapshot)?;
+                            if let Some(reading) = reading {
+                                geometry.anchor =
+                                    geometry.resolve_reading(tracks, view, &reading)?;
+                            }
+                        }
+                        geometry.measurement_scratch = measured;
                     }
-                    if measured
-                        .iter()
-                        .any(|(row, size)| geometry.measured.get(row) != Some(size))
+                    geometry.reading = geometry.sample_reading(tracks, view, true)?;
+                    geometry.reading_scroll = Some(view.scroll);
+                    if axes != [None; 2]
+                        && let Entry::Vacant(entry) = self.virtual_scrolls.entry(parent)
                     {
-                        let mut next = WindowGeometry {
-                            constraints: geometry.constraints.clone(),
-                            provider_measurements: geometry.provider_measurements,
-                            ..Default::default()
-                        };
-                        next.measured.clone_from(&geometry.measured);
-                        next.measured.extend(measured);
-                        while next.measured.len() > window.budget.rows {
-                            next.measured.pop_first();
+                        tree.node_mut(parent)
+                            .map_err(tree_error)?
+                            .edit_style(|style| style.overflow_anchor = OverflowAnchor::None)
+                            .map_err(tree_error)?;
+                        entry.insert([0.0; 2]);
+                    }
+                    window.geometry.scroll_extent = WindowProjection {
+                        snapshot,
+                        nodes: &self.nodes,
+                        placements: &mut self.virtual_placements,
+                        sample,
+                        tree,
+                    }
+                    .project(window, |index| {
+                        released = true;
+                        if let Some(dirty) = &mut self.invalidation {
+                            dirty.mark_node(index);
                         }
-                        next.rebuild_adjustments(snapshot)?;
-                        if geometry.anchor.is_none() {
-                            geometry.anchor = geometry.reading_anchor(
-                                snapshot,
-                                snapshot,
-                                &next,
-                                sample.scroll,
-                                axes,
-                                sample.layout,
-                            )?;
-                        }
-                        geometry.measured = next.measured;
-                        geometry.adjustments = next.adjustments;
+                    })?;
+                    window.geometry.sample = Some(sample);
+                }
+                if let Some(extent) = self.virtual_scrolls.get_mut(&parent) {
+                    for (total, size) in extent.iter_mut().zip(window.geometry.scroll_extent) {
+                        *total = total.max(size);
                     }
                 }
-                if axes != [None; 2] && self.virtual_scrolls.insert(parent) {
-                    tree.node_mut(parent)
-                        .map_err(tree_error)?
-                        .edit_style(|style| style.overflow_anchor = OverflowAnchor::None)
-                        .map_err(tree_error)?;
-                }
-                WindowProjection {
-                    snapshot,
-                    nodes: &self.nodes,
-                    placements: &mut self.virtual_placements,
-                    parent,
-                    axes,
-                    sample,
-                    tree,
-                }
-                .project(window, |index| {
-                    if let Some(dirty) = &mut self.invalidation {
-                        dirty.mark_node(index);
-                    }
-                })?;
-                window.geometry.sample = Some(sample);
             }
         }
-        Ok(())
+        for (&parent, &extent) in &self.virtual_scrolls {
+            tree.node_mut(parent)
+                .map_err(tree_error)?
+                .set_scroll_content_extent(extent)
+                .map_err(tree_error)?;
+        }
+        Ok(released)
     }
 }
 
@@ -851,8 +1024,6 @@ struct WindowProjection<'a> {
     snapshot: &'a VirtualAdapterSnapshot,
     nodes: &'a [Retained],
     placements: &'a mut FxHashMap<NodeId, Placement>,
-    parent: NodeId,
-    axes: [Option<VirtualAxis>; 2],
     sample: Sample,
     tree: &'a mut UiTree,
 }
@@ -862,79 +1033,61 @@ impl WindowProjection<'_> {
         self,
         window: &mut VirtualWindow,
         mut release_size: impl FnMut(usize),
-    ) -> Result<(), BundleError> {
+    ) -> Result<[f32; 2], BundleError> {
         let Self {
             snapshot,
             nodes,
             placements,
-            parent,
-            axes,
             sample,
             tree,
         } = self;
+        let axes = sample.axes;
         let scrolls = axes != [None; 2];
-        let positioned = if scrolls {
-            None
-        } else {
-            snapshot
-                .as_window()
-                .map(|snapshot| snapshot.grid_placement(&window.admitted, window.budget))
-                .transpose()
-                .map_err(BundleError::VirtualAdapter)?
-                .flatten()
-        };
+        let positioned = window.grid_placements.as_deref().filter(|_| !scrolls);
         if !scrolls && positioned.is_none() {
-            return Ok(());
+            if !placements.is_empty() {
+                for index in window.rows.iter().flat_map(|row| row.nodes.clone()) {
+                    if nodes[index].parent == window.parent
+                        && placements.remove(&nodes[index].node).is_some()
+                    {
+                        release_size(index);
+                    }
+                }
+            }
+            return Ok([0.0; 2]);
         }
-        let mut covered = [0.0f32; 2];
         let mut bands = [0.0f32; 2];
         let geometry = &mut window.geometry;
-        let positions = |axis: VirtualAxis| match axis {
-            VirtualAxis::Row => &window.admitted.rows[..],
-            VirtualAxis::Column => window.admitted.columns.as_deref().unwrap_or_default(),
+        let tracks = WindowTracks {
+            snapshot,
+            admitted: &window.admitted,
+            budget: window.budget,
         };
+        let rtl = axes[0].is_some() && geometry.inline_sign() < 0.0;
+        let scroll = [sample.scroll[0] * geometry.inline_sign(), sample.scroll[1]];
         let mut sticky = [SmallVec::<[(usize, f32); 8]>::new(), SmallVec::new()];
         for (component, axis) in axes
             .into_iter()
             .enumerate()
             .filter_map(|(component, axis)| Some((component, axis?)))
         {
-            let frozen = match axis {
-                VirtualAxis::Row => window.budget.frozen_rows,
-                VirtualAxis::Column => window.budget.frozen_columns,
-            };
-            let axis_snapshot = snapshot.as_window().and_then(|window| window.axis(axis));
-            for &(index, _) in positions(axis) {
-                if index < frozen
-                    || axis_snapshot.is_some_and(|axis| axis.sticky.binary_search(&index).is_ok())
-                {
-                    sticky[component].push((index, bands[component] + sample.scroll[component]));
+            for &(index, _) in tracks.positions(axis) {
+                if tracks.is_in_band(axis, index) {
+                    sticky[component].push((index, bands[component] + scroll[component]));
                     bands[component] += geometry.size(snapshot, axis, index)?;
                 }
             }
         }
-        for row in &window.rows {
+        for (ordinal, row) in window.rows.iter().enumerate() {
             let mut placement = Placement {
                 origin: [0.0; 2],
                 size: [None; 2],
+                rtl,
                 bands: 0,
                 clip: None,
             };
-            if let Some(place) = &positioned {
-                let cell = window
-                    .admitted
-                    .ordinal(row.occupant.row, row.occupant.column)
-                    .zip(window.admitted.columns.as_ref().map(Vec::len))
-                    .map(|(ordinal, columns)| place.cell(ordinal / columns, ordinal % columns));
-                let rect = cell
-                    .as_ref()
-                    .map_or(Rect::new(-2.0, -2.0, 1.0, 1.0), |cell| cell.rect);
-                placement.origin = [rect.x, rect.y];
-                placement.size = [Length::Px(rect.width), Length::Px(rect.height)].map(Some);
-                placement.clip = cell
-                    .and_then(|cell| cell.clip)
-                    .and_then(rect_clip)
-                    .or_else(|| rect_clip(Rect::new(-2.0, -2.0, 1.0, 1.0)));
+            if let Some(placements) = positioned {
+                placement.clone_from(&placements[ordinal]);
             } else {
                 let mut clip = [[0.0; 2]; 2];
                 let mut clipped = false;
@@ -963,18 +1116,19 @@ impl WindowProjection<'_> {
                     {
                         placement.size[component] = Some(Length::Px(size));
                     }
-                    if band.is_none() || index == 0 && sample.scroll[component] == 0.0 {
-                        covered[component] = covered[component].max(start + size);
-                    }
                     let leading =
                         if band.is_none() && bands[component] > 0.0 && sample.size[component] > 0.0
                         {
-                            (sample.scroll[component] + bands[component] - start).clamp(0.0, size)
+                            (scroll[component] + bands[component] - start).clamp(0.0, size)
                         } else {
                             0.0
                         };
                     clipped |= leading > 0.0;
-                    clip[component] = [leading, size];
+                    clip[component] = if component == 0 && rtl {
+                        [0.0, size - leading]
+                    } else {
+                        [leading, size]
+                    };
                 }
                 if clipped {
                     let [[left, right], [top, bottom]] = clip;
@@ -1016,47 +1170,11 @@ impl WindowProjection<'_> {
                 }
             }
         }
-        if scrolls {
-            let total = [0, 1].map(|i| {
-                axes[i].map_or(Ok(0.0), |axis| {
-                    geometry.offset(snapshot, axis, axis_count(snapshot, axis))
-                })
-            });
-            let [width, height] = total;
-            let size = [width?, height?];
-            if size
-                .into_iter()
-                .zip(covered)
-                .any(|(total, covered)| total > covered + 0.01)
-            {
-                let prior = geometry.tail.filter(|&(id, _)| tree.kind(id).is_some());
-                let tail = match prior {
-                    Some((tail, _)) => tail,
-                    None => {
-                        let mut style = NodeStyle::default();
-                        style.pointer_filter = PointerFilter::IgnoreSelf;
-                        tree.spawn_child(parent, NodeKind::Box, style)
-                            .map_err(tree_error)?
-                    }
-                };
-                if prior == Some((tail, size)) {
-                    return Ok(());
-                }
-                geometry.tail = Some((tail, size));
-                let marker = Placement {
-                    origin: size.map(|size| (size - 1.0).max(0.0)),
-                    size: axes.map(|axis| Some(Length::Px(if axis.is_some() { 1.0 } else { 0.5 }))),
-                    bands: 0,
-                    clip: None,
-                };
-                tree.node_mut(tail)
-                    .map_err(tree_error)?
-                    .edit_style(|style| marker.apply(style))
-                    .map_err(tree_error)?;
-            } else {
-                geometry.remove_tail(tree);
-            }
-        }
-        Ok(())
+        let [width, height] = axes.map(|axis| {
+            axis.map_or(Ok(0.0), |axis| {
+                geometry.offset(snapshot, axis, axis_count(snapshot, axis))
+            })
+        });
+        Ok([width?, height?])
     }
 }

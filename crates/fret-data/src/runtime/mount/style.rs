@@ -103,9 +103,12 @@ impl<'a> Inputs<'a> {
             skin_params: None,
             skin_guards: None,
             container_units: false,
-            container: node.zip(tree).map_or([None; 2], |(index, tree)| {
-                mount.queries.extents(index, tree)
-            }),
+            container: node
+                .zip(retained)
+                .zip(tree)
+                .map_or([None; 2], |((index, node), tree)| {
+                    mount.queries.extents(index, node.identity, tree)
+                }),
         }
     }
 
@@ -1735,7 +1738,7 @@ impl MountedBundle {
         if let Some(placement) = self.virtual_placements.get(&node.node) {
             placement.apply(&mut projection.style);
         }
-        if self.virtual_scrolls.contains(&node.node) {
+        if self.virtual_scrolls.contains_key(&node.node) {
             projection.style.overflow_anchor = fret_core::layout::OverflowAnchor::None;
         }
         Ok(visible)

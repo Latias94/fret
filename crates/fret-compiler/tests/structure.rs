@@ -672,6 +672,32 @@ export component ScopedGridHints(
 }
 
 #[test]
+fn virtual_extents_must_fold_to_length_constants() {
+    for options in [
+        "extent: step",
+        "row_extent: step, col_extent: 40dp",
+        "row_extent: 20dp, col_extent: step",
+    ] {
+        let axis = if options.starts_with("extent") {
+            "y"
+        } else {
+            "both"
+        };
+        let source = format!(
+            r#"export component App(adapter: VirtualAdapter<Int>, step: Length = 20dp) {{
+    scroll_view(w: 120dp, h: 80dp, axis: .{axis}) {{
+        for item in @virtual(adapter, {options}) {{
+            frame(w: 16dp, h: 16dp)
+        }}
+    }}
+}}"#
+        );
+        contains(&app(&source), "E205");
+        clean(&app(&source.replace("extent: step", "extent: 8dp + 12dp")));
+    }
+}
+
+#[test]
 fn struct_literal_fields_do_not_trigger_style_property_validators() {
     clean(&app(r#"struct SwatchSpec {
     color: Color,

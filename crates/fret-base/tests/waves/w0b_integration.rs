@@ -200,6 +200,8 @@ export component Main() {
         Default::default(),
     );
     assert!(tree.drain_actions().all(|action| !matches!(action, UiAction::Trigger { source, .. } if source == hold || source == trigger)));
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(viewport)[1], 40.0);
 }
 
 #[test]

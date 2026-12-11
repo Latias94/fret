@@ -295,6 +295,81 @@ fn closing_a_filtered_corridor_clears_its_cached_anchor_hit() {
 }
 
 #[test]
+fn safe_corridor_belongs_to_the_opening_seat_and_clears_on_device_rebind() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions};
+
+    let mut tree = UiTree::new();
+    let root = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 200.0, 120.0),
+        FocusMode::None,
+    );
+    let anchor = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(0.0, 0.0, 30.0, 20.0),
+        FocusMode::All,
+    );
+    let popup = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 60.0, 30.0),
+        FocusMode::All,
+    );
+    let layout = || LayoutPass::new(ViewportMetrics::new([200.0, 120.0]));
+    tree.layout(layout());
+    let owners = [InputDeviceId(1), InputDeviceId(2)];
+    let secondary = SeatId(2);
+    tree.set_pointer_device_seat(owners[1], secondary);
+    let aim = [29.0, 10.0];
+    let move_to = |tree: &mut UiTree, device, point| {
+        tree.dispatch_with_pointer_options(
+            root,
+            PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        )
+        .target
+    };
+    for device in owners {
+        assert_eq!(move_to(&mut tree, device, aim), Some(anchor));
+    }
+    tree.open_layer_for_seat(
+        root,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.occlude = true;
+            layer.safe_corridor = true;
+            layer.placement = Some(Placement {
+                side: PlacementSide::Right,
+                gap: 30.0,
+                ..Default::default()
+            });
+        }),
+        SeatId::PRIMARY,
+    )
+    .unwrap();
+    tree.layout(layout());
+    let opening = tree.opening_id(popup).unwrap();
+    let gap = [
+        aim[0].midpoint(tree.visual_bounds(popup).unwrap().x),
+        aim[1],
+    ];
+    assert_ne!(move_to(&mut tree, owners[1], gap), Some(anchor));
+    tree.resume_floating_hover(opening, (owners[1], PointerId::Mouse));
+    assert!(!tree.floating_hover_held(opening, (owners[1], PointerId::Mouse)));
+    assert_eq!(move_to(&mut tree, owners[0], gap), Some(anchor));
+    assert!(tree.floating_hover_held(opening, (owners[0], PointerId::Mouse)));
+    tree.set_pointer_device_seat(owners[0], secondary);
+    assert!(!tree.floating_hover_held(opening, (owners[0], PointerId::Mouse)));
+    assert_ne!(move_to(&mut tree, owners[0], gap), Some(anchor));
+}
+
+#[test]
 fn middle_menu_corridor_keeps_all_scroll_off_the_filtered_underlay() {
     let mut tree = UiTree::new();
     let surface = box_at(

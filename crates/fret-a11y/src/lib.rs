@@ -463,6 +463,10 @@ impl VirtualLive {
     fn stays_visible(self, prior: Self) -> bool {
         self.visible && prior.visible && self.item == prior.item && self.node == prior.node
     }
+
+    fn same_live_source(self, prior: Self) -> bool {
+        self.stays_visible(prior) && self.priority == prior.priority
+    }
 }
 
 #[derive(Debug)]
@@ -565,9 +569,38 @@ pub struct Accessibility {
     native_snapshot_pending: bool,
     virtual_windows: VirtualWindows,
     virtual_targets: HashMap<AccessId, RevealTarget>,
+    virtual_live_users: HashMap<AccessId, HashSet<NodeId>>,
 }
 
 impl Accessibility {
+    fn track_virtual_live(
+        &mut self,
+        node: NodeId,
+        prior: Option<VirtualLive>,
+        next: Option<VirtualLive>,
+    ) {
+        let prior = prior.map(|live| live.item);
+        let next = next.map(|live| live.item);
+        if prior == next {
+            return;
+        }
+        if let Some(item) = prior
+            && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.virtual_live_users.entry(item)
+        {
+            entry.get_mut().remove(&node);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        if let Some(item) = next {
+            self.virtual_live_users
+                .entry(item)
+                .or_default()
+                .insert(node);
+        }
+    }
+
     /// Whether a consumer has requested this projection.
     pub fn is_active(&self) -> bool {
         self.active
@@ -991,7 +1024,8 @@ impl Accessibility {
                         && self
                             .nodes
                             .get(&node)
-                            .is_some_and(|published| published.virtual_live == Some(origin))
+                            .and_then(|published| published.virtual_live)
+                            .is_some_and(|current| current.same_live_source(origin))
                         && windows
                             .item_containing(tree, node)
                             .is_some_and(|item| !item.overscan && item.id == origin.item)
@@ -1201,6 +1235,7 @@ impl Accessibility {
                 .as_ref()
                 .and_then(|sem| pass.exposure(&self.nodes, id, sem.flags));
             let old = self.nodes.remove(&id);
+            let prior_live = old.as_ref().and_then(|node| node.virtual_live);
             let rotated = old
                 .as_ref()
                 .is_some_and(|old| Some(old.exposure) != exposure);
@@ -1289,6 +1324,7 @@ impl Accessibility {
                 }));
             }
             let (Some(mut semantic), Some(exposure)) = (semantic, exposure) else {
+                self.track_virtual_live(id, prior_live, None);
                 self.scheduler.retire(id);
                 continue;
             };
@@ -1296,6 +1332,17 @@ impl Accessibility {
             pass.reserved.remove(&id);
             let virtual_item = pass.windows.slot(tree, id);
             let virtual_row = virtual_item.map(|(_, item)| (item.id, !item.overscan));
+            let prior_row = old.as_ref().and_then(|old| old.virtual_row);
+            if prior_row != virtual_row {
+                work.rebuild(
+                    prior_row
+                        .into_iter()
+                        .chain(virtual_row)
+                        .flat_map(|(item, _)| self.virtual_live_users.get(&item))
+                        .flatten()
+                        .copied(),
+                );
+            }
             let inherited_actions =
                 A::SHOW_CONTEXT_MENU | A::SCROLL_INTO_VIEW | A::SET_SCROLL_OFFSET;
             let cascade = snapshot
@@ -1334,12 +1381,9 @@ impl Accessibility {
                     visible: !item.overscan,
                 };
                 if !message.trim().is_empty()
-                    && old
-                        .as_ref()
-                        .and_then(|node| node.virtual_live)
-                        .is_some_and(|prior| {
-                            current.stays_visible(prior) && current.content != prior.content
-                        })
+                    && prior_live.is_some_and(|prior| {
+                        current.stays_visible(prior) && current.content != prior.content
+                    })
                 {
                     pass.live.push(ScheduledAnnouncement {
                         message: LiveAnnouncement {
@@ -1350,6 +1394,11 @@ impl Accessibility {
                     });
                 }
                 virtual_live = Some(current);
+            }
+            self.track_virtual_live(id, prior_live, virtual_live);
+            if virtual_item.is_some() {
+                semantic.live = None;
+                semantic.flags.insert(F::LIVE_OFF);
             }
             let mut node = project_node(tree, id, &semantic);
             if let Some((window, item)) = virtual_item

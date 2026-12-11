@@ -655,6 +655,7 @@ pub(super) enum PostState {
     #[default]
     Clean,
     Dirty,
+    ScrollChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1024,6 +1025,31 @@ fn auto_gutters(layout: Layout, axes: [bool; 2]) -> [bool; 2] {
     std::array::from_fn(|axis| axes[axis] && (fit[axis] > 0.0 || active[axis] && fit[axis] >= -1.0))
 }
 
+fn extend_scroll_content(layout: &mut Layout, extent: [f32; 2], axes: [bool; 2]) {
+    let overflow = layout.scrollable_overflow_rect;
+    let reversed = overflow.is_reversed();
+    let mut rect = overflow.rect();
+    let client = layout.size - layout.scrollbar_size - layout.border.sum_axes();
+    let [width, height] = extent.map(|extent| solver_length(extent, true));
+    if axes[0] && width > 0.0 {
+        if reversed.x {
+            rect.left = rect.left.min(client.width - width - layout.padding.left);
+            rect.right = rect.right.max(client.width);
+        } else {
+            rect.right = rect.right.max(width + layout.padding.right);
+        }
+    }
+    if axes[1] && height > 0.0 {
+        if reversed.y {
+            rect.top = rect.top.min(client.height - height - layout.padding.top);
+            rect.bottom = rect.bottom.max(client.height);
+        } else {
+            rect.bottom = rect.bottom.max(height + layout.padding.bottom);
+        }
+    }
+    layout.scrollable_overflow_rect = ScrollableOverflow::new(rect, reversed);
+}
+
 pub(super) struct Solve<'a> {
     pub(super) nodes: &'a mut LayoutNodes,
     pub(super) children: &'a Children,
@@ -1049,6 +1075,7 @@ pub(super) struct Solve<'a> {
     pub(super) caches: &'a mut LayoutCaches,
     pub(super) changed: &'a mut Vec<NodeId>,
     pub(super) scroll_modes: &'a SparseSecondaryMap<NodeId, ScrollMode>,
+    pub(super) scroll_content_extents: &'a SparseSecondaryMap<NodeId, [f32; 2]>,
     pub(super) gutter_changes: Option<&'a mut GutterChanges>,
     pub(super) measure: &'a mut Measure<'a>,
     pub(super) baselines: bool,
@@ -1629,6 +1656,11 @@ impl LayoutPartialTree for Solve<'_> {
         layout.location = layout.location.map(|value| solver_length(value, false));
         layout.size = layout.size.map(|value| solver_length(value, true));
         layout.scrollable_overflow_rect = sanitize_overflow(layout.scrollable_overflow_rect);
+        if layout.size != Size::ZERO
+            && let Some(&extent) = self.scroll_content_extents.get(id)
+        {
+            extend_scroll_content(&mut layout, extent, self.flags[id].scroll_axes());
+        }
         let axes = self.flags[id].auto_scroll_axes();
         if let Some(changes) = self.gutter_changes.as_deref_mut()
             && axes.contains(&true)
@@ -1665,6 +1697,7 @@ impl LayoutPartialTree for Solve<'_> {
                 if let Some(overlay) = &mut self.overlay_scroll_geometry {
                     overlay.entry(id).or_insert(previous);
                 } else {
+                    node.post = PostState::ScrollChanged;
                     self.a11y_changes.record(id, A11yChange::Transform);
                 }
             }

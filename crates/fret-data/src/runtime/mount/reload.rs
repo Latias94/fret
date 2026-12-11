@@ -17,7 +17,8 @@ use super::{
     build::{VirtualRow, VirtualWindow, site_identity, virtual_row_identity},
     rom, tree_error,
     virtual_window::{
-        AdmittedItems, EditPin, EditPins, WindowGeometry, admit_window, occupant_value,
+        AdmittedItems, EditPin, EditPins, ReadingView, WindowGeometry, WindowTracks, admit_window,
+        occupant_value,
     },
 };
 
@@ -51,6 +52,7 @@ pub(crate) struct BundleReconcile<'a> {
     pub(crate) defer_admission: bool,
     pub(crate) edit_pins: Option<&'a EditPins>,
     pub(crate) window_only: bool,
+    pub(crate) settled_extents: Option<&'a rustc_hash::FxHashMap<u64, [Option<f32>; 2]>>,
 }
 
 pub(crate) struct PreparedReload {
@@ -382,6 +384,7 @@ struct WindowUpdate {
     admitted: Arc<AdmittedWindow>,
     rows: Vec<VirtualRow>,
     geometry: WindowGeometry,
+    grid_placements: Option<Vec<super::virtual_window::Placement>>,
     edit_pins: SmallVec<[EditPin; 1]>,
 }
 
@@ -394,18 +397,16 @@ impl KeyedRows {
     fn new(
         window: &VirtualWindow,
         occupants: &[super::virtual_window::Occupant],
-        same_provider: bool,
+        adapter: &str,
+        adapters: &VirtualAdapters,
     ) -> Self {
-        let mut previous = rustc_hash::FxHashMap::default();
-        if same_provider {
-            previous.extend(
-                window
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| (&row.occupant.key, index)),
-            );
-        }
+        let mut previous: rustc_hash::FxHashMap<_, _> = window
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| adapters.contains_key_lease(adapter, &row.lease))
+            .map(|(index, row)| (&row.occupant.key, index))
+            .collect();
         let mut retained = vec![false; window.rows.len()];
         let survivors = occupants
             .iter()
@@ -485,6 +486,17 @@ impl<'a> PriorState<'a> {
             instances: unique_indices(mount.instances.iter().map(|instance| instance.identity)),
             nodes: unique_indices(mount.nodes.iter().map(|node| node.identity)),
             retained_output: None,
+        }
+    }
+
+    pub(super) fn forget_revoked_rows(&mut self, adapters: &VirtualAdapters) {
+        for row in self.mount.revoked_virtual_rows(adapters) {
+            for index in row.frames.clone() {
+                self.instances.remove(&self.mount.instances[index].identity);
+            }
+            for index in row.nodes.clone() {
+                self.nodes.remove(&self.mount.nodes[index].identity);
+            }
         }
     }
 
@@ -601,6 +613,24 @@ impl<'a> PriorState<'a> {
 }
 
 impl MountedBundle {
+    fn revoked_virtual_rows<'a>(
+        &'a self,
+        adapters: &'a VirtualAdapters,
+    ) -> impl Iterator<Item = &'a VirtualRow> {
+        self.virtual_windows
+            .iter()
+            .filter(move |(adapter, _)| {
+                self.virtual_revisions.get(*adapter).copied().flatten()
+                    != adapters.get(adapter).map(super::adapter_revision)
+            })
+            .flat_map(move |(adapter, windows)| {
+                windows
+                    .iter()
+                    .flat_map(|window| &window.rows)
+                    .filter(move |row| !adapters.contains_key_lease(adapter, &row.lease))
+            })
+    }
+
     /// Admits and publishes a new snapshot for a declared virtual adapter.
     /// The current window remains live on rejection. Rows whose provider generation
     /// and item key are unchanged keep their retained identities.
@@ -620,7 +650,7 @@ impl MountedBundle {
             .insert(id, snapshot)
             .map_err(BundleError::VirtualAdapter)?;
         if let Some((id, plan)) =
-            self.plan_virtual_update(tree, store, &mut adapters, self.environment)?
+            self.plan_virtual_update(tree, store, &adapters, self.environment)?
         {
             let result = tree.defer_observer_invalidations(|tree| {
                 self.publish_virtual_update(
@@ -655,12 +685,16 @@ impl MountedBundle {
     ) -> Result<Option<PreparedBundleUpdate>, BundleError> {
         if !reconcile.reset
             && !reconcile.force
-            && let Some(mut adapters) = adapters.cloned()
+            && let Some(adapters) = adapters
             && let Some((id, plan)) =
-                self.plan_virtual_update(tree, store, &mut adapters, environment)?
+                self.plan_virtual_update(tree, store, adapters, environment)?
         {
             return Ok(Some(PreparedBundleUpdate::Window(Box::new(
-                PreparedVirtualUpdate { adapters, id, plan },
+                PreparedVirtualUpdate {
+                    adapters: adapters.clone(),
+                    id,
+                    plan,
+                },
             ))));
         }
         self.prepare_structure(tree, store, adapters, environment, reconcile)
@@ -671,7 +705,7 @@ impl MountedBundle {
         &self,
         tree: &mut UiTree,
         store: &DataStore,
-        adapters: &mut VirtualAdapters,
+        adapters: &VirtualAdapters,
         environment: Option<crate::SurfaceEnvironment>,
     ) -> Result<Option<(SmolStr, VirtualUpdate)>, BundleError> {
         let mut changed = self.virtual_revisions.iter().filter_map(|(id, &old)| {
@@ -686,9 +720,9 @@ impl MountedBundle {
         {
             return Ok(None);
         }
-        let edit_pins = self.capture_edit_pins(tree, adapters)?;
-        let next = adapters.get(id).ok_or(rom::INVALID)?;
-        self.prepare_virtual_update(tree, id, next, &edit_pins)
+        let mut edit_pins = EditPins::default();
+        self.capture_edit_pins(tree, id, adapters, &mut edit_pins)?;
+        self.prepare_virtual_update(tree, id, adapters, &edit_pins)
             .map(|plan| plan.map(|plan| (id.clone(), plan)))
     }
 
@@ -696,7 +730,7 @@ impl MountedBundle {
         &self,
         tree: &UiTree,
         id: &str,
-        next: &VirtualAdapterSnapshot,
+        adapters: &VirtualAdapters,
         edit_pins: &EditPins,
     ) -> Result<Option<VirtualUpdate>, BundleError> {
         let mut plan = VirtualUpdate::default();
@@ -704,13 +738,14 @@ impl MountedBundle {
             return Ok(Some(plan));
         };
         let old = self.virtual_adapters.get(id).ok_or(rom::INVALID)?;
-        let same_provider = old.generation() == next.generation();
+        let next = adapters.get(id).ok_or(rom::INVALID)?;
         let mut admission = VirtualAdmission::default();
         for window in windows {
             let AdmittedItems {
                 admitted,
                 occupants,
                 pins: edit_pins,
+                grid_placements,
             } = admit_window(
                 &mut admission,
                 id,
@@ -724,7 +759,7 @@ impl MountedBundle {
                     "loop exceeds its @bounded maximum",
                 ));
             }
-            let delta = KeyedRows::new(window, &occupants, same_provider);
+            let delta = KeyedRows::new(window, &occupants, id, adapters);
             let mut vacant = delta.departing.iter().copied();
             let mut order = SmallVec::<[usize; 32]>::new();
             let mut rows = Vec::with_capacity(occupants.len());
@@ -782,6 +817,13 @@ impl MountedBundle {
                         .map(|(slot, value)| (row.frames.clone(), slot, value)),
                 );
                 rows.push(VirtualRow {
+                    lease: if recycling {
+                        adapters
+                            .lease_admitted_key(id, occupant.key.clone())
+                            .ok_or(rom::INVALID)?
+                    } else {
+                        row.lease.clone()
+                    },
                     occupant,
                     ..row.clone()
                 });
@@ -815,19 +857,27 @@ impl MountedBundle {
             }
             let mut geometry = WindowGeometry::default();
             if let Some(parent) = window.parent {
+                let parent = self.nodes[parent].node;
                 geometry.restore_from(
-                    &window.geometry,
+                    window,
                     old,
-                    next,
-                    tree.scroll_offset(self.nodes[parent].node),
-                    window.scroll_axes(&self.nodes, tree),
-                    tree.settled_layout_revision(),
+                    WindowTracks {
+                        snapshot: next,
+                        admitted: &admitted,
+                        budget: window.budget,
+                    },
+                    ReadingView {
+                        scroll: tree.scroll_offset(parent),
+                        axes: window.scroll_axes(&self.nodes, tree),
+                        layout: tree.surface_geometry_revision(parent),
+                    },
                 )?;
             }
             plan.windows.push(WindowUpdate {
                 admitted,
                 rows,
                 geometry,
+                grid_placements,
                 edit_pins,
             });
         }
@@ -1025,17 +1075,19 @@ impl MountedBundle {
             .flatten()
             .zip(plan.windows)
         {
-            let mut geometry = update.geometry;
-            geometry.keep_tail(&mut window.geometry);
-            window.geometry = geometry;
+            window.geometry = update.geometry;
             window.admitted = update.admitted;
             window.rows = update.rows;
             window.edit_pins = update.edit_pins;
+            window.grid_placements = update.grid_placements;
         }
         self.virtual_revisions
             .insert(id, Some(super::adapter_revision(next)));
         self.virtual_adapters = adapters;
-        self.refresh_virtual_geometry(tree, store)
+        if self.refresh_virtual_geometry(tree, store)? {
+            self.refresh_dirty(tree, store)?;
+        }
+        Ok(())
     }
 
     pub(super) fn reap_row_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -1147,11 +1199,11 @@ impl MountedBundle {
             && self.mods.is_empty()
             && self.sandbox.is_none()
             && !self.port_schedule.has_native_outputs()
+            && environment.or(self.environment) == self.environment
             && self.structure_dependencies_current(tree, store, environment)
-            && self
-                .invalidation
-                .as_ref()
-                .is_some_and(|dirty| !dirty.paths_changed())
+            && self.invalidation.as_ref().is_some_and(|dirty| {
+                !dirty.paths_changed() && !dirty.environment_changed(self, tree, store)
+            })
             && (self.edit_pins_expired(tree)
                 || self.virtual_revisions.iter().any(|(id, &revision)| {
                     adapters.get(id).map(super::adapter_revision) != revision
@@ -1373,14 +1425,33 @@ impl MountedBundle {
         reconcile: BundleReconcile<'_>,
     ) -> Result<(Self, UiTree), BundleError> {
         options.parent = None;
-        let mut adapters = options.virtual_adapters.cloned().unwrap_or_default();
-        let edit_pins = if reconcile.reset {
-            EditPins::default()
-        } else {
-            self.capture_edit_pins(tree, &mut adapters)?
-        };
+        let adapters = options.virtual_adapters.cloned().unwrap_or_default();
+        let mut edit_pins = EditPins::default();
+        if !reconcile.reset {
+            for (adapter, windows) in &self.virtual_windows {
+                if self.virtual_revisions.get(adapter).copied().flatten()
+                    != adapters.get(adapter).map(super::adapter_revision)
+                {
+                    self.capture_edit_pins(tree, adapter, &adapters, &mut edit_pins)?;
+                } else {
+                    for window in windows.iter().filter(|window| !window.edit_pins.is_empty()) {
+                        let pins: SmallVec<_> = window
+                            .edit_pins
+                            .iter()
+                            .filter(|pin| pin.active(tree))
+                            .cloned()
+                            .collect();
+                        if !pins.is_empty() {
+                            edit_pins.insert(window.identity, pins);
+                        }
+                    }
+                }
+            }
+        }
+        let settled_extents = self.queries.snapshot(&self.nodes, tree);
         let reconcile = BundleReconcile {
             edit_pins: Some(&edit_pins),
+            settled_extents: Some(&settled_extents),
             ..reconcile
         };
         let options = BundleMountOptions {
@@ -1388,6 +1459,7 @@ impl MountedBundle {
             ..options
         };
         let mut staging = UiTree::new();
+        staging.set_reduced_motion(tree.reduced_motion());
         staging.set_root_language(
             super::style::layout_direction(tree, self.root),
             tree.root_locale().map(SmolStr::new),
@@ -1414,13 +1486,20 @@ impl MountedBundle {
                     .zip(self.virtual_adapters.get(adapter))
                     && let Some(parent) = prior.parent
                 {
+                    let parent = self.nodes[parent].node;
                     window.geometry.restore_from(
-                        &prior.geometry,
+                        prior,
                         old,
-                        next,
-                        tree.scroll_offset(self.nodes[parent].node),
-                        prior.scroll_axes(&self.nodes, tree),
-                        tree.settled_layout_revision(),
+                        WindowTracks {
+                            snapshot: next,
+                            admitted: &window.admitted,
+                            budget: window.budget,
+                        },
+                        ReadingView {
+                            scroll: tree.scroll_offset(parent),
+                            axes: prior.scroll_axes(&self.nodes, tree),
+                            layout: tree.surface_geometry_revision(parent),
+                        },
                     )?;
                 }
             }
@@ -1445,6 +1524,23 @@ impl MountedBundle {
         }
         candidate.refresh(&mut staging, store)?;
         candidate.link_choreography(&mut staging, store)?;
+        for (role, seat) in &candidate.input_roles {
+            let generation = self
+                .input_roles
+                .iter()
+                .any(|(prior_role, prior_seat)| (prior_role, prior_seat) == (role, seat))
+                .then(|| self.role_generations.get(role).copied())
+                .flatten();
+            if let Some(next) = candidate.role_generations.get_mut(role) {
+                *next = generation.unwrap_or_else(|| tree.input_seat_generation(*seat));
+            }
+        }
+        candidate.presentation_seat_generation =
+            if candidate.presentation_seat == self.presentation_seat {
+                self.presentation_seat_generation
+            } else {
+                tree.input_seat_generation(candidate.presentation_seat)
+            };
         for (layer, (staged, prior)) in candidate.mods.iter_mut().zip(prior_ids) {
             if layer.id != staged {
                 return Err(rom::INVALID.into());
@@ -1469,7 +1565,12 @@ impl MountedBundle {
     ) -> Result<ReloadPlan, BundleError> {
         let mut reset_sessions = BTreeSet::new();
         let mut rebind_parts = BTreeSet::new();
-        let old_indices = unique_indices(self.nodes.iter().map(|node| node.identity));
+        let mut old_indices = unique_indices(self.nodes.iter().map(|node| node.identity));
+        for row in self.revoked_virtual_rows(&candidate.virtual_adapters) {
+            for index in row.nodes.clone() {
+                old_indices.remove(&self.nodes[index].identity);
+            }
+        }
         let new_indices = unique_indices(candidate.nodes.iter().map(|node| node.identity));
         let same_schemas = theme_schemas(self) == theme_schemas(candidate);
         let mut previous = Vec::with_capacity(candidate.nodes.len());
@@ -1778,14 +1879,17 @@ impl MountedBundle {
         }
         candidate.lifetime = self.lifetime.clone();
         candidate.install_sandbox_scope(tree)?;
-        for window in self.virtual_windows.values_mut().flatten() {
-            window.geometry.remove_tail(tree);
+        for &parent in self.virtual_scrolls.keys() {
+            tree.node_mut(parent)
+                .map_err(tree_error)?
+                .set_scroll_content_extent([0.0; 2])
+                .map_err(tree_error)?;
         }
         let schema_mask = theme_schemas(&candidate);
         self.release_preview_paint(tree);
         self.clear_query_scopes(tree)?;
         // Staging registrations belong to the staging tree, even when its IDs match live IDs.
-        candidate.queries = Default::default();
+        candidate.queries.clear_staging_scopes();
         candidate.closing_layers = plan.closing_layers;
         let reset_sessions = plan.reset_sessions;
         let window_nodes = plan.window_nodes;
@@ -2070,6 +2174,13 @@ impl MountedBundle {
         let surface = self.sandbox_presentation_surface(tree);
         candidate.publish_sandbox_gpu(Some(self), store, surface);
         let mut previous = std::mem::replace(self, candidate);
+        tree.retain_declarative_portals(self.root, |id| {
+            self.node_index(id).is_some_and(|index| {
+                self.nodes[index]
+                    .features
+                    .has(super::dirty::Features::PORTAL)
+            })
+        });
         self.refresh_values(tree, store)?;
         self.update_choreography(tree, store, Some((&previous, plan.replacement)))?;
         let mut closing = plan.closing;
@@ -2122,6 +2233,7 @@ impl MountedBundle {
         self.refresh_virtual_geometry(tree, store)?;
         self.install_shortcuts(tree, store)?;
         self.install_layout_scopes(tree, store, Some(&previous))?;
+        self.queries.clear_staged_extents();
         previous.retire_events(store);
         self.bind_structure_reads(store);
         self.bind_invalidation(tree, store);

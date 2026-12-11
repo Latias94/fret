@@ -531,7 +531,14 @@ impl BranchInputs {
         let samples = readers
             .layout
             .keys()
-            .map(|&node| (node, mount.queries.extents(node, tree)))
+            .map(|&node| {
+                (
+                    node,
+                    mount
+                        .queries
+                        .extents(node, mount.nodes[node].identity, tree),
+                )
+            })
             .collect();
         let direction = Directions::new(tree, readers.direction.keys().copied());
         let locale = (!readers.locale.is_empty()).then(|| LocaleKey::sample(store));
@@ -590,7 +597,9 @@ impl BranchInputs {
         );
         if self.layout != layout {
             for (node, sample) in &mut self.samples {
-                let next = mount.queries.extents(*node, tree);
+                let next = mount
+                    .queries
+                    .extents(*node, mount.nodes[*node].identity, tree);
                 if *sample != next {
                     *sample = next;
                     mark(&self.readers.layout[node]);
@@ -690,17 +699,20 @@ struct Endpoint {
     available: bool,
     opening: Option<fret_core::behaviors::OpeningId>,
     exiting: bool,
+    command: Option<u64>,
 }
 
 impl Endpoint {
     fn sample(tree: &UiTree, node: NodeId) -> Self {
+        let surface = tree.interaction_root(node);
         Self {
             occupant: tree.occupant_id(node),
             parent: tree.parent(node),
-            surface: tree.interaction_root(node),
+            surface,
             available: tree.is_available(node),
             opening: tree.retained_opening_id(node),
             exiting: tree.is_exiting_snapshot(node),
+            command: tree.context_menu_revision(surface, node),
         }
     }
 }
@@ -710,6 +722,7 @@ struct Effects {
     portal_inputs: FxHashMap<NodeId, (Endpoint, Edges)>,
     seat_inputs: FxHashMap<SeatId, (u64, Edges, Edges)>,
     removals: Option<RemovalCursor>,
+    command_revision: u64,
     portal_queue: OrderedBits,
     focus_queue: OrderedBits,
     portals: Vec<usize>,
@@ -764,6 +777,7 @@ impl Effects {
             push(readers, index);
         }
         effects.removals = (!effects.portal_inputs.is_empty()).then(|| tree.removal_cursor());
+        effects.command_revision = tree.context_menu_publication_revision();
         effects
     }
 
@@ -804,6 +818,11 @@ impl Effects {
         for &node in tree.dirty_nodes() {
             sample_node(node);
         }
+        match tree.context_menu_sources_since(self.command_revision) {
+            Some(nodes) => nodes.for_each(sample_node),
+            None => overflow = true,
+        }
+        self.command_revision = tree.context_menu_publication_revision();
         if overflow {
             for &index in &mount.portal_sites {
                 self.portal_queue.insert(index);
@@ -1133,6 +1152,19 @@ impl Invalidation {
         self.subscription
             .as_ref()
             .is_some_and(|subscription| subscription.any_pending(|_| true))
+    }
+
+    pub(super) fn environment_changed(
+        &self,
+        mount: &MountedBundle,
+        tree: &UiTree,
+        store: &DataStore,
+    ) -> bool {
+        self.view != Self::view(mount, tree)
+            || self.theme_generation != mount.motion_generation
+            || self
+                .locale
+                .is_some_and(|locale| locale != LocaleKey::sample(store))
     }
 
     #[cfg(feature = "source")]

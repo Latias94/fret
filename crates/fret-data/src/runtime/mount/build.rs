@@ -50,6 +50,7 @@ pub(super) struct VirtualWindow {
     pub(super) parent: Option<usize>,
     pub(super) extents: [Option<u64>; 2],
     pub(super) geometry: WindowGeometry,
+    pub(super) grid_placements: Option<Vec<super::virtual_window::Placement>>,
     pub(super) edit_pins: SmallVec<[EditPin; 1]>,
     pub(super) max_items: u64,
 }
@@ -59,6 +60,7 @@ pub(super) struct VirtualRow {
     pub(super) frames: Range<usize>,
     pub(super) nodes: Range<usize>,
     pub(super) occupant: Occupant,
+    pub(super) lease: crate::patch::VirtualKeyLease,
     pub(super) public_geometry: bool,
 }
 
@@ -325,6 +327,7 @@ impl MountedBundle {
     ) -> Result<(), BundleError> {
         let prior_state = previous.map(|(mount, retained_output, _)| {
             let mut prior = super::reload::PriorState::new(mount);
+            prior.forget_revoked_rows(&self.virtual_adapters);
             prior.retained_output = retained_output;
             prior
         });
@@ -2108,6 +2111,7 @@ impl Build<'_> {
                     admitted,
                     occupants,
                     pins,
+                    grid_placements,
                 },
             )) = self.virtual_window(index, &site, source, loop_identity)?
             else {
@@ -2127,6 +2131,7 @@ impl Build<'_> {
                         parent: site.parent,
                         extents,
                         geometry: WindowGeometry::default(),
+                        grid_placements,
                         edit_pins: pins,
                         max_items: max,
                     },
@@ -2202,11 +2207,17 @@ impl Build<'_> {
                 }
             }
             #[cfg(not(feature = "source"))]
-            let _ = (adapter, snapshot);
+            let _ = snapshot;
+            let lease = self
+                .mount
+                .virtual_adapters
+                .lease_admitted_key(adapter, occupant.key.clone())
+                .ok_or(rom::INVALID)?;
             window.rows.push(VirtualRow {
                 frames: id..self.mount.instances.len(),
                 nodes: first_node..self.mount.nodes.len(),
                 occupant,
+                lease,
                 public_geometry: self.mount.nodes[first_node..]
                     .iter()
                     .all(|node| !node.secret),

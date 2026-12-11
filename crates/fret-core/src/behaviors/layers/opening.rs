@@ -690,15 +690,24 @@ impl UiTree {
         })
     }
 
-    fn submit_opening(
-        &mut self,
-        mut request: OpeningRequest,
-        replacing: Option<NodeId>,
-    ) -> Result<OpeningId, TreeError> {
+    /// Resolves the logical parent that a typed request would acquire when opened.
+    pub fn resolved_presentation_parent(
+        &self,
+        request: &OpenPresentation<'_>,
+    ) -> Result<Option<OpeningId>, TreeError> {
+        let mut request = self.presentation_request(request.clone(), EntryPoint::Typed)?;
+        self.resolve_opening_route(&mut request)?;
+        Ok(request
+            .layer
+            .parent_layer
+            .and_then(|root| self.opening_id(root)))
+    }
+
+    fn resolve_opening_route(
+        &self,
+        request: &mut OpeningRequest,
+    ) -> Result<Option<OccupantId>, TreeError> {
         let root = request.layer.root;
-        if replacing.is_some_and(|old| old != root && self.layers.contains(root)) {
-            return Err(TreeError::InvalidLayer);
-        }
         let mount = self.layer_mount_owner(request.layer);
         if request.command.is_none() {
             request.command = self
@@ -757,6 +766,21 @@ impl UiTree {
             request.portal.is_some(),
         )?;
         request.layer = layer;
+        Ok(logical_opener)
+    }
+
+    fn submit_opening(
+        &mut self,
+        mut request: OpeningRequest,
+        replacing: Option<NodeId>,
+    ) -> Result<OpeningId, TreeError> {
+        let root = request.layer.root;
+        if replacing.is_some_and(|old| old != root && self.layers.contains(root)) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let logical_opener = self.resolve_opening_route(&mut request)?;
+        let layer = request.layer;
+        let mount = self.layer_mount_owner(layer);
         if let Some(entry) = self.layers.open_layer(root)
             && replacing != Some(root)
             && !self.layer_is_retiring(root)

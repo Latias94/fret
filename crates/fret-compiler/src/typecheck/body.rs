@@ -3072,17 +3072,20 @@ impl Checker<'_> {
                         continue;
                     }
                     if matches!(k.as_str(), "extent" | "row_extent" | "col_extent")
-                        && scalar(&v).is_some_and(|bits| {
-                            let (unit, size) = super::expr::length_parts(bits);
-                            let size = f32::from_bits(size);
-                            unit == super::expr::LENGTH_PERCENT || !size.is_finite() || size <= 0.0
-                        })
+                        && (v.ty != TY_LENGTH_ID
+                            || scalar(&v).is_none_or(|bits| {
+                                let (unit, size) = super::expr::length_parts(bits);
+                                let size = f32::from_bits(size);
+                                unit == super::expr::LENGTH_PERCENT
+                                    || !size.is_finite()
+                                    || size <= 0.0
+                            }))
                     {
                         self.error(
                             site,
                             option.syntax(),
                             "E205",
-                            "virtual extent requires a positive non-percent length",
+                            "virtual extent requires a static positive non-percent length",
                         );
                         continue;
                     }
