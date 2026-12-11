@@ -1,14 +1,15 @@
-use std::{borrow::Cow, ops::Range};
+use std::{ops::Range, sync::Arc};
 
 use fret_render::{Color, DrawList, Rect};
 use parley::{Affinity, BaseDirection, BoundingBox, Cursor, Selection};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    DocRevision, RevisionRange, SecretBaseline, TextDirection, TextDocument, TextEditConfig,
-    TextEditState, TextStyle, Utf16Range,
+    DocRevision, RevisionRange, TextDirection, TextDocument, TextEditConfig, TextEditState,
+    TextStyle, Utf16Range,
     bidi::paragraph_direction_at,
+    buffer::EditBuffer,
     geometry::{Caret, EditGeometry, EditViewport},
     history::{EditKind, EditSelection, HistoryDirection},
     ime::{ImeCommitState, byte_range},
@@ -24,11 +25,11 @@ use crate::{
     },
     semantics::SemanticsFlags,
     tree::{accessors, next_identity},
-    value::{UiValue, update},
+    value::UiValue,
 };
 
 impl TextDocument {
-    fn apply(&mut self, draft: Option<SmolStr>, selection: EditSelection) {
+    fn apply(&mut self, draft: Option<Arc<EditBuffer>>, selection: EditSelection) {
         self.revision = DocRevision(next_identity());
         if let Some(draft) = draft {
             assert!(
@@ -44,17 +45,17 @@ impl TextDocument {
 
 impl Default for TextEditState {
     fn default() -> Self {
-        Self::new(OccupantEpoch::INITIAL, SmolStr::default())
+        Self::new(OccupantEpoch::INITIAL, "")
     }
 }
 
 impl TextEditState {
-    fn new(occupant_epoch: OccupantEpoch, draft: SmolStr) -> Self {
+    fn new(occupant_epoch: OccupantEpoch, draft: &str) -> Self {
         let identity = next_identity();
         Self {
             document: TextDocument {
                 selection: EditSelection::at(draft.len()),
-                draft,
+                draft: Arc::new(draft.into()),
                 revision: DocRevision(identity),
                 content_revision: 0,
                 composition: None,
@@ -79,18 +80,27 @@ impl TextEditState {
     }
 
     pub(crate) fn sync_external_authoritative(&mut self, text: SmolStr) {
+        let draft = if self.draft() == text.as_str() {
+            self.document.draft.clone()
+        } else {
+            Arc::new(text.as_str().into())
+        };
+        self.sync_authoritative(draft);
+    }
+
+    fn sync_authoritative(&mut self, draft: Arc<EditBuffer>) {
         let ime_state = match self.ime_commit {
             ImeCommitState::Retired => Some(ImeCommitState::Retired),
             ImeCommitState::Idle if !self.composing() => None,
             _ => Some(ImeCommitState::Superseded),
         };
-        self.reset_document(text);
+        self.reset_document(draft);
         if let Some(state) = ime_state {
             self.advance_ime_epoch(state);
         }
     }
 
-    fn reset_document(&mut self, text: SmolStr) {
+    fn reset_document(&mut self, text: Arc<EditBuffer>) {
         if let Some(session) = &mut self.session {
             session.baseline.clone_from(&text);
         }
@@ -130,7 +140,7 @@ impl TextEditState {
         self.caret_elapsed = 0.0;
     }
 
-    pub(super) fn record_change_echo(&mut self, draft: SmolStr) {
+    fn record_change_echo(&mut self, draft: Arc<EditBuffer>) {
         const MAX_PENDING_ECHOES: usize = 64;
         if self.pending_change_echoes.len() >= MAX_PENDING_ECHOES {
             self.pending_change_echoes.pop_front();
@@ -152,7 +162,7 @@ impl TextEditState {
         }
         self.session
             .as_ref()
-            .is_some_and(|session| session.baseline == text)
+            .is_some_and(|session| session.baseline.as_str() == text)
     }
 
     accessors! {
@@ -172,9 +182,9 @@ impl TextEditState {
         pub fn text_run_epoch(&self) -> u64 = self.text_run_epoch;
         pub(crate) fn belongs_to(&self, occupant_epoch: OccupantEpoch) -> bool = self.occupant_epoch == occupant_epoch;
         /// Records the current content for later equality checks without exporting it.
-        pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(SecretBaseline(self.document.draft.clone())); };
+        pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(self.document.draft.clone()); };
         /// Returns whether the current content equals the recorded baseline.
-        pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| baseline.0 == self.document.draft);
+        pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| *baseline == self.document.draft);
         /// Borrows the current unmasked draft, including active preedit text.
         pub fn draft(&self) -> &str = self.document.draft.as_str();
         /// Returns the editor configuration, or `None` for selection-only state.
@@ -244,7 +254,11 @@ impl TextEditState {
         Some(bytes)
     }
 
-    pub(super) fn apply_document(&mut self, draft: Option<SmolStr>, selection: EditSelection) {
+    pub(super) fn apply_document(
+        &mut self,
+        draft: Option<Arc<EditBuffer>>,
+        selection: EditSelection,
+    ) {
         let changed = draft.is_some();
         self.document.apply(draft, selection);
         self.selection_gesture = None;
@@ -255,7 +269,7 @@ impl TextEditState {
     }
 
     fn replace_recorded(&mut self, range: Range<usize>, text: &str, kind: EditKind) -> bool {
-        let draft = replacement(self.draft(), range.clone(), text);
+        let draft = EditBuffer::replacement(self.draft(), range.clone(), text);
         let after = replacement_caret(draft.as_deref().unwrap_or(self.draft()), range.start, text);
         let changed = self.document.history.record(
             range.start,
@@ -264,7 +278,7 @@ impl TextEditState {
             [self.document.selection, after],
             kind,
         );
-        self.apply_document(draft, after);
+        self.apply_document(draft.map(Arc::new), after);
         changed
     }
 
@@ -284,14 +298,15 @@ impl TextEditState {
         &text[..end]
     }
 
-    fn replay_history(&mut self, direction: HistoryDirection) -> Option<()> {
+    fn replay_history(&mut self, direction: HistoryDirection) -> Option<bool> {
         let (draft, selection) = self
             .document
             .history
             .step(direction, &self.document.draft)?;
-        self.apply_document(Some(draft), selection);
+        let changed = self.draft() != draft.as_str();
+        self.apply_document(changed.then(|| Arc::new(draft)), selection);
         self.retire_pending_ime();
-        Some(())
+        Some(changed)
     }
     pub(super) fn project_scroll(&self, geometry: &EditGeometry, reveal: bool) -> [f32; 2] {
         if reveal {
@@ -413,7 +428,7 @@ impl UiTree {
                 NodeKind::RichText(rich) => &rich.text,
                 _ => return None,
             };
-            Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState::new(epoch, text.clone())))
+            Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState::new(epoch, text)))
         };
         pub(crate) fn current_text_edit(&self, id: NodeId) -> Option<&TextEditState> = {
             let edit = self.text_edit(id)?;
@@ -600,12 +615,12 @@ impl UiTree {
         edit.selection_gesture = None;
         let changed = edit.draft() != session.baseline.as_str();
         if discard {
-            edit.sync_external_authoritative(session.baseline);
+            edit.sync_authoritative(session.baseline);
         } else {
             edit.apply_document(None, edit.selection_state());
             edit.retire_pending_ime();
         }
-        edit.document.history.stop_coalescing();
+        edit.document.history.finish_groups();
         if discard
             || binding.is_none_or(|b| b.commit != CommitPolicy::Change)
             || commit == Some(CommitPolicy::Blur)
@@ -624,7 +639,7 @@ impl UiTree {
             } else {
                 EditPhase::Commit
             };
-            let draft = self.text_edits[id].document.draft.clone();
+            let draft = self.text_edits[id].draft().into();
             self.text_action(id, binding, phase, source, reason, draft);
         }
         if !enabled {
@@ -647,7 +662,9 @@ impl UiTree {
         let draft = edit.draft();
         if value != draft {
             let normalized = single_line_text(edit, value);
-            if edit.limit_replacement(&(0..draft.len()), &normalized) != draft {
+            if edit.limit_replacement(&(0..draft.len()), normalized.as_deref().unwrap_or(value))
+                != draft
+            {
                 let range = Utf16Range::new(0, draft.encode_utf16().count());
                 return self.edit_semantic_text_utf16(root, id, range, value);
             }
@@ -796,15 +813,22 @@ impl UiTree {
                         session.baseline = draft.clone();
                     }
                     edit.record_change_echo(draft.clone());
-                    self.text_action(id, binding, EditPhase::Commit, source, reason, draft);
+                    self.text_action(
+                        id,
+                        binding,
+                        EditPhase::Commit,
+                        source,
+                        reason,
+                        draft.as_str().into(),
+                    );
                 }
                 Session => {
-                    let draft = edit.document.draft.clone();
+                    let draft = edit.draft().into();
                     if !std::mem::replace(&mut edit.published, true)
                         && let Some(base) = edit
                             .session
                             .as_ref()
-                            .map(|session| session.baseline.clone())
+                            .map(|session| session.baseline.as_str().into())
                     {
                         self.text_action(id, binding, EditPhase::Begin, source, reason, base);
                     }
@@ -825,8 +849,12 @@ impl UiTree {
     }
     /// Publishes the same invalidation for each accepted mutation of a masked draft.
     pub(crate) fn sync_text_draft(&mut self, id: NodeId) {
+        let draft = self.text_edits[id].draft();
         let changed = match self.kinds.get_mut(id) {
-            Some(NodeKind::Text(text)) => update(text, self.text_edits[id].document.draft.clone()),
+            Some(NodeKind::Text(text)) if text.as_str() != draft => {
+                *text = draft.into();
+                true
+            }
             _ => false,
         };
         let mut dirty = DirtyFlags::PAINT | DirtyFlags::A11Y;
@@ -856,8 +884,8 @@ impl UiTree {
         if edit.draft().get(range.clone()).is_none() {
             return false;
         }
-        let text = single_line_text(edit, text);
-        let text = edit.limit_replacement(&range, &text);
+        let normalized = single_line_text(edit, text);
+        let text = edit.limit_replacement(&range, normalized.as_deref().unwrap_or(text));
         let changed = if edit.composing() {
             if reason != ChangeReason::ImeCommit || edit.marked_range().as_ref() != Some(&range) {
                 return false;
@@ -1018,6 +1046,23 @@ impl UiTree {
         true
     }
 
+    /// Groups subsequent edits in this active session into one undo step.
+    /// Nested groups close at the matching outermost `end_undo_group`.
+    /// A successful undo or redo, an authoritative write, or session settlement closes the group.
+    #[must_use]
+    pub fn begin_undo_group(&mut self, id: NodeId) -> bool {
+        self.text_edit_mut(id)
+            .filter(|edit| edit.is_editing())
+            .is_some_and(|edit| edit.document.history.begin_group())
+    }
+
+    /// Closes one level of the editor's undo group. Returns false if no group is open.
+    #[must_use]
+    pub fn end_undo_group(&mut self, id: NodeId) -> bool {
+        self.text_edit_mut(id)
+            .is_some_and(|edit| edit.document.history.end_group())
+    }
+
     pub(crate) fn edit_history_key(
         &mut self,
         root: NodeId,
@@ -1040,11 +1085,16 @@ impl UiTree {
         else {
             return false;
         };
-        let changed = edit.replay_history(direction).is_some();
-        if changed || self.secret_text(id) {
+        let changed = edit.replay_history(direction);
+        if changed.is_some() || self.secret_text(id) {
             self.sync_text_draft(id);
         }
-        self.publish_text_change(id, changed, ChangeSource::Keyboard, ChangeReason::Typing);
+        self.publish_text_change(
+            id,
+            changed.unwrap_or(false),
+            ChangeSource::Keyboard,
+            ChangeReason::Typing,
+        );
         true
     }
 
@@ -1500,11 +1550,6 @@ impl TextEditState {
     }
 }
 
-pub(super) fn replacement(draft: &str, range: Range<usize>, text: &str) -> Option<SmolStr> {
-    (draft.get(range.clone())? != text)
-        .then(|| format_smolstr!("{}{text}{}", &draft[..range.start], &draft[range.end..]))
-}
-
 pub(super) fn replacement_caret(draft: &str, start: usize, text: &str) -> EditSelection {
     EditSelection::at(grapheme_ceil(draft, start + text.len()))
 }
@@ -1553,15 +1598,13 @@ pub(super) const LINE_BREAKS: [char; 7] = [
     '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}',
 ];
 
-pub(super) fn single_line_text<'a>(edit: &TextEditState, text: &'a str) -> Cow<'a, str> {
+pub(super) fn single_line_text(edit: &TextEditState, text: &str) -> Option<EditBuffer> {
     if edit.config().is_some_and(|config| config.multiline) || !text.contains(LINE_BREAKS) {
-        return Cow::Borrowed(text);
+        return None;
     }
-    Cow::Owned(
-        text.chars()
-            .filter(|ch| !LINE_BREAKS.contains(ch))
-            .collect(),
-    )
+    let mut normalized = String::with_capacity(text.len());
+    normalized.extend(text.chars().filter(|ch| !LINE_BREAKS.contains(ch)));
+    Some(normalized.into())
 }
 
 #[cfg(test)]
@@ -1624,7 +1667,7 @@ pub(super) mod tests {
             tree.shortcut_platform().primary_modifiers(),
         );
         let edit = &mut tree.text_edits[id];
-        edit.document.draft = "é😃".into();
+        edit.document.draft = Arc::new("é😃".into());
         let revision = edit.doc_revision();
         let content = edit.content_revision();
         let selection = edit.visual_selection();
@@ -1637,7 +1680,7 @@ pub(super) mod tests {
         assert_eq!(edit.visual_selection(), selection);
         assert_eq!(tree.pending_actions().len(), actions);
 
-        tree.text_edits[id].document.draft = "é😀".into();
+        tree.text_edits[id].document.draft = Arc::new("é😀".into());
         assert!(tree.edit_history_key(id, id, &undo));
         assert_eq!(tree.text_edit(id).unwrap().draft(), "é");
         assert_eq!(tree.pending_actions().len(), actions + 1);

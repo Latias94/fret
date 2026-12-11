@@ -20,11 +20,11 @@ workspace = true
 [dependencies]
 fret-render = { workspace = true, features = ["raster"] }
 rustc-hash = { workspace = true }
-swash = { workspace = true, features = ["render"] }
 
 [dev-dependencies]
 font-test-data = { workspace = true }
 fret-core = { workspace = true }
+skrifa = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 allocation-counter = "0.8"

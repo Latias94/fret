@@ -8,11 +8,10 @@ use fret_render::{
     Affine2d, FontResolver, FontScope, FontSource, Icon, IconId, PixelSnap, PositionedGlyph, Rect,
     raster::{
         GlyphRaster, GlyphRasterizer, GlyphVariant, IconRasterSize, IconRasterizer,
-        MAX_MASK_EXTENT, fit_image, premultiply_color_image,
+        MAX_MASK_EXTENT, RasterImage, fit_image,
     },
 };
 use rustc_hash::FxHashMap;
-use swash::scale::image::{Content, Image};
 
 pub(crate) use mask::PlacedMask;
 
@@ -55,7 +54,7 @@ pub struct CpuGlyphCache {
     resident_bytes: usize,
     rasterizer: GlyphRasterizer,
     icon_rasterizer: IconRasterizer,
-    scratch: Image,
+    scratch: RasterImage,
 }
 
 impl fmt::Debug for CpuGlyphCache {
@@ -85,7 +84,7 @@ impl CpuGlyphCache {
             resident_bytes: 0,
             rasterizer: GlyphRasterizer::default(),
             icon_rasterizer: IconRasterizer::default(),
-            scratch: Image::new(),
+            scratch: RasterImage::new(),
         }
     }
 
@@ -218,9 +217,6 @@ impl CpuGlyphCache {
             return Ok(None);
         };
         fit_image(&mut self.scratch, MAX_MASK_EXTENT);
-        if self.scratch.content == Content::Color {
-            premultiply_color_image(&mut self.scratch);
-        }
         let mut mask = PlacedMask::from_image(&self.scratch, bitmap.bounds);
         mask.hint_independent = bitmap.hint_independent;
         Ok(Some(mask))

@@ -18,15 +18,11 @@ use fret_render::{
     DrawListCacheKey, FontScope, FontSource, IconId, PositionedGlyph, Rect,
     glyph::{GlyphMaskKind, GlyphMaskMeta},
     raster::{
-        GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image,
-        premultiply_color_image,
+        GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_MASK_EXTENT,
+        RasterContent, RasterImage, fit_image,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use swash::scale::{
-    Source,
-    image::{Content, Image},
-};
 
 use crate::renderer::RenderError;
 use page::{Page, PageKind};
@@ -211,7 +207,7 @@ pub(crate) struct GlyphAtlas {
     pub(crate) append_pages: Option<[Option<usize>; 3]>,
     rasterizer: GlyphRasterizer,
     distance_field: edt::DistanceField,
-    scratch: Image,
+    scratch: RasterImage,
     layout: wgpu::BindGroupLayout,
     sdf_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -254,7 +250,7 @@ impl GlyphAtlas {
             append_pages: None,
             rasterizer: GlyphRasterizer::default(),
             distance_field: edt::DistanceField::default(),
-            scratch: Image::new(),
+            scratch: RasterImage::new(),
             layout: layout.clone(),
             sdf_layout: sdf_layout.clone(),
             sampler: sampler.clone(),
@@ -613,14 +609,14 @@ impl GlyphAtlas {
             tile.hint_independent = true;
             return Ok(Some(*tile));
         }
-        let mask_kind = if self.scratch.content == Content::Color {
+        let mask_kind = if self.scratch.content == RasterContent::Color {
             GlyphMaskKind::ColorBitmap
         } else {
             GlyphMaskKind::MonochromeText
         };
         let mut kind = if mask_kind == GlyphMaskKind::ColorBitmap {
             PageKind::Color
-        } else if variant.distance && matches!(self.scratch.source, Source::Outline) {
+        } else if variant.distance && bitmap.outline {
             PageKind::Distance
         } else {
             PageKind::Coverage
@@ -649,9 +645,6 @@ impl GlyphAtlas {
             self.distance_field.encode(&mut self.scratch);
         } else {
             fit_image(&mut self.scratch, usable);
-        }
-        if kind == PageKind::Color {
-            premultiply_color_image(&mut self.scratch);
         }
         self.store_image(device, extent, kind, mask_kind, bounds)
             .map(|tile| {
@@ -807,7 +800,7 @@ fn extent_for_bytes(bytes: u64, kind: PageKind, device: &wgpu::Device) -> u32 {
 mod tests {
     use super::*;
     use fret_render::{DrawList, GlyphKey};
-    use swash::{FontRef, scale::Source};
+    use skrifa::{FontRef, MetadataProvider};
 
     #[test]
     fn reextracted_draw_retains_ink_within_each_atlas_working_set() {
@@ -848,12 +841,12 @@ mod tests {
     #[test]
     fn stroked_glyph_uses_a_wider_monochrome_mask_with_a_hollow_center() {
         let font = FontRef::from_index(font_test_data::AHEM, 0).unwrap();
-        let glyph = font.charmap().map('A');
+        let glyph = font.charmap().map('A').unwrap().to_u32() as u16;
         let mut context = GlyphRasterizer::default();
         let mut render = |stroke_q4| {
-            let mut image = Image::new();
+            let mut image = RasterImage::new();
             let source = FontSource {
-                data: font.data,
+                data: font_test_data::AHEM,
                 index: 0,
                 normalized_coords: &[],
                 embolden: false,
@@ -872,17 +865,17 @@ mod tests {
             let mut scaler = context
                 .scale(FontScope::new(0, 0), source, variant, MAX_MASK_EXTENT)
                 .unwrap();
-            scaler.render_into(&mut image).unwrap();
-            image
+            let bitmap = scaler.render_into(&mut image).unwrap();
+            (image, bitmap)
         };
-        let fill = render(0);
-        let stroke = render(6 * 16);
-        let center = |image: &Image| {
+        let (fill, _) = render(0);
+        let (stroke, bitmap) = render(6 * 16);
+        let center = |image: &RasterImage| {
             let width = image.placement.width as usize;
             image.data[image.placement.height as usize / 2 * width + width / 2]
         };
-        assert!(matches!(stroke.content, Content::Mask));
-        assert!(matches!(stroke.source, Source::Outline));
+        assert!(matches!(stroke.content, RasterContent::Mask));
+        assert!(bitmap.outline);
         assert!((6..=7).contains(&(stroke.placement.width - fill.placement.width)));
         assert!((3..=4).contains(&(fill.placement.left - stroke.placement.left)));
         assert_eq!(center(&fill), 255);

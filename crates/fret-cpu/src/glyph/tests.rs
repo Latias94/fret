@@ -5,7 +5,7 @@ use fret_render::{
     Color, ColorTransfer, GlyphKey, IconPath, IconStyle, font_resolver,
     glyph::{GammaParams, GlyphCoverage},
 };
-use swash::FontRef;
+use skrifa::{FontRef, MetadataProvider};
 
 use super::*;
 
@@ -27,7 +27,7 @@ fn positioned(font: &[u8], ch: char, size: u16, [x, y]: [f32; 2]) -> PositionedG
     PositionedGlyph {
         key: GlyphKey {
             font_id: FONT_ID,
-            glyph_id: face.charmap().map(ch),
+            glyph_id: face.charmap().map(ch).unwrap_or_default().to_u32() as u16,
             size_px_q4: size * 16,
         },
         x,

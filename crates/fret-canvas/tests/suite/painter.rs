@@ -2,7 +2,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use fret_canvas::{CanvasCmd, Painter2D, Stroke, flatten_arc, flatten_cubic};
 use fret_render::{ClipShape, Color, DrawCmd, DrawList, Homography2d, MaterialId, Rect};
-use swash::zeno::{Mask, Transform};
+use zeno::{Mask, Transform};
 
 #[test]
 fn flattening_adapts_to_tolerance_and_preserves_endpoints() {

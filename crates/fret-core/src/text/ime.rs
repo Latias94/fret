@@ -1,13 +1,14 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use fret_render::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     Composition, RevisionRange, TextEditState, TextLayoutCache,
+    buffer::EditBuffer,
     edit::{
-        LINE_BREAKS, grapheme_ceil, grapheme_floor, is_grapheme_boundary, replacement,
-        replacement_caret, single_line_text,
+        LINE_BREAKS, grapheme_ceil, grapheme_floor, is_grapheme_boundary, replacement_caret,
+        single_line_text,
     },
     history::{EditKind, EditSelection},
 };
@@ -246,7 +247,7 @@ impl TextEditState {
                 selection: self.selection_state(),
             }
         });
-        let draft = replacement(self.draft(), span, text);
+        let draft = EditBuffer::replacement(self.draft(), span, text);
         let content = draft.as_deref().unwrap_or(self.draft());
         let selection = selected.map_or_else(
             || replacement_caret(content, marked.start, text),
@@ -260,7 +261,7 @@ impl TextEditState {
                 selection
             },
         );
-        self.apply_document(draft, selection);
+        self.apply_document(draft.map(Arc::new), selection);
         composition.owned = self.stamp_ime_range(marked);
         self.document.composition = Some(composition);
         self.ime_commit = ImeCommitState::Idle;
@@ -273,8 +274,8 @@ impl TextEditState {
         let Some(mark) = self.document.composition.take() else {
             return false;
         };
-        let draft = replacement(self.draft(), range, &mark.replaced);
-        self.apply_document(draft, mark.selection);
+        let draft = EditBuffer::replacement(self.draft(), range, &mark.replaced);
+        self.apply_document(draft.map(Arc::new), mark.selection);
         self.document.history.stop_coalescing();
         true
     }
@@ -283,7 +284,7 @@ impl TextEditState {
         let range = self.marked_range()?;
         let mark = self.document.composition.take()?;
         let text = text.unwrap_or(&self.document.draft[range.clone()]);
-        let draft = replacement(&self.document.draft, range.clone(), text);
+        let draft = EditBuffer::replacement(&self.document.draft, range.clone(), text);
         let after = replacement_caret(
             draft.as_deref().unwrap_or(&self.document.draft),
             range.start,
@@ -296,7 +297,7 @@ impl TextEditState {
             [mark.selection, after],
             EditKind::Isolated,
         );
-        self.apply_document(draft, after);
+        self.apply_document(draft.map(Arc::new), after);
         Some(changed)
     }
 }
@@ -324,7 +325,8 @@ impl UiTree {
         }) else {
             return false;
         };
-        let sanitized = single_line_text(edit, text);
+        let normalized = single_line_text(edit, text);
+        let sanitized = normalized.as_deref().unwrap_or(text);
         let selected = if let Some(range) = selected {
             let Some(range) = byte_range(text, range) else {
                 return false;
@@ -360,7 +362,7 @@ impl UiTree {
         } else {
             edit.selection()
         };
-        let text = edit.limit_replacement(&span, &sanitized);
+        let text = edit.limit_replacement(&span, sanitized);
         if text.is_empty() {
             self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
             return true;
@@ -375,7 +377,7 @@ impl UiTree {
         let secret = self.secret_text(id);
         if let Some(edit) = self.text_edit_mut(id) {
             edit.reset_reveal();
-            edit.document.history.stop_coalescing();
+            edit.document.history.finish_groups();
             if secret {
                 edit.document.history.clear();
             }

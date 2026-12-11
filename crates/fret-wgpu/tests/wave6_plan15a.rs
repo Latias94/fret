@@ -1,5 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use skrifa::MetadataProvider;
 use std::{
     num::NonZeroU32,
     sync::mpsc,
@@ -779,10 +780,12 @@ fn transformed_glyph_reuses_a_distance_field_and_obeys_reverse_z() {
     let mut list = DrawList::new();
     let font_data = ttf_noto_sans::REGULAR;
     let fonts = font_resolver(|_| Some(font(font_data)));
-    let id = swash::FontRef::from_index(font_data, 0)
+    let id = skrifa::FontRef::from_index(font_data, 0)
         .unwrap()
         .charmap()
-        .map('A');
+        .map('A')
+        .unwrap_or_default()
+        .to_u32() as u16;
     for (step, scale) in [1.0, 1.25, 1.75].into_iter().enumerate() {
         list.clear();
         list.push_transform(
@@ -868,17 +871,24 @@ fn rare_cjk_scroll_defers_new_rasters_without_evicting_host_glyphs() {
     quota.max_glyph_evictions_per_frame = 1;
     let mut restricted = gpu.renderer.create_sandbox_pass_state(quota);
     let mut host_list = DrawList::new();
-    let cjk = swash::FontRef::from_index(CJK, 0).unwrap().charmap();
-    let emoji = swash::FontRef::from_index(EMOJI, 0)
+    let cjk = skrifa::FontRef::from_index(CJK, 0).unwrap().charmap();
+    let emoji = skrifa::FontRef::from_index(EMOJI, 0)
         .unwrap()
         .charmap()
-        .map('😀');
+        .map('😀')
+        .unwrap_or_default()
+        .to_u32() as u16;
     let fonts = font_resolver(|id| match id {
         0 => Some(font(CJK)),
         1 => Some(font(EMOJI)),
         _ => None,
     });
-    let common = glyph(0, cjk.map('中'), 23, [8.0, 30.0]);
+    let common = glyph(
+        0,
+        cjk.map('中').unwrap_or_default().to_u32() as u16,
+        23,
+        [8.0, 30.0],
+    );
     let host_scope = FontScope::new(next_font_namespace(), 0);
     host_list.set_font_scope(host_scope);
     assert_eq!(
@@ -922,7 +932,7 @@ fn rare_cjk_scroll_defers_new_rasters_without_evicting_host_glyphs() {
                 let ch = char::from_u32(0x5120 + (frame * 8 + 10 - index) as u32).unwrap();
                 glyph(
                     0,
-                    cjk.map(ch),
+                    cjk.map(ch).unwrap_or_default().to_u32() as u16,
                     70,
                     [(index % 4 * 88 + 6) as f32, (index / 4 * 88 + 74) as f32],
                 )
@@ -1006,12 +1016,14 @@ fn static_text_finishes_after_a_clipped_cold_bitmap_uses_the_first_raster() {
         .set_max_new_glyphs_per_frame(NonZeroU32::new(1).unwrap());
     let mut state = gpu.renderer.create_pass_state();
     let mut list = DrawList::new();
-    let emoji = swash::FontRef::from_index(EMOJI, 0)
+    let emoji = skrifa::FontRef::from_index(EMOJI, 0)
         .unwrap()
         .charmap()
-        .map('😀');
+        .map('😀')
+        .unwrap_or_default()
+        .to_u32() as u16;
     let ahem = font_test_data::AHEM;
-    let chars = swash::FontRef::from_index(ahem, 0).unwrap().charmap();
+    let chars = skrifa::FontRef::from_index(ahem, 0).unwrap().charmap();
     let fonts = font_resolver(|id| match id {
         0 => Some(font(EMOJI)),
         1 => Some(font(ahem)),
@@ -1021,8 +1033,18 @@ fn static_text_finishes_after_a_clipped_cold_bitmap_uses_the_first_raster() {
     list.push_glyph_run(&[cold_bitmap], Color::WHITE);
     list.push_glyph_run(
         &[
-            glyph(1, chars.map('A'), 24, [8.0, 48.0]),
-            glyph(1, chars.map('B'), 24, [48.0, 48.0]),
+            glyph(
+                1,
+                chars.map('A').unwrap_or_default().to_u32() as u16,
+                24,
+                [8.0, 48.0],
+            ),
+            glyph(
+                1,
+                chars.map('B').unwrap_or_default().to_u32() as u16,
+                24,
+                [48.0, 48.0],
+            ),
         ],
         Color::WHITE,
     );
@@ -1081,10 +1103,12 @@ fn rotation_keeps_color_glyphs_at_their_projected_raster_density() {
     let mut gpu = Gpu::new();
     let mut state = gpu.renderer.create_pass_state();
     let output = color_target(&gpu, SIZE, SDR);
-    let emoji = swash::FontRef::from_index(EMOJI, 0)
+    let emoji = skrifa::FontRef::from_index(EMOJI, 0)
         .unwrap()
         .charmap()
-        .map('😀');
+        .map('😀')
+        .unwrap_or_default()
+        .to_u32() as u16;
     // The COLR v0 base glyph has eight palette layers.
     for (face, glyph_id) in [(font_test_data::COLRV0V1, 168), (EMOJI, emoji)] {
         let glyph = glyph(0, glyph_id, 128, [4.0, 86.0]);
@@ -1211,10 +1235,12 @@ fn batched_per_glyph_modulation_renders_distinct_colors_in_one_draw_cmd() {
     let mut list = DrawList::new();
     let font_data = font_test_data::AHEM;
     let fonts = font_resolver(|_| Some(font(font_data)));
-    let id = swash::FontRef::from_index(font_data, 0)
+    let id = skrifa::FontRef::from_index(font_data, 0)
         .unwrap()
         .charmap()
-        .map('A');
+        .map('A')
+        .unwrap_or_default()
+        .to_u32() as u16;
     let glyphs = [
         glyph(0, id, 24, [8.0, 48.0]),
         glyph(0, id, 24, [48.0, 48.0]),
@@ -1282,10 +1308,12 @@ fn transparent_text_never_resolves_its_font_when_other_text_is_modulated() {
     let mut state = gpu.renderer.create_pass_state();
     let mut list = DrawList::new();
     let data = font_test_data::AHEM;
-    let id = swash::FontRef::from_index(data, 0)
+    let id = skrifa::FontRef::from_index(data, 0)
         .unwrap()
         .charmap()
-        .map('A');
+        .map('A')
+        .unwrap_or_default()
+        .to_u32() as u16;
     let missing_lookups = std::cell::Cell::new(0);
     let fonts = font_resolver(|id| {
         if id == 0 {

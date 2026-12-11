@@ -5,7 +5,7 @@ use fret_render::{
     Rect, UiSurface, font_resolver, next_font_namespace,
 };
 use fret_wgpu::{RenderError, UiPassState, WgpuUiRenderer, atlas::GlyphAtlasBudget};
-use swash::FontRef;
+use skrifa::{FontRef, MetadataProvider};
 
 use super::{
     IDENTITY, SIDE, TARGET, assert_no_upload, at, headless_gpu, positioned_glyph, projection,
@@ -364,7 +364,7 @@ fn world_glyph_rgss_averages_the_footprint_inside_the_padded_atlas_tile() {
 fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {
     let cjk_map = FontRef::from_index(CJK, 0).unwrap().charmap();
     let cjk: Vec<_> = (0x4e00..0x4e00 + (SURFACE_COUNT * CJK_PER_SURFACE) as u32)
-        .map(|codepoint| cjk_map.map(codepoint))
+        .map(|codepoint| cjk_map.map(codepoint).unwrap_or_default().to_u32() as u16)
         .collect();
     assert!(cjk.len() > 1_500);
     assert!(
@@ -372,7 +372,12 @@ fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {
         "CJK fixture is missing glyphs"
     );
     assert_eq!(cjk.iter().copied().collect::<HashSet<_>>().len(), cjk.len());
-    let emoji = FontRef::from_index(EMOJI, 0).unwrap().charmap().map('😀');
+    let emoji = FontRef::from_index(EMOJI, 0)
+        .unwrap()
+        .charmap()
+        .map('😀')
+        .unwrap_or_default()
+        .to_u32() as u16;
     assert_ne!(emoji, 0);
 
     let scope = FontScope::new(next_font_namespace(), 0);

@@ -3,10 +3,11 @@
 //! Consider every lookup, including alternate feature variations. If a sequence lookup can
 //! reach this repertoire, use Parley. Fonts with missing or unfamiliar table data also fall back.
 
+use skrifa::{FontRef, Tag};
 use smallvec::SmallVec;
 
-pub(super) fn independent(font: swash::FontRef<'_>, ids: &mut SmallVec<[u16; 32]>) -> Option<()> {
-    let table = |tag| font.table(u32::from_be_bytes(tag));
+pub(super) fn independent(font: FontRef<'_>, ids: &mut SmallVec<[u16; 32]>) -> Option<()> {
+    let table = |tag: [u8; 4]| font.table_data(Tag::new(&tag)).map(|data| data.as_bytes());
     if [*b"mort", *b"morx", *b"kerx", *b"DMAP"]
         .into_iter()
         .any(|tag| table(tag).is_some())

@@ -34,6 +34,7 @@ mod sprite_sampling;
 mod vector_icon;
 
 use fret_render::{FontSource, font_resolver};
+use skrifa::MetadataProvider;
 use std::sync::Arc;
 
 use bytemuck::Pod;
@@ -345,12 +346,15 @@ fn cpu_matches_hardware_srgb_on_decorated_cards_and_text() {
     );
     list.push(DrawCmd::PopClip);
     let font = ttf_noto_sans::REGULAR;
-    let face = swash::FontRef::from_index(font, 0).unwrap();
+    let face = skrifa::FontRef::from_index(font, 0).unwrap();
     let chars = face.charmap();
     let glyphs = std::array::from_fn::<_, 4, _>(|i| PositionedGlyph {
         key: GlyphKey {
             font_id: 1,
-            glyph_id: chars.map(['F', 'r', 'e', 't'][i]),
+            glyph_id: chars
+                .map(['F', 'r', 'e', 't'][i])
+                .unwrap_or_default()
+                .to_u32() as u16,
             size_px_q4: 19 * 16,
         },
         x: [23.25, 35.25, 43.5, 55.0][i],
@@ -656,11 +660,11 @@ fn regular_font(data: &[u8]) -> FontSource<'_> {
 }
 
 fn positioned_glyph(data: &[u8], character: char, size: u16, x: f32, y: f32) -> PositionedGlyph {
-    let face = swash::FontRef::from_index(data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(data, 0).unwrap();
     PositionedGlyph {
         key: GlyphKey {
             font_id: 0,
-            glyph_id: face.charmap().map(character),
+            glyph_id: face.charmap().map(character).unwrap_or_default().to_u32() as u16,
             size_px_q4: size * 16,
         },
         x,
@@ -3354,12 +3358,12 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         1.0,
     );
     list.push(DrawCmd::PopClip);
-    let ahem = swash::FontRef::from_index(font_test_data::AHEM, 0).unwrap();
+    let ahem = skrifa::FontRef::from_index(font_test_data::AHEM, 0).unwrap();
     list.push_glyph_run(
         &[PositionedGlyph {
             key: GlyphKey {
                 font_id: 0,
-                glyph_id: ahem.charmap().map('A'),
+                glyph_id: ahem.charmap().map('A').unwrap_or_default().to_u32() as u16,
                 size_px_q4: 256,
             },
             x: 8.0,
@@ -3379,12 +3383,12 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         }],
         Color::WHITE,
     );
-    let noto = swash::FontRef::from_index(ttf_noto_sans::REGULAR, 0).unwrap();
+    let noto = skrifa::FontRef::from_index(ttf_noto_sans::REGULAR, 0).unwrap();
     list.push_glyph_run(
         &[PositionedGlyph {
             key: GlyphKey {
                 font_id: 2,
-                glyph_id: noto.charmap().map('O'),
+                glyph_id: noto.charmap().map('O').unwrap_or_default().to_u32() as u16,
                 size_px_q4: 384,
             },
             x: 68.0,

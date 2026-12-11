@@ -60,6 +60,63 @@ fn glyphs(tree: &UiTree, id: NodeId, cache: &mut TextLayoutCache) -> Vec<Positio
 }
 
 #[test]
+fn rich_span_paint_walks_rtl_clusters_in_reverse_source_order() {
+    use std::sync::Arc;
+
+    use fret_core::text::{RichText, TextSpan};
+    use fret_render::{Color, DrawCmd, GlyphRunSource};
+
+    let text = "בדה";
+    let first = Color::from_srgb8(220, 40, 20, 255);
+    let last = Color::from_srgb8(20, 60, 230, 255);
+    let mut tree = UiTree::new();
+    let id = tree.spawn(
+        NodeKind::RichText(Arc::new(RichText {
+            text: text.into(),
+            spans: vec![
+                TextSpan {
+                    range: bytes(text, "ב"),
+                    color: Some(first),
+                    ..Default::default()
+                },
+                TextSpan {
+                    range: bytes(text, "ה"),
+                    color: Some(last),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })),
+        NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+    );
+    let mut cache = layout(&mut tree);
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        id,
+        &mut cache,
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
+    let colors: Vec<_> = list
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::Text { start, count },
+                color,
+                ..
+            } => Some((*start, *count, *color)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, [(0, 1, last), (1, 1, Color::WHITE), (2, 1, first)]);
+    assert_eq!(list.glyphs().len(), 3);
+    assert!(list.glyphs().iter().all(|glyph| glyph.key.glyph_id != 0));
+}
+
+#[test]
 fn automatic_literals_have_the_visual_order_of_authored_isolates_and_source_semantics() {
     let source = "בד 🦀 /x/y -12.5 דב\nדב +7";
     let reference = "בד 🦀 \u{2066}/x/y\u{2069} \u{2066}-12.5\u{2069} דב\nדב \u{2066}+7\u{2069}";

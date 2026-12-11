@@ -1,4 +1,4 @@
-use swash::zeno::{Angle, ArcSize, ArcSweep, Command, PathBuilder, Point};
+use zeno::{Angle, ArcSize, ArcSweep, Command, PathBuilder, Point};
 
 pub(super) fn parse(data: &str, path: &mut Vec<Command>) -> Option<()> {
     path.clear();
@@ -254,7 +254,7 @@ impl Input<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swash::zeno::{Command::*, Point};
+    use zeno::{Command::*, Point};
 
     fn parse_path(data: &str) -> Vec<Command> {
         let mut path = Vec::new();
