@@ -25,7 +25,7 @@ use std::{
 };
 
 use dockspace::{DragSource, DropZone, SolvedOverlay, TabKey};
-use fret_base::{CONTROL_TAGS, UiSurfaceRuntime};
+use fret_base::{CONTROL_TAGS, RowKey, UiSurfaceRuntime};
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::layout::Length;
 use fret_core::layout::ViewportMetrics;
@@ -237,24 +237,23 @@ impl Workspace {
         else {
             return Ok(());
         };
-        let key = payload.as_ref().and_then(UiValue::as_str);
         match ui.store.action_interner().resolve(action) {
             Some("editor.outliner_commit") => {
                 if let Some(fields) = payload.as_ref().and_then(UiValue::as_object)
-                    && let Some(key) = fields.get("key").and_then(UiValue::as_str)
+                    && let Some(key) = fields.get("key").and_then(RowKey::from_value)
                     && let Some(label) =
                         fields.get("label").and_then(UiValue::as_str).map(str::trim)
-                    && let Ok(index) = key.parse::<usize>()
+                    && let Some(index) = lists::object_index(&key)
                     && let Some(object) = self.document.targets.objects.get_mut(index)
-                    && self.hierarchy.rename(ui, key, label)?
+                    && self.hierarchy.rename(ui, &key, label)?
                 {
                     object.name = label.to_owned();
                     self.refresh_inspector(ui)?;
                 }
             }
             Some("editor.rename") => {
-                if let Some(key) = key {
-                    self.hierarchy.start_rename(ui, key);
+                if let Some(key) = payload.as_ref().and_then(RowKey::from_value) {
+                    self.hierarchy.start_rename(ui, &key);
                 }
             }
             Some("editor.delete") => self.delete(
@@ -265,7 +264,7 @@ impl Workspace {
                     .unwrap_or_default(),
             )?,
             Some("editor.outliner_eye") => {
-                if let Some(index) = key.and_then(|key| key.parse().ok())
+                if let Some(index) = payload.as_ref().and_then(UiValue::as_u64).and_then(|id| usize::try_from(id).ok())
                     && self.document.toggle_visibility(index)?
                 {
                     self.refresh_inspector(ui)?;
@@ -273,12 +272,12 @@ impl Workspace {
                 }
             }
             Some("editor.outliner_lock") => {
-                if let Some(key) = key {
-                    self.hierarchy.toggle_lock(key);
+                if let Some(key) = payload.as_ref().and_then(RowKey::from_value) {
+                    self.hierarchy.toggle_lock(&key);
                 }
             }
             Some("editor.outliner_layer") => {
-                if let Some(key) = key {
+                if let Some(key) = payload.as_ref().and_then(RowKey::from_value) {
                     let layer = self.hierarchy.next_layer(key);
                     set_label(
                         &mut ui.store,
@@ -317,8 +316,8 @@ impl Workspace {
             Some("editor.asset_zoom_in") => self.assets.zoom_by(1)?,
             Some("editor.asset_zoom_out") => self.assets.zoom_by(-1)?,
             Some("editor.select_asset") => {
-                if let Some(key) = key {
-                    set_label(&mut ui.store, "editor.active_asset", key);
+                if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                    set_value(&mut ui.store, "editor.active_asset", key.into());
                 }
             }
             Some("editor.select_assets") => {
@@ -333,7 +332,7 @@ impl Workspace {
                         .controls
                         .control(source)
                         .and_then(|id| ui.controls.collection(id))
-                        .and_then(fret_base::Collection::highlighted_key)
+                        .and_then(fret_base::Collection::highlighted_row_key)
                     {
                         self.assets.select(key, ui.tree.input_modifiers());
                     } else {
@@ -457,7 +456,7 @@ impl Workspace {
     fn delete(&mut self, ui: &mut HostedSurface, keys: &[UiValue]) -> Result<()> {
         self.set_selection(ui, Vec::new())?;
         for key in self.hierarchy.delete(ui, keys)? {
-            if let Ok(index) = key.parse::<usize>()
+            if let Some(index) = lists::object_index(&key)
                 && let Some(object) = self.document.targets.objects.get_mut(index)
             {
                 object.alive = false;
@@ -619,11 +618,16 @@ type EditorBundle<T> = (
 
 impl Editor {
     fn new(text: &mut TextLayoutCache) -> Result<EditorBundle<Self>> {
-        let (blueprint, outliner, inspector_skin) = load_editor_sources()?;
+        let EditorSources {
+            workbench: blueprint,
+            outliner,
+            inspector,
+            preview,
+        } = load_editor_sources()?;
         let document = Document::default();
         let selected = vec![TargetId(0)];
         let mut store = DataStore::new();
-        Studio::seed(&mut store);
+        let command_icons = Studio::seed(&mut store, &blueprint)?;
         palette::seed(&mut store);
         AssetBrowser::seed(&mut store);
         set_label(&mut store, "editor.selection_label", "1 selected");
@@ -652,11 +656,11 @@ impl Editor {
         let inspector = WorkbenchInspector::new(
             &mut primary,
             fields,
-            inspector_skin.clone(),
+            inspector,
             &document,
             &selected,
         )?;
-        let studio = Studio::new(&mut primary, &document)?;
+        let studio = Studio::new(&mut primary, &document, command_icons)?;
         palette::register(&mut primary);
         let diagnostics = Diagnostics::new(find(&primary, "devtools_mount")?)?;
         let canvas = CanvasEditors::new(
@@ -693,16 +697,11 @@ impl Editor {
         set_label(&mut store, "editor.window_action", "Float Pane");
         let (mut console_ui, console_mount) =
             mount_surface(blueprint.clone(), "EditorConsole", store, text)?;
-        let console = Console::new(
-            &console_ui,
-            &console_mount,
-            find(&console_ui, "console_list")?,
-            "ConsolePoolRow",
-        )?;
+        let console = Console::new(&console_ui, &console_mount, find(&console_ui, "console_list")?)?;
         console_ui.layout(screen(SIZE), text);
         let (preview, mut preview_ui) = Preview::new(
             blueprint,
-            inspector_skin,
+            preview,
             &workspace.studio.catalog,
             &workspace.document,
             text,
@@ -1162,11 +1161,10 @@ impl HostApp for Editor {
                     .unwrap_or_default();
             }
             PREVIEW => {
-                report(self.preview.route_input(
-                    ui,
-                    &self.workspace.studio.catalog,
-                    response,
-                ));
+                report(
+                    self.preview
+                        .route_input(ui, &self.workspace.studio.catalog, response),
+                );
                 let mut forwarded = Vec::new();
                 for published in ui.take_published_actions() {
                     if matches!(&published.action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
@@ -1438,49 +1436,48 @@ const EDITOR_REGISTRIES: &[(&str, &str)] = &[
     ("studio", "fret-ui-studio"),
     ("icons", "fret-ui-icons"),
 ];
-const CONSOLE_ROW: &str = include_str!("console_row.fret");
-
 fn compile_editor(source: &str) -> Result<UiBlueprint> {
-    package::compile(
-        "workbench.fret",
-        &[
-            (
-                "workbench.fret",
-                "@fret(1)\nexport import \"./editor.fret\"\nexport import \"./console_row.fret\"\n",
-            ),
-            ("editor.fret", source),
-            ("console_row.fret", CONSOLE_ROW),
-        ],
-        STUDIO_REGISTRY,
-    )
+    package::compile("editor.fret", &[("editor.fret", source)], STUDIO_REGISTRY)
 }
 
-fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprint)> {
-    let dir = std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
-        || package::repository().join("examples"),
-        PathBuf::from,
-    );
+struct EditorSources {
+    workbench: UiBlueprint,
+    outliner: Arc<CompiledModule>,
+    inspector: UiBlueprint,
+    preview: UiBlueprint,
+}
+
+fn load_editor_sources() -> Result<EditorSources> {
+    let dir = std::env::var_os("FRET_EXAMPLES_DIR")
+        .map_or_else(|| package::repository().join("examples"), PathBuf::from);
     let path = dir.join("editor.fret");
     let source = std::fs::read_to_string(&path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    Ok((
-        compile_editor(&source)?,
-        package::compile(
+    Ok(EditorSources {
+        workbench: compile_editor(&source)?,
+        outliner: package::compile(
             "outliner.fret",
             &[("outliner.fret", include_str!("outliner.fret"))],
             EDITOR_REGISTRIES,
         )?
         .compile(CONTROL_TAGS)?,
-        package::compile(
+        inspector: package::compile(
             "workbench_inspector.fret",
             &[
-                ("workbench_inspector.fret", include_str!("workbench_inspector.fret")),
+                (
+                    "workbench_inspector.fret",
+                    include_str!("workbench_inspector.fret"),
+                ),
                 ("inspector_color.fret", include_str!("inspector_color.fret")),
-                ("preview_inspector.fret", include_str!("preview_inspector.fret")),
             ],
             EDITOR_REGISTRIES,
         )?,
-    ))
+        preview: package::compile(
+            "preview_inspector.fret",
+            &[("preview_inspector.fret", include_str!("preview_inspector.fret"))],
+            EDITOR_REGISTRIES,
+        )?,
+    })
 }
 
 fn editor_fonts(interactive: bool) -> TextLayoutCache {
@@ -1555,10 +1552,15 @@ fn set_label(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
     }
 }
 
-fn local_color(store: &DataStore, mount: &MountedBlueprint, name: &str) -> Result<Color> {
-    match mount.get_local(store, mount.root_instance(), name) {
-        Some(UiValue::Color(color)) => Ok(*color),
-        _ => Err(format!("editor blueprint is missing color `{name}`").into()),
+fn output_color(mount: &MountedBlueprint, name: &str) -> Result<Color> {
+    let [red, green, blue, alpha] = mount
+        .output(name)
+        .and_then(UiValue::as_vec4)
+        .ok_or_else(|| format!("editor blueprint is missing color `{name}`"))?;
+    if alpha == 0.0 {
+        Ok(Color::TRANSPARENT)
+    } else {
+        Ok(Color::from_linear(red / alpha, green / alpha, blue / alpha, alpha))
     }
 }
 

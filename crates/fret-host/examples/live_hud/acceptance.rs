@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use fret_core::input::{Modifiers, PointerPhase};
 use fret_core::observe::SnapshotMode;
 use fret_core::{
-    ActiveInputDevice, ChangeSource, NavDirection, NodeId, PointerButton, PointerId,
-    PseudoState, UiAction,
+    ActiveInputDevice, ChangeSource, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
+    UiAction,
 };
 use fret_data::{
     UiValue,
@@ -226,7 +226,11 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     let updated = output.pixels(&live.gpu)?;
     let title = live.hud.node("title").ok_or("no title after reload")?;
     if updated == before
-        || !live.hud.tree.text_content(title).is_some_and(|text| text.as_str() == "Field operations LIVE")
+        || !live
+            .hud
+            .tree
+            .text_content(title)
+            .is_some_and(|text| text.as_str() == "Field operations LIVE")
     {
         return Err("valid blueprint reload did not update the retained title and frame".into());
     }
@@ -247,7 +251,11 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         edited_shader.as_bytes(),
         Some(edited_glow),
     )?;
-    if !live.hud.tree.text_content(title).is_some_and(|text| text.as_str() == "Field operations")
+    if !live
+        .hud
+        .tree
+        .text_content(title)
+        .is_some_and(|text| text.as_str() == "Field operations")
     {
         return Err("fixed shader did not commit the pending blueprint in place".into());
     }

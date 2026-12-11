@@ -93,27 +93,26 @@ fn check_max_depth() -> Result<()> {
             "}\n".repeat(depth),
         )
     };
-    let admitted = |depth| {
-        let blueprint = parse_blueprint(&source(depth))?;
-        blueprint.compile(CONTROL_TAGS)?;
-        Ok::<_, BlueprintError>(blueprint)
+    let mut text = editor_fonts(false);
+    let mut admitted = |depth| {
+        mount_surface(parse_blueprint(&source(depth))?, "Main", DataStore::new(), &mut text)
     };
     let (mut low, mut high) = (1, 128);
     while high - low > 1 {
         let depth = low + (high - low) / 2;
-        if admitted(depth).is_ok() {
-            low = depth;
-        } else {
-            high = depth;
+        match admitted(depth) {
+            Ok(_) => low = depth,
+            Err(error) if depth_rejected(error.as_ref()) => high = depth,
+            Err(error) => return Err(error),
         }
     }
     let depth = low;
-    let blueprint = admitted(depth)?;
-    let error = admitted(high).unwrap_err().to_string();
-    assert!(error.contains("depth") || error.contains("W603"), "{error}");
-    let mut text = editor_fonts(false);
+    let Err(error) = admitted(high) else {
+        panic!("depth {high} unexpectedly passed mount admission");
+    };
+    assert!(depth_rejected(error.as_ref()), "{error}");
     eprintln!("2 MiB stack: mounting {depth} nested boxes");
-    let (mut ui, mut mount) = mount_surface(blueprint, "Main", DataStore::new(), &mut text)?;
+    let (mut ui, mut mount) = admitted(depth)?;
     let leaf = find(&ui, "deep")?;
     let reloaded = source(depth).replace("\"old\"", "\"new\"");
     eprintln!("2 MiB stack: reloading max-depth blueprint");
@@ -129,13 +128,15 @@ fn check_max_depth() -> Result<()> {
         .replace("\"new\"", "\"rejected\"")
         .replace("component Main(", "component Other(");
     eprintln!("2 MiB stack: rolling back max-depth blueprint");
-    let error = ui.controls.reload(
-        &mut ui.tree,
-        &mut ui.store,
-        &mut mount,
-        parse_blueprint(&rejected)?,
-    )
-    .unwrap_err();
+    let error = ui
+        .controls
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut mount,
+            parse_blueprint(&rejected)?,
+        )
+        .unwrap_err();
     assert!(error.to_string().contains("Main"), "{error}");
     assert_eq!(find(&ui, "deep")?, leaf);
     assert_eq!(ui.tree.text_content(leaf).unwrap().as_str(), "new");
@@ -150,3 +151,7 @@ fn check_max_depth() -> Result<()> {
     Ok(())
 }
 
+fn depth_rejected(error: &dyn std::error::Error) -> bool {
+    let message = error.to_string();
+    message.contains("depth") || message.contains("W603")
+}

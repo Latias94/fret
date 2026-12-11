@@ -112,8 +112,14 @@ component ToolButton(
 ) {
     event activate()
 
-    button(w: .fit, ...root, skin: ButtonSkin(selected: selected), a11y_label: label, disabled: disabled, focus_mode: .all)
-        as export part trigger: Skin<Paint, Typography> {
+    button(
+        w: .fit,
+        ...root,
+        skin: ButtonSkin(selected: selected),
+        a11y_label: label,
+        disabled: disabled,
+        focus_mode: .all,
+    ) as export part trigger: Skin<Paint, Typography> {
         on click => emit self::activate()
         text(label, selectable: false, hit: .none)
     }
@@ -239,7 +245,10 @@ export component HostDevTools() {
         batch_color: $tools.accent,
         cpu_color: $tools.content,
         gpu_color: $tools.padding,
-    ) @theme(apply: $env.prefers_high_contrast ? tools_high_contrast : tools_light_mode == true ? tools_light : null) {
+    )
+        @theme(
+            apply: $env.prefers_high_contrast ? tools_high_contrast : tools_light_mode == true ? tools_light : null,
+        ) {
         col(w: .fill, h: .fill, pad: 10dp, gap: 6dp) {
             row(w: .fill, gap: 4dp, align_y: .center) {
                 text("DevTools", w: 1fr, color: $tools.accent, selectable: false)
@@ -439,7 +448,10 @@ export component HostDevTools() {
             }
             col(skin: PaneSkin) as part events {
                 row(w: .fill, gap: 4dp) {
-                    ToolButton(key: "pause_events", label: (events?.paused ?? false) ? "Resume" : "Pause") {
+                    ToolButton(
+                        key: "pause_events",
+                        label: (events?.paused ?? false) ? "Resume" : "Pause",
+                    ) {
                         on activate => emit pause_events()
                     }
                     ToolButton(label: "All") {

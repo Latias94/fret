@@ -79,8 +79,13 @@ impl Hud {
         let _ = store.set(shader, UiValue::I64(i64::from(material.0)));
         set(&mut store, "hud.status", UiValue::Str("Ready".into()));
         let mut controls = BaseRuntime::default();
-        let mounted =
-            controls.mount(&mut tree, &mut store, blueprint, "PlayerHud", Default::default())?;
+        let mounted = controls.mount(
+            &mut tree,
+            &mut store,
+            blueprint,
+            "PlayerHud",
+            Default::default(),
+        )?;
         let mut hud = Self {
             tree,
             store,
@@ -353,6 +358,7 @@ impl Hud {
         self.batches_changed = false;
         let root = self.mounted.root();
         if let Some(layout_start) = layout_start {
+            devtools_skin::sync_appearance(&self.tree, &mut self.store, root);
             if let Some(tap) = self.tools.perf_tap() {
                 let frame = tap
                     .frames()
@@ -412,8 +418,10 @@ impl Hud {
     }
 
     pub fn mounted_value(&self, name: &str) -> Option<&UiValue> {
-        self.store
-            .get(self.mounted.local_path(self.mounted.root_instance(), name)?)
+        self.store.get(
+            self.mounted
+                .local_path(self.mounted.root_instance(), name)?,
+        )
     }
 
     fn layout(&mut self, surface: UiSurface) {

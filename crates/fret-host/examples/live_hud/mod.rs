@@ -250,6 +250,11 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn authored_hud_routes_gamepad_and_devtools_without_a_window() -> Result<()> {
+        acceptance::input_only(&examples_dir())
+    }
+
     #[derive(Default)]
     struct Sources {
         content: BTreeMap<&'static str, &'static str>,

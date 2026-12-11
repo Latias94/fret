@@ -3,7 +3,7 @@ import { AppTokens, Button } from "@fret_ui/app"
 
 extern readonly status: String? = "showcase.status"
 
-extern readonly current_theme: String? = "showcase.theme"
+export(package) extern readonly current_theme: String? = "showcase.theme"
 
 action change_view(view: String) = "showcase.view"
 
@@ -23,7 +23,12 @@ export component ShowcaseBar(view: String) {
         bg: $AppTokens.surface.raised,
         border_bottom: { width: 1dp, color: $AppTokens.border.subtle },
     ) {
-        row(align_y: .center, gap: $AppTokens.space.xs, role: .navigation, a11y_label: "Registry view") {
+        row(
+            align_y: .center,
+            gap: $AppTokens.space.xs,
+            role: .navigation,
+            a11y_label: "Registry view",
+        ) {
             Button(
                 test_id: "nav-app",
                 size: .Sm,
@@ -64,7 +69,12 @@ export component ShowcaseBar(view: String) {
             aria_live: .polite,
         )
         row(align_y: .center, gap: $AppTokens.space.xs, role: .group, a11y_label: "Appearance") {
-            Button(test_id: "dir-toggle", size: .Sm, label: $view.is_rtl ? "RTL" : "LTR", variant: .Ghost) {
+            Button(
+                test_id: "dir-toggle",
+                size: .Sm,
+                label: $view.is_rtl ? "RTL" : "LTR",
+                variant: .Ghost,
+            ) {
                 on activate => emit change_direction()
             }
             Button(

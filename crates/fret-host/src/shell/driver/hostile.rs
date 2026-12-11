@@ -25,7 +25,8 @@ fn mount_modal_retires_its_drag_pan_and_momentum_during_native_popup_routing() {
     let value = store.path("amount");
     assert!(store.set(value, 20.0.into()));
     let mut base = BaseRuntime::default();
-    let blueprint = parse_blueprint(r#"
+    let blueprint = parse_blueprint(
+        r#"
 @fret(1)
 extern amount: Number
 
@@ -58,7 +59,9 @@ export component PaneB() {
         }
     }
 }
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let mount = base
         .mount(
             &mut tree,

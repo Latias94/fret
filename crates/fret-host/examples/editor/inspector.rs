@@ -140,7 +140,9 @@ impl WorkbenchInspector {
     pub fn publish_material(&self, store: &mut DataStore, id: MaterialId) -> Result<()> {
         let path = store.path(COLOR_MATERIAL_PATH);
         if store.get(path).and_then(UiValue::as_i64) != Some(i64::from(id.0)) {
-            let generation = store.material_registry_mut().register(id, self.material.layout().clone())?;
+            let generation = store
+                .material_registry_mut()
+                .register(id, self.material.layout().clone())?;
             store.set_registered_material(path, id, generation)?;
         }
         Ok(())
@@ -176,7 +178,7 @@ impl WorkbenchInspector {
 
     pub fn refresh(&mut self, ui: &mut HostedSurface, document: &Document) -> Result<()> {
         self.import_targets(ui, document)?;
-        self.publish(ui)?;
+        self.publish(ui, document)?;
         self.flush(ui)
     }
 
@@ -320,7 +322,7 @@ impl WorkbenchInspector {
             && control.accepted_value() == &UiValue::Null
             && control.draft_phase() == Some(DraftPhase::Editing)
             && let Some(input) = control.part(NUMBER_INPUT)
-            && matches!(ui.tree.kind(input), Some(NodeKind::Text(text)) if !text.is_empty())
+            && ui.tree.text_content(input).is_some_and(|text| !text.as_str().is_empty())
         {
             ui.tree.node_mut(input)?.set_text("")?;
         }
@@ -419,7 +421,7 @@ impl WorkbenchInspector {
                     false
                 }
             };
-            self.publish(ui)?;
+            self.publish(ui, document)?;
             if applied
                 && let Some((key, path)) = receipt
                 && let (Some(canonical), Some(revision)) = (
@@ -472,20 +474,7 @@ impl WorkbenchInspector {
         self.controller.refresh(&document.targets);
         self.controller
             .sync_command_context(&mut ui.tree, self.parts.root(), &document.targets);
-        let caps = self
-            .controller
-            .view()
-            .sections
-            .iter()
-            .flat_map(|section| &section.fields)
-            .fold(BTreeMap::new(), |mut caps, field| {
-                add_numeric_caps(&mut caps, field, &self.controller, document);
-                caps
-            });
         let instance = self.mount.root_instance();
-        let _ = self
-            .mount
-            .set_local(&mut ui.store, instance, "numeric", UiValue::from(caps));
         let _ = self.mount.set_local(
             &mut ui.store,
             instance,
@@ -515,13 +504,44 @@ impl WorkbenchInspector {
         Ok(())
     }
 
-    fn publish(&mut self, ui: &mut HostedSurface) -> Result<()> {
+    fn publish(&mut self, ui: &mut HostedSurface, document: &Document) -> Result<()> {
         self.parts.publish(
             &mut self.controller,
             &mut ui.tree,
             &mut ui.store,
             &mut self.mount,
         )?;
+        let caps = self
+            .controller
+            .view()
+            .sections
+            .iter()
+            .flat_map(|section| &section.fields)
+            .fold(BTreeMap::new(), |mut caps, field| {
+                add_numeric_caps(&mut caps, field, &self.controller, document);
+                caps
+            });
+        let numeric = ui
+            .store
+            .get(self.parts.rows)
+            .and_then(UiValue::as_list)
+            .unwrap_or_default()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .and_then(|row| row.get("path"))
+                    .and_then(UiValue::as_str)
+                    .and_then(|path| caps.get(path))
+                    .cloned()
+                    .unwrap_or(UiValue::Null)
+            })
+            .collect();
+        let _ = self.mount.set_local(
+            &mut ui.store,
+            self.mount.root_instance(),
+            "numeric",
+            UiValue::List(numeric),
+        );
         if self.color.is_some() && !self.color_is_current(&ui.tree, &ui.store) {
             self.cancel_color(ui)?;
         }
@@ -772,7 +792,7 @@ impl WorkbenchInspector {
             self.refresh(ui, document)?;
         } else {
             if refresh || closed {
-                self.publish(ui)?;
+                self.publish(ui, document)?;
             }
             if settled_text {
                 self.flush(ui)?;
@@ -883,8 +903,7 @@ fn add_numeric_caps(
         caps.insert(
             field.meta.path.clone(),
             UiValue::from(BTreeMap::from([
-                ("min".into(), min.map_or(UiValue::Null, Into::into)),
-                ("max".into(), max.map_or(UiValue::Null, Into::into)),
+                ("path".into(), field.meta.path.as_str().into()),
                 (
                     "soft_min".into(),
                     soft_min.map_or(UiValue::Null, Into::into),

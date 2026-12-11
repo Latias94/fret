@@ -7,13 +7,14 @@ use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, 
 use fret_data::{DataStore, VirtualRowPool, patch::MountedBlueprint};
 use fret_host::session::HostedSurface;
 
-use super::{Result, set_label, set_value};
+use super::{Result, STUDIO_REGISTRY, package, set_label, set_value};
 
 pub(super) const LOG_COUNT: usize = 100_000;
 const ROW_HEIGHT: f64 = 22.0;
 const DETAIL_HEIGHT: f64 = 16.0;
 const ROW_CAPACITY: usize = 512;
 const ROW_FIELDS: [&str; 5] = ["time", "level", "message", "repeats", "detail"];
+const ROW_SOURCE: &str = include_str!("console_row.fret");
 const LEVEL_NAMES: [&str; 4] = ["info", "warning", "error", "success"];
 const COUNT_PATH: &str = "editor.log_count";
 const SEVERITY_COUNTS_PATH: &str = "editor.log_severity_counts";
@@ -36,15 +37,14 @@ impl Console {
         ui: &HostedSurface,
         mount: &MountedBlueprint,
         content: NodeId,
-        template: &str,
     ) -> Result<Self> {
         let Some(panel) = successors(ui.tree.parent(content), |&node| ui.tree.parent(node))
             .find(|&parent| mount.is_host_container(content) && ui.tree.scroll_axes(parent)[1])
         else {
             return Err("LogConsole requires a vertically scrolling host slot".into());
         };
-        let paths = FilterPaths::new(mount, panel)?;
-        let row_height = paths.row_height(&ui.store);
+        let paths = FilterPaths::new(&ui.tree, mount, panel)?;
+        let row_height = ROW_HEIGHT;
         let filter = paths.filter(&ui.store);
         let view = LogView::new(LOG_COUNT, &filter);
         let variable = true;
@@ -54,7 +54,13 @@ impl Console {
             content,
             offset: axis.total_size(),
             axis,
-            pool: VirtualRowPool::new(mount.module().clone(), template, ROW_CAPACITY, ROW_FIELDS),
+            pool: VirtualRowPool::new(
+                package::compile("console_row.fret", &[("console_row.fret", ROW_SOURCE)], STUDIO_REGISTRY)?
+                    .compile(fret_base::CONTROL_TAGS)?,
+                "ConsolePoolRow",
+                ROW_CAPACITY,
+                ROW_FIELDS,
+            ),
             window: 0..0,
             pinned: Vec::new(),
             canvas: None,
@@ -151,7 +157,7 @@ impl Console {
         if self.rows.pinned.is_empty() {
             self.rows.read_native_offset(&ui.tree);
         }
-        let row_height = self.paths.row_height(&ui.store);
+        let row_height = self.rows.projected_row_height(&ui.tree).unwrap_or(self.rows.row_height);
         let filter = self.paths.filter(&ui.store);
         if filter != self.filter {
             self.rebuild(filter, row_height);
@@ -216,6 +222,15 @@ pub(super) struct ConsoleRows {
 }
 
 impl ConsoleRows {
+    fn projected_row_height(&self, tree: &UiTree) -> Option<f64> {
+        let root = *tree.children(self.canvas?).first()?;
+        let time = tree.find_by_key(root, "time")?;
+        match tree.style(time)?.height {
+            Length::Px(height) if height.is_finite() && height > 0.0 => Some(f64::from(height)),
+            _ => None,
+        }
+    }
+
     pub fn limit(&self) -> f64 {
         self.axis.scroll_limit(self.viewport_height)
     }
@@ -466,36 +481,29 @@ struct FilterPaths {
     search: PathId,
     levels: [PathId; 4],
     collapse: PathId,
-    row_height: PathId,
 }
 
 impl FilterPaths {
-    fn new(mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
-        let instance = mount
-            .instance(panel)
-            .ok_or("LogConsole stateful instance")?;
-        let path = |name| {
-            mount
-                .local_path(instance, name)
-                .ok_or_else(|| format!("LogConsole local binding `{name}`"))
+    fn new(tree: &UiTree, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
+        let console = tree.parent(panel).ok_or("LogConsole root")?;
+        let filters = tree.children(console).iter().copied()
+            .find(|&node| mount.part(node) == Some("filters"))
+            .ok_or("LogConsole filters")?;
+        let path = |label: &str| {
+            tree.children(filters).iter().copied().find_map(|node| {
+                if tree.authored_semantics(node)?.label.as_deref() == Some(label) {
+                    Some(mount.write_binding(node, "value")?.path)
+                } else {
+                    None
+                }
+            }).ok_or_else(|| format!("LogConsole control `{label}`"))
         };
-        let [info, warning, error, success] = LEVEL_NAMES.map(path);
+        let [info, warning, error, success] = ["Info", "Warnings", "Errors", "Success"].map(path);
         Ok(Self {
-            search: path("search")?,
+            search: path("Search log messages")?,
             levels: [info?, warning?, error?, success?],
-            collapse: path("collapse")?,
-            row_height: mount
-                .local_path(mount.root_instance(), "console_row_height")
-                .ok_or("Missing console_row_height projection")?,
+            collapse: path("Collapse repeated messages")?,
         })
-    }
-
-    fn row_height(&self, store: &DataStore) -> f64 {
-        store
-            .get(self.row_height)
-            .and_then(UiValue::as_f64)
-            .filter(|height| height.is_finite() && *height > 0.0)
-            .unwrap_or(ROW_HEIGHT)
     }
 
     fn filter(&self, store: &DataStore) -> LogFilter {
@@ -687,23 +695,23 @@ mod tests {
     };
     use fret_data::i18n::PseudoLocalizer;
 
-    use super::super::{CONSOLE_ROW, STUDIO_REGISTRY, editor_fonts, find, mount_surface, package, screen};
+    use super::super::{editor_fonts, find, mount_surface, screen};
     use super::*;
 
     const SOURCE: &str = r#"
         @fret(1)
         import { LogConsole, LogSeverityCounts } from "@fret_ui/studio/components/log_console.fret"
-        import { StudioDensityTokens as Density } from "@fret_ui/studio/themes/density.fret"
-        export import "./console_row.fret"
 
         extern readonly log_title: String = "editor.log_title"
         extern readonly log_count: String? = "editor.log_count"
         extern readonly log_severity_counts: LogSeverityCounts? = "editor.log_severity_counts"
         extern readonly log_new_count: Int? = "editor.log_new_count"
+        extern query: String = "fixture.console.query"
+        extern warning_enabled: Bool = "fixture.console.warning"
+        extern collapse_enabled: Bool = "fixture.console.collapse"
         action latest() = "editor.latest"
 
         export component Fixture() {
-            computed console_row_height: Length = $Density.density.row
             col(w: 100vw, h: 100vh) {
                 LogConsole(
                     collapsible: true,
@@ -711,6 +719,9 @@ mod tests {
                     count: log_count,
                     severity_counts: log_severity_counts ?? {},
                     new_count: log_new_count ?? 0,
+                    search <=> query,
+                    warning <=> warning_enabled,
+                    collapse <=> collapse_enabled,
                     h: 1fr,
                     view_height: 1fr,
                 ) {
@@ -734,15 +745,17 @@ mod tests {
         fn new(count: usize) -> Result<Self> {
             let blueprint = package::compile(
                 "console.fret",
-                &[("console.fret", SOURCE), ("console_row.fret", CONSOLE_ROW)],
+                &[("console.fret", SOURCE)],
                 STUDIO_REGISTRY,
             )?;
             let mut text = editor_fonts(false);
             let mut store = DataStore::new();
             set_label(&mut store, "editor.log_title", "Log Console");
+            set_label(&mut store, "fixture.console.query", "");
+            set_value(&mut store, "fixture.console.warning", true.into());
+            set_value(&mut store, "fixture.console.collapse", false.into());
             let (mut ui, mount) = mount_surface(blueprint, "Fixture", store, &mut text)?;
-            let mut console =
-                Console::new(&ui, &mount, find(&ui, "console_list")?, "ConsolePoolRow")?;
+            let mut console = Console::new(&ui, &mount, find(&ui, "console_list")?)?;
             console.clear(&mut ui);
             for _ in 0..count {
                 console.append(&mut ui);
@@ -782,10 +795,26 @@ mod tests {
             ]
         }
 
+        fn has_label(&self, label: &str) -> bool {
+            self.ui.tree.node_ids().any(|node| {
+                self.ui
+                    .tree
+                    .text_content(node)
+                    .is_some_and(|text| text.as_str() == label)
+            })
+        }
+
         fn wheel(&mut self, phase: PointerPhase) -> bool {
             let panel = self.console.rows.panel;
             let bounds = self.ui.tree.bounds(panel).unwrap();
-            let event = phase.at(PointerId::Mouse, [bounds.x + 20.0, bounds.y + 20.0]);
+            let viewport = self.ui.tree.scroll_viewport_rect(panel).unwrap();
+            let event = phase.at(
+                PointerId::Mouse,
+                [
+                    bounds.x + viewport.x + viewport.width * 0.5,
+                    bounds.y + viewport.y + viewport.height * 0.5,
+                ],
+            );
             let mut response =
                 self.ui
                     .tree
@@ -815,7 +844,7 @@ mod tests {
             root
         );
         let repeat = fixture.ui.tree.find_by_key(root, "repeats").unwrap();
-        assert!(matches!(fixture.ui.tree.kind(repeat), Some(NodeKind::Text(text)) if text == "×2"));
+        assert_eq!(fixture.ui.tree.text_content(repeat).unwrap().as_str(), "×2");
         assert_eq!(fixture.read(COUNT_PATH).as_str(), Some("3 entries"));
         assert_eq!(fixture.severity("info"), [2, 1]);
         assert_eq!(fixture.severity("warning"), [1, 1]);
@@ -857,14 +886,14 @@ mod tests {
         )));
         fixture.sync()?;
         let reading = fixture.console.rows.offset;
-        assert_eq!(reading, target + 3.5);
+        assert!((reading - (target + 3.5)).abs() < 0.001, "{reading}");
 
         fixture.console.append(&mut fixture.ui);
         fixture.console.append(&mut fixture.ui);
         fixture.sync()?;
         assert_eq!(fixture.console.rows.offset, reading);
         assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(2));
-        assert!(find(&fixture.ui, "new-entries").is_ok());
+        assert!(fixture.has_label("2 new"));
 
         assert!(
             fixture
@@ -875,21 +904,17 @@ mod tests {
         fixture.sync()?;
         fixture.console.toggle_mode(&mut fixture.ui);
         fixture.sync()?;
-        assert!(matches!(
-            fixture.console.rows.anchor(&fixture.console.view.entries),
-            Some(ReadingAnchor {
-                key: 7,
-                within_row_offset: 3.5,
-                ..
-            }),
-        ));
+        let anchor = fixture.console.rows.anchor(&fixture.console.view.entries)
+            .ok_or("missing reading anchor")?;
+        assert_eq!(anchor.key, 7);
+        assert!((anchor.within_row_offset - 3.5).abs() < 0.001);
         assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(2));
 
         fixture.console.latest();
         fixture.sync()?;
         assert!(fixture.console.rows.at_end());
         assert_eq!(fixture.read(NEW_COUNT_PATH).as_i64(), Some(0));
-        assert!(find(&fixture.ui, "new-entries").is_err());
+        assert!(!fixture.has_label("2 new"));
         fixture.console.append(&mut fixture.ui);
         fixture.sync()?;
         assert!(fixture.console.rows.at_end());
@@ -914,13 +939,9 @@ mod tests {
             .console
             .rows
             .axis
-            .lookup(fixture.console.rows.offset)].first;
-        let path = fixture
-            .console
-            .rows
-            .pool
-            .row_path(&key, "message")
-            .unwrap();
+            .lookup(fixture.console.rows.offset)]
+        .first;
+        let path = fixture.console.rows.pool.row_path(&key, "message").unwrap();
         let token = fixture.console.rows.pool.slot_token(&key).unwrap();
         let message =
             PseudoLocalizer::transform(fixture.ui.store.get(path).unwrap().as_str().unwrap(), rtl);
@@ -936,18 +957,12 @@ mod tests {
         assert_eq!(tree.root_direction(), rtl);
         let viewport = fixture.console.rows.panel;
         let bounds = tree.scroll_viewport_rect(viewport).unwrap();
-        let row = fixture
-            .console
-            .rows
-            .pool
-            .row_mount(&key)
-            .unwrap()
-            .root();
+        let row = fixture.console.rows.pool.row_mount(&key).unwrap().root();
         let message = tree.find_by_key(row, "message").unwrap();
         let text = tree.visual_bounds(message).unwrap();
         assert!(text.width > 0.0 && text.height > 0.0);
         assert!(text.x >= bounds.x && text.x + text.width <= bounds.x + bounds.width);
-        assert_eq!(tree.clip_axes(viewport), [true, true]);
+        assert_eq!(tree.clip_axes(viewport), [false, true]);
         assert_eq!(tree.clip_axes(fixture.ui.root), [false, false]);
         Ok(())
     }
@@ -1011,12 +1026,7 @@ mod tests {
         assert!(fixture.ui.tree.set_focus_in(fixture.ui.root, message));
         assert!(fixture.ui.tree.set_text_selection_utf16(message, [0, 3]));
         fixture.sync()?;
-        let _ = fixture
-            .ui
-            .tree
-            .set_scroll_offset(fixture.console.rows.panel, [0.0, 0.0]);
-        fixture.console.rows.offset = 0.0;
-        fixture.console.rows.native_offset = 0.0;
+        assert!(fixture.wheel(PointerPhase::Wheel([0.0, -10_000.0], Default::default())));
         fixture.sync()?;
         assert!(
             !fixture.console.rows.window.contains(&band),
@@ -1033,9 +1043,7 @@ mod tests {
             node
         );
         let badge = fixture.ui.tree.find_by_key(node, "repeats").unwrap();
-        assert!(
-            matches!(fixture.ui.tree.kind(badge), Some(NodeKind::Text(text)) if text.as_str() == format!("×{}", repeats + 1))
-        );
+        assert_eq!(fixture.ui.tree.text_content(badge).unwrap().as_str(), format!("×{}", repeats + 1));
         assert_eq!(fixture.ui.tree.copy_selection(fixture.ui.root), Some("Ren"));
         Ok(())
     }

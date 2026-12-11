@@ -61,7 +61,13 @@ impl HostedSurface {
         if self
             .inspector
             .tools
-            .route_input(&mut self.tree, &mut self.store, event, snapshot, &mut response)
+            .route_input(
+                &mut self.tree,
+                &mut self.store,
+                event,
+                snapshot,
+                &mut response,
+            )
             .is_err()
         {
             response.suppressed = true;
@@ -237,6 +243,7 @@ impl HostInspector {
     ) -> Result<(), DevToolsError> {
         let occupant = tree.occupant_id(root).ok_or(TreeError::MissingNode)?;
         let previous = tree.observer().cloned();
+        devtools_skin::sync_appearance(tree, store, root);
         self.tools
             .open(tree, store, root, root, &devtools_skin::skin()?)?;
         self.owner = Some(InspectorOwner {
@@ -590,7 +597,7 @@ mod tests {
         let revision = ui.store.value_revision();
         assert!(
             ui.tree
-                .trigger(reset, &EventKind::named("press"), ChangeSource::Mouse)
+                .trigger(reset, &EventKind::Click, ChangeSource::Mouse)
         );
         ui.tree.emit_action(UiAction::SetPath {
             source: number,

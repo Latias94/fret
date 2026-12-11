@@ -222,7 +222,10 @@ fn tree_view_fixture() -> (
             &mut ui.store,
             control,
             (0..100).map(|index| {
-                fret_base::TreeRow::new_typed(fret_base::RowKey::Uint(index), format!("Row {index}"))
+                fret_base::TreeRow::new_typed(
+                    fret_base::RowKey::Uint(index),
+                    format!("Row {index}"),
+                )
             }),
         )
         .unwrap();
@@ -266,7 +269,11 @@ fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
             panic!(
                 "row 40 not mounted at offset {:?}, mounted rows: {:?}",
                 ui.tree.scroll_offset(viewport),
-                ui.controls.tree_view(control).unwrap().mounted_rows().collect::<Vec<_>>()
+                ui.controls
+                    .tree_view(control)
+                    .unwrap()
+                    .mounted_rows()
+                    .collect::<Vec<_>>()
             )
         });
     let hit = surface_input(&mut ui, &press, |_| None).target.unwrap();
@@ -292,10 +299,20 @@ fn relayout_preserves_the_tree_view_rename_draft() {
         SeatId::PRIMARY
     ));
     let editor = ui.tree.focused().unwrap();
-    let len = ui.tree.text_edit(editor).unwrap().draft().encode_utf16().count();
+    let len = ui
+        .tree
+        .text_edit(editor)
+        .unwrap()
+        .draft()
+        .encode_utf16()
+        .count();
     assert!(ui.tree.set_text_selection_utf16(editor, [0, len]));
     let response = surface_input(&mut ui, &InputEvent::TextCommit("Renamed".into()), |_| None);
-    assert!(response.consumed, "{response:?}; {:?}", ui.tree.text_edit(editor));
+    assert!(
+        response.consumed,
+        "{response:?}; {:?}",
+        ui.tree.text_edit(editor)
+    );
     assert_eq!(
         ui.tree.text_edit(editor).map(|edit| edit.draft()),
         Some("Renamed")
@@ -1314,7 +1331,13 @@ mod live {
     const CLICK: ActionId = ActionId(7);
 
     // A winit process permits only one event loop. Run the scenarios in separate sessions.
-    #[cfg_attr(all(feature = "desktop-tests", any(target_os = "linux", target_os = "windows")), test)]
+    #[cfg_attr(
+        all(
+            feature = "desktop-tests",
+            any(target_os = "linux", target_os = "windows")
+        ),
+        test
+    )]
     fn native_window_driver_regressions() {
         struct Suite(Option<HostEventProxy>);
 
@@ -1370,7 +1393,10 @@ mod live {
     }
 
     // Compile the scenarios on macOS too. AppKit requires an event loop on the process main thread.
-    #[cfg(not(all(feature = "desktop-tests", any(target_os = "linux", target_os = "windows"))))]
+    #[cfg(not(all(
+        feature = "desktop-tests",
+        any(target_os = "linux", target_os = "windows")
+    )))]
     const _: fn() = native_window_driver_regressions;
 
     #[cfg(target_os = "windows")]

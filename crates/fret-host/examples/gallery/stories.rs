@@ -114,14 +114,25 @@ impl StoryCatalog {
             if value["schema"].as_u64() != Some(1) || viewport.contains(&0) {
                 return Err(format!("invalid display metadata for story {id:?}").into());
             }
-            let fixture = value["fixture"].as_str().map(StoryFixture::named).transpose()?;
-            let relative = path.strip_prefix(root)?.components()
+            let fixture = value["fixture"]
+                .as_str()
+                .map(StoryFixture::named)
+                .transpose()?;
+            let relative = path
+                .strip_prefix(root)?
+                .components()
                 .map(|component| component.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>().join("/");
+                .collect::<Vec<_>>()
+                .join("/");
             let uri = AssetUri::new(&format!("@fret_ui/stories/{relative}"))?;
             let story = Story {
                 uri,
-                header: StoryHeader { id: id.clone(), title, viewport, fixture },
+                header: StoryHeader {
+                    id: id.clone(),
+                    title,
+                    viewport,
+                    fixture,
+                },
             };
             if self.0.insert(id.clone(), story).is_some() {
                 return Err(format!("duplicate @story id {id:?}").into());
@@ -143,7 +154,11 @@ pub(super) struct StoryMotion {
 
 impl Default for StoryMotion {
     fn default() -> Self {
-        Self { time_ms: Self::DURATION_MS, opening: true, playing: false }
+        Self {
+            time_ms: Self::DURATION_MS,
+            opening: true,
+            playing: false,
+        }
     }
 }
 
@@ -158,8 +173,14 @@ impl StoryMotion {
         let position = self.time_ms / Self::DURATION_MS;
         for (name, value) in [
             ("showcase.motion_ms", (self.time_ms.round() as i64).into()),
-            ("showcase.motion_progress", (position * position * (3.0 - 2.0 * position)).into()),
-            ("showcase.motion_target", if self.opening { 1.0 } else { 0.0 }.into()),
+            (
+                "showcase.motion_progress",
+                (position * position * (3.0 - 2.0 * position)).into(),
+            ),
+            (
+                "showcase.motion_target",
+                if self.opening { 1.0 } else { 0.0 }.into(),
+            ),
             ("showcase.motion_playing", self.playing.into()),
         ] {
             let path = store.path(name);

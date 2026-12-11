@@ -1,0 +1,17 @@
+@fret(1)
+import { AppTokens } from "@fret_ui/app"
+
+import { Gallery } from "@fret_ui/app/gallery.fret"
+
+import { ShowcaseBar } from "./chrome.fret"
+
+export { dark as app_dark, light as app_light, high_contrast as app_high_contrast } from "@fret_ui/app"
+
+extern render_quality: String? = "gallery.render_quality"
+
+export component AppShowcase() {
+    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $AppTokens.surface.base) {
+        ShowcaseBar(view: "app")
+        Gallery(hosted_collections: true, selected_render_quality <=> render_quality, h: 1fr)
+    }
+}

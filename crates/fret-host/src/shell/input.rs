@@ -737,7 +737,10 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
             .is_some()
     );
     assert_eq!(
-        ui.controls.tree_view(id).unwrap().row_node_by_key(&RowKey::Uint(99)),
+        ui.controls
+            .tree_view(id)
+            .unwrap()
+            .row_node_by_key(&RowKey::Uint(99)),
         None
     );
 

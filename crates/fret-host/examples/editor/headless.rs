@@ -821,6 +821,7 @@ pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) ->
 
 #[cfg(test)]
 mod tests {
+    use fret_base::RowKey;
     use super::super::{
         PRIMARY, Smoke, SmokeMode, SmokeRun, config, docking, model, studio::STAGE,
     };
@@ -927,7 +928,11 @@ mod tests {
         let mut nodes = vec![ui.root];
         while let Some(node) = nodes.pop() {
             if ui.tree.key(node) == Some("property")
-                && ui.tree.find_by_key(node, "property-label").is_some_and(|label| matches!(ui.tree.kind(label), Some(fret_core::NodeKind::Text(text)) if text == name))
+                && ui
+                    .tree
+                    .find_by_key(node, "property-label")
+                    .and_then(|label| ui.tree.text_content(label))
+                    .is_some_and(|label| label.as_str() == name)
             {
                 return ui.tree.find_by_key(node, part).ok_or_else(|| format!("Missing {part} in {name}").into());
             }
@@ -1076,9 +1081,9 @@ mod tests {
             enter(&mut editor, SCENE, &mut scene, "Sector 0002")?;
             let workspace = &editor.app.workspace;
             let view = workspace.hierarchy.view();
-            let row_key = "10".into();
-            assert!(view.visible_keys().eq([&row_key]));
-            let mount = view.row_mount(&row_key).ok_or("Filtered Outliner row")?;
+            let row_key = RowKey::Uint(10);
+            assert!(view.visible_typed_keys().eq([&row_key]));
+            let mount = view.row_mount(&row_key.focus_key()).ok_or("Filtered Outliner row")?;
             let layer = scene
                 .tree
                 .find_by_key(mount.root(), "outline-layer")
@@ -1130,8 +1135,7 @@ mod tests {
 
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
             let stage = labelled(&scene, "Stage")?;
-            let stage_key = STAGE.0.to_string();
-            let row_key = fret_grid::RowKey::from(stage_key.as_str());
+            let row_key = fret_grid::RowKey::Uint(STAGE.0);
             click(&mut editor, SCENE, &mut scene, stage)?;
             let selected = |editor: &HeadlessEditor| {
                 editor
@@ -1144,8 +1148,9 @@ mod tests {
             };
             assert!(selected(&editor));
             assert_eq!(
-                super::super::get_str(&scene.store, "editor.active_asset"),
-                Some(stage_key.as_str())
+                scene.store.find_path("editor.active_asset")
+                    .and_then(|path| scene.store.get(path)),
+                Some(&fret_core::UiValue::U64(STAGE.0))
             );
             assert!(
                 scene
@@ -1178,14 +1183,14 @@ mod tests {
             for (label, id) in [("Stage", STAGE), ("Optics", super::super::studio::OPTICS)] {
                 let tile = labelled(&scene, label)?;
                 click(&mut editor, SCENE, &mut scene, tile)?;
-                let key = id.0.to_string();
                 assert_eq!(
                     editor.app.workspace.assets.selection_value(),
-                    fret_core::UiValue::List([key.clone().into()].into()),
+                    fret_core::UiValue::List([id.0.into()].into()),
                 );
                 assert_eq!(
-                    super::super::get_str(&scene.store, "editor.active_asset"),
-                    Some(key.as_str())
+                    scene.store.find_path("editor.active_asset")
+                        .and_then(|path| scene.store.get(path)),
+                    Some(&fret_core::UiValue::U64(id.0))
                 );
             }
             Ok(())
@@ -1262,10 +1267,10 @@ mod tests {
             use fret_core::UiValue;
 
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
-            let inventory = (0..160)
+            let inventory = (0_u64..160)
                 .map(|index| {
                     let fields = [
-                        ("id".into(), format!("asset-{index}").into()),
+                        ("id".into(), index.into()),
                         ("label".into(), format!("Test asset {index}").into()),
                         ("kind".into(), "Mesh".into()),
                     ];
@@ -1274,7 +1279,7 @@ mod tests {
                 .collect();
             super::super::set_value(
                 &mut scene.store,
-                "editor.asset_tiles",
+                "editor.asset_inventory",
                 UiValue::List(inventory),
             );
             editor.frame(SCENE, &mut scene, SIZE, Duration::ZERO)?;
@@ -1282,7 +1287,7 @@ mod tests {
             click(&mut editor, SCENE, &mut scene, first)?;
             assert_eq!(
                 editor.app.workspace.assets.selection_value(),
-                UiValue::List(["asset-0".into()].into()),
+                UiValue::List([0_u64.into()].into()),
             );
 
             let scroll = find(&scene, "assets-scroll")?;
@@ -1305,11 +1310,11 @@ mod tests {
             let second = scene
                 .controls
                 .collection(collection)
-                .and_then(|collection| collection.highlighted_key())
-                .ok_or("no highlighted asset")?
-                .to_owned();
-            assert_ne!(second, "asset-0");
-            for expected in [vec!["asset-0", second.as_str()], vec!["asset-0"]] {
+                .and_then(|collection| collection.highlighted_value())
+                .and_then(UiValue::as_u64)
+                .ok_or("no highlighted asset")?;
+            assert_ne!(second, 0);
+            for expected in [vec![0, second], vec![0]] {
                 key(
                     &mut editor,
                     SCENE,
@@ -1332,7 +1337,7 @@ mod tests {
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
             let stage = labelled(&scene, "Stage")?;
             let listbox = find(&scene, "assets-listbox")?;
-            let stage_key = STAGE.0.to_string();
+            let stage_key = fret_grid::RowKey::Uint(STAGE.0);
             click(&mut editor, SCENE, &mut scene, stage)?;
             assert_eq!(scene.tree.focused(), Some(listbox));
             key(
@@ -1357,7 +1362,7 @@ mod tests {
             )?;
             let grid = &editor.app.workspace.assets.grid;
             assert_eq!(grid.selected().iter().count(), 2);
-            assert!(grid.selected().contains(&stage_key.as_str().into()));
+            assert!(grid.selected().contains(&stage_key));
             assert!(
                 scene
                     .tree
@@ -1374,7 +1379,7 @@ mod tests {
             )?;
             let grid = &editor.app.workspace.assets.grid;
             assert_eq!(grid.selected().iter().count(), 1);
-            assert!(grid.selected().contains(&stage_key.as_str().into()));
+            assert!(grid.selected().contains(&stage_key));
             assert!(
                 !scene
                     .tree
@@ -1482,7 +1487,7 @@ mod tests {
                     .workspace
                     .hierarchy
                     .view()
-                    .row("10")
+                    .row(&RowKey::Uint(10).focus_key())
                     .unwrap()
                     .expanded
             };
@@ -1638,8 +1643,8 @@ mod tests {
         assert!(response.consumed);
         let hierarchy = &editor.app.workspace.hierarchy;
         assert_eq!(
-            hierarchy.active_key(&scene.tree).map(|key| key.as_str()),
-            Some("1")
+            hierarchy.active_key(&scene.tree),
+            Some(&RowKey::Uint(1))
         );
         for index in [0, 1] {
             let row = hierarchy.row(index).ok_or("Range row is missing")?;
@@ -1827,13 +1832,7 @@ mod tests {
             DevToolsView::Store,
             DevToolsView::Events,
         ] {
-            key(
-                editor,
-                SCENE,
-                scene,
-                KeyCode::Tab,
-                Default::default(),
-            )?;
+            key(editor, SCENE, scene, KeyCode::Tab, Default::default())?;
             key(editor, SCENE, scene, KeyCode::Enter, Default::default())?;
             let tools = &editor.app.workspace.diagnostics.tools;
             assert_eq!(tools.view(), Some(view));
@@ -2730,7 +2729,7 @@ mod tests {
                 .app
                 .workspace
                 .hierarchy
-                .rename(&mut scene, "0", &rename)?
+                .rename(&mut scene, &RowKey::Uint(0), &rename)?
         );
         editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(200))?;
         assert_eq!(scene.tree.root_direction(), Direction::Rtl);
@@ -2773,7 +2772,7 @@ mod tests {
             let mut nodes = vec![scene.root];
             while let Some(node) = nodes.pop() {
                 if tree.eligibility(node).is_painted()
-                    && matches!(tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == label)
+                    && tree.text_content(node).is_some_and(|text| text.as_str() == label)
                 {
                     return Ok(node);
                 }

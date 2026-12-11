@@ -551,7 +551,10 @@ fn assert_public_cache_isolation(width: &str) {
             .strip_prefix(public_draw.glyphs())
             .expect("the live frame must draw the same public text before the password");
         if !secret.is_empty() {
-            assert!(!password_glyphs.is_empty(), "the live password must draw a mask");
+            assert!(
+                !password_glyphs.is_empty(),
+                "the live password must draw a mask"
+            );
             let key = password_glyphs[0].key;
             assert!(
                 password_glyphs.iter().all(|glyph| glyph.key == key),

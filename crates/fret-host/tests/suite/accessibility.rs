@@ -8,7 +8,7 @@ use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{Layer, LayerKind, PlacementTarget},
-    layout::{Length, ViewportMetrics},
+    layout::ViewportMetrics,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNode, SemanticsNumeric},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
@@ -172,8 +172,8 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
         export component Inspector() {
             PropertyRow(label: "Exposure") {
                 fill label { text &custom_label("EV", key: "custom_label") }
-                fill control(label_ref, _, _, _) {
-                    text_input &editor(key: "editor", labelled_by: label_ref)
+                fill control(_, _, _, _) {
+                    text_input &editor(key: "editor", labelled_by: &custom_label)
                 }
             }
         }
@@ -194,7 +194,7 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     let root = mount.root();
     let column = mount
         .live_nodes()
-        .find(|&node| mount.part(node) == Some("label-column"))
+        .find(|&node| mount.part(node) == Some("label_column"))
         .unwrap();
     let custom = tree.find_by_key(root, "custom_label").unwrap();
     let editor = tree.find_by_key(root, "editor").unwrap();
@@ -206,11 +206,11 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     let projected = update(&mut bridge, &tree, root, &mut text);
     assert_eq!(
         node(&projected, access_id(&bridge, editor)).labelled_by(),
-        [access_id(&bridge, column)]
+        [access_id(&bridge, custom)]
     );
     assert_eq!(
-        node(&projected, access_id(&bridge, column)).label(),
-        Some("Exposure")
+        node(&projected, access_id(&bridge, custom)).value(),
+        Some("EV")
     );
 }
 
@@ -253,10 +253,14 @@ impl HostedAccessibility {
     }
 
     fn with_actions(actions: &str, body: &str) -> Self {
+        Self::with_store(actions, body, DataStore::new())
+    }
+
+    fn with_store(actions: &str, body: &str, mut store: DataStore) -> Self {
         let mut tree = UiTree::new();
-        let mut store = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let source = format!("@fret(1)\n{actions}\nexport component Surface() {{ col {{ {body} }} }}");
+        let source =
+            format!("@fret(1)\n{actions}\nexport component Surface() {{ col {{ {body} }} }}");
         let mount = controls
             .mount(
                 &mut tree,
@@ -521,16 +525,18 @@ fn native_text_replacements_commit_and_invalidate_field_feedback() {
         (Action::SetValue, "Updated", "Updated"),
         (Action::ReplaceSelectedText, " title", "Draft title"),
     ] {
-        let mut surface = HostedAccessibility::with_actions(
+        let mut store = DataStore::new();
+        let path = store.path("title");
+        assert!(store.set(path, UiValue::from("Draft")));
+        let mut surface = HostedAccessibility::with_store(
             "extern title: String",
             r#"
             field &title(key: "title", value <=> title using .enter) {
                 text_input &editor(key: "editor", w: 160dp, h: 28dp) as part input
             }
             "#,
+            store,
         );
-        let path = surface.ui.store.path("title");
-        assert!(surface.ui.store.set(path, UiValue::from("Draft")));
         surface.tick(0.0);
         let field = surface.node("title");
         let control = surface.ui.controls.control(field).unwrap();
@@ -756,8 +762,8 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
             col(w: 160dp) as part content {
                 text_input(w: 160dp, h: 24dp) as part input
                 col as part results {
-                    button &run(key: "run", a11y_label: "Run", item_key: "run", h: 24dp) as part option {
-                        on click => emit pick_command("run")
+                    button &run(key: "run", a11y_label: "Run", item_key: 1u64, h: 24dp) as part option {
+                        on click => emit pick_command(1u64)
                     }
                 }
             }
@@ -771,14 +777,23 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     let snapshot = surface.publish();
     assert!(node(&snapshot, access_id(&surface.bridge, option)).supports_action(Action::Click));
     surface.send(option, Action::Click, None);
-    surface.assert_trigger(option, "pick_command", Some("run"));
+    let actions = surface.ui.store.drain_actions(&mut surface.ui.tree);
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger { source, action, payload: Some(UiValue::U64(1)), .. }]
+            if *source == option && surface.ui.store.action_interner().resolve(*action) == Some("pick_command")
+    ), "{actions:?}");
 }
 
 #[test]
 fn native_show_context_menu_opens_and_relocates_the_same_menu() {
-    let mut surface = HostedAccessibility::new(
+    let mut store = DataStore::new();
+    let height = store.path("spacer_height");
+    assert!(store.set(height, 24.into()));
+    let mut surface = HostedAccessibility::with_store(
+        "extern readonly spacer_height: Int",
         r#"
-        frame &spacer(key: "spacer", h: 24dp)
+        frame(h: 1dp * spacer_height)
         context_menu(w: 180dp, h: 40dp) {
             frame &trigger(key: "trigger", w: 180dp, h: 40dp, a11y_label: "Scene") as part trigger
             frame &menu(key: "menu", w: 110dp, h: 32dp) as part content {
@@ -786,10 +801,10 @@ fn native_show_context_menu_opens_and_relocates_the_same_menu() {
             }
         }
         "#,
+        store,
     );
     let trigger = surface.node("trigger");
     let menu = surface.node("menu");
-    let spacer = surface.node("spacer");
     let placement = |ui: &HostedSurface| {
         let mut menus = ui
             .tree
@@ -821,13 +836,7 @@ fn native_show_context_menu_opens_and_relocates_the_same_menu() {
     surface.send(trigger, Action::ShowContextMenu, None);
     assert_eq!(placement(&surface.ui), original_anchor);
 
-    surface
-        .ui
-        .tree
-        .node_mut(spacer)
-        .unwrap()
-        .edit_style(|style| style.height = Length::Px(64.0))
-        .unwrap();
+    assert!(surface.ui.store.set(height, 64.into()));
     surface.tick(0.0);
     surface.publish();
     let new_anchor = anchor(&surface.ui);
@@ -1154,15 +1163,19 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
                 r#"
     @fret(1)
 
-    export component Surface() {
-        scroll_bar &bar(orientation: .vertical, w: 140dp, h: 100dp, step: 40) {
-            scroll_view &viewport(key: "viewport", w: 120dp, h: 100dp, axis: .y) as part viewport {
-                frame(h: 200dp)
+    component SignedScrollBar() wraps headless::ScrollBar {
+        col(orientation: .horizontal, w: 100dp, h: 140dp, step: 40, visibility: .always) {
+            scroll_view &viewport(key: "viewport", w: 100dp, h: 120dp, axis: .x, direction: .rtl) as part viewport {
+                frame(w: 200dp, h: 100%)
             }
-            frame(w: 14dp, h: 100dp) as part track {
-                frame &thumb(key: "thumb", w: 14dp, h: 12dp, a11y_label: "Scroll") as part thumb
+            frame(w: 100dp, h: 14dp) as part track {
+                frame &thumb(key: "thumb", w: 12dp, h: 14dp, a11y_label: "Scroll") as part thumb
             }
         }
+    }
+
+    export component Surface() {
+        SignedScrollBar()
     }
     "#,
             )
@@ -1175,11 +1188,6 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
     let viewport = tree.find_by_key(root, "viewport").unwrap();
     let bar = tree.find_by_key(root, "thumb").unwrap();
     let mut ui = HostedSurface::new(tree, store, controls, root);
-    ui.tree
-        .node_mut(viewport)
-        .unwrap()
-        .edit_style(|style| style.flex_direction = fret_core::layout::FlexDirection::ColumnReverse)
-        .unwrap();
     let mut text = TextLayoutCache::new();
     ui.layout(
         UiSurface::ScreenOverlay {
@@ -1191,13 +1199,13 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
     );
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
+    assert_eq!(ui.tree.scroll_limit(viewport), [-100.0, 0.0]);
     let first = update(&mut bridge, &ui.tree, root, &mut text);
     assert_eq!(
         node(&first, access_id(&bridge, bar)).numeric_value(),
         Some(0.0)
     );
-    assert_eq!(ui.tree.scroll_limit(viewport), [0.0, -100.0]);
-    assert!(ui.tree.set_scroll_offset(viewport, [0.0, -80.0]));
+    assert!(ui.tree.set_scroll_offset(viewport, [-80.0, 0.0]));
 
     let mut app = SemanticHost {
         claim: true,
@@ -1217,7 +1225,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
             request(&bridge, bar, action, None)
         ));
         assert_eq!(app.requests.pop().unwrap().numeric, Some(proposed));
-        assert_eq!(ui.tree.scroll_offset(viewport), [0.0, offset]);
+        assert_eq!(ui.tree.scroll_offset(viewport), [offset, 0.0]);
     }
     app.scroll_before_fallback = Some((viewport, [0.0, -60.0]));
     assert!(ui.accessibility_action(
@@ -1320,4 +1328,3 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
 use super::common::test_text;
 #[path = "../../examples/support/package.rs"]
 mod package;
-

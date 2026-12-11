@@ -106,13 +106,32 @@ fn platform_preference_snapshots_update_mounted_styles_and_motion() {
         let frame = ui
             .step_with_app_at(SurfaceId::ROOT, input, now, &mut text, &mut app)
             .unwrap();
-        assert_eq!(frame.repainted, matches!(index, 0 | 1 | 3), "snapshot {index}");
+        assert_eq!(
+            frame.repainted,
+            matches!(index, 0 | 1 | 3),
+            "snapshot {index}"
+        );
         let style = ui.tree.style(content).unwrap();
-        let background = if contrast { Color::from_srgb8(20, 20, 24, 255) } else { Color::WHITE };
+        let background = if contrast {
+            Color::from_srgb8(20, 20, 24, 255)
+        } else {
+            Color::WHITE
+        };
         assert_eq!(style.background, background, "snapshot {index}");
-        let scheme = ui.store.surface_environment_path(ui.tree.id(), root, "$env.color-scheme").unwrap();
-        let expected_scheme = if expected_theme == Dark { "dark" } else { "light" };
-        assert_eq!(ui.store.get(scheme), Some(&expected_scheme.into()), "snapshot {index}");
+        let scheme = ui
+            .store
+            .surface_environment_path(ui.tree.id(), root, "$env.color-scheme")
+            .unwrap();
+        let expected_scheme = if expected_theme == Dark {
+            "dark"
+        } else {
+            "light"
+        };
+        assert_eq!(
+            ui.store.get(scheme),
+            Some(&expected_scheme.into()),
+            "snapshot {index}"
+        );
         assert_eq!(
             style.opacity,
             if motion { 1.0 } else { 0.5 },

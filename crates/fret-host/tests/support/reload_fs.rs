@@ -623,12 +623,19 @@ export const title: String = "before""#;
 export const title: String = "after""#;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, initial).unwrap();
-    fs::write(mounted.join("secret.fret"), b"@fret(1)\nexport const secret: String = \"hidden\"").unwrap();
+    fs::write(
+        mounted.join("secret.fret"),
+        b"@fret(1)\nexport const secret: String = \"hidden\"",
+    )
+    .unwrap();
 
     let (mut overlay, send) = injected(dir.path());
     overlay.mount_package("@org/pkg", &mounted).unwrap();
     let mut memory = MemoryAssetProvider::new(overlay.package_roots().clone());
-    let root = overlay.package_roots().resolve("@org/pkg/main.fret").unwrap();
+    let root = overlay
+        .package_roots()
+        .resolve("@org/pkg/main.fret")
+        .unwrap();
     memory
         .insert(
             root.as_str(),
@@ -667,7 +674,10 @@ export const title: String = "fallback""#,
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(surface, mount.root()).unwrap();
     let label = mount.named_node("label").unwrap();
-    assert_eq!(tree.text_content(label).map(TextContent::as_str), Some("before"));
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("before")
+    );
 
     let report_save = || {
         send.send(Ok(Event::new(EventKind::Any).add_path(path.clone())))
@@ -694,7 +704,10 @@ export const title: String = secret"#,
         .unwrap_err();
     assert!(error.to_string().contains(denied));
     assert_eq!(assets.primary_mut().revision(denied), None);
-    assert_eq!(tree.text_content(label).map(TextContent::as_str), Some("before"));
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("before")
+    );
 
     fs::write(&path, replacement).unwrap();
     report_save();
@@ -706,7 +719,10 @@ export const title: String = secret"#,
         ReloadOutcome::Applied
     );
     assert_eq!(tree.children(mount.root()), [label]);
-    assert_eq!(tree.text_content(label).map(TextContent::as_str), Some("after"));
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("after")
+    );
 }
 
 #[test]

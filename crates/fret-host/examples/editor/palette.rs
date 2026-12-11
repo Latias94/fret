@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use fret_base::fuzzy_match;
 use fret_core::{
-    CommandAvailability, CommandDescriptor, NodeId, PseudoState, SeatId, UiAction, UiValue,
+    ActionId, CommandAvailability, CommandDescriptor, NodeId, PseudoState, SeatId, UiAction, UiValue,
 };
 use fret_host::session::HostedSurface;
 
@@ -73,7 +73,7 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
             }
             Some((
                 matched.score,
-                id,
+                command.action,
                 command.label.as_str(),
                 available == CommandAvailability::Enabled,
             ))
@@ -85,9 +85,10 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
         .map(|(_, id, label, enabled)| {
             UiValue::Object(Arc::new(
                 [
-                    ("id".into(), id.into()),
+                    ("id".into(), u64::from(id.0).into()),
                     ("label".into(), label.into()),
                     ("disabled".into(), (!enabled).into()),
+                    ("shortcut".into(), UiValue::Null),
                 ]
                 .into_iter()
                 .collect(),
@@ -139,23 +140,16 @@ pub(super) fn handle(ui: &mut HostedSurface, action: &UiAction) -> bool {
                     .as_list()?;
                 rows.iter().filter_map(UiValue::as_object).find_map(|row| {
                     (row.get("disabled")?.as_bool() == Some(false))
-                        .then(|| row.get("id")?.as_str())
+                        .then(|| row.get("id")?.as_u64())
                         .flatten()
                 })
             };
             let id = payload
                 .as_ref()
-                .and_then(UiValue::as_str)
+                .and_then(UiValue::as_u64)
                 .or_else(first_enabled)
-                .and_then(|name| {
-                    ui.tree
-                        .commands()
-                        .iter()
-                        .find(|command| {
-                            ui.store.action_interner().resolve(command.action) == Some(name)
-                        })
-                        .map(|command| command.action)
-                });
+                .and_then(|key| u32::try_from(key).ok())
+                .map(ActionId);
             let context = ui.tree.layer_command_context(panel, *seat).cloned();
             if let Some((id, context)) = id.zip(context)
                 && ui

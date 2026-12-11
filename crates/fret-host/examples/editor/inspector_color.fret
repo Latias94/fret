@@ -1,11 +1,14 @@
 @fret(1)
-
 import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
 import { ColorPickerSwatches } from "@fret_ui/studio/components/color_picker_popover.fret"
 
 action show(String) = "editor.inspector_color_show"
+
 action dismiss() = "editor.inspector_color_dismissed"
+
 action picker_command() = "editor.inspector_color_command"
+
 action choose(Color) = "editor.inspector_color_choose"
 
 struct PickerView {
@@ -56,7 +59,13 @@ skin Marker {
     a11y: .decorative
 }
 
-export component InspectorColor(row_id: String, label: String, color: Color?, mixed: Bool, read_only: Bool) {
+export component InspectorColor(
+    row_id: String,
+    label: String,
+    color: Color?,
+    mixed: Bool,
+    read_only: Bool,
+) {
     state popup_open: Bool = false
     state picker_view: PickerView = {}
     state picker_swatches: ColorPickerSwatches = {}
@@ -79,88 +88,180 @@ export component InspectorColor(row_id: String, label: String, color: Color?, mi
         w: 1fr,
     ) {
         button(
-            key: "tint-swatch", w: 1fr, skin: PickerButton,
-            a11y_label: f"{label}: Edit color", disabled: read_only,
+            key: "tint-swatch",
+            w: 1fr,
+            skin: PickerButton,
+            a11y_label: f"{label}: Edit color",
+            disabled: read_only,
         ) as part trigger {
             on click => emit show(row_id)
-            frame(w: 24dp, h: 14dp, bg: color ?? $StudioTokens.accent.primary, hit: .none, a11y: .decorative)
+            frame(
+                w: 24dp,
+                h: 14dp,
+                bg: color ?? $StudioTokens.accent.primary,
+                hit: .none,
+                a11y: .decorative,
+            )
             text(mixed ? "Mixed colors" : "Edit color", selectable: false, hit: .none)
         }
         col(
-            key: "color-picker-panel", w: 292dp,
-            pad: $StudioTokens.space.md, gap: $StudioTokens.space.xs,
-            bg: $StudioTokens.surface.overlay, border: { width: 1dp, color: $StudioTokens.border.control },
-            radius: $StudioTokens.radius.md, text_style: $StudioTokens.font.body,
+            key: "color-picker-panel",
+            w: 292dp,
+            pad: $StudioTokens.space.md,
+            gap: $StudioTokens.space.xs,
+            bg: $StudioTokens.surface.overlay,
+            border: { width: 1dp, color: $StudioTokens.border.control },
+            radius: $StudioTokens.radius.md,
+            text_style: $StudioTokens.font.body,
             a11y_label: label,
         ) as part content {
             on dismiss => emit dismiss()
-            stack(key: "color-picker-sv", w: .fill, h: 128dp, bg: color ?? #777777, a11y_label: "Color plane") as part plane {
+            stack(
+                key: "color-picker-sv",
+                w: .fill,
+                h: 128dp,
+                bg: color ?? #777777,
+                a11y_label: "Color plane",
+            ) as part plane {
                 frame(anchor: .fill, hit: .none, a11y: .decorative)
-                    @material("editor.color_plane", params: {
-                        mode: picker_view.plane_mode, hue: picker_view.hue, linear: picker_view.base_rgba,
-                    })
+                    @material(
+                        "editor.color_plane",
+                        params: {
+                            mode: picker_view.plane_mode,
+                            hue: picker_view.hue,
+                            linear: picker_view.base_rgba,
+                        },
+                    )
                 frame(anchor: .top, w: .fill, h: 50%, hit: .none) as part plane_saturation
                 frame(anchor: .bottom, w: .fill, h: 50%, hit: .none) as part plane_tone
                 frame(skin: Marker, offset_x: picker_view.plane_x, offset_y: picker_view.plane_y)
             }
-            stack(w: .fill, h: 14dp, bg: $StudioTokens.surface.track, a11y_label: "Hue") as part hue_track {
+            stack(w: .fill, h: 14dp, bg: $StudioTokens.surface.track, a11y_label: "Hue")
+                as part hue_track {
                 frame(anchor: .fill, hit: .none, a11y: .decorative)
-                    @material("editor.color_plane", params: { mode: 2.0, hue: 0.0, linear: picker_view.base_rgba })
+                    @material(
+                        "editor.color_plane",
+                        params: { mode: 2.0, hue: 0.0, linear: picker_view.base_rgba },
+                    )
                 frame(skin: Marker, offset_x: picker_view.hue_x)
             }
-            stack(key: "color-picker-alpha", w: .fill, h: 14dp, bg: $StudioTokens.surface.track, a11y_label: "Opacity") as part alpha_track {
+            stack(
+                key: "color-picker-alpha",
+                w: .fill,
+                h: 14dp,
+                bg: $StudioTokens.surface.track,
+                a11y_label: "Opacity",
+            ) as part alpha_track {
                 frame(anchor: .fill, hit: .none, a11y: .decorative)
-                    @material("editor.color_plane", params: { mode: 3.0, hue: 0.0, linear: picker_view.base_rgba })
+                    @material(
+                        "editor.color_plane",
+                        params: { mode: 3.0, hue: 0.0, linear: picker_view.base_rgba },
+                    )
                 frame(skin: Marker, offset_x: picker_view.alpha_x)
             }
-            stack(w: .fill, h: 14dp, bg: $StudioTokens.surface.track, a11y_label: "Exposure") as part exposure_track {
+            stack(w: .fill, h: 14dp, bg: $StudioTokens.surface.track, a11y_label: "Exposure")
+                as part exposure_track {
                 frame(skin: Marker, offset_x: picker_view.ev_x)
             }
             flow(dir: .row, wrap: true, gap: $StudioTokens.space.xs) {
-                button(value: "HSV", skin: PickerButton) as part sv_tab { on click => emit picker_command() }
-                button(key: "color-picker-okhsl", value: "OKHSL", skin: PickerButton) as part okhsl_tab {
+                button(value: "HSV", skin: PickerButton) as part sv_tab {
                     on click => emit picker_command()
                 }
-                button(value: "Linear", skin: PickerButton) as part linear_tab { on click => emit picker_command() }
-                button(value: "sRGB", skin: PickerButton) as part srgb_tab { on click => emit picker_command() }
-                button(value: "Hex", skin: PickerButton) as part hex_tab { on click => emit picker_command() }
+                button(key: "color-picker-okhsl", value: "OKHSL", skin: PickerButton)
+                    as part okhsl_tab {
+                    on click => emit picker_command()
+                }
+                button(value: "Linear", skin: PickerButton) as part linear_tab {
+                    on click => emit picker_command()
+                }
+                button(value: "sRGB", skin: PickerButton) as part srgb_tab {
+                    on click => emit picker_command()
+                }
+                button(value: "Hex", skin: PickerButton) as part hex_tab {
+                    on click => emit picker_command()
+                }
             }
             row(w: .fill, gap: $StudioTokens.space.xs) {
-                text_input(skin: PickerInput, value <=> hue using .enter, a11y_label: "Hue value") as part hue_number
-                text_input(skin: PickerInput, value <=> saturation using .enter, a11y_label: "Saturation") as part saturation_number
-                text_input(skin: PickerInput, value <=> tone using .enter, a11y_label: "Tone") as part tone_number
+                text_input(skin: PickerInput, value <=> hue using .enter, a11y_label: "Hue value")
+                    as part hue_number
+                text_input(
+                    skin: PickerInput,
+                    value <=> saturation using .enter,
+                    a11y_label: "Saturation",
+                ) as part saturation_number
+                text_input(skin: PickerInput, value <=> tone using .enter, a11y_label: "Tone")
+                    as part tone_number
             }
             row(w: .fill, gap: $StudioTokens.space.xs) {
-                text_input(skin: PickerInput, value <=> red using .enter, a11y_label: "Red channel") as part red_number
-                text_input(skin: PickerInput, value <=> green using .enter, a11y_label: "Green channel") as part green_number
-                text_input(skin: PickerInput, value <=> blue using .enter, a11y_label: "Blue channel") as part blue_number
-                text_input(skin: PickerInput, value <=> alpha using .enter, a11y_label: "Alpha channel") as part alpha_number
+                text_input(skin: PickerInput, value <=> red using .enter, a11y_label: "Red channel")
+                    as part red_number
+                text_input(
+                    skin: PickerInput,
+                    value <=> green using .enter,
+                    a11y_label: "Green channel",
+                ) as part green_number
+                text_input(
+                    skin: PickerInput,
+                    value <=> blue using .enter,
+                    a11y_label: "Blue channel",
+                ) as part blue_number
+                text_input(
+                    skin: PickerInput,
+                    value <=> alpha using .enter,
+                    a11y_label: "Alpha channel",
+                ) as part alpha_number
             }
             row(w: .fill, gap: $StudioTokens.space.xs, align_y: .center) {
-                text_input(key: "color-picker-ev", skin: PickerInput, value <=> exposure using .enter,
-                    a11y_label: "Exposure in stops", aria_invalid: picker_view.invalid_part == "exposure_number") as part exposure_number
-                text_input(skin: PickerInput, value <=> hex using .enter, a11y_label: "Hex color",
-                    aria_invalid: picker_view.invalid_part == "hex") as part hex
-                if picker_view.hex_sdr_preview { text("SDR preview", selectable: false) }
+                text_input(
+                    key: "color-picker-ev",
+                    skin: PickerInput,
+                    value <=> exposure using .enter,
+                    a11y_label: "Exposure in stops",
+                    aria_invalid: picker_view.invalid_part == "exposure_number",
+                ) as part exposure_number
+                text_input(
+                    skin: PickerInput,
+                    value <=> hex using .enter,
+                    a11y_label: "Hex color",
+                    aria_invalid: picker_view.invalid_part == "hex",
+                ) as part hex
+                if picker_view.hex_sdr_preview {
+                    text("SDR preview", selectable: false)
+                }
             }
             flow(dir: .row, wrap: true, gap: $StudioTokens.space.xs) {
-                button(value: "Save swatch", skin: PickerButton) as part save_swatch { on click => emit picker_command() }
-                button(value: "Eyedropper", skin: PickerButton, disabled: picker_view.sampling) as part eyedropper {
+                button(value: "Save swatch", skin: PickerButton) as part save_swatch {
                     on click => emit picker_command()
                 }
-                button(value: "Cancel sample", skin: PickerButton, disabled: !picker_view.sampling) as part cancel_eyedropper {
+                button(value: "Eyedropper", skin: PickerButton, disabled: picker_view.sampling)
+                    as part eyedropper {
                     on click => emit picker_command()
                 }
-                button(key: "color-picker-close", value: "Close", skin: PickerButton) as part close {
+                button(value: "Cancel sample", skin: PickerButton, disabled: !picker_view.sampling)
+                    as part cancel_eyedropper {
+                    on click => emit picker_command()
+                }
+                button(key: "color-picker-close", value: "Close", skin: PickerButton)
+                    as part close {
                     on click => emit picker_command()
                 }
                 for swatch in picker_swatches.saved key swatch.id {
-                    button(w: 22dp, skin: PickerButton, bg: swatch.display, a11y_label: swatch.label) as part saved_swatch {
+                    button(
+                        w: 22dp,
+                        skin: PickerButton,
+                        bg: swatch.display,
+                        a11y_label: swatch.label,
+                    ) as part saved_swatch {
                         on click => emit choose(swatch.color)
                     }
                 }
                 for swatch in picker_swatches.recent key swatch.id {
-                    button(w: 22dp, skin: PickerButton, bg: swatch.display, a11y_label: swatch.label) as part recent_swatch {
+                    button(
+                        w: 22dp,
+                        skin: PickerButton,
+                        bg: swatch.display,
+                        a11y_label: swatch.label,
+                    ) as part recent_swatch {
                         on click => emit choose(swatch.color)
                     }
                 }

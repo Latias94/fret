@@ -1,7 +1,7 @@
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId,
     PseudoState, UiValue, behaviors::LayerKind, observe::SnapshotMode, semantics::SemanticsRole,
-    text::TextLayoutCache,
+    text::{TextContent, TextLayoutCache},
 };
 use fret_host::session::HostedSurface;
 use fret_render::UiSurface;
@@ -42,9 +42,9 @@ pub(super) fn select_page(
     let segment = find_nodes_by_key(&ui.tree, toolbar, "segment")
         .into_iter()
         .find(|&segment| {
-            find_node_by_key(&ui.tree, segment, "segment_caption").is_some_and(|caption| {
-                matches!(ui.tree.kind(caption), Some(NodeKind::Text(value)) if value == label)
-            })
+            find_node_by_key(&ui.tree, segment, "segment_caption")
+                .and_then(|caption| ui.tree.text_content(caption))
+                .is_some_and(|value| value.as_str() == label)
         })
         .ok_or_else(|| format!("missing gallery section {label}"))?;
     click_node(gallery, APP_SURFACE, ui, segment, screen)?;
@@ -132,7 +132,7 @@ fn check_settings_error(
 fn check_settings_summary(ui: &HostedSurface, project: &str, samples: &str) -> Result<()> {
     for (key, expected) in [("committed_name", project), ("committed_samples", samples)] {
         let node = required(ui, key)?;
-        let Some(NodeKind::Text(actual)) = ui.tree.kind(node) else {
+        let Some(actual) = ui.tree.text_content(node) else {
             return Err(format!("expected text at {key}").into());
         };
         assert_eq!(actual.as_str(), expected, "{key}");
@@ -281,7 +281,7 @@ pub(super) fn verify_settings(
     step_headless(gallery, surface, ui, screen)?;
     let warning = required(ui, "settings_conflict")?;
     assert!(
-        matches!(ui.tree.kind(warning), Some(NodeKind::Text(message)) if message.contains("changed elsewhere"))
+        ui.tree.text_content(warning).is_some_and(|message| message.as_str().contains("changed elsewhere"))
     );
     let revision = ui.store.revision(path);
     click_node(gallery, surface, ui, save, screen)?;
@@ -450,8 +450,11 @@ pub(super) fn verify_staples(
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
     assert_eq!(ui.tree.focused(), Some(search));
     assert!(required(ui, "search_clear").is_err());
-    assert!(
-        matches!(ui.tree.kind(required(ui, "search_match_count")?), Some(NodeKind::Text(count)) if count.as_str() == "2")
+    assert_eq!(
+        ui.tree
+            .text_content(required(ui, "search_match_count")?)
+            .map(TextContent::as_str),
+        Some("2")
     );
     assert!(
         dispatch_gallery_event(gallery, surface, ui, InputEvent::TextCommit("jpeg".into()))
@@ -587,10 +590,8 @@ pub(super) fn verify_staples(
         .find(|&node| {
             ui.tree
                 .find_by_key(node, "switch_label")
-                .and_then(|label| ui.tree.kind(label))
-                .is_some_and(
-                    |kind| matches!(kind, NodeKind::Text(text) if text == "Show transfer activity"),
-                )
+                .and_then(|label| ui.tree.text_content(label))
+                .is_some_and(|text| text.as_str() == "Show transfer activity")
         })
         .ok_or("missing transfer activity switch trigger")?;
     click(gallery, ui, transfer)?;

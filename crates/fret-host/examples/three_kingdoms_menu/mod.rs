@@ -1,5 +1,7 @@
 pub mod art;
 pub mod gpu;
+#[path = "../support/sprite_bundle.rs"]
+mod sprite_bundle;
 pub mod state;
 pub mod window;
 

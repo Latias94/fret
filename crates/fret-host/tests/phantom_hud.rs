@@ -175,14 +175,22 @@ fn deterministic_smoke() {
     let bounds = hud.tree.visual_bounds(strike).unwrap();
     assert_eq!(Some(bounds), hud.tree.bounds(strike));
     assert_eq!(hud.tree.hit_test(hud.root(), center), Some(strike));
-    for node in hud.tree.snapshot(fret_core::observe::SnapshotMode::Public).nodes {
-        if let Some(value) = hud.tree.kind(node.id).and_then(|kind| kind.text_content())
+    for node in hud
+        .tree
+        .snapshot(fret_core::observe::SnapshotMode::Public)
+        .nodes
+    {
+        if let Some(value) = hud.tree.text_content(node.id)
             && let Some(runs) = hud.text.semantic_runs(&hud.tree, node.id)
         {
             assert!(
-                runs.iter().all(|run| value.as_str().get(run.bytes.clone()).is_some()),
+                runs.iter()
+                    .all(|run| value.as_str().get(run.bytes.clone()).is_some()),
                 "text geometry does not match node {:?} key {:?} kind {:?}: {:?}",
-                node.id, hud.tree.key(node.id), hud.tree.kind(node.id), runs
+                node.id,
+                hud.tree.key(node.id),
+                hud.tree.kind(node.id),
+                runs
             );
         }
     }

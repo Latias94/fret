@@ -1,13 +1,20 @@
 @fret(1)
-
 import { Icon, Icons } from "@fret_ui/icons"
+
 import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
 import { OutlinerRow } from "@fret_ui/studio/components/outliner_row.fret"
+
 import { IconButton } from "@fret_ui/studio/components/icon_button.fret"
 
-export { studio_dark as dark, studio_light as light, studio_high_contrast as high_contrast } from "@fret_ui/studio"
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
 
 extern outliner_query: String = "editor.outliner_query"
+
 extern outliner_selection: List<RowKey> = "editor.outliner_selection"
 
 struct RenameRequest {
@@ -16,13 +23,16 @@ struct RenameRequest {
 }
 
 action commit_rename(RenameRequest) = "editor.outliner_commit"
+
 action visibility(RowKey) = "editor.outliner_eye"
+
 action lock(RowKey) = "editor.outliner_lock"
+
 action layer(RowKey) = "editor.outliner_layer"
 
 export component EditorOutliner() {
-    computed guide_color: Color = $StudioTokens.border.subtle
-    computed match_color: Color = $StudioTokens.accent.primary
+    out guide_color: Color = $StudioTokens.border.subtle
+    out match_color: Color = $StudioTokens.accent.primary
 
     Outline {
         on rename(key, label) => emit commit_rename({ key: key, label: label })
@@ -49,6 +59,7 @@ component Outline() wraps headless::TreeView {
         row(w: .fill, pad: $StudioTokens.space.sm, gap: $StudioTokens.space.sm, align_y: .center) {
             text("Outliner", font_weight: 600, selectable: false)
             text_input(
+                key: "outline-search",
                 w: 1fr,
                 h: clamp(24dp, .fit, 60dp),
                 bg: $StudioTokens.surface.input,
@@ -61,7 +72,8 @@ component Outline() wraps headless::TreeView {
             )
         }
         stack(w: .fill, h: 1fr) {
-            scroll_view(key: "rows", w: .fill, h: .fill, axis: .y, focusable: false) as part viewport {
+            scroll_view(key: "rows", w: .fill, h: .fill, axis: .y, focusable: false)
+                as part viewport {
                 host_slot(key: "outline-content", w: .fill, h: .fit) as part content
             }
             text(
@@ -84,8 +96,14 @@ export component EditorOutlinerRow() {
     state row_key: RowKey = 0u64
     state label: String = ""
 
-    OutlinerRow(row_key: row_key, label: label, pooled: true, compact: true, key: "outline-row", h: 22dp)
-        as export part item = item: Skin<Paint> {
+    OutlinerRow(
+        row_key: row_key,
+        label: label,
+        pooled: true,
+        compact: true,
+        key: "outline-row",
+        h: 22dp,
+    ) as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>

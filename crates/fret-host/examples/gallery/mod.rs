@@ -60,9 +60,11 @@ const EXPORT_PNG: &str = "fret-ui-app.command.export-png";
 const EXPORT_JPEG: &str = "fret-ui-app.command.export-jpeg";
 const RENAME_ROW: &str = "fret-ui-studio.outliner.rename";
 const OPEN_STORY: &str = "showcase.story.";
+const MENU_SELECTION: &str = "gallery.menu_selection";
 
 const GALLERY_CHROME: &str = include_str!("chrome.fret");
 
+const APP_SHOWCASE: &str = include_str!("app_showcase.fret");
 const SHOWCASE: &str = include_str!("showcase.fret");
 const REGISTRIES: &[(&str, &str)] = &[
     ("app", "fret-ui-app"),
@@ -123,22 +125,39 @@ fn seed_gallery_store() -> DataStore {
         &mut store,
         "gallery.menu_items",
         [
-            record([("id", text("duplicate")), ("label", text("Duplicate")), ("shortcut", text("D"))]),
-            record([("id", text("divider")), ("separator", true.into())]),
-            record([
-                ("id", text("grid")), ("label", text("Include grid")),
-                ("kind", text("checkbox")), ("default_checked", false.into()),
-            ]),
-            record([
-                ("id", text("export")), ("label", text("Export")),
-                ("items", UiValue::List([("png", "PNG"), ("jpeg", "JPEG")].map(|(id, label)| {
-                    record([("id", text(id)), ("label", text(label))])
-                }).into())),
-            ]),
-            record([("id", text("archive")), ("label", text("Archive")), ("disabled", true.into())]),
+            menu_item(1, "Duplicate", [("shortcut", text("D"))]),
+            menu_item(2, "", [("separator", true.into())]),
+            menu_item(3, "Include grid", [("kind", text("checkbox"))]),
+            menu_item(4, "Export", [("items", UiValue::List([
+                menu_item(5, "PNG", []),
+                menu_item(6, "JPEG", []),
+            ].into()))]),
+            menu_item(7, "Archive", [("disabled", true.into())]),
         ],
     );
     store
+}
+
+fn menu_item(
+    id: u64,
+    label: &str,
+    overrides: impl IntoIterator<Item = (&'static str, UiValue)>,
+) -> UiValue {
+    record([
+        ("id", id.into()),
+        ("label", text(label)),
+        ("shortcut", UiValue::Null),
+        ("icon", UiValue::Null),
+        ("variant", text("default")),
+        ("disabled", false.into()),
+        ("checked", UiValue::Null),
+        ("default_checked", false.into()),
+        ("group", UiValue::Null),
+        ("kind", text("item")),
+        ("separator", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", UiValue::List(Default::default())),
+    ].into_iter().chain(overrides))
 }
 
 fn custom_tags() -> Vec<CustomTagSpec> {
@@ -243,7 +262,8 @@ fn showcase_fonts(headless: bool) -> TextLayoutCache {
     text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
     for bytes in [
         include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf").as_slice(),
-        include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf").as_slice(),
+        include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf")
+            .as_slice(),
     ] {
         text.register_font_blob(Blob::new(Arc::new(bytes)));
     }
@@ -347,9 +367,10 @@ impl GalleryApp {
                         .effective_command_shortcut(command.action, context)
                         .map(|chord| chord.label(ui.tree.shortcut_platform()));
                     Some(record([
-                        ("id", UiValue::I64(i64::from(command.action.0))),
+                        ("id", u64::from(command.action.0).into()),
                         ("label", text(&command.label)),
                         ("shortcut", text(shortcut.as_deref().unwrap_or(""))),
+                        ("detail", UiValue::Null),
                         (
                             "disabled",
                             UiValue::Bool(matches!(
@@ -401,16 +422,24 @@ impl GalleryApp {
         name: &str,
     ) -> Option<fret_core::PathId> {
         let mount = self.mounts.get(&id)?;
-        ["workspace_page", "craft_page", "studio_gallery", "collections_page"]
-            .into_iter()
-            .filter_map(|key| find_node_by_key(&ui.tree, ui.root, key))
-            .find_map(|scope| {
-                mount.state_path(Some(scope), name)
-                    .or_else(|| mount.module_local_path(&ui.store, scope, name))
-            })
-            .or_else(|| {
-                mount.live_nodes().find_map(|node| mount.state_path(Some(node), name))
-            })
+        [
+            "workspace_page",
+            "craft_page",
+            "studio_gallery",
+            "collections_page",
+        ]
+        .into_iter()
+        .filter_map(|key| find_node_by_key(&ui.tree, ui.root, key))
+        .find_map(|scope| {
+            mount
+                .state_path(Some(scope), name)
+                .or_else(|| mount.module_local_path(&ui.store, scope, name))
+        })
+        .or_else(|| {
+            mount
+                .live_nodes()
+                .find_map(|node| mount.state_path(Some(node), name))
+        })
     }
 
     fn get_local_str<'a>(
@@ -495,7 +524,11 @@ impl HostApp for GalleryApp {
             GalleryTheme::Light => ["app_light", "studio_light"],
             GalleryTheme::HighContrast => ["app_high_contrast", "studio_high_contrast"],
         };
-        mount.set_themes(runtime.frame.tree, runtime.frame.store, themes.map(Into::into))?;
+        mount.set_themes(
+            runtime.frame.tree,
+            runtime.frame.store,
+            themes.map(Into::into),
+        )?;
         let mut collection_error = None;
         runtime.flush_with_mount_deltas([&mut *mount], |tree, store, mount, delta| {
             if id == APP_SURFACE
@@ -734,10 +767,11 @@ impl HostApp for GalleryApp {
                     self.status = "Review notes cleared".into();
                 }
                 "gallery.menu.select" => {
-                    if let Some(value) = &payload {
-                        self.set_local(id, ui, "menu_selection", value.clone());
+                    if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                        let selection = ui.store.path(MENU_SELECTION);
+                        let _ = ui.store.set(selection, key.into());
+                        self.status = format!("Menu action: {key}");
                     }
-                    self.status = format!("Menu action: {arg}");
                 }
                 "gallery.apply" => {
                     self.status = "Applied workspace settings".into();
@@ -782,7 +816,7 @@ impl HostApp for GalleryApp {
                         command_context.or_else(|| self.palette_contexts.get(&id).cloned());
                     if let Some(action) = payload
                         .as_ref()
-                        .and_then(UiValue::as_i64)
+                        .and_then(UiValue::as_u64)
                         .and_then(|id| u32::try_from(id).ok())
                         .map(ActionId)
                         && let Some(opening) = opening
@@ -912,27 +946,21 @@ impl HostApp for GalleryApp {
 }
 
 fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
+    let app_blueprint = package::compile(
+        "app_showcase.fret",
+        &[("app_showcase.fret", APP_SHOWCASE), ("chrome.fret", GALLERY_CHROME)],
+        &[("app", "fret-ui-app")],
+    )?;
     let blueprint = package::compile(
         "showcase.fret",
         &[("showcase.fret", SHOWCASE), ("chrome.fret", GALLERY_CHROME)],
         REGISTRIES,
     )?;
     let tags = custom_tags();
-    let (mut app_ui, mut app_mount) = mount_showcase(
-        APP_SURFACE,
-        blueprint.clone(),
-        &tags,
-    )?;
-    let (mut studio_ui, mut studio_mount) = mount_showcase(
-        STUDIO_SURFACE,
-        blueprint.clone(),
-        &tags,
-    )?;
-    let (mut dual_ui, mut dual_mount) = mount_showcase(
-        DUAL_SURFACE,
-        blueprint,
-        &tags,
-    )?;
+    let (mut app_ui, mut app_mount) = mount_showcase(APP_SURFACE, app_blueprint, &tags)?;
+    let (mut studio_ui, mut studio_mount) =
+        mount_showcase(STUDIO_SURFACE, blueprint.clone(), &tags)?;
+    let (mut dual_ui, mut dual_mount) = mount_showcase(DUAL_SURFACE, blueprint, &tags)?;
 
     for (ui, mount) in [
         (&mut app_ui, &mut app_mount),
@@ -1806,8 +1834,9 @@ fn run_native() -> Result<()> {
 mod tests {
     use super::*;
     use fret_core::{
-        KeyChord, KeyCode, KeyStroke, NodeKind, PseudoState, observe::SnapshotMode,
+        KeyChord, KeyCode, KeyStroke, PseudoState, observe::SnapshotMode,
         semantics::SemanticsFlags,
+        text::TextContent,
     };
 
     const SCREEN: UiSurface = UiSurface::Offscreen {
@@ -1910,8 +1939,7 @@ mod tests {
             .spawn(|| {
                 let (mut gallery, mut surfaces) =
                     HeadlessGallery::new().map_err(|error| error.to_string())?;
-                let catalog = StoryCatalog::discover()
-                    .map_err(|error| error.to_string())?;
+                let catalog = StoryCatalog::discover().map_err(|error| error.to_string())?;
                 let mut stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)
                     .map_err(|error| error.to_string())?;
                 for (id, ui) in &mut surfaces {
@@ -2080,16 +2108,16 @@ mod tests {
 
                 extern readonly button_x: Int? = "test.button_x"
                 action theme(String) = "showcase.theme"
-                template Showcase {
-                    box &stage {
-                        button &theme_light {
-                            key: "theme_light"
-                            position: "absolute"
-                            inset-left: button_x ?? 0
-                            inset-top: 10px
-                            width: 48px
-                            height: 28px
-                            label: "Light"
+                export component DualShowcase() {
+                    stack(w: .fill, h: .fill) {
+                        button(
+                            key: "theme_light",
+                            offset_x: 1dp * (button_x ?? 0),
+                            offset_y: 10dp,
+                            w: 48dp,
+                            h: 28dp,
+                            a11y_label: "Light",
+                        ) {
                             on click => emit theme("light")
                         }
                     }
@@ -2261,7 +2289,7 @@ mod tests {
         click_node(&mut gallery, id, &mut ui, next, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(ui.tree.snapshot(SnapshotMode::Public).nodes.iter().any(|node| {
-            matches!(ui.tree.kind(node.id), Some(NodeKind::Text(label)) if label == "Cover.png")
+            ui.tree.text_content(node.id).map(TextContent::as_str) == Some("Cover.png")
         }));
         let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
         let paginated = ui
@@ -2413,8 +2441,8 @@ mod tests {
                 .contains(SemanticsFlags::CHECKED)
         );
         assert_eq!(
-            gallery.app.get_local_str(id, &ui, "menu_selection"),
-            Some("grid")
+            ui.store.get(ui.store.find_path(MENU_SELECTION).unwrap()),
+            Some(&3u64.into())
         );
         if ui
             .tree
@@ -2434,8 +2462,8 @@ mod tests {
         click_node(&mut gallery, id, &mut ui, choice, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert_eq!(
-            gallery.app.get_local_str(id, &ui, "menu_selection"),
-            Some("png")
+            ui.store.get(ui.store.find_path(MENU_SELECTION).unwrap()),
+            Some(&5u64.into())
         );
         Ok(())
     }
@@ -2478,16 +2506,13 @@ mod tests {
         );
         let mut text_cache = showcase_fonts(true);
         ui.step(frame, &mut text_cache, [&mut mount])?;
-        let find_part = |part| {
-            mount
-                .live_nodes()
-                .find(|&node| mount.part(node) == Some(part))
-        };
         let input = mount
             .live_nodes()
             .find(|&node| mount.part(node) == Some("input") && ui.tree.text_edit(node).is_some())
             .ok_or("missing password input part")?;
-        let submit = find_part("submit").ok_or("missing password submit part")?;
+        let submit = mount.live_nodes().find(|&node| {
+            ui.tree.authored_semantics(node).and_then(|semantics| semantics.label.as_deref()) == Some("Submit")
+        }).ok_or("missing password submit trigger")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
         let response = ui.controls.dispatch(
             &mut ui.tree,
@@ -2666,9 +2691,7 @@ mod tests {
         step_headless(&mut gallery, id, &mut ui, screen)?;
         let shortcut = find_node_by_key(&ui.tree, root, "showcase_palette_shortcut")
             .ok_or("missing shortcut label")?;
-        assert!(
-            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F2")
-        );
+        assert_eq!(ui.tree.text_content(shortcut).map(TextContent::as_str), Some("F2"));
 
         let rename = ui.store.action_interner_mut().intern(RENAME_ROW);
         assert!(ui.tree.commands_mut().remap(
@@ -2679,9 +2702,7 @@ mod tests {
             )))
         ));
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        assert!(
-            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F4")
-        );
+        assert_eq!(ui.tree.text_content(shortcut).map(TextContent::as_str), Some("F4"));
         let result = find_node_by_key(&ui.tree, root, "showcase_palette_result")
             .ok_or("missing Rename result")?;
         let previous = gallery.app.status.clone();

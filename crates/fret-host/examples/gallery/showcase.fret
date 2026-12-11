@@ -1,13 +1,20 @@
 @fret(1)
-
 import { AppTokens, Badge, Button, CardFrame, Dialog, Input, Switch } from "@fret_ui/app"
-import { Gallery as AppGallery } from "@fret_ui/app/gallery.fret"
-import { Gallery as StudioGallery } from "@fret_ui/studio/gallery.fret"
-import { StudioTokens } from "@fret_ui/studio"
-import { GalleryCommandPalette } from "@fret_ui/stories/app/_command_palette.fret"
-import { ShowcaseBar } from "./chrome.fret"
 
-export { dark as app_dark, light as app_light, high_contrast as app_high_contrast } from "@fret_ui/app"
+import { Gallery as StudioGallery } from "@fret_ui/studio/gallery.fret"
+
+import { StudioTokens } from "@fret_ui/studio"
+
+import { GalleryCommandPalette } from "@fret_ui/stories/app/_command_palette.fret"
+
+import { ShowcaseBar, current_theme } from "./chrome.fret"
+
+export {
+    dark as app_dark,
+    light as app_light,
+    high_contrast as app_high_contrast,
+} from "@fret_ui/app"
+
 export { studio_dark, studio_light, studio_high_contrast } from "@fret_ui/studio"
 
 struct ShowcaseSettings {
@@ -15,29 +22,27 @@ struct ShowcaseSettings {
     samples: Int
 }
 
-extern render_quality: String? = "gallery.render_quality"
-extern readonly current_theme: String? = "showcase.theme"
 extern readonly committed_settings: ShowcaseSettings = "showcase.settings"
+
 extern readonly settings_can_undo: Bool? = "showcase.settings_can_undo"
 
 action settings_opened() = "preview.settings.open"
-action settings_reloaded() = "preview.settings.reload"
-action settings_closed() = "preview.settings.close"
-action settings_saved() = "preview.settings.save"
-action settings_undone() = "preview.settings.undo"
 
-export component AppShowcase() {
-    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $AppTokens.surface.base) {
-        ShowcaseBar(view: "app")
-        AppGallery(hosted_collections: true, selected_render_quality <=> render_quality, h: 1fr)
-    }
-}
+action settings_reloaded() = "preview.settings.reload"
+
+action settings_closed() = "preview.settings.close"
+
+action settings_saved() = "preview.settings.save"
+
+action settings_undone() = "preview.settings.undo"
 
 export component StudioShowcase() {
     col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base) {
         ShowcaseBar(view: "studio")
         col(w: .fill, h: 1fr, pad: 8dp) {
-            StudioGallery(palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark)
+            StudioGallery(
+                palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark,
+            )
         }
         GalleryCommandPalette()
     }
@@ -68,14 +73,27 @@ export component DualShowcase() {
                 ) {
                     fill {
                         Badge(label: "Ready", tone: .Success)
-                        text(f"Project: {committed_settings.name}", key: "committed_name", color: $AppTokens.text.primary)
-                        text(f"Samples: {committed_settings.samples}", key: "committed_samples", color: $AppTokens.text.primary)
+                        text(
+                            f"Project: {committed_settings.name}",
+                            key: "committed_name",
+                            color: $AppTokens.text.primary,
+                        )
+                        text(
+                            f"Samples: {committed_settings.samples}",
+                            key: "committed_samples",
+                            color: $AppTokens.text.primary,
+                        )
                         Switch(label: "Live preview sync", checked <=> live_sync)
                         Dialog(
-                            open <=> settings_open, title: "Project settings",
-                            trigger_label: "Edit project settings", confirm_label: "Save",
-                            request_open: true, request_close: true, request_dismiss: true,
-                            show_cancel: true, show_confirm: true,
+                            open <=> settings_open,
+                            title: "Project settings",
+                            trigger_label: "Edit project settings",
+                            confirm_label: "Save",
+                            request_open: true,
+                            request_close: true,
+                            request_dismiss: true,
+                            show_cancel: true,
+                            show_confirm: true,
                         ) {
                             on open => emit settings_opened()
                             on close => emit settings_closed()
@@ -86,35 +104,64 @@ export component DualShowcase() {
                                     if settings_stale {
                                         text(
                                             "Project settings changed elsewhere. Reload to edit the current values.",
-                                            key: "settings_conflict", role: .alert, a11y_live: .assertive,
+                                            key: "settings_conflict",
+                                            role: .alert,
+                                            a11y_live: .assertive,
                                             color: $AppTokens.status.warning,
                                         )
-                                        Button(label: "Reload settings", variant: .Outline, test_id: "settings-reload") {
+                                        Button(
+                                            label: "Reload settings",
+                                            variant: .Outline,
+                                            test_id: "settings-reload",
+                                        ) {
                                             on activate => emit settings_reloaded()
                                         }
                                     }
-                                    Input(label: "Project name", value <=> draft_name, autofocus: true)
                                     Input(
-                                        label: "Samples", description: settings_error == "" ? "Range: 1–64 samples." : "",
-                                        error: settings_error, value <=> draft_samples, numeric: true,
+                                        label: "Project name",
+                                        value <=> draft_name,
+                                        autofocus: true,
+                                    )
+                                    Input(
+                                        label: "Samples",
+                                        description: settings_error == "" ? "Range: 1–64 samples." : "",
+                                        error: settings_error,
+                                        value <=> draft_samples,
+                                        numeric: true,
                                     )
                                     if settings_dirty {
-                                        text("Unsaved changes", key: "settings_dirty", role: .status, color: $AppTokens.text.primary)
+                                        text(
+                                            "Unsaved changes",
+                                            key: "settings_dirty",
+                                            role: .status,
+                                            color: $AppTokens.text.primary,
+                                        )
                                     }
                                 }
                             }
                         }
-                        Button(label: "Undo settings change", variant: .Ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
+                        Button(
+                            label: "Undo settings change",
+                            variant: .Ghost,
+                            disabled: !(settings_can_undo ?? false),
+                            test_id: "settings-undo",
+                        ) {
                             on activate => emit settings_undone()
                         }
                     }
                 }
             }
             col(
-                w: 1fr, h: .fill, pad: 6dp, bg: $StudioTokens.surface.base,
-                border: { width: 1dp, color: $StudioTokens.border.subtle }, radius: $StudioTokens.radius.sm,
+                w: 1fr,
+                h: .fill,
+                pad: 6dp,
+                bg: $StudioTokens.surface.base,
+                border: { width: 1dp, color: $StudioTokens.border.subtle },
+                radius: $StudioTokens.radius.sm,
             ) {
-                StudioGallery(palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark)
+                StudioGallery(
+                    palette: current_theme == "light" ? .Light : current_theme == "high-contrast" ? .HighContrast : .Dark,
+                )
             }
         }
         GalleryCommandPalette()

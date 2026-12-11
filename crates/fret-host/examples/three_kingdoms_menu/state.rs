@@ -7,23 +7,43 @@ use fret_base::{BaseRuntime, UiSurfaceRuntime};
 use fret_core::{
     InputEvent, InputResponse, KeyCode, NavDirection, NodeId, PathId, SeatId, UiAction, UiTree,
     input::DispatchOptions,
-    layout::ViewportMetrics,
+    layout::{Length, ViewportMetrics},
     paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore, SurfaceEnvironment, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    parse_blueprint,
-    patch::MountedBlueprint,
+    runtime::{BundleMountOptions, MountedBundle},
 };
 use fret_render::{DrawList, TextureId, UiSurface};
 
 use super::art::{self, SpriteArt};
+use super::sprite_bundle::SpriteBundle;
 
 pub const SIZE: [u32; 2] = [1200, 675];
 pub const STAGE_SLOT: u32 = 12;
 const SOURCE: &str = include_str!("../../../../examples/three_kingdoms_menu.fret");
+const ACTIONS: &[&str] = &[
+    "tk.open_menu",
+    "tk.close_menu",
+    "tk.replay_opening",
+    "tk.toggle_slowmo",
+    "tk.back_to_main",
+    "tk.menu.0",
+    "tk.menu.1",
+    "tk.menu.2",
+    "tk.menu.3",
+    "tk.hero.0",
+    "tk.hero.1",
+    "tk.hero.2",
+    "tk.hero.3",
+    "tk.sub.0",
+    "tk.sub.1",
+    "tk.sub.2",
+    "tk.sub.3",
+    "tk.sub.confirm",
+];
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -593,13 +613,18 @@ fn set(store: &mut DataStore, path: &str, value: impl Into<UiValue>) -> PathId {
     id
 }
 
+fn percent(value: f32) -> UiValue {
+    UiValue::Length(Length::Percent(value))
+}
+
 pub struct Showcase {
     pub tree: UiTree,
     pub text: TextLayoutCache,
     pub list: DrawList,
     pub sprites: Vec<SpriteArt>,
     store: DataStore,
-    mount: MountedBlueprint,
+    mount: MountedBundle,
+    assets: SpriteBundle,
     base: BaseRuntime,
     paint: PaintCache,
     paths: Paths,
@@ -637,44 +662,19 @@ impl Showcase {
         tree.set_cue_capacity(32);
         let mut store = DataStore::new();
         let mut base = BaseRuntime::default();
-        let sprites = art::load_all_sprites()?;
-
-        // Register fixed UI icons
-        set(
-            &mut store,
-            "tk.avatar0",
-            UiValue::Texture(art::TEX_AVATAR_ZY),
-        );
-        set(
-            &mut store,
-            "tk.avatar1",
-            UiValue::Texture(art::TEX_AVATAR_LU_BU),
-        );
-        set(
-            &mut store,
-            "tk.avatar2",
-            UiValue::Texture(art::TEX_AVATAR_ZHUGE),
-        );
-        set(
-            &mut store,
-            "tk.avatar3",
-            UiValue::Texture(art::TEX_AVATAR_DIAOCHAN),
-        );
-        set(
-            &mut store,
-            "tk.crown_texture",
-            UiValue::Texture(art::TEX_CROWN),
-        );
-        set(
-            &mut store,
-            "tk.ribbon_texture",
-            UiValue::Texture(art::TEX_RIBBON),
-        );
-        set(
-            &mut store,
-            "tk.stamp_texture",
-            UiValue::Texture(art::TEX_STAMP_EQUIPPED),
-        );
+        let art::SceneArt { sprites, pngs } = art::load_all_sprites()?;
+        let assets = SpriteBundle::compile("three_kingdoms_menu", SOURCE, pngs)?;
+        for (path, texture) in [
+            ("tk.avatar0", art::TEX_AVATAR_ZY),
+            ("tk.avatar1", art::TEX_AVATAR_LU_BU),
+            ("tk.avatar2", art::TEX_AVATAR_ZHUGE),
+            ("tk.avatar3", art::TEX_AVATAR_DIAOCHAN),
+            ("tk.crown_texture", art::TEX_CROWN),
+            ("tk.ribbon_texture", art::TEX_RIBBON),
+            ("tk.stamp_texture", art::TEX_STAMP_EQUIPPED),
+        ] {
+            set(&mut store, path, assets.image(texture)?);
+        }
 
         let paths = Paths {
             show_overworld: set(&mut store, "tk.show_overworld", UiValue::Bool(false)),
@@ -693,17 +693,17 @@ impl Showcase {
             hero_texture: set(
                 &mut store,
                 "tk.hero_texture",
-                UiValue::Texture(art::TEX_ZY_F4),
+                assets.image(art::TEX_ZY_F4)?,
             ),
             hero_inspect_texture: set(
                 &mut store,
                 "tk.hero_inspect_texture",
-                UiValue::Texture(art::TEX_ZY_INSPECT),
+                assets.image(art::TEX_ZY_INSPECT)?,
             ),
             hero_crest_texture: set(
                 &mut store,
                 "tk.hero_crest_texture",
-                UiValue::Texture(art::TEX_CREST_ZY),
+                assets.image(art::TEX_CREST_ZY)?,
             ),
             hero_silhouette: set(&mut store, "tk.hero_silhouette", UiValue::Bool(false)),
             hero_left: set(&mut store, "tk.hero_left", UiValue::F64(86.0)),
@@ -744,8 +744,8 @@ impl Showcase {
             hero_bio: set(&mut store, "tk.hero_bio", ""),
             hero_hp_text: set(&mut store, "tk.hero_hp_text", "HP 860 / 920"),
             hero_sp_text: set(&mut store, "tk.hero_sp_text", "SP 220 / 260"),
-            hero_hp_bar: set(&mut store, "tk.hero_hp_bar", "93%"),
-            hero_sp_bar: set(&mut store, "tk.hero_sp_bar", "85%"),
+            hero_hp_bar: set(&mut store, "tk.hero_hp_bar", percent(93.0)),
+            hero_sp_bar: set(&mut store, "tk.hero_sp_bar", percent(85.0)),
             footer_quote: set(
                 &mut store,
                 "tk.footer_quote",
@@ -787,22 +787,22 @@ impl Showcase {
                 set(
                     &mut store,
                     "tk.row0_icon",
-                    UiValue::Texture(art::TEX_FX_PIERCE),
+                    assets.image(art::TEX_FX_PIERCE)?,
                 ),
                 set(
                     &mut store,
                     "tk.row1_icon",
-                    UiValue::Texture(art::TEX_FX_THUNDER),
+                    assets.image(art::TEX_FX_THUNDER)?,
                 ),
                 set(
                     &mut store,
                     "tk.row2_icon",
-                    UiValue::Texture(art::TEX_FX_SWIFT),
+                    assets.image(art::TEX_FX_SWIFT)?,
                 ),
                 set(
                     &mut store,
                     "tk.row3_icon",
-                    UiValue::Texture(art::TEX_FX_GUARD),
+                    assets.image(art::TEX_FX_GUARD)?,
                 ),
             ],
             row_selected: [
@@ -826,22 +826,32 @@ impl Showcase {
                 set(&mut store, "tk.stat4_val", "89"),
             ],
             stat_bar: [
-                set(&mut store, "tk.stat0_bar", "97%"),
-                set(&mut store, "tk.stat1_bar", "92%"),
-                set(&mut store, "tk.stat2_bar", "78%"),
-                set(&mut store, "tk.stat3_bar", "96%"),
-                set(&mut store, "tk.stat4_bar", "89%"),
+                set(&mut store, "tk.stat0_bar", percent(97.0)),
+                set(&mut store, "tk.stat1_bar", percent(92.0)),
+                set(&mut store, "tk.stat2_bar", percent(78.0)),
+                set(&mut store, "tk.stat3_bar", percent(96.0)),
+                set(&mut store, "tk.stat4_bar", percent(89.0)),
             ],
             stat_delta_hint: set(&mut store, "tk.stat_delta_hint", "当前已装备：龙胆亮银枪"),
         };
 
-        let mount = base.mount(
+        let extern_paths: Vec<_> = store
+            .inspect_paths(usize::MAX)
+            .map(|(path, _, _)| path)
+            .collect();
+        let mount = assets.bundle.mount(
+            "ThreeKingdomsMenu",
             &mut tree,
             &mut store,
-            parse_blueprint(SOURCE)?,
-            "ThreeKingdomsMenu",
-            Default::default(),
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                actions: ACTIONS,
+                tags: fret_base::CONTROL_TAGS,
+                textures: &assets.textures,
+                ..Default::default()
+            },
         )?;
+        base.attach_bundle(&mut tree, &mut store, &mount)?;
 
         // Enable system fonts so PingFang SC (macOS) / Microsoft YaHei (Windows) / Noto CJK render crisply!
         let mut text = TextLayoutCache::with_system_fonts();
@@ -865,6 +875,7 @@ impl Showcase {
             sprites,
             store,
             mount,
+            assets,
             base,
             paint: PaintCache::new(),
             paths,
@@ -897,7 +908,7 @@ impl Showcase {
             hero_cam_scale: Spring::new(0.98, 260.0, 20.0),
         };
         app.start_opening();
-        app.sync_store();
+        app.sync_store()?;
         app.flush()?;
         Ok(app)
     }
@@ -1091,6 +1102,12 @@ impl Showcase {
 
     pub fn advance(&mut self, surface: UiSurface, dt: Duration) -> Result<()> {
         self.frame += 1;
+        let viewport = ViewportMetrics::new(surface.logical_size().into());
+        self.mount.set_surface_environment(SurfaceEnvironment::new(
+            viewport,
+            surface.scale_factor(),
+            1.0,
+        ));
         let raw_dt = dt.as_secs_f32().min(0.05);
         let sim_dt = if self.slow_mo { raw_dt / 2.4 } else { raw_dt };
         self.elapsed += sim_dt;
@@ -1148,7 +1165,7 @@ impl Showcase {
         self.parallax_x.step(sim_dt);
         self.hero_cam_scale.step(sim_dt);
 
-        self.sync_store();
+        self.sync_store()?;
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, dt);
         let _ = self.tree.tick_animations_for_frame(self.frame, raw_dt);
@@ -1157,21 +1174,20 @@ impl Showcase {
 
         let input = SurfaceFrameInput::new(
             self.root(),
-            ViewportMetrics::new(surface.logical_size().into()),
+            viewport,
             surface.scale_factor(),
             raw_dt,
         )
         .for_surface(surface)
         .with_frame_epoch(self.frame);
-        let (runtime, _) = self.surface_runtime();
-        runtime.finish(input, |input, tree, text| {
+        self.surface_runtime().finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
         });
         Ok(())
     }
 
-    fn sync_store(&mut self) {
+    fn sync_store(&mut self) -> Result<()> {
         let hero = &self.roster[self.hero_idx];
         let show_overworld = self.screen == Screen::Overworld;
         let show_subscreen = matches!(self.screen, Screen::SubMenu(_));
@@ -1313,14 +1329,14 @@ impl Showcase {
 
         let _ = self
             .store
-            .set(self.paths.hero_texture, UiValue::Texture(tex));
+            .set(self.paths.hero_texture, self.assets.image(tex)?);
         let _ = self.store.set(
             self.paths.hero_inspect_texture,
-            UiValue::Texture(hero.inspect_tex),
+            self.assets.image(hero.inspect_tex)?,
         );
         let _ = self.store.set(
             self.paths.hero_crest_texture,
-            UiValue::Texture(hero.crest_tex),
+            self.assets.image(hero.crest_tex)?,
         );
         let _ = self
             .store
@@ -1398,14 +1414,8 @@ impl Showcase {
         );
         let hp_pct = ((hero.hp as f32 / hero.max_hp as f32) * 100.0).clamp(0.0, 100.0);
         let sp_pct = ((hero.sp as f32 / hero.max_sp as f32) * 100.0).clamp(0.0, 100.0);
-        let _ = self.store.set(
-            self.paths.hero_hp_bar,
-            format!("{hp_pct:.0}%").as_str().into(),
-        );
-        let _ = self.store.set(
-            self.paths.hero_sp_bar,
-            format!("{sp_pct:.0}%").as_str().into(),
-        );
+        let _ = self.store.set(self.paths.hero_hp_bar, percent(hp_pct));
+        let _ = self.store.set(self.paths.hero_sp_bar, percent(sp_pct));
         let _ = self.store.set(
             self.paths.footer_quote,
             hero.menu_quotes[self.menu_idx].into(),
@@ -1432,7 +1442,7 @@ impl Showcase {
                 .set(self.paths.stat_val[i], format!("{v}").as_str().into());
             let _ = self
                 .store
-                .set(self.paths.stat_bar[i], format!("{v}%").as_str().into());
+                .set(self.paths.stat_bar[i], percent(v as f32));
         }
 
         // Sub-screen rows & labels
@@ -1487,7 +1497,7 @@ impl Showcase {
                     let _ = self.store.set(self.paths.row_desc[i], e.desc.into());
                     let _ = self
                         .store
-                        .set(self.paths.row_icon[i], UiValue::Texture(e.icon));
+                        .set(self.paths.row_icon[i], self.assets.image(e.icon)?);
                     let _ = self.store.set(
                         self.paths.row_selected[i],
                         UiValue::Bool(self.sub_row_idx == i),
@@ -1511,7 +1521,7 @@ impl Showcase {
                     let _ = self.store.set(self.paths.row_desc[i], s.desc.into());
                     let _ = self
                         .store
-                        .set(self.paths.row_icon[i], UiValue::Texture(s.icon));
+                        .set(self.paths.row_icon[i], self.assets.image(s.icon)?);
                     let _ = self.store.set(
                         self.paths.row_selected[i],
                         UiValue::Bool(self.sub_row_idx == i),
@@ -1537,7 +1547,7 @@ impl Showcase {
                     let _ = self.store.set(self.paths.row_desc[i], it.desc.into());
                     let _ = self
                         .store
-                        .set(self.paths.row_icon[i], UiValue::Texture(it.icon));
+                        .set(self.paths.row_icon[i], self.assets.image(it.icon)?);
                     let _ = self.store.set(
                         self.paths.row_selected[i],
                         UiValue::Bool(self.sub_row_idx == i),
@@ -1549,6 +1559,7 @@ impl Showcase {
             }
             _ => {}
         }
+        Ok(())
     }
 
     pub fn dispatch(&mut self, event: InputEvent) -> Result<InputResponse> {
@@ -1639,7 +1650,7 @@ impl Showcase {
         self.drain_actions()
     }
 
-    fn surface_runtime(&mut self) -> (UiSurfaceRuntime<'_>, &mut MountedBlueprint) {
+    fn surface_runtime(&mut self) -> UiSurfaceRuntime<'_> {
         let frame = SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -1647,15 +1658,13 @@ impl Showcase {
             paint_cache: &mut self.paint,
             draw_list: &mut self.list,
         };
-        (
-            UiSurfaceRuntime::new(frame, &mut self.base),
-            &mut self.mount,
-        )
+        UiSurfaceRuntime::new(frame, &mut self.base)
     }
 
     fn drain_actions(&mut self) -> Result<()> {
-        let (mut runtime, mount) = self.surface_runtime();
-        let batch = runtime.publish([mount], |_, _, _, _| {})?;
+        let batch = self.store.publish_frame(&mut self.tree, [])?;
+        self.base
+            .settle_bundle_edits(&mut self.tree, &mut self.store, &self.mount, &batch.settlements);
         for request in batch.confirmations {
             self.store.resolve_confirmation(&self.tree, request, false);
         }
@@ -1725,7 +1734,44 @@ impl Showcase {
 
     fn flush(&mut self) -> Result<()> {
         self.base
-            .flush(&mut self.tree, &mut self.store, &mut self.mount)?;
+            .flush_bundle(&mut self.tree, &mut self.store, &mut self.mount)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_render::DrawCmd;
+
+    use super::*;
+
+    #[test]
+    fn verified_assets_follow_the_selected_hero_offscreen() -> Result<()> {
+        let surface = UiSurface::Offscreen {
+            width: SIZE[0] as f32,
+            height: SIZE[1] as f32,
+            scale_factor: 1.0,
+        };
+        let mut showcase = Showcase::new()?;
+        showcase.enter_main_menu_settled();
+        showcase.advance(surface, Duration::ZERO)?;
+        assert!(showcase.list.commands().iter().any(
+            |command| matches!(command, DrawCmd::RenderSlot { id: STAGE_SLOT, .. })
+        ));
+        assert!(showcase.list.commands().iter().any(
+            |command| matches!(command, DrawCmd::Sprite { texture, .. } if *texture == art::TEX_AVATAR_ZY)
+        ));
+
+        showcase.select_hero(1);
+        showcase.open_subscreen(0);
+        showcase.advance(surface, Duration::ZERO)?;
+        assert!(showcase.list.commands().iter().any(
+            |command| matches!(command, DrawCmd::Sprite { texture, .. } if *texture == art::TEX_LU_BU_INSPECT)
+        ));
+        assert_eq!(
+            showcase.store.get(showcase.paths.hero_hp_bar),
+            Some(&percent(100.0 * showcase.roster[1].hp as f32 / showcase.roster[1].max_hp as f32)),
+        );
         Ok(())
     }
 }

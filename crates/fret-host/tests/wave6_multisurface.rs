@@ -9,12 +9,11 @@ use std::{
 use fret_base::{BaseRuntime, CONTROL_TAGS, UiSurfaceRuntime, WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, EditPhase, FrameClockSample, InputResponse, NodeId, PointerButton, PointerId,
-    PseudoState, UiAction,
-    UiTree, input::PointerPhase, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache,
+    PseudoState, UiAction, UiTree, input::PointerPhase, layout::ViewportMetrics, paint::PaintCache,
+    text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, TextureResolution, UiValue,
-    asset::AssetUri,
+    DataStore, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{CompiledModule, MountOptions, MountedBlueprint},
@@ -59,7 +58,7 @@ export component Hud() {
 
 export component Studio() {
     col {
-        viewport(key: "scene", w: 96dp, h: 64dp, texture: "rt://studio/scene", interactive: true)
+        viewport(key: "scene", w: 96dp, h: 64dp, interactive: true)
         frame(w: 96dp, h: 16dp, bg: tint)
     }
 }
@@ -87,16 +86,22 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     let save_open = store.path("app.save_open");
     assert!(store.set(tint, UiValue::Color(TINTS[0])));
     assert!(store.set(save_open, UiValue::Bool(false)));
-    let scene = AssetUri::new("rt://studio/scene").unwrap();
     let mut gpu = Gpu::try_new();
     if let Some(gpu) = &mut gpu {
         gpu.register_scene();
     }
-    assert!(store.set_texture_resolution(&scene, TextureResolution::Ready(SCENE_TEXTURE)));
 
     let mut narrow = MountedSurface::new(&program, &mut store, "Hud", screen(NARROW));
     let mut wide = MountedSurface::new(&program, &mut store, "Hud", screen(WIDE));
     let mut studio = MountedSurface::new(&program, &mut store, "Studio", studio_surface());
+    let viewport = studio.node("scene");
+    studio.tree.set_texture_resource(
+        viewport,
+        fret_core::TextureResource {
+            resolution: Some(fret_core::TextureResolution::Ready(SCENE_TEXTURE)),
+            ..Default::default()
+        },
+    ).unwrap();
     let mut app = MountedSurface::new(&program, &mut store, "App", screen(APP));
     let mut lists: [DrawList; 4] = Default::default();
     for (surface, list) in [&mut narrow, &mut wide, &mut studio, &mut app]
@@ -154,7 +159,6 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     );
     narrow.trigger(&mut store, "hud.fire", None);
 
-    let viewport = studio.node("scene");
     let hit = studio.pointer(&mut store, [36.0, 24.0], PointerPhase::Move([0.0; 2]));
     assert_eq!(hit.viewport_hit, Some((viewport, [36.0, 24.0])));
     assert!(studio.actions(&mut store).is_empty());

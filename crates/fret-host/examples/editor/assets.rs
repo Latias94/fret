@@ -52,7 +52,7 @@ impl AssetBrowser {
     }
 
     pub fn seed(store: &mut DataStore) {
-        set_value(store, "editor.grid_height", 0.into());
+        set_value(store, "editor.grid_height", UiValue::F64(0.0));
         set_value(store, "editor.grid_zoom", 96.into());
         set_value(
             store,
@@ -90,7 +90,7 @@ impl AssetBrowser {
         let band = self.grid.cell_of(&anchor.key).or_else(|| {
             let index = previous
                 .iter()
-                .position(|item| asset_key(item) == anchor.key.as_str())?;
+                .position(|item| asset_key(item).map(RowKey::Uint).as_ref() == Some(&anchor.key))?;
             let mut before = previous[..index].iter().rev();
             let mut after = previous[index + 1..].iter();
             loop {
@@ -102,7 +102,7 @@ impl AssetBrowser {
                     .into_iter()
                     .chain(previous)
                     .filter_map(asset_key)
-                    .find_map(|key| self.grid.cell_of(&key.into()))
+                    .find_map(|key| self.grid.cell_of(&RowKey::Uint(key)))
                 {
                     return Some(cell);
                 }
@@ -131,8 +131,8 @@ impl AssetBrowser {
         Ok(())
     }
 
-    pub fn select(&mut self, key: &str, modifiers: Modifiers) {
-        self.grid.select_item(&key.into(), modifiers);
+    pub fn select(&mut self, key: &RowKey, modifiers: Modifiers) {
+        self.grid.select_item(key, modifiers);
     }
 
     pub fn merge_visible_selection(&mut self, store: &DataStore, keys: &[UiValue]) {
@@ -149,8 +149,8 @@ impl AssetBrowser {
         };
         // The listbox proposes selection only for its mounted window.
         for key in tiles.iter().filter_map(asset_key) {
-            let requested = keys.iter().any(|value| value.as_str() == Some(key));
-            let key = RowKey::from(key);
+            let requested = keys.iter().any(|value| value.as_u64() == Some(key));
+            let key = RowKey::Uint(key);
             if self.grid.selected().contains(&key) != requested {
                 self.grid.select_item(&key, toggle);
             }
@@ -162,10 +162,10 @@ impl AssetBrowser {
             .grid
             .selected()
             .iter()
-            .filter_map(RowKey::as_str)
+            .map(RowKey::to_value)
             .collect();
-        keys.sort_unstable();
-        UiValue::List(keys.into_iter().map(UiValue::from).collect())
+        keys.sort_unstable_by_key(UiValue::as_u64);
+        UiValue::List(keys.into())
     }
 
     pub fn sync(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
@@ -173,7 +173,7 @@ impl AssetBrowser {
             return Ok(());
         };
         let inventory = store
-            .find_path("editor.asset_tiles")
+            .find_path("editor.asset_inventory")
             .and_then(|path| store.get(path));
         let replacement = match inventory {
             Some(UiValue::List(rows))
@@ -264,7 +264,7 @@ impl AssetBrowser {
                 .iter()
                 .filter_map(|row| {
                     Some(GridItem {
-                        key: asset_key(row)?.into(),
+                        key: RowKey::Uint(asset_key(row)?),
                         value: row.clone(),
                     })
                 })
@@ -403,8 +403,8 @@ fn tile_height(zoom: u32) -> f64 {
     (f64::from(zoom) * 0.72).round() + GAP
 }
 
-fn asset_key(row: &UiValue) -> Option<&str> {
-    row.as_object()?.get("id")?.as_str()
+fn asset_key(row: &UiValue) -> Option<u64> {
+    row.as_object()?.get("id")?.as_u64()
 }
 
 #[cfg(test)]
@@ -413,7 +413,7 @@ mod tests {
 
     fn inventory(keys: impl IntoIterator<Item = usize>) -> Arc<[UiValue]> {
         keys.into_iter()
-            .map(|key| UiValue::Object(Arc::new([("id".into(), key.to_string().into())].into())))
+            .map(|key| UiValue::Object(Arc::new([("id".into(), (key as u64).into())].into())))
             .collect()
     }
 

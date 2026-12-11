@@ -17,6 +17,7 @@ use fret_wgpu::BatchBreak;
 use super::{Result, set_value};
 
 const OPEN_PATH: &str = "editor.devtools_open";
+const LIGHT_PATH: &str = "host.devtools.light";
 
 #[derive(Debug)]
 pub(super) struct Diagnostics {
@@ -35,13 +36,7 @@ impl Diagnostics {
             .compile(&[DevToolsParts::TAGS, CONTROL_TAGS].concat())?;
         Ok(Self {
             tools: DevTools::default(),
-            skin: DevToolsSkin::new(
-                module,
-                "HostDevTools",
-                "HostDevToolsRow",
-                24.0,
-                32,
-            ),
+            skin: DevToolsSkin::new(module, "HostDevTools", "HostDevToolsRow", 24.0, 32),
             parent,
             surface: None,
             marks: Vec::new(),
@@ -59,6 +54,7 @@ impl Diagnostics {
             self.tools.close(&mut ui.tree, &mut ui.store, mounts)?;
             self.closed(ui);
         } else {
+            sync_appearance(&ui.tree, &mut ui.store, ui.root);
             self.tools.open(
                 &mut ui.tree,
                 &mut ui.store,
@@ -221,12 +217,7 @@ impl Diagnostics {
         let Some(surface) = self.surface else {
             return Ok(());
         };
-        let light = store
-            .surface_environment_path(tree.id(), surface.root, "$env.color-scheme")
-            .and_then(|path| store.get(path))
-            .and_then(fret_core::UiValue::as_str)
-            == Some("light");
-        set_value(store, "host.devtools.light", light.into());
+        sync_appearance(tree, store, surface.root);
         self.tools.sync(tree, store, mounts)?;
         let marks = self.tools.overlay_descriptors(tree, store);
         if marks != self.marks {
@@ -241,6 +232,15 @@ impl Diagnostics {
             .then(|| self.tools.parts().map(|parts| parts.perf_plot))
             .flatten()
     }
+}
+
+fn sync_appearance(tree: &UiTree, store: &mut DataStore, root: NodeId) {
+    let light = store
+        .surface_environment_path(tree.id(), root, "$env.color-scheme")
+        .and_then(|path| store.get(path))
+        .and_then(fret_core::UiValue::as_str)
+        == Some("light");
+    set_value(store, LIGHT_PATH, light.into());
 }
 
 impl PaintOverlay for Diagnostics {
@@ -333,6 +333,7 @@ mod tests {
         fn new() -> Self {
             let mut tree = UiTree::new();
             let mut store = DataStore::new();
+            set_value(&mut store, OPEN_PATH, false.into());
             let subject = mount_blueprint(
                 &mut tree,
                 &mut store,
@@ -363,7 +364,7 @@ mod tests {
             let root = subject.root();
             let ui = HostedSurface::new(tree, store, fret_base::BaseRuntime::default(), root);
             let diagnostics =
-                Diagnostics::new(subject.host_slot("devtools_slot").unwrap()).unwrap();
+                Diagnostics::new(super::super::find(&ui, "devtools_slot").unwrap()).unwrap();
             let mut scene = Self {
                 ui,
                 subject,
