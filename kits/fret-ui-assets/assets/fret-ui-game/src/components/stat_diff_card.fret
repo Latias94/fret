@@ -16,17 +16,14 @@ export struct StatDiff {
 
 component StatNumber(
     readout: String,
+    width: Size,
     header: Bool = false,
     ink: Color = $GameTokens.ink,
     strong: Bool = false,
 ) {
     text(
         readout,
-        w: $view.text_a11y_scale > 1.0 ? clamp(
-            0dp,
-            26%,
-            max(76dp, 4rem) * $GameViewportTokens.scale,
-        ) : clamp(0dp, 24%, 76dp * $GameViewportTokens.scale),
+        w: width,
         role: header ? .columnheader : .cell,
         color: ink,
         font_weight: strong ? 700 : 500,
@@ -45,9 +42,18 @@ export component StatDiffCard(
     delta_label: String = "Change",
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
+    let large_text = $view.text_a11y_scale > 1.0
+    let label_width: Size = clamp(0dp, 1fr, .unbounded)
+    let value_width: Size = large_text ? label_width : clamp(
+        0dp,
+        24%,
+        76dp * $GameViewportTokens.scale,
+    )
+    let wide_value_width: Size = large_text ? clamp(0dp, 1.15fr, .unbounded) : value_width
     col &comparison(
         skin: HudPanelSkin,
         w: clamp(0dp, 100%, max(368dp, 18rem) * $GameViewportTokens.scale),
+        line_height: large_text ? 1.2x : $GameTokens.line_height,
         hit: .none,
         role: .table,
         a11y_label: label,
@@ -58,14 +64,34 @@ export component StatDiffCard(
             heading: true,
             role: .heading,
             w: .fill,
-            truncate: $view.text_a11y_scale <= 1.0,
+            truncate: !large_text,
             overflow_wrap: .anywhere,
         )
-        row(w: 100%, gap: $GameTokens.space_xs, align_y: .baseline, role: .row) {
-            spacer(1fr)
-            StatNumber(readout: equipped_label, header: true, ink: $GameTokens.muted)
-            StatNumber(readout: candidate_label, header: true, ink: $GameTokens.muted)
-            StatNumber(readout: delta_label, header: true, ink: $GameTokens.muted)
+        row(
+            w: 100%,
+            gap: $GameTokens.space_xs,
+            align_y: large_text ? .start : .baseline,
+            role: .row,
+        ) {
+            spacer(label_width)
+            StatNumber(
+                readout: equipped_label,
+                width: wide_value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
+            StatNumber(
+                readout: candidate_label,
+                width: value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
+            StatNumber(
+                readout: delta_label,
+                width: wide_value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
         }
         for stat in stats key stat.id {
             let delta = stat.candidate - stat.equipped
@@ -74,7 +100,7 @@ export component StatDiffCard(
             row &stat_row(
                 w: 100%,
                 gap: $GameTokens.space_xs,
-                align_y: .baseline,
+                align_y: large_text ? .start : .baseline,
                 role: .row,
                 border_top_width: $GameTokens.outline_width,
                 border_color: $GameTokens.track,
@@ -82,15 +108,16 @@ export component StatDiffCard(
             ) as export part stat_row: Skin<Paint, Typography> {
                 HudLabel(
                     label: stat.label,
-                    w: 1fr,
+                    w: label_width,
                     role: .cell,
                     truncate: false,
                     overflow_wrap: .anywhere,
                 )
-                StatNumber(readout: f"{stat.equipped}{stat.unit}")
-                StatNumber(readout: f"{stat.candidate}{stat.unit}")
+                StatNumber(readout: f"{stat.equipped}{stat.unit}", width: wide_value_width)
+                StatNumber(readout: f"{stat.candidate}{stat.unit}", width: value_width)
                 StatNumber(
                     readout: f"{delta > 0.0 ? "+" : ""}{delta}{stat.unit}",
+                    width: wide_value_width,
                     ink: ink,
                     strong: true,
                 )

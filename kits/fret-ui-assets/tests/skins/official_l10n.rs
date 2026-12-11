@@ -187,7 +187,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
         &[
             "Decrease value",
             "Increase value",
-            "Expand Scene",
+            "Expand or collapse",
             "Object name",
         ],
     );

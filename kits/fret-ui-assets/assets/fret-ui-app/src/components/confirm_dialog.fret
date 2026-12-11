@@ -1,7 +1,7 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppControl, Button, ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { AppControl, Button, ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
 import {
     OverlaySurfaceSkin,
@@ -59,7 +59,8 @@ export component ConfirmDialog(
         }
         col(
             key: "dialog_panel",
-            w: clamp(0dp, 416dp, 100vw),
+            w: clamp(0dp, 416dp, max(0px, 100vw - 2 * $AppTokens.space.sm)),
+            h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
             skin: [OverlaySurfaceSkin, ModalMotionSkin],
             pad: $AppTokens.space.xl,
             anchor: .center,
@@ -75,6 +76,7 @@ export component ConfirmDialog(
             )
             scroll_view(w: 100%, h: clamp(0dp, .fit, 400dp), axis: .y, overscroll: .contain)
                 as export part body: Skin<Paint> {
+                when 100vh < 400dp + 11rem { h: clamp(0dp, .fit, max(0px, 100vh - 11rem)) }
                 if description != "" && description != title {
                     text &confirm_description(
                         description,
@@ -107,7 +109,7 @@ export component ConfirmDialog(
                 slot footer {
                     row(
                         key: "confirm_dialog_cancel",
-                        skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+                        skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin],
                         a11y_label: cancel_label,
                     ) as export part safe_action: Skin<Paint, Typography> {
                         on click => {
@@ -168,10 +170,8 @@ export component AlertDialog(
             slot body
         }
         fill footer {
-            row(
-                skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
-                a11y_label: cancel_label,
-            ) as export part safe_action: Skin<Paint, Typography> {
+            row(skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin], a11y_label: cancel_label)
+                as export part safe_action: Skin<Paint, Typography> {
                 text(cancel_label, selectable: false)
             }
             slot actions {

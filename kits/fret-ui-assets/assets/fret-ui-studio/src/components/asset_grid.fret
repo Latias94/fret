@@ -13,13 +13,13 @@ export struct AssetItem {
     disabled: Bool = false
 }
 
-skin AssetTileSkin(selected: Bool = false, drop_rejected: Bool = false) {
+skin AssetTileSkin(drop_rejected: Bool = false) {
     bg: $StudioTokens.surface.panel
     border: { width: 1px, color: $StudioTokens.border.default }
     radius: $StudioTokens.radius.sm
     @transition(prop: .bg, duration: 90ms, curve: .ease_out)
     when .hover && !.disabled { bg: $StudioTokens.surface.hover }
-    when selected || .selected {
+    when .selected {
         bg: $StudioTokens.accent.subtle
         border_color: $StudioTokens.accent.text
     }
@@ -27,14 +27,24 @@ skin AssetTileSkin(selected: Bool = false, drop_rejected: Bool = false) {
         bg: $StudioTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .active && !.disabled { border: { width: 1px, color: $StudioTokens.border.strong } }
+    when .active && !.disabled && !.drop_target {
+        box_shadow: { inset: true, spread: 1px, color: $StudioTokens.border.strong }
+    }
+    when .dragging {
+        bg: $StudioTokens.accent.subtle
+        border_color: $StudioTokens.accent.text
+        border_style: .dashed
+    }
     when drop_rejected {
         bg: $StudioTokens.status.danger_tint
         border_color: $StudioTokens.status.danger
+        border_style: .dashed
     }
     when .drop_target {
         bg: $StudioTokens.status.success_tint
         border_color: $StudioTokens.status.success
+        border_style: .solid
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
     when .disabled { color: $StudioTokens.text.disabled }
@@ -89,10 +99,11 @@ export component AssetTile(
         w: 112dp,
         h: 74dp,
         overflow: .clip,
-        skin: AssetTileSkin(selected: selected, drop_rejected: drop_rejected),
+        skin: AssetTileSkin(drop_rejected: drop_rejected),
         ...root,
         key: "tile",
         item_key: asset_key,
+        selected: selected,
         a11y_label: label,
         disabled: disabled,
         draggable: draggable,

@@ -90,8 +90,13 @@ export component Combobox(
                         }
                     }
                 }
-                text(empty_label, color: $AppTokens.text.muted, role: .status, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }
@@ -194,8 +199,13 @@ export component TagInput(
                         export part option_label = option_label
                     }
                 }
-                text(empty_label, role: .status, color: $AppTokens.text.muted, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    role: .status,
+                    a11y_live: .polite,
+                    color: $AppTokens.text.muted,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }
@@ -262,8 +272,13 @@ export component Autocomplete<T>(
                         }
                     }
                 }
-                text(empty_label, color: $AppTokens.text.muted, role: .status, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }

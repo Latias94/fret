@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { AppControl, Button, ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { AppControl, Button, ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
 import {
     OverlaySurfaceSkin,
@@ -38,6 +38,7 @@ export component Dialog(
     event close()
     event dismiss()
     event confirm()
+    let delegate_explicit_close = request_close || request_dismiss
     col &host(
         key: "dialog",
         w: 100%,
@@ -46,7 +47,7 @@ export component Dialog(
         open <=>? open,
         modal: modal && presentation == .Modal,
         delegate_open: request_open,
-        delegate_close: request_close,
+        delegate_close: delegate_explicit_close,
         delegate_dismiss: request_dismiss,
         dismiss_on_backdrop: dismiss_on_backdrop,
         scrim_color: $AppTokens.scrim.modal,
@@ -77,11 +78,12 @@ export component Dialog(
                 title: title,
                 description: description,
                 role: role,
-                w: clamp(0dp, 416dp, 100vw),
+                w: clamp(0dp, 416dp, max(0px, 100vw - 2 * $AppTokens.space.sm)),
+                h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
                 skin: ModalMotionSkin,
                 anchor: .center,
             ) as export part content = content @portal(to: &host) {
-                export part close = close
+                export part authored_close = close
                 export part footer = footer
                 export part title = title
                 export part body = body
@@ -92,7 +94,12 @@ export component Dialog(
                         emit self::close()
                     }
                 }
-                on close => emit self::close()
+                on close => {
+                    if !delegate_explicit_close {
+                        emit write_intent(open, false)
+                    }
+                    emit self::close()
+                }
                 on confirm => emit self::confirm()
                 fill body {
                     slot body
@@ -105,8 +112,13 @@ export component Dialog(
                             show_cancel: show_cancel,
                             show_confirm: show_confirm,
                         ) {
-                            export part close = close
-                            on close => emit self::close()
+                            export part authored_close = close
+                            on close => {
+                                if !delegate_explicit_close {
+                                    emit write_intent(open, false)
+                                }
+                                emit self::close()
+                            }
                             on confirm => emit self::confirm()
                         }
                     }
@@ -196,6 +208,7 @@ component DialogPanel(
         }
         scroll_view(w: 100%, h: clamp(0dp, .fit, 420dp), axis: .y, overscroll: .contain)
             as export part body: Skin<Paint> {
+            when 100vh < 420dp + 11rem { h: clamp(0dp, .fit, max(0px, 100vh - 11rem)) }
             if description != "" && description != title {
                 text &dialog_description(
                     description,
@@ -224,7 +237,7 @@ component DialogActions(
     if show_cancel {
         row(
             key: "dialog_cancel",
-            skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+            skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin],
             a11y_label: cancel_label,
             autofocus: true,
         ) as export part close: Skin<Paint> {

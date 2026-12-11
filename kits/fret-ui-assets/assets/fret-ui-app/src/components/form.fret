@@ -1,7 +1,7 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
 export component Form(
     label: String = "",
@@ -26,16 +26,17 @@ export component Form(
             slot label
         }
         slot
-        slot submit(part: trigger) {
-            row(
-                w: .fit,
-                display: show_submit ? .auto : .none,
-                skin: [ButtonSkin, ButtonSizeSkin, FocusSkin],
-                align_x: .center,
-                a11y_label: submit_label,
-                disabled: disabled,
-            ) as export part trigger: Skin<Paint, Typography> {
-                text(submit_label, selectable: false)
+        slot submit {
+            if show_submit {
+                row(
+                    w: .fit,
+                    skin: [ButtonSkin, ButtonSizeSkin],
+                    align_x: .center,
+                    a11y_label: submit_label,
+                    disabled: disabled,
+                ) as export part trigger: Skin<Paint, Typography> {
+                    text(submit_label, selectable: false)
+                }
             }
         }
     }

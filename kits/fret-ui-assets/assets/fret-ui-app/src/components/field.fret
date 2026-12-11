@@ -3,26 +3,44 @@ import { AppTokens } from "../themes/light.fret"
 
 import { AppDensityTokens } from "../themes/comfortable.fret"
 
-import { Icon, Icons } from "@fret_ui/icons"
+import { Icons } from "@fret_ui/icons"
 
-import { FocusSkin, AppControl } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
-export skin FieldSkin {
-    ...FocusSkin
-    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
-    pad_x: $AppTokens.space.sm
-    pad_y: $AppTokens.space.xs
-    radius: $AppTokens.radius.sm
-    bg: $AppTokens.surface.input
+export(package) skin EditorInk {
     color: $AppTokens.text.primary
     text_style: $AppTokens.font.body
     caret_color: $AppTokens.text.caret
     selection_color: $AppTokens.text.selection
     placeholder_color: $AppTokens.text.placeholder
+}
+
+export skin FieldSkin {
+    ...EditorInk
+    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.md
+    bg: $AppTokens.surface.input
     border: { width: 1px, color: $AppTokens.border.strong }
-    when .hover && !.disabled { border_color: $AppTokens.border.focus }
+    when .hover && !.disabled && !.focused { border_color: $AppTokens.border.focus }
     when .invalid { border_color: $AppTokens.status.danger }
-    when .readonly { bg: $AppTokens.surface.elevated }
+    when .readonly { bg: mix_color($AppTokens.surface.input, $AppTokens.surface.hover, 0.65) }
+    when .focused && !.disabled {
+        border_color: $AppTokens.border.focus
+        box_shadow: null
+        outline: {
+            width: $AppTokens.focus.halo_width,
+            color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+        }
+        when .invalid {
+            border_color: $AppTokens.status.danger
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                color: with_alpha($AppTokens.status.danger, $AppTokens.focus.halo_alpha),
+            }
+        }
+    }
     when .disabled { opacity: 0.55 }
 }
 
@@ -84,14 +102,17 @@ export component Field(
             font_size: $AppTokens.font.size_sm,
             role: .alert,
         ) as export part error: Skin<Paint, Typography> {
-            // Base projects validation messages into this node as they arrive.
-            text &field_error_text(
-                error,
-                key: description == "" ? "field_hint" : "field_error_text",
-                overflow_wrap: .anywhere,
-                selectable: true,
-            ) as export part error_text: Skin<Paint, Typography>
-            slot error
+            slot error {
+                // Reserve one line to keep adjacent actions steady when validation starts.
+                text &field_error_text(
+                    error,
+                    key: description == "" ? "field_hint" : "field_error_text",
+                    w: 100%,
+                    h: clamp($AppTokens.font.size_sm * 1.4, .fit, .unbounded),
+                    overflow_wrap: .anywhere,
+                    selectable: true,
+                ) as export part error_text: Skin<Paint, Typography>
+            }
         }
     }
 }
@@ -149,13 +170,20 @@ export component Input(
         ...root,
     ) {
         fill(invalid) {
-            row(key: "input_frame", w: 100%, align_y: .center, gap: $AppTokens.space.xs)
-                as export part frame: Skin<Paint> {
+            row(
+                key: "input_frame",
+                w: 100%,
+                align_y: .center,
+                gap: $AppTokens.space.xs,
+                skin: FieldSkin,
+            )
+                as export part frame: Skin<Paint>
+                @visual_from(&editor, .focused, .invalid, .readonly, .disabled) {
                 slot prefix
-                text_input(
+                text_input &editor(
                     key: "input",
                     w: 1fr,
-                    skin: FieldSkin,
+                    skin: EditorInk,
                     value <=>? value using .change,
                     placeholder: placeholder,
                     disabled: disabled,
@@ -187,6 +215,7 @@ component NumberEditor(
     row(
         key: "number_frame",
         w: 100%,
+        skin: FieldSkin,
         gap: $AppTokens.space.xs,
         align_y: .center,
         ...root,
@@ -199,29 +228,52 @@ component NumberEditor(
         allow_empty: allow_empty,
         disabled: disabled,
         aria_invalid: invalid,
-    ) {
+    ) @visual_from(&editor, .focused, .invalid, .readonly) {
         slot prefix
-        row(key: "number_decrease", skin: AppControl, a11y_label: "Decrease value")
-            as export part decrease: Skin<Paint> {
-            Icon(glyph: $Icons.minus, color: $AppTokens.text.secondary, a11y: .decorative)
+        row(
+            key: "number_decrease",
+            skin: NumberStepSkin,
+            a11y_label: t("fret-ui-app-number-field-decrease", args: { label: label }),
+        ) as export part decrease: Skin<Paint> {
+            icon($Icons.minus, size: 16px, a11y: .decorative)
         }
-        text(
-            value == null ? "" : f"{value ?? 0.0}",
+        text &editor(
+            "",
             key: "number_input",
             w: 1fr,
-            skin: FieldSkin,
+            skin: EditorInk,
             font_numeric: .tabular,
             direction: .ltr,
             a11y_label: label,
             aria_invalid: invalid,
             selectable: false,
         ) as export part input: Skin<Paint, Typography>
-        row(key: "number_increase", skin: AppControl, a11y_label: "Increase value")
-            as export part increase: Skin<Paint> {
-            Icon(glyph: $Icons.plus, color: $AppTokens.text.secondary, a11y: .decorative)
+        row(
+            key: "number_increase",
+            skin: NumberStepSkin,
+            a11y_label: t("fret-ui-app-number-field-increase", args: { label: label }),
+        ) as export part increase: Skin<Paint> {
+            icon($Icons.plus, size: 16px, a11y: .decorative)
         }
         slot suffix
     }
+}
+
+skin NumberStepSkin {
+    ...FocusSkin
+    w: 24px
+    h: 24px
+    align_x: .center
+    align_y: .center
+    radius: $AppTokens.radius.xs
+    color: $AppTokens.text.secondary
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .disabled { color: $AppTokens.text.disabled }
 }
 
 export component NumberField(

@@ -5,7 +5,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 
 import { Icons } from "@fret_ui/icons"
 
-import { AppControl, FocusSkin } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
 export struct TabItem {
     id: RowKey,
@@ -13,6 +13,34 @@ export struct TabItem {
     disabled: Bool = false,
     content: String = "",
     closable: Bool = false
+}
+
+skin TabSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.xs
+    radius: $AppTokens.radius.xs
+    border: { width: 1px, color: #00000000 }
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_sm
+    font_weight: 500
+    color: $AppTokens.text.primary
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .selected {
+        bg: $AppTokens.surface.raised
+        border_color: $AppTokens.border.default
+    }
+    when .hover && !.disabled {
+        bg: mix_color($AppTokens.surface.elevated, $AppTokens.accent.primary, 0.13)
+    }
+    when .pressed && !.disabled {
+        bg: mix_color($AppTokens.surface.elevated, $AppTokens.accent.primary, 0.23)
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
 }
 
 export component Tabs(
@@ -26,9 +54,10 @@ export component Tabs(
 ) wraps headless::Tabs {
     event change(RowKey)
     event close(RowKey)
+    let vertical = orientation == "vertical"
     flow(
         key: "tabs",
-        dir: orientation == "vertical" ? .row : .col,
+        dir: vertical ? .row : .col,
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -45,19 +74,24 @@ export component Tabs(
         }
         scroll_view(
             key: "tabs_list",
-            w: orientation == "vertical" ? 160dp : 100%,
-            h: orientation == "vertical" ? 240dp : 64dp,
-            axis: orientation == "vertical" ? .y : .x,
+            w: vertical ? 160dp : 100%,
+            h: vertical ? 240dp : clamp(0dp, .fit, 80dp),
+            axis: vertical ? .y : .x,
+            pad: $AppTokens.space.xs,
+            bg: $AppTokens.surface.elevated,
+            border: { width: 1px, color: $AppTokens.border.subtle },
+            radius: $AppTokens.radius.md,
             focusable: false,
             a11y_label: label,
         ) as export part strip: Skin<Paint> {
-            flow(w: 100%, dir: orientation == "vertical" ? .col : .row, gap: $AppTokens.space.xs) {
+            flow(w: vertical ? 100% : .fit, dir: vertical ? .col : .row, gap: $AppTokens.space.xs) {
                 slot tabs {
                     for tab in items key tab.id {
                         row(
                             key: "tab",
-                            w: .fit,
-                            skin: AppControl,
+                            w: vertical ? 100% : clamp(72px, .fit, .unbounded),
+                            skin: TabSkin,
+                            align_x: .center,
                             align_y: .center,
                             item_key: tab.id,
                             closable: tab.closable,
@@ -77,6 +111,8 @@ export component Tabs(
                                     a11y_label: f"Close {tab.label}",
                                 ) as export part close: Skin<Paint> {
                                     on close => emit self::close(tab.id)
+                                    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+                                    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
                                     icon(
                                         $Icons.close,
                                         size: 14px,
@@ -90,8 +126,8 @@ export component Tabs(
                     }
                 }
                 frame(
-                    w: 0px,
-                    h: 2px,
+                    w: vertical ? 2px : 0px,
+                    h: vertical ? 0px : 2px,
                     bg: $AppTokens.accent.selection,
                     a11y: .decorative,
                     hit: .none,
@@ -99,8 +135,12 @@ export component Tabs(
             }
         }
         for tab in items key tab.id {
-            col(w: 100%, gap: $AppTokens.space.sm, item_key: tab.id, a11y_label: tab.label)
-                as export part panel: Skin<Paint, Typography> {
+            col(
+                w: vertical ? 1fr : 100%,
+                gap: $AppTokens.space.sm,
+                item_key: tab.id,
+                a11y_label: tab.label,
+            ) as export part panel: Skin<Paint, Typography> {
                 slot panel(tab: tab) {
                     text(tab.content, selectable: true)
                 }

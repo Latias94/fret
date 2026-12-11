@@ -47,6 +47,7 @@ component CompassTape(labels: List<String>, marks: List<CompassMark>, bearing: A
             let distance = turns - floor(turns + 0.5)
             text(
                 index < len(labels) ? labels[index] : mark?.glyph ?? "◆",
+                key: f"hud-compass-{index}",
                 item_key: index,
                 w: 56dp * $GameViewportTokens.scale,
                 h: 24dp * $GameViewportTokens.scale,

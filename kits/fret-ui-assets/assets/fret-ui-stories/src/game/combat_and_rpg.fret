@@ -17,6 +17,7 @@ export component Story() {
         h: 100vh,
         axis: .y,
         bg: $game::GameTokens.curtain,
+        color: $game::GameTokens.ink,
     ) {
         col(w: 100%, h: clamp(100vh, .fit, .unbounded), gap: 16dp, pad: 20dp) {
             flow(wrap: true, w: 100%, align_x: .space_between, align_y: .center, gap: 12dp) {

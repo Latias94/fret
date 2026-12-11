@@ -10,7 +10,7 @@ import { StudioCanvas } from "./canvas_editors.fret"
 import { StudioSelectionSkin } from "./icon_button.fret"
 
 export struct TimelineTrackRow {
-    id: RowKey
+    id: String
     label: String
     top: Length
     height: Length
@@ -23,7 +23,7 @@ export struct TimelineTrackRow {
 }
 
 export struct TimelineRulerTick {
-    id: RowKey
+    id: String
     x: Length
     major: Bool = false
     label: String = ""
@@ -273,7 +273,7 @@ export component TimelineEditor(
     fps: Number = 24.0,
     loop_region: TimelineLoopRegion? = null,
     snap_enabled: Bool = false,
-    selection_count: Int = 0,
+    selection_count: Number = 0.0,
     rows: List<TimelineTrackRow> = [],
     ruler: List<TimelineRulerTick> = [],
     track_width: Length = 112dp,
@@ -326,7 +326,7 @@ export component TimelineEditor(
                 selectable: false,
             )
             text(
-                f"{selection_count} selected",
+                f"{selection_count:.0} selected",
                 skin: TimelineReadoutSkin,
                 direction: .ltr,
                 selectable: false,

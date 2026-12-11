@@ -423,7 +423,7 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
         preview,
         shield_ink,
         waypoint,
-        bearing,
+        _bearing,
         damage_number,
     ] = ids;
     assert!(health.project_resource(&mut ui.tree, bar.project()));
@@ -452,10 +452,11 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
         })
     };
     present(&mut ui);
+    let bearing_ink = node(&ui, "bearing_ink");
     let layout_bounds = ids.map(|id| ui.tree.bounds(id).unwrap());
     let initial_waypoint = ui.tree.paint_bounds(waypoint).unwrap();
     let initial_damage = ui.tree.paint_bounds(damage_number).unwrap();
-    let initial_threat = ui.tree.paint_bounds(bearing).unwrap();
+    let initial_threat_ink = ui.tree.paint_bounds(bearing_ink).unwrap();
     let observer = Arc::new(LayoutCount::default());
     ui.tree.set_observer(Some(observer.clone()));
     // Warm the changed paint transforms and opacity lanes before taking the budget.
@@ -508,7 +509,7 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
     assert_eq!(ui.tree.style(shield_ink).unwrap().opacity, 1.0);
     assert!(ui.tree.paint_bounds(waypoint).unwrap().x < initial_waypoint.x);
     assert!(ui.tree.paint_bounds(damage_number).unwrap().y < initial_damage.y);
-    assert_ne!(ui.tree.paint_bounds(bearing).unwrap(), initial_threat);
+    assert_ne!(ui.tree.paint_bounds(bearing_ink).unwrap(), initial_threat_ink);
     assert!(ui.tree.style(damage_number).unwrap().opacity < 0.5);
     assert_eq!(ui.check_layout_anomalies(), []);
 

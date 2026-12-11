@@ -13,20 +13,30 @@ import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
 
 import { Spinner } from "./progress.fret"
 
+keyframes toast_enter { from { opacity: 0.0 } to { opacity: 1.0 } }
+
+keyframes toast_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
 component ToastCard(
     tone: StatusTone,
     dismiss_label: String,
     action_label: String,
+    row_index: Int,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
         w: 100%,
+        h: clamp(48dp, .fit, .unbounded),
+        grid_row: row_index,
         skin: OverlaySurfaceSkin,
         align_y: .center,
         bg: status_tint(tone),
         border_color: status_border(tone),
         ...root,
-    ) as export part item: Skin<Paint, Typography> {
+    )
+        as export part item: Skin<Paint, Typography>
+        @animation(frames: toast_enter, duration: 120ms, track: "toast.enter", phase: .enter)
+        @animation(frames: toast_exit, duration: 100ms, track: "toast.exit", phase: .exit) {
         StatusIcon(tone: tone) as export part indicator = icon
         text(
             "",
@@ -40,7 +50,7 @@ component ToastCard(
             as export part toast_action: Skin<Paint, Typography> {
             text(action_label, selectable: false)
         }
-        frame(skin: AppControl, a11y_label: dismiss_label)
+        frame(key: "toast_dismiss", skin: AppControl, a11y_label: dismiss_label)
             as export part toast_dismiss: Skin<Paint> {
             Icon(
                 glyph: $Icons.close,
@@ -60,6 +70,7 @@ export component ToastViewport(
     inout expanded: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
+    state local_expanded: Bool = false
     frame &host(w: 100%, h: 0px, ...root)
         @portal_host(space: .local, clip: .surface, modal: .surface) {
         ToastDeck(
@@ -67,7 +78,7 @@ export component ToastViewport(
             dismiss_label: dismiss_label,
             action_label: action_label,
             expand_label: expand_label,
-            expanded <=>? expanded,
+            expanded <=>? expanded ?? local_expanded,
         ) @portal(to: &host) {
             export part trigger = trigger
             export part item = item
@@ -85,9 +96,11 @@ component ToastDeck(
     expand_label: String,
     inout expanded: Bool,
 ) wraps headless::ToastViewport {
-    col(
+    grid(
         key: "toast_viewport",
         w: clamp(0dp, 320dp, 100%),
+        cols: [1fr],
+        rows: [.fit, .fit, .fit, .fit],
         anchor: .bottom_end,
         hit: .passthrough,
         gap: $AppTokens.space.xs,
@@ -97,13 +110,17 @@ component ToastDeck(
         peek_size: 6,
         swipe_motion: true,
     ) {
-        frame(w: .fit, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
+        frame(w: .fit, grid_row: 1, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
             as export part trigger: Skin<Paint, Typography> {
             text(expand_label, selectable: false)
         }
-        for depth in [0, 1, 2] key depth {
-            ToastCard(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
-                as export part item = item {
+        for row_index in [4, 3, 2] key row_index {
+            ToastCard(
+                tone: tone,
+                dismiss_label: dismiss_label,
+                action_label: action_label,
+                row_index: row_index,
+            ) as export part item = item {
                 export part message = message
                 export part toast_action = toast_action
                 export part toast_dismiss = toast_dismiss

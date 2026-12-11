@@ -715,6 +715,7 @@ impl UiTree {
             self.layer_matches_mount(*layer, target)
                 && modal.is_none_or(|modal| self.scope_contains(modal.root, layer.root))
                 && (layer.kind == LayerKind::Modal
+                    || layer.occlude
                     || self
                         .presentation_seat(layer.root)
                         .is_none_or(|owner| owner.seat == seat))
@@ -725,6 +726,7 @@ impl UiTree {
                 layer.kind.paint_rank() == 0
                     && (target.is_none_or(|node| self.layer_focus_contains(*layer, node))
                         || layer.kind == LayerKind::Modal
+                        || layer.occlude
                         || self.presentation_seat(layer.root).is_none()
                             && self.layer_logical_opener(layer.root).is_none())
             })

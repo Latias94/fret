@@ -1,8 +1,6 @@
 @fret(1)
 import { StudioTokens } from "../themes/dark.fret"
 
-import { StudioAction } from "./icon_button.fret"
-
 import {
     ColorChannel,
     ColorPickerPopover,
@@ -10,6 +8,7 @@ import {
     ColorPickerView,
     ColorPlaneMode,
     ColorReadout,
+    PickerButton,
 } from "./color_picker_popover.fret"
 
 export component WorkbenchColorPicker(
@@ -47,6 +46,7 @@ export component WorkbenchColorPicker(
     ColorPickerPopover(
         open <=>? open,
         hex <=>? hex,
+        request_open: is_provided(open),
         label: label,
         reason: reason,
         picker_view <=>? picker_view,
@@ -110,39 +110,24 @@ export component WorkbenchColorPicker(
         }
         fill tools(view: view) {
             flow(w: 1fr, wrap: true, align_y: .center, gap: $StudioTokens.space.xs) {
-                StudioAction(
-                    label: "HSV",
-                    disabled: locked,
-                    bg: view.plane_mode == 0.0 ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
-                ) {
+                PickerButton(label: "HSV", disabled: locked, selected: view.plane_mode == 0.0)
+                    as part sv_tab = action {
                     on activate => emit self::plane_mode_change(.Hsv)
                 }
-                StudioAction(
-                    label: "OKHSL",
-                    disabled: locked,
-                    bg: view.plane_mode == 1.0 ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
-                ) {
+                PickerButton(label: "OKHSL", disabled: locked, selected: view.plane_mode == 1.0)
+                    as part okhsl_tab = action {
                     on activate => emit self::plane_mode_change(.Okhsl)
                 }
-                StudioAction(
-                    label: "Linear",
-                    disabled: locked,
-                    bg: view.readout == "linear" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
-                ) {
+                PickerButton(label: "Linear", disabled: locked, selected: view.readout == "linear")
+                    as part linear_tab = action {
                     on activate => emit self::readout_change(.Linear)
                 }
-                StudioAction(
-                    label: "sRGB",
-                    disabled: locked,
-                    bg: view.readout == "srgb" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
-                ) {
+                PickerButton(label: "sRGB", disabled: locked, selected: view.readout == "srgb")
+                    as part srgb_tab = action {
                     on activate => emit self::readout_change(.Srgb)
                 }
-                StudioAction(
-                    label: "Hex",
-                    disabled: locked,
-                    bg: view.readout == "hex" ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
-                ) {
+                PickerButton(label: "Hex", disabled: locked, selected: view.readout == "hex")
+                    as part hex_tab = action {
                     on activate => emit self::readout_change(.Hex)
                 }
                 slot actions(chosen: view.linear, locked: locked)

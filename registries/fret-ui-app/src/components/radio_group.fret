@@ -1,11 +1,9 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
-
 import { ChoiceItem } from "./select.fret"
 
-import { FocusSkin } from "./button.fret"
+import { ChoiceControlSkin } from "./checkbox.fret"
 
 export component RadioGroup(
     items: List<ChoiceItem>,
@@ -39,49 +37,61 @@ export component RadioGroup(
         }
         text(label, font_weight: 500, selectable: false)
             as export part label: Skin<Paint, Typography>
-        flow(dir: orientation == "vertical" ? .col : .row, gap: $AppTokens.space.xs) {
+        flow(
+            w: 100%,
+            dir: orientation == "vertical" ? .col : .row,
+            wrap: orientation != "vertical",
+            gap: $AppTokens.space.xs,
+        ) {
             for item in items key item.id {
                 row &option(
                     key: "radio_option",
-                    skin: FocusSkin,
-                    h: clamp($AppDensityTokens.control.height, .fit, 80dp),
-                    gap: $AppTokens.space.sm,
-                    radius: $AppTokens.radius.sm,
-                    align_y: .center,
+                    w: orientation == "vertical" ? 100% : clamp(0px, .fit, 100%),
+                    skin: ChoiceControlSkin,
                     item_key: item.id,
                     a11y_label: item.label,
                     disabled: item.disabled,
                     aria_invalid: aria_invalid,
                 ) as export part item: Skin<Paint, Typography> {
-                    when .hover && !.disabled { bg: $AppTokens.surface.hover }
-                    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
-                    frame(
-                        w: 16px,
-                        h: 16px,
-                        radius: $AppTokens.radius.pill,
-                        border: { width: 1px, color: $AppTokens.border.strong },
-                        bg: $AppTokens.surface.input,
-                        a11y: .decorative,
-                        hit: .none,
-                    )
-                        as export part indicator: Skin<Paint>
-                        @visual_from(&option, .checked, .invalid) {
-                        when .checked { border_color: $AppTokens.accent.selection }
-                        when .invalid { border_color: $AppTokens.status.danger }
+                    frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
                         frame(
-                            key: "radio_dot",
-                            w: 8px,
-                            h: 8px,
+                            w: 16px,
+                            h: 16px,
                             anchor: .center,
-                            bg: $AppTokens.accent.selection,
                             radius: $AppTokens.radius.pill,
-                            opacity: 0.0,
+                            border: { width: 1px, color: $AppTokens.border.strong },
+                            bg: $AppTokens.surface.input,
                             a11y: .decorative,
-                        ) as export part dot: Skin<Paint> @visual_from(&option, .checked) {
-                            when .checked { opacity: 1.0 }
+                            hit: .none,
+                        )
+                            as export part indicator: Skin<Paint>
+                            @visual_from(&option, .checked, .invalid) {
+                            when .checked {
+                                bg: $AppTokens.accent.selection
+                                border_color: $AppTokens.accent.selection
+                            }
+                            when .invalid { border_color: $AppTokens.status.danger }
+                            frame(
+                                key: "radio_dot",
+                                w: 8px,
+                                h: 8px,
+                                anchor: .center,
+                                bg: $AppTokens.text.on_selection,
+                                radius: $AppTokens.radius.pill,
+                                opacity: 0.0,
+                                a11y: .decorative,
+                            ) as export part dot: Skin<Paint> @visual_from(&option, .checked) {
+                                when .checked { opacity: 1.0 }
+                            }
                         }
                     }
-                    text(item.label, key: "radio_caption", selectable: false)
+                    text(
+                        item.label,
+                        key: "radio_caption",
+                        w: 1fr,
+                        overflow_wrap: .anywhere,
+                        selectable: false,
+                    )
                 }
             }
         }

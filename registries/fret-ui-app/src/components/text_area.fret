@@ -1,9 +1,13 @@
 @fret(1)
-import { AppTokens } from "../themes/light.fret"
+import { EditorInk, Field, FieldSkin } from "./field.fret"
 
-import { FocusSkin } from "./button.fret"
-
-import { Field, FieldSkin } from "./field.fret"
+component TextAreaFrame(height: Int) {
+    frame(key: "text_area_frame", w: 100%, h: height * 1px, skin: FieldSkin)
+        as export part frame: Skin<Paint>
+        @visual_from(&editor, .focused, .invalid, .readonly, .disabled) {
+        slot(handle: &editor)
+    }
+}
 
 export component TextArea(
     inout value: String = "",
@@ -18,22 +22,15 @@ export component TextArea(
     invalid: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    event submit()
     Field(label: label, description: description, error: error, disabled: disabled, ...root) {
         fill(field_invalid) {
-            frame(
-                key: "text_area_frame",
-                w: 100%,
-                h: height * 1px,
-                skin: FieldSkin,
-                overflow: .clip,
-            ) as export part frame: Skin<Paint> {
+            TextAreaFrame(height: height) as export part frame = frame {
                 if commit == "blur" {
                     text_area(
                         key: "text_area",
                         w: 100%,
                         h: 100%,
-                        skin: FocusSkin,
+                        skin: EditorInk,
                         value <=>? value using .blur,
                         placeholder: placeholder,
                         a11y_label: label,
@@ -42,15 +39,13 @@ export component TextArea(
                         aria_invalid: invalid || field_invalid,
                         primary_enter_submit: true,
                         overscroll: .propagate,
-                    ) as export part input: Skin<Paint, Typography> {
-                        on submit => emit self::submit()
-                    }
+                    ) as export part input: Skin<Paint, Typography>
                 } else if commit == "enter" {
                     text_area(
                         key: "text_area",
                         w: 100%,
                         h: 100%,
-                        skin: FocusSkin,
+                        skin: EditorInk,
                         value <=>? value using .enter,
                         placeholder: placeholder,
                         a11y_label: label,
@@ -59,15 +54,13 @@ export component TextArea(
                         aria_invalid: invalid || field_invalid,
                         primary_enter_submit: true,
                         overscroll: .propagate,
-                    ) as export part input: Skin<Paint, Typography> {
-                        on submit => emit self::submit()
-                    }
+                    ) as export part input: Skin<Paint, Typography>
                 } else {
                     text_area(
                         key: "text_area",
                         w: 100%,
                         h: 100%,
-                        skin: FocusSkin,
+                        skin: EditorInk,
                         value <=>? value using .change,
                         placeholder: placeholder,
                         a11y_label: label,
@@ -76,9 +69,7 @@ export component TextArea(
                         aria_invalid: invalid || field_invalid,
                         primary_enter_submit: true,
                         overscroll: .propagate,
-                    ) as export part input: Skin<Paint, Typography> {
-                        on submit => emit self::submit()
-                    }
+                    ) as export part input: Skin<Paint, Typography>
                 }
             }
         }

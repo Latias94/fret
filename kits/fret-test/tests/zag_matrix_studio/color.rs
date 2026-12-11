@@ -198,6 +198,7 @@ extern hex_value: String
 ColorPickerPopover(
     open <=> opened,
     hex <=> hex_value,
+    request_open: true,
     picker_view <=> picker_view,
     read_only: locked,
     label: "Diffuse",

@@ -304,10 +304,10 @@ fn studio_command_palette_custom_trigger_is_the_only_tab_stop() {
         r#"
 CommandPalette(open: false, query: "") {
     fill trigger {
-        button(a11y_label: "Commands", key: "custom-trigger", h: 24px)
+        button(value: "Commands", a11y_label: "Commands", key: "custom-trigger", w: 96px, h: 24px)
     }
 }
-button(a11y_label: "Next", key: "after-trigger", h: 24px)
+button(value: "Next", a11y_label: "Next", key: "after-trigger", w: 96px, h: 24px)
 "#,
     );
     let trigger = keyed(&ui, "custom-trigger");
@@ -327,9 +327,11 @@ fn studio_virtual_asset_grid_keeps_one_tab_stop_and_moves_its_active_option() {
         "#,
         r#"
 AssetGrid(virtualized: true, content_height: 112px) {
-    row() {
-        AssetTile(asset_key: 1u64, label: "Scene", w: 90px, h: 54px)
-        AssetTile(asset_key: 2u64, label: "Texture", w: 90px, h: 54px)
+    fill virtual_rows {
+        row() {
+            AssetTile(asset_key: 1u64, label: "Scene", w: 90px, h: 54px) as part option = option
+            AssetTile(asset_key: 2u64, label: "Texture", w: 90px, h: 54px) as part option = option
+        }
     }
 }
 button(a11y_label: "Next", key: "after-grid", h: 24px)

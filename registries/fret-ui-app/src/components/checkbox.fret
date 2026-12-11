@@ -3,9 +3,30 @@ import { AppTokens } from "../themes/light.fret"
 
 import { AppDensityTokens } from "../themes/comfortable.fret"
 
-import { Icon, Icons } from "@fret_ui/icons"
+import { Icons } from "@fret_ui/icons"
 
 import { FocusSkin } from "./button.fret"
+
+export(package) skin ChoiceControlSkin {
+    ...FocusSkin
+    h: clamp($AppDensityTokens.control.row_height, .fit, .unbounded)
+    pad_x: $AppTokens.space.xs
+    pad_y: $AppTokens.space.xs
+    align_y: .start
+    gap: $AppTokens.space.sm
+    radius: $AppTokens.radius.sm
+    border: { width: 1px, color: #00000000 }
+    text_style: $AppTokens.font.body
+    color: $AppTokens.text.primary
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
+}
 
 export component Checkbox(
     inout checked: Bool? = false,
@@ -15,44 +36,41 @@ export component Checkbox(
 ) wraps headless::Checkbox {
     row &trigger(
         key: "checkbox",
-        w: .fit,
-        h: clamp($AppDensityTokens.control.height, .fit, 80dp),
-        align_y: .center,
-        gap: $AppTokens.space.sm,
-        skin: FocusSkin,
+        w: 100%,
+        skin: ChoiceControlSkin,
         ...root,
         value <=>? checked,
         a11y_label: label,
         aria_invalid: aria_invalid,
     ) as export part trigger: Skin<Paint, Typography> {
-        frame(
-            key: "checkbox_mark",
-            w: 16px,
-            h: 16px,
-            radius: $AppTokens.radius.xs,
-            border: { width: 1px, color: $AppTokens.border.strong },
-            bg: $AppTokens.surface.input,
-            a11y: .decorative,
-            hit: .none,
-        )
-            as export part indicator: Skin<Paint>
-            @visual_from(
-                &trigger,
-                .checked,
-                .indeterminate,
-                .invalid,
-                .hover,
-                .pressed,
-                .disabled,
-            ) {
-            when .hover && !.disabled { border_color: $AppTokens.border.focus }
-            when .pressed && !.disabled { border_color: $AppTokens.accent.selection }
-            when .checked || .indeterminate {
-                bg: $AppTokens.accent.selection;
-                border_color: $AppTokens.accent.selection
-            }
-            when .invalid { border_color: $AppTokens.status.danger }
-            stack(w: 100%, h: 100%, a11y: .decorative) {
+        frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
+            stack(
+                key: "checkbox_mark",
+                size: 16px,
+                anchor: .center,
+                radius: $AppTokens.radius.xs,
+                border: { width: 1px, color: $AppTokens.border.strong },
+                bg: $AppTokens.surface.input,
+                a11y: .decorative,
+                hit: .none,
+            )
+                as export part indicator: Skin<Paint>
+                @visual_from(
+                    &trigger,
+                    .checked,
+                    .indeterminate,
+                    .invalid,
+                    .hover,
+                    .pressed,
+                    .disabled,
+                ) {
+                when .hover && !.disabled { border_color: $AppTokens.border.focus }
+                when .pressed && !.disabled { border_color: $AppTokens.accent.selection }
+                when .checked || .indeterminate {
+                    bg: $AppTokens.accent.selection
+                    border_color: $AppTokens.accent.selection
+                }
+                when .invalid { border_color: $AppTokens.status.danger }
                 icon(
                     $Icons.check,
                     key: "checkbox_glyph",
@@ -76,7 +94,7 @@ export component Checkbox(
                 }
             }
         }
-        text(label, key: "checkbox_label", selectable: false)
+        text(label, key: "checkbox_label", w: 1fr, overflow_wrap: .anywhere, selectable: false)
             as export part label: Skin<Paint, Typography>
     }
 }

@@ -146,7 +146,10 @@ impl MountedBundle {
         self.validate_parts(tree, store, previous)?;
         self.validate_portal_topology(tree, store)?;
         self.refresh_portals(tree, store)?;
-        self.install_queries(tree, store)
+        if previous.is_none() {
+            self.install_queries(tree, store, None)?;
+        }
+        Ok(())
     }
 
     /// Returns the admitted interaction attachments of the active projection.

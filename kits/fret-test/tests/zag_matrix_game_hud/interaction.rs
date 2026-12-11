@@ -4,7 +4,7 @@ use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{Modifiers, PseudoState, input::GamepadAxis, semantics::SemanticsRole};
 use fret_data::patch::{EnvironmentScope, MountOptions};
-use fret_render::BorderStyle;
+use fret_render::{BorderStyle, Color};
 
 use crate::package_fixtures::part;
 
@@ -435,12 +435,14 @@ extern binding: String
 
 extern conflict: String
 
+extern readonly capturing: Bool
+
 action proposed(String)
 
 action cancelled()
 
 export component Scene() {
-    KeybindCapture(action_label: "Interact", binding: binding, conflict: conflict) {
+    KeybindCapture(action_label: "Interact", binding: binding, conflict: conflict, capturing: capturing) {
         on change(next) => emit proposed(next)
         on cancel => emit cancelled()
     }
@@ -450,10 +452,22 @@ export component Scene() {
 fn keybind() -> FretTester {
     mount(
         KEYBIND,
-        store([("binding", "Key(E)".into()), ("conflict", "".into())]),
+        store([
+            ("binding", "Key(E)".into()),
+            ("conflict", "".into()),
+            ("capturing", false.into()),
+        ]),
         SIZE,
         Default::default(),
     )
+}
+
+fn present_capture(ui: &mut FretTester) {
+    let capture = ui.base.control(part(ui, "root")).unwrap();
+    let path = ui.store.path("capturing");
+    let _ = ui.store
+        .set(path, ui.base.input_capture_is_armed(capture).into());
+    present(ui);
 }
 
 #[test]
@@ -461,7 +475,7 @@ fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
     let mut ui = keybind();
     let trigger = part(&ui, "trigger");
     AccessKitFrame::new(&ui).click(&mut ui, trigger);
-    present(&mut ui);
+    present_capture(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Interact: Press a key or button")
@@ -493,7 +507,7 @@ fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
     ui.dispatch(InputEvent::KeyUp { stroke: chord });
     let request = take_trigger(&mut ui, "proposed", P1, Some("Ctrl+Shift+Key(K)".into()));
     assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
-    present(&mut ui);
+    present_capture(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Interact: Key(E)")
@@ -551,12 +565,17 @@ fn keybind_escape_and_window_blur_end_capture_without_proposing_a_binding() {
     ] {
         key(&mut ui, KeyCode::Enter);
         assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), Some("true"));
+        present_capture(&mut ui);
+        assert_eq!(
+            AccessKitFrame::new(&ui).node(trigger).label(),
+            Some("Interact: Press a key or button")
+        );
         silent(&mut ui);
         ui.dispatch(interrupt);
         take_trigger(&mut ui, "cancelled", P1, None);
         assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
         ui.dispatch(InputEvent::WindowFocus(true));
-        present(&mut ui);
+        present_capture(&mut ui);
         key(&mut ui, KeyCode::Character("q".into()));
         silent(&mut ui);
         assert_eq!(
@@ -719,6 +738,7 @@ export component Scene() {
             ..Default::default()
         },
     );
+    assert_eq!(ui.tree.node_foreground(part(&ui, "line")), Color::WHITE);
     let [enabled, disabled] =
         ["Dock", "Bridge"].map(|label| labelled_role(&ui, label, SemanticsRole::Button));
     let normal = ui.tree.style(enabled).unwrap();

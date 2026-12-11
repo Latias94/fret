@@ -43,6 +43,11 @@ export tokens AppTokens as app {
         strong: Color = #767676
         focus: Color = #555555
     }
+    focus {
+        halo_width: Length = 3px
+        halo_alpha: Ratio = 0.24
+        button_offset: Length = 0px
+    }
     status {
         info: Color = #1D4ED8
         info_ink: Color = $app.status.info

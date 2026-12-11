@@ -15,7 +15,7 @@ skin ScrollThumbSkin {
     bg: $AppTokens.text.muted
     radius: $AppTokens.radius.pill
     when .hover { bg: $AppTokens.text.secondary }
-    when .active || .dragging { bg: $AppTokens.text.primary }
+    when .pressed { bg: $AppTokens.text.primary }
 }
 
 export component ScrollArea(
@@ -56,8 +56,13 @@ export component ScrollArea(
             }
         }
         if orientation != "horizontal" {
-            frame(key: "scroll_area_track", w: 8px, h: 100%, anchor: .end, skin: ScrollTrackSkin)
-                as export part vertical_track: Skin<Paint> {
+            frame(
+                key: "scroll_area_track",
+                w: 8px,
+                h: 100%,
+                anchor: .end,
+                skin: ScrollTrackSkin(high_contrast: high_contrast),
+            ) as export part vertical_track: Skin<Paint> {
                 frame(
                     key: "scroll_area_thumb",
                     w: 6px,

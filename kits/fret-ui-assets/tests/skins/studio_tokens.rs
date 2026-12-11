@@ -184,11 +184,10 @@ fn paint(ui: &FretTester, name: &str) -> Color {
         .background
 }
 
-fn font(ui: &FretTester, name: &str) -> fret_core::text::TextStyle {
+fn font_family<'a>(ui: &'a FretTester, name: &str) -> &'a str {
     ui.tree
-        .text_style(unique(ui, Finder::Key(name)))
+        .effective_font_family(unique(ui, Finder::Key(name)))
         .unwrap()
-        .clone()
 }
 
 fn density(ui: &FretTester, name: &str) -> f32 {
@@ -284,14 +283,14 @@ fn studio_palette_keeps_the_calibrated_surfaces_typography_and_density() {
                 "{theme}"
             );
         }
-        let sans = font(&ui, "sans").font_family;
+        let sans = font_family(&ui, "sans");
         assert_eq!(
-            sans.as_str(),
+            sans,
             "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
         );
-        assert_eq!(font(&ui, "ui").font_family, sans);
+        assert_eq!(font_family(&ui, "ui"), sans);
         assert_eq!(
-            font(&ui, "mono").font_family.as_str(),
+            font_family(&ui, "mono"),
             "JetBrains Mono, ui-monospace, monospace"
         );
         for (name, size) in DENSITIES.into_iter().zip([24.0, 22.0, 26.0, 28.0, 22.0]) {

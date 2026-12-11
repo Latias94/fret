@@ -12,6 +12,8 @@ export component PauseMenuShell(
     controller_hint: String = "",
     keyboard_hint: String = "",
     open: Bool = true,
+    /// The host's reduced-transparency preference for this surface.
+    reduced_transparency: Bool = false,
     host_width: Size = .fill,
     host_height: Size = .fill,
     ...root: Props<Layout, Paint, Typography, A11y>,
@@ -31,7 +33,7 @@ export component PauseMenuShell(
                 pad: $GameTokens.space_lg * $GameViewportTokens.scale,
                 align_x: .center,
                 align_y: .center,
-                bg: $GameTokens.scrim,
+                bg: reduced_transparency ? $GameTokens.curtain : $GameTokens.scrim,
                 hit: .opaque,
                 layer: .modal,
                 open: true,
@@ -51,30 +53,32 @@ export component PauseMenuShell(
                     w: clamp(0dp, 100%, $GameTokens.menu_width * $GameViewportTokens.scale),
                     h: clamp(0dp, .fit, 100%),
                 ) @focus(remember: true) as export part panel: Skin<Paint, Typography, Motion> {
-                    HudLabel(label: title, heading: true, role: .heading)
-                    if status != "" {
-                        frame &pause_status(
-                            pad: $GameTokens.space_sm,
-                            bg: $GameTokens.band,
-                            border_start_width: $GameTokens.outline_width,
-                            border_color: $GameTokens.faction.friendly,
-                        ) as export part status: Skin<Paint, Typography> {
-                            HudLabel(label: status, role: .status, aria_live: .polite)
-                        }
-                    }
-                    slot actions {}
-                    if controller_hint != "" || keyboard_hint != "" {
-                        col &pause_hints(
-                            gap: $GameTokens.space_xs,
-                            pad_top: $GameTokens.space_sm,
-                            border_top_width: $GameTokens.outline_width,
-                            border_color: $GameTokens.outline,
-                        ) as export part hints: Skin<Paint, Typography> {
-                            if controller_hint != "" {
-                                HudLabel(label: controller_hint, color: $GameTokens.muted)
+                    col(w: .fill, h: .fit, gap: $GameTokens.space_sm * $GameViewportTokens.scale) {
+                        HudLabel(label: title, heading: true, role: .heading)
+                        if status != "" {
+                            frame &pause_status(
+                                pad: $GameTokens.space_sm,
+                                bg: $GameTokens.band,
+                                border_start_width: $GameTokens.outline_width,
+                                border_color: $GameTokens.faction.friendly,
+                            ) as export part status: Skin<Paint, Typography> {
+                                HudLabel(label: status, role: .status, aria_live: .polite)
                             }
-                            if keyboard_hint != "" {
-                                HudLabel(label: keyboard_hint, color: $GameTokens.muted)
+                        }
+                        slot actions {}
+                        if controller_hint != "" || keyboard_hint != "" {
+                            col &pause_hints(
+                                gap: $GameTokens.space_xs,
+                                pad_top: $GameTokens.space_sm,
+                                border_top_width: $GameTokens.outline_width,
+                                border_color: $GameTokens.outline,
+                            ) as export part hints: Skin<Paint, Typography> {
+                                if controller_hint != "" {
+                                    HudLabel(label: controller_hint, color: $GameTokens.muted)
+                                }
+                                if keyboard_hint != "" {
+                                    HudLabel(label: keyboard_hint, color: $GameTokens.muted)
+                                }
                             }
                         }
                     }

@@ -11,7 +11,6 @@ use fret_render::{Color, Corners, Rect};
 use fret_test::{Finder, FretTester};
 
 use super::common::{key, unique as find};
-use crate::package_fixtures::part;
 
 const PALETTES: [&str; 3] = ["light", "dark", "high-contrast"];
 
@@ -213,14 +212,19 @@ Toggle(label: "Unchecked toggle", checked: false)
 "#,
             DataStore::new(),
         );
-        let [selected_id, other, disabled, checked_id, unchecked_id] = [
-            "Selected",
-            "Other",
-            "Disabled selection",
-            "Checked toggle",
-            "Unchecked toggle",
-        ]
-        .map(|label| find(&ui, Finder::Label(label)));
+        let [selected_id, other, disabled] =
+            ["Selected", "Other", "Disabled selection"].map(|label| {
+                find(
+                    &ui,
+                    Finder::Role(SemanticsRole::RadioButton).and(Finder::Label(label)),
+                )
+            });
+        let [checked_id, unchecked_id] = ["Checked toggle", "Unchecked toggle"].map(|label| {
+            find(
+                &ui,
+                Finder::Role(SemanticsRole::Button).and(Finder::Label(label)),
+            )
+        });
         let track = style(&ui, ui.tree.parent(selected_id).unwrap()).background;
         assert_eq!(style(&ui, selected_id).corners, Corners::all(5.0));
         let &[caption] = ui.tree.children(disabled) else {
@@ -285,13 +289,19 @@ SegmentedControl(
 "#,
             DataStore::new(),
         );
-        let [checked_toggle, unchecked_toggle, selected, unselected] = [
-            "Checked toggle",
-            "Unchecked toggle",
-            "Selected segment",
-            "Unselected segment",
-        ]
-        .map(|label| find(&ui, Finder::Label(label)));
+        let [checked_toggle, unchecked_toggle] =
+            ["Checked toggle", "Unchecked toggle"].map(|label| {
+                find(
+                    &ui,
+                    Finder::Role(SemanticsRole::Button).and(Finder::Label(label)),
+                )
+            });
+        let [selected, unselected] = ["Selected segment", "Unselected segment"].map(|label| {
+            find(
+                &ui,
+                Finder::Role(SemanticsRole::RadioButton).and(Finder::Label(label)),
+            )
+        });
         let focus = token(&ui, "border.focus");
         let hc = palette == "high-contrast";
         key(&mut ui, KeyCode::Tab);
@@ -353,7 +363,10 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
             r#"Button(label: "Delete", variant: .DestructiveSolid, aria_invalid: true)"#,
             DataStore::new(),
         );
-        let button = part(&ui, "trigger");
+        let button = find(
+            &ui,
+            Finder::Role(SemanticsRole::Button).and(Finder::Label("Delete")),
+        );
         let resting = style(&ui, button);
         let danger = token(&ui, "status.danger");
         assert_eq!(resting.border_color, danger);
@@ -463,12 +476,24 @@ state choices: List<RowKey> = [1u64]
         key(&mut ui, KeyCode::Tab);
         for (node, edge) in [
             (action, focus),
-            (find(&ui, Finder::Label("Toggle")), focus),
+            (
+                find(
+                    &ui,
+                    Finder::Role(SemanticsRole::Button).and(Finder::Label("Toggle")),
+                ),
+                focus,
+            ),
             (keyed(&ui, "switch"), focus),
             (keyed(&ui, "checkbox"), danger),
             (group_choice, danger),
             (keyed(&ui, "radio_option"), danger),
-            (find(&ui, Finder::Label("Segment choice")), focus),
+            (
+                find(
+                    &ui,
+                    Finder::Role(SemanticsRole::RadioButton).and(Finder::Label("Segment choice")),
+                ),
+                focus,
+            ),
             (keyed(&ui, "slider_thumb"), focus),
         ] {
             assert!(
@@ -709,8 +734,15 @@ Button(label: "Save these changes", loading: pending, variant: .Outline) {
 "#,
         store,
     );
-    let button = part(&ui, "trigger");
-    let caption = part(&ui, "caption");
+    let button = find(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Save these changes")),
+    );
+    let caption = keyed(&ui, "caption");
+    let content = keyed(&ui, "button_content");
+    let content_children = ui.tree.children(content).to_vec();
+    assert_eq!(content_children.len(), 2);
+    assert!(content_children.contains(&caption));
     let initial = (ui.tree.bounds(button), ui.tree.bounds(caption));
     assert!(
         ui.tree
@@ -730,8 +762,10 @@ Button(label: "Save these changes", loading: pending, variant: .Outline) {
             .busy,
         Some(true)
     );
-    assert_eq!(ui.tree.children(button).len(), 3);
-    let spinner = ui.tree.children(button)[2];
+    let spinner = keyed(&ui, "button_spinner");
+    assert_eq!(ui.tree.children(button), [content, spinner]);
+    assert_eq!(ui.tree.children(content), content_children);
+    assert_eq!(style(&ui, content).opacity, 0.0);
     let [rotation] = ui.tree.children(spinner) else {
         panic!("expected one spinner glyph")
     };
@@ -755,7 +789,9 @@ Button(label: "Save these changes", loading: pending, variant: .Outline) {
     assert!(!ui.pump(Duration::from_millis(150)).unwrap().motion_busy);
     assert!(ui.store.set(pending, false.into()));
     assert!(!ui.pump(Duration::from_millis(150)).unwrap().motion_busy);
-    assert_eq!(ui.tree.children(button).len(), 2);
+    assert_eq!(ui.tree.children(button), [content]);
+    assert_eq!(ui.tree.children(content), content_children);
+    assert_eq!(style(&ui, content).opacity, 1.0);
     assert_eq!((ui.tree.bounds(button), ui.tree.bounds(caption)), initial);
     ui.click(&Finder::Id(button), true).unwrap();
     assert!(matches!(
@@ -785,6 +821,9 @@ SegmentedControl(items: [{ id: 9223372036854775808u64, label: "High key" }], sel
     );
     assert_ne!(
         keyed(&ui, "radio_option"),
-        find(&ui, Finder::Label("High key"))
+        find(
+            &ui,
+            Finder::Role(SemanticsRole::RadioButton).and(Finder::Label("High key"))
+        )
     );
 }

@@ -5,7 +5,7 @@ import { Icon, Icons } from "@fret_ui/icons"
 
 import { Button } from "./button.fret"
 
-import { FieldSkin } from "./field.fret"
+import { EditorInk, FieldSkin } from "./field.fret"
 
 export component SearchInput(
     inout query: String = "",
@@ -17,21 +17,30 @@ export component SearchInput(
     autofocus: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    row(w: 100%, gap: $AppTokens.space.xs, align_y: .center, ...root, disabled: disabled)
-        as export part frame: Skin<Paint> {
+    row(
+        key: "search_frame",
+        w: 100%,
+        skin: FieldSkin,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        pad_end: $AppTokens.space.xs,
+        ...root,
+        disabled: disabled,
+    ) as export part frame: Skin<Paint> @visual_from(&editor, .focused, .invalid, .disabled) {
         Icon(
             glyph: $Icons.search,
             color: disabled ? $AppTokens.text.disabled : $AppTokens.text.muted,
             a11y: .decorative,
         )
-        text_input(
+        text_input &editor(
             key: "search_input",
             w: 1fr,
-            skin: FieldSkin,
+            skin: EditorInk,
             value <=>? query using .change,
             placeholder: placeholder,
             a11y_label: label,
             autofocus: autofocus,
+            disabled: disabled,
             clear_on_escape: true,
         ) as export part input: Skin<Paint, Typography>
         if let count = match_count {
@@ -40,7 +49,8 @@ export component SearchInput(
                 font_numeric: .tabular,
                 color: $AppTokens.text.muted,
                 role: .status,
-                a11y_label: f"{count} matches",
+                a11y_live: .polite,
+                a11y_label: count == 1 ? "1 match" : f"{count} matches",
                 selectable: false,
             ) as export part count: Skin<Paint, Typography>
         }
@@ -48,6 +58,9 @@ export component SearchInput(
             Button(label: clear_label, variant: .Ghost, size: .Icon, disabled: disabled)
                 as export part clear = trigger {
                 on activate => emit write_intent(query, "")
+                override part trigger {
+                    radius: $AppTokens.radius.xs
+                }
                 fill prefix {
                     Icon(
                         glyph: $Icons.close,

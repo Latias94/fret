@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use fret_base::PartId;
 use fret_core::{
     Modifiers, NodeId, PointerButton, PointerId, SeatId, TransactionSink, UiAction,
     input::PointerPhase, layout::ViewportMetrics, paint::PaintOverlay, semantics::SemanticsRole,
@@ -182,7 +183,7 @@ extern readonly rows: List<TimelineTrackRow> = "timeline.rows"
 extern readonly ruler: List<TimelineRulerTick> = "timeline.ruler"
 extern readonly loop_region: TimelineLoopRegion? = "timeline.loop_region"
 extern readonly playhead: Number = "timeline.playhead"
-extern readonly selection_count: Int = "timeline.selection_count"
+extern readonly selection_count: Number = "timeline.selection_count"
 extern readonly mode: String = "timeline.mode"
 action change_mode(String) = "timeline.change_mode"
 export component Fixture() {
@@ -301,13 +302,15 @@ export component Fixture() {
 }
 
 fn scrub_frame(ui: &FretTester, label: &str) -> NodeId {
-    let matches = Finder::Key("input")
+    let matches = Finder::Role(SemanticsRole::SpinButton)
         .and(Finder::Label(label))
         .find(&ui.snapshot());
     let [input] = matches.as_slice() else {
         panic!("expected one input for {label}, got {matches:?}");
     };
-    ui.tree.parent(*input).unwrap()
+    let control = super::common::control_for_part(ui, *input);
+    let root = ui.base.state(control).unwrap().node();
+    ui.tree.find_by_key(root, "scrub-frame").unwrap()
 }
 
 #[test]
@@ -322,19 +325,8 @@ fn vector_rows_scrub_and_reflow_in_each_palette_and_direction() {
             let mut store = DataStore::new();
             let offset = store.path("initial_offset");
             let rotation = store.path("initial_rotation");
-            assert!(store.set(
-                offset,
-                super::common::record([("x", 1.0.into()), ("y", 2.0.into())])
-            ));
-            assert!(store.set(
-                rotation,
-                super::common::record([
-                    ("x", 1.0.into()),
-                    ("y", 2.0.into()),
-                    ("z", 3.0.into()),
-                    ("w", 4.0.into())
-                ])
-            ));
+            assert!(store.set(offset, UiValue::Vec2([1.0, 2.0])));
+            assert!(store.set(rotation, UiValue::Vec4([1.0, 2.0, 3.0, 4.0])));
             let source = format!(
                 r#"
 extern readonly initial_offset: Vec2
@@ -386,10 +378,8 @@ export component Fixture() {{
             }
             for frame in offsets.into_iter().chain(axes) {
                 let axis = bounds(&ui, frame);
-                let [stripe, ..] = ui.tree.children(frame) else {
-                    panic!("expected the axis stripe and scrub parts");
-                };
-                let stripe = bounds(&ui, *stripe);
+                let stripe = ui.tree.find_by_key(frame, "axis-stripe").unwrap();
+                let stripe = bounds(&ui, stripe);
                 assert_eq!(stripe.width, 2.0, "{theme}/{direction}");
                 assert_eq!(
                     stripe.x,
@@ -403,7 +393,13 @@ export component Fixture() {{
             }
 
             for frame in [offsets[0], axes[3]] {
-                let handle = ui.tree.find_by_key(frame, "scrub-handle").unwrap();
+                let control = ui.base.control(ui.tree.parent(frame).unwrap()).unwrap();
+                let handle = ui
+                    .base
+                    .state(control)
+                    .unwrap()
+                    .part(PartId("handle"))
+                    .unwrap();
                 let rect = bounds(&ui, handle);
                 let start = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
                 let end = [start[0] + 8.0, start[1]];
@@ -417,20 +413,12 @@ export component Fixture() {{
             }
             assert_eq!(
                 ui.store.get(offset),
-                Some(&super::common::record([
-                    ("x", 2.0.into()),
-                    ("y", 2.0.into())
-                ])),
+                Some(&UiValue::Vec2([2.0, 2.0])),
                 "{theme}/{direction}"
             );
             assert_eq!(
                 ui.store.get(rotation),
-                Some(&super::common::record([
-                    ("x", 1.0.into()),
-                    ("y", 2.0.into()),
-                    ("z", 3.0.into()),
-                    ("w", 5.0.into())
-                ])),
+                Some(&UiValue::Vec4([1.0, 2.0, 3.0, 5.0])),
                 "{theme}/{direction}"
             );
             fret_test::check_a11y_invariants(&ui.snapshot()).unwrap();

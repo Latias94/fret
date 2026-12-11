@@ -5,26 +5,6 @@ import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
 
 import { HudActionSkin, HudLabel, HudPanelSkin } from "@fret_ui/game/components/primitives.fret"
 
-component CapturePanel(
-    value: String,
-    allow_modifiers: Bool,
-    ...root: Props<Layout, Paint, Typography, A11y>,
-) {
-    event change(String)
-    event cancel()
-
-    col(
-        value: value,
-        allow_modifiers: allow_modifiers,
-        skin: HudPanelSkin,
-        w: clamp(0dp, 100%, 420dp * $GameViewportTokens.scale),
-        gap: $GameTokens.space_xs,
-        ...root,
-    ) as export part root: Skin<Paint, Typography, Motion> {
-        slot {}
-    }
-}
-
 /// The host projects capture status and accepts or rejects binding changes.
 export component KeybindCapture(
     action_label: String = "Interact",
@@ -39,13 +19,18 @@ export component KeybindCapture(
     event cancel()
     state capture_cancelled: Bool = false
 
-    let listening_prompt = "Press a key or button"
-    let prompt = capturing ? listening_prompt : binding
+    let prompt = capturing ? "Press a key or button" : binding
     let show_cancelled = capture_cancelled || cancelled
     let feedback = show_cancelled ? "Capture cancelled" : conflict
 
-    CapturePanel &capture(value: binding, allow_modifiers: allow_modifiers, ...root)
-        as export part root = root: Skin<Paint, Typography, Motion> {
+    col &capture(
+        value: binding,
+        allow_modifiers: allow_modifiers,
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 420dp * $GameViewportTokens.scale),
+        gap: $GameTokens.space_xs,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
         on change(next) => {
             set capture_cancelled = false
             emit self::change(next)
@@ -54,47 +39,43 @@ export component KeybindCapture(
             set capture_cancelled = true
             emit self::cancel()
         }
-        fill {
-            row(w: .fill, gap: $GameTokens.space_sm, align_y: .center, wrap: true) {
-                HudLabel(label: action_label, w: 1fr) as export part label: Skin<Paint, Typography>
-                row &trigger(
-                    skin: HudActionSkin,
-                    w: clamp(96dp, .fit, 240dp),
-                    selected: capturing,
-                    role: .button,
-                    a11y_label: f"{action_label}: {prompt}",
-                ) as export part trigger: Skin<Paint, Typography, Motion> {
-                    when .active {
-                        border_color: $GameTokens.accent
-                        outline: {
-                            width: $GameTokens.focus_width,
-                            color: $GameTokens.accent,
-                            offset: 2dp,
-                        }
-                        a11y_label: f"{action_label}: {listening_prompt}"
-                    }
-                    text(
-                        prompt,
-                        truncate: true,
-                        font_numeric: .tabular,
-                        text_align: .center,
+        row(w: .fill, gap: $GameTokens.space_sm, align_y: .center, wrap: true) {
+            HudLabel(label: action_label, w: 1fr) as export part label: Skin<Paint, Typography>
+            row &trigger(
+                skin: HudActionSkin,
+                w: clamp(96dp, .fit, 240dp),
+                selected: capturing,
+                role: .button,
+                a11y_label: f"{action_label}: {prompt}",
+                described_by: feedback == "" ? null : &status,
+            ) as export part trigger: Skin<Paint, Typography, Motion> {
+                when capturing {
+                    outline: {
+                        width: $GameTokens.focus_width,
                         color: $GameTokens.accent,
-                        selectable: false,
-                        a11y: .decorative,
-                    ) @visual_from(&trigger, .active) {
-                        when .active { text: listening_prompt }
+                        offset: 2dp,
                     }
                 }
+                text(
+                    prompt,
+                    truncate: true,
+                    font_numeric: .tabular,
+                    text_align: .center,
+                    color: $GameTokens.accent,
+                    selectable: false,
+                    a11y: .decorative,
+                )
             }
-            if feedback != "" {
-                HudLabel(
-                    label: feedback,
-                    color: show_cancelled ? $GameTokens.muted : $GameTokens.signal.warning,
-                    overflow_wrap: .anywhere,
-                    role: .status,
-                    aria_live: .polite,
-                ) as export part feedback: Skin<Paint, Typography>
-            }
+        }
+        if feedback != "" {
+            text &status(
+                feedback,
+                color: show_cancelled ? $GameTokens.muted : $GameTokens.signal.warning,
+                overflow_wrap: .anywhere,
+                role: .status,
+                aria_live: .polite,
+                selectable: false,
+            ) as export part feedback: Skin<Paint, Typography>
         }
     }
 }

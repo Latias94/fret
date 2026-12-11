@@ -180,8 +180,8 @@ export component RegistryStudio() {
             CanvasEditors()
             NodeGraph(h: 160dp, show_minimap_toggle: true, projection: { zoom: 1.25, selection_count: 2u64 })
             TimelineEditor(h: 256dp, mode <=> timeline_mode, snap_enabled: true, fps: 29.97, playhead: 2.0)
-            DopeSheet(h: 140dp, rows: [{ id: 1u64, label: "Rotation", top: 0dp, height: 24dp, selected: true }])
-            CurveEditor(h: 140dp, ruler: [{ id: 1u64, x: 32dp, major: true, label: "24" }])
+            DopeSheet(h: 140dp, rows: [{ id: "1", label: "Rotation", top: 0dp, height: 24dp, selected: true }])
+            CurveEditor(h: 140dp, ruler: [{ id: "1", x: 32dp, major: true, label: "24" }])
             DataTable(columns: [{ id: 1u64, label: "Asset", sortable: true }, { id: 2u64, label: "Size", numeric: true }],
                 rows: [{ id: 1u64, cells: [{ id: 1u64, label: "Mesh" }, { id: 2u64, label: "24 KiB", numeric: true }] }],
             )
@@ -242,6 +242,10 @@ fn registry_fs() -> MemoryPackageFs {
         format!("{ICONS_PACKAGE}/{MANIFEST_FILENAME}"),
     ]);
     files.extend(STUDIO_MODULES.map(|module| format!("{STUDIO_PACKAGE}/{module}")));
+    let studio_locales = workspace().join(STUDIO_PACKAGE).join("locales");
+    if studio_locales.is_dir() {
+        collect_files(workspace(), &studio_locales, "ftl", &mut files);
+    }
     let icons = workspace().join(ICONS_PACKAGE);
     collect_files(workspace(), &icons.join("src"), "fret", &mut files);
     collect_files(workspace(), &icons.join("assets"), "svg", &mut files);

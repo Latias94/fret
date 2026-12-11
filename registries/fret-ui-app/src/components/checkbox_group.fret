@@ -1,21 +1,18 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
-
 import { Icons } from "@fret_ui/icons"
 
 import { ChoiceItem } from "./select.fret"
 
-import { FocusSkin } from "./button.fret"
+import { ChoiceControlSkin } from "./checkbox.fret"
 
 skin GroupCheckboxSkin {
-    ...FocusSkin
-    h: clamp($AppDensityTokens.control.height, .fit, 80dp)
-    gap: $AppTokens.space.sm
-    radius: $AppTokens.radius.sm
-    when .hover && !.disabled { bg: $AppTokens.surface.hover }
-    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+    ...ChoiceControlSkin
+    when .checked && .disabled {
+        bg: $AppTokens.surface.raised
+        box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
+    }
 }
 
 export component CheckboxGroup(
@@ -30,6 +27,7 @@ export component CheckboxGroup(
     event change(List<RowKey>)
     col(
         key: "checkbox_group",
+        w: 100%,
         gap: $AppTokens.space.xs,
         ...root,
         value <=>? selected,
@@ -41,8 +39,8 @@ export component CheckboxGroup(
         if select_all_label != "" {
             row &all(
                 key: "checkbox_group_all",
+                w: 100%,
                 skin: GroupCheckboxSkin,
-                align_y: .center,
                 a11y_label: select_all_label,
                 aria_invalid: aria_invalid,
             ) as export part trigger: Skin<Paint, Typography> {
@@ -80,13 +78,13 @@ export component CheckboxGroup(
                         }
                     }
                 }
-                text(select_all_label, selectable: false)
+                text(select_all_label, w: 1fr, overflow_wrap: .anywhere, selectable: false)
             }
         }
         for item in items key item.id {
             row &option(
+                w: 100%,
                 skin: GroupCheckboxSkin,
-                align_y: .center,
                 item_key: item.id,
                 disabled: item.disabled,
                 a11y_label: item.label,
@@ -114,7 +112,7 @@ export component CheckboxGroup(
                         when .checked { opacity: 1.0 }
                     }
                 }
-                text(item.label, selectable: false)
+                text(item.label, w: 1fr, overflow_wrap: .anywhere, selectable: false)
             }
         }
     }

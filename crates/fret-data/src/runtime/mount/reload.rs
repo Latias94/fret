@@ -1469,11 +1469,18 @@ impl MountedBundle {
         let mut staging = UiTree::new();
         staging.set_reduced_motion(tree.reduced_motion());
         store.sync_tree_language(&mut staging);
-        let locale = tree
+        let root_direction = tree.root_direction();
+        let surface_direction = super::style::layout_direction(tree, self.root);
+        let direction = if surface_direction != root_direction {
+            surface_direction
+        } else {
+            store.locale_direction().unwrap_or(root_direction)
+        };
+        let locale = staging
             .root_locale()
             .map(SmolStr::new)
-            .or_else(|| staging.root_locale().map(SmolStr::new));
-        staging.set_root_language(super::style::layout_direction(tree, self.root), locale);
+            .or_else(|| tree.root_locale().map(SmolStr::new));
+        staging.set_root_language(direction, locale);
         let mut candidate =
             bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reconcile)))?;
         candidate.virtual_placements.clear();
@@ -1904,7 +1911,6 @@ impl MountedBundle {
         }
         let schema_mask = theme_schemas(&candidate);
         self.release_preview_paint(tree);
-        self.clear_query_scopes(tree)?;
         // Staging registrations belong to the staging tree, even when its IDs match live IDs.
         candidate.queries.clear_staging_scopes();
         candidate.closing_layers = plan.closing_layers;
@@ -2275,6 +2281,7 @@ impl MountedBundle {
                 retire_subtree(tree, store, exit.root);
             }
         }
+        self.install_queries(tree, store, Some(&previous))?;
         if let Some(nodes) = window_nodes {
             self.activate_events(
                 tree,
@@ -2306,6 +2313,8 @@ impl MountedBundle {
         self.refresh_virtual_geometry(tree, store)?;
         self.install_shortcuts(tree, store)?;
         self.install_layout_scopes(tree, store, Some(&previous))?;
+        // Refresh any newly spawned container-query hosts whose base style was just published.
+        self.refresh_query_scopes(tree, store, |_| {})?;
         self.queries.clear_staged_extents();
         previous.retire_events(store);
         self.bind_structure_reads(store);

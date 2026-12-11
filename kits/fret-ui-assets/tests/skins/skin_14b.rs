@@ -83,7 +83,7 @@ fn key(ui: &mut FretTester, code: KeyCode) {
 
 #[test]
 fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
-    let mut ui = high_contrast_story("@fret_ui/stories/src/app/pin_input.fret", (560.0, 544.0));
+    let mut ui = high_contrast_story("@fret_ui/stories/app/pin_input.fret", (560.0, 544.0));
     ui.tree.set_root_language(Direction::Rtl, None);
     let mut viewport = ViewportMetrics::new([560.0, 544.0]);
     viewport.root_font_size *= 2.0;
@@ -218,7 +218,7 @@ fn tag_input_removes_chips_with_backspace_and_pointer() {
 
 #[test]
 fn tag_input_shows_selected_marks_and_all_story_results_at_double_text_scale() {
-    let mut ui = high_contrast_story("@fret_ui/stories/src/app/tag_input.fret", (560.0, 420.0));
+    let mut ui = high_contrast_story("@fret_ui/stories/app/tag_input.fret", (560.0, 420.0));
     let mut viewport = ViewportMetrics::new([560.0, 420.0]);
     viewport.root_font_size *= 2.0;
     ui.set_viewport(viewport);

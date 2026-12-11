@@ -58,11 +58,12 @@ skin LogTimeSkin {
 
 export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y>) {
     let meta_width = max(58dp, 3.625rem)
+    let full_width: Length = 100%
     col(w: 1fr, pad_x: $StudioTokens.space.sm, ...root) as export part entry: Skin<Paint> {
         flow(w: 1fr, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
             text &time(
                 entry.time,
-                w: clamp(0dp, max(64dp, 6rem - 32dp), 100%),
+                w: clamp(0dp, max(64dp, 6.25rem), 100%),
                 h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                 skin: LogTimeSkin,
                 color: $StudioTokens.text.secondary,
@@ -77,11 +78,11 @@ export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y
                 overflow_wrap: .anywhere,
                 selectable: false,
             ) as export part severity: Skin<Paint, Typography>
-            col(w: clamp(0dp, 1fr, 100%)) {
+            col(w: clamp(min(full_width, 6rem), 1fr, 100%)) {
                 flow(w: 100%, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
                     text &message(
                         entry.message,
-                        w: clamp(0dp, 1fr, 100%),
+                        w: clamp(min(full_width, 4rem), 1fr, 100%),
                         h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                         line_height: 1.4x,
                         overflow_wrap: .anywhere,
@@ -227,7 +228,7 @@ export component LogConsole(
                     a11y_label: "Search log messages",
                     placeholder: "Search logs…",
                 ) as export part search: Skin<Paint, Typography> {
-                    on change => emit self::search(search)
+                    on change(value) => emit self::search(value)
                 }
                 LogFilter(
                     label: "Info",

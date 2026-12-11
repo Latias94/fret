@@ -200,7 +200,7 @@ export component Gallery() {
                                 w: 96dp,
                                 h: 60dp,
                                 selected: studio_selected_asset == asset.id,
-                            ) as part item = option {
+                            ) as part option = option {
                                 on select(key) => {
                                     set studio_selected_asset = key
                                 }

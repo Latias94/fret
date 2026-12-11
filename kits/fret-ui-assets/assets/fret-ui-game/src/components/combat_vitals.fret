@@ -33,6 +33,7 @@ component VitalTrack(
             width: $GameTokens.outline_width,
             color: critical ? $GameTokens.signal.danger : $GameTokens.outline,
         },
+        border_style: critical ? .dashed : .solid,
         radius: $GameTokens.radius / 2,
         overflow: .clip,
         ...root,

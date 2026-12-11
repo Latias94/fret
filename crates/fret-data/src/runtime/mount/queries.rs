@@ -304,9 +304,11 @@ impl Queries {
                             predicate: resolve(first)?,
                             and: tail.first().map(resolve).transpose()?,
                         })?;
-                        bits |= 1 << breakpoint;
                         let layout = layouts.get(ordinal).copied().unwrap_or_default();
                         let native_layout = layout != ContainerQueryLayout::default();
+                        if !native_layout {
+                            bits |= 1 << breakpoint;
+                        }
                         if native_layout
                             && style::plain_gates_pass(mount, &prop.guards, store, tree, index)
                         {
@@ -449,6 +451,7 @@ impl MountedBundle {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
+        previous: Option<&Self>,
     ) -> Result<(), BundleError> {
         let mut queries = Queries::default();
         let mut branch_axes = FxHashMap::<usize, u8>::default();
@@ -558,9 +561,12 @@ impl MountedBundle {
             }
         }
         // Only records from this mount's live registry can keep or clear a core scope.
-        for (host, previous) in std::mem::take(&mut self.queries.scopes) {
+        let prev_queries = previous.map_or(&self.queries, |previous| &previous.queries);
+        queries.layout_revision = prev_queries.layout_revision;
+        for (&host, previous) in &prev_queries.scopes {
             if let Some(scope) = queries.scopes.get_mut(&host) {
-                scope.definition = previous.definition;
+                scope.definition = previous.definition.clone();
+                scope.mask = previous.mask;
                 scope.settled = previous.settled;
                 scope.geometry_revision = previous.geometry_revision;
             } else if previous.definition.is_some() && tree.kind(host).is_some() {
@@ -568,6 +574,7 @@ impl MountedBundle {
                     .map_err(tree_error)?;
             }
         }
+        self.queries.scopes.clear();
         queries.needs_refresh = !queries.scopes.is_empty();
         for scope in queries.scopes.values_mut() {
             scope.needs_refresh = true;
@@ -575,17 +582,6 @@ impl MountedBundle {
         queries.staged_extents = std::mem::take(&mut self.queries.staged_extents);
         self.queries = queries;
         self.refresh_query_scopes(tree, store, |_| {})
-    }
-
-    pub(super) fn clear_query_scopes(&mut self, tree: &mut UiTree) -> Result<(), BundleError> {
-        for (&host, scope) in &self.queries.scopes {
-            if scope.definition.is_some() && tree.kind(host).is_some() {
-                tree.set_container_query_scope(host, None)
-                    .map_err(tree_error)?;
-            }
-        }
-        self.queries = Queries::default();
-        Ok(())
     }
 
     pub(super) fn refresh_query_scopes(

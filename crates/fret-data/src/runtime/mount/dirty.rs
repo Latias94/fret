@@ -1212,6 +1212,9 @@ impl Invalidation {
     #[cfg(feature = "source")]
     pub(super) fn has_pending_values(&self, store: &DataStore) -> bool {
         self.paths_changed()
+            || self
+                .locale
+                .is_some_and(|locale| locale != LocaleKey::sample(store))
             || self.subscription.as_ref().is_some_and(|subscription| {
                 store
                     .staged_paths_since(0)

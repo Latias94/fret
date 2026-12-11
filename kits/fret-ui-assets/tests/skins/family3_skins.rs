@@ -479,7 +479,9 @@ Dialog(open: shown, request_close: false, request_dismiss: false) {
                 emit closed()
             }
     fill footer {
-        Button(label: "Done") as part close = trigger
+        row(a11y_label: "Done", skin: ButtonSkin(variant: .Outline)) as part close {
+            text("Done", selectable: false)
+        }
     }
 }
 "#,

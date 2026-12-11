@@ -36,11 +36,13 @@ export component HudSafeFrame(
             ],
         )
         as export part root: Skin<Paint> {
-        let inset = band == .Title ? $GameViewportTokens.title_inset : $GameViewportTokens.action_inset
-        let safe_size = pct(100.0 - 200.0 * inset)
         stack &safe_inner(
             key: "game-safe-inner",
-            size: safe_size,
+            size: pct(
+                100.0 - 200.0 * (
+                    band == .Title ? $GameViewportTokens.title_inset : $GameViewportTokens.action_inset
+                ),
+            ),
             anchor: .center,
             hit: .passthrough,
             color: $GameTokens.ink,

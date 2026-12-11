@@ -1376,6 +1376,36 @@ fn live_component_sources<'a>(
         .collect()
 }
 
+fn live_component_names<'a>(
+    pack: &RegistryFixture,
+    tester: &FretTester,
+    blueprint: &'a UiBlueprint,
+) -> BTreeSet<(&'a str, &'a str)> {
+    let mounted = tester.mounted().unwrap();
+    let spans: Vec<_> = mounted
+        .live_nodes()
+        .filter_map(|node| mounted.source_span(node))
+        .collect();
+    blueprint
+        .declarations("component")
+        .filter(|component| component.exported)
+        .filter_map(|component| {
+            let declaration = component.span;
+            let uri = blueprint.source_snapshot(declaration.file_id)?.uri()?;
+            let path = pack.relative(uri.as_str())?;
+            if !path.starts_with("components/") {
+                return None;
+            }
+            let live = spans.iter().any(|span| {
+                span.file_id == declaration.file_id
+                    && span.start >= declaration.start
+                    && span.start + span.len <= declaration.start + declaration.len
+            });
+            live.then(|| (path, component.arg(0).and_then(|entry| entry.as_str()).unwrap()))
+        })
+        .collect()
+}
+
 fn all_components_are_live<'a>(
     components: impl Iterator<Item = &'a str>,
     active_sources: &BTreeSet<&str>,
@@ -1397,9 +1427,9 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     let mut pack = RegistryFixture::read("app");
     let gallery = revision(&mut pack, "light", size, "@fret_ui/app/", false);
     let mut ui = mount_gallery(gallery.clone(), size, false);
-    let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
     let section = gallery_section(&ui);
     let mut sources = BTreeSet::new();
+    let mut components = BTreeSet::new();
     for page in 1u64..=3 {
         assert!(ui.store.commit_local_value(section, page.into()).is_some());
         ui.pump(Duration::ZERO).unwrap();
@@ -1413,6 +1443,7 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
             ui.pump(Duration::ZERO).unwrap();
         }
         sources.extend(live_component_sources(&pack, &ui, &gallery));
+        components.extend(live_component_names(&pack, &ui, &gallery));
     }
     assert_registry_token_values("app");
     pack.replace(
@@ -1460,6 +1491,7 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     let mut ui = mount_registry_blueprint("app", "Fixture", fixture.clone(), (720.0, 640.0), store);
     ui.pump(Duration::ZERO).unwrap();
     sources.extend(live_component_sources(&pack, &ui, &fixture));
+    components.extend(live_component_names(&pack, &ui, &fixture));
     let stories = [
         (
             pack.load("@fret_ui/stories/app/controls.fret"),
@@ -1500,55 +1532,28 @@ export component Story() {
             (720.0, 640.0),
         ),
     ];
-    let story_manifests: Vec<_> = stories
-        .iter()
-        .map(|(blueprint, size)| {
-            let mut ui = mount_registry_blueprint(
-                "app",
-                "Story",
-                blueprint.clone(),
-                *size,
-                DataStore::new(),
-            );
-            ui.pump(Duration::ZERO).unwrap();
-            sources.extend(live_component_sources(&pack, &ui, blueprint));
-            ui.mounted().unwrap().module().manifest("Story").unwrap()
-        })
-        .collect();
+    for (blueprint, size) in &stories {
+        let mut ui = mount_registry_blueprint(
+            "app",
+            "Story",
+            blueprint.clone(),
+            *size,
+            DataStore::new(),
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        sources.extend(live_component_sources(&pack, &ui, blueprint));
+        components.extend(live_component_names(&pack, &ui, blueprint));
+    }
     all_components_are_live(pack.assets.keys().map(String::as_str), &sources);
 
     // Several exported components share a file, so also check that each is used.
-    let fixture_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
-    let mounted_templates: BTreeSet<_> = gallery_manifest
-        .templates
-        .iter()
-        .chain(&fixture_manifest.templates)
-        .chain(
-            story_manifests
-                .iter()
-                .flat_map(|manifest| &manifest.templates),
-        )
-        .map(|entry| {
-            entry
-                .name
-                .rsplit("::")
-                .next()
-                .unwrap_or(entry.name.as_str())
-        })
-        .collect();
-    for component in fixture.declarations("component").filter(|node| {
-        node.exported
-            && fixture
-                .source_snapshot(node.span.file_id)
-                .and_then(|source| pack.relative(source.uri()?.as_str()))
-                .is_some_and(|uri| uri.starts_with("components/"))
-    }) {
+    let missing: Vec<_> = fixture.declarations("component").filter(|node| node.exported).filter_map(|component| {
+        let source = fixture.source_snapshot(component.span.file_id)?;
+        let path = pack.relative(source.uri()?.as_str())?;
         let name = component.arg(0).and_then(|entry| entry.as_str()).unwrap();
-        assert!(
-            mounted_templates.contains(name),
-            "missing App template {name}"
-        );
-    }
+        (path.starts_with("components/") && !components.contains(&(path, name))).then_some((path, name))
+    }).collect();
+    assert!(missing.is_empty(), "missing live App components: {missing:?}");
 }
 
 fn mount_gallery(blueprint: UiBlueprint, size: [u32; 2], rtl: bool) -> FretTester {
@@ -1610,14 +1615,17 @@ fn prepare_gallery(
 fn check_registry_semantics(tester: &FretTester) {
     let snapshot = tester.snapshot();
     if let Err(errors) = check_a11y_invariants(&snapshot) {
-        for node in snapshot.nodes.iter().filter(|node| {
-            errors
-                .iter()
-                .any(|error| error.starts_with(&format!("{:?}", node.id)))
-        }) {
-            eprintln!("{:?} {:?} {:?}", node.id, node.key, node.semantics);
-        }
-        panic!("{errors:?}");
+        let nodes: Vec<_> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| {
+                errors
+                    .iter()
+                    .any(|error| error.starts_with(&format!("{:?}", node.id)))
+            })
+            .map(|node| (node.id, &node.key, &node.semantics))
+            .collect();
+        panic!("{errors:?}\nAffected nodes: {nodes:#?}");
     }
 }
 
@@ -1653,26 +1661,16 @@ export component Main() {
         .into(),
     );
     let source = pack.load("controls.fret");
-    let manifest = source
-        .clone()
-        .compile(&tags())
-        .unwrap()
-        .manifest("Main")
-        .unwrap();
     let expected = ["level", "mode", "modes"];
-    let reads: BTreeSet<_> = manifest
-        .read_paths
-        .iter()
-        .filter(|entry| !entry.instance_local && !entry.name.starts_with('$'))
-        .map(|entry| entry.name.as_str())
+    let module = source.clone().compile(&tags()).unwrap();
+    let channels: BTreeMap<_, _> = module
+        .public_bundle_externs()
+        .unwrap()
+        .into_iter()
+        .map(|(name, readonly, _)| (name, !readonly))
         .collect();
-    assert_eq!(reads, BTreeSet::from(expected));
-    let writes: BTreeSet<_> = manifest
-        .write_paths
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
-    assert_eq!(writes, BTreeSet::from(["level", "mode"]));
+    let expected_channels = BTreeMap::from([("level", true), ("mode", true), ("modes", false)]);
+    assert_eq!(channels, expected_channels);
     let bindings = fret_bindgen::generate(
         &source,
         &fret_bindgen::Options {
@@ -1681,17 +1679,23 @@ export component Main() {
             ..Default::default()
         },
     )
-    .unwrap()
-    .code;
+    .unwrap();
+    let generated: BTreeMap<_, _> = bindings
+        .manifest
+        .paths
+        .iter()
+        .map(|path| (path.name.as_str(), path.writable))
+        .collect();
+    assert_eq!(generated, expected_channels);
     assert!(
         expected
             .iter()
-            .all(|path| bindings.contains(&format!("\"{path}\"")))
+            .all(|path| bindings.code.contains(&format!("\"{path}\"")))
     );
     assert!(
         ["stop", "option", "value"]
             .into_iter()
-            .all(|name| !bindings.contains(&format!("\"{name}\"")))
+            .all(|name| !bindings.code.contains(&format!("\"{name}\"")))
     );
 
     let id = MountId("mod.controls".into());
@@ -1724,7 +1728,7 @@ export component Main() {
     let mode = store.path("mode");
     let _ = store.set(mode, text("B"));
     set_list(&mut store, "modes", ["A", "B"].map(text));
-    BlueprintDraft::new(pack.load("controls.fret"))
+    BlueprintDraft::new(source)
         .mount_with_tags(
             &mut tree,
             &mut store,
@@ -2422,20 +2426,25 @@ fn official_checkbox_and_switch_parts_follow_the_shared_value() {
 
 import { Checkbox, Switch, light } from "@fret_ui/app/index.fret"
 
-extern winner: Bool?
+extern checkbox_value: Bool?
+
+extern switch_value: Bool
 
 export component Fixture() {
-    col(w: 240px, h: 200px) {
-        Checkbox &check(checked <=> winner)
-        Switch &sw(checked <=> winner)
+    col(w: 240px, h: 200px) @theme(apply: light) {
+        Checkbox &check(checked <=> checkbox_value)
+        Switch &sw(checked <=> switch_value)
     }
 }
 "#
         .into(),
     );
     let mut store = DataStore::new();
-    let b = store.path("winner");
-    assert!(store.set(b, UiValue::Bool(true)));
+    let check_value = store.path("checkbox_value");
+    let switch_value = store.path("switch_value");
+    for path in [check_value, switch_value] {
+        assert!(store.set(path, true.into()));
+    }
     let source = pack.load("winner.fret");
     let mut tester = FretTester::mount_with_options(
         source,
@@ -2466,8 +2475,9 @@ export component Fixture() {
         tester.tree.style(thumb).unwrap().background,
         paint("$text.on-selection")
     );
-    assert!(tester.tree.kind(keyed(&tester, "checkbox_glyph")).is_some());
-    for control in [checkbox, switch] {
+    let glyph = keyed(&tester, "checkbox_glyph");
+    assert_eq!(tester.tree.style(glyph).unwrap().opacity, 1.0);
+    for (control, path) in [(checkbox, check_value), (switch, switch_value)] {
         assert!(
             tester
                 .tree
@@ -2481,7 +2491,7 @@ export component Fixture() {
                 .write_binding(control, "value")
                 .unwrap()
                 .path,
-            b
+            path
         );
     }
 
@@ -2489,17 +2499,17 @@ export component Fixture() {
     accept_write(
         &mut tester,
         switch,
-        b,
+        switch_value,
         false,
         ExpectedWrite::Base(true.into()),
         (ChangeSource::Mouse, ChangeReason::TriggerToggle),
     );
+    // Publish the accepted setting on the checkbox's nullable channel as well.
+    let accepted = tester.store.get(switch_value).unwrap().clone();
+    assert!(tester.store.set(check_value, accepted));
     tester.pump(Duration::from_millis(60)).unwrap();
-    assert!(
-        Finder::Key("checkbox_glyph")
-            .find(&tester.snapshot())
-            .is_empty()
-    );
+    assert_eq!(keyed(&tester, "checkbox_glyph"), glyph);
+    assert_eq!(tester.tree.style(glyph).unwrap().opacity, 0.0);
     let in_flight = tester.tree.visual_bounds(thumb).unwrap().x;
     assert!(in_flight > rest_x && in_flight < checked_x);
     tester.tree.set_reduced_motion(true);

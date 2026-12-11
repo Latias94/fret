@@ -191,12 +191,18 @@ pub fn compile_package(
     for (index, (package, usage)) in program.packages.iter().zip(&checked.usage).enumerate() {
         let path = manifest_path(&package.root);
         if package.manifest.role != PackageRole::App || root.manifest.role != PackageRole::Mod {
-            // An omitted host subpath can itself reference a package-wide asset glob.
+            // An omitted host subpath or partially imported dependency library can reference
+            // package-wide asset globs or i18n keys.
             let check_unused_asset_globs = !program.partial_host_libraries.contains(&index);
+            let is_dependency_library =
+                index != program.root && package.manifest.role == PackageRole::Library;
             output.diagnostics.extend(
                 lint_manifest(&package.manifest, usage, &path)
                     .into_iter()
-                    .filter(|d| check_unused_asset_globs || d.code != "unused_asset_glob"),
+                    .filter(|d| {
+                        (check_unused_asset_globs || d.code != "unused_asset_glob")
+                            && (!is_dependency_library || d.code != "unused_i18n_key")
+                    }),
             );
         }
     }

@@ -11,42 +11,22 @@ export struct TransferIntent {
     to: RowKey
 }
 
-skin TransferSlotSkin(rejected: Bool = false) {
-    ...HudActionSkin
+skin TransferSlotSkin(targeted: Bool = false, rejected: Bool = false, high_contrast: Bool = false) {
+    ...HudActionSkin(high_contrast: high_contrast)
     bg: $GameTokens.panel
-    when rejected {
-        border_color: $GameTokens.damage_ghost
-        outline: { width: 1px, offset: -1px, color: $GameTokens.damage_ghost }
+    when targeted && !.disabled {
+        when rejected {
+            border_color: $GameTokens.damage_ghost
+            border_style: .dashed
+        }
+        when !rejected {
+            border_color: $GameTokens.accent
+            outline: { width: $GameTokens.focus_width, color: $GameTokens.accent, offset: -2dp }
+        }
     }
     when .dragging {
         bg: $GameTokens.band
         border_color: $GameTokens.accent
-    }
-    when .drop_target { outline: { width: $GameTokens.focus_width, color: $GameTokens.accent } }
-    when .disabled { cursor: .default }
-}
-
-component TransferGrid(
-    enabled: Bool,
-    wrap: Bool,
-    label: String,
-    ...root: Props<Layout, Paint, Typography, A11y>,
-) {
-    event pickup(RowKey)
-    event preview(from: RowKey, to: RowKey)
-    event transfer(from: RowKey, to: RowKey)
-    event cancel(RowKey)
-
-    flow(
-        dir: .row,
-        enabled: enabled,
-        wrap: wrap,
-        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
-        role: .grid,
-        a11y_label: label,
-        ...root,
-    ) {
-        slot {}
     }
 }
 
@@ -63,37 +43,57 @@ export component InventoryTransfer(
     event preview(TransferIntent)
     event pickup(RowKey)
     event cancel(RowKey)
+    state proposed_target: RowKey? = null
 
-    TransferGrid &transfer(enabled: enabled, wrap: wrap, label: label, ...root)
-        as export part root: Skin<Paint> {
-        on pickup(source) => emit self::pickup(source)
-        on preview(from: source, to: destination) => emit self::preview(
-            { from: source, to: destination },
-        )
-        on transfer(from: source, to: destination) => emit self::transfer(
-            { from: source, to: destination },
-        )
-        on cancel(source) => emit self::cancel(source)
-        fill {
-            for item in slots key item.id {
-                frame(
-                    w: 72dp * $GameViewportTokens.scale,
-                    h: 64dp * $GameViewportTokens.scale,
-                    skin: TransferSlotSkin(rejected: preview_rejected || drop_rejected),
-                    role: .gridcell,
-                    a11y_label: item.label,
-                    disabled: !enabled,
-                    item_key: item.id,
-                ) as export part slot: Skin<Paint, Typography, Motion> {
-                    text(
-                        item.label,
-                        w: .fill,
-                        truncate: true,
-                        text_align: .center,
-                        selectable: false,
-                        a11y: .decorative,
-                    )
-                }
+    flow &transfer(
+        dir: .row,
+        enabled: enabled,
+        wrap: wrap,
+        preview_rejected: preview_rejected,
+        drop_rejected: drop_rejected,
+        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
+        role: .grid,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        on pickup(source) => {
+            set proposed_target = null
+            emit self::pickup(source)
+        }
+        on preview(from: source, to: destination) => {
+            set proposed_target = destination
+            emit self::preview({ from: source, to: destination })
+        }
+        on transfer(from: source, to: destination) => {
+            set proposed_target = null
+            emit self::transfer({ from: source, to: destination })
+        }
+        on cancel(source) => {
+            set proposed_target = null
+            emit self::cancel(source)
+        }
+        for item in slots key item.id {
+            frame(
+                w: 72dp * $GameViewportTokens.scale,
+                h: 64dp * $GameViewportTokens.scale,
+                skin: TransferSlotSkin(
+                    targeted: proposed_target == item.id,
+                    rejected: preview_rejected || drop_rejected,
+                    high_contrast: $env.prefers_high_contrast,
+                ),
+                role: .gridcell,
+                a11y_label: item.label,
+                disabled: !enabled,
+                item_key: item.id,
+            ) as export part slot: Skin<Paint, Typography, Motion> {
+                text(
+                    item.label,
+                    w: .fill,
+                    truncate: true,
+                    text_align: .center,
+                    selectable: false,
+                    a11y: .decorative,
+                )
             }
         }
     }

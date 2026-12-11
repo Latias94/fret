@@ -585,9 +585,10 @@ AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content
                 drag_handle: 1u64,
                 w: 100px,
                 h: 80px,
-            )
+            ) as part option = option
             AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
-            AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
+                as part option = option
+            AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px) as part option = option
         }
     }
 }

@@ -47,6 +47,7 @@ export component WorldMarkerPool(
             let y = marker?.y ?? 0.0
             let ink = behind_camera ? $GameTokens.signal.warning : offscreen ? $GameTokens.accent : faction == MarkerFaction::Hostile ? $GameTokens.faction.enemy : faction == MarkerFaction::Friendly ? $GameTokens.faction.friendly : $GameTokens.faction.neutral
             col &pin(
+                key: f"hud-marker-{index}",
                 item_key: index,
                 w: 28dp * $GameViewportTokens.scale,
                 h: 28dp * $GameViewportTokens.scale,

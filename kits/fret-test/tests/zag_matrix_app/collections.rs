@@ -526,23 +526,26 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     );
     let birch_check = contents[1];
     let aster_check = aster_contents[1];
-    assert_eq!(
-        ui.tree.state_attr(birch_check, "data-visual-selected"),
-        Some("true")
+    assert!(
+        ui.tree
+            .pseudo_state(birch)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
-    assert_eq!(
-        ui.tree.state_attr(aster_check, "data-visual-selected"),
-        None
+    assert!(
+        !ui.tree
+            .pseudo_state(aster)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(aster_check).unwrap().opacity, 0.0);
 
     set(&mut ui, "locked", true);
     assert_eq!(option(&ui, "Birch"), birch);
     assert_eq!(ui.tree.children(birch), contents);
-    assert_eq!(
-        ui.tree.state_attr(birch_check, "data-visual-selected"),
-        Some("true")
+    assert!(
+        ui.tree
+            .pseudo_state(birch)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
     let native = Projection::new(&ui);

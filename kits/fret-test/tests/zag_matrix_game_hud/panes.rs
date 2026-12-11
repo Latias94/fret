@@ -86,6 +86,15 @@ export component Scene() {
         row.width <= comparison.width,
         "row {row:?} in card {comparison:?}"
     );
+    for ((header, label), (value, _)) in expected[..3].iter().zip(&expected[4..]) {
+        let header_bounds = ui.tree.bounds(*header).unwrap();
+        let value_bounds = ui.tree.bounds(*value).unwrap();
+        assert_eq!(
+            (header_bounds.x, header_bounds.width),
+            (value_bounds.x, value_bounds.width),
+            "comparison column {label}"
+        );
+    }
     paint_probe::assert_full_ink(&mut ui, &expected, 2.0);
 }
 
@@ -174,10 +183,10 @@ export component Scene() {
     ui.pump_until_settled().unwrap();
     assert!(ui.tree.scroll_offset(log)[1] > initial);
     super::key(&mut ui, KeyCode::Tab);
-    assert_eq!(
-        ui.tree.focused(),
-        Some(crate::package_fixtures::part(&ui, "input"))
-    );
+    let input = node(&ui, "hud-chat-input");
+    assert_eq!(input, crate::package_fixtures::part(&ui, "input"));
+    assert_eq!(ui.tree.focused(), Some(input));
+    assert_eq!(AccessKitFrame::new(&ui).node(input).role(), Role::TextInput);
     assert!(
         controller
             .set_open(&mut ui.tree, &mut stack, false)
@@ -487,9 +496,13 @@ fn pause_and_seat_modal_keep_local_focus_during_live_preferences_and_tail_scroll
     let _ = ui.tree.set_scroll_offset(scroller, [0.0; 2]);
     present(&mut ui);
     assert_eq!(ui.tree.scroll_offset(scroller)[1], 0.0);
+    let initial = inspect_overlay_tail_reachability(&ui.tree, viewport, scroller, last);
     assert_eq!(
-        inspect_overlay_tail_reachability(&ui.tree, viewport, scroller, last).verdict,
-        OracleVerdict::Fail
+        initial.verdict,
+        OracleVerdict::Fail,
+        "{initial:?}, viewport {:?}, scroll limit {:?}",
+        ui.tree.visual_bounds(scroller),
+        ui.tree.scroll_limit(scroller)
     );
     let point = center(&ui, scroller);
     ui.dispatch(InputEvent::Wheel {

@@ -26,8 +26,6 @@ export component TransitionCurtain(
                 align_y: .center,
                 bg: $GameTokens.curtain,
                 hit: .none,
-                layer: .persistent,
-                open: true,
                 role: .group,
                 a11y_label: label,
                 aria_busy: true,
@@ -45,8 +43,9 @@ export component TransitionCurtain(
                 if tip != "" {
                     HudLabel(
                         label: tip,
-                        w: clamp(0dp, 100%, $GameTokens.banner_width),
+                        w: clamp(0dp, 100%, $GameTokens.banner_width * $GameViewportTokens.scale),
                         text_align: .center,
+                        truncate: false,
                     )
                 }
                 slot loading {

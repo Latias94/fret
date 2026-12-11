@@ -62,6 +62,7 @@ component TimeSlotList(slots: List<TimePickerSlot>, inout selected: String = "",
                 item_key: item.time,
                 a11y_label: item.label,
                 selectable: false,
+                hit: .opaque,
             ) as export part option: Skin<Paint, Typography>
         }
     }

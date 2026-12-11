@@ -153,7 +153,7 @@ TextArea(value: "Editable")
 "#,
         240.0,
     );
-    for (editor_key, frame_key) in [("input", "input"), ("text_area", "text_area_frame")] {
+    for (editor_key, frame_key) in [("input", "input_frame"), ("text_area", "text_area_frame")] {
         let [editor, editable] = descendants(&ui, editor_key).try_into().unwrap();
         let [frame, editable_frame] = descendants(&ui, frame_key).try_into().unwrap();
         assert!(
@@ -520,9 +520,9 @@ Input(read_only: true, value: "Read only")
             .contains(PseudoState::READ_ONLY)
     );
     assert_ne!(
-        ui.tree.style(read_only).unwrap().background,
+        ui.tree.style(keyed(&ui, "input_frame")).unwrap().background,
         ui.tree
-            .style(keyed(&ui, "password_input"))
+            .style(keyed(&ui, "password_frame"))
             .unwrap()
             .background,
     );
@@ -609,7 +609,7 @@ fn vertical_tabs_place_the_panel_beside_the_strip() {
 fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
     for (body, declaration, path, value, glyph_key) in [
         (
-            r#"Accordion(expanded: opened, items: [{ id: 1u64, label: "Details", content: "Body" }])"#,
+            r#"Accordion::<RowKey>(expanded: opened, items: [{ id: 1u64, label: "Details", content: "Body" }])"#,
             r#"extern opened: RowKey?"#,
             "opened",
             fret_data::UiValue::from(1_u64),
@@ -659,7 +659,7 @@ fn high_contrast_press_and_hover_differ_from_the_strip_and_card() {
         r#"
 Tabs(selected: 1u64, items: [{ id: 1u64, label: "One" }, { id: 2u64, label: "Two" }])
 Card() {
-    Accordion<RowKey>(items: [{ id: 1u64, label: "Details" }])
+    Accordion::<RowKey>(items: [{ id: 1u64, label: "Details" }])
     Collapsible(open: false) {
         text("Details")
     }

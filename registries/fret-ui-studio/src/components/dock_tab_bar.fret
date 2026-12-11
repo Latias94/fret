@@ -74,7 +74,11 @@ export component DockTabBar(
     event close(key: RowKey)
     event change(key: RowKey?)
 
-    DockTabs(label: label, active <=>? active, ...root) as export part dock = dock: Skin<Paint> {
+    state local_active: RowKey? = null
+    let selected = is_provided(active) ? active : local_active
+
+    DockTabs(label: label, active <=>? active ?? local_active, ...root)
+        as export part dock = dock: Skin<Paint> {
         on close(key: key) => emit self::close(key)
         on change(key) => emit self::change(key)
         row(
@@ -85,32 +89,26 @@ export component DockTabBar(
             border_bottom_width: 1px,
             border_bottom_color: $StudioTokens.border.subtle,
         ) {
-            scroll_view(w: 1fr, h: 1fr, axis: .x, a11y_label: label)
+            scroll_view(w: 1fr, h: 1fr, axis: .x, gap: $StudioTokens.space.xs, a11y_label: label)
                 as export part strip: Skin<Paint> {
-                row(h: 1fr, gap: $StudioTokens.space.xs) {
-                    for tab in tabs key tab.id {
+                for tab in tabs key tab.id {
+                    stack(
+                        w: clamp(48dp, .fit, 240dp),
+                        h: 1fr,
+                        skin: DockTabSkin(group_focused: group_focused),
+                        item_key: tab.id,
+                        dirty: tab.dirty,
+                        closable: tab.closable,
+                        disabled: tab.disabled,
+                        a11y_label: tab.dirty ? f"{tab.label}, unsaved changes" : tab.label,
+                    ) as export part tab: Skin<Paint> {
                         row(
-                            w: clamp(48dp, .fit, 240dp),
+                            w: .fit,
                             h: 1fr,
                             align_y: .center,
                             pad_x: $StudioTokens.space.lg,
                             gap: $StudioTokens.space.sm,
-                            skin: DockTabSkin(group_focused: group_focused),
-                            item_key: tab.id,
-                            dirty: tab.dirty,
-                            closable: tab.closable,
-                            disabled: tab.disabled,
-                            a11y_label: tab.dirty ? f"{tab.label}, unsaved changes" : tab.label,
-                        ) as export part tab: Skin<Paint> {
-                            if tab.reorder_target == .Before && !tab.disabled {
-                                frame(
-                                    w: 2px,
-                                    h: 1fr,
-                                    bg: $StudioTokens.accent.text,
-                                    hit: .none,
-                                    a11y: .decorative,
-                                ) {}
-                            }
+                        ) {
                             text(
                                 tab.label,
                                 w: .fit,
@@ -143,21 +141,22 @@ export component DockTabBar(
                                     Icon(glyph: $Icons.dock_close, size: 14dp, a11y: .decorative)
                                 }
                             }
-                            if tab.reorder_target == .After && !tab.disabled {
-                                frame(
-                                    w: 2px,
-                                    h: 1fr,
-                                    bg: $StudioTokens.accent.text,
-                                    hit: .none,
-                                    a11y: .decorative,
-                                ) {}
-                            }
+                        }
+                        if tab.reorder_target != null && !tab.disabled {
+                            frame(
+                                w: 2px,
+                                h: 1fr,
+                                anchor: tab.reorder_target == .Before ? .top_start : .top_end,
+                                bg: $StudioTokens.accent.text,
+                                hit: .none,
+                                a11y: .decorative,
+                            ) {}
                         }
                     }
                 }
             }
             slot tools
         }
-        slot panels(active_key: active)
+        slot panels(active_key: selected)
     }
 }

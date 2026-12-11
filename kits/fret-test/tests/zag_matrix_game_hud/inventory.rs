@@ -384,10 +384,14 @@ fn official_rtl_inventory_rejection_marks_the_target_and_retries_by_pointer_and_
         };
         focus(&mut ui, P1, source);
         begin(&mut ui);
+        let source_style = ui.tree.style(source).unwrap();
         let target_color = ui.tree.style(target).unwrap().border_color;
         set(&mut ui, veto, true);
         present(&mut ui);
         assert_eq!(ui.tree.state_attr(source, attr), None);
+        let after = ui.tree.style(source).unwrap();
+        assert_eq!(after.border_color, source_style.border_color);
+        assert_eq!(after.decoration, source_style.decoration);
         assert_eq!(ui.tree.state_attr(target, attr), Some("true"));
         assert_eq!(ui.tree.state_attr(target, "data-drop-target"), None);
         let rejected = ui.tree.style(target).unwrap();

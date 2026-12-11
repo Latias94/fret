@@ -12,9 +12,19 @@ export enum ButtonSize { Xs, Sm, Md, Lg, Xl, Icon }
 export enum ButtonRole { Auto, Button, Link, MenuItem, Tab }
 
 export(package) skin FocusSkin {
-    when .focus_visible {
-        outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
-        when .invalid { outline: { width: 2px, offset: 2px, color: $AppTokens.status.danger } }
+    when .focus_visible && !.disabled {
+        border_color: $AppTokens.border.focus
+        outline: {
+            width: $AppTokens.focus.halo_width,
+            color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+        }
+        when .invalid {
+            border_color: $AppTokens.status.danger
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                color: with_alpha($AppTokens.status.danger, $AppTokens.focus.halo_alpha),
+            }
+        }
     }
 }
 
@@ -79,6 +89,7 @@ export skin ButtonSizeSkin(size: ButtonSize = .Md) {
 }
 
 export skin ButtonSkin(variant: ButtonVariant = .Solid) {
+    ...FocusSkin
     bg: $AppTokens.surface.raised
     color: $AppTokens.text.primary
     border: { width: 1px, color: $AppTokens.border.default }
@@ -125,23 +136,53 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
     when .selected { border_color: $AppTokens.accent.selection }
     when .invalid { border_color: $AppTokens.status.danger }
     when .disabled { opacity: 0.55 }
+    when .focus_visible && !.disabled {
+        z_index: 2
+        when !.invalid {
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                offset: $AppTokens.focus.button_offset,
+                color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+            }
+            when variant == .Solid || variant == .DestructiveSolid {
+                outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
+            }
+        }
+        when .invalid && variant == .Destructive { border_color: $AppTokens.border.focus }
+        when .invalid && variant == .DestructiveSolid {
+            border_color: $AppTokens.status.danger_on_solid
+        }
+    }
 }
 
 keyframes rotate_loading { from { rotate: 0deg } to { rotate: 360deg } }
 
-component ButtonCaption(label: String, loading: Bool, size: ButtonSize) {
-    if loading {
-        icon($Icons.refresh, size: 16dp, a11y: .decorative)
-            @animation(
-                frames: rotate_loading,
-                duration: 800ms,
-                track: "loading",
-                iterations: .infinite,
-                curve: .linear,
-            )
-    } else {
+component ButtonContent(label: String, loading: Bool, size: ButtonSize) {
+    row(
+        key: "button_content",
+        anchor: .center,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        opacity: loading ? 0.0 : 1.0,
+        aria_hidden: loading,
+    ) {
+        slot prefix
         if size != .Icon {
-            text(label, selectable: false) as export part caption: Skin<Paint, Typography>
+            text(label, key: "caption", selectable: false)
+                as export part caption: Skin<Paint, Typography>
+        }
+        slot suffix
+    }
+    if loading {
+        frame(key: "button_spinner", size: 16dp, anchor: .center, a11y: .decorative, hit: .none) {
+            icon($Icons.refresh, size: 16dp, a11y: .decorative)
+                @animation(
+                    frames: rotate_loading,
+                    duration: 800ms,
+                    track: "loading",
+                    iterations: .infinite,
+                    curve: .linear,
+                )
         }
     }
 }
@@ -160,13 +201,12 @@ export(package) component PressButton(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Button {
     event activate()
-    row(
+    stack(
+        key: "button",
         w: .fit,
-        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size), FocusSkin],
-        align_x: .center,
-        align_y: .center,
+        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
         ...root,
-        disabled: disabled || loading,
+        disabled: disabled,
         loading: loading,
         selected: selected,
         aria_invalid: aria_invalid,
@@ -182,11 +222,15 @@ export(package) component PressButton(
         test_id: test_id,
     ) as export part trigger: Skin<Paint, Typography> {
         on press => emit self::activate()
-        slot prefix
-        ButtonCaption(label: label, loading: loading, size: size) {
+        ButtonContent(label: label, loading: loading, size: size) {
             export part caption = caption
+            fill prefix {
+                slot prefix
+            }
+            fill suffix {
+                slot suffix
+            }
         }
-        slot suffix
     }
 }
 
@@ -205,14 +249,13 @@ export component HoldButton(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::HoldButton {
     event activate()
-    row(
+    stack(
+        key: "hold_button",
         w: .fit,
-        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size), FocusSkin],
-        align_x: .center,
-        align_y: .center,
+        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
         ...root,
         hold_ms: hold_ms,
-        disabled: disabled || loading,
+        disabled: disabled,
         loading: loading,
         aria_invalid: aria_invalid,
         aria_busy: loading || pending,
@@ -228,11 +271,15 @@ export component HoldButton(
         test_id: test_id,
     ) as export part trigger: Skin<Paint, Typography> {
         on press => emit self::activate()
-        slot prefix
-        ButtonCaption(label: label, loading: loading, size: size) {
+        ButtonContent(label: label, loading: loading, size: size) {
             export part caption = caption
+            fill prefix {
+                slot prefix
+            }
+            fill suffix {
+                slot suffix
+            }
         }
-        slot suffix
     }
 }
 

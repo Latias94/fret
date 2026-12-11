@@ -13,6 +13,7 @@ skin StatusBarSkin(tone: StatusTone = .Neutral) {
     bg: $StudioTokens.surface.frame
     color: $StudioTokens.text.secondary
     text_style: $StudioTokens.font.body
+    font_size: $StudioTokens.font.size_sm
     border: { width: 1px, color: $StudioTokens.border.hairline }
     when tone == .Info { color: $StudioTokens.status.info }
     when tone == .Success { color: $StudioTokens.status.success }

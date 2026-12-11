@@ -31,6 +31,15 @@ fn keyframe_ink(keyframe_state: KeyframeState) -> Color {
     }
 }
 
+fn keyframe_caption(keyframe_state: KeyframeState) -> String {
+    match keyframe_state {
+        .Keyed => "Keyed",
+        .Animated => "Animated",
+        .Driven => "Driven",
+        .None => "",
+    }
+}
+
 export component PropertyGroup(
     label: String,
     label_ratio: Ratio = 0.34,
@@ -84,7 +93,7 @@ export component PropertyRow(
     col(w: 1fr, ...root) as export part property: Skin<Paint> {
         row(
             w: 1fr,
-            h: clamp($StudioDensityTokens.density.row, .fit, 64dp),
+            h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
             gap: $StudioTokens.space.sm,
             align_y: .center,
         ) {
@@ -155,13 +164,26 @@ export component PropertyRow(
                 )
             }
         }
-        if mixed || reason != "" || keyframe_state == .Driven {
+        if mixed || reason != "" || keyframe_state != .None {
             row(w: 1fr, gap: $StudioTokens.space.sm, color: $StudioTokens.text.secondary) {
                 if mixed {
-                    text("Mixed", color: $StudioTokens.status.warning, selectable: false)
+                    text(
+                        "Mixed",
+                        color: $StudioTokens.status.warning,
+                        selectable: false,
+                        a11y_role: .status,
+                        a11y_label: f"{label}: Mixed values",
+                    )
                 }
-                if keyframe_state == .Driven {
-                    text("Driven", color: $StudioTokens.keyframe.driven, selectable: false)
+                if keyframe_state != .None {
+                    let status = keyframe_caption(keyframe_state)
+                    text(
+                        status,
+                        color: keyframe_ink(keyframe_state),
+                        selectable: false,
+                        a11y_role: .status,
+                        a11y_label: f"{label}: {status}",
+                    )
                 }
                 if reason != "" {
                     text(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)

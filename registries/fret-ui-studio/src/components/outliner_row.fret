@@ -63,7 +63,7 @@ export component OutlinerRow(
                 align_x: .center,
                 align_y: .center,
                 skin: OutlinerDisclosureSkin,
-                a11y_label: f"{expanded ? "Collapse" : "Expand"} {label}",
+                a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
             ) as export part trigger: Skin<Paint> {
                 on press => emit self::expand(row_key)
                 icon(
@@ -87,7 +87,7 @@ export component OutlinerRow(
                 display: editing ? .auto : .none,
                 skin: StudioInputSkin,
                 value <=> draft using .change,
-                a11y_label: "Object name",
+                a11y_label: t("fret-ui-studio-tree-outliner-rename"),
                 disabled: disabled,
             ) as export part input: Skin<Paint, Typography> {
                 on submit => emit self::rename(row_key, draft)
@@ -112,14 +112,17 @@ export(package) component OutlinerPoolRow(
         item_key: row_key,
         a11y_label: label,
     ) as export part item: Skin<Paint> {
-        row(w: 0dp, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint>
+        row(w: 0dp, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
+            host_slot(key: "indent-guides", w: 100%, h: 100%, hit: .none, a11y: .decorative)
+                as export part guides: Skin<Paint>
+        }
         row(
             w: compact ? 16dp : 20dp,
             h: 1fr,
             align_x: .center,
             align_y: .center,
             skin: OutlinerDisclosureSkin,
-            a11y_label: f"Expand {label}",
+            a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
         ) as export part trigger: Skin<Paint> {
             icon(
                 $Icons.chevron_right,
@@ -136,7 +139,7 @@ export(package) component OutlinerPoolRow(
                 h: 1fr,
                 anchor: .top_start,
                 skin: StudioInputSkin,
-                a11y_label: "Object name",
+                a11y_label: t("fret-ui-studio-tree-outliner-rename"),
             ) as export part input: Skin<Paint, Typography>
         }
         slot accessories

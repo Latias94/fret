@@ -262,9 +262,10 @@ component MenuEntry(item: MenuItem, selected: RowKey?, close_on_select: Bool?) {
 }
 
 component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography, Motion, A11y>) wraps headless::Menu {
-    row &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
+    col &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
         as export part entry: Skin<Paint, Typography> {
         row &trigger(
+            w: 100%,
             skin: MenuEntrySkin,
             align_y: .center,
             a11y_label: item.label,

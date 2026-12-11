@@ -140,6 +140,18 @@ fn registry_fs() -> MemoryPackageFs {
             format!("{package}/{MANIFEST_FILENAME}"),
         );
         insert_src_fret_files(&mut package_fs, &root, &root.join(package).join("src"));
+        let locales_dir = root.join(package).join("locales");
+        if locales_dir.is_dir() {
+            for entry in disk_entries(&locales_dir) {
+                if entry.path().extension().is_some_and(|ext| ext == "ftl") {
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .expect("UTF-8 locale filename");
+                    insert_file(&mut package_fs, &root, format!("{package}/locales/{name}"));
+                }
+            }
+        }
         for file in files {
             let full = format!("{package}/{file}");
             assert!(
@@ -231,7 +243,7 @@ fn linked_registry_app_emits_resources_and_tokens() {
     assert_eq!(header.presentation_hash, snapshot.presentation_hash);
     assert_eq!(
         snapshot.exported_tokens.len(),
-        314,
+        317,
         "expected all 7 foundation token schemas in ABI snapshot"
     );
     for (token_path, expected_tag) in [
@@ -422,7 +434,7 @@ fn verify_tokens(strings: &[&str], raw: SafeBytes<'_>, slot_count: u32, icon_ids
     assert_eq!(emitted_themes, expected_themes);
     assert_eq!(&icon_slots, icon_ids);
     assert_eq!((bound_text_styles, inherited_text_styles), (2, 3));
-    assert_eq!(base_slots, 329);
+    assert_eq!(base_slots, 332);
     assert_eq!(physical_slots, slot_count as usize);
     assert!(remaining.is_empty());
 }

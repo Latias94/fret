@@ -304,6 +304,35 @@ impl UiTree {
         length.or_else(|| self.text_style(id).map(|style| style.font_size))
     }
 
+    /// Returns the winning font family stack after typography inheritance and lexical theme
+    /// resolution.
+    pub fn effective_font_family(&self, id: NodeId) -> Option<&str> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let family = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_FAMILY)
+                .then_some(())?;
+            let font_id = match metrics.font_family {
+                MetricField::Literal(font_id) => font_id,
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[0],
+                ) {
+                    Some(ThemeMetricValue::FontFamily(font_id)) => font_id,
+                    _ => return None,
+                },
+            };
+            scopes.fonts.get(&font_id).map(smol_str::SmolStr::as_str)
+        });
+        family.or_else(|| {
+            self.text_style(id)
+                .map(|style| style.font_family.as_str())
+        })
+    }
+
     /// Reserves room for new lexical scopes, including slots released by retiring nodes.
     /// A scope borrowed by a survivor remains charged until its last holder leaves.
     pub fn reserve_theme_scope_replacement(

@@ -12,16 +12,28 @@ skin SegmentSkin {
     h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
     pad_x: $AppTokens.space.sm
     pad_y: $AppTokens.space.xs
-    radius: $AppTokens.radius.xs
+    radius: $AppTokens.radius.md - 3px
     color: $AppTokens.text.secondary
-    when .hover && !.checked && !.disabled { bg: $AppTokens.surface.hover }
-    when .checked {
-        bg: $AppTokens.surface.raised;
-        color: $AppTokens.text.primary;
-        border: { width: 1px, color: $AppTokens.border.strong }
+    border: { width: 1px, color: #00000000 }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
-    when .disabled { color: $AppTokens.text.disabled }
+    when .checked {
+        bg: $AppTokens.surface.raised
+        color: $AppTokens.text.primary
+        border_color: $AppTokens.border.strong
+        box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
+        when .hover && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.14)
+        }
+        when .pressed && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.24)
+        }
+    }
+    when .disabled && !.checked { color: $AppTokens.text.disabled }
 }
 
 export component SegmentedControl(

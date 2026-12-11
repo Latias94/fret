@@ -8,11 +8,26 @@ import { FocusSkin } from "./button.fret"
 skin SliderThumbSkin {
     ...FocusSkin
     bg: $AppTokens.surface.raised
-    border: { width: 2px, color: $AppTokens.accent.primary }
+    border: { width: 1px, color: $AppTokens.border.strong }
     radius: $AppTokens.radius.sm
-    when .hover { border_color: $AppTokens.accent.selection }
-    when .dragging { bg: $AppTokens.accent.selection_subtle }
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.accent.subtle }
+    when .pressed && !.disabled {
+        bg: $AppTokens.accent.primary
+        border_color: $AppTokens.accent.primary
+        when $AppTokens.border.strong == $AppTokens.text.primary {
+            bg: $AppTokens.surface.base
+            border_color: $AppTokens.border.subtle
+        }
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
     when .invalid { border_color: $AppTokens.status.danger }
+    when .disabled {
+        bg: $AppTokens.surface.elevated
+        border_color: $AppTokens.border.default
+        cursor: .auto
+    }
 }
 
 export component Slider<T>(
@@ -30,6 +45,7 @@ export component Slider<T>(
     min_steps_between_values: Int = 0,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Slider {
+    let vertical = orientation == "vertical"
     col(
         w: 100%,
         gap: $AppTokens.space.xs,
@@ -45,47 +61,57 @@ export component Slider<T>(
         aria_invalid: aria_invalid,
     ) {
         text(label, selectable: false)
-        stack(w: 100%, h: $AppDensityTokens.control.height, align: .center)
-            as export part track: Skin<Paint> {
-            when orientation == "vertical" { w: $AppDensityTokens.control.height; h: 160dp }
-            frame(
-                key: "slider_track",
-                w: orientation == "vertical" ? 4px : 100%,
-                h: orientation == "vertical" ? 100% : 4px,
-                bg: $AppTokens.slider.track,
-                radius: 2px,
-                anchor: .center,
-                a11y: .decorative,
-                hit: .none,
-            )
-            frame(
-                key: "slider_fill",
-                w: orientation == "vertical" ? 4px : 0px,
-                h: orientation == "vertical" ? 0px : 4px,
-                radius: 2px,
-                bg: $AppTokens.accent.selection,
-                a11y: .decorative,
-                hit: .none,
-            ) as export part fill: Skin<Paint>
-            frame(
-                key: "slider_thumb",
-                w: 16px,
-                h: 20px,
-                skin: SliderThumbSkin,
-                anchor: .center,
-                a11y_label: range ? lower_label : label,
-                aria_invalid: aria_invalid,
-            ) as export part thumb: Skin<Paint>
-            if range {
+        stack(
+            w: vertical ? $AppDensityTokens.control.height : 100%,
+            h: vertical ? 160dp : $AppDensityTokens.control.height,
+        ) {
+            // Base uses the track's cross-axis size for the fill and centers thumbs on it.
+            stack(w: vertical ? 5px : 100%, h: vertical ? 100% : 5px, anchor: .center)
+                as export part track: Skin<Paint> {
                 frame(
-                    key: "slider_upper_thumb",
+                    key: "slider_track",
+                    size: 100%,
+                    bg: $AppTokens.slider.track,
+                    radius: $AppTokens.radius.pill,
+                    a11y: .decorative,
+                    hit: .none,
+                )
+                frame(
+                    key: "slider_fill",
+                    w: vertical ? 100% : 0px,
+                    h: vertical ? 0px : 100%,
+                    radius: $AppTokens.radius.pill,
+                    bg: $AppTokens.accent.primary,
+                    a11y: .decorative,
+                    hit: .none,
+                ) as export part fill: Skin<Paint> {
+                    when (
+                        $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
+                    ) && !.disabled {
+                        box_shadow: { color: $AppTokens.surface.base, spread: 1px, inset: true }
+                    }
+                    when .disabled { bg: $AppTokens.text.disabled }
+                }
+                frame(
+                    key: "slider_thumb",
                     w: 16px,
                     h: 20px,
                     skin: SliderThumbSkin,
                     anchor: .center,
-                    a11y_label: upper_label,
+                    a11y_label: range ? lower_label : label,
                     aria_invalid: aria_invalid,
                 ) as export part thumb: Skin<Paint>
+                if range {
+                    frame(
+                        key: "slider_upper_thumb",
+                        w: 16px,
+                        h: 20px,
+                        skin: SliderThumbSkin,
+                        anchor: .center,
+                        a11y_label: upper_label,
+                        aria_invalid: aria_invalid,
+                    ) as export part thumb: Skin<Paint>
+                }
             }
         }
     }

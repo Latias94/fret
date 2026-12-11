@@ -64,6 +64,7 @@ export component Popover(
             @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
             on dismiss => emit self::dismiss()
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
+                when 100vh < 440dp { h: clamp(0dp, .fit, max(0px, 100vh - 120dp)) }
                 text &popover_title(
                     title,
                     skin: OverlayTitleSkin,
@@ -78,8 +79,8 @@ export component Popover(
                     )
                 }
                 slot body
-                slot footer
             }
+            slot footer
         }
     }
 }

@@ -67,6 +67,7 @@ export component DatePicker(
             w: clamp(0dp, 352px, 100vw),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             open: view.open,
+            dismiss_on_escape: true,
             a11y_label: dialog_label,
         )
             as export part dialog: Skin<Paint, Typography>

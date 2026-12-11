@@ -6,6 +6,7 @@ import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
 import {
     HudButton,
     HudLabel,
+    HudTypography,
     hud_fade_in,
     hud_fade_out,
 } from "@fret_ui/game/components/primitives.fret"
@@ -37,6 +38,7 @@ export component DialogBox(
     event cancel()
 
     col &dialog_box(
+        skin: HudTypography,
         w: clamp(0dp, 100%, 560dp * $GameViewportTokens.scale),
         pad: $GameTokens.space_md,
         gap: $GameTokens.space_sm,

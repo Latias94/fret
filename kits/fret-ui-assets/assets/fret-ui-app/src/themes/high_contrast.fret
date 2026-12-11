@@ -40,6 +40,11 @@ export theme high_contrast for AppTokens {
         strong = #FFFFFF
         focus = #FFDF5D
     }
+    focus {
+        halo_width = 2px
+        halo_alpha = 1.0
+        button_offset = 1px
+    }
     status {
         info = #B6D8FF
         info_tint = #10243A

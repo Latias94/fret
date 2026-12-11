@@ -22,6 +22,7 @@ skin RadialWedgeSkin(cue: HudCueProfile? = null) {
     when .disabled {
         bg: $GameTokens.track
         border_color: $GameTokens.muted
+        border_style: .dashed
         color: $GameTokens.muted
     }
 }
@@ -100,11 +101,11 @@ component RadialMenuView(
                 for item, index in items key item.id {
                     let angle = start_angle * 1deg + 1turn * (1.0 * index / max(1, len(items)))
                     frame(
-                        w: clamp(80dp, 42%, 50% - 10dp),
+                        w: clamp(0dp, 42%, 50% - 10dp),
                         h: clamp(28dp, 1.75rem, 56dp),
                         anchor: .center,
-                        offset_x: cos(angle) * size * 0.29dp,
-                        offset_y: sin(angle) * size * 0.29dp,
+                        offset_x: cos(angle) * size * 0.22dp,
+                        offset_y: sin(angle) * size * 0.22dp,
                         hit: .passthrough,
                     ) {
                         text(

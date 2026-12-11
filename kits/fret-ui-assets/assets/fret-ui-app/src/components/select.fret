@@ -65,17 +65,20 @@ export(package) component ChoiceRow<K>(
         item_key: key_value,
         disabled: disabled,
         a11y_label: label,
+        hit: .opaque,
     ) as export part option: Skin<Paint, Typography> {
         text(label, w: 1fr, truncate: true, selectable: false)
             as export part option_label: Skin<Paint, Typography>
         icon(
             $Icons.check,
+            key: "choice_checkmark",
             size: 16px,
             color: $AppTokens.accent.selection,
             opacity: 0.0,
             a11y: .decorative,
-        ) @visual_from(&option, .selected) {
+        ) @visual_from(&option, .selected, .disabled) {
             when .selected { opacity: 1.0 }
+            when .disabled { color: $AppTokens.text.disabled }
         }
     }
 }

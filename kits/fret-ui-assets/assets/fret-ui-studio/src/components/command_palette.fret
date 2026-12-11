@@ -14,6 +14,17 @@ export struct CommandItem {
     shortcut: String? = null
 }
 
+skin CommandOptionSkin {
+    ...StudioSelectionSkin
+    when .selected && !.disabled {
+        box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus }
+    }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+}
+
 export component CommandPalette(
     inout open: Bool = false,
     inout query: String = "",
@@ -34,10 +45,10 @@ export component CommandPalette(
         placement_inset: 24dp,
         scrim_color: $StudioTokens.scrim.modal,
     ) {
-        row(skin: StudioButtonSkin, align_y: .center, a11y_label: "Command palette")
-            as export part trigger: Skin<Paint> {
-            on press => emit self::open()
-            slot trigger {
+        slot trigger(part: trigger) {
+            row(skin: StudioButtonSkin, align_y: .center, a11y_label: "Command palette")
+                as export part trigger: Skin<Paint> {
+                on press => emit self::open()
                 text("Commands", selectable: false)
             }
         }
@@ -64,7 +75,7 @@ export component CommandPalette(
                         row(
                             w: 1fr,
                             align_y: .center,
-                            skin: StudioSelectionSkin,
+                            skin: CommandOptionSkin,
                             item_key: command.id,
                             a11y_label: command.label,
                             disabled: command.disabled,
@@ -90,7 +101,7 @@ export component CommandPalette(
                             text(
                                 "",
                                 w: 1fr,
-                                skin: StudioSelectionSkin,
+                                skin: CommandOptionSkin,
                                 truncate: true,
                                 selectable: false,
                             ) as part option

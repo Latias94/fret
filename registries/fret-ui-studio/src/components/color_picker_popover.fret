@@ -7,7 +7,7 @@ import { StudioDensityTokens } from "../themes/density.fret"
 
 import { StudioPopupSkin } from "./asset_picker_popover.fret"
 
-import { StudioAction, StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
+import { StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
 
 import { ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
 
@@ -58,7 +58,7 @@ export struct ColorPickerSwatches {
 }
 
 const hue_ramp: Gradient = linear_gradient(
-    90deg,
+    0deg,
     [
         (#FF0000, 0.0),
         (#FFFF00, 0.166667),
@@ -76,10 +76,25 @@ skin ColorMarkerSkin {
     radius: $StudioTokens.radius.pill
 }
 
-component SwatchButton(swatch: ColorPickerSwatch, disabled: Bool) wraps headless::Button {
+export(package) component PickerButton(
+    label: String,
+    disabled: Bool = false,
+    selected: Bool = false,
+) {
+    event activate()
+
+    button(skin: StudioButtonSkin, align_y: .center, a11y_label: label, disabled: disabled)
+        as export part action: Skin<Paint> {
+        on click => emit self::activate()
+        when selected { bg: $StudioTokens.accent.subtle }
+        text(label, selectable: false)
+    }
+}
+
+component SwatchButton(swatch: ColorPickerSwatch, disabled: Bool) {
     event choose(color: Color)
 
-    frame(
+    button(
         w: $StudioDensityTokens.density.row,
         h: $StudioDensityTokens.density.row,
         bg: swatch.display,
@@ -87,8 +102,8 @@ component SwatchButton(swatch: ColorPickerSwatch, disabled: Bool) wraps headless
         radius: $StudioTokens.radius.xs,
         a11y_label: swatch.label,
         disabled: disabled,
-    ) {
-        on press => emit self::choose(swatch.color)
+    ) as export part swatch: Skin<Paint> {
+        on click => emit self::choose(swatch.color)
         when .focus_visible {
             outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
         }
@@ -110,15 +125,15 @@ export component ColorPickerPalette(
 
     col(w: 1fr, gap: $StudioTokens.space.sm, ...root) as export part palette: Skin<Paint> {
         flow(w: 1fr, wrap: true, gap: $StudioTokens.space.sm, align_y: .center) {
-            StudioAction(label: "Save swatch", disabled: disabled) {
+            PickerButton(label: "Save swatch", disabled: disabled) as part save_swatch = action {
                 on activate => emit self::save_swatch()
             }
             if picker_view.sampling {
-                StudioAction(label: "Cancel eyedropper") {
+                PickerButton(label: "Cancel eyedropper") as part cancel_eyedropper = action {
                     on activate => emit self::cancel_eyedropper()
                 }
             } else if sample_scope != null {
-                StudioAction(label: "Eyedropper", disabled: disabled) {
+                PickerButton(label: "Eyedropper", disabled: disabled) as part eyedropper = action {
                     on activate => emit self::eyedropper()
                 }
             }
@@ -137,7 +152,7 @@ export component ColorPickerPalette(
                 as export part saved: Skin<Paint> {
                 text("Saved", color: $StudioTokens.text.secondary, selectable: false)
                 for swatch in swatches.saved key swatch.id {
-                    SwatchButton(swatch: swatch, disabled: disabled) {
+                    SwatchButton(swatch: swatch, disabled: disabled) as part saved_swatch = swatch {
                         on choose(color) => emit self::saved_swatch(color)
                     }
                 }
@@ -148,7 +163,8 @@ export component ColorPickerPalette(
                 as export part recent: Skin<Paint> {
                 text("Recent", color: $StudioTokens.text.secondary, selectable: false)
                 for swatch in swatches.recent key swatch.id {
-                    SwatchButton(swatch: swatch, disabled: disabled) {
+                    SwatchButton(swatch: swatch, disabled: disabled)
+                        as part recent_swatch = swatch {
                         on choose(color) => emit self::recent_swatch(color)
                     }
                 }
@@ -192,7 +208,7 @@ component ColorChannelField(
 component ColorPickerControls(
     inout picker_view: ColorPickerView = {},
     inout swatches: ColorPickerSwatches = {},
-    disabled: Bool,
+    read_only: Bool,
 ) wraps headless::ColorPicker {
     event preview(color: Color)
     event commit(color: Color)
@@ -204,7 +220,7 @@ component ColorPickerControls(
         key: "color-picker-controls",
         picker_view <=>? picker_view,
         picker_swatches <=>? swatches,
-        disabled: disabled,
+        readonly: read_only,
     ) {
         slot
     }
@@ -231,33 +247,10 @@ component PickerHueSlider(hue: Number, disabled: Bool, shown: Bool) wraps headle
     }
 }
 
-component PickerHexField(
-    inout value: String = "",
-    invalid: Bool,
-    disabled: Bool,
-    read_only: Bool,
-    mixed: Bool,
-) wraps headless::TextInput {
-    event change(value: String)
-
-    text_input(
-        w: 1fr,
-        value <=>? value using .enter,
-        skin: StudioInputSkin,
-        direction: .ltr,
-        font_numeric: .tabular,
-        font_family: $StudioTokens.font.mono,
-        a11y_label: "Hex color",
-        a11y_invalid: invalid,
-        disabled: disabled,
-        readonly: read_only,
-        placeholder: mixed ? "Mixed colors" : "#RRGGBB",
-    ) as export part input: Skin<Paint, Typography>
-}
-
 export component ColorPickerPopover(
     inout open: Bool = false,
     inout hex: String,
+    request_open: Bool = false,
     label: String = "Color",
     reason: String = "",
     inout picker_view: ColorPickerView = {},
@@ -298,7 +291,7 @@ export component ColorPickerPopover(
         ...root,
         key: "color-picker",
         open <=>? open,
-        disabled: locked,
+        delegate_open: request_open,
         delegate_close: true,
     ) {
         row(
@@ -309,7 +302,11 @@ export component ColorPickerPopover(
             a11y_description: reason,
             disabled: locked,
         ) as export part trigger: Skin<Paint> {
-            on press => emit self::open()
+            on click => {
+                if !open {
+                    emit self::open()
+                }
+            }
             slot trigger {
                 text(label, w: 1fr, truncate: true, selectable: false)
             }
@@ -329,7 +326,7 @@ export component ColorPickerPopover(
             ColorPickerControls(
                 picker_view <=>? picker_view,
                 swatches <=>? swatches,
-                disabled: locked,
+                read_only: locked,
             ) {
                 on preview(color) => {
                     set previewing = true
@@ -346,7 +343,6 @@ export component ColorPickerPopover(
                         w: 1fr,
                         h: 138dp,
                         direction: .ltr,
-                        overflow: .clip,
                         radius: $StudioTokens.radius.sm,
                         focusable: !locked,
                         hit: locked ? .none : .opaque,
@@ -360,14 +356,16 @@ export component ColorPickerPopover(
                         frame(
                             w: 1fr,
                             h: 1fr,
-                            bg: linear_gradient(90deg, [(#FFFFFF, 0.0), (view.plane_color, 1.0)]),
+                            radius: $StudioTokens.radius.sm,
+                            bg: linear_gradient(0deg, [(#FFFFFF, 0.0), (view.plane_color, 1.0)]),
                             hit: .none,
                             a11y: .decorative,
                         ) {}
                         frame(
                             w: 1fr,
                             h: 1fr,
-                            bg: linear_gradient(180deg, [(#0000, 0.0), (#000000, 1.0)]),
+                            radius: $StudioTokens.radius.sm,
+                            bg: linear_gradient(90deg, [(#0000, 0.0), (#000000, 1.0)]),
                             hit: .none,
                             a11y: .decorative,
                         ) {}
@@ -395,7 +393,6 @@ export component ColorPickerPopover(
                         h: 12dp,
                         display: has_projection ? .auto : .none,
                         direction: .ltr,
-                        overflow: .clip,
                         bg: hue_ramp,
                         radius: $StudioTokens.radius.pill,
                         focusable: !locked,
@@ -421,10 +418,9 @@ export component ColorPickerPopover(
                         h: 12dp,
                         display: has_alpha ? .auto : .none,
                         direction: .ltr,
-                        overflow: .clip,
                         radius: $StudioTokens.radius.pill,
                         bg: linear_gradient(
-                            90deg,
+                            0deg,
                             [
                                 ($StudioTokens.surface.input, 0.0),
                                 (view.linear ?? view.plane_color, 1.0),
@@ -453,10 +449,9 @@ export component ColorPickerPopover(
                             w: 1fr,
                             h: 12dp,
                             direction: .ltr,
-                            overflow: .clip,
                             radius: $StudioTokens.radius.pill,
                             bg: linear_gradient(
-                                90deg,
+                                0deg,
                                 [
                                     ($StudioTokens.surface.input, 0.0),
                                     ($StudioTokens.signal.hdr.accent, 1.0),
@@ -606,29 +601,23 @@ export component ColorPickerPopover(
                             color: $StudioTokens.text.secondary,
                             selectable: false,
                         )
-                        if is_provided(picker_view) {
-                            PickerHexField(
-                                value <=>? hex ?? view.hex,
-                                invalid: view.invalid_part == "hex",
-                                disabled: disabled,
-                                read_only: read_only,
-                                mixed: mixed,
-                            ) as export part hex = input: Skin<Paint, Typography> {
-                                on change(value) => emit self::hex_change(value)
-                            }
-                        } else {
-                            // The local picker publishes its Hex value to this writable port.
-                            PickerHexField(
-                                value <=> controller_hex,
-                                invalid: view.invalid_part == "hex",
-                                disabled: disabled,
-                                read_only: read_only,
-                                mixed: mixed,
-                            ) as export part hex = input: Skin<Paint, Typography> {
-                                on change(value) => emit self::hex_change(value)
-                            }
+                        text_input(
+                            w: 1fr,
+                            value <=>? hex ?? controller_hex using .enter,
+                            skin: StudioInputSkin,
+                            direction: .ltr,
+                            font_numeric: .tabular,
+                            font_family: $StudioTokens.font.mono,
+                            a11y_label: "Hex color",
+                            a11y_invalid: view.invalid_part == "hex",
+                            aria_errormessage: view.invalid_part == "hex" ? &hex_feedback : null,
+                            disabled: disabled,
+                            readonly: read_only,
+                            placeholder: mixed ? "Mixed colors" : "#RRGGBB",
+                        ) as export part hex: Skin<Paint, Typography> {
+                            on change(value) => emit self::hex_change(value)
                         }
-                        row(
+                        button(
                             skin: StudioIconButtonSkin,
                             align_x: .center,
                             align_y: .center,
@@ -648,7 +637,7 @@ export component ColorPickerPopover(
                         }
                     }
                     if view.invalid_part == "hex" {
-                        text(
+                        text &hex_feedback(
                             "Enter #RRGGBB or #RRGGBBAA.",
                             w: 1fr,
                             color: $StudioTokens.status.danger,
