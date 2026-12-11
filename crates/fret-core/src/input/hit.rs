@@ -1,6 +1,6 @@
 use super::{RoutingReason, SkippedHit, trace::TRACE_CAPACITY};
 use crate::{
-    NodeId, PointerFilter, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
+    NodeId, PointerFilter, SeatId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
     tree::accessors,
 };
 use fret_render::Rect;
@@ -47,17 +47,24 @@ impl UiTree {
         pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
         /// Hit-tests a surface-local logical point with an optional refinement of candidate nodes.
         pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
-            self.layer_hit::<false>(root, point, filter).0;
+            self.layer_hit::<false>(root, SeatId::PRIMARY, point, filter).0;
         /// Picks the frontmost visible node, including visual-only nodes.
-        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, point, None).0;
+        pub fn inspect_hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.layer_hit::<true>(root, SeatId::PRIMARY, point, None).0;
     }
     pub(super) fn layer_hit<const INSPECT: bool>(
         &self,
         root: NodeId,
+        seat: SeatId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        self.layer_hit_with_menu_filter::<INSPECT, false>(root, point, filter, None, &|_, _| {})
+        self.layer_hit_with_menu_filter::<INSPECT, false>(
+            (root, seat),
+            point,
+            filter,
+            None,
+            &|_, _| {},
+        )
     }
 
     pub(super) fn dispatch_hit<const TRACE: bool>(
@@ -66,10 +73,11 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
+        let seat = self.event_seat();
         if TRACE {
             let skipped = std::cell::RefCell::new(SmallVec::<[SkippedHit; 4]>::new());
             let picked = self.layer_hit_with_menu_filter::<false, true>(
-                root,
+                (root, seat),
                 point,
                 filter,
                 None,
@@ -84,20 +92,21 @@ impl UiTree {
             self.trace_skipped_hits(skipped.into_inner());
             picked
         } else {
-            self.layer_hit::<false>(root, point, filter)
+            self.layer_hit::<false>(root, seat, point, filter)
         }
     }
 
     pub(super) fn hit_below_menu(
         &self,
         root: NodeId,
+        seat: SeatId,
         shield: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         let menu_group = self.layers().menu_group(shield)?;
         self.layer_hit_with_menu_filter::<false, false>(
-            root,
+            (root, seat),
             point,
             filter,
             Some(menu_group),
@@ -108,7 +117,7 @@ impl UiTree {
 
     fn layer_hit_with_menu_filter<const INSPECT: bool, const TRACE: bool>(
         &self,
-        root: NodeId,
+        route: (NodeId, SeatId),
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         skipped_menu: Option<NodeId>,
@@ -116,7 +125,7 @@ impl UiTree {
     ) -> (Option<NodeId>, Option<NodeId>) {
         if self.observer().is_none() {
             return self.pick_layers::<INSPECT, TRACE>(
-                root,
+                route,
                 point,
                 filter,
                 skipped_menu,
@@ -125,23 +134,28 @@ impl UiTree {
             );
         }
         let visits = std::cell::Cell::new(0);
-        let result =
-            self.pick_layers::<INSPECT, TRACE>(root, point, filter, skipped_menu, skipped, &|| {
-                visits.set(visits.get() + 1)
-            });
+        let result = self.pick_layers::<INSPECT, TRACE>(
+            route,
+            point,
+            filter,
+            skipped_menu,
+            skipped,
+            &|| visits.set(visits.get() + 1),
+        );
         self.observe_hit_visits(visits.get());
         result
     }
 
     fn pick_layers<const INSPECT: bool, const TRACE: bool>(
         &self,
-        root: NodeId,
+        route: (NodeId, SeatId),
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         skipped_menu: Option<NodeId>,
         skipped: &impl Fn(NodeId, RoutingReason),
         visit: &impl Fn(),
     ) -> (Option<NodeId>, Option<NodeId>) {
+        let (root, seat) = route;
         if !point.into_iter().all(f32::is_finite)
             || !self.overlay_host_contains(root, point)
             || self.surface_mapping(root).is_some_and(|mapping| {
@@ -155,7 +169,7 @@ impl UiTree {
         let scope = if INSPECT {
             None
         } else {
-            self.pointer_scope(root).filter(|&scope| {
+            self.pointer_scope_for_seat(root, seat).filter(|&scope| {
                 let scope_root = self.routed_root(scope);
                 skipped_menu.is_none_or(|menu| self.layers().menu_group(scope_root) != Some(menu))
             })
@@ -195,7 +209,7 @@ impl UiTree {
         let mut shield = None;
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
-            if self.layers().is_unprojectable_non_modal(layer.root)
+            if self.layers().is_placement_hidden(layer.root)
                 || !self.portal_is_live(layer.root)
                 || self.portal_parent(layer.root).is_some_and(|_| {
                     !self.portal_contains_point(layer.root, point)

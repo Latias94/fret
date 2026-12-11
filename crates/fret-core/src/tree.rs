@@ -52,7 +52,8 @@ static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_identity() -> u64 {
     let mut id = NEXT_IDENTITY.load(Ordering::Relaxed);
     loop {
-        let next = id.checked_add(1).expect("identity space exhausted");
+        assert!(id < u64::MAX, "identity space exhausted");
+        let next = id + 1;
         match NEXT_IDENTITY.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return id,
             Err(current) => id = current,
@@ -566,7 +567,11 @@ impl KindColumn {
 
     fn insert_payload(&mut self, id: NodeId, kind: NodeKind) {
         debug_assert!(!matches!(kind, NodeKind::Box));
-        let row = u32::try_from(self.payloads.len()).expect("node kind column exhausted");
+        assert!(
+            self.payloads.len() < u32::MAX as usize,
+            "node kind column exhausted"
+        );
+        let row = self.payloads.len() as u32;
         self.indices.insert_with_fill(id, row, u32::MAX);
         self.payloads.push((id, kind));
     }
@@ -1322,11 +1327,10 @@ impl UiTree {
     }
 
     fn push_child(&mut self, parent: NodeId, child: NodeId) {
-        self.child_lists
-            .entry(parent)
-            .expect("live parent")
-            .or_default()
-            .push(child);
+        let Some(entry) = self.child_lists.entry(parent) else {
+            return;
+        };
+        entry.or_default().push(child);
         if self.styles.flags[child].z_index != 0 {
             self.update_child_z(parent, true);
         }
@@ -1347,11 +1351,9 @@ impl UiTree {
     }
     fn update_child_z(&mut self, parent: NodeId, increment: bool) {
         if increment {
-            *self
-                .nonzero_z_children
-                .entry(parent)
-                .expect("live parent")
-                .or_default() += 1;
+            if let Some(entry) = self.nonzero_z_children.entry(parent) {
+                *entry.or_default() += 1;
+            }
         } else if let Some(value) = self.nonzero_z_children.get_mut(parent) {
             *value -= 1;
             if *value == 0 {
@@ -1622,7 +1624,9 @@ impl UiTree {
         value: UiValue,
     ) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
-        let property = MotionProperty::from_name(name).expect("known paint property");
+        let Some(property) = MotionProperty::from_name(name) else {
+            return Ok(());
+        };
         if !self.update_animation_base(id, property, &value)
             && !self.animate_property(id, property, &value)
             && let Some(flags) = self.styles.apply_property(id, name, &value)

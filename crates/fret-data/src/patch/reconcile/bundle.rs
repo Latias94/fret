@@ -604,8 +604,7 @@ impl MountedBlueprint {
                 mount.flush_admitted(tree, store, Some(*plan))
             }
             Some(PreparedBundleUpdate::Presentation(plan)) => {
-                mount.publish_presentation_reload(plan, tree, store);
-                Ok(())
+                mount.publish_presentation_reload(plan, tree, store)
             }
             Some(PreparedBundleUpdate::Window(plan)) => {
                 mount.publish_virtual_update(tree, store, *plan)

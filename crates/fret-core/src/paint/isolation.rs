@@ -351,7 +351,7 @@ fn sweep_overlap(rects: &mut [Rect], edges: &mut Vec<(f32, bool, usize)>) -> boo
     // End edges sort first so touching rectangles do not overlap.
     edges.sort_unstable_by(|a, b| {
         a.0.partial_cmp(&b.0)
-            .expect("finite edges")
+            .unwrap_or_else(|| a.0.total_cmp(&b.0))
             .then(a.1.cmp(&b.1))
     });
     let mut active = BTreeSet::new();

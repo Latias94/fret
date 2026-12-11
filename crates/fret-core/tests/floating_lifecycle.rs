@@ -6,10 +6,10 @@ use std::sync::Arc;
 use allocation_counter::measure;
 use fret_core::behaviors::scope::ScopeRecord;
 use fret_core::behaviors::{
-    Animation, Curve, DismissAttempt, DismissReason, FloatingSpec, Layer, LayerKind,
-    OpenPresentation, OpeningId, OutsidePressPolicy, Placement, PlacementPipeline, PlacementSize,
-    PlacementStatus, PlacementStep, PlacementTarget, PortalClip, PortalHost, PortalModal,
-    PresentationDestination, PresentationSource, PresentationUpdate, TransitionSpec,
+    Animation, Curve, DismissAttempt, DismissReason, FloatingSpec, KeyframeTrack, Layer, LayerKind,
+    MotionProperty, OpenPresentation, OpeningId, OutsidePressPolicy, Placement, PlacementPipeline,
+    PlacementSize, PlacementStatus, PlacementStep, PlacementTarget, PortalClip, PortalHost,
+    PortalModal, PresentationDestination, PresentationSource, PresentationUpdate, TransitionSpec,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::{
@@ -1991,6 +1991,207 @@ fn portal_updates_preserve_credentials_and_replace_validates_the_new_opening_ato
 }
 
 #[test]
+fn modal_flag_survives_a_popover_in_its_active_boundary() {
+    let mut tree = UiTree::new();
+    let surface = surface(&mut tree);
+    let modal = child(&mut tree, surface, [0.0, 0.0, 100.0, 100.0]);
+    let popup = child(&mut tree, modal, [10.0, 10.0, 30.0, 20.0]);
+    tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.semantic_flags(modal).contains(SemanticsFlags::MODAL));
+    tree.open_layer(
+        surface,
+        Layer::new(popup, LayerKind::Popover).with(|layer| layer.parent_layer = Some(modal)),
+    )
+    .unwrap();
+    assert_eq!(tree.active_modal_for(surface, popup).unwrap().root, modal);
+    assert!(tree.semantic_flags(modal).contains(SemanticsFlags::MODAL));
+    assert!(!tree.semantic_flags(popup).contains(SemanticsFlags::MODAL));
+}
+
+#[test]
+fn named_exit_tracks_finish_together_at_the_last_timeline() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let popup = child(&mut tree, root, [10.0, 10.0, 40.0, 30.0]);
+    let animation = |property, end, duration| {
+        Arc::new(Animation {
+            duration,
+            tracks: vec![
+                KeyframeTrack::new(
+                    property,
+                    vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(end))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        })
+    };
+    tree.set_exit_animation(popup, Some(animation(MotionProperty::Opacity, 0.8, 0.50)));
+    tree.set_named_exit_animation(
+        popup,
+        "fade",
+        Some(animation(MotionProperty::Opacity, 0.0, 0.10)),
+    );
+    tree.set_named_exit_animation(
+        popup,
+        "slide",
+        Some(animation(MotionProperty::TranslateX, 18.0, 0.18)),
+    );
+    tree.set_exit_animation(popup, None);
+    assert!(tree.can_retain_exit(popup));
+    tree.set_event_actions(
+        popup,
+        &[(fret_core::EventKind::AnimationEnd, ActionId(123))],
+    );
+    tree.open_layer(root, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+    tree.layout(pass(root));
+    assert!(tree.retire_layer(popup));
+    let _ = tree.tick_animations(0.05);
+    let opacity = tree.motion_sample(popup, MotionProperty::Opacity).unwrap()[0];
+    let translate = tree
+        .motion_sample(popup, MotionProperty::TranslateX)
+        .unwrap()[0];
+    assert!((opacity - 0.5).abs() < 0.001);
+    assert!((translate - 5.0).abs() < 0.001);
+    let _ = tree.tick_animations(0.06);
+    assert!(tree.animation_running(popup));
+    assert!(tree.layers().contains(popup));
+    assert_eq!(
+        tree.motion_sample(popup, MotionProperty::Opacity).unwrap()[0],
+        0.0
+    );
+    assert!(!tree.drain_actions().any(|action| matches!(
+        action,
+        UiAction::Trigger {
+            action: ActionId(123),
+            ..
+        }
+    )));
+    let _ = tree.tick_animations(0.08);
+    assert!(!tree.layers().contains(popup));
+    assert!(!tree.animation_running(popup));
+    assert_eq!(
+        tree.drain_actions()
+            .filter(|action| matches!(
+                action,
+                UiAction::Trigger {
+                    action: ActionId(123),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    tree.clear_exit_animations(popup);
+    assert!(!tree.can_retain_exit(popup));
+}
+
+#[test]
+fn parent_exit_retires_a_mixed_layer_chain_and_keeps_its_exit_paint() {
+    for tooltip_already_exiting in [false, true] {
+        for reopen in [false, true] {
+            let mut tree = UiTree::new();
+            let surface = surface(&mut tree);
+            let outside = child(&mut tree, surface, [180.0, 120.0, 30.0, 30.0]);
+            let modal = child(&mut tree, surface, [10.0, 10.0, 100.0, 95.0]);
+            let select = child(&mut tree, modal, [0.0, 0.0, 40.0, 30.0]);
+            let option = child(&mut tree, select, [5.0, 5.0, 15.0, 15.0]);
+            let tooltip = child(&mut tree, surface, [0.0, 0.0, 24.0, 20.0]);
+            tree.node_mut(tooltip)
+                .unwrap()
+                .edit_style(|style| style.background = Color::WHITE)
+                .unwrap();
+            assert!(tree.set_focus_in(surface, outside));
+            let modal_layer = managed(modal, LayerKind::Modal);
+            let select_layer = managed(select, LayerKind::Popover).with(|layer| {
+                layer.parent_layer = Some(modal);
+                layer.anchor = Some(modal);
+            });
+            let tip_layer = Layer::new(tooltip, LayerKind::Tooltip).with(|layer| {
+                layer.parent_layer = Some(select);
+                layer.anchor = Some(option);
+            });
+            tree.open_layer(surface, modal_layer).unwrap();
+            tree.open_layer(surface, select_layer).unwrap();
+            tree.layout(pass(surface));
+            let host = host(&tree, surface, surface);
+            let open_tip = |tree: &mut UiTree| {
+                let mut request = overlay(tree, host, tip_layer);
+                request.floating = Some(floating(option));
+                tree.open_presentation(request).unwrap()
+            };
+            let tip_opening = open_tip(&mut tree);
+            tree.layout(pass(surface));
+            for (id, duration) in [(modal, 0.10), (select, 0.18), (tooltip, 0.30)] {
+                tree.set_exit_animation(
+                    id,
+                    Some(Arc::new(Animation {
+                        duration,
+                        ..Animation::default()
+                    })),
+                );
+            }
+            assert!(tree.set_focus_in(surface, option));
+            let context = tree
+                .capture_command_context(surface, SeatId::PRIMARY, Some(option))
+                .unwrap();
+            let attempt = receipt(&mut tree, surface, SeatId::PRIMARY);
+            assert_eq!(attempt.root, select);
+            if tooltip_already_exiting {
+                assert!(tree.retire_presentation(tip_opening));
+                let _ = tree.tick_animations(0.04);
+            }
+            let tooltip_epoch = tree.transition_epoch(tooltip);
+            let bounds = tree.bounds(tooltip).unwrap();
+            assert!(tree.retire_layer(modal));
+            for id in [modal, select, tooltip] {
+                assert!(tree.layers().contains(id));
+                assert!(tree.pseudo_state(id).contains(PseudoState::EXITING));
+                assert!(tree.opening_id(id).is_none());
+                assert!(tree.semantic_flags(id).contains(SemanticsFlags::HIDDEN));
+            }
+            if tooltip_already_exiting {
+                assert_eq!(tree.transition_epoch(tooltip), tooltip_epoch);
+            }
+            assert!(!context.is_valid_in(&tree));
+            assert!(!tree.resolve_dismiss_attempt(attempt, true));
+            assert_eq!(tree.focused(), Some(outside));
+            tree.layout(pass(surface));
+            assert_eq!(tree.exit_snapshot_bounds(tooltip), Some(bounds));
+            assert_eq!(paint_fills(&tree, surface, Color::WHITE), 1);
+            if reopen {
+                tree.cancel_exit(modal);
+                for id in [select, tooltip] {
+                    assert!(!tree.layers().contains(id));
+                    assert!(!tree.animation_running(id));
+                    assert!(tree.exit_snapshot_bounds(id).is_none());
+                }
+                tree.open_layer(surface, select_layer).unwrap();
+                let reopened_tip = open_tip(&mut tree);
+                assert_ne!(reopened_tip, tip_opening);
+                let _ = tree.tick_animations(0.40);
+                assert_eq!(tree.opening_id(tooltip), Some(reopened_tip));
+                assert!(tree.exit_snapshot_bounds(tooltip).is_none());
+            } else {
+                let _ = tree.tick_animations(0.11);
+                assert!(!tree.layers().contains(modal));
+                assert!(tree.layers().contains(select));
+                assert!(tree.layers().contains(tooltip));
+                let _ = tree.tick_animations(0.08);
+                assert!(!tree.layers().contains(select));
+                assert!(tree.layers().contains(tooltip));
+                assert_eq!(paint_fills(&tree, surface, Color::WHITE), 1);
+                let _ = tree.tick_animations(0.12);
+                assert!(!tree.layers().contains(tooltip));
+                assert!(tree.exit_snapshot_bounds(tooltip).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn cancel_exit_restores_declarative_anchor_and_revokes_old_receipts() {
     let mut tree = UiTree::new();
     let root = surface(&mut tree);
@@ -2287,6 +2488,33 @@ fn frozen_lexical_parent_rejects_new_openings_before_replacement_or_quota_change
     assert_eq!(tree.opening_id(candidate), None);
     assert!(!tree.layers().is_layer_root(candidate));
     assert_eq!(tree.opening_id(old), Some(opening));
+}
+
+#[test]
+fn cancelling_before_layout_revokes_exit_ticket_and_reuses_its_slot() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let branch = child(&mut tree, root, [20.0, 20.0, 40.0, 40.0]);
+    assert!(tree.reserve_exit_snapshots(1));
+
+    let first = tree.begin_exit_snapshot(branch, 1).unwrap();
+    assert_eq!(tree.exit_snapshot_bounds(branch), None);
+    assert!(tree.cancel_exit_snapshot(first));
+    let second = tree.begin_exit_snapshot(branch, 2);
+    let stale_accepted = tree.set_exit_snapshot_remaining_tracks(first, 0);
+    tree.begin_frame();
+    assert!(tree.kind(branch).is_some());
+    assert!(!stale_accepted);
+
+    let second = second.expect("cancellation frees the only slot before the next frame");
+    assert_ne!(second, first);
+    assert!(!tree.cancel_exit_snapshot(first));
+    assert!(tree.set_exit_snapshot_remaining_tracks(second, 1));
+    tree.begin_frame();
+    assert!(tree.kind(branch).is_some());
+    assert!(tree.set_exit_snapshot_remaining_tracks(second, 0));
+    tree.begin_frame();
+    assert!(tree.kind(branch).is_none());
 }
 
 #[test]

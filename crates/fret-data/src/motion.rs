@@ -501,10 +501,35 @@ data_records! {
         transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
         cues: SmallVec<[(CueTrigger, Option<CueSpec>); 2]>,
         animations: SmallVec<[AnimationTrack; 4]>, stagger: f64,
-        pub(crate) exit: Option<Arc<Animation>>, pub(crate) layout: Option<TransitionSpec>,
+        pub(crate) exit: Option<Arc<Animation>>,
+        pub(crate) exit_tracks: SmallVec<[(SmolStr, Arc<Animation>); 2]>,
+        pub(crate) layout: Option<TransitionSpec>,
     }
 }
 impl Effects {
+    pub(crate) fn exit_animation(&mut self, name: Option<SmolStr>, animation: Arc<Animation>) {
+        match name {
+            Some(name) => {
+                self.exit_tracks.retain(|(existing, _)| existing != &name);
+                self.exit_tracks.push((name, animation));
+            }
+            None => self.exit = Some(animation),
+        }
+    }
+
+    pub(crate) fn apply_exit_animations(&self, tree: &mut UiTree, id: NodeId, old: &Self) {
+        if self.exit == old.exit && self.exit_tracks == old.exit_tracks {
+            return;
+        }
+        tree.clear_exit_animations(id);
+        if let Some(exit) = &self.exit {
+            tree.set_exit_animation(id, Some(Arc::clone(exit)));
+        }
+        for (name, animation) in &self.exit_tracks {
+            tree.set_named_exit_animation(id, name, Some(Arc::clone(animation)));
+        }
+    }
+
     pub(crate) fn apply(&mut self, effect: &Effect) {
         match effect {
             Effect::Cue(trigger, cue) => {

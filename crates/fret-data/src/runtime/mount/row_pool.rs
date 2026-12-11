@@ -380,7 +380,7 @@ impl MountedBundle {
         self.properties.clear();
         self.computed_styles.clear();
         self.control_properties.clear();
-        self.portal_seats.clear();
+        self.portal_bindings.clear();
         self.clear_control_nodes();
         self.reindex_nodes();
         self.refresh(tree, store)?;
@@ -520,7 +520,6 @@ impl MountedBundle {
             },
         )
     }
-
     pub(crate) fn row_reload_compatible(&self, prepared: &PreparedReload) -> bool {
         let candidate = prepared.candidate();
         !candidate.has_structure
@@ -546,8 +545,7 @@ impl MountedBundle {
             let _ = tree.close_layer(self.nodes[index].node);
         }
         self.focus_observations.clear();
-        self.portal_seats.clear();
-        self.retired_portals.clear();
+        self.portal_bindings.clear();
         self.forget_choreography(store);
     }
 

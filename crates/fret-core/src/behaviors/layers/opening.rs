@@ -327,6 +327,19 @@ impl UiTree {
         })
     }
 
+    /// The registered opening, including an exit which no longer accepts live input.
+    pub fn retained_opening_id(&self, root: NodeId) -> Option<OpeningId> {
+        let surface = self.layer_surface(root)?;
+        let scope = self.scope_tree.presentation_scope(root)?;
+        let occupant = self.occupant_id(root)?;
+        (scope.occupant == occupant.epoch && scope.surface_root == Some(surface)).then_some(
+            OpeningId {
+                root: occupant,
+                generation: scope.opening_generation,
+            },
+        )
+    }
+
     /// The coordinate plane and portal host of a live opening.
     pub fn presentation_destination(&self, root: NodeId) -> Option<PresentationDestination> {
         self.opening_id(root)?;
@@ -377,6 +390,19 @@ impl UiTree {
         let root = self.require_opening(opening)?;
         let request = self.presentation_request(request, EntryPoint::Typed)?;
         self.submit_opening(request, Some(root))
+    }
+
+    /// Reverses an exit using its retained opening credential and returns the new credential.
+    pub fn reopen_presentation(&mut self, opening: OpeningId) -> Result<OpeningId, TreeError> {
+        let root = opening.root.node;
+        if self.retained_opening_id(root) != Some(opening) || !self.layer_is_retiring(root) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let entry = self
+            .layers
+            .open_layer(root)
+            .ok_or(TreeError::InvalidLayer)?;
+        self.reopen_exiting_layer(entry.surface, entry.layer)
     }
 
     /// Closes this opening immediately. A stale credential leaves the current opening intact.
@@ -460,7 +486,7 @@ impl UiTree {
             let mut request =
                 OpenPresentation::portal_overlay(portal.host, layer, seat.unwrap_or(portal.seat));
             if layer.placement_target.is_none() && layer.placement.is_none() {
-                request.floating = portal.anchor.map(FloatingSpec::from_anchor);
+                request.floating = portal.floating;
             }
             return Ok(request);
         }
@@ -562,7 +588,7 @@ impl UiTree {
         &mut self,
         surface: NodeId,
         layer: Layer,
-    ) -> Result<(), TreeError> {
+    ) -> Result<OpeningId, TreeError> {
         let entry = self
             .layers
             .open_layer(layer.root)
@@ -577,7 +603,7 @@ impl UiTree {
             retained_opener: self.stored_layer_opener(layer.root),
             entry_point: EntryPoint::Restore,
         };
-        self.submit_opening(request, None).map(|_| ())
+        self.submit_opening(request, None)
     }
 
     fn require_opening(&self, opening: OpeningId) -> Result<NodeId, TreeError> {
@@ -630,7 +656,7 @@ impl UiTree {
         }
         let seat = seat.map(PresentationSeat::stamp);
         let mut portal = portal;
-        let mut command = match source {
+        let command = match source {
             PresentationSource::None => None,
             PresentationSource::Anchor(anchor) => {
                 layer.anchor = Some(anchor);
@@ -663,18 +689,6 @@ impl UiTree {
             if entry_point == EntryPoint::LegacyOverlay {
                 layer.anchor = None;
             }
-            if command.is_none()
-                && let Some(anchor) = layer.anchor
-            {
-                let seat = seat.ok_or(TreeError::InvalidLayer)?.seat;
-                let mut context = self
-                    .capture_command_context(surface, seat, Some(anchor))
-                    .ok_or(TreeError::InvalidLayer)?;
-                if let Some(hit) = &portal.hit {
-                    context.set_domain_hit(self, hit.clone());
-                }
-                command = Some(Arc::new(context));
-            }
         }
         Ok(OpeningRequest {
             layer,
@@ -698,12 +712,7 @@ impl UiTree {
             return Err(TreeError::InvalidLayer);
         }
         let mount = self.layer_mount_owner(request.layer);
-        if request.command.is_none()
-            && matches!(
-                request.entry_point,
-                EntryPoint::Legacy | EntryPoint::LegacyOverlay
-            )
-        {
+        if request.command.is_none() {
             request.command = self
                 .layers
                 .next_command_openers
@@ -715,6 +724,20 @@ impl UiTree {
             {
                 portal.explicit_command = true;
             }
+        }
+        if request.command.is_none()
+            && request.entry_point != EntryPoint::Restore
+            && let Some(portal) = &request.portal
+            && let Some(anchor) = request.layer.anchor
+        {
+            let seat = request.seat.ok_or(TreeError::InvalidLayer)?.seat;
+            let mut context = self
+                .capture_command_context(request.surface, seat, Some(anchor))
+                .ok_or(TreeError::InvalidLayer)?;
+            if let Some(hit) = &portal.hit {
+                context.set_domain_hit(self, hit.clone());
+            }
+            request.command = Some(Arc::new(context));
         }
         let opener = if let Some(command) = &request.command {
             let target = command.target();
@@ -826,9 +849,8 @@ impl UiTree {
             .filter(|_| layer.kind == LayerKind::Menu)
             .and_then(|parent| self.layers.menu_group(parent))
             .unwrap_or(id);
-        let mut close = self.layers_to_close(None, |_, root| {
-            Some(root) == replacing || reopening && root == id
-        });
+        let mut close =
+            self.layers_to_close(|_, root| Some(root) == replacing || reopening && root == id);
         let mut sibling = (menu_group != id)
             .then_some(layer.parent_layer)
             .flatten()
@@ -846,7 +868,7 @@ impl UiTree {
         if sibling.is_some_and(Layer::needs_dismiss_receipt) {
             return Err(TreeError::InvalidLayer);
         }
-        let evicted = self.layers_to_close(None, |_, root| {
+        let evicted = self.layers_to_close(|_, root| {
             close.contains(&root) || sibling.is_some_and(|sibling| sibling.root == root)
         });
         let removed = |node| {
@@ -933,7 +955,7 @@ impl UiTree {
             mount,
             modal_panel: panel,
             menu_group,
-            mut close,
+            close,
             keep_visible,
             sibling,
             reopening,
@@ -949,13 +971,14 @@ impl UiTree {
         } = request;
         let id = layer.root;
         self.layers.next_command_openers.remove(&id);
-        if reopening {
-            self.close_exiting_layer_for_reopen(id);
-            close.retain(|root| *root != id);
+        let (phase, keep_visible) = if reopening {
+            self.reverse_exit(id);
+            (super::ClosePhase::Reopen(id), Some(id))
         } else {
             self.cancel_exit(id);
-        }
-        let recoveries = self.close_layer_set(close, LayerClose::Blur, None, keep_visible);
+            (super::ClosePhase::Immediate, keep_visible)
+        };
+        let recoveries = self.close_layer_set(close, LayerClose::Blur, phase, keep_visible);
         self.restore_layer_focus(recoveries, |_, _| true);
         if let Some(sibling) = sibling {
             let _ = self.retire_layer(sibling);

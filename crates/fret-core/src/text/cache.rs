@@ -55,7 +55,7 @@ use super::{
     whitespace::WhiteSpaceMap,
 };
 use crate::{
-    NodeId, RemovalCursor, SeatId, TreeId, UiTree,
+    NodeId, RemovalCursor, TreeId, UiTree,
     layout::{AvailableSpace, DEFAULT_ROOT_FONT_SIZE, Length},
     tree::{accessors, records},
 };
@@ -304,11 +304,8 @@ impl CachedTextLayout {
     fn projected_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
         let edit = tree.text_edit(id);
         let scroll = edit
-            .filter(|_| tree.focused() == Some(id))
-            .map_or([0.0; 2], |edit| {
-                let root = tree
-                    .focus_surface(SeatId::PRIMARY)
-                    .unwrap_or_else(|| tree.interaction_root(id));
+            .zip(tree.text_selection_surface(id))
+            .map_or([0.0; 2], |(edit, root)| {
                 edit.project_scroll(
                     &self.edit_geometry(content),
                     tree.is_text_selection_visible(root, id),
@@ -626,10 +623,8 @@ impl TextShaper {
     }
 
     fn bump_font_revision(&mut self) {
-        self.font_db_rev = self
-            .font_db_rev
-            .checked_add(1)
-            .expect("font revisions exhausted");
+        assert!(self.font_db_rev < u64::MAX, "font revisions exhausted");
+        self.font_db_rev += 1;
         self.ellipses = FxHashMap::default();
         self.numeric_profiles.clear();
         self.short_layouts.clear();
@@ -673,7 +668,11 @@ impl TextShaper {
         }) {
             return id;
         }
-        let id = u32::try_from(self.instances.len()).expect("font IDs exhausted");
+        assert!(
+            self.instances.len() <= u32::MAX as usize,
+            "font IDs exhausted"
+        );
+        let id = self.instances.len() as u32;
         let normalized_coords: Vec<_> = coords.collect();
         let cap_height_ratio = swash::FontRef::from_index(face.data.as_ref(), face.index as usize)
             .map(|font| {
@@ -1004,7 +1003,7 @@ impl TextShaper {
             entry.layout = Arc::default();
             entry.layout_bytes = 0;
         }
-        let layout = Arc::get_mut(&mut entry.layout).expect("exclusive layout");
+        let layout = Arc::make_mut(&mut entry.layout);
         self.build(
             layout,
             entry.map.as_deref().map_or(text, DisplayMap::text),
@@ -1157,7 +1156,9 @@ impl TextShaper {
             self.layout_trim(entry, &entry.layout)
         } else {
             self.reflow_probe(entry, width);
-            let probe = entry.probe.take().expect("probe layout");
+            let Some(probe) = entry.probe.take() else {
+                return;
+            };
             entry.layout_bytes = layout_bytes(&probe.layout);
             entry.layout = Arc::from(probe.layout);
             probe.cap_trim
@@ -1192,24 +1193,18 @@ impl TextShaper {
         entry: &'a mut CachedTextLayout,
         width: WidthKey,
     ) -> &'a ProbeLayout {
-        if entry
-            .probe
-            .as_ref()
-            .is_none_or(|probe| probe.width != width)
-        {
-            let mut layout = entry
-                .probe
-                .take()
-                .map_or_else(|| Box::new((*entry.layout).clone()), |probe| probe.layout);
-            layout.break_all_lines(width.map(f32::from_bits));
-            let cap_trim = self.layout_trim(entry, &layout);
-            entry.probe = Some(ProbeLayout {
-                layout,
-                width,
-                cap_trim,
-            });
-        }
-        entry.probe.as_ref().expect("probe layout")
+        let mut layout = match entry.probe.take() {
+            Some(probe) if probe.width == width => return entry.probe.insert(probe),
+            Some(probe) => probe.layout,
+            None => Box::new((*entry.layout).clone()),
+        };
+        layout.break_all_lines(width.map(f32::from_bits));
+        let cap_trim = self.layout_trim(entry, &layout);
+        entry.probe.insert(ProbeLayout {
+            layout,
+            width,
+            cap_trim,
+        })
     }
 
     fn layout_trim(&mut self, entry: &CachedTextLayout, layout: &TextLayout) -> Option<CapTrim> {
@@ -1478,7 +1473,9 @@ impl TextLayoutCache {
         if !self.trees.contains_key(&key.0) {
             self.bind_tree(tree, 1.0);
         }
-        let input = self.trees.get_mut(&key.0).expect("registered text tree");
+        let Some(input) = self.trees.get_mut(&key.0) else {
+            return false;
+        };
         if ranges.is_empty() {
             input.isolates.remove(&id);
         } else {

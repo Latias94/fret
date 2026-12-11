@@ -312,7 +312,9 @@ fn is_number(token: &str) -> bool {
         if Some(separator) == decimal {
             return false;
         }
-        let (first, groups) = s.split_once(separator).expect("known separator");
+        let Some((first, groups)) = s.split_once(separator) else {
+            return false;
+        };
         digits(first)
             && first.chars().count() <= 3
             && groups

@@ -14,6 +14,70 @@ const P1: SeatId = SeatId::PRIMARY;
 const P2: SeatId = SeatId(1);
 
 #[test]
+fn pointer_traps_follow_the_device_seat_and_modal_shields_apply_to_both() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0))
+        .unwrap();
+    let scope = child(&mut tree, root, 0.0);
+    let outside = child(&mut tree, root, 60.0);
+    tree.set_focus_scope(
+        scope,
+        Some(FocusScope {
+            trap_pointer: true,
+            ..Default::default()
+        }),
+    );
+    tree.set_click_action(outside, Some(ActionId(11)));
+    let devices = [InputDeviceId(1), InputDeviceId(2)];
+    for (device, seat) in devices.into_iter().zip([P1, P2]) {
+        tree.set_pointer_device_seat(device, seat);
+    }
+    let click = |tree: &mut UiTree, device| {
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let _ = tree.dispatch_with_pointer_options(
+                root,
+                phase.at(PointerId::Mouse, [65.0, 5.0]),
+                Default::default(),
+                fret_core::PointerDispatchOptions {
+                    device: Some(device),
+                    ..Default::default()
+                },
+            );
+        }
+    };
+    for (trapped, free) in [(P1, P2), (P2, P1)] {
+        assert!(tree.set_focus_for_seat(root, trapped, scope));
+        assert!(tree.set_focus_for_seat(root, free, outside));
+        click(&mut tree, devices[trapped.0 as usize]);
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.focused_for_seat(trapped), Some(scope));
+        click(&mut tree, devices[free.0 as usize]);
+        assert!(matches!(
+            tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::Trigger { source, action: ActionId(11), seat, .. }]
+                if *source == outside && *seat == free
+        ));
+    }
+
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.open_layer(
+        root,
+        Layer::new(modal, LayerKind::Modal).with(|layer| layer.dismiss_on_backdrop = false),
+    )
+    .unwrap();
+    for device in devices {
+        click(&mut tree, device);
+        assert!(tree.pending_actions().is_empty());
+    }
+}
+
+#[test]
 fn a_secondary_pointer_blurs_only_its_own_focus() {
     for point in [[50.0, 20.0], [110.0, 20.0]] {
         let mut tree = UiTree::new();

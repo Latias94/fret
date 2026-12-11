@@ -36,6 +36,52 @@ pub(super) fn wrapped_controller(
     })
 }
 
+/// Presentation defaults for the semantic modal content endpoint of a wrapper.
+pub(super) struct ModalPart {
+    pub(super) always_modal: bool,
+    pub(super) focus_part: Option<&'static str>,
+}
+
+pub(super) fn modal_portal_part(
+    bundle: &FretBundle,
+    owner: &rom::Owner,
+    tags: &[TagSpec],
+    part: Option<&str>,
+) -> Option<ModalPart> {
+    use fret_core::semantics::SemanticsRole;
+
+    let part = part?;
+    if let Some(spec) = wrapped_controller(bundle, owner, tags) {
+        let role = spec
+            .projections()
+            .iter()
+            .find_map(|projection| (projection.part?.0 == part).then_some(projection.role))?;
+        if !matches!(role, SemanticsRole::Dialog | SemanticsRole::AlertDialog) {
+            return None;
+        }
+        return Some(ModalPart {
+            always_modal: role == SemanticsRole::AlertDialog,
+            focus_part: spec
+                .control_metadata()
+                .focus_owner
+                .map(|part| part.0)
+                .filter(|&focus| focus != part),
+        });
+    }
+    // Hostless mounts can present the built-in dialog contract without an
+    // attached controller registry.
+    let (_, wraps) = owner.children(0).find(|(_, node)| node.tag == rom::WRAPS)?;
+    let always_modal = match (bundle.string(wraps.symbol)?, part) {
+        ("headless::Dialog", "content") => false,
+        ("headless::AlertDialog", "content") => true,
+        _ => return None,
+    };
+    Some(ModalPart {
+        always_modal,
+        focus_part: Some("safe_action"),
+    })
+}
+
 #[derive(Default)]
 struct Anatomy<'a> {
     nodes: Vec<Site<'a>>,
@@ -189,7 +235,12 @@ impl<'a> Anatomy<'a> {
                             site.span,
                         ));
                     }
-                    let parent = site.parent.expect("a part belongs to an ancestor boundary");
+                    let Some(parent) = site.parent else {
+                        return Err(error(
+                            ControlAttachErrorKind::Misplaced(part.placement),
+                            site.span,
+                        ));
+                    };
                     let placed = match part.placement {
                         PartPlacement::Descendant => true,
                         PartPlacement::DirectChild => parent == root,

@@ -273,9 +273,8 @@ impl UiTree {
             })
             .collect();
         if !changed.is_empty() {
-            let recoveries = self.close_layers_where(None, LayerClose::Cancel, |_, layer| {
-                changed.contains(&layer)
-            });
+            let recoveries =
+                self.close_layers_where(LayerClose::Cancel, |_, layer| changed.contains(&layer));
             self.restore_layer_focus(recoveries, |tree, node| !authored_within(tree, node, root));
         }
         true
@@ -358,8 +357,8 @@ impl UiTree {
             })
             .collect();
         if !invalid.is_empty() {
-            let recoveries = self
-                .close_layers_where(None, LayerClose::Cancel, |_, root| invalid.contains(&root));
+            let recoveries =
+                self.close_layers_where(LayerClose::Cancel, |_, root| invalid.contains(&root));
             self.restore_layer_focus(recoveries, restore_focus_to);
         }
     }
@@ -519,7 +518,7 @@ impl UiTree {
 
     /// Reports whether a layer can participate in interaction at this surface-local point.
     pub fn layer_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
-        if self.layers.is_unprojectable_non_modal(root) {
+        if self.layers.is_placement_hidden(root) {
             return false;
         }
         if self.portal_modal_panel(root).is_some() {

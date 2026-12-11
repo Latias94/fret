@@ -19,7 +19,9 @@ use fret_data::{
     },
     runtime::{BundleError, BundleMaterialBinding, BundleMountOptions, FretBundle, ModArchive},
 };
-use fret_loader::{DOMAIN_CONTENT, LoadError, MountProfile, SectionKind, blake3_128_domain};
+use fret_loader::{
+    DOMAIN_CONTENT, LoadError, MountProfile, SafeBytes, SectionKind, blake3_128_domain,
+};
 use fret_render::{Color, MaterialId};
 
 fn text(tree: &UiTree, node: NodeId) -> &str {
@@ -776,6 +778,112 @@ export component Main() {
     assert!(mount.unmount_mod(layer, &mut tree).unwrap());
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(card).unwrap().opacity, 0.3);
+}
+
+#[test]
+fn solid_ink_reload_preserves_an_open_portal_and_a_running_exit() {
+    let source = r##"@fret(1)
+extern readonly show_toast: Bool = "show_toast"
+keyframes leave { from { opacity: 1 } to { opacity: 0 } }
+export component Main() {
+    col &surface(w: 240px, h: 140px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        button &accent(w: 60px, h: 20px, bg: #000000)
+        frame &anchor(w: 50px, h: 20px)
+        frame &popover(w: 80px, h: 30px)
+            @portal(to: &surface) @anchor_to(&anchor, placement: .bottom_start)
+        frame &banner(w: 120px, h: 20px, bg: linear_gradient(90deg, [(#ff0000, 0%), (#0000ff, 100%)]))
+        frame(w: 20px, h: 20px, bg_image: { src: "assets/image.png", tint: #00ffff })
+        if show_toast {
+            frame &toast(w: 80px, h: 30px)
+                @animation(frames: leave, track: "leave", duration: 1s, curve: .linear, phase: .exit)
+        }
+    }
+}
+"##;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[assets]\ninclude = ['assets/*.png']\n",
+    );
+    fs.insert_bytes(
+        "assets/image.png",
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02".to_vec(),
+    );
+    fs.insert_text("src/main.fret", source);
+    let before = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    fs.insert_text("src/main.fret", source.replace("#000000", "#ffffff"));
+    let after = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    fs.insert_text(
+        "src/main.fret",
+        source.replace(
+            "button &accent",
+            "frame &added(w: 4px, h: 4px)\n        button &accent",
+        ),
+    );
+    let structural =
+        FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let ink = before.section(SectionKind::InkAndGradient).unwrap();
+    assert_eq!(SafeBytes(ink).u32_le(4), Some(1));
+    assert_eq!(SafeBytes(ink).u32_le(8), Some(1));
+    assert_ne!(ink, after.section(SectionKind::InkAndGradient).unwrap());
+
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let show_toast = store.path("show_toast");
+    assert!(store.set(show_toast, true.into()));
+    let options = BundleMountOptions {
+        extern_paths: &[show_toast],
+        ..Default::default()
+    };
+    let mut mount = before
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let [accent, popover, banner, toast] =
+        ["accent", "popover", "banner", "toast"].map(|name| mount.named_node(name).unwrap());
+    let layout = || LayoutPass::new(ViewportMetrics::new([240.0, 140.0]));
+    tree.layout(layout());
+    assert!(store.set(show_toast, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    tree.layout(layout());
+    mount.flush(&mut tree, &mut store).unwrap();
+    let opening = tree.opening_id(popover).unwrap();
+    assert!(tree.layer_placement(popover).is_some());
+    let gradient = tree.style(banner).unwrap().decoration.unwrap().gradient;
+    assert!(gradient.is_some());
+    let snapshot = tree.exit_snapshot_bounds(toast).unwrap();
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(tree.style(toast).unwrap().opacity, 0.75);
+    assert_eq!(tree.style(accent).unwrap().background, Color::BLACK);
+
+    mount
+        .reload(&after, "Main", &mut tree, &mut store, options)
+        .unwrap();
+
+    assert_eq!(
+        mount.last_flush_node_count(),
+        1,
+        "only the edited style was projected"
+    );
+    assert_eq!(tree.style(accent).unwrap().background, Color::WHITE);
+    assert_eq!(tree.opening_id(popover), Some(opening));
+    assert_eq!(
+        tree.style(banner).unwrap().decoration.unwrap().gradient,
+        gradient
+    );
+    assert_eq!(tree.exit_snapshot_bounds(toast), Some(snapshot));
+    assert_eq!(tree.style(toast).unwrap().opacity, 0.75);
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(tree.style(toast).unwrap().opacity, 0.5);
+    mount
+        .reload(&structural, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert!(mount.named_node("added").is_some());
+    assert_eq!(tree.opening_id(popover), Some(opening));
+    assert_eq!(tree.exit_snapshot_bounds(toast), Some(snapshot));
+    assert_eq!(tree.style(toast).unwrap().opacity, 0.5);
+    assert!(tree.tick_animations(0.5));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(toast).is_none());
+    assert_eq!(tree.opening_id(popover), Some(opening));
 }
 
 #[test]

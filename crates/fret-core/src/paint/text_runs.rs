@@ -68,11 +68,15 @@ pub fn inspect_text_runs(
         let Some((node, span)) = spans.peek() else {
             break;
         };
-        let world = *transforms.last().expect("root transform");
+        let Some(&world) = transforms.last() else {
+            break;
+        };
         let effective_clip = clips.last().map_or(surface, |clip| clip.bounds);
         match *command {
             DrawCmd::PushTransform(id) => {
-                let matrix = *draw.transform(id).expect("extracted transform");
+                let Some(&matrix) = draw.transform(id) else {
+                    break;
+                };
                 transforms.push(world.compose(TransformSpace::Projective(matrix)));
             }
             DrawCmd::PopTransform => {
@@ -81,7 +85,9 @@ pub fn inspect_text_runs(
             DrawCmd::PushClip(shape) => {
                 let affine = world.snap_affine();
                 let snap = affine.and_then(|affine| PixelSnap::new(scale, affine));
-                let contour = draw.resolve_clip(shape, snap).expect("extracted clip");
+                let Some(contour) = draw.resolve_clip(shape, snap) else {
+                    break;
+                };
                 let projection = affine.map_or(world, TransformSpace::Affine);
                 let bounds = projection
                     .contour_bounds(contour)

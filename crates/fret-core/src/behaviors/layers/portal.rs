@@ -12,7 +12,7 @@ use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::Tra
 pub(in crate::behaviors) struct ManagedPortal {
     pub(super) host: PortalHost,
     pub(super) seat: super::PresentationSeat,
-    pub(super) anchor: Option<crate::layout::AnchorPlacementSpec>,
+    pub(super) floating: Option<FloatingSpec>,
 }
 
 /// Clipping boundary for a portal's presented content.
@@ -188,10 +188,14 @@ impl UiTree {
         &mut self,
         root: NodeId,
         destination: Option<(PortalHost, super::PresentationSeat)>,
-        anchor: Option<crate::layout::AnchorPlacementSpec>,
+        floating: Option<FloatingSpec>,
     ) -> Result<bool, TreeError> {
         self.kind(root).ok_or(TreeError::MissingNode)?;
-        let next = destination.map(|(host, seat)| ManagedPortal { host, seat, anchor });
+        let next = destination.map(|(host, seat)| ManagedPortal {
+            host,
+            seat,
+            floating,
+        });
         if self.layers.managed_portals.get(&root) == Some(&next) {
             return Ok(false);
         }
@@ -427,10 +431,11 @@ impl UiTree {
     pub(crate) fn portal_space(&self, root: NodeId) -> Option<(TransformSpace, Option<ClipBox>)> {
         let fallback = if let Some(entry) = self.layers.open_layer(root) {
             let failed = entry.placement == PlacementStatus::Unprojectable;
-            if entry.layer.kind != LayerKind::Modal
-                && (failed
-                    || self.layers.overlay_panel(root).is_some()
-                        && entry.placement == PlacementStatus::Pending)
+            if entry.placement == PlacementStatus::Hidden
+                || entry.layer.kind != LayerKind::Modal
+                    && (failed
+                        || self.layers.overlay_panel(root).is_some()
+                            && entry.placement == PlacementStatus::Pending)
             {
                 return None;
             }

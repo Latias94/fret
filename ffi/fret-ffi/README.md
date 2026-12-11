@@ -70,8 +70,8 @@ Use the name of an entry component's `&handle` with `fret_session_find_node`,
 or pass a retained host slot key. Register host font bytes before measuring or
 painting text. `fret_session_unload_fretb` retires the mounted nodes and
 suspends input. Call `fret_session_resume` when the host is ready to accept
-input again. Loading an App with `wraps` descriptors currently returns
-`FRET_ERR_UNSUPPORTED` pending controller attachment for `MountedBundle`.
+input again. Apps with `wraps` controller descriptors attach through
+`fret_base::BaseRuntime` automatically during load.
 
 The optional `FretAllocator` vtable owns ABI allocations, including session
 slots, telemetry queues, packet buffers and action storage. The empty vtable
@@ -119,8 +119,8 @@ examples live with the render packet sources. [Render packet and shaders](shader
   App. The bridge copies only the bounded labels into Fret's retained snapshot.
   Host key queries can resolve off-window rows without fetching their values.
   Supply both lookup callbacks, or use global row indices as stable keys.
-  Window updates on a mounted App currently return `FRET_ERR_UNSUPPORTED`
-  pending retained adapter publication for `MountedBundle`.
+  Calling `fret_session_set_virtual_window` on a mounted App publishes the
+  updated window directly into the retained bundle adapter.
 - **Channel C · patches and actions.** Intern path names and repeated strings
   once and reuse their `FretSymbolId` values. Use the patch tape to write
   public host paths. Read back typed actions and per-record write results from

@@ -1433,6 +1433,7 @@ impl UiTree {
         let pointer = drag.pointer();
         let button = drag.key.button;
         let device = drag.key.device;
+        let seat = drag.seat;
         // Attach the transfer before opening the preview layer so hover reconciliation
         // recognizes cross-tree transfers as foreign instead of revoking them.
         self.input.arena.attach_transfer(
@@ -1451,11 +1452,7 @@ impl UiTree {
             .open_layer(root, Layer::new(preview, LayerKind::Persistent))
             .is_err()
         {
-            let transfer = self
-                .input
-                .arena
-                .detach_transfer(id, true)
-                .expect("attached transfer");
+            let transfer = self.input.arena.detach_transfer(id, true)?;
             let _ = self.remove_subtree(preview);
             return Some(transfer.session);
         }
@@ -1468,8 +1465,8 @@ impl UiTree {
             }
             self.track_button_for(root, device, pointer, PointerPhase::Down(button), None);
         }
-        let position =
-            self.drag_pointer_at(root, self.event_seat(), point, DispatchOptions::default());
+        self.cancel_key_chord_for_mount(root, seat, None);
+        let position = self.drag_pointer_at(root, seat, point, DispatchOptions::default());
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
             transfer.position = Some(position);
         }
@@ -1565,7 +1562,8 @@ impl UiTree {
             self.publish_drag_completion(completed);
         } else {
             drag.notify_origin(
-                destination.map(|destination| self.track_drop(destination, Some(drag.identity()))),
+                destination
+                    .and_then(|destination| self.track_drop(destination, Some(drag.identity()))),
             );
         }
     }
@@ -1578,7 +1576,7 @@ impl UiTree {
         zone: DropZone,
     ) -> Option<DropReceipt> {
         let destination = self.drop_destination(root, target, zone)?;
-        Some(self.track_drop(destination, None))
+        self.track_drop(destination, None)
     }
 
     /// Captures a destination for exactly one physical transfer handled by the host.
@@ -1590,7 +1588,7 @@ impl UiTree {
         transfer: TransferDragIdentity,
     ) -> Option<DropReceipt> {
         let destination = self.drop_destination(root, target, zone)?;
-        Some(self.track_drop(destination, Some(transfer)))
+        self.track_drop(destination, Some(transfer))
     }
 
     fn drop_destination(
@@ -1622,19 +1620,19 @@ impl UiTree {
         &mut self,
         destination: DropDestination,
         transfer: Option<TransferDragIdentity>,
-    ) -> DropReceipt {
+    ) -> Option<DropReceipt> {
         let lifetime = self
             .input
             .pending_drop_targets
             .get_mut(&destination.target)
-            .expect("fresh drop destination")
+            .filter(|stamp| stamp.generation == destination.target_identity)?
             .lifetime
             .get_or_insert_with(Default::default);
-        DropReceipt {
+        Some(DropReceipt {
             destination,
             lifetime: Arc::downgrade(lifetime),
             transfer,
-        }
+        })
     }
 
     /// Revokes deferred drops on this target, without retiring its occupant or accessibility IDs.
@@ -1990,8 +1988,9 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
         allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
-        let hit = self.layer_hit::<false>(root, point, filter).0?;
-        self.drop_target_from_hit(root, self.event_seat(), hit, point, kind, allowed)
+        let seat = self.event_seat();
+        let hit = self.layer_hit::<false>(root, seat, point, filter).0?;
+        self.drop_target_from_hit(root, seat, hit, point, kind, allowed)
     }
 
     fn drop_target_from_hit(
@@ -2019,7 +2018,7 @@ impl UiTree {
             if rect.width <= 0.0
                 || rect.height <= 0.0
                 || !rect.contains(left, top)
-                || !self.can_interact_in(root, id, Interaction::Pointer)
+                || !self.can_interact_for_seat(root, seat, id, Interaction::Pointer)
             {
                 return None;
             }
@@ -2144,7 +2143,9 @@ impl UiTree {
         point: [f32; 2],
         options: DispatchOptions<'_>,
     ) -> DragPointer {
-        let hit = self.layer_hit::<false>(root, point, options.hit_filter).0;
+        let hit = self
+            .layer_hit::<false>(root, seat, point, options.hit_filter)
+            .0;
         DragPointer {
             point,
             hit: hit.filter(|&target| {

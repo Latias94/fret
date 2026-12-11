@@ -505,7 +505,7 @@ impl CommandContext {
                 .map(|scope| scope.node)
                 == self.layer
             && self.layer.is_none_or(|layer| {
-                !tree.layers().is_unprojectable_non_modal(layer)
+                !tree.layers().is_placement_hidden(layer)
                     && self.layer_generation.is_none_or(|generation| {
                         tree.layer_open_generation(layer) == Some(generation)
                     })
@@ -520,7 +520,7 @@ impl CommandContext {
                 .chain(&self.source_openings)
                 .all(|opening| {
                     tree.layer_open_generation(opening.root) == Some(opening.generation)
-                        && !tree.layers().is_unprojectable_non_modal(opening.root)
+                        && !tree.layers().is_placement_hidden(opening.root)
                         && tree
                             .portal_domain_hit(opening.root)
                             .is_none_or(|hit| self.domain_hit() == Some(hit))
@@ -586,15 +586,10 @@ impl UiTree {
     }
 
     pub(crate) fn invalidate_command_scope(&mut self, node: NodeId) {
-        if self.kind(node).is_some() {
-            self.input
-                .keymap
-                .commands
-                .scopes
-                .entry(node)
-                .expect("live node")
-                .or_default()
-                .lifetime = next_identity();
+        if self.kind(node).is_some()
+            && let Some(entry) = self.input.keymap.commands.scopes.entry(node)
+        {
+            entry.or_default().lifetime = next_identity();
         }
     }
 
@@ -603,14 +598,10 @@ impl UiTree {
         if self.kind(root).is_none() {
             return;
         }
-        let scope = self
-            .input
-            .keymap
-            .commands
-            .scopes
-            .entry(root)
-            .expect("live node")
-            .or_default();
+        let Some(entry) = self.input.keymap.commands.scopes.entry(root) else {
+            return;
+        };
+        let scope = entry.or_default();
         let owner = Some(ContextOwner(owner));
         if scope.owner != owner {
             scope.lifetime = next_identity();
@@ -633,7 +624,10 @@ impl UiTree {
         let key = key.into();
         let slots = &mut self.input.keymap.commands.context_slots;
         if let Some(value) = value {
-            let entries = &mut slots.entry(node).expect("live node").or_default().entries;
+            let Some(entry) = slots.entry(node) else {
+                return;
+            };
+            let entries = &mut entry.or_default().entries;
             let next = NodeSlot {
                 key,
                 value,
@@ -693,7 +687,10 @@ impl UiTree {
         {
             return;
         }
-        let entries = &mut slots.entry(node).expect("live node").or_default().entries;
+        let Some(entry) = slots.entry(node) else {
+            return;
+        };
+        let entries = &mut entry.or_default().entries;
         let mut next: SmallVec<[NodeSlot; 2]> = entries
             .iter()
             .filter(|entry| entry.owner != owner && ContextOwner::is_live(entry.owner.as_ref()))
@@ -720,8 +717,10 @@ impl UiTree {
             return;
         }
         let slots = &mut self.input.keymap.commands.context_slots;
-        if slots.get(node).and_then(|slots| slots.domain.as_ref()) != domain.as_ref() {
-            slots.entry(node).expect("live node").or_default().domain = domain;
+        if slots.get(node).and_then(|slots| slots.domain.as_ref()) != domain.as_ref()
+            && let Some(entry) = slots.entry(node)
+        {
+            entry.or_default().domain = domain;
             self.sync_key_context_scope(node);
             self.command_slots_changed(node);
         }
@@ -742,14 +741,10 @@ impl UiTree {
         {
             slots.remove(node);
         }
-        self.input
-            .keymap
-            .commands
-            .scopes
-            .entry(node)
-            .expect("live node")
-            .or_default()
-            .slots_revision = next_identity();
+        let Some(entry) = self.input.keymap.commands.scopes.entry(node) else {
+            return;
+        };
+        entry.or_default().slots_revision = next_identity();
         self.prune_key_chord();
     }
 

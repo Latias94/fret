@@ -25,9 +25,12 @@ use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlSpec, ControlState,
     DismissReason, EditOrigin, PartCardinality as Count, PartId, PortKind,
-    controls::{Behavior, drag_number::scalar},
+    controls::{
+        Behavior,
+        drag_number::{scalar, scalar_px},
+    },
     pending_intent::PendingIntentSlot,
-    registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
+    registry::{CONTENT, HANDLE, TRIGGER, action_port, project, schema_parts, value_ports},
 };
 
 pub(super) use dismissal::{
@@ -48,7 +51,12 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     default_prop: Some("default-open"),
     request_action: Some("open_change"),
 };
-const OPEN_PORTS: &[ControlPortSpec] = &value_ports(OPEN);
+const OPEN_VALUE_PORTS: [ControlPortSpec; 2] = value_ports(OPEN);
+const OPEN_PORTS: &[ControlPortSpec] = &[
+    OPEN_VALUE_PORTS[0],
+    OPEN_VALUE_PORTS[1],
+    action_port("dismiss"),
+];
 const ATTRS: &[&str] = &[
     "data-state",
     "data-presented",
@@ -88,6 +96,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("delegate-dismiss", PropType::Bool),
     PropSpec::new("trigger-wrapper", PropType::Bool),
     PropSpec::new("scrim-blur", PropType::Scalar),
+    PropSpec::new("scrim-color", PropType::Color),
     PropSpec::new("modal", PropType::Bool),
     PropSpec::new("auto-focus", PropType::Bool),
 ];
@@ -160,9 +169,18 @@ const fn overlay_spec(
         keyed_parts: &[],
         visual_outputs: ATTRS,
         parked_input_keepalive: false,
-        metadata: crate::spec::TagMetadata::EMPTY,
+        metadata: OVERLAY_METADATA,
     }
 }
+
+const OVERLAY_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
+    coercions: &[PropertyCoercionSpec::new(
+        "delay",
+        "delay-ms",
+        PropertyCoercion::DurationToMs,
+    )],
+    ..crate::spec::TagMetadata::EMPTY
+};
 
 const ROOT: crate::ProjectionSpec = project(None, Role::Box, P::OPEN.union(P::INVALID), ATTRS);
 const BUTTON: crate::ProjectionSpec = project(Some(TRIGGER), Role::Button, P::OPEN, ATTRS);
@@ -227,7 +245,7 @@ pub(crate) const DRAWER: ControlSpec = ControlSpec {
     ..SHEET
 };
 pub(crate) const POPOVER: ControlSpec = ControlSpec {
-    metadata: crate::spec::TagMetadata::RESETTABLE,
+    metadata: HOVER_METADATA,
     ..overlay_spec(
         "popover",
         ControlKind::Popover,
@@ -391,7 +409,7 @@ impl Layers {
             _ => PlacementAlign::Start,
         };
         let positive = |name, default| {
-            scalar(&prop(name))
+            scalar_px(&prop(name))
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .unwrap_or(default)

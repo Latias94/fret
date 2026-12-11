@@ -857,7 +857,10 @@ impl ControllerProjections<'_> {
     ) {
         #[cfg(feature = "source")]
         if let CandidateSite::Bundle(bundle, id) = site {
-            let entry = self.bundle_overrides.entry(bundle.identity(id));
+            let Some(identity) = bundle.identity(id) else {
+                return;
+            };
+            let entry = self.bundle_overrides.entry(identity);
             if if_unset {
                 entry.or_insert(!mounted);
             } else {

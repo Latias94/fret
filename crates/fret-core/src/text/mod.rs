@@ -11,6 +11,7 @@ mod ime;
 mod reveal;
 mod rich;
 mod semantics;
+mod session;
 mod style;
 mod typography;
 mod whitespace;
@@ -49,6 +50,7 @@ pub use parley::{
     Affinity, Alignment, FontData, FontStyle, FontWeight, GenericFamily, InlineBox, LineHeight,
     OverflowWrap, VerticalAlign, WordBreak,
 };
+pub(crate) use session::TextInputStamp;
 pub use typography::{TextOverflow, WhiteSpace};
 
 #[derive(Clone, Copy, Debug)]
@@ -482,7 +484,7 @@ records! {
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
         document: TextDocument, occupant_epoch: OccupantEpoch, editor_incarnation: u64,
-        config: Option<TextEditConfig>, original: Option<SmolStr>,
+        config: Option<TextEditConfig>, session: Option<session::EditorSession>, caret_elapsed: f32,
         pending_change_echoes: std::collections::VecDeque<SmolStr>,
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         preferred_x: Option<f32>, published: bool, viewport: EditViewport,

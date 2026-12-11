@@ -76,6 +76,7 @@ fn query(
         }],
         rules: vec![ContainerQueryRule {
             breakpoint: 0,
+            priority: 0,
             target,
             layout,
         }],
@@ -174,6 +175,7 @@ fn fractional_grid_tracks_keep_zero_minima_and_supply_automatic_slots() {
             }],
             rules: vec![ContainerQueryRule {
                 breakpoint: 0,
+                priority: 0,
                 target: item,
                 layout: ContainerQueryLayout {
                     w: Some(Fixed(Px(18.))),
@@ -2513,6 +2515,7 @@ fn query_crosses_breakpoint_in_preorder_and_reveals_hidden_subscribers() {
     let tail = child(&mut tree, host, fixed(20., 20.));
     let rule = |target, layout| ContainerQueryRule {
         breakpoint: 0,
+        priority: 0,
         target,
         layout,
     };
@@ -2600,6 +2603,7 @@ fn outer_query_reprojects_a_nested_query_before_its_children_are_measured() {
     };
     let rule = |target, layout| ContainerQueryRule {
         breakpoint: 0,
+        priority: 0,
         target,
         layout,
     };

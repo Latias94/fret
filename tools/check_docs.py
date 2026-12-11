@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -144,13 +145,21 @@ def check_markdown_file(path: Path) -> list[str]:
     return errors
 
 
+SKIP_DIRS = {".git", "target", "node_modules", "repo-ref", "dist", "pkg"}
+
+
+def collect_markdown_files() -> list[Path]:
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [name for name in sorted(dirnames) if name not in SKIP_DIRS]
+        for filename in sorted(filenames):
+            if filename.endswith(".md"):
+                files.append(Path(dirpath) / filename)
+    return sorted(files)
+
+
 def main() -> int:
-    files = [
-        ROOT / "README.md",
-        *(ROOT / "docs").rglob("*.md"),
-        *(ROOT / ".agents" / "skills").rglob("*.md"),
-    ]
-    files = sorted(path for path in files if path.is_file())
+    files = collect_markdown_files()
     all_errors = [error for path in files for error in check_markdown_file(path)]
 
     if all_errors:

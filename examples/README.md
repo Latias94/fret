@@ -94,7 +94,7 @@ Move focus between Shield, Pulse, Scan, and Repair using the D-pad or arrow keys
 start a cooldown. Press F12 to toggle the Visual UI Inspector. Use Pick and click a HUD node to
 see its margins, borders, padding, and content bounds. The inspector shows core counters and
 GPU batch breaks. Preview Hover, Focus, or Active and edit a writable public path in the Store
-view. Source writeback is planned in [Plan 11](../docs/plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md).
+view. Authoring and tooling plans are tracked in the [plan index](../docs/plans/README.md).
 
 While the window is open, save a title or theme change, edit the `HOT_GLOW` RGB values, or replace
 the atlas descriptor and page. The live HUD sends the RGB as instance data when the rest of the

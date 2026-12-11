@@ -996,7 +996,45 @@ impl Checker<'_> {
                         let native = properties
                             .controller
                             .and_then(|control| control.property(&n));
-                        let value = if properties.accepts(&n) {
+                        let secret_sink_ty = env.secret_sink_node.and_then(|node_name| {
+                            match (node_name, n.as_str()) {
+                                ("text", "text" | "value" | "content") => Some(TY_STRING_ID),
+                                ("rich_text", "rich_text" | "text" | "value" | "content") => {
+                                    Some(TY_RICH_TEXT_ID)
+                                }
+                                ("text_input" | "text_area", "value" | "text") => {
+                                    Some(TY_STRING_ID)
+                                }
+                                _ => None,
+                            }
+                        });
+                        let value = if let Some(sink_ty) = secret_sink_ty {
+                            let expected =
+                                matches!(&value, ast::Expr::Literal(_)).then_some(sink_ty);
+                            self.property(site, env, &n, value, expected, false)
+                                .filter(|value| {
+                                    let inner = self
+                                        .checked
+                                        .types
+                                        .secret_inner(value.ty)
+                                        .unwrap_or(value.ty);
+                                    if self.is_any_nullable(value.ty)
+                                        || inner != sink_ty
+                                            && !(sink_ty == TY_RICH_TEXT_ID
+                                                && inner == TY_STRING_ID)
+                                    {
+                                        self.error(
+                                            site,
+                                            prop.syntax(),
+                                            "E205",
+                                            "text content has an incompatible or nullable type",
+                                        );
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                })
+                        } else if properties.accepts(&n) {
                             if let Some(native) =
                                 native.filter(|p| !matches!(p, NativeProperty::Style))
                             {
@@ -1670,7 +1708,9 @@ impl Checker<'_> {
                     ("rich_text", "rich_text" | "text" | "value" | "content") => {
                         Some(TY_RICH_TEXT_ID)
                     }
-                    ("TextInput" | "text_input", "value" | "text") => Some(TY_STRING_ID),
+                    ("TextInput" | "text_input" | "TextArea" | "text_area", "value" | "text") => {
+                        Some(TY_STRING_ID)
+                    }
                     _ => None,
                 };
                 let ast_value = actual
@@ -1886,7 +1926,15 @@ impl Checker<'_> {
                 );
             }
         }
-        let input = matches!(n.as_str(), "TextInput" | "text_input");
+        let single_line_input = matches!(n.as_str(), "TextInput" | "text_input");
+        let input = single_line_input || matches!(n.as_str(), "TextArea" | "text_area");
+        let secret_sink_node = match n.as_str() {
+            "text" => Some("text"),
+            "rich_text" => Some("rich_text"),
+            "TextInput" | "text_input" => Some("text_input"),
+            "TextArea" | "text_area" => Some("text_area"),
+            _ => None,
+        };
         let text_secret = (input || matches!(n.as_str(), "text" | "rich_text"))
             && seen.iter().any(|(n, v)| {
                 matches!(n.as_str(), "text" | "rich_text" | "value" | "content")
@@ -1900,19 +1948,34 @@ impl Checker<'_> {
         };
         let (width, height) = (axis("w", parent_w), axis("h", parent_h));
         let wrapped = env.secret_host_root.filter(|(root, _)| *root == start);
+        let one_line = match seen.get("max_lines") {
+            Some(max_lines) if max_lines.ty != TY_NULL_LITERAL => scalar(max_lines) == Some(1),
+            _ => {
+                single_line_input
+                    || wrapped.is_some_and(|(_, single_line)| single_line)
+                    || seen.get("truncate").and_then(scalar) == Some(1)
+            }
+        };
         if text_secret || wrapped.is_some() {
-            let one_line = match seen.get("max_lines") {
-                Some(max_lines) if max_lines.ty != TY_NULL_LITERAL => scalar(max_lines) == Some(1),
-                _ => {
-                    input
-                        || wrapped.is_some_and(|(_, single_line)| single_line)
-                        || seen.get("truncate").and_then(scalar) == Some(1)
-                }
-            };
             let height = if one_line { Axis::Extrinsic } else { height };
             if self.require_secret_axes(site, node.syntax(), (width, height)) {
                 self.checked.secret_hosts.insert((site.owner, start));
             }
+        }
+        let directives = super::structure::node_directives(node);
+        if let Some(anchor) = directives
+            .iter()
+            .find(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::AnchorTo))
+            && !directives
+                .iter()
+                .any(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::Portal))
+        {
+            self.error(
+                site,
+                anchor.syntax(),
+                "E310",
+                "@anchor_to requires @portal on the same node",
+            );
         }
         for directive in node.directives() {
             self.directive(site, env, &directive);
@@ -1933,6 +1996,7 @@ impl Checker<'_> {
             }
             let mut env = env.clone();
             env.node_properties = Some(node_properties);
+            env.secret_sink_node = secret_sink_node;
             env.native_events = NativeEvents::default();
             env.attached_component = attached_component.map(|owner| (owner, env.parent_axes));
             env.parent_axes = if let Some((owner, parent)) = env.attached_component {
@@ -1946,6 +2010,29 @@ impl Checker<'_> {
             let mut handlers = Vec::new();
             let first = self.checked.bindings.len();
             self.body_with_handlers(site, &mut env, body.syntax(), native.map(|_| &mut handlers));
+            if !text_secret
+                && wrapped.is_none()
+                && secret_sink_node.is_some()
+                && self.checked.bindings[first..].iter().any(|binding| {
+                    binding.owner == site.owner
+                        && matches!(
+                            binding.name.as_str(),
+                            "text" | "rich_text" | "value" | "content"
+                        )
+                        && self
+                            .checked
+                            .dags
+                            .get(binding.dag as usize)
+                            .is_some_and(|dag| {
+                                self.checked.types.taint(dag.root.ty) == Taint::OuterSecret
+                            })
+                })
+            {
+                let height = if one_line { Axis::Extrinsic } else { height };
+                if self.require_secret_axes(site, node.syntax(), (width, height)) {
+                    self.checked.secret_hosts.insert((site.owner, start));
+                }
+            }
             self.body_native_inputs(&mut inputs, body.syntax(), &self.checked.bindings[first..]);
             if let Some(controller) = native {
                 let events = self.native_events(site.owner, controller, &inputs, body.syntax());
@@ -2740,7 +2827,11 @@ impl Checker<'_> {
                 self.error(
                     site,
                     a.syntax(),
-                    "E205",
+                    if matches!(d.as_str(), "portal" | "anchor_to") {
+                        "E310"
+                    } else {
+                        "E205"
+                    },
                     "directive requires a lexical NodeRef",
                 );
                 continue;

@@ -91,8 +91,10 @@ jobs:
           node --check editors/vscode/extension.js
           node --test editors/vscode/extension.test.cjs
           python3 -B kits/fret-fluent/tools/generate_cldr.py --check
+          python3 -B -m unittest discover -s benches/fret-bench -p test_run.py
           python3 tools/check_docs.py
           python3 site/build_site.py --out "${RUNNER_TEMP}/site-preflight"
+          python3 site/verify_site.py --dist "${RUNNER_TEMP}/site-preflight"
 
   # Stage 1A: Clippy, Rustdoc & stdio LSP contract (Ubuntu, read-only Tier-1 cache)
   lint-and-docs:
@@ -310,7 +312,7 @@ jobs:
           cargo test --locked --manifest-path kits/Cargo.toml -p fret-ui-assets --features registry-goldens --test registries -- --nocapture
 
       - name: Run Phantom GPU preview test
-        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-cli --features gpu --test preview phantom_renders_offscreen_around_the_unavailable_host_render_slot -- --ignored --exact
+        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-cli --features gpu --test preview phantom_renders_offscreen_around_the_unavailable_host_render_slot -- --exact
 
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -346,21 +348,25 @@ jobs:
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
             --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
           # Core crates and sibling kits are unpublished until release; resolve normalized manifests locally.
-          cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-fluent -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
+          cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-derive -p fret-dockspace -p fret-fluent -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
+            --config 'patch.crates-io.fret-compiler.path="crates/fret-compiler"' \
             --config 'patch.crates-io.fret-cpu.path="crates/fret-cpu"' \
             --config 'patch.crates-io.fret-canvas.path="crates/fret-canvas"' \
             --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
             --config 'patch.crates-io.fret-devtools.path="crates/fret-devtools"' \
+            --config 'patch.crates-io.fret-driver.path="crates/fret-driver"' \
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
             --config 'patch.crates-io.fret-inspector.path="crates/fret-inspector"' \
+            --config 'patch.crates-io.fret-loader.path="crates/fret-loader"' \
             --config 'patch.crates-io.fret-render.path="crates/fret-render"' \
             --config 'patch.crates-io.fret-syntax.path="crates/fret-syntax"' \
             --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"' \
             --config 'patch.crates-io.fret-bindgen.path="kits/fret-bindgen"' \
             --config 'patch.crates-io.fret-datetime.path="kits/fret-datetime"' \
+            --config 'patch.crates-io.fret-derive.path="kits/fret-derive"' \
             --config 'patch.crates-io.fret-fluent.path="kits/fret-fluent"' \
             --config 'patch.crates-io.fret-grid.path="kits/fret-grid"' \
             --config 'patch.crates-io.fret-table.path="kits/fret-table"' \

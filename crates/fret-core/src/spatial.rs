@@ -971,12 +971,17 @@ impl UiTree {
     /// The projected border box in surface coordinates, clipped to the camera's front half-space.
     pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
         let bounds = self.local_bounds(id)?;
-        self.world_space(id)?
-            .bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))
+        self.visual_rect(id, Rect::new(0.0, 0.0, bounds.width, bounds.height))
     }
 
     /// Projects a node-local rectangle into surface coordinates, clipped to the camera's front half-space.
     pub fn visual_rect(&self, id: NodeId, local: Rect) -> Option<Rect> {
+        if self
+            .surface_ancestors(id)
+            .any(|node| self.layers.is_placement_hidden(node))
+        {
+            return None;
+        }
         self.world_space(id)?.bounds(local)
     }
 

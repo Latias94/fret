@@ -3,7 +3,7 @@ use fret_core::{
     behaviors::{Layer, PlacementAdjustments, PlacementSize, PlacementTarget},
     input::ControlKeys,
 };
-use fret_data::patch::{MountedBlueprint, SubtreeBindings};
+use fret_data::patch::SubtreeBindings;
 
 use crate::{OverlayOpenState, PortDelta, overlay::present_managed_layer, projector::activation};
 
@@ -54,7 +54,7 @@ impl Layers {
 
     pub(in crate::runtime) fn sync_modal_exit_bindings(
         &self,
-        mount: &MountedBlueprint,
+        mount: crate::runtime::ControlMount<'_>,
         store: &mut DataStore,
     ) {
         if self.modal()
@@ -223,7 +223,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mount: &MountedBlueprint,
+        mount: crate::runtime::ControlMount<'_>,
         id: ControlId,
     ) {
         let control = &mut self.controls[id];

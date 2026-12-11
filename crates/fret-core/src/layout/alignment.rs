@@ -91,7 +91,7 @@ macro_rules! alignment {
     ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident),+ $(,)? }) => {
         $(#[$meta])*
         #[repr(u8)]
-        #[allow(non_camel_case_types)]
+        #[expect(non_camel_case_types, reason = "The public variants retain their existing names")]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
         pub enum $name { $($(#[$variant_meta])* $variant),+ }
 

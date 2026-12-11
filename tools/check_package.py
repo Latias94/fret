@@ -128,6 +128,7 @@ def check_kits(archive_dir: Path) -> None:
         "fret-bindgen",
         "fret-cli",
         "fret-datetime",
+        "fret-derive",
         "fret-dockspace",
         "fret-fluent",
         "fret-game",

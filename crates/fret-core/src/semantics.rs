@@ -14,7 +14,7 @@ use smol_str::SmolStr;
 use crate::{
     ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, PseudoState,
     SeatId, UiTree, UiValue,
-    behaviors::{Interaction, LayerKind},
+    behaviors::Interaction,
     layout::RevealAlignment,
     observe::InvalidationCause,
     state::SEMANTIC_STATES,
@@ -844,13 +844,11 @@ impl UiTree {
             return;
         }
         if let Some(previous) = links.description_anchors.remove(&description) {
-            let descriptions = links
-                .descriptions
-                .get_mut(&previous)
-                .expect("description anchor");
-            descriptions.retain(|&mut target| target != description);
-            if descriptions.is_empty() {
-                links.descriptions.remove(&previous);
+            if let Some(descriptions) = links.descriptions.get_mut(&previous) {
+                descriptions.retain(|&mut target| target != description);
+                if descriptions.is_empty() {
+                    links.descriptions.remove(&previous);
+                }
             }
             links.record(previous, A11yChange::Full);
         }
@@ -1128,8 +1126,8 @@ impl UiTree {
                 flags.insert(F::LIVE_OFF);
             }
             if self.control_semantic_feedback.get(id).is_some_and(|feedback| feedback.invalid) { flags.insert(F::INVALID); }
-            let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay_for(root, Some(id)))
-                .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
+            let modal = self.layers().surface(id).and_then(|root| self.active_modal_for(root, id))
+                .is_some_and(|layer| layer.root == id);
             flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
             if modal { flags.insert(F::MODAL); }
             flags

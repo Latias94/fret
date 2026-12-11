@@ -1013,7 +1013,21 @@ def collect_legacy_sources() -> dict[Path, str]:
         (ROOT / "tools" / "test_check_boundaries.py").resolve(),
     }
     sources: dict[Path, str] = {}
-    for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "docs", ROOT / "tools"):
+    for base_dir in (
+        ROOT / "crates",
+        ROOT / "kits",
+        ROOT / "ffi",
+        ROOT / "bridges",
+        ROOT / "docs",
+        ROOT / "tools",
+        ROOT / "registries",
+        ROOT / "examples",
+        ROOT / "site",
+        ROOT / "benches",
+        ROOT / "editors",
+        ROOT / "fuzz",
+        ROOT / ".agents",
+    ):
         if not base_dir.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(base_dir):
@@ -1071,19 +1085,22 @@ def main() -> int:
     check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
     base = ROOT / "crates" / "fret-base" / "src"
     check_base_seat_hygiene({path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}, errors)
-    taffy_sources = {
-        path: path.read_text(encoding="utf-8")
-        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
+    taffy_scan_dirs = [
+        crate_dir
+        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "benches", ROOT / "examples")
         if base_dir.is_dir()
         for crate_dir in base_dir.iterdir()
+        if crate_dir.is_dir()
+    ] + [ROOT / "fuzz", ROOT / "site" / "wasm-demos"]
+    taffy_sources = {
+        path: path.read_text(encoding="utf-8")
+        for crate_dir in taffy_scan_dirs
         if (crate_dir / "src").is_dir()
         for path in (crate_dir / "src").rglob("*.rs")
     }
     other_manifests = {
         manifest_path.relative_to(ROOT).as_posix(): read_manifest(manifest_path)
-        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
-        if base_dir.is_dir()
-        for crate_dir in base_dir.iterdir()
+        for crate_dir in taffy_scan_dirs
         for manifest_path in (crate_dir / "Cargo.toml",)
         if manifest_path.is_file() and manifest_path.relative_to(ROOT).as_posix() != "crates/fret-core/Cargo.toml"
     }

@@ -132,7 +132,8 @@ pub(crate) mod scroll;
 mod solve;
 use solve::{
     Children, LayoutCaches, LayoutFlags, LayoutNode, LayoutNodes, PostState, ResolvedStyles,
-    RevealBox, Solve, StyleLease, cap_sizes, children_of, gutters, has_enclosing_solve, taffy_id,
+    RevealBox, ScrollGeometry, Solve, StyleLease, cap_sizes, children_of, gutters,
+    has_enclosing_solve, taffy_id,
 };
 mod split;
 use split::SplitState;
@@ -677,7 +678,7 @@ impl UiTree {
             }
         }
         publish_clean_bounds(tree);
-        tree.refresh_sticky_offsets_in(None, |_, _| {});
+        tree.refresh_sticky_offsets_in(|tree, root| !tree.layers.is_positioned(root), |_, _| {});
         for root in graph.ready() {
             let geometry = tree.layer_geometry(root);
             let (_, plan, size) = measure_overlay(geometry, None, [0.0; 2], |placement| {
@@ -689,14 +690,14 @@ impl UiTree {
                     &mut measure,
                     Some(&mut changes),
                 );
-                publish_clean_bounds(tree);
                 root_size(tree, root)
             });
+            publish_clean_bounds(tree);
             tree.set_clean_placement(
                 root,
                 geometry.and_then(|geometry| geometry.place(plan, size)),
             );
-            tree.refresh_sticky_offsets_in(Some(root), |_, _| {});
+            tree.refresh_sticky_offsets_in(|_, candidate| root == candidate, |_, _| {});
         }
         tree.layout
             .nodes
@@ -1449,6 +1450,7 @@ pub(crate) struct LayoutState {
     resized_nodes: Vec<(NodeId, Rect)>,
     pending_layer_reveals: FxHashMap<NodeId, (u64, OccupantId)>,
     applying_feedback: bool,
+    deferring_sticky_offsets: bool,
     feedback_revision: u64,
     settled_revision: u64,
     placement_metrics_revision: u64,
@@ -1457,6 +1459,8 @@ pub(crate) struct LayoutState {
     root_direction: Direction,
     stack: Vec<NodeId>,
     changed: Vec<NodeId>,
+    overlay_posts: Vec<presentation::DeferredLayoutPost>,
+    overlay_scroll_geometry: FxHashMap<NodeId, ScrollGeometry>,
     solve_roots: FxHashSet<NodeId>,
     measures: LeafMeasurements,
 }
@@ -1522,6 +1526,7 @@ impl Drop for LayoutPassGuard<'_> {
         }
         // A leaf callback can unwind after the base geometry has been published.
         // Schedule a fresh solve even if that publication already drained pending work.
+        layout.resume_overlay_posts(None);
         layout.measures.clear();
         layout.surface_mut(self.scope).viewport = None;
         if self.scope.all_roots {
@@ -1638,6 +1643,12 @@ impl LayoutState {
         release_column(record, "layout.parent_placements", self.parent_placements);
         release_column(record, "layout.stack", self.stack);
         release_column(record, "layout.changed", self.changed);
+        release_column(record, "layout.overlay_posts", self.overlay_posts);
+        release_column(
+            record,
+            "layout.overlay_scroll_geometry",
+            self.overlay_scroll_geometry,
+        );
         release_column(record, "layout.solve_roots", self.solve_roots);
         release_column(record, "layout.measures", self.measures);
     }
@@ -1880,23 +1891,17 @@ impl LayoutState {
             .peekable();
         if children.peek().is_none() {
             self.children.remove(parent);
-        } else {
-            let existing = self
-                .children
-                .entry(parent)
-                .expect("live parent")
-                .or_default();
+        } else if let Some(entry) = self.children.entry(parent) {
+            let existing = entry.or_default();
             existing.clear();
             existing.extend(children);
         }
     }
 
     fn attach_child(&mut self, parent: NodeId, child: NodeId) {
-        self.children
-            .entry(parent)
-            .expect("live parent")
-            .or_default()
-            .push(child);
+        if let Some(entry) = self.children.entry(parent) {
+            entry.or_default().push(child);
+        }
     }
 
     fn detach_child(&mut self, parent: NodeId, child: NodeId) {
@@ -1967,11 +1972,10 @@ impl LayoutState {
                 self.flattened.remove(parent);
                 continue;
             }
-            let flattened = self
-                .flattened
-                .entry(parent)
-                .expect("live parent")
-                .or_default();
+            let Some(entry) = self.flattened.entry(parent) else {
+                continue;
+            };
+            let flattened = entry.or_default();
             flattened.clear();
             flattened.extend(flattened_children(&self.children, styles, parent));
         }
@@ -3104,8 +3108,14 @@ fn layout_with_text(
         view,
         scope,
         text_leaf_measure(text, tree.id(), scale, measure),
-        |id, edit| {
-            if edit {
+        |tree, id| {
+            if tree.text_edits.contains_key(id)
+                && tree
+                    .layout
+                    .nodes
+                    .get(id)
+                    .is_some_and(|entry| !entry.contents)
+            {
                 editors.push(id);
             }
         },
@@ -3245,7 +3255,7 @@ fn layout_surface(
     (metrics, direction_override): (ViewportMetrics, Option<Direction>),
     scope: &LayoutScope,
     mut measure: impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement,
-    mut on_layout: impl FnMut(NodeId, bool),
+    mut on_layout: impl FnMut(&UiTree, NodeId),
 ) {
     let metrics = metrics.normalized();
     let direction = direction_override.unwrap_or(tree.root_direction);
@@ -3285,7 +3295,7 @@ fn layout_surface(
         let (solved, bounds_changed) = layout_placements(
             tree,
             scope,
-            &FxHashSet::default(),
+            None,
             (metrics, false),
             &mut resolved,
             &mut measure,
@@ -3295,6 +3305,7 @@ fn layout_surface(
         if bounds_changed {
             tree.dirty_visuals = true;
             tree.layout.surface_mut(scope).dirty_visuals = true;
+            tree.invalidate_pointer_geometry();
             tree.publish_resizes(scope);
         }
         if solved {
@@ -3404,7 +3415,8 @@ fn layout_surface(
     layout.pending.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.measures.clear();
     layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
-    let mut bounds_changed = tree.with_layout_feedback(|tree| {
+    layout.defer_overlay_posts(&tree.layers);
+    let mut bounds_changed = tree.with_layout_geometry_feedback(|tree| {
         let changed = publish_layout(tree, &mut on_layout, true);
         tree.restore_scroll_anchors(anchors);
         tree.refresh_layout_sticky_offsets(None);
@@ -3416,7 +3428,7 @@ fn layout_surface(
     let (placement_solves, placement_bounds) = layout_placements(
         tree,
         scope,
-        &candidates,
+        Some(&candidates),
         (metrics, external),
         &mut resolved,
         &mut measure,
@@ -3449,63 +3461,76 @@ fn layout_surface(
 fn layout_placements(
     tree: &mut UiTree,
     scope: &LayoutScope,
-    candidates: &FxHashSet<NodeId>,
+    candidates: Option<&FxHashSet<NodeId>>,
     (metrics, external): (ViewportMetrics, bool),
     resolved: &mut ResolvedStyles,
     measure: &mut impl FnMut(LeafMeasureInput<'_>) -> LeafMeasurement,
-    on_layout: &mut impl FnMut(NodeId, bool),
+    on_layout: &mut impl FnMut(&UiTree, NodeId),
 ) -> (bool, bool) {
     let mut solved = false;
     let mut changed = false;
     tree.visit_layer_placements(scope, true, external, |tree, root| {
+        let scheduled = candidates.is_some_and(|roots| roots.contains(&root));
+        let queued = tree.layout.resume_overlay_posts(Some(root));
         let mut remeasured = false;
-        let mut solve = |tree: &mut UiTree, placement: PlacementMeasure| {
-            solve_layout_root(
-                tree,
-                resolved,
-                (root, Some(placement)),
-                metrics,
-                measure,
-                None,
-            );
-            solved = true;
-            remeasured = true;
-            if tree.with_layout_feedback(|tree| publish_layout(tree, on_layout, false)) {
-                changed = true;
-                tree.invalidate_affines();
-            }
-            tree.layout.measures.clear();
-            root_size(tree, root)
-        };
-        if tree.retain_detached_placement(root) {
-            if candidates.contains(&root) {
+        let fitted = if tree.retain_detached_placement(root) {
+            if scheduled {
                 tree.invalidate_layer_measurement(root);
             }
-            return Some(false);
+            None
+        } else {
+            let geometry = tree.layer_geometry(root);
+            let previous = tree.placement_measurement(root).filter(|_| !scheduled);
+            let (measurement, plan, size) =
+                measure_overlay(geometry, previous, root_size(tree, root), |placement| {
+                    solve_layout_root(
+                        tree,
+                        resolved,
+                        (root, Some(placement)),
+                        metrics,
+                        measure,
+                        None,
+                    );
+                    remeasured = true;
+                    tree.layout.measures.clear();
+                    root_size(tree, root)
+                });
+            tree.record_layer_measurement(root, measurement);
+            Some((geometry, plan, size))
+        };
+
+        // The post queue spans both solves so each node publishes its final geometry once.
+        if (queued || remeasured)
+            && tree.with_layout_geometry_feedback(|tree| publish_layout(tree, on_layout, false))
+        {
+            changed = true;
+            tree.invalidate_affines();
         }
-        let geometry = tree.layer_geometry(root);
-        let previous = tree
-            .placement_measurement(root)
-            .filter(|_| !candidates.contains(&root));
-        let (measurement, plan, size) =
-            measure_overlay(geometry, previous, root_size(tree, root), |placement| {
-                solve(tree, placement)
-            });
-        tree.record_layer_measurement(root, measurement);
-        let metrics_changed = tree.settle_layer_geometry(root, geometry, plan, size);
-        if remeasured {
+        let metrics_changed = fitted.is_some_and(|(geometry, plan, size)| {
+            tree.settle_layer_geometry(root, geometry, plan, size)
+        });
+        if candidates.is_some() || remeasured {
             tree.refresh_layout_sticky_offsets(Some(root));
+        }
+        if remeasured {
+            solved = true;
             let surface = tree.layers.surface(root).unwrap_or(root);
             tree.publish_settled_layout(tree.placement_input_is_external(surface));
         }
         Some(metrics_changed)
     });
+    if tree.layout.resume_overlay_posts(None) {
+        changed |=
+            tree.with_layout_geometry_feedback(|tree| publish_layout(tree, on_layout, false));
+    }
     (solved, changed)
 }
 
 fn root_size(tree: &UiTree, root: NodeId) -> [f32; 2] {
-    let size = tree.layout.nodes[root].measured.size;
-    [size.width, size.height]
+    tree.layout.nodes.get(root).map_or([0.0; 2], |node| {
+        let SolverSize { width, height } = node.measured.size;
+        [width, height]
+    })
 }
 
 fn reusable_overlay_plan(
@@ -3666,6 +3691,7 @@ fn solve_layout_root(
     let [width, height] = metrics.size;
     let viewport = SolverSize { width, height };
     let layout = &mut tree.layout;
+    let overlay = placement.is_some() && scratch_changes.is_none();
     let a11y_changes = scratch_changes.unwrap_or(&mut tree.a11y_changes);
     if layout.nodes.get(root).is_none() || layout.is_exiting(root) {
         return false;
@@ -3687,6 +3713,7 @@ fn solve_layout_root(
         reveal_natural_boxes,
         baseline_nodes,
         gutter_changes,
+        overlay_scroll_geometry,
         ..
     } = layout;
     let parent = std::iter::successors(nodes[root].parent, |&id| nodes[id].parent)
@@ -3725,7 +3752,7 @@ fn solve_layout_root(
     let mut leaf = |input, id, style: &Style, calc: &dyn Fn(CalcHandle, f32) -> f32| {
         leaves.layout(input, id, style, calc, measures, measure)
     };
-    let overlay = placement
+    let overlay_size = placement
         .and_then(|placement| placement.overlay_size)
         .map(|[width, height]| SolverSize { width, height });
     let (mut available, capped) = match (sizing, capped) {
@@ -3755,7 +3782,7 @@ fn solve_layout_root(
         }
         (RootSizing::Surface, None) => (viewport.map(SolverSpace::Definite), None),
     };
-    if let Some(inner) = overlay {
+    if let Some(inner) = overlay_size {
         available = inner.map(|value| SolverSpace::Definite(node::solver_length(value, true)));
     }
     if parent.is_none() && resolved.set_split_width(root, nodes[root].style, None) {
@@ -3809,10 +3836,11 @@ fn solve_layout_root(
             caches,
             changed,
             scroll_modes: &tree.styles.scroll_modes,
-            gutter_changes: (probe && overlay.is_none()).then_some(&mut *gutter_changes),
+            gutter_changes: (probe && overlay_size.is_none()).then_some(&mut *gutter_changes),
             measure: &mut leaf,
             baselines: leaves.baselines,
             a11y_changes,
+            overlay_scroll_geometry: overlay.then_some(&mut *overlay_scroll_geometry),
         };
         if let Some(input) = contained.filter(|_| parent.is_some()) {
             parent_affected |= solve.compute_contained(root, input);
@@ -3849,10 +3877,19 @@ fn intrinsic_space(caps: SolverSize<Option<f32>>) -> SolverSize<SolverSpace> {
     caps.map(|cap| cap.map_or(SolverSpace::MaxContent, SolverSpace::Definite))
 }
 
-fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool), trim: bool) -> bool {
+fn publish_layout(
+    tree: &mut UiTree,
+    on_layout: &mut impl FnMut(&UiTree, NodeId),
+    trim: bool,
+) -> bool {
     let mut changed = std::mem::take(&mut tree.layout.changed);
     let mut bounds_changed = false;
     for id in changed.drain(..) {
+        let previous_scroll = if tree.layout.overlay_scroll_geometry.is_empty() {
+            None
+        } else {
+            tree.layout.overlay_scroll_geometry.remove(&id)
+        };
         let Some(entry) = tree.layout.nodes.get_mut(id) else {
             continue;
         };
@@ -3861,9 +3898,14 @@ fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool), t
             continue;
         }
         let bounds = layout_rect(entry.measured);
-        let editor = !entry.contents && tree.text_edits.get(id).is_some();
-        bounds_changed |= tree.write_local_bounds(id, bounds);
-        on_layout(id, editor);
+        let scroll_changed =
+            previous_scroll.is_some_and(|old| old != ScrollGeometry::from(entry.measured));
+        let geometry_changed = tree.write_local_bounds(id, bounds);
+        bounds_changed |= geometry_changed;
+        if scroll_changed && !geometry_changed {
+            tree.mark_semantic_geometry(id);
+        }
+        on_layout(tree, id);
         if tree.scroll_offsets.contains_key(id) {
             tree.reclamp_scroll(id);
         }
@@ -3927,6 +3969,121 @@ mod tests {
         let ordered = tree.layout.placement_graph.order_count;
         tree.layout(pass());
         assert_eq!(tree.layout.placement_graph.order_count, ordered);
+    }
+
+    #[test]
+    fn wrapping_overlay_publishes_only_its_final_layout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::behaviors::{
+            Curve, FloatingSpec, OpenPresentation, PlacementPipeline, PlacementStep,
+            PlacementTarget, TransitionSpec,
+        };
+
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.flex_wrap = FlexWrap::Wrap;
+            }),
+        );
+        let [first, second] = [(); 2].map(|()| {
+            tree.spawn_child(
+                popup,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(60.0);
+                    style.height = Length::Px(10.0);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+        });
+        let (first, second) = (first?, second?);
+        let mut request =
+            OpenPresentation::surface(surface, Layer::new(popup, LayerKind::Persistent));
+        let mut floating = FloatingSpec::new(
+            PlacementTarget::Point([0.0; 2]),
+            AnchorPlacement::BottomStart,
+        );
+        floating.pipeline = PlacementPipeline::try_from_steps(&[PlacementStep::Size(
+            PlacementSize::FIT_AVAILABLE_CROSS,
+        )])?;
+        floating.allow_fit_remeasure = true;
+        request.floating = Some(floating);
+        tree.open_presentation(request)?;
+        let overlay_nodes = [popup, first, second];
+        for id in overlay_nodes {
+            tree.set_resize_observer(id, true)?;
+        }
+        let layout = |tree: &mut UiTree, size| {
+            let scope = LayoutScope::new(tree, None);
+            let mut callbacks = Vec::new();
+            tree.track_layout_solves(true);
+            tree.with_layout_publication(|tree| {
+                layout_surface(
+                    tree,
+                    (ViewportMetrics::new(size), None),
+                    &scope,
+                    |_| (SolverSize::ZERO, None),
+                    |tree, id| {
+                        if overlay_nodes.contains(&id) {
+                            callbacks.push((id, tree.local_bounds(id)));
+                        }
+                    },
+                );
+            });
+            assert_eq!(tree.layout_root_solve_count(popup), 2);
+            callbacks.sort_unstable_by_key(|&(id, _)| id);
+            callbacks
+        };
+        let wrapped = Rect::new(0.0, 10.0, 60.0, 10.0);
+        let fitted = Rect::new(0.0, 0.0, 80.0, 20.0);
+
+        let first_bounds = Rect::new(0.0, 0.0, 60.0, 10.0);
+        let fitted_bounds = [(popup, fitted), (first, first_bounds), (second, wrapped)];
+        assert_eq!(
+            layout(&mut tree, [80.0, 100.0]),
+            fitted_bounds.map(|(id, bounds)| (id, Some(bounds)))
+        );
+        assert_eq!(tree.local_bounds(second), Some(wrapped));
+        assert_eq!(tree.visual_bounds(popup), Some(fitted));
+        assert_eq!(tree.drain_resized_nodes(), fitted_bounds);
+
+        tree.set_layout_transition(
+            second,
+            Some(TransitionSpec {
+                duration: 0.2,
+                curve: Curve::Linear,
+            }),
+        );
+        tree.clear_dirty();
+        let callbacks = layout(&mut tree, [80.0, 120.0]);
+        assert!(callbacks.contains(&(second, Some(wrapped))));
+        assert_eq!(tree.local_bounds(second), Some(wrapped));
+        assert!(tree.flip_state(second).is_none());
+        assert!(!tree.dirty_nodes().contains(&second));
+        assert!(tree.drain_resized_nodes().is_empty());
+
+        let callbacks = layout(&mut tree, [130.0, 120.0]);
+        let unwrapped = Rect::new(60.0, 0.0, 60.0, 10.0);
+        assert_eq!(
+            callbacks
+                .iter()
+                .copied()
+                .filter(|&(id, _)| id == second)
+                .collect::<Vec<_>>(),
+            [(second, Some(unwrapped))]
+        );
+        assert_eq!(tree.local_bounds(second), Some(unwrapped));
+        assert_eq!(
+            tree.drain_resized_nodes(),
+            vec![
+                (popup, Rect::new(0.0, 0.0, 120.0, 10.0)),
+                (second, unwrapped)
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -4050,6 +4207,7 @@ mod tests {
             measure: &mut measure,
             baselines: false,
             a11y_changes: &mut tree.a11y_changes,
+            overlay_scroll_geometry: None,
         };
         let probe_input = |width, run_mode| LayoutInput {
             known_dimensions: SolverSize {
@@ -4242,7 +4400,7 @@ mod tests {
             (metrics, None),
             &scope,
             |_| (SolverSize::ZERO, None),
-            |id, _| visited.push(id),
+            |_, id| visited.push(id),
         );
         assert_eq!(
             tree.bounds(descendant),
@@ -4258,7 +4416,7 @@ mod tests {
             (metrics, None),
             &scope,
             |_| (SolverSize::ZERO, None),
-            |id, _| visited.push(id),
+            |_, id| visited.push(id),
         );
         assert_eq!(visited, [descendant]);
     }
