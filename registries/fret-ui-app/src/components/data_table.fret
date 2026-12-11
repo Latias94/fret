@@ -39,7 +39,7 @@ component TableViewport(
     row_height: Int,
     viewport_height: Int,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) wraps DataTable {
+) wraps headless::DataTable {
     scroll_view(
         key: "data_table_viewport",
         w: 100%,

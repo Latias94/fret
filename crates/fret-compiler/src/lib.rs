@@ -20,7 +20,7 @@ pub use fret_loader::blake3::{
     Blake3Hasher, DOMAIN_PKGID, blake3_64, blake3_128, blake3_128_domain, blake3_hash,
 };
 pub use manifest::{
-    CursorAssetSpec, DependencySpec, FontFamilySpec, I18nSpec, LOCKFILE_FILENAME,
+    ControlsSpec, CursorAssetSpec, DependencySpec, FontFamilySpec, I18nSpec, LOCKFILE_FILENAME,
     MANIFEST_FILENAME, ManifestUsageReport, MemoryPackageFs, ModTargetSpec, PackageFs,
     PackageManifest, PackageRole, SemVer, SemVerRange, WorkspaceManifest, discover_package_root,
     lint_manifest, lint_workspace_unused_dependencies, normalize_contained_path, parse_manifest,

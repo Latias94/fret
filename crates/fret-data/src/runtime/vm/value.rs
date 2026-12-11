@@ -712,6 +712,20 @@ impl<'a> ValueRef<'a> {
         (!self.slot.ty.has_secret_envelope()).then(|| self.read.collection_len(self.slot).ok())?
     }
 
+    pub(in crate::runtime) fn is_list_or_tuple(self) -> bool {
+        let inner = base(self.slot.ty.inner);
+        self.read.scope.is_kind(inner, NominalTypeKind::List)
+            || self.read.scope.is_kind(inner, NominalTypeKind::Tuple)
+    }
+
+    pub(in crate::runtime) fn as_enum_variant(self) -> Option<(u16, Option<Self>)> {
+        let Payload::Enum { .. } = self.public()? else {
+            return None;
+        };
+        let (variant, payload) = self.read.variant(self.slot).ok()?;
+        Some((variant, payload.map(|slot| Self::new(self.read, slot))))
+    }
+
     pub(in crate::runtime) fn field(self, ordinal: usize) -> Option<Self> {
         if self.slot.ty.has_secret_envelope() {
             return None;
