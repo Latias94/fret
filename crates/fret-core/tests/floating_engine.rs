@@ -447,6 +447,20 @@ fn viewport_center_fit_keeps_the_span_when_the_exact_center_is_between_floats() 
     assert_eq!(placed.bounds.x, 16_777_216.0);
     assert!(!placed.overflowed_viewport());
 
+    let wide = 2.0_f32.powi(56);
+    let wide_input = GeometryInput::new(
+        NodeId::default(),
+        PlacementTarget::ViewportCenter,
+        Rect::new(1.0, 0.0, wide, 10.0),
+        [wide, 4.0],
+    );
+    let wide_plan = FloatingEngine::resolve(wide_input, &pipeline(&[]));
+    let wide_placed = FloatingEngine::finish(&wide_plan, [wide, 4.0])
+        .placed()
+        .unwrap();
+    assert_eq!(wide_placed.bounds.x, 1.0);
+    assert!(!wide_placed.overflowed_viewport());
+
     let stages = pipeline(&[
         Offset {
             main: 0.0,
@@ -1247,6 +1261,22 @@ fn perspective_single_axis_shift_preserves_centered_projection_across_depth() {
     let projected = RECEDING_Y.bounds(placed.local_bounds()).unwrap();
     close(projected.x + projected.width * 0.5, 26.0);
     assert_projected_inside(RECEDING_Y, placed.local_bounds(), viewport);
+
+    // Near-affine perspective depth coefficient still finds exact representable centered lattice point.
+    let tiny_depth = Homography2d([
+        [257.0, 0.0, 0.0],
+        [263.0, 16.0, 2.0_f32.powi(-90)],
+        [0.0, -6_316_012.0, 1.0],
+    ]);
+    let tall_view = Rect::new(0.0, 80.0, 520.0, 2120.0);
+    let mut lattice_input = point_input([260.0, 80.0], tall_view, [1.0, 1.0]);
+    lattice_input.placement = A::Bottom;
+    lattice_input.local_to_collision = Some(tiny_depth);
+    let lattice_placed = place(lattice_input, &stages);
+    assert!(!lattice_placed.overflowed_viewport(), "{lattice_placed:?}");
+    let lattice_proj = tiny_depth.bounds(lattice_placed.local_bounds()).unwrap();
+    close(lattice_proj.x + lattice_proj.width * 0.5, 260.0);
+    assert_projected_inside(tiny_depth, lattice_placed.local_bounds(), tall_view);
 }
 
 #[test]

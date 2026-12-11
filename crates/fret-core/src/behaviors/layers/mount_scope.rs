@@ -231,9 +231,15 @@ impl UiTree {
         if self.layers.mounts.is_empty() || self.layers.open.is_empty() {
             return false;
         }
-        let outer_mount = |parent: Option<NodeId>| parent.and_then(|node| self.mount_scope(node));
+        let outer_mounts = |parent: Option<NodeId>| {
+            (
+                parent.and_then(|node| self.lexical_mount_scope(node, None)),
+                parent.and_then(|node| self.mount_scope(node)),
+            )
+        };
+        let (next_lexical, next_effective) = outer_mounts(parent);
         if self.layers.mounts.contains_key(&root)
-            || outer_mount(self.parent(root)) == outer_mount(parent)
+            || outer_mounts(self.parent(root)) == (next_lexical, next_effective)
         {
             return false;
         }
@@ -244,7 +250,11 @@ impl UiTree {
                     return Some(id);
                 }
                 if id == root {
-                    return outer_mount(parent);
+                    return if node == skip_layer {
+                        next_lexical
+                    } else {
+                        next_effective
+                    };
                 }
                 if id != skip_layer && self.layers.is_layer_root(id) {
                     return self.layer_mount(id);

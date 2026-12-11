@@ -744,11 +744,11 @@ fn viewport_position(
         ];
         match input.target {
             PlacementTarget::ViewportCenter => [
-                vx + vw * 0.5 + ref_dx - f64::from(size[0]) * 0.5,
-                vy + vh * 0.5 + ref_dy - f64::from(size[1]) * 0.5,
+                vx + (vw - f64::from(size[0])) * 0.5 + ref_dx,
+                vy + (vh - f64::from(size[1])) * 0.5 + ref_dy,
             ],
             PlacementTarget::ViewportTop(top) => [
-                vx + vw * 0.5 + ref_dx - f64::from(size[0]) * 0.5,
+                vx + (vw - f64::from(size[0])) * 0.5 + ref_dx,
                 vy + f64::from(top) + ref_dy,
             ],
             _ => [
@@ -1988,7 +1988,18 @@ impl ProjectiveFit {
                 CollisionLockKind::Line(line) => self
                     .on_line(line, wanted)
                     .or_else(|| self.on_lattice(wanted)),
-                CollisionLockKind::PerspectiveCenter => self.on_perspective_center(lock, wanted),
+                CollisionLockKind::PerspectiveCenter => {
+                    self.on_perspective_center(lock, wanted).or_else(|| {
+                        let rows = homography_rows(self.transform);
+                        let linear = AxisContact {
+                            align: PlacementAlign::Center,
+                            coordinate: lock.coordinate,
+                        }
+                        .plane(rows, lock.axis, self.size.map(f64::from));
+                        self.on_line(linear, wanted)
+                            .or_else(|| self.on_lattice_with_line(wanted, Some(linear)))
+                    })
+                }
             },
             None => self.on_plane(wanted).or_else(|| self.on_lattice(wanted)),
         }
@@ -2268,15 +2279,26 @@ impl ProjectiveFit {
 
     /// Search the integer lattice in each intersecting pair of f32 exponent bins.
     fn on_lattice(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
+        let line = match self.lock {
+            Some(lock) => match lock.kind {
+                CollisionLockKind::Line(line) => Some(line),
+                CollisionLockKind::PerspectiveCenter => return None,
+            },
+            None => None,
+        };
+        self.on_lattice_with_line(wanted, line)
+    }
+
+    fn on_lattice_with_line(
+        &self,
+        wanted: [f32; 2],
+        line: Option<[f64; 3]>,
+    ) -> Option<(Rect, ProjectedBox)> {
         let mut planes = [[0.0; 3]; 13];
         planes[..self.planes.len()].copy_from_slice(&self.planes);
-        if let Some(lock) = self.lock {
-            if let CollisionLockKind::Line(line) = lock.kind {
-                planes[9] = line;
-                planes[10] = line.map(|value| -value);
-            } else {
-                return None;
-            }
+        if let Some(line) = line {
+            planes[9] = line;
+            planes[10] = line.map(|value| -value);
         }
         let x_range = slice_interval(&planes, 0)?;
         for x in float_bins(x_range) {

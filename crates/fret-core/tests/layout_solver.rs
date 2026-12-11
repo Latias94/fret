@@ -2889,3 +2889,62 @@ fn mixed_polygon_and_rounded_ancestor_clips_hide_and_retire_disjoint_anchor() {
     );
     assert_eq!(tree.opening_id(auto_close), None);
 }
+
+#[test]
+fn disjoint_nested_rounded_circles_with_polygon_clip_hide_and_retire_anchor() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let circle_a = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            style.clip_children = true;
+            style.corners = fret_render::Corners::all(50.0);
+        }),
+    );
+    let circle_b = child(
+        &mut tree,
+        circle_a,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            style.offset_x = Some(Px(80.));
+            style.offset_y = Some(Px(80.));
+            style.clip_children = true;
+            style.corners = fret_render::Corners::all(50.0);
+        }),
+    );
+    let poly = child(
+        &mut tree,
+        circle_b,
+        topology(Stack, Fixed(Px(20.)), Fixed(Px(20.))).with(|style| {
+            assert!(style.apply_property(
+                "clip-path",
+                &UiValue::Str("polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)".into())
+            ));
+        }),
+    );
+    let anchor = child(&mut tree, poly, fixed(20., 20.));
+    let popup = child(&mut tree, surface, fixed(20., 12.));
+    let auto_close = child(&mut tree, surface, fixed(20., 12.));
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(popup, LayerKind::Persistent),
+        anchor,
+    );
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(auto_close, LayerKind::Popover).with(|layer| layer.hide_when_detached = true),
+        anchor,
+    );
+    tree.layout(pass(200., 200.));
+    assert!(
+        tree.layer_placement(popup)
+            .unwrap()
+            .visibility()
+            .reference_hidden
+    );
+    assert_eq!(tree.opening_id(auto_close), None);
+}

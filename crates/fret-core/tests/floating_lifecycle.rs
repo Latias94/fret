@@ -719,6 +719,43 @@ fn reparenting_an_anchor_between_tooltips_inheriting_different_mounts_retires_th
 }
 
 #[test]
+fn reparenting_a_nested_tooltip_into_its_parent_tooltips_effective_mount_closes_it() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let mount_a = child(&mut tree, root, [0.0, 0.0, 100.0, 120.0]);
+    let mount_b = child(&mut tree, root, [110.0, 0.0, 100.0, 120.0]);
+    let anchor_a = child(&mut tree, mount_a, [10.0, 10.0, 20.0, 10.0]);
+    let anchor_b = child(&mut tree, mount_b, [10.0, 10.0, 20.0, 10.0]);
+    let outer = child(&mut tree, root, [0.0, 0.0, 40.0, 20.0]);
+    let inner = child(&mut tree, outer, [0.0, 0.0, 20.0, 12.0]);
+    let lifetime = Arc::new(());
+    for mount in [mount_a, mount_b] {
+        tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 1, 0)
+            .unwrap();
+    }
+    tree.open_layer(
+        root,
+        Layer::new(inner, LayerKind::Tooltip).with(|layer| layer.anchor = Some(anchor_b)),
+    )
+    .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(outer, LayerKind::Tooltip).with(|layer| layer.anchor = Some(anchor_a)),
+    )
+    .unwrap();
+    assert_eq!(
+        tree.check_mount_interaction_limits(mount_b, 0, 0),
+        Err(TreeError::MountOverlayLimit(0))
+    );
+
+    tree.append_child(mount_a, inner).unwrap();
+    assert_eq!(tree.opening_id(inner), None);
+    assert!(!tree.layers().contains(inner));
+    assert_eq!(tree.check_mount_interaction_limits(mount_b, 0, 0), Ok(()));
+    assert!(tree.opening_id(outer).is_some());
+}
+
+#[test]
 fn installing_a_mount_that_closes_a_placement_cycle_is_atomic() {
     let mut tree = UiTree::new();
     let root = surface(&mut tree);

@@ -142,43 +142,9 @@ fn clip_overlap(subject: Rect, clip: Rect, closed: bool) -> Option<Rect> {
     (width >= 0.0 && height >= 0.0).then_some(Rect::new(left, top, width, height))
 }
 
-fn convex_region_overlaps_rounded(
-    region: &ConvexRegion<ANCHOR_CLIP_VERTICES>,
-    relative: Homography2d,
-    contour: ClipContour<'_>,
-    closed: bool,
-) -> bool {
-    let points = region.points();
-    if points.is_empty() {
-        return false;
-    }
-    let mut local = [[0.0_f64; 2]; ANCHOR_CLIP_VERTICES];
-    let mut len = 0;
-    let [c0, c1, c2] = relative.0;
-    for &[x, y] in points {
-        let px = f64::from(c0[0]) * x + f64::from(c1[0]) * y + f64::from(c2[0]);
-        let py = f64::from(c0[1]) * x + f64::from(c1[1]) * y + f64::from(c2[1]);
-        let pw = f64::from(c0[2]) * x + f64::from(c1[2]) * y + f64::from(c2[2]);
-        if !pw.is_finite() || pw.abs() <= 1e-18 {
-            return false;
-        }
-        let mapped = [px / pw, py / pw];
-        if !mapped.into_iter().all(f64::is_finite) {
-            return false;
-        }
-        local[len] = mapped;
-        len += 1;
-    }
-    let mapped = &local[..len];
-    rounded_boundary_overlaps(mapped, contour, closed)
-        && contour
-            .outer_boundary()
-            .is_none_or(|outer| rounded_boundary_overlaps(mapped, outer, closed))
-}
-
-fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, closed: bool) -> bool {
+fn rounded_corner_geometry(contour: ClipContour<'_>) -> Option<([f64; 4], [f64; 4], [f64; 4])> {
     if contour.radii == [0.0; 4] {
-        return true;
+        return None;
     }
     let decode_inset = |bits: u32| {
         let bits = bits & 0xffff;
@@ -209,13 +175,115 @@ fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, clos
                 .max(1e-20),
     )
     .min(1.0);
+    let rx = std::array::from_fn(|i| f64::from(rx_raw[i] * scale));
+    let ry = std::array::from_fn(|i| f64::from(ry_raw[i] * scale));
     let x0 = f64::from(contour.bounds.x);
     let y0 = f64::from(contour.bounds.y);
     let x1 = x0 + f64::from(contour.bounds.width);
     let y1 = y0 + f64::from(contour.bounds.height);
+    Some((rx, ry, [x0, y0, x1, y1]))
+}
+
+fn map_homography_point(relative: Homography2d, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+    let [c0, c1, c2] = relative.0;
+    let px = f64::from(c0[0]) * x + f64::from(c1[0]) * y + f64::from(c2[0]);
+    let py = f64::from(c0[1]) * x + f64::from(c1[1]) * y + f64::from(c2[1]);
+    let pw = f64::from(c0[2]) * x + f64::from(c1[2]) * y + f64::from(c2[2]);
+    if !pw.is_finite() || pw == 0.0 {
+        return None;
+    }
+    let mapped = [px / pw, py / pw];
+    mapped.into_iter().all(f64::is_finite).then_some(mapped)
+}
+
+/// Returns a separating half-plane in anchor-local coordinates if `point` lies outside
+/// one of `contour`'s rounded corner ellipses (and therefore strictly outside the contour).
+fn separating_rounded_plane(
+    point: [f64; 2],
+    relative: Homography2d,
+    contour: ClipContour<'_>,
+    closed: bool,
+) -> Option<[f64; 3]> {
+    let local = map_homography_point(relative, point)?;
+    let check_boundary = |boundary: ClipContour<'_>| -> Option<[f64; 3]> {
+        let (rx_arr, ry_arr, [x0, y0, x1, y1]) = rounded_corner_geometry(boundary)?;
+        for corner in 0..4 {
+            let (rx, ry) = (rx_arr[corner], ry_arr[corner]);
+            if rx <= 0.0 || ry <= 0.0 {
+                continue;
+            }
+            let (cx, cy, sign_x, sign_y) = match corner {
+                0 => (x0 + rx, y0 + ry, -1.0, -1.0),
+                1 => (x1 - rx, y0 + ry, 1.0, -1.0),
+                2 => (x1 - rx, y1 - ry, 1.0, 1.0),
+                _ => (x0 + rx, y1 - ry, -1.0, 1.0),
+            };
+            if (local[0] - cx) * sign_x <= 0.0 || (local[1] - cy) * sign_y <= 0.0 {
+                continue;
+            }
+            let qx = (local[0] - cx) / rx;
+            let qy = (local[1] - cy) / ry;
+            let dist_sq = qx * qx + qy * qy;
+            let outside = if closed {
+                dist_sq > 1.0 + 1e-12
+            } else {
+                dist_sq >= 1.0 - 1e-12
+            };
+            if !outside {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let nx = -(qx / dist) / rx;
+            let ny = -(qy / dist) / ry;
+            let offset = 1.0 - nx * cx - ny * cy;
+            let [c0, c1, c2] = relative.0;
+            let pw = f64::from(c0[2]) * point[0] + f64::from(c1[2]) * point[1] + f64::from(c2[2]);
+            let sign = if pw < 0.0 { -1.0 } else { 1.0 };
+            let pull = |col: [f32; 3]| {
+                sign * (nx * f64::from(col[0])
+                    + ny * f64::from(col[1])
+                    + offset * f64::from(col[2]))
+            };
+            return Some([pull(c0), pull(c1), pull(c2)]);
+        }
+        None
+    };
+    check_boundary(contour).or_else(|| contour.outer_boundary().and_then(check_boundary))
+}
+
+fn convex_region_overlaps_rounded(
+    region: &ConvexRegion<ANCHOR_CLIP_VERTICES>,
+    relative: Homography2d,
+    contour: ClipContour<'_>,
+    closed: bool,
+) -> bool {
+    let points = region.points();
+    if points.is_empty() {
+        return false;
+    }
+    let mut local = [[0.0_f64; 2]; ANCHOR_CLIP_VERTICES];
+    let mut len = 0;
+    for &point in points {
+        let Some(mapped) = map_homography_point(relative, point) else {
+            return false;
+        };
+        local[len] = mapped;
+        len += 1;
+    }
+    let mapped = &local[..len];
+    rounded_boundary_overlaps(mapped, contour, closed)
+        && contour
+            .outer_boundary()
+            .is_none_or(|outer| rounded_boundary_overlaps(mapped, outer, closed))
+}
+
+fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, closed: bool) -> bool {
+    let Some((rx_arr, ry_arr, [x0, y0, x1, y1])) = rounded_corner_geometry(contour) else {
+        return true;
+    };
     for corner in 0..4 {
-        let rx = f64::from(rx_raw[corner] * scale);
-        let ry = f64::from(ry_raw[corner] * scale);
+        let rx = rx_arr[corner];
+        let ry = ry_arr[corner];
         if rx <= 0.0 || ry <= 0.0 {
             continue;
         }
@@ -230,8 +298,6 @@ fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, clos
         if !points.iter().all(in_quadrant) {
             continue;
         }
-        // Inside one corner quadrant, the convex polygon avoids the rounded corner iff
-        // its minimum squared normalized distance to the corner center exceeds 1.
         let mut min_dist_sq = f64::INFINITY;
         for index in 0..points.len() {
             let a = points[index];
@@ -1156,7 +1222,7 @@ impl UiTree {
             closed,
             |_| false,
             |contour, world| {
-                if !shaped(contour, world) || has_polygon && !point && contour.radii == [0.0; 4] {
+                if !shaped(contour, world) {
                     return true;
                 }
                 if point {
@@ -1221,8 +1287,44 @@ impl UiTree {
             if !has_rounding {
                 return true;
             }
-            return self
-                .visit_clip_contours(
+            // Fast single-contour reject, followed by convex cutting-plane refinement so
+            // multiple rounded ancestors must share a single common visible point.
+            let mut active = region;
+            for _ in 0..16 {
+                let mut rounded_count = 0usize;
+                let all_overlap = self
+                    .visit_clip_contours(
+                        id,
+                        true,
+                        |_| false,
+                        |contour, world| {
+                            if contour.polygon().is_some() || contour.radii == [0.0; 4] {
+                                return Some(());
+                            }
+                            rounded_count += 1;
+                            let relative = world.homography().inverse()?.compose(projection);
+                            convex_region_overlaps_rounded(&active, relative, contour, closed)
+                                .then_some(())
+                        },
+                    )
+                    .is_some();
+                if !all_overlap {
+                    return false;
+                }
+                if rounded_count <= 1 {
+                    return true;
+                }
+                let pts = active.points();
+                if pts.is_empty() {
+                    return false;
+                }
+                let inv_n = 1.0 / (pts.len() as f64);
+                let centroid = [
+                    pts.iter().map(|p| p[0]).sum::<f64>() * inv_n,
+                    pts.iter().map(|p| p[1]).sum::<f64>() * inv_n,
+                ];
+                let mut separator = None;
+                let _ = self.visit_clip_contours(
                     id,
                     true,
                     |_| false,
@@ -1231,11 +1333,23 @@ impl UiTree {
                             return Some(());
                         }
                         let relative = world.homography().inverse()?.compose(projection);
-                        convex_region_overlaps_rounded(&region, relative, contour, closed)
-                            .then_some(())
+                        if let Some(plane) =
+                            separating_rounded_plane(centroid, relative, contour, closed)
+                        {
+                            separator = Some(plane);
+                            return None;
+                        }
+                        Some(())
                     },
-                )
-                .is_some();
+                );
+                let Some(plane) = separator else {
+                    return true;
+                };
+                if active.clip(plane).is_err() || !active.overlaps(closed) {
+                    return false;
+                }
+            }
+            return true;
         }
         let Some(skip) = overflow else {
             return false;
