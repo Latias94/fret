@@ -32,9 +32,9 @@ pub use behaviors::{
     CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession, FloatingSpec,
     FocusScopeBranch, InputRoutePolicy, ItemEligibility, NavContinuation, NavDelegate,
     OpenPresentation, OpeningId, PlacementStatus, PopupHopCredential, PresentationDestination,
-    PresentationSource, PresentationUpdate, RoutingVerdict, ScopeExtent, ScopeId, ScopeKind,
-    ScopePolicy, ScopeTree, SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionSink,
-    TransactionTargetStatus, WriterAuthority,
+    PresentationSeat, PresentationSource, PresentationUpdate, RoutingVerdict, ScopeExtent, ScopeId,
+    ScopeKind, ScopePolicy, ScopeTree, SeatSelectionCursor, SelectionCore, SelectionDelta,
+    TransactionSink, TransactionTargetStatus, WriterAuthority,
 };
 pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;

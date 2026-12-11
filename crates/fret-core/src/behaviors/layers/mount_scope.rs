@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 
 use crate::{NodeId, TreeError, UiTree, behaviors::scope::ScopeKind, lifecycle::LayerClose};
 
-use super::{DismissReason, Layer, LayerKind};
+use super::{DismissReason, Layer, LayerKind, authored_within};
 
 /// An admitted timer for a restricted mount. Dropping it returns the slot.
 #[derive(Debug)]
@@ -48,6 +48,7 @@ impl UiTree {
         } else {
             SmallVec::new()
         };
+        self.validate_adopted_layer_placements(root, &adopting)?;
         self.register_retained_scope(
             root,
             ScopeKind::Mount,
@@ -70,17 +71,46 @@ impl UiTree {
             if let Some(scope) = previous.and_then(|owner| self.layers.mounts.get_mut(&owner)) {
                 scope.overlays -= 1;
             }
-            self.scope_tree.assign_layer_mount(layer, root);
+            self.scope_tree.assign_layer_mount(layer, Some(root));
+            self.revoke_layer_dismissal(layer, crate::tree::next_identity());
         }
-        for (layer, _) in adopting {
+        for &(layer, _) in &adopting {
             self.refresh_layer_scope_parent(layer);
         }
         if installing && !self.layers.open.is_empty() {
             self.reconcile_mount_layer_links(root);
+            for (layer, _) in adopting {
+                if self.layers.is_positioned(layer) && !self.layer_is_retiring(layer) {
+                    self.request_layer_placement_update(layer);
+                }
+            }
             self.layers_changed(root);
             self.reconcile_active_pointer_hover();
         }
         Ok(())
+    }
+
+    fn validate_adopted_layer_placements(
+        &mut self,
+        mount: NodeId,
+        adopting: &[(NodeId, Option<NodeId>)],
+    ) -> Result<(), TreeError> {
+        for &(layer, _) in adopting {
+            self.scope_tree.assign_layer_mount(layer, Some(mount));
+        }
+        let result = adopting.iter().try_for_each(|&(layer, previous)| {
+            let dependencies = self.layers.placement_dependencies(layer, Some(mount));
+            if !self.layer_is_retiring(layer)
+                && dependencies != self.layers.placement_dependencies(layer, previous)
+            {
+                self.validate_placement_graph(layer, dependencies, &[])?;
+            }
+            Ok(())
+        });
+        for &(layer, previous) in adopting {
+            self.scope_tree.assign_layer_mount(layer, previous);
+        }
+        result
     }
 
     #[doc(hidden)]
@@ -132,28 +162,67 @@ impl UiTree {
     ) -> impl Iterator<Item = (NodeId, Option<NodeId>)> + '_ {
         self.layers.paint_order().filter_map(move |layer| {
             let previous = self.layer_mount(layer.root);
-            (previous != Some(root) && self.layer_enters_mount(layer, root))
-                .then_some((layer.root, previous))
+            (previous != Some(root)
+                && self
+                    .layer_lexical_mount(layer, |node| self.lexical_mount_scope(node, Some(root)))
+                    == Some(root))
+            .then_some((layer.root, previous))
         })
     }
 
-    fn layer_enters_mount(&self, layer: Layer, mount: NodeId) -> bool {
+    fn layer_lexical_mount(
+        &self,
+        layer: Layer,
+        lexical_owner: impl Fn(NodeId) -> Option<NodeId>,
+    ) -> Option<NodeId> {
         let mut node = layer.root;
         let mut entry = Some(layer);
         for _ in 0..=self.layers.open.len() {
-            if let Some(owner) = self.lexical_mount_scope(node, Some(mount)) {
-                return owner == mount;
+            if let Some(owner) = lexical_owner(node) {
+                return Some(owner);
             }
-            let Some(anchor) = entry
+            let anchor = entry
                 .filter(|layer| layer.kind == LayerKind::Tooltip)
-                .and_then(|layer| layer.anchor)
-            else {
-                return false;
-            };
+                .and_then(|layer| layer.anchor)?;
             node = anchor;
             entry = self.layers.layer(self.routed_root(anchor));
         }
-        false
+        None
+    }
+
+    pub(crate) fn close_layers_changing_mount(&mut self, root: NodeId, parent: Option<NodeId>) {
+        if self.layers.mounts.is_empty() || self.layers.open.is_empty() {
+            return;
+        }
+        let outer_mount =
+            |parent: Option<NodeId>| parent.and_then(|node| self.lexical_mount_scope(node, None));
+        if outer_mount(self.parent(root)) == outer_mount(parent) {
+            return;
+        }
+        let next_mount = |node| {
+            std::iter::successors(Some(node), |&node| {
+                if node == root {
+                    parent
+                } else {
+                    self.parent(node)
+                }
+            })
+            .find(|node| self.layers.mounts.contains_key(node))
+        };
+        let changed: SmallVec<[_; 4]> = self
+            .layers
+            .paint_order()
+            .filter_map(|layer| {
+                (self.layer_mount(layer.root) != self.layer_lexical_mount(layer, next_mount))
+                    .then_some(layer.root)
+            })
+            .collect();
+        if !changed.is_empty() {
+            let recoveries = self.close_layers_where(None, LayerClose::Cancel, |_, layer| {
+                changed.contains(&layer)
+            });
+            self.restore_layer_focus(recoveries, |tree, node| !authored_within(tree, node, root));
+        }
     }
 
     fn reconcile_mount_layer_links(&mut self, mount: NodeId) {
@@ -168,11 +237,13 @@ impl UiTree {
                 let opener = self.stored_layer_opener(root);
                 let parent = layer.parent_layer;
                 let panel = self.portal_parent(root);
+                let anchor = self.geometric_anchor(root);
                 let touches_mount = |node| self.mount_scope(node) == Some(mount);
                 if owner != Some(mount)
                     && !opener.is_some_and(|opener| touches_mount(opener.node))
                     && !parent.is_some_and(touches_mount)
                     && !panel.is_some_and(touches_mount)
+                    && !anchor.is_some_and(touches_mount)
                 {
                     return None;
                 }
@@ -181,6 +252,12 @@ impl UiTree {
                 let opener_node = opener.map(|opener| opener.node);
                 (panel.is_none() && !self.surface_admits_layer_mount(surface, root, owner)
                     || panel.is_some_and(|panel| !self.same_interaction_mount(root, panel))
+                    || anchor.is_some_and(|anchor| {
+                        !self.layer_anchor_admitted(surface, root, anchor, owner)
+                            || self.layers.portals.get(&root).is_some_and(|portal| {
+                                !self.is_available(anchor) || !portal.host.admits(self, anchor)
+                            })
+                    })
                     || opener.is_some_and(|opener| {
                         !opener.is_live_in(self)
                             || if exiting {
@@ -363,6 +440,9 @@ impl UiTree {
 
     /// Reports whether a layer can participate in interaction at this surface-local point.
     pub fn layer_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
+        if self.layers.is_unprojectable_non_modal(root) {
+            return false;
+        }
         if self.portal_modal_panel(root).is_some() {
             if !self
                 .portal_modal_area(root)

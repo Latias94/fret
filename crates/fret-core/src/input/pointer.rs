@@ -1259,6 +1259,7 @@ impl UiTree {
 
     accessors! {
         pub(crate) fn cancel_unavailable_input(&mut self) -> () = {
+            self.reconcile_unprojectable_focus();
             self.cancel_transfers_where(|tree, transfer| !tree.is_available(transfer.root)
                 || transfer.session.handoff().source.is_live_in(tree)
                     && !tree.can_interact_in(transfer.root, transfer.session.source(), Interaction::Pointer));
@@ -1285,6 +1286,7 @@ impl UiTree {
         };
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
+        self.prune_retired_command_opener(root);
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
         self.clear_space_press_where(|tree, _, _, target| matches(tree, target));
         self.cancel_transfers_where(|tree, transfer| {

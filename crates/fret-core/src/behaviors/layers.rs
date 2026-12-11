@@ -3,8 +3,8 @@ mod opening;
 mod portal;
 pub use mount_scope::MountTimer;
 pub use opening::{
-    FloatingSpec, OpenPresentation, OpeningId, PresentationDestination, PresentationSource,
-    PresentationUpdate,
+    FloatingSpec, OpenPresentation, OpeningId, PresentationDestination, PresentationSeat,
+    PresentationSource, PresentationUpdate,
 };
 pub use portal::{DomainHit, DomainHitRegistration, PortalClip, PortalHost, PortalModal};
 
@@ -22,7 +22,7 @@ use super::{FocusCause, Placement, PlacementSize, PlacementStatus, PlacementTarg
 use crate::{
     AttrChannel, ChangeSource, CommandContext, CommitPolicy, CueTrigger, DirtyFlags, EditMode,
     EditPhase, NodeId, OccupantId, OverlayHostScope, PseudoState, SeatId, SeatStamp, TreeError,
-    UiTree, UiValue, ValueEdit,
+    UiTree, UiValue, ValueEdit, WriteBinding,
     layout::Display,
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
@@ -163,7 +163,7 @@ records! {
         links: FxHashMap<NodeId, LayerLinks>,
         pub(super) outside_exempt: FxHashSet<NodeId>,
         dismiss_attempts: Vec<DismissAttempt>,
-        pub(super) next_command_openers: FxHashMap<NodeId, Arc<CommandContext>>,
+        pub(super) next_command_openers: FxHashMap<NodeId, (OccupantId, Arc<CommandContext>)>,
     }
 }
 
@@ -173,6 +173,13 @@ struct LayerLinks {
     active_descendant_lock: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DismissOpenBinding {
+    occupant: OccupantId,
+    mount: Option<NodeId>,
+    binding: WriteBinding,
+}
+
 #[derive(Debug)]
 pub(super) struct OpenLayer {
     pub(super) layer: Layer,
@@ -180,7 +187,7 @@ pub(super) struct OpenLayer {
     return_focus: SmallVec<[ReturnFocus; 1]>,
     menu_group: NodeId,
     dismiss_attempt: Option<DismissAttempt>,
-    dismiss_open_target: Option<OccupantId>,
+    dismiss_open_target: Option<DismissOpenBinding>,
     dismissal_revision: u64,
     exit_editing: LayerClose,
     command_seat: Option<SeatId>,
@@ -200,6 +207,7 @@ struct ReturnFocus {
     target: Option<FocusAddress>,
     opener: Option<FocusAddress>,
     prefer_opener: bool,
+    switched_idle_surface: bool,
 }
 
 impl ReturnFocus {
@@ -211,6 +219,12 @@ impl ReturnFocus {
         let address = self.opener.as_ref().filter(|_| self.prefer_opener)?;
         address.live_node(tree)
     }
+
+    fn idle_in(&self, tree: &UiTree, surface: NodeId, blocking_globally: bool) -> bool {
+        (blocking_globally || self.switched_idle_surface)
+            && tree.focused_for_seat(self.seat).is_none()
+            && tree.focus_surface(self.seat) == Some(surface)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +232,7 @@ struct LayerRecovery {
     fallback_surface: NodeId,
     focus: ReturnFocus,
     scope_return: Option<NodeId>,
+    restore_idle_surface: bool,
 }
 
 type LayerRecoveries = SmallVec<[LayerRecovery; 1]>;
@@ -576,7 +591,7 @@ impl UiTree {
             let available = self.is_available(surface);
             self.layers.paint_order_in(surface).filter(move |layer| available && !layer.is_passive_menu() && self.eligibility(layer.root).is_interaction_branch()
                 && self.open_layer_stays_in_overlay_host(surface, *layer)
-                && self.layer_presentation_is_live(layer.root))
+                && self.layer_interaction_is_live(layer.root))
         };
         pub(crate) fn top_interactive_overlay_for(&self, surface: NodeId, target: Option<NodeId>) -> Option<Layer> =
             self.interactive_layers(surface).rfind(|layer| layer.kind.paint_rank() == 0
@@ -628,15 +643,35 @@ impl UiTree {
         root: NodeId,
         opener: Arc<CommandContext>,
     ) -> bool {
-        if self.kind(root).is_none()
-            || opener.surface_origin().tree != self.id()
+        let Some(target) = self.occupant_id(root) else {
+            return false;
+        };
+        if opener.surface_origin().tree != self.id()
             || !opener.is_valid_in(self)
             || self.is_within(opener.target(), root)
         {
             return false;
         }
-        self.layers.next_command_openers.insert(root, opener);
+        self.layers
+            .next_command_openers
+            .insert(root, (target, opener));
         true
+    }
+
+    /// Discards the queued command opener for this layer root, if present.
+    pub fn clear_next_command_opener(&mut self, root: NodeId) -> bool {
+        self.layers.next_command_openers.remove(&root).is_some()
+    }
+
+    pub(crate) fn prune_retired_command_opener(&mut self, root: NodeId) {
+        if self
+            .layers
+            .next_command_openers
+            .get(&root)
+            .is_some_and(|(target, _)| !target.is_live_in(self))
+        {
+            self.clear_next_command_opener(root);
+        }
     }
 
     /// Retries autofocus after an authored popover's newly revealed bindings have settled.
@@ -822,19 +857,19 @@ impl UiTree {
             .focus_seats()
             .filter_map(|seat| {
                 let focused = self.focused_in(root, seat);
-                let idle_in_scope = blocking
-                    && self.layer_local_extent(root).is_none()
-                    && self.focused_for_seat(seat).is_none()
-                    && self.focus_surface(seat) == Some(surface)
-                    && self.layers.open[index]
-                        .return_focus
-                        .iter()
-                        .any(|focus| focus.seat == seat);
+                let idle_in_scope = self.layers.open[index].return_focus.iter().any(|focus| {
+                    focus.seat == seat
+                        && focus.idle_in(
+                            self,
+                            surface,
+                            blocking && self.layer_local_extent(root).is_none(),
+                        )
+                });
                 (focused.is_some() || idle_in_scope).then(|| {
                     let target = self
                         .scope_return_targets(focused.unwrap_or(root), root)
                         .find(|&target| !self.is_within(target, root));
-                    (seat, target)
+                    (seat, target, idle_in_scope)
                 })
             })
             .collect();
@@ -888,6 +923,7 @@ impl UiTree {
                     target: None,
                     opener: None,
                     prefer_opener: false,
+                    switched_idle_surface: false,
                 })
         };
         let displaced = |tree: &Self, focus: &ReturnFocus| {
@@ -927,10 +963,12 @@ impl UiTree {
         if layer.kind == LayerKind::Menu && menu_group != root {
             self.revalidate_layer_dismissal(menu_group);
         }
-        for (seat, scope_return) in affected {
+        for (seat, scope_return, idle_in_scope) in affected {
+            let focus = return_to(seat);
             let recovery = LayerRecovery {
                 fallback_surface: surface,
-                focus: return_to(seat),
+                restore_idle_surface: idle_in_scope && focus.switched_idle_surface,
+                focus,
                 scope_return,
             };
             if let Some(previous) = recoveries.iter_mut().find(|old| old.focus.seat == seat) {
@@ -959,6 +997,17 @@ impl UiTree {
                 ..
             } = recovery.focus;
             let fallback = recovery.fallback_surface;
+            let prior_surface = surface
+                .filter(|surface| surface.is_live_in(self) && allowed(self, surface.node))
+                .map(|surface| surface.node);
+            if recovery.restore_idle_surface
+                && self.focused_for_seat(seat).is_none()
+                && self.focus_surface(seat) == Some(fallback)
+                && let Some(surface) = prior_surface.filter(|&surface| self.is_available(surface))
+            {
+                self.note_seat_surface(surface, seat);
+                continue;
+            }
             if preferred.is_some()
                 && self.try_restore_focus_address(fallback, seat, preferred, &[], &allowed)
             {
@@ -968,9 +1017,6 @@ impl UiTree {
             {
                 continue;
             }
-            let prior_surface = surface
-                .filter(|surface| surface.is_live_in(self) && allowed(self, surface.node))
-                .map(|surface| surface.node);
             let surface = prior_surface.unwrap_or(fallback);
             let addresses: SmallVec<[_; 2]> = target.iter().chain(opener.iter()).collect();
             if self.try_restore_focus_address(surface, seat, None, &addresses, &allowed) {
@@ -994,6 +1040,51 @@ impl UiTree {
             }
         }
     }
+
+    pub(crate) fn reconcile_unprojectable_focus(&mut self) {
+        if self.layers.open.is_empty() {
+            return;
+        }
+        let focused: SmallVec<[_; 1]> = self
+            .focused_seats()
+            .filter_map(|(seat, node)| {
+                let root = self.routed_root(node);
+                self.layers
+                    .is_unprojectable_non_modal(root)
+                    .then_some((seat, node, root))
+            })
+            .collect();
+        for (seat, node, root) in focused {
+            let Some(entry) = self.layers.open_layer(root) else {
+                continue;
+            };
+            let surface = entry.surface;
+            let recovery = entry
+                .return_focus
+                .iter()
+                .find(|focus| focus.seat == seat)
+                .map(|focus| LayerRecovery {
+                    fallback_surface: surface,
+                    focus: focus.clone(),
+                    scope_return: self
+                        .scope_return_targets(node, root)
+                        .find(|&target| !self.is_within(target, root)),
+                    restore_idle_surface: false,
+                });
+            if seat == SeatId::PRIMARY {
+                let _ = self.cancel_text_editing(node);
+            }
+            if let Some(recovery) = recovery {
+                self.focus_in(surface, seat, None, FocusCause::Restored);
+                self.restore_layer_focus(smallvec::smallvec![recovery], |tree, node| {
+                    !tree.is_within(node, root)
+                });
+            } else {
+                self.restore_focus(surface, seat, node, root, |_, _| false);
+            }
+        }
+    }
+
     fn layers_changed(&mut self, root: NodeId) {
         self.invalidate_paint_order();
         self.invalidate_affines();
@@ -1058,10 +1149,11 @@ impl UiTree {
             let blocking = self.layer_is_blocking(surface, root, true);
             for focus in &entry.return_focus {
                 let focused = self.focused_for_seat(focus.seat);
-                let idle = blocking
-                    && self.layer_local_extent(root).is_none()
-                    && focused.is_none()
-                    && self.focus_surface(focus.seat) == Some(surface);
+                let idle = focus.idle_in(
+                    self,
+                    surface,
+                    blocking && self.layer_local_extent(root).is_none(),
+                );
                 if !idle && !focused.is_some_and(|id| self.is_within(id, root)) {
                     continue;
                 }
@@ -1081,6 +1173,7 @@ impl UiTree {
                     recoveries.push(LayerRecovery {
                         fallback_surface: surface,
                         focus: focus.clone(),
+                        restore_idle_surface: idle && focus.switched_idle_surface,
                         scope_return: self
                             .scope_return_targets(focused.unwrap_or(root), root)
                             .find(|&target| !inside(self, target)),
@@ -1183,7 +1276,7 @@ impl UiTree {
             let layer = entry.layer;
             if layer.kind != LayerKind::Menu
                 || Some(entry.menu_group) != group
-                || !self.layer_presentation_is_live(layer.root)
+                || !self.layer_interaction_is_live(layer.root)
             {
                 return None;
             }
@@ -1280,7 +1373,7 @@ impl UiTree {
     fn layer_can_dismiss(&self, layer: Layer) -> bool {
         let eligibility = self.eligibility(layer.root);
         !layer.is_passive_menu()
-            && self.layer_presentation_is_live(layer.root)
+            && self.layer_interaction_is_live(layer.root)
             && (eligibility.is_interaction_branch()
                 || layer.kind == LayerKind::Tooltip
                     && layer.managed_dismissal
@@ -1312,6 +1405,23 @@ impl UiTree {
         while let Some(root) = ancestor {
             self.revoke_layer_dismissal(root, revision);
             ancestor = self.scope_layer_parent(root);
+        }
+    }
+
+    fn revoke_blocked_dismissals(&mut self, surface: NodeId) {
+        let blocked: SmallVec<[_; 4]> = self
+            .layers
+            .open
+            .iter()
+            .filter_map(|entry| {
+                (entry.surface == surface
+                    && entry.dismiss_attempt.is_some()
+                    && self.layer_dismissal_blocked(surface, entry.layer.root))
+                .then_some(entry.layer.root)
+            })
+            .collect();
+        for root in blocked {
+            self.revoke_layer_dismissal(root, crate::tree::next_identity());
         }
     }
 
@@ -1366,9 +1476,9 @@ impl UiTree {
     }
 
     /// Stamps the user dismissal authority of a layer's opening.
-    /// Opening a logical descendant modal revokes earlier dismissal requests.
+    /// A modal that blocks this layer revokes its earlier dismissal requests.
     pub fn layer_dismissal_revision(&self, root: NodeId) -> Option<u64> {
-        if !self.layer_presentation_is_live(root) {
+        if !self.layer_interaction_is_live(root) {
             return None;
         }
         self.layers
@@ -1379,10 +1489,21 @@ impl UiTree {
     /// Whether a modal currently prevents a user from dismissing this layer.
     pub fn layer_dismissal_blocked(&self, surface: NodeId, root: NodeId) -> bool {
         self.layers.layer(root).is_some_and(|layer| {
-            layer.kind == LayerKind::Modal
-                && self
-                    .active_modal_for(surface, root)
-                    .is_none_or(|modal| modal.root != root)
+            let modal = self.active_modal_for(surface, root);
+            let blocked_by_modal = if layer.kind == LayerKind::Modal {
+                modal.is_none_or(|modal| modal.root != root)
+            } else {
+                modal.is_some_and(|modal| {
+                    !self.layer_contains_hit(modal, root)
+                        && self
+                            .layers
+                            .paint_order_in(surface)
+                            .rev()
+                            .find(|layer| layer.root == modal.root || layer.root == root)
+                            .is_some_and(|layer| layer.root == modal.root)
+                })
+            };
+            blocked_by_modal
                 || self.layers.open_child_layers(root) > 0
                     && self.layers.open.iter().rev().any(|entry| {
                         let child = entry.layer.root;
@@ -1507,15 +1628,20 @@ impl UiTree {
             .collect();
         for target in targets {
             let _ = self.trigger_for_seat(target.root, &EventKind::Dismiss, source, seat);
-            let binding_owner = if port_settled && target.root == layer.root {
+            let binding_owner = if port_settled
+                && target.root == layer.root
+                && target.dismiss_open_target != Some(target.root)
+            {
                 Some(target.root)
             } else if target.dismiss_open_target.is_some() {
                 self.layers
                     .open_layer(target.root)
                     .and_then(|entry| entry.dismiss_open_target)
-                    .and_then(|owner| {
-                        self.dismiss_binding_owner(owner, self.layer_mount(target.root))
+                    .filter(|&binding| {
+                        self.dismiss_open_binding(binding.occupant, self.layer_mount(target.root))
+                            == Some(binding)
                     })
+                    .map(|binding| binding.occupant.node)
             } else {
                 Some(target.root)
             };
@@ -1553,14 +1679,22 @@ impl UiTree {
         )
     }
 
-    fn dismiss_binding_owner(&self, owner: OccupantId, mount: Option<NodeId>) -> Option<NodeId> {
-        (owner.is_live_in(self)
-            && self.interaction_mount_live(owner.node)
-            && mount.is_none_or(|mount| self.mount_scope(owner.node) == Some(mount))
-            && self
-                .write_binding(owner.node, "open")
-                .is_some_and(|binding| binding.commit == CommitPolicy::Change))
-        .then_some(owner.node)
+    fn dismiss_open_binding(
+        &self,
+        occupant: OccupantId,
+        required_mount: Option<NodeId>,
+    ) -> Option<DismissOpenBinding> {
+        let mount = self.mount_scope(occupant.node);
+        let binding = self.write_binding(occupant.node, "open")?;
+        (occupant.is_live_in(self)
+            && self.interaction_mount_live(occupant.node)
+            && required_mount.is_none_or(|owner| mount == Some(owner))
+            && binding.commit == CommitPolicy::Change)
+            .then_some(DismissOpenBinding {
+                occupant,
+                mount,
+                binding,
+            })
     }
 
     pub(crate) fn retire_seat_layers(&mut self, seat: SeatId) {
@@ -1569,7 +1703,7 @@ impl UiTree {
             .retain(|attempt| attempt.seat != seat);
         self.layers
             .next_command_openers
-            .retain(|_, context| context.seat() != seat);
+            .retain(|_, (_, context)| context.seat() != seat);
         for entry in &mut self.layers.open {
             entry.return_focus.retain(|focus| focus.seat != seat);
             entry.command_openings.retain(|(owner, _)| *owner != seat);

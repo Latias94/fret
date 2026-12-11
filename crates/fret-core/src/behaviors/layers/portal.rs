@@ -145,6 +145,7 @@ pub(super) struct Presentation {
     pub(super) opener: Option<OccupantId>,
     pub(super) hit: Option<DomainHit>,
     pub(super) overlay: bool,
+    pub(super) explicit_command: bool,
 }
 
 impl Presentation {
@@ -154,6 +155,7 @@ impl Presentation {
             opener: None,
             hit: None,
             overlay,
+            explicit_command: false,
         }
     }
 
@@ -247,7 +249,8 @@ impl UiTree {
         hit: Option<&DomainHit>,
         seat: SeatId,
     ) -> Result<(), TreeError> {
-        let mut request = OpenPresentation::portal_panel(host, layer, self.seat_stamp(seat));
+        let mut request =
+            OpenPresentation::portal_panel(host, layer, self.capture_presentation_seat(seat));
         request.source = match (opener, hit) {
             (Some(_), Some(_)) => return Err(TreeError::InvalidLayer),
             (Some(opener), None) => PresentationSource::Anchor(opener),
@@ -270,12 +273,12 @@ impl UiTree {
             self.is_available(node) && host.admits(self, node) && !authored_within(self, node, root)
         };
         let opening_anchor = portal.opener.map(|opener| opener.node).or(layer.anchor);
-        let has_command_source = opener != layer.parent_layer;
+        let admit_opener = portal.explicit_command || opener != layer.parent_layer;
         let presenting = tree_layer_source(self, root);
         if !portal.is_live(self)
             || portal.opener.is_some_and(|opener| !opener.is_live_in(self))
             || opening_anchor.is_some_and(|node| !admitted(node))
-            || has_command_source && opener.is_some_and(|node| !admitted(node))
+            || admit_opener && opener.is_some_and(|node| !admitted(node))
             || !presenting.is_some_and(|node| host.admits(self, node))
             || !host.admits_owner(self, root)
             || self
@@ -360,7 +363,7 @@ impl UiTree {
     pub(super) fn portal_entry_is_live(&self, entry: &OpenLayer) -> bool {
         let root = entry.layer.root;
         self.layers.portals.get(&root).is_none_or(|portal| {
-            let anchored = entry.layer.anchor.is_some();
+            let admit_opener = entry.layer.anchor.is_some() || portal.explicit_command;
             let [_, _, anchor, _] = self.layers.entry_dependencies(entry, None);
             portal.is_live(self)
                 && entry.seat.is_some_and(|seat| self.is_seat_stamp_live(seat))
@@ -371,7 +374,7 @@ impl UiTree {
                 && self.stored_layer_opener(root).is_none_or(|opener| {
                     opener.is_live_in(self)
                         && self.is_available(opener.node)
-                        && if anchored {
+                        && if admit_opener {
                             portal.host.admits(self, opener.node)
                         } else {
                             self.anchor_presents_on(portal.host.surface.node, opener.node)

@@ -157,9 +157,7 @@ impl UiTree {
         } else {
             self.pointer_scope(root).filter(|&scope| {
                 let scope_root = self.routed_root(scope);
-                !self.layers().is_unprojectable_non_modal(scope_root)
-                    && skipped_menu
-                        .is_none_or(|menu| self.layers().menu_group(scope_root) != Some(menu))
+                skipped_menu.is_none_or(|menu| self.layers().menu_group(scope_root) != Some(menu))
             })
         };
         let hit =
@@ -186,7 +184,6 @@ impl UiTree {
             self.interactive_layers(root).rfind(|layer| {
                 self.layer_mount(layer.root).is_some()
                     && self.portal_modal_panel(layer.root).is_none()
-                    && !self.layers().is_unprojectable_non_modal(layer.root)
                     && self.layer_matches_mount(*layer, Some(target))
                     && self
                         .layer_scope_policy(layer.root)

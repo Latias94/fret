@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use fret_core::behaviors::{
-    DismissReason, FloatingSpec, Layer, LayerKind, OpenPresentation, PlacementTarget, PortalClip,
-    PortalModal, PresentationDestination, PresentationSource, PresentationUpdate,
+    DismissReason, FloatingSpec, Layer, LayerKind, OpenPresentation, OutsidePressPolicy,
+    PlacementTarget, PortalClip, PortalModal, PresentationDestination, PresentationSource,
+    PresentationUpdate,
 };
 use fret_core::input::PointerPhase;
 use fret_core::layout::AnchorPlacement;
@@ -554,6 +555,235 @@ fn mount_tightening_preserves_local_portal_panels_and_bounds_surface_portals() {
         assert!(tree.resolve_dismiss_attempt(attempt, false));
         assert_eq!(tree.layer_open_generation(child), generation);
     }
+}
+
+#[test]
+fn reparenting_a_layer_across_mount_boundaries_releases_its_reservation() {
+    for (restricted_source, exiting) in [(false, false), (true, false), (true, true)] {
+        let mut tree = UiTree::new();
+        let surface = box_at(&mut tree, None, VIEWPORT, false);
+        let left = box_at(&mut tree, Some(surface), LEFT, false);
+        let right = box_at(&mut tree, Some(surface), RIGHT, false);
+        let underlying = box_at(
+            &mut tree,
+            Some(left),
+            Rect::new(10.0, 10.0, 30.0, 20.0),
+            true,
+        );
+        let dialog = box_at(
+            &mut tree,
+            Some(left),
+            Rect::new(42.0, 40.0, 30.0, 40.0),
+            true,
+        );
+        let lifetime = Arc::new(());
+        if restricted_source {
+            tree.set_mount_interaction_limits(left, Arc::downgrade(&lifetime), 1, 0)
+                .unwrap();
+        }
+        tree.set_mount_interaction_limits(right, Arc::downgrade(&lifetime), 0, 0)
+            .unwrap();
+        let opening = tree
+            .open_presentation(OpenPresentation::surface(surface, modal(dialog)))
+            .unwrap();
+        let scope = tree.scope_tree().presentation_scope(dialog).unwrap();
+        assert_eq!(scope.mount_scope, restricted_source.then_some(left));
+        assert_eq!(
+            tree.active_modal_for(surface, underlying).unwrap().root,
+            dialog
+        );
+        if exiting {
+            tree.set_exit_transition(dialog, true);
+            assert!(tree.retire_presentation(opening));
+            assert!(tree.is_exiting_snapshot(dialog));
+        }
+
+        tree.append_child(right, dialog).unwrap();
+        assert_eq!(tree.parent(dialog), Some(right));
+        assert_eq!(tree.opening_id(dialog), None);
+        assert!(!tree.layers().contains(dialog));
+        assert!(!tree.is_exiting_snapshot(dialog));
+        assert_eq!(tree.active_modal_for(surface, underlying), None);
+        assert_eq!(tree.check_mount_interaction_limits(left, 0, 0), Ok(()));
+        assert_eq!(tree.check_mount_interaction_limits(right, 0, 0), Ok(()));
+        assert_eq!(
+            tree.open_layer(surface, modal(dialog)),
+            Err(TreeError::MountOverlayLimit(0))
+        );
+
+        tree.set_mount_interaction_limits(right, Arc::downgrade(&lifetime), 1, 0)
+            .unwrap();
+        tree.open_layer(surface, modal(dialog)).unwrap();
+        let moved = tree.scope_tree().presentation_scope(dialog).unwrap();
+        assert_eq!(
+            (moved.mount_scope, moved.scope_extent),
+            (Some(right), ScopeExtent::LocalPanel)
+        );
+        assert_eq!(tree.active_modal_for(surface, underlying), None);
+    }
+}
+
+#[test]
+fn a_late_inner_mount_retires_an_independent_cross_mount_geometric_anchor() {
+    let mut tree = UiTree::new();
+    let surface = box_at(&mut tree, None, VIEWPORT, false);
+    let outer = box_at(&mut tree, Some(surface), LEFT, false);
+    let inner = box_at(
+        &mut tree,
+        Some(outer),
+        Rect::new(0.0, 0.0, 55.0, 60.0),
+        false,
+    );
+    let anchor = box_at(
+        &mut tree,
+        Some(inner),
+        Rect::new(10.0, 10.0, 20.0, 20.0),
+        true,
+    );
+    let opener = box_at(
+        &mut tree,
+        Some(outer),
+        Rect::new(60.0, 10.0, 20.0, 20.0),
+        true,
+    );
+    let popup = box_at(
+        &mut tree,
+        Some(outer),
+        Rect::new(65.0, 45.0, 40.0, 20.0),
+        true,
+    );
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(outer, Arc::downgrade(&lifetime), 1, 0)
+        .unwrap();
+    let mut request = OpenPresentation::surface(surface, Layer::new(popup, LayerKind::Popover));
+    request.source = PresentationSource::Anchor(opener);
+    request.floating = Some(FloatingSpec::new(
+        PlacementTarget::Anchor(anchor),
+        AnchorPlacement::BottomStart,
+    ));
+    let opening = tree.open_presentation(request.clone()).unwrap();
+    assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(opener));
+    assert_eq!(tree.opening_id(popup), Some(opening));
+
+    restrict(&mut tree, inner, &lifetime);
+    assert_eq!(tree.opening_id(popup), None);
+    assert!(!tree.layers().contains(popup));
+    assert_eq!(tree.check_mount_interaction_limits(outer, 0, 0), Ok(()));
+    assert_eq!(
+        tree.open_presentation(request),
+        Err(TreeError::InvalidLayer)
+    );
+    tree.open_layer(surface, Layer::new(popup, LayerKind::Popover))
+        .unwrap();
+}
+
+#[test]
+fn explicit_portal_command_requires_the_host_owner_even_when_targeting_the_parent() {
+    for owner_changes_after_open in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = box_at(&mut tree, None, VIEWPORT, false);
+        let panel = box_at(&mut tree, Some(surface), LEFT, false);
+        let parent = box_at(&mut tree, Some(surface), RIGHT, true);
+        let popup = box_at(
+            &mut tree,
+            Some(panel),
+            Rect::new(35.0, 40.0, 40.0, 20.0),
+            true,
+        );
+        let shared = Arc::new(());
+        let independent = Arc::new(());
+        tree.set_command_scope_owner(surface, Arc::downgrade(&shared));
+        if !owner_changes_after_open {
+            tree.set_command_scope_owner(parent, Arc::downgrade(&independent));
+        }
+        let parent_opening = tree
+            .open_presentation(OpenPresentation::surface(
+                surface,
+                Layer::new(parent, LayerKind::Persistent),
+            ))
+            .unwrap();
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        let seat = tree.capture_presentation_seat(SeatId::PRIMARY);
+        let mut request =
+            OpenPresentation::portal_overlay(host, Layer::new(popup, LayerKind::Popover), seat);
+        request.parent_opening = Some(parent_opening);
+        let implicit = request.clone();
+        let opener = tree
+            .capture_command_context(surface, seat.seat(), Some(parent))
+            .unwrap();
+        assert!(opener.is_valid_in(&tree));
+        assert_eq!(opener.target(), parent);
+        request.source = PresentationSource::CommandContext(Arc::new(opener));
+
+        if owner_changes_after_open {
+            let opening = tree.open_presentation(request).unwrap();
+            assert_eq!(tree.opening_id(popup), Some(opening));
+            tree.set_command_scope_owner(parent, Arc::downgrade(&independent));
+            assert_eq!(tree.opening_id(popup), None);
+            assert!(tree.close_layer(popup));
+        } else {
+            assert_eq!(
+                tree.open_presentation(request),
+                Err(TreeError::InvalidLayer)
+            );
+            assert!(!tree.layers().contains(popup));
+        }
+        let opening = tree.open_presentation(implicit).unwrap();
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert_eq!(tree.layer_logical_opener(popup), tree.occupant_id(parent));
+    }
+}
+
+#[test]
+fn a_late_mount_revokes_backdrop_authority_from_the_wider_scope() {
+    let mut tree = UiTree::new();
+    let surface = box_at(&mut tree, None, VIEWPORT, false);
+    let mount = box_at(&mut tree, Some(surface), LEFT, false);
+    let dialog = box_at(
+        &mut tree,
+        Some(mount),
+        Rect::new(30.0, 30.0, 45.0, 45.0),
+        true,
+    );
+    let layer = modal(dialog).with(|layer| layer.outside_press = OutsidePressPolicy::Sloppy);
+    let opening = tree
+        .open_presentation(OpenPresentation::surface(surface, layer))
+        .unwrap();
+    let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, RIGHT_PRESS);
+    assert!(tree.dispatch(surface, down, Default::default()).consumed);
+    let attempt = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(
+        (attempt.root, attempt.reason),
+        (dialog, DismissReason::Backdrop)
+    );
+    assert!(tree.is_current_dismiss_attempt(attempt));
+    assert!(tree.has_pending_outside_press(dialog));
+    let revision = tree.layer_dismissal_revision(dialog);
+
+    let lifetime = Arc::new(());
+    restrict(&mut tree, mount, &lifetime);
+    assert_eq!(tree.opening_id(dialog), Some(opening));
+    assert_eq!(
+        tree.scope_tree()
+            .presentation_scope(dialog)
+            .unwrap()
+            .scope_extent,
+        ScopeExtent::LocalPanel
+    );
+    assert_ne!(tree.layer_dismissal_revision(dialog), revision);
+    assert!(!tree.is_current_dismiss_attempt(attempt));
+    assert!(!tree.has_pending_outside_press(dialog));
+    assert!(!tree.resolve_dismiss_attempt(attempt, true));
+    let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, RIGHT_PRESS);
+    let _ = tree.dispatch(surface, up, Default::default());
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert_eq!(tree.opening_id(dialog), Some(opening));
+    click(&mut tree, surface, LEFT_BACKDROP);
+    let fresh = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(fresh.root, dialog);
+    assert!(tree.resolve_dismiss_attempt(fresh, true));
 }
 
 #[test]

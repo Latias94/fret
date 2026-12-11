@@ -238,6 +238,7 @@ impl UiTree {
         } else if retires_sessions {
             self.close_layers_in(root, None);
         }
+        self.close_layers_changing_mount(root, new_parent);
         let focused: SmallVec<[_; 1]> = self
             .focused_seats()
             .filter(|&(_, id)| self.is_within(id, root))

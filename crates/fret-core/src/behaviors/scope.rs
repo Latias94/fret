@@ -470,10 +470,14 @@ impl ScopeTree {
             .is_some_and(|scope| !scope.active && scope.surface_root.is_some())
     }
 
-    pub(super) fn assign_layer_mount(&mut self, root: NodeId, mount: NodeId) {
+    pub(super) fn assign_layer_mount(&mut self, root: NodeId, mount: Option<NodeId>) {
         if let Some(mut scope) = self.presentation(root) {
-            scope.mount_scope = Some(mount);
-            scope.scope_extent = ScopeExtent::LocalPanel;
+            scope.mount_scope = mount;
+            scope.scope_extent = if mount.is_some() || scope.modal_panel.is_some() {
+                ScopeExtent::LocalPanel
+            } else {
+                ScopeExtent::SurfaceGlobal
+            };
             self.update(scope);
         }
     }
@@ -552,12 +556,15 @@ impl UiTree {
     }
 
     pub(crate) fn seat_scope_target(&self, surface: NodeId, seat: SeatId) -> Option<NodeId> {
+        let presents_for_input = |&node: &NodeId| {
+            self.anchor_presents_on(surface, node)
+                && !self
+                    .layers()
+                    .is_unprojectable_non_modal(self.routed_root(node))
+        };
         self.focused_for_seat(seat)
-            .filter(|&node| self.anchor_presents_on(surface, node))
-            .or_else(|| {
-                self.seat_default_scope(seat)
-                    .filter(|&pane| self.anchor_presents_on(surface, pane))
-            })
+            .filter(presents_for_input)
+            .or_else(|| self.seat_default_scope(seat).filter(presents_for_input))
             .or_else(|| {
                 self.interactive_layers(surface)
                     .rfind(|layer| {
@@ -1170,6 +1177,10 @@ impl UiTree {
         })
     }
 
+    pub(super) fn layer_interaction_is_live(&self, root: NodeId) -> bool {
+        !self.layers().is_unprojectable_non_modal(root) && self.layer_presentation_is_live(root)
+    }
+
     /// Returns the opening generation of a live presented layer.
     pub fn layer_open_generation(&self, root: NodeId) -> Option<u64> {
         self.layer_presentation_is_live(root)
@@ -1298,7 +1309,7 @@ impl UiTree {
 
     pub(crate) fn layer_scope_policy(&self, root: NodeId) -> Option<ScopePolicy> {
         let scope = self.scope_tree.presentation(root)?;
-        scope.active.then_some(scope.policy)
+        (scope.active && !self.layers().is_unprojectable_non_modal(root)).then_some(scope.policy)
     }
 
     pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> {
@@ -1363,6 +1374,7 @@ impl UiTree {
         let scope = self.routed_layer_scope(surface, target?)?;
         let layer = self.layers().layer(scope.node)?;
         (layer.kind.is_popover()
+            && !self.layers().is_unprojectable_non_modal(scope.node)
             && !scope.policy.shortcut
             && !closing.contains(&scope.node)
             && blocking.is_none_or(|boundary| self.scope_contains(boundary, scope.node)))
@@ -1384,6 +1396,7 @@ impl UiTree {
             .paint_order_in(surface)
             .rfind(|layer| {
                 layer.kind.paint_rank() == 0
+                    && !self.layers().is_unprojectable_non_modal(layer.root)
                     && self.layer_local_extent(layer.root) == self.layer_local_extent(root)
                     && self
                         .scope_tree
