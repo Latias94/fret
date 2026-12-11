@@ -305,8 +305,9 @@ fn run_play_in_editor(backends: wgpu::Backends) {
         )
         .unwrap();
     tree.set_focus_on_pointer(hud_capture, FocusOnPointer::KeepPrior);
-    let editor_focus = tree
-        .find_by_key(hud.root(), "label")
+    let editor_focus = hud
+        .live_nodes()
+        .find(|&node| hud.part(node) == Some("label"))
         .expect("Studio status label");
     tree.node_mut(editor_focus)
         .unwrap()
@@ -550,9 +551,18 @@ export component Main() {
     assert_eq!(tree.focused(), Some(editor_focus));
     assert!(tree.layers().contains(panel));
 
-    let damage = tree.find_by_key(mounts[0].root(), "damage").unwrap();
-    let damage = GameHudMount::attach(&mut tree, &store, mounts[0], damage).unwrap();
-    let damage_slot = tree.find_by_key(mounts[0].root(), "damage-number").unwrap();
+    let hud = &mounts[0];
+    let damage_node = hud
+        .live_nodes()
+        .find(|&node| hud.tag(node) == Some("game_damage_numbers"))
+        .expect("HUD damage numbers");
+    let damage_slot = tree
+        .children(damage_node)
+        .iter()
+        .copied()
+        .find(|&node| hud.part(node) == Some("slot"))
+        .expect("HUD damage slot");
+    let damage = GameHudMount::attach(&mut tree, &store, hud, damage_node).unwrap();
     let initial_damage = tree.paint_bounds(damage_slot).unwrap();
     let atlas_node = tree.find_by_key(mounts[3].root(), "atlas").unwrap();
     let probe = tree.find_by_key(mounts[4].root(), "probe").unwrap();

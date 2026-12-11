@@ -37,10 +37,10 @@ action right_used(RowKey)
 export component Scene() {
     col(w: 100%, h: 100%, gap: 12px, pad: 12px, align_x: .start) {
         Hotbar(
-            current: 7,
+            current: 7u64,
             allow_cooldown_queue: queue_allowed,
             slots: [
-            { id: 7, label: "Dash", cooldown: cooldown, insufficient_resource: oom, disabled: locked },
+            { id: 7u64, label: "Dash", cooldown: cooldown, insufficient_resource: oom, disabled: locked },
             { id: 8u64, label: "Guard" },
         ],
         ) {
@@ -49,7 +49,7 @@ export component Scene() {
         CrossHotbar(
             active: right_active ? CrossTrigger::Right : CrossTrigger::Left,
             allow_cooldown_queue: queue_allowed,
-            left: { west: { id: 7, label: "Ward", cooldown: cooldown, insufficient_resource: oom, disabled: locked } },
+            left: { west: { id: 7u64, label: "Ward", cooldown: cooldown, insufficient_resource: oom, disabled: locked } },
             right: { east: { id: 8u64, label: "Roll" } },
         ) {
             on activate(trigger, ability) => {
@@ -79,7 +79,7 @@ fn assert_blocked(ui: &mut FretTester, hot: NodeId, cross: NodeId, reason: &str)
     let a11y = AccessKitFrame::new(ui);
     for (button, expected_label) in [
         (hot, format!("Dash, {reason}")),
-        (cross, format!("X, Ward, {reason}")),
+        (cross, format!("X, LT, Ward, {reason}")),
     ] {
         let published = a11y.node(button);
         assert_eq!(published.label(), Some(expected_label.as_str()));
@@ -116,18 +116,21 @@ fn painted_text_count(ui: &FretTester, needle: &str) -> usize {
 fn hotbar_and_cross_hotbar_share_cooldown_resource_and_disabled_gates() {
     let mut ui = bars(Direction::Ltr);
     let hot = labelled(&ui, "Dash, Cooldown");
-    let cross = labelled(&ui, "X, Ward, Cooldown");
+    let cross = labelled(&ui, "X, LT, Ward, Cooldown");
     assert_blocked(&mut ui, hot, cross, "Cooldown");
 
     set(&mut ui, "cooldown", 0.0);
     present(&mut ui);
     assert_eq!(labelled_role(&ui, "Dash", SemanticsRole::Button), hot);
-    assert_eq!(labelled_role(&ui, "X, Ward", SemanticsRole::Button), cross);
+    assert_eq!(
+        labelled_role(&ui, "X, LT, Ward", SemanticsRole::Button),
+        cross
+    );
     AccessKitFrame::new(&ui).click(&mut ui, hot);
-    take_trigger(&mut ui, "used", P1, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "used", P1, Some(7_u64.into()));
     focus(&mut ui, P2, cross);
     confirm(&mut ui, P2);
-    take_trigger(&mut ui, "left_used", P2, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "left_used", P2, Some(7_u64.into()));
 
     set(&mut ui, "oom", true);
     present(&mut ui);
@@ -136,9 +139,9 @@ fn hotbar_and_cross_hotbar_share_cooldown_resource_and_disabled_gates() {
     set(&mut ui, "oom", false);
     present(&mut ui);
     click(&mut ui, hot);
-    take_trigger(&mut ui, "used", P1, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "used", P1, Some(7_u64.into()));
     AccessKitFrame::new(&ui).click(&mut ui, cross);
-    take_trigger(&mut ui, "left_used", P1, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "left_used", P1, Some(7_u64.into()));
 
     set(&mut ui, "locked", true);
     set(&mut ui, "oom", true);
@@ -153,20 +156,20 @@ fn cross_hotbar_bank_switch_updates_current_while_rtl_preserves_physical_banks()
     let mut ui = bars(Direction::Rtl);
     let left = labelled_role(&ui, "LT", SemanticsRole::Group);
     let right = labelled_role(&ui, "RT", SemanticsRole::Group);
-    let roll = labelled(&ui, "B, Roll");
+    let roll = labelled(&ui, "B, RT, Roll");
     assert!(ui.tree.root_direction().is_rtl());
     assert!(center(&ui, left)[0] < center(&ui, right)[0]);
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(left).aria_current(), Some(AriaCurrent::True));
     assert_eq!(a11y.node(right).aria_current(), Some(AriaCurrent::False));
-    let inactive = ui.tree.style(right).unwrap().background;
+    let inactive = ui.tree.style(right).unwrap().border_color;
     set(&mut ui, "right_active", true);
     present(&mut ui);
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(left).aria_current(), Some(AriaCurrent::False));
     assert_eq!(a11y.node(right).aria_current(), Some(AriaCurrent::True));
     assert_eq!(center(&ui, left)[1], center(&ui, right)[1]);
-    assert_ne!(ui.tree.style(right).unwrap().background, inactive);
+    assert_ne!(ui.tree.style(right).unwrap().border_color, inactive);
     silent(&mut ui);
     a11y.click(&mut ui, roll);
     take_trigger(&mut ui, "right_used", P1, Some(8_u64.into()));
@@ -178,16 +181,16 @@ fn cooldown_queue_opt_in_keeps_feedback_and_respects_resource_priority() {
     set(&mut ui, "queue_allowed", true);
     present(&mut ui);
     let hot = labelled(&ui, "Dash, Cooldown, queue available");
-    let cross = labelled(&ui, "X, Ward, Cooldown, queue available");
+    let cross = labelled(&ui, "X, LT, Ward, Cooldown, queue available");
     let a11y = AccessKitFrame::new(&ui);
     for available in [hot, cross] {
         assert!(!a11y.node(available).is_disabled());
         assert!(a11y.node(available).supports_action(Action::Click));
     }
     click(&mut ui, hot);
-    take_trigger(&mut ui, "used", P1, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "used", P1, Some(7_u64.into()));
     a11y.click(&mut ui, cross);
-    take_trigger(&mut ui, "left_used", P1, Some(UiValue::I64(7)));
+    take_trigger(&mut ui, "left_used", P1, Some(7_u64.into()));
     set(&mut ui, "oom", true);
     present(&mut ui);
     assert_blocked(&mut ui, hot, cross, "Insufficient resource");
@@ -408,39 +411,39 @@ export component Scene() {
 }
 "#;
 
+fn cross_hotbar_ability(id: u64, label: &str, cooldown: f64) -> UiValue {
+    super::record([
+        ("id", id.into()),
+        ("label", label.into()),
+        ("cooldown", cooldown.into()),
+        ("disabled", false.into()),
+        ("insufficient_resource", false.into()),
+    ])
+}
+
 #[test]
 fn cross_hotbar_release_belongs_to_the_ability_that_received_the_press() {
     for direction in [Direction::Ltr, Direction::Rtl] {
-        for (replacement, label, retained) in [
+        for (replacement, label, retained, activation) in [
             (
-                super::record([("id", "7".into()), ("label", "Bolt".into())]),
-                "X, Bolt",
+                cross_hotbar_ability(8, "Bolt", 0.0),
+                "X, LT, Bolt",
                 false,
+                Some(8_u64.into()),
             ),
-            (UiValue::Null, "X, Empty", false),
+            (UiValue::Null, "X, LT, Empty, Disabled", false, None),
             (
-                super::record([
-                    ("id", 7_i64.into()),
-                    ("label", "Ward".into()),
-                    ("cooldown", 0.5.into()),
-                ]),
-                "X, Ward, Cooldown, queue available",
+                cross_hotbar_ability(7, "Ward", 0.5),
+                "X, LT, Ward, Cooldown, queue available",
                 true,
+                Some(7_u64.into()),
             ),
         ] {
-            let mut data = store([(
-                "ability",
-                super::record([("id", 7_i64.into()), ("label", "Ward".into())]),
-            )]);
+            let mut data = store([("ability", cross_hotbar_ability(7, "Ward", 0.0))]);
             data.set_system_locale(Some("en-US"), direction);
             let mut ui = mount(REPLACE_SLOT, data, SIZE, Default::default());
-            let pressed = labelled(&ui, "X, Ward");
-            let physical_slot = |ui: &FretTester, button| {
-                std::iter::successors(Some(button), |&node| ui.tree.parent(node))
-                    .find(|&node| ui.tree.key(node) == Some("cross-slot"))
-                    .unwrap()
-            };
-            let slot = physical_slot(&ui, pressed);
+            let pressed = labelled(&ui, "X, LT, Ward");
+            let slot = ui.tree.parent(pressed).unwrap();
             let point = center(&ui, pressed);
             ui.dispatch(super::DOWN.at(PointerId::Mouse, point));
             silent(&mut ui);
@@ -455,7 +458,7 @@ fn cross_hotbar_release_belongs_to_the_ability_that_received_the_press() {
                     ui.tree
                         .semantic_node(candidate)
                         .is_some_and(|semantic| semantic.label.as_deref() == Some(label))
-                        && physical_slot(&ui, candidate) == slot
+                        && ui.tree.parent(candidate) == Some(slot)
                 })
                 .unwrap_or_else(|| panic!("missing {label} in the original slot"));
             assert_eq!(pressed == current, retained, "{label}");
@@ -465,12 +468,12 @@ fn cross_hotbar_release_belongs_to_the_ability_that_received_the_press() {
             ui.dispatch(super::UP.at(PointerId::Mouse, point));
             present(&mut ui);
             if retained {
-                take_trigger(&mut ui, "used", P1, Some(7_i64.into()));
+                take_trigger(&mut ui, "used", P1, activation);
             } else {
                 silent(&mut ui);
                 click(&mut ui, current);
-                if label == "X, Bolt" {
-                    take_trigger(&mut ui, "used", P1, Some("7".into()));
+                if activation.is_some() {
+                    take_trigger(&mut ui, "used", P1, activation);
                 } else {
                     silent(&mut ui);
                 }

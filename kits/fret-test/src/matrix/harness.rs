@@ -7,7 +7,7 @@ use fret_a11y::{
     ActionResult,
     accesskit::{Action, ActionData, ActionRequest, TreeId},
 };
-use fret_base::{CONTROL_TAGS, PartId};
+use fret_base::{CONTROL_TAGS, PartId, RowKey};
 use fret_core::{
     ChangeSource, InputEvent, InputResponse, NodeId, SeatId, WakeDemand, layout::ViewportMetrics,
     semantics::SemanticsActions,
@@ -339,10 +339,25 @@ impl<'a> MatrixSession<'a> {
                 let Some(control) = self.control_state(owner_key)? else {
                     return Ok(None);
                 };
+                let key = RowKey::from_focus_key(item_key)
+                    .ok_or_else(|| StepError::contract(format!("invalid item key {item_key:?}")))?;
+                let value = key.to_value();
+                let mount = self.ui.mounted();
                 return Ok(control.parts().iter().find_map(|binding| {
                     let node = binding.node;
-                    (binding.owner.part == PartId(part) && control.part_key(node) == Some(item_key))
-                        .then_some(node)
+                    if binding.owner.part != PartId(part) {
+                        return None;
+                    }
+                    let matches_key = if let Some(text) = key.as_str() {
+                        control.part_key(node) == Some(text)
+                    } else {
+                        mount.and_then(|mount| {
+                            mount.active_prop(&self.ui.store, node, "item_key").or_else(|| {
+                                mount.active_prop(&self.ui.store, node, "key")
+                            })
+                        }).as_ref() == Some(&value)
+                    };
+                    matches_key.then_some(node)
                 }));
             }
             Locator::NthPart {

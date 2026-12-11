@@ -10,19 +10,17 @@ use super::{AccessFrame, click, keyed, labelled_role, mount, press, replace_text
 
 const WORKBENCH: &str = r#"
 import "@fret_ui/studio/components/workbench_color_picker.fret"
+import { ColorPickerView } from "@fret_ui/studio/components/color_picker_popover.fret"
 extern readonly locked: Bool
+extern popup_open: Bool
+extern picker_view: ColorPickerView
+extern hex_value: String
+action color_show(RowKey?) = "color.show"
 "#;
 
-fn local(ui: &mut FretTester, node: NodeId, name: &str, value: impl Into<UiValue>) {
-    let mount = ui.mounted().unwrap();
-    let instance = mount.instance(node).unwrap();
-    let path = mount
-        .local_path(instance, name)
-        .unwrap_or_else(|| panic!("picker host field {name}"));
-    assert!(
-        ui.store.commit_local_value(path, value.into()).is_some(),
-        "publish {name}"
-    );
+fn publish(ui: &mut FretTester, name: &str, value: impl Into<UiValue>) {
+    let path = ui.store.find_path(name).unwrap();
+    assert!(ui.store.set(path, value.into()), "publish {name}");
 }
 
 fn part(ui: &FretTester, parent: NodeId, name: &str) -> NodeId {
@@ -45,7 +43,10 @@ fn picker_view(invalid: Option<&str>, preview: bool) -> UiValue {
                 "linear".into(),
                 Color::from_linear(4.0, 0.5, 0.25, 1.0).into(),
             ),
-            ("base_rgba".into(), UiValue::Vec4([1.0, 0.125, 0.0625, 1.0])),
+            (
+                "plane_color".into(),
+                Color::from_linear(1.0, 0.125, 0.0625, 1.0).into(),
+            ),
             ("hue".into(), 4.0.into()),
             ("saturation".into(), 0.9375.into()),
             ("tone".into(), 1.0.into()),
@@ -74,16 +75,31 @@ fn picker_view(invalid: Option<&str>, preview: bool) -> UiValue {
 #[test]
 fn workbench_color_default_and_custom_triggers_respect_read_only() {
     for body in [
-        r##"WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: "ink")"##,
         r##"
-WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: "ink") {
+WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1,
+    open <=> popup_open, hex <=> hex_value) {
+    on open(row) => emit color_show(row)
+}
+"##,
+        r##"
+WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row: 1,
+    open <=> popup_open, hex <=> hex_value) {
+    on open(row) => emit color_show(row)
     fill trigger {
-        button(a11y_label: "Material tint", w: 150px, h: 32px)
+        text("Material tint", w: 150px, h: 32px, selectable: false)
     }
 }
 "##,
     ] {
-        let mut ui = mount(WORKBENCH, body, &[("locked", true.into())]);
+        let mut ui = mount(
+            WORKBENCH,
+            body,
+            &[
+                ("locked", true.into()),
+                ("popup_open", false.into()),
+                ("hex_value", "".into()),
+            ],
+        );
         let trigger = labelled_role(&ui, "Material tint", Some(SemanticsRole::Button));
         assert!(AccessFrame::read(&ui).node(trigger).is_disabled());
         click(&mut ui, trigger);
@@ -100,11 +116,11 @@ WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row
         let actions = ui.take_output().actions;
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { action, payload, seat: SeatId::PRIMARY, .. }]
-            if ui.store.action_interner().resolve(*action).is_some_and(|name| name.contains("color_show"))
-                && payload.as_ref().and_then(UiValue::as_str) == Some("ink")),
+            if ui.store.action_interner().resolve(*action) == Some("color.show")
+                && payload.as_ref() == Some(&UiValue::U64(1))),
             "{actions:?}"
         );
-        local(&mut ui, panel, "popup_open", true);
+        publish(&mut ui, "popup_open", true);
         tick(&mut ui);
         let native = AccessFrame::read(&ui);
         assert!(ui.tree.layers().contains(panel));
@@ -117,38 +133,37 @@ WorkbenchColorPicker(color: #26a, label: "Material tint", read_only: locked, row
 fn hdr_hex_error_is_related_to_the_focused_editor_and_escape_rolls_back_the_draft() {
     let mut ui = mount(
         WORKBENCH,
-        r##"WorkbenchColorPicker(color: #f84, label: "Emission", read_only: locked)"##,
-        &[("locked", false.into())],
+        r##"WorkbenchColorPicker(color: #f84, label: "Emission", read_only: locked,
+            open <=> popup_open, picker_view <=> picker_view, hex <=> hex_value)"##,
+        &[
+            ("locked", false.into()),
+            ("popup_open", true.into()),
+            ("picker_view", picker_view(None, true)),
+            ("hex_value", "#FF8844".into()),
+        ],
     );
     let panel = keyed(&ui, "color-picker-panel");
-    local(&mut ui, panel, "popup_open", true);
-    local(&mut ui, panel, "picker_view", picker_view(None, true));
-    local(&mut ui, panel, "hex", "#FF8844");
-    tick(&mut ui);
     let hex = part(&ui, panel, "hex");
     assert_eq!(AccessFrame::read(&ui).node(hex).value(), Some("#FF8844"));
-    assert!(ui.tree.is_painted(keyed(&ui, "color-picker-ev")));
+    assert!(ui.tree.is_painted(part(&ui, panel, "exposure_track")));
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, hex));
     replace_text(&mut ui, hex, "#MISMATCH");
     // The mounted color skin consumes the host's validation projection.
-    local(
-        &mut ui,
-        panel,
-        "picker_view",
-        picker_view(Some("hex"), true),
-    );
+    publish(&mut ui, "picker_view", picker_view(Some("hex"), true));
     tick(&mut ui);
-    let error = keyed(&ui, "color-picker-error");
+    let error = ui.tree.node_ids().find(|&node| {
+        ui.tree.text_content(node).is_some_and(|text| text.as_str() == "Enter #RRGGBB or #RRGGBBAA.")
+    }).unwrap();
     let native = AccessFrame::read(&ui);
     assert_eq!(native.update.focus, native.id(hex));
     assert_eq!(native.node(hex).invalid(), Some(Invalid::True));
     assert_eq!(native.node(hex).error_message(), Some(native.id(error)));
-    assert_eq!(native.node(error).value(), Some("Enter an sRGB hex color."));
+    assert_eq!(native.node(error).value(), Some("Enter #RRGGBB or #RRGGBBAA."));
     assert_eq!(ui.tree.text_edit(hex).unwrap().draft(), "#MISMATCH");
 
     press(&mut ui, KeyCode::Escape);
-    local(&mut ui, panel, "picker_view", picker_view(None, true));
+    publish(&mut ui, "picker_view", picker_view(None, true));
     tick(&mut ui);
     let native = AccessFrame::read(&ui);
     assert_eq!(native.node(hex).value(), Some("#FF8844"));
@@ -163,25 +178,28 @@ fn sdr_picker_exposes_hex_only_after_the_host_unlocks_its_color_session() {
         r#"
 import "@fret_ui/studio/components/color_picker_popover.fret"
 state opened: Bool = false
+extern readonly locked: Bool
+extern hex_value: String
 "#,
-        r#"ColorPickerPopover(open <=> opened, label: "Diffuse")"#,
-        &[],
+        r#"ColorPickerPopover(open <=> opened, hex <=> hex_value, read_only: locked, label: "Diffuse")"#,
+        &[("locked", false.into()), ("hex_value", "".into())],
     );
     let panel = keyed(&ui, "color-picker-panel");
-    let holder = keyed(&ui, "color-picker-controls");
-    let trigger = keyed(&ui, "color_picker_trigger");
+    let trigger = labelled_role(&ui, "Diffuse", Some(SemanticsRole::Button));
     AccessFrame::read(&ui).perform(&mut ui, trigger, Action::Click);
     ui.pump_until_settled().unwrap();
     assert!(ui.tree.layers().contains(panel));
-    let hex = part(&ui, holder, "hex");
-    assert!(AccessFrame::read(&ui).node(hex).is_disabled());
-    local(&mut ui, holder, "read_only", false);
-    local(&mut ui, holder, "hex", "#336699");
+    let hex = part(&ui, panel, "hex");
+    publish(&mut ui, "locked", true);
+    tick(&mut ui);
+    assert!(AccessFrame::read(&ui).node(hex).is_read_only());
+    publish(&mut ui, "locked", false);
+    publish(&mut ui, "hex_value", "#336699");
     tick(&mut ui);
     let native = AccessFrame::read(&ui);
     assert!(!native.node(hex).is_disabled());
     assert_eq!(native.node(hex).value(), Some("#336699"));
-    assert!(ui.tree.find_by_key(ui.root(), "color-picker-ev").is_none());
+    assert!(crate::package_fixtures::parts(&ui, "exposure_track").next().is_none());
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, hex));
     replace_text(&mut ui, hex, "#12345Z");

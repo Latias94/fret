@@ -1,10 +1,13 @@
 #![cfg(feature = "surface-audit")]
 
 use fret_core::{
-    NodeId, UiTree, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache,
+    NodeId, UiTree,
+    layout::{Overflow, ViewportMetrics},
+    paint::PaintCache,
+    text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint},
@@ -79,9 +82,10 @@ impl Fixture {
             .unwrap()
     }
 
-    fn frame(&mut self, size: [f32; 2]) {
+    fn frame(&mut self, size: [f32; 2], auto_overflow: bool) {
         let input =
             SurfaceFrameInput::new(self.mount.root(), ViewportMetrics::new(size), SCALE, 0.0);
+        let viewport = self.viewport();
         SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -89,7 +93,15 @@ impl Fixture {
             paint_cache: &mut self.paint,
             draw_list: &mut self.list,
         }
-        .step(input, [&mut self.mount], |_| {})
+        .step(input, [&mut self.mount], |tree| {
+            if auto_overflow {
+                // The host supplies the automatic gutter policy after authored styles publish.
+                tree.node_mut(viewport)
+                    .unwrap()
+                    .edit_style(|style| style.overflow_y = Overflow::Auto)
+                    .unwrap();
+            }
+        })
         .unwrap();
     }
 }
@@ -97,14 +109,6 @@ impl Fixture {
 fn replay(omit_gutter: bool) {
     let mut live = Fixture::new(SOURCE);
     let scroller = live.viewport();
-    if !omit_gutter {
-        assert!(
-            live.tree
-                .node_mut(scroller)
-                .unwrap()
-                .apply_property("overflow-y", &UiValue::from("auto"))
-        );
-    }
     let mut reference = Fixture::new(&SOURCE.replace("w: 100vw", "w: reference_width"));
     let mut gutter = false;
 
@@ -126,8 +130,8 @@ fn replay(omit_gutter: bool) {
         let _ = reference
             .store
             .set(path, fret_core::layout::Length::Px(inner_width).into());
-        reference.frame(size);
-        live.frame(size);
+        reference.frame(size, false);
+        live.frame(size, !omit_gutter);
 
         let viewport = |fixture: &Fixture| fixture.tree.content_bounds(fixture.viewport()).unwrap();
         assert_eq!(viewport(&reference).width, inner_width);

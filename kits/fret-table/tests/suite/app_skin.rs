@@ -342,6 +342,10 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
     let bounds = ui.tree.bounds(name_divider).unwrap();
     let grip = [bounds.x + bounds.width * 0.5, y];
     assert_eq!(ui.tree.hit_test(surface, grip), Some(name_divider));
+    assert_eq!(
+        ui.tree.style(name_divider).unwrap().cursor,
+        Some(CursorIcon::ColResize)
+    );
     assert!(!dispatch(
         &mut ui,
         table,

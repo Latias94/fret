@@ -37,7 +37,7 @@ export component Main() {
     );
     present(&mut ui);
     let mut binding = bind_date(&mut ui, "calendar");
-    let next = date_part(&binding, "next-month");
+    let next = date_part(&binding, "next_month");
     let mut project = |ui: &mut FretTester, calendar: &CalendarState| {
         ui.pump_with_mount_deltas(Duration::ZERO, |tree, _, mount, delta| {
             binding.sync(tree, mount, delta);

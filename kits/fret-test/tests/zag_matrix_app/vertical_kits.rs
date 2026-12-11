@@ -213,7 +213,7 @@ export component Main() {
         assert_eq!(live.node(trigger).data().is_expanded(), Some(true));
         assert_eq!(live.node(dialog).role(), Role::Dialog);
         let [previous, next] =
-            ["previous-month", "next-month"].map(|name| date_part(&calendar, name));
+            ["previous_month", "next_month"].map(|name| date_part(&calendar, name));
         assert!(live.node(next).data().is_disabled());
         assert_eq!(click(&mut ui, next), None);
 

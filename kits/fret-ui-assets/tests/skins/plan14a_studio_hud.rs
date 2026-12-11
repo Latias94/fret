@@ -1330,7 +1330,11 @@ fn radial_pointer_uses_deadzone_and_angle_even_over_labels() {
     radial_click(&mut ui, wheel, [37.0, 38.0]);
     assert_eq!(
         triggers(&mut ui),
-        [("choose_radial".into(), Some("south".into()), SeatId::PRIMARY)]
+        [(
+            "choose_radial".into(),
+            Some("south".into()),
+            SeatId::PRIMARY
+        )]
     );
     let mut ui = mount(
         &imports,
@@ -1344,7 +1348,11 @@ fn radial_pointer_uses_deadzone_and_angle_even_over_labels() {
     radial_confirm(&mut ui, wheel, SeatId::PRIMARY, [0.37, 0.38]);
     assert_eq!(
         triggers(&mut ui),
-        [("choose_radial".into(), Some("south".into()), SeatId::PRIMARY)]
+        [(
+            "choose_radial".into(),
+            Some("south".into()),
+            SeatId::PRIMARY
+        )]
     );
 }
 
@@ -1769,10 +1777,7 @@ fn carousel_clamps_async_shrinks_without_rewriting_the_page() {
     let mut ui = mount(
         APP_IMPORTS,
         r#"Carousel(slides: slides, page <=> carousel_page)"#,
-        store([
-            ("slides", radial_options()),
-            ("carousel_page", 1.into()),
-        ]),
+        store([("slides", radial_options()), ("carousel_page", 1.into())]),
         (360.0, 220.0),
     );
     let page = ui.store.path("carousel_page");

@@ -44,7 +44,7 @@ action submit_form() = "pin.submit"
 action completed(String) = "pin.complete"
 
 export component Main() {
-    col(w: 100%, h: 100%, pad: 12px, direction: rtl ? "rtl" : "ltr") {
+    col(w: 100%, h: 100%, pad: 12px, direction: rtl ? .rtl : .ltr) {
         Form(show_submit: true, label: "Verify") {
             on submit => emit submit_form()
             Field(label: "", required: required_code) {
@@ -91,7 +91,9 @@ import { Input } from "@fret_ui/app/components/field.fret"
 state value: String = "Selected text"
 
 export component Main() {
-    Input(value <=> value)
+    frame(w: 100%, h: 100%) @theme(apply: high_contrast) {
+        Input(value <=> value)
+    }
 }
 "#,
         &[],

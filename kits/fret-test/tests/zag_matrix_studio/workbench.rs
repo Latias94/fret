@@ -350,12 +350,15 @@ LogConsole(rows: rows, empty_label: "No matching log entries") {
     let query_logs = |ui: &mut FretTester, query| {
         replace_text(ui, search, query);
         let output = ui.take_output();
-        assert!(matches!(
-            output.actions.as_slice(),
-            [UiAction::Trigger { action, payload: Some(payload), .. }]
-                if ui.store.action_interner().resolve(*action) == Some("studio.search-logs")
-                    && payload.as_str() == Some(query)
-        ));
+        assert!(
+            matches!(
+                output.actions.as_slice(),
+                [UiAction::Trigger { action, payload: Some(payload), .. }]
+                    if ui.store.action_interner().resolve(*action) == Some("studio.search-logs")
+                        && payload.as_str() == Some(query)
+            ),
+            "{output:?}"
+        );
         let rows = ui.store.path("rows");
         assert!(ui.store.set(rows, log_rows(query)));
         tick(ui);
@@ -384,8 +387,8 @@ fn log_rows(query: &str) -> UiValue {
     let query = query.trim().to_ascii_lowercase();
     UiValue::List(
         [
-            (1_u64, "Mesh imported", "Info"),
-            (2_u64, "Font fallback", "Warning"),
+            (1_u64, "Mesh imported", 0_u64), // LogSeverity::Info
+            (2_u64, "Font fallback", 1_u64), // LogSeverity::Warning
         ]
         .into_iter()
         .filter(|(_, message, _)| message.to_ascii_lowercase().contains(&query))
@@ -393,8 +396,12 @@ fn log_rows(query: &str) -> UiValue {
             UiValue::Object(Arc::new(
                 [
                     ("id".into(), id.into()),
+                    ("time".into(), "".into()),
                     ("message".into(), message.into()),
                     ("level".into(), level.into()),
+                    ("level_label".into(), UiValue::Null),
+                    ("repeats".into(), 1_i64.into()),
+                    ("detail".into(), "".into()),
                 ]
                 .into(),
             ))

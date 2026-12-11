@@ -483,7 +483,7 @@ import { light } from "@fret_ui/app/themes/light.fret"
 
 import "@fret_ui/app/components/select.fret" as app
 
-extern picked: String?
+extern picked: RowKey?
 
 extern locked: Bool
 

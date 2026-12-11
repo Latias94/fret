@@ -119,9 +119,9 @@ export component Main() {
                                     button(key: "picker", a11y_label: "Choose region", w: 132px, h: 28px) as part trigger
                                     col(key: "popup", w: 132px, h: 144px) as part content {
                                         QUERY()
-                                        text("Tokyo", key: "tokyo", item_key: "tokyo", h: 28px) as part option
-                                        text("Seoul", item_key: "seoul", h: 28px) as part option
-                                        text("Beijing", item_key: "beijing", h: 28px) as part option
+                                        text("Tokyo", key: "tokyo", item_key: "tokyo", h: 28px, hit: .opaque) as part option
+                                        text("Seoul", item_key: "seoul", h: 28px, hit: .opaque) as part option
+                                        text("Beijing", item_key: "beijing", h: 28px, hit: .opaque) as part option
                                     }
                                 }
                                 frame(h: 260px)
@@ -276,8 +276,8 @@ export component Main() {
         button(key: "page", a11y_label: "Projects", w: 96px, h: 24px)
         context_menu(key: "menu", w: 216px, h: 40px) {
             COLLECTION
-            col(key: "menu-panel", w: 112px, h: 28px) as part content {
-                menu_item(key: "rename", h: 28px, a11y_label: "Rename") as part entry {
+            col &menu_panel(key: "menu-panel", w: 112px, h: 28px) as part content {
+                menu_item(key: "rename", w: 112px, h: 28px, hit: .opaque, a11y_label: "Rename") as part entry {
                     on select => emit rename()
                 }
             }
@@ -314,14 +314,15 @@ enum Collection {
 }
 
 impl Collection {
+    fn definition(self) -> &'static str {
+        match self {
+            Self::Tree => TREE,
+            Self::Table => TABLE,
+        }
+    }
+
     fn source(self) -> String {
-        ROW_MENU.replace(
-            "COLLECTION",
-            match self {
-                Self::Tree => TREE,
-                Self::Table => TABLE,
-            },
-        )
+        ROW_MENU.replace("COLLECTION", self.definition())
     }
 
     fn set_rows(self, ui: &mut FretTester, tables: &mut Tables, root: NodeId, names: &[&str]) {
@@ -488,7 +489,11 @@ fn row_menu_retires_on_mutation(collection: Collection, mutation: Mutation) {
             assert!(collection.row(&ui, &tables, rows_root, ROWS[0]).is_none());
         }
         Mutation::Reload => {
-            let replacement = source.replace("key: \"rows\"", "key: \"replacement-rows\"");
+            let replacement = source.replace(collection.definition(), "ReplacementRows()");
+            let definition = collection
+                .definition()
+                .replace("key: \"rows\"", "key: \"replacement-rows\"");
+            let replacement = format!("{replacement}\ncomponent ReplacementRows() {{ {definition} }}");
             ui.reload(parse_blueprint(&replacement).unwrap()).unwrap();
             ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
                 tables.apply_delta(tree, store, Some(mount), delta, |_, _| {});
@@ -765,35 +770,45 @@ export component Main() {
     state budget: Number = 20.0
     state note: String = "Independent"
     tabs(key: "tabs", value <=> active, keep_lifecycle: "keep", indicator_duration: 0, w: 320px) {
-        row() as part strip {
-            frame(key: "a-tab", item_key: "a", a11y_label: "Project", w: 100px, h: 32px) as part tab
-            frame(key: "b-tab", item_key: "b", a11y_label: "Notes", w: 100px, h: 32px) as part tab
-        }
-        col(key: "a-panel", item_key: "a") as part panel {
-            form(key: "a-form") {
-                on submit => emit save(title: title, amount: budget)
-                field(key: "title-field", value <=> title using .enter, required: true) {
-                    text_input(key: "title", w: 190px, h: 30px, a11y_label: "Title") as part input
-                    text("", key: "title-error", h: 20px, role: .alert) as part error
-                }
-                field(key: "budget-field") {
-                    col() as part input {
-                        drag_number(key: "budget", value <=> budget, precision: 2, drag_speed: 1) {
-                            frame(key: "scrub", w: 44px, h: 28px, a11y_label: "Scrub budget") as part handle
-                            text_input(key: "amount", w: 120px, h: 28px, a11y_label: "Budget") as part input
+        col(w: 100%) {
+            row() as part strip {
+                frame(key: "a-tab", item_key: "a", a11y_label: "Project", w: 100px, h: 32px, hit: .opaque) as part tab
+                frame(key: "b-tab", item_key: "b", a11y_label: "Notes", w: 100px, h: 32px, hit: .opaque) as part tab
+            }
+            col(key: "a-panel", item_key: "a") as part panel {
+                form(key: "a-form") {
+                    on submit => emit save(title: title, amount: budget)
+                    col() {
+                        field(key: "title-field", value <=> title using .enter, required: true) {
+                            col() {
+                                text_input(key: "title", w: 190px, h: 30px, a11y_label: "Title") as part input
+                                text("", key: "title-error", h: 20px, role: .alert) as part error
+                            }
                         }
+                        field(key: "budget-field") {
+                            col() as part input {
+                                drag_number(key: "budget", value <=> budget, precision: 2, drag_speed: 1) {
+                                    row() {
+                                        frame(key: "scrub", w: 44px, h: 28px, hit: .opaque, a11y_label: "Scrub budget") as part handle
+                                        text_input(key: "amount", w: 120px, h: 28px, a11y_label: "Budget") as part input
+                                    }
+                                }
+                            }
+                        }
+                        frame(key: "save", w: 120px, h: 28px, hit: .opaque, a11y_label: "Save project") as part trigger
                     }
                 }
-                frame(key: "save", h: 28px, a11y_label: "Save project") as part trigger
             }
-        }
-        col(key: "b-panel", item_key: "b") as part panel {
-            form(key: "b-form") {
-                on submit => emit other(note)
-                field(key: "note-field", value <=> note using .enter, required: true) {
-                    text_input(key: "note", w: 190px, h: 30px, a11y_label: "Note") as part input
+            col(key: "b-panel", item_key: "b") as part panel {
+                form(key: "b-form") {
+                    on submit => emit other(note)
+                    col() {
+                        field(key: "note-field", value <=> note using .enter, required: true) {
+                            text_input(key: "note", w: 190px, h: 30px, a11y_label: "Note") as part input
+                        }
+                        frame(key: "save-note", w: 120px, h: 28px, hit: .opaque, a11y_label: "Save note") as part trigger
+                    }
                 }
-                frame(key: "save-note", h: 28px, a11y_label: "Save note") as part trigger
             }
         }
     }
@@ -1019,8 +1034,10 @@ export component Inspector() {
     state gain: Number = 20.0
     col(gap: 8px) {
         drag_number(key: "gain", value <=> gain, drag_speed: 1) {
-            frame(key: "gain-handle", w: 120px, h: 32px, a11y_label: "Gain") as part handle
-            text_input(key: "gain-editor", w: 100px, h: 24px, a11y_label: "Gain") as part input
+            row() {
+                frame(key: "gain-handle", w: 120px, h: 32px, hit: .opaque, a11y_label: "Gain") as part handle
+                text_input(key: "gain-editor", w: 100px, h: 24px, a11y_label: "Gain") as part input
+            }
         }
         toast_viewport(key: "notice", w: 130px, h: 28px) {
             frame(w: 130px, h: 28px) as part item

@@ -164,7 +164,13 @@ impl TapeRecorder {
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
         drop(admitted);
-        let ui = mount_public(Arc::clone(&module), template, size, &initial, &secret_externs)?;
+        let ui = mount_public(
+            Arc::clone(&module),
+            template,
+            size,
+            &initial,
+            &secret_externs,
+        )?;
         Ok(Self {
             tape: DeterministicTape {
                 module,

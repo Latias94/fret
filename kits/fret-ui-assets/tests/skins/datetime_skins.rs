@@ -302,8 +302,8 @@ fn official_calendar_projects_keyed_days_and_mirrors_navigation() {
         );
         assert!(!disabled.data().supports_action(Action::Click));
 
-        let previous = part(&calendar, "previous-month");
-        let next = part(&calendar, "next-month");
+        let previous = part(&calendar, "previous_month");
+        let next = part(&calendar, "next_month");
         assert_eq!(
             ui.tree.bounds(previous).unwrap().x > ui.tree.bounds(next).unwrap().x,
             rtl
@@ -590,8 +590,8 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
     );
     let mut field_mount = bind(&mut ui, "date_field");
     let mut picker_mount = bind(&mut ui, "date_time_picker");
-    let field_day = part(&field_mount, "date-day");
-    let picker_day = part(&picker_mount, "date-day");
+    let field_day = part(&field_mount, "date_day");
+    let picker_day = part(&picker_mount, "date_day");
     let picker_hour = part(&picker_mount, "hour");
     let project_picker =
         |ui: &mut FretTester, mount: &mut DateTimeMount, picker: &DateTimePickerState| {
@@ -646,7 +646,7 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
         Some(DateTimePickerError::Date(DateValidationError::OutOfRange))
     );
     project_picker(&mut ui, &mut picker_mount, &picker);
-    let date_error = part(&picker_mount, "date-error");
+    let date_error = part(&picker_mount, "date_error");
     native.update(&mut ui);
     linked(&native, picker_day, date_error);
     assert_eq!(
@@ -671,8 +671,8 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
     );
     focus(&mut ui, picker_hour);
     project_picker(&mut ui, &mut picker_mount, &picker);
-    assert!(picker_mount.parts().part(PartId("date-error")).is_none());
-    let time_error = part(&picker_mount, "time-error");
+    assert!(picker_mount.parts().part(PartId("date_error")).is_none());
+    let time_error = part(&picker_mount, "time_error");
     native.update(&mut ui);
     linked(&native, picker_hour, time_error);
     assert_eq!(
@@ -724,7 +724,7 @@ fn official_time_picker_routes_segments_and_slot_selection() {
         false,
         (336.0, 330.0),
         r#"TimePicker(view: time, label: "Visit time", show_slots: true) {
-    on select_slot(slot) => emit choose(slot)
+    on select_slot(choice) => emit choose(choice)
 }"#,
         store,
     );
@@ -966,7 +966,7 @@ Calendar(
         put_calendar(&mut ui.store, &state, &labels);
         flush(&mut ui, &mut [&mut calendar]);
         project_calendar(&mut ui, &calendar, &state, &labels);
-        for (slot, expected) in [("previous-month", previous), ("next-month", next)] {
+        for (slot, expected) in [("previous_month", previous), ("next_month", next)] {
             let node = part(&calendar, slot);
             assert_eq!(
                 ui.tree.authored_semantics(node).unwrap().label.as_deref(),

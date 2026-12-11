@@ -1,20 +1,25 @@
 use std::time::Duration;
 
-use fret_core::{NodeKind, layout::Direction};
+use fret_core::{NodeKind, layout::Direction, semantics::SemanticsRole};
 use fret_data::{
-    DataStore, SurfaceEnvironment, UiValue,
+    DataStore, SurfaceEnvironment,
     i18n::{L10nRequest, Localizer, PseudoLocalizer},
 };
 use fret_render::DrawCmd;
 use fret_test::{Finder, FretTester};
 
-use super::{gallery_data, keyed, mount_registry_fixture, mounted_path, record, set_list, text};
+use super::{gallery_data, gallery_section, mount_registry_fixture, mounted_path};
 
-const SECTIONS: [(&str, &str, &str); 3] = [
-    ("workspace", "Workspace & Settings", "workspace_page"),
-    ("craft", "Craft & Overlays", "craft_page"),
-    ("data", "Data & Collections", "collections_page"),
-];
+const SECTIONS: [u64; 3] = [1, 2, 3];
+
+#[track_caller]
+fn only(ui: &FretTester, finder: Finder<'_>) -> fret_core::NodeId {
+    let [node] = finder
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap_or_else(|nodes: Vec<_>| panic!("expected one {finder:?}, got {nodes:?}"));
+    node
+}
 
 fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
     let (width, height) = size;
@@ -66,29 +71,15 @@ fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
             MessageKeys,
             Direction::Rtl,
         ))));
-        set_list(
-            &mut store,
-            "gallery.sections",
-            SECTIONS.map(|(id, label, _)| {
-                record([
-                    ("id", text(id)),
-                    (
-                        "label",
-                        text(&PseudoLocalizer::transform(label, Direction::Rtl)),
-                    ),
-                ])
-            }),
-        );
         let mut ui = mount_gallery(size, store);
-        let tab = mounted_path(&ui, "gallery_tab");
-        for (section, _, page) in SECTIONS {
-            let _ = ui.store.set(tab, text(section));
+        let selected = gallery_section(&ui);
+        for section in SECTIONS {
+            assert!(ui.store.commit_local_value(selected, section.into()).is_some());
             ui.pump(Duration::ZERO).unwrap();
             assert_eq!(ui.tree.root_direction(), Direction::Rtl);
-            let heading_is_translated = ui.tree.children(keyed(&ui, page)).iter()
-                .flat_map(|&child| ui.tree.children(child))
-                .any(|&child| matches!(ui.tree.kind(child), Some(NodeKind::Text(value)) if value.contains('\u{202e}') && value.contains('~')));
-            assert!(heading_is_translated, "{section} at {size:?}");
+            let heading = only(&ui, Finder::Role(SemanticsRole::Heading)
+                .within(Finder::Label("Component gallery")));
+            assert!(matches!(ui.tree.kind(heading), Some(NodeKind::Text(value)) if value.contains('\u{202e}') && value.contains('~')), "section {section} at {size:?}");
             let snapshot = ui.snapshot();
             let anomalies: Vec<_> = ui
                 .check_layout_anomalies()
@@ -142,7 +133,7 @@ export component Main() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::ZERO).unwrap();
-    let panel = ui.tree.find_by_key(ui.root(), "dialog_panel").unwrap();
+    let panel = only(&ui, Finder::Role(SemanticsRole::Dialog));
     let opacity = |ui: &FretTester| ui.tree.style(panel).unwrap().opacity;
     let mut samples = vec![opacity(&ui)];
     for (before, after) in [(0, 16), (16, 75), (75, 150), (150, 200)] {
@@ -211,19 +202,17 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
 
     let mut ui = mount_gallery((1220.0, 860.0), gallery_data());
     ui.pump(Duration::ZERO).unwrap();
-    let selected = mounted_path(&ui, "gallery_tab");
-    let segment = Finder::Key("segment").within(Finder::Label("Gallery section"));
+    let selected = gallery_section(&ui);
+    let segment = Finder::Role(SemanticsRole::RadioButton)
+        .within(Finder::Label("Gallery section").and(Finder::Role(SemanticsRole::RadioGroup)));
     let [workspace, craft, data] = segment.find(&ui.snapshot()).try_into().unwrap();
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, workspace));
-    for (node, expected) in [(craft, "craft"), (data, "data")] {
+    for (node, expected) in [(craft, 2u64), (data, 3)] {
         super::key(&mut ui, KeyCode::Arrow(NavDirection::Right));
         ui.pump(Duration::ZERO).unwrap();
         assert_eq!(ui.tree.focused(), Some(node));
-        assert_eq!(
-            ui.store.get(selected).and_then(UiValue::as_str),
-            Some(expected)
-        );
+        assert_eq!(ui.store.get(selected), Some(&expected.into()));
         let mut bridge = super::accessibility::bridge();
         let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);
         let focus = tree.state().focus().unwrap();
@@ -238,7 +227,7 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         ui.pump(Duration::ZERO).unwrap();
     }
     assert_eq!(ui.tree.focused(), Some(workspace));
-    let trigger = keyed(&ui, "dialog_trigger");
+    let trigger = only(&ui, Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button)));
     assert!(ui.tree.set_focus_in(root, trigger));
     let open = mounted_path(&ui, "export_open");
     assert!(
@@ -252,10 +241,10 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         if *source == trigger && ui.store.action_interner().resolve(*action) == Some("gallery.export"))));
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::from_millis(200)).unwrap();
-    let panel = keyed(&ui, "dialog_panel");
-    let cancel = keyed(&ui, "dialog_cancel");
-    let confirm = keyed(&ui, "dialog_confirm");
-    let close = keyed(&ui, "dialog_close");
+    let panel = only(&ui, Finder::Role(SemanticsRole::Dialog));
+    let [cancel, confirm, close] = ["Cancel", "Export", "Close"].map(|label| {
+        only(&ui, Finder::Label(label).and(Finder::Role(SemanticsRole::Button)).within(Finder::Id(panel)))
+    });
     assert_eq!(ui.tree.focused(), Some(cancel));
     let mut bridge = super::accessibility::bridge();
     let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);

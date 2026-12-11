@@ -63,15 +63,19 @@ pub fn fixture_with_files(source: &str, files: &[(&str, &str)]) -> UiBlueprint {
 
 #[track_caller]
 pub fn part(ui: &FretTester, name: &str) -> NodeId {
-    let mount = ui.mounted().unwrap();
-    let mut matches = mount
-        .live_nodes()
-        .filter(|&node| mount.part(node) == Some(name));
+    let mut matches = parts(ui, name);
     let node = matches
         .next()
         .unwrap_or_else(|| panic!("missing part {name}"));
     assert!(matches.next().is_none(), "multiple parts named {name}");
     node
+}
+
+pub fn parts<'a>(ui: &'a FretTester, name: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+    let mount = ui.mounted().unwrap();
+    mount
+        .live_nodes()
+        .filter(move |&node| mount.part(node) == Some(name))
 }
 
 #[track_caller]

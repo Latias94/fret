@@ -455,7 +455,7 @@ fn range_controls_expose_bounds_value_text_and_adjustment_actions() {
     let mut apg = ApgSurface::mount_with_declarations(
         "state brightness: Number = 6.0\nstate quantity: Number = 6.0",
         r#"
-slider(value <=> brightness, min: 2, max: 12, step: 2, orientation: .vertical) {
+slider(value <=> brightness, min: 2, max: 12, step: 2, orientation: "vertical") {
     frame(w: 12px, h: 96px) as part track {
         frame(key: "slider", a11y_label: "Brightness", aria_valuetext: "Medium", w: 12px, h: 12px) as part thumb
     }

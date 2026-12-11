@@ -21,11 +21,12 @@ const HOLD: &str = r#"@fret(1)
 import { HoldAction } from "@fret_ui/hud_recipes/hold_action.fret"
 
 extern readonly progress: Number
+extern readonly ready: Bool
 
 action extracted()
 
 export component Scene() {
-    HoldAction(label: "Hold to extract", hold_ms: 200, decay_rate: 1, progress: progress) {
+    HoldAction(label: "Hold to extract", hold_ms: 200, decay_rate: 1, progress: progress, ready: ready) {
         on press => emit extracted()
     }
 }
@@ -34,7 +35,7 @@ export component Scene() {
 fn hold() -> FretTester {
     mount(
         HOLD,
-        store([("progress", 0.0.into())]),
+        store([("progress", 0.0.into()), ("ready", false.into())]),
         SIZE,
         Default::default(),
     )
@@ -49,7 +50,7 @@ fn progress(ui: &FretTester, trigger: NodeId) -> f64 {
 }
 
 fn painted_progress(ui: &FretTester) -> f32 {
-    let track = part(ui, "track");
+    let track = part(ui, "progress");
     let fill = ui.tree.children(track)[0];
     ui.tree.visual_bounds(fill).unwrap().width / ui.tree.bounds(track).unwrap().width
 }
@@ -68,7 +69,8 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("holding"));
     set(&mut ui, "progress", charge);
     present(&mut ui);
-    assert!((painted_progress(&ui) - 0.5).abs() < 1e-6);
+    let painted = painted_progress(&ui);
+    assert!((painted - 0.5).abs() < 1e-6, "painted fraction {painted}");
     silent(&mut ui);
 
     ui.dispatch(UP.at(PointerId::Mouse, point));
@@ -77,7 +79,8 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     assert!((remaining - 0.375).abs() < 1e-6, "{remaining}");
     set(&mut ui, "progress", remaining);
     present(&mut ui);
-    assert!((painted_progress(&ui) - 0.375).abs() < 1e-6);
+    let painted = painted_progress(&ui);
+    assert!((painted - 0.375).abs() < 1e-6, "painted fraction {painted}");
     advance_ms(&mut ui, 50);
     advance_ms(&mut ui, 25);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("idle"));
@@ -109,6 +112,8 @@ fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
     advance_ms(&mut ui, 1);
     assert_eq!(progress(&ui, trigger), 1.0);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("ready"));
+    set(&mut ui, "ready", true);
+    present(&mut ui);
     let ready = AccessKitFrame::new(&ui);
     assert_eq!(
         ready.node(trigger).label(),
@@ -121,6 +126,8 @@ fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
     take_trigger(&mut ui, "extracted", P2, None);
     present(&mut ui);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("idle"));
+    set(&mut ui, "ready", false);
+    present(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Hold to extract")

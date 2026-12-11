@@ -69,11 +69,11 @@ fn boss1_text_input_bidi_ime_undo_multiline_and_secret_zero_leakage() {
 extern bio: String
 
 export component Main() {
-    state secret_val: String = "TopSecret42!"
+    state secret_val: Secret<String> = "TopSecret42!"
     state notes: String = "line1"
     col(w: 420px, h: 300px, pad: 12px, gap: 10px) {
-        text_input(key: "rich", value <=> bio, a11y_label: "Bio", w: 320px, h: 32px)
-        text_input(key: "password", value <=> secret_val, a11y_label: "Password", w: 320px, h: 32px)
+        text_input(key: "rich", value <=> bio using .blur, a11y_label: "Bio", w: 320px, h: 32px)
+        text_input(key: "password", value <=> secret_val, secret: true, a11y_label: "Password", w: 320px, h: 32px)
         text_area(key: "multiline", value <=> notes, a11y_label: "Notes", w: 320px, h: 80px)
     }
 }
@@ -122,7 +122,7 @@ export component Main() {
 
     // Type text, then verify Undo -> Redo round-trip.
     let before_type = ui.tree.text_edit(rich).unwrap().draft().to_owned();
-    ui.dispatch(InputEvent::TextCommit("!".into()));
+    assert!(ui.dispatch(InputEvent::TextCommit("!".into())).consumed);
     ui.pump(FRAME).unwrap();
     let after_type = ui.tree.text_edit(rich).unwrap().draft().to_owned();
     assert_ne!(after_type, before_type);
@@ -646,38 +646,38 @@ export component Main() {
 fn boss5_studio_mixed_scrub_group_escape_cancel_and_host_undo_recovery() {
     let source = r#"@fret(1)
 
-struct Transform { x: Number; y: Number; z: Number }
-extern transform: Transform
+extern x: Number = "transform.x"
+extern y: Number = "transform.y"
+extern z: Number = "transform.z"
 
 export component Main() {
     col(w: 300px, h: 160px, pad: 10px, gap: 6px) {
-        drag_number(key: "tx", value <=> transform.x, scrub_group: "pos", relative: true, step: 1) {
-            frame(key: "hx", w: 80px, h: 28px) as part handle
-            text_input(key: "ix", w: 80px, h: 28px, a11y_label: "X") as part input
+        drag_number(key: "tx", value <=> x, scrub_group: "pos", relative: true, step: 1) {
+            row() {
+                frame(key: "hx", w: 80px, h: 28px, hit: .opaque) as part handle
+                text_input(key: "ix", w: 80px, h: 28px, a11y_label: "X") as part input
+            }
         }
-        drag_number(key: "ty", value <=> transform.y, scrub_group: "pos", relative: true, step: 1) {
-            frame(key: "hy", w: 80px, h: 28px) as part handle
-            text_input(key: "iy", w: 80px, h: 28px, a11y_label: "Y") as part input
+        drag_number(key: "ty", value <=> y, scrub_group: "pos", relative: true, step: 1) {
+            row() {
+                frame(key: "hy", w: 80px, h: 28px, hit: .opaque) as part handle
+                text_input(key: "iy", w: 80px, h: 28px, a11y_label: "Y") as part input
+            }
         }
-        drag_number(key: "tz", value <=> transform.z, scrub_group: "pos", relative: true, step: 1) {
-            frame(key: "hz", w: 80px, h: 28px) as part handle
-            text_input(key: "iz", w: 80px, h: 28px, a11y_label: "Z") as part input
+        drag_number(key: "tz", value <=> z, scrub_group: "pos", relative: true, step: 1) {
+            row() {
+                frame(key: "hz", w: 80px, h: 28px, hit: .opaque) as part handle
+                text_input(key: "iz", w: 80px, h: 28px, a11y_label: "Z") as part input
+            }
         }
     }
 }
 "#;
     let mut store = DataStore::new();
-    let transform = store.path("transform");
-    let axes = |values: [f64; 3]| {
-        UiValue::Object(std::sync::Arc::new(
-            ["x", "y", "z"]
-                .into_iter()
-                .zip(values)
-                .map(|(name, value)| (name.into(), UiValue::F64(value)))
-                .collect(),
-        ))
-    };
-    let _ = store.set(transform, axes([10.0, 20.0, 30.0]));
+    let axes = ["transform.x", "transform.y", "transform.z"].map(|name| store.path(name));
+    for (path, value) in axes.into_iter().zip([10.0, 20.0, 30.0]) {
+        assert!(store.set(path, UiValue::F64(value)));
+    }
 
     let mut ui = FretTester::mount_with_store(
         parse_blueprint(source).unwrap(),
@@ -703,17 +703,11 @@ export component Main() {
     ui.pump(FRAME).unwrap();
 
     let preview_actions = ui.take_output().actions;
-    assert!(
-        preview_actions.iter().any(|action| matches!(
-            action,
-            UiAction::SetPath {
-                phase: EditPhase::Live,
-                mode: EditMode::RelativeDelta(_),
-                ..
-            }
-        )),
-        "relative scrub must emit RelativeDelta live actions: {preview_actions:?}"
-    );
+    let deltas: Vec<_> = preview_actions.iter().filter_map(|action| match action {
+        UiAction::SetPath { path, phase: EditPhase::Live, mode: EditMode::RelativeDelta(delta), .. } => Some((*path, *delta)),
+        _ => None,
+    }).collect();
+    assert_eq!(deltas, [(axes[0], 24.0), (axes[1], 24.0)], "{preview_actions:?}");
     assert!(
         ui.base.state(cx).unwrap().edit_key().is_some()
             && ui.base.state(cy).unwrap().edit_key().is_some(),
@@ -738,7 +732,7 @@ export component Main() {
         &UiValue::F64(20.0)
     );
 
-    // Scrub X again, release to commit, then host rejects AND external undo writes new Vec3.
+    // Scrub X again and release to commit before the host rejects the edit.
     let _ = ui.take_output();
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, hx));
     ui.dispatch(PointerPhase::Move([18.0, 0.0]).at(PointerId::Mouse, [hx[0] + 18.0, hx[1]]));
@@ -781,8 +775,10 @@ export component Main() {
         &UiValue::F64(10.0)
     );
 
-    // Simulate external host Undo/Redo updating the Vec3 store value -> clean sync & cleared issue!
-    assert!(ui.store.set(transform, axes([42.0, 52.0, 62.0])));
+    // Simulate host Undo/Redo updating all three channels.
+    for (path, value) in axes.into_iter().zip([42.0, 52.0, 62.0]) {
+        assert!(ui.store.set(path, UiValue::F64(value)));
+    }
     ui.pump(FRAME).unwrap();
     assert_eq!(
         ui.base.state(cx).unwrap().accepted_value(),

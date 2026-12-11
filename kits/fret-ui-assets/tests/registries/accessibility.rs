@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{ExpectedWrite, accept_write, mount_registry_fixture};
+use super::{ExpectedWrite, accept_write, mount_registry_fixture, package_fixtures::part};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Action, Live, Orientation, Role, Toggled, TreeId, TreeUpdate},
@@ -114,9 +114,9 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     let selected = store.path("selected");
     let orientation = store.path("axis");
     let options = [
-        ("draft", "Draft", false),
-        ("blocked", "Blocked", true),
-        ("high", "High", false),
+        (1u64, "Draft", false),
+        (2u64, "Blocked", true),
+        (3u64, "High", false),
     ]
     .map(|(id, label, disabled)| {
         UiValue::Object(
@@ -131,7 +131,7 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         )
     });
     assert!(store.set(items, UiValue::List(options.into())));
-    assert!(store.set(selected, "high".into()));
+    assert!(store.set(selected, 3u64.into()));
     assert!(store.set(orientation, "vertical".into()));
     let mut ui = mount(
         store,
@@ -144,8 +144,8 @@ col() {
 }
 "#,
     );
-    let group = one(&ui, Finder::Key("radio_options"));
-    let label = one(&ui, Finder::Key("radio_group_label"));
+    let group = part(&ui, "root");
+    let label = part(&ui, "label");
     let [draft, disabled, high] = *Finder::Role(SemanticsRole::RadioButton)
         .find(&ui.snapshot())
         .as_slice()
@@ -192,14 +192,11 @@ col() {
         &mut ui,
         group,
         selected,
-        "draft",
-        ExpectedWrite::Base("high".into()),
+        1u64,
+        ExpectedWrite::Base(3u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
-    assert_eq!(
-        ui.store.get(selected).and_then(UiValue::as_str),
-        Some("draft")
-    );
+    assert_eq!(ui.store.get(selected), Some(&UiValue::U64(1)));
     let updated = project(&mut a11y, &ui);
     assert_eq!(updated.focus, access_id(&a11y, draft));
     assert_eq!(
@@ -223,8 +220,8 @@ col() {
         &mut ui,
         group,
         selected,
-        "high",
-        ExpectedWrite::Base("draft".into()),
+        3u64,
+        ExpectedWrite::Base(1u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
 
@@ -256,10 +253,10 @@ PasswordInput(value <=> password, label: "Preview password", error: "Password is
 }"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
-    let button = one(&ui, Finder::Key("password_submit"));
+    let button = part(&ui, "submit");
     let label = one(&ui, Finder::Key("field_label"));
     let error = one(&ui, Finder::Key("field_hint"));
-    let error_message = one(&ui, Finder::Key("field_error"));
+    let error_message = part(&ui, "error");
     assert!(ui.tree.set_focus_in(ui.root(), input));
     assert!(ui.dispatch(InputEvent::TextCommit(SECRET.into())).consumed);
     assert!(ui.tree.set_text_selection_utf16(input, [0, SECRET.len()]));
@@ -297,7 +294,7 @@ PasswordInput(value <=> password, label: "Preview password", error: "Password is
 
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let keyboard = ui.take_output();
-    ui.click(&Finder::Key("password_submit"), true).unwrap();
+    ui.click(&Finder::Id(button), true).unwrap();
     let pointer = ui.take_output();
     for (output, node, kind) in [
         (keyboard, input, ChangeSource::Keyboard),
@@ -317,9 +314,9 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
     let mut ui = mount(store, r#"SearchInput(query <=> query, match_count: 2)"#);
-    let input = one(&ui, Finder::Key("search_input"));
-    let clear = one(&ui, Finder::Key("search_clear"));
-    let count = one(&ui, Finder::Key("search_match_count"));
+    let input = part(&ui, "input");
+    let clear = part(&ui, "clear");
+    let count = part(&ui, "count");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     assert!(published(&update, &a11y, clear).supports_action(Action::Click));
@@ -327,7 +324,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert_eq!(count.role(), Role::Status);
     assert_eq!(count.live(), Some(Live::Polite));
 
-    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
+    ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
@@ -340,7 +337,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         (ChangeSource::Mouse, ChangeReason::Typing),
     );
     assert_eq!(ui.tree.focused(), Some(input));
-    assert!(Finder::Key("search_clear").find(&ui.snapshot()).is_empty());
+    assert!(Finder::Label("Clear search").find(&ui.snapshot()).is_empty());
     assert!(ui.dispatch(InputEvent::TextCommit("jpeg".into())).consumed);
     accept_write(
         &mut ui,
@@ -391,7 +388,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         ExpectedWrite::Native,
         (ChangeSource::Keyboard, ChangeReason::Typing),
     );
-    let clear = one(&ui, Finder::Key("search_clear"));
+    let clear = part(&ui, "clear");
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(clear));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
@@ -412,10 +409,9 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
     let mut ui = mount(store, r#"SearchInput(query <=> query, w: 240px)"#);
-    let input = one(&ui, Finder::Key("search_input"));
+    let input = part(&ui, "input");
     assert!(ui.tree.set_focus_in(ui.root(), input));
-    let clear = one(&ui, Finder::Key("search_clear"));
-    let hit = one(&ui, Finder::Key("search_clear_hit"));
+    let clear = part(&ui, "clear");
     let bounds = ui.tree.visual_bounds(clear).unwrap();
     let point = [
         bounds.x + bounds.width / 2.0,
@@ -431,7 +427,7 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let marked = ui.tree.marked_range_utf16(input);
     assert!(marked.is_some());
 
-    assert_eq!(ui.tree.hit_test(ui.root(), point), Some(hit));
+    assert_eq!(ui.tree.hit_test(ui.root(), point), Some(clear));
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
@@ -441,7 +437,7 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
     assert!(ui.take_output().actions.is_empty());
 
-    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
+    ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
     assert!(ui.take_output().actions.is_empty());
     key(&mut ui, KeyCode::Escape, Modifiers::default());
@@ -477,9 +473,9 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
         r#"ConfirmDialog(open <=> dialog_open, title: "Clear notes?")"#,
     );
     settle(&mut ui);
-    let panel = one(&ui, Finder::Key("dialog_panel"));
-    let controller = one(&ui, Finder::Key("confirm_dialog"));
-    let cancel = one(&ui, Finder::Key("confirm_dialog_cancel"));
+    let panel = part(&ui, "content");
+    let controller = part(&ui, "root");
+    let cancel = part(&ui, "safe_action");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     let dialog = published(&update, &a11y, panel);
@@ -492,8 +488,7 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
             .is_empty()
     );
     assert_eq!(ui.tree.focused(), Some(cancel));
-    ui.click(&Finder::Key("confirm_dialog_cancel"), true)
-        .unwrap();
+    ui.click(&Finder::Id(cancel), true).unwrap();
     accept_write(
         &mut ui,
         controller,
@@ -595,7 +590,7 @@ col() {
 }
 "#,
     );
-    let bar = one(&ui, Finder::Key("progress_bar"));
+    let bar = one(&ui, Finder::Role(SemanticsRole::ProgressIndicator));
     let danger = one(&ui, Finder::Role(SemanticsRole::Alert));
     let info = one(&ui, Finder::Role(SemanticsRole::Status));
     let mut a11y = bridge();
@@ -637,10 +632,10 @@ col() {
 }
 "#,
     );
-    let editor = one(&ui, Finder::Key("text_area"));
-    let frame = one(&ui, Finder::Key("text_area_frame"));
+    let editor = part(&ui, "input");
+    let frame = part(&ui, "frame");
     let after = one(&ui, Finder::Key("after"));
-    ui.click(&Finder::Key("text_area"), true).unwrap();
+    ui.click(&Finder::Id(editor), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(ring_width(&ui, frame), 3.0);
@@ -747,15 +742,14 @@ export component Main() {
     settle(&mut ui);
     let text_node = |expected: &str| {
         let matches: Vec<NodeId> = ui
-            .snapshot()
-            .nodes
-            .iter()
-            .filter_map(|node| {
+            .mounted()
+            .unwrap()
+            .live_nodes()
+            .filter(|&node| {
                 matches!(
-                    ui.tree.kind(node.id),
+                    ui.tree.kind(node),
                     Some(fret_core::NodeKind::Text(content)) if content.as_str() == expected
                 )
-                .then_some(node.id)
             })
             .collect();
         let [id] = matches.as_slice() else {

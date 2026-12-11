@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fret_a11y::accesskit::{Action, Role};
-use fret_base::{ControlId, TreeRow};
+use fret_base::{ControlId, RowKey, TreeRow};
 use fret_core::{
     ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, NavDirection, NodeId, PointerId,
     PseudoState, SeatId, UiAction,
@@ -25,7 +25,12 @@ struct RenamedObject { key: RowKey; label: String }
 action rename_object(RenamedObject) = "studio.rename-object"
 "#;
 
-fn outliner(selected: &[&str]) -> (FretTester, ControlId) {
+const CAMERA: u64 = 1;
+const LENS: u64 = 2;
+const LIGHT: u64 = 3;
+const WORLD: u64 = 4;
+
+fn outliner(selected: &[u64]) -> (FretTester, ControlId) {
     let mut ui = mount(
         OUTLINE,
         r#"
@@ -42,7 +47,7 @@ button(a11y_label: "Outside B", key: "outside-b", w: 144px, h: 32px)
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
     ui.with_mount(|tree, store, base, _| {
-        base.set_tree_view_rows(tree, store, control, outliner_rows("Camera"))
+        base.set_tree_view_rows_by_key(tree, store, control, outliner_rows("Camera"))
             .unwrap();
     })
     .unwrap();
@@ -51,26 +56,26 @@ button(a11y_label: "Outside B", key: "outside-b", w: 144px, h: 32px)
     (ui, control)
 }
 
-fn outliner_rows(camera_label: &str) -> [TreeRow; 4] {
+fn outliner_rows(camera_label: &str) -> [TreeRow<RowKey>; 4] {
     [
         TreeRow {
             expanded: true,
-            ..TreeRow::new("camera", camera_label)
+            ..TreeRow::new_typed(CAMERA, camera_label)
         },
         TreeRow {
-            parent: Some("camera".into()),
-            ..TreeRow::new("lens", "Lens")
+            parent: Some(CAMERA.into()),
+            ..TreeRow::new_typed(LENS, "Lens")
         },
-        TreeRow::new("light", "Light"),
-        TreeRow::new("world", "World"),
+        TreeRow::new_typed(LIGHT, "Light"),
+        TreeRow::new_typed(WORLD, "World"),
     ]
 }
 
-fn row(ui: &FretTester, control: ControlId, key: &str) -> NodeId {
+fn row(ui: &FretTester, control: ControlId, key: u64) -> NodeId {
     ui.base
         .tree_view(control)
         .unwrap()
-        .row_node(key)
+        .row_node_by_key(&RowKey::Uint(key))
         .expect("mounted outliner row")
 }
 
@@ -100,16 +105,16 @@ AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear:
         let panel = keyed(&ui, "asset-picker-panel");
         let control = ui.base.control(results).unwrap();
         ui.with_mount(|tree, store, base, _| {
-            base.set_tree_view_rows(
+            base.set_tree_view_rows_by_key(
                 tree,
                 store,
                 control,
                 [
                     TreeRow {
                         disabled: true,
-                        ..TreeRow::new("locked", "Locked texture")
+                        ..TreeRow::new_typed(1_u64, "Locked texture")
                     },
-                    TreeRow::new("linen", "Linen"),
+                    TreeRow::new_typed(2_u64, "Linen"),
                 ],
             )
             .unwrap();
@@ -155,7 +160,7 @@ AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear:
         assert_eq!(access.node(trigger).is_expanded(), Some(true));
         assert_eq!(access.update.focus, access.id(search));
         assert!(ui.tree.layers().contains(panel));
-        let [locked, linen] = ["locked", "linen"].map(|key| row(&ui, control, key));
+        let [locked, linen] = [1, 2].map(|key| row(&ui, control, key));
         assert!(ui.tree.resolved_layout_direction(locked).is_rtl());
         assert!(access.node(locked).is_disabled());
         assert!(!access.node(locked).supports_action(Action::Click));
@@ -187,7 +192,7 @@ AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear:
         let picks = ui.take_output().actions;
         assert!(
             matches!(picks.as_slice(), [UiAction::Trigger { action, payload: Some(key), seat: SeatId::PRIMARY, .. }]
-            if ui.store.action_interner().resolve(*action) == Some("choose_asset") && key.as_str() == Some("linen")),
+            if ui.store.action_interner().resolve(*action) == Some("choose_asset") && key == &UiValue::U64(2)),
             "{picks:?}"
         );
 
@@ -292,11 +297,11 @@ AssetPickerPopover(open <=> shown, query <=> query) {
 #[test]
 fn outliner_keeps_multi_selection_when_primary_focus_dims_and_the_other_seat_moves() {
     const PEER: SeatId = SeatId(2);
-    let (mut ui, control) = outliner(&["camera", "light"]);
+    let (mut ui, control) = outliner(&[CAMERA, LIGHT]);
     let root = ui.root();
     let outline = keyed(&ui, "outline");
-    let [camera, light] = ["camera", "light"].map(|key| row(&ui, control, key));
-    let header = keyed(&ui, "header");
+    let [camera, light] = [CAMERA, LIGHT].map(|key| row(&ui, control, key));
+    let header = crate::package_fixtures::part(&ui, "header");
     let outside_a = keyed(&ui, "outside-a");
     let outside_b = keyed(&ui, "outside-b");
     assert!(ui.tree.set_focus_for_seat(root, PEER, outside_a));
@@ -349,9 +354,9 @@ fn outliner_keeps_multi_selection_when_primary_focus_dims_and_the_other_seat_mov
 
 #[test]
 fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_readback() {
-    let (mut ui, control) = outliner(&["camera"]);
+    let (mut ui, control) = outliner(&[CAMERA]);
     let outline = keyed(&ui, "outline");
-    let original = row(&ui, control, "camera");
+    let original = row(&ui, control, CAMERA);
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, outline));
     press(&mut ui, KeyCode::Home);
@@ -392,7 +397,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
         Some("studio.rename-object")
     );
     assert_eq!(*seat, SeatId::PRIMARY);
-    assert_eq!(fields["key"].as_str(), Some("camera"));
+    assert_eq!(fields["key"], UiValue::U64(CAMERA));
     assert_eq!(fields["label"].as_str(), Some("Main camera"));
     assert_eq!(ui.tree.focused(), Some(outline));
     assert_eq!(
@@ -401,7 +406,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
     );
 
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
@@ -410,7 +415,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
         .unwrap();
     tick(&mut ui);
     let access = AccessFrame::read(&ui);
-    assert_eq!(row(&ui, control, "camera"), original);
+    assert_eq!(row(&ui, control, CAMERA), original);
     assert_eq!(access.node(original).label(), Some("Main camera"));
     assert_eq!(
         access.node(outline).active_descendant(),
@@ -421,9 +426,9 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
 #[test]
 fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle() {
     let (mut ui, control) = outliner(&[]);
-    let source = row(&ui, control, "camera");
-    let descendant = center(&ui, row(&ui, control, "lens"));
-    let target = row(&ui, control, "world");
+    let source = row(&ui, control, CAMERA);
+    let descendant = center(&ui, row(&ui, control, LENS));
+    let target = row(&ui, control, WORLD);
     let start = center(&ui, source);
     let target_rect = ui.tree.visual_bounds(target).unwrap();
     let mut previous = descendant;
@@ -494,20 +499,20 @@ fn assets() -> FretTester {
         "#,
         r#"
 AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content_height: 96px) {
-    fill {
-    row(gap: 8px) {
-        AssetTile(
-            label: "Atlas",
-            asset_key: 1u64,
-            draggable: true,
-            drag_kind: 17,
-            drag_handle: 1,
-            w: 100px,
-            h: 80px,
-        )
-        AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
-        AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
-    }
+    fill virtual_rows {
+        row(gap: 8px) {
+            AssetTile(
+                label: "Atlas",
+                asset_key: 1u64,
+                draggable: true,
+                drag_kind: 17,
+                drag_handle: 1,
+                w: 100px,
+                h: 80px,
+            )
+            AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
+            AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
+        }
     }
 }
 button(a11y_label: "Outside", key: "outside", w: 100px, h: 32px)
@@ -641,18 +646,18 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
         r#"import "@fret_ui/studio/components/tree_outliner.fret"
         extern picked: List<RowKey>"#,
         "TreeOutliner(selection <=> picked, view_height: 96px, row_capacity: 8)",
-        &[("picked", UiValue::List(["row-00".into()].into()))],
+        &[("picked", UiValue::List([1u64.into()].into()))],
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
     let outline = keyed(&ui, "outline");
     let surface = ui.root();
-    let key = |index| format!("row-{index:02}");
+    let key = |index: u64| RowKey::Uint(index + 1);
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
-            (0..60).map(|index| TreeRow::new(key(index), key(index))),
+            (0..60).map(|index| TreeRow::new_typed(key(index), format!("row-{index:02}"))),
         )
         .unwrap();
     tick(&mut ui);
@@ -661,7 +666,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     press(&mut ui, KeyCode::Arrow(NavDirection::Down));
     let model = ui.base.tree_view(control).unwrap();
     let mounted_before: Vec<_> = (0..60)
-        .filter(|&index| model.row_node(&key(index)).is_some())
+        .filter(|&index| model.row_node_by_key(&key(index)).is_some())
         .collect();
     assert!(mounted_before.len() < 60);
     let stroke = KeyStroke::logical(
@@ -702,7 +707,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
             ui.base
                 .tree_view(control)
                 .unwrap()
-                .row_node(&key(index))
+                .row_node_by_key(&key(index))
                 .and_then(|node| ui.tree.occupant_id(node))
                 == active
         }) {
@@ -713,7 +718,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     let target = semantic.active_descendant.unwrap();
     let model = ui.base.tree_view(control).unwrap();
     let index = (0..60)
-        .find(|&index| model.row_node(&key(index)) == Some(target))
+        .find(|&index| model.row_node_by_key(&key(index)) == Some(target))
         .unwrap();
     assert!(!mounted_before.contains(&index));
     let native = AccessFrame::read(&ui);

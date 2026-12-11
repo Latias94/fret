@@ -61,10 +61,7 @@ fn mount(source: &str, store: DataStore) -> FretTester {
     ui
 }
 
-fn set_presets<'a>(
-    store: &mut DataStore,
-    rows: impl IntoIterator<Item = (u64, &'a str, bool)>,
-) {
+fn set_presets<'a>(store: &mut DataStore, rows: impl IntoIterator<Item = (u64, &'a str, bool)>) {
     let list = rows
         .into_iter()
         .map(|(id, label, disabled)| {
@@ -72,7 +69,7 @@ fn set_presets<'a>(
                 [
                     ("id".into(), id.into()),
                     ("label".into(), label.into()),
-                    (4u64.into(), disabled.into()),
+                    ("disabled".into(), disabled.into()),
                 ]
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>()
@@ -113,17 +110,17 @@ fn open_select(ui: &mut FretTester) {
 fn option_checkmarks_follow_the_receipt_before_host_readback() {
     for source in [SELECT, COMBOBOX] {
         let source = source
-            .replace("extern chosen: RowKey?", "extern chosen: RowKey?\nextern open: Bool?")
+            .replace(
+                "extern chosen: RowKey?",
+                "extern chosen: RowKey?\nextern open: Bool?",
+            )
             .replace("value <=> chosen", "open <=> open, value <=> chosen");
         let mut store = DataStore::new();
         let open = store.path("open");
         assert!(store.set(open, true.into()));
         let chosen = store.path("chosen");
         assert!(store.set(chosen, 1u64.into()));
-        set_presets(
-            &mut store,
-            [(1u64, "Draft", false), (2u64, "High", false)],
-        );
+        set_presets(&mut store, [(1u64, "Draft", false), (2u64, "High", false)]);
         let mut ui = mount(&source, store);
         ui.pump(Duration::from_millis(120)).unwrap();
         let check = |ui: &FretTester, label| {
@@ -159,10 +156,7 @@ fn option_checkmarks_follow_the_receipt_before_host_readback() {
             }
         ));
         ui.pump(Duration::ZERO).unwrap();
-        assert_eq!(
-            ui.store.get(chosen).and_then(UiValue::as_u64),
-            Some(1u64)
-        );
+        assert_eq!(ui.store.get(chosen).and_then(UiValue::as_u64), Some(1u64));
         assert_eq!((opacity(&ui, old), opacity(&ui, new)), (0.0, 1.0));
     }
 }
@@ -209,7 +203,9 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         let trigger = part(&ui, "trigger");
         let caption = part(&ui, "value_label");
         let popup = part(&ui, "content");
-        let [viewport] = *ui.tree.children(popup) else { panic!("select content must contain its viewport"); };
+        let [viewport] = *ui.tree.children(popup) else {
+            panic!("select content must contain its viewport");
+        };
         assert!(ui.tree.set_focus_in(ui.root(), trigger));
         open_select(&mut ui);
         let balanced = option(&ui, "Balanced");
@@ -248,7 +244,10 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
                 .contains(SemanticsFlags::DISABLED)
         );
         let draft = option(&ui, "Draft");
-        let border = ui.tree.find_by_key(ui.root(), "active_option_border").unwrap();
+        let border = ui
+            .tree
+            .find_by_key(ui.root(), "active_option_border")
+            .unwrap();
         let expected_border = ui.tree.style(border).unwrap().background;
         let active_border = |ui: &FretTester, node| ui.tree.style(node).unwrap().border_color;
         assert_ne!(active_border(&ui, draft), expected_border);
@@ -277,10 +276,7 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         assert_ne!(active_border(&ui, draft), expected_border);
         assert_eq!(active_border(&ui, high), expected_border);
         assert_eq!(ui.tree.focused(), Some(trigger));
-        assert_eq!(
-            ui.store.get(chosen).and_then(UiValue::as_u64),
-            Some(3u64)
-        );
+        assert_eq!(ui.store.get(chosen).and_then(UiValue::as_u64), Some(3u64));
         assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
         key(&mut ui, KeyCode::Escape, Modifiers::default());
         assert_select_exiting(&ui, trigger, popup);
@@ -296,7 +292,10 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         assert!(!ui.tree.layers().contains(popup));
         assert_eq!(ui.tree.focused(), Some(trigger));
         key(&mut ui, KeyCode::Tab, Modifiers::default());
-        assert_eq!(ui.tree.focused(), Some(ui.tree.find_by_key(ui.root(), "after").unwrap()));
+        assert_eq!(
+            ui.tree.focused(),
+            Some(ui.tree.find_by_key(ui.root(), "after").unwrap())
+        );
     }
 }
 
@@ -345,7 +344,10 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     open_select(&mut ui);
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let mount = ui.mounted().unwrap();
-    let control = mount.live_nodes().find(|&node| mount.tag(node) == Some("select")).unwrap();
+    let control = mount
+        .live_nodes()
+        .find(|&node| mount.tag(node) == Some("select"))
+        .unwrap();
     accept_write(
         &mut ui,
         control,
@@ -471,7 +473,11 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     let popup = part(&ui, "content");
     let search = part(&ui, "input");
     let trigger = part(&ui, "trigger");
-    ui.click(&Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)), true).unwrap();
+    ui.click(
+        &Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)),
+        true,
+    )
+    .unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
     assert_eq!(ui.tree.focused(), Some(search));
 
@@ -620,12 +626,19 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         &mut ui.store,
         unavailable
             .iter()
-            .map(|label| (label.as_str(), label.as_str(), true)),
+            .enumerate()
+            .map(|(index, label)| (10 + index as u64, label.as_str(), true)),
     );
     ui.pump(Duration::ZERO).unwrap();
-    ui.click(&Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)), true).unwrap();
+    ui.click(
+        &Finder::Label("Quality").and(Finder::Role(SemanticsRole::ComboBox)),
+        true,
+    )
+    .unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
-    let [viewport] = *ui.tree.children(popup) else { panic!("select content must contain its viewport"); };
+    let [viewport] = *ui.tree.children(popup) else {
+        panic!("select content must contain its viewport");
+    };
     assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
     key(
         &mut ui,

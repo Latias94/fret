@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use fret_a11y::accesskit::{Action, Role};
 use fret_base::{ControlId, PartId};
 use fret_core::{
@@ -370,9 +372,7 @@ fn values(ui: &FretTester, controls: &[ControlId], displayed: bool) -> Vec<f64> 
 }
 
 struct VectorCase<'a> {
-    dimension: usize,
     body: &'a str,
-    initial: UiValue,
     before: &'a [f64],
     after: &'a [f64],
     channels: &'a [VectorChannel],
@@ -380,15 +380,19 @@ struct VectorCase<'a> {
 
 impl VectorCase<'_> {
     fn start(&self) -> (FretTester, Vec<ControlId>, [f32; 2]) {
-        let declarations = format!("{VECTORS}\nextern position: Vec{}", self.dimension);
-        let mut ui = mount(
-            &declarations,
-            self.body,
-            &[("position", self.initial.clone())],
-        );
+        let dimension = self.before.len();
+        let declarations = format!("{VECTORS}\nextern position: Vec{dimension}");
+        let position = UiValue::Object(Arc::new(
+            ["x", "y", "z", "w"]
+                .into_iter()
+                .zip(self.before)
+                .map(|(axis, &value)| (axis.into(), value.into()))
+                .collect(),
+        ));
+        let mut ui = mount(&declarations, self.body, &[("position", position)]);
         let editors: Vec<_> = ["Vector X", "Vector Y", "Vector Z", "Vector W"]
             .into_iter()
-            .take(self.dimension)
+            .take(dimension)
             .map(|name| labelled_role(&ui, name, Some(SemanticsRole::SpinButton)))
             .collect();
         let controls: Vec<_> = editors
@@ -472,31 +476,24 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
 
     let cases = [
         VectorCase {
-            dimension: 2,
             body: r#"Vec2Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-            initial: UiValue::Vec2([2.0, 5.0]),
             before: &[2.0, 5.0],
             after: &[4.0, 10.0],
             channels: &[X, Y],
         },
         VectorCase {
-            dimension: 3,
             body: r#"Vec3Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125, max: 6)"#,
-            initial: UiValue::Vec3([0.0, -3.0, 4.0]),
             before: &[0.0, -3.0, 4.0],
             after: &[0.0, -6.0, 6.0],
             channels: &[X, Y, Z],
         },
         VectorCase {
-            dimension: 4,
             body: r#"Vec4Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-            initial: UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 8.0, 12.0, 16.0],
             channels: &[X, Y, Z, W],
         },
         VectorCase {
-            dimension: 4,
             body: r#"
 PropertyRow(label: "Vector") {
     fill control {
@@ -536,7 +533,6 @@ PropertyRow(label: "Vector") {
     }
 }
 "#,
-            initial: UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 4.0, 6.0, 16.0],
             channels: &[X, W],
@@ -569,9 +565,7 @@ PropertyRow(label: "Vector") {
 #[test]
 fn proportional_host_rejection_rolls_back_even_after_one_axis_is_acknowledged() {
     let case = VectorCase {
-        dimension: 3,
         body: r#"Vec3Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-        initial: UiValue::Vec3([2.0, 5.0, 8.0]),
         before: &[2.0, 5.0, 8.0],
         after: &[4.0, 10.0, 16.0],
         channels: &[VectorChannel::X, VectorChannel::Y, VectorChannel::Z],

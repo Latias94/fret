@@ -39,7 +39,7 @@ MenuBar(menus: [
         &[
             ("grid", false.into()),
             ("detailed", false.into()),
-            ("detailed_key", "7".into()),
+            ("detailed_key", 8u64.into()),
         ],
     );
     ui.store.set_system_locale(Some("ar"), Direction::Rtl);
@@ -171,7 +171,7 @@ fn rtl_menu_bar_skips_disabled_entries_and_retries_host_checks_by_keyboard_and_p
             (grid, UiValue::U64(7), "grid", [false, false], [true, false]),
             (
                 detailed,
-                "7".into(),
+                UiValue::U64(8),
                 "detailed",
                 [true, false],
                 [true, true],

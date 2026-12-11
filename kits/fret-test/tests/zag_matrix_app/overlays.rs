@@ -195,7 +195,7 @@ import { Select } from "@fret_ui/app/components/select.fret"
 
 extern shown: Bool
 
-extern picked: RowKey?
+extern picked: String?
 
 export component Main() {
     col(w: 100%, h: 100%, pad: 12px) {
@@ -455,7 +455,7 @@ import {{ light }} from "@fret_ui/app/themes/light.fret"
 import {{ ToastViewport }} from "@fret_ui/app/components/toast.fret"
 
 export component Main() {{
-    col(w: 100%, h: 100%, pad: 72px, direction: "{direction}", align_x: .center) {{
+    col(w: 100%, h: 100%, pad: 72px, direction: .{direction}, align_x: .center) {{
         button(a11y_label: "Return to document", key: "opener", h: 32px)
         ToastViewport(w: 260px)
     }}
@@ -483,6 +483,16 @@ fn push_toast(
         .unwrap()
 }
 
+fn toast_dismiss(ui: &FretTester, card: NodeId) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    ui.tree
+        .children(card)
+        .iter()
+        .copied()
+        .find(|&node| mount.part(node) == Some("toast_dismiss"))
+        .expect("dismiss part in the assigned toast card")
+}
+
 fn focus_front_toast(ui: &mut FretTester, deck: ControlId) -> (NodeId, NodeId) {
     let card = ui
         .base
@@ -491,7 +501,7 @@ fn focus_front_toast(ui: &mut FretTester, deck: ControlId) -> (NodeId, NodeId) {
         .unwrap()
         .node
         .unwrap();
-    let dismiss = ui.tree.find_by_key(card, "toast_dismiss").unwrap();
+    let dismiss = toast_dismiss(ui, card);
     focus(ui, dismiss);
     let native = Projection::new(ui);
     assert_eq!(native.update.focus, native.id(dismiss));
@@ -522,7 +532,7 @@ fn toast_escape_ignores_repeat_after_slot_recycle_and_restores_the_opener() {
         .unwrap()
         .node
         .unwrap();
-    let dismiss = ui.tree.find_by_key(slot, "toast_dismiss").unwrap();
+    let dismiss = toast_dismiss(&ui, slot);
     for _ in 0..3 {
         if ui.tree.focused() == Some(dismiss) {
             break;

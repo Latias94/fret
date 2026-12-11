@@ -15,7 +15,8 @@ use fret_core::{
     text::{Blob, GenericFamily},
 };
 use fret_data::{
-    BlueprintDraft, DataStore, MountId, PathOrigin, PathPrivacy, SandboxPolicy, UiBlueprint, UiValue,
+    BlueprintDraft, DataStore, MountId, PathOrigin, PathPrivacy, SandboxPolicy, UiBlueprint,
+    UiValue,
     asset::{AssetBytes, AssetProvider, AssetStatus, PackageRoots},
     patch::{CustomTagSpec, MountOptions},
 };
@@ -494,7 +495,11 @@ fn gallery_data() -> DataStore {
         &mut store,
         "gallery.quality_options",
         [(1u64, "Draft"), (2u64, "Balanced"), (3u64, "High")].map(|(id, label)| {
-            record([("id", id.into()), ("label", text(label)), ("disabled", false.into())])
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("disabled", false.into()),
+            ])
         }),
     );
     set_list(
@@ -571,11 +576,7 @@ fn gallery_data() -> DataStore {
     set_list(
         &mut store,
         "gallery.exports",
-        [
-            (1u64, "Review.png", "Ready"),
-            (2u64, "Draft.jpeg", "Saved"),
-        ]
-        .map(|(id, name, status)| {
+        [(1u64, "Review.png", "Ready"), (2u64, "Draft.jpeg", "Saved")].map(|(id, name, status)| {
             record([
                 ("id", id.into()),
                 (
@@ -1116,6 +1117,21 @@ fn keyed(tester: &FretTester, key: &str) -> NodeId {
     node
 }
 
+#[track_caller]
+fn gallery_section(tester: &FretTester) -> fret_data::PathId {
+    let [group] = Finder::Label("Gallery section")
+        .and(Finder::Role(SemanticsRole::RadioGroup))
+        .find(&tester.snapshot())
+        .try_into()
+        .expect("one Gallery section selector");
+    tester
+        .mounted()
+        .unwrap()
+        .write_binding(group, "value")
+        .expect("Gallery section binding")
+        .path
+}
+
 fn revision(
     pack: &mut RegistryFixture,
     theme: &str,
@@ -1240,13 +1256,19 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     let gallery = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
     let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
-    let tab = mounted_path(&ui, "gallery_tab");
-    let transfer = mounted_path(&ui, "craft::transfer_active");
-    assert!(ui.store.set(transfer, true.into()));
+    let section = gallery_section(&ui);
     let mut sources = BTreeSet::new();
-    for page in ["workspace", "craft", "data"] {
-        let _ = ui.store.set(tab, text(page));
+    for page in 1u64..=3 {
+        assert!(ui.store.commit_local_value(section, page.into()).is_some());
         ui.pump(Duration::ZERO).unwrap();
+        if page == 2 {
+            ui.click(
+                &Finder::Label("Show transfer activity").and(Finder::Role(SemanticsRole::Switch)),
+                true,
+            )
+            .unwrap();
+            ui.pump(Duration::ZERO).unwrap();
+        }
         sources.extend(live_component_sources(&pack, &ui, &gallery));
     }
     for token in TOKENS {
@@ -1556,8 +1578,8 @@ frame &reload_scroll(key: "reload_scroll", inset_end: 16px, offset_y: 16px, anch
         let mut tables = Tables::default();
         let mut grids = GridMounts::default();
         if kind == "app" {
-            let tab = mounted_path(&tester, "gallery_tab");
-            assert!(tester.store.set(tab, text("data")));
+            let section = gallery_section(&tester);
+            assert!(tester.store.commit_local_value(section, 3u64.into()).is_some());
         }
         tester
             .pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
@@ -1702,8 +1724,12 @@ fn reload_scroll_viewport(tester: &FretTester) -> NodeId {
         .id
 }
 
+#[track_caller]
 fn mounted_path(tester: &FretTester, name: &str) -> fret_data::PathId {
     let mount = tester.mounted().unwrap();
+    if let Some(path) = mount.state_path(None, name) {
+        return path;
+    }
     if let Some(path) = tester.store.find_path(&mount.namespace().qualify(name)) {
         return path;
     }
