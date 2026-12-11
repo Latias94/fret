@@ -254,6 +254,79 @@ export component Main() {
 }
 
 #[test]
+fn settled_layout_on_another_surface_leaves_local_readers_idle() {
+    use fret_core::{Direction, layout::RootSizing};
+
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fret.toml", "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[i18n]\ncanonical = 'locales/en.ftl'\nlocales = ['fr']\n");
+    fs.insert_text("locales/en.ftl", "label = Label\n");
+    fs.insert_text("locales/fr.ftl", "label = Libellé\n");
+    fs.insert_text(
+        "src/main.fret",
+        r#"@fret(1)
+extern readonly height: Int
+export component Left() { frame &panel(w: 120px, h: height * 1px) }
+export component Right() {
+    col &host(w: 120px, h: 100px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        text &orientation($view.is_rtl ? "rtl" : "ltr")
+        if $view.is_rtl { text &right("rtl") } else { text &left("ltr") }
+        text &translation(t("label"))
+        button &focus(focusable: true) @focus(request: 0)
+        frame &popup(w: 12px, h: 12px) @portal(to: &host) @anchor_to(&focus)
+    }
+}
+"#,
+    );
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let height = store.path("height");
+    assert!(store.set(height, 20_i64.into()));
+    store.set_system_locale(Some("en"), Direction::Ltr);
+    let options = BundleMountOptions {
+        extern_paths: &[height],
+        ..Default::default()
+    };
+    let mut left = bundle
+        .mount("Left", &mut tree, &mut store, options)
+        .unwrap();
+    let mut right = bundle
+        .mount("Right", &mut tree, &mut store, options)
+        .unwrap();
+    let viewport = ViewportMetrics::new([200.0, 160.0]);
+    let (left_root, right_root) = (left.root(), right.root());
+    let popup = right.named_node("popup").unwrap();
+    let label = right.named_node("translation").unwrap();
+    tree.layout(LayoutPass::new(viewport).for_root(left_root, RootSizing::Surface));
+    tree.layout(LayoutPass::new(viewport).for_root(right_root, RootSizing::Surface));
+    right.flush(&mut tree, &mut store).unwrap();
+    let opening = tree.opening_id(popup).unwrap();
+    assert_eq!(text(&tree, label), "Label");
+    tree.clear_dirty();
+    assert!(store.set(height, 40_i64.into()));
+    left.flush(&mut tree, &mut store).unwrap();
+    tree.layout(LayoutPass::new(viewport).for_root(left_root, RootSizing::Surface));
+    let measured = measure(|| right.flush(&mut tree, &mut store).unwrap());
+    assert_eq!(measured.bytes_total, 0, "{measured:?}");
+    assert_eq!(right.last_flush_node_count(), 0);
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert_eq!(tree.focused(), None);
+    assert!(right.named_node("left").is_some());
+    store.set_system_locale(Some("fr"), Direction::Ltr);
+    right.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(right.last_flush_node_count(), 1);
+    assert_eq!(text(&tree, label), "Libellé");
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    tree.layout(
+        LayoutPass::new(viewport)
+            .for_root(right_root, RootSizing::Surface)
+            .with_direction(Direction::Rtl),
+    );
+    right.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, right.named_node("orientation").unwrap()), "rtl");
+    assert!(right.named_node("right").is_some());
+}
+
+#[test]
 fn five_thousand_node_reload_keeps_occupants_and_drafts() {
     let source = hud(
         4_993,
