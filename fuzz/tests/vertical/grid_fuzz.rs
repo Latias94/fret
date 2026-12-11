@@ -9,16 +9,16 @@ use fret_grid::{
 use fret_test::FretTester;
 
 const GRID_SOURCE: &str = r#"@fret(1)
-template Main {
-    data_grid &grid {
-        key: "grid"
-        tile-width: 32
-        tile-height: 24
-        header-height: 12
-        width: 160px
-        height: 96px
-        clip-children: true
-    }
+export component Main() {
+    data_grid &grid(
+        key: "grid",
+        tile_width: 32px,
+        tile_height: 24px,
+        header_height: 12px,
+        w: 160px,
+        h: 96px,
+        overflow: .clip,
+    )
 }
 "#;
 

@@ -1,14 +1,19 @@
 [
-  {"SetLocalState": {"path": "count", "value": {"I64": 3}}},
-  {"UpsertNode": {
-    "parent": {"Template": "Main"},
-    "node": {
-      "tag": "viewport",
-      "entries": [],
-      "children": [],
-      "span": {"file_id": 0, "start": 0, "len": 0},
-      "exported": false,
-      "has_block": false
-    }
-  }}
+  {
+    "op": "UpdateState",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "count",
+    "expect": {"presence": "present", "declaration": "state count: Int = 1"},
+    "replacement": "state count: Int = 3"
+  },
+  {
+    "op": "InsertBefore",
+    "expect": {
+      "parent": {"document": "entry.fret", "owner": "Main", "kind": "node", "site": ["&root"]},
+      "anchor": {"document": "entry.fret", "owner": "Main", "kind": "node", "site": ["&root", "&status"]},
+      "previous": null
+    },
+    "replacement": "viewport(w: 32px, h: 32px)",
+    "handle": null
+  }
 ]

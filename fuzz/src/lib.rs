@@ -5,13 +5,14 @@ mod cpu_raster;
 mod data_patch;
 mod lsp_incremental;
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 pub use a11y_actions::{A11yActionsReport, a11y_actions};
 pub use cpu_raster::{CpuRasterReport, cpu_raster};
 pub use data_patch::{DataPatchReport, data_patch};
 pub use lsp_incremental::{LspIncrementalReport, lsp_incremental};
 
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{
     ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeKind,
     NodeStyle, PointerButton, PointerId, UiTree, Utf16Range,
@@ -23,15 +24,24 @@ use fret_core::{
     text::{TextEditConfig, TextLayoutCache, TextStyle},
 };
 use fret_data::{
-    BlueprintDraft, BlueprintError, DataStore, MountId, PatchOp, PathInterner, SandboxPolicy,
-    UiBlueprint, ValidationIssue,
+    BlueprintDraft, BlueprintError, DataStore, MountId, SandboxLimit, SandboxPolicy, SourceSpan,
+    UiBlueprint, ValidationIssue, ValidationKind,
     asset::{AssetUri, InvalidAssetUri},
-    expr::{CompiledExpr, ExprError},
     parse_blueprint,
-    patch::{DebugMap, FretbArchive, FretbError, FretbHost},
-    schema::{EngineRegistryPins, EngineSchemaManifest},
+    patch::patch_blueprint,
+    runtime::{BundleError, FretBundle, ModArchive},
+};
+use fret_loader::{
+    DOMAIN_CONTENT, FRETB_HEADER_LEN, FRETPAK_MAGIC, LoadError, MountProfile, SectionKind,
+    blake3_128, blake3_128_domain, verify_fretb_envelope, verify_fretpak_envelope,
 };
 use fret_test::stateful::{Observations, UiOp, decode_ops, run_ops};
+use fret_tooling::{
+    Source,
+    catalog::TagScope,
+    patch::{PatchBatch, PatchOp as ToolingPatchOp, PatchSnapshot, plan_patch},
+    standard_descriptor_catalog,
+};
 
 pub const MAX_INPUT_BYTES: usize = 4096;
 pub const MAX_FRETB_BYTES: usize = 16_384;
@@ -47,12 +57,17 @@ pub fn blueprint(input: &[u8]) -> Option<Result<UiBlueprint, BlueprintError>> {
     Some(parse_blueprint(bounded_text(input)?))
 }
 
-pub fn expression(input: &[u8]) -> Option<Result<CompiledExpr, ExprError>> {
+pub fn expression(
+    input: &[u8],
+) -> Option<Result<fret_syntax::Parse, Vec<fret_syntax::Diagnostic>>> {
     let source = bounded_text(input)?;
-    let mut paths = PathInterner::default();
-    Some(CompiledExpr::compile_expr(source, |path| {
-        paths.intern(path)
-    }))
+    let parsed = fret_syntax::parse_expr(source);
+    assert_eq!(parsed.lossless_print(), source);
+    if parsed.is_ok() {
+        Some(Ok(parsed))
+    } else {
+        Some(Err(parsed.diagnostics().to_vec()))
+    }
 }
 
 pub fn asset_uri(input: &[u8]) -> Option<Result<AssetUri, InvalidAssetUri>> {
@@ -63,22 +78,21 @@ pub fn asset_uri(input: &[u8]) -> Option<Result<AssetUri, InvalidAssetUri>> {
     Some(parsed)
 }
 
-pub fn patch_batch(input: &[u8]) -> Option<Result<(), Vec<ValidationIssue>>> {
-    let ops: Vec<PatchOp> = serde_json::from_str(bounded_text(input)?).ok()?;
-    let document = parse_blueprint(
-        r#"@fret(1)
+const PATCH_FIXTURE: &str = r#"@fret(1)
 
-state count: Int = 1
-computed total: Value = count
-template Main {
-    text &status {
-        value: total
+export component Main() {
+    state count: Int = 1
+    computed total: Int = count
+    col &root {
+        text &status(f"{total}")
     }
 }
-"#,
-    )
-    .expect("the sandbox fixture must parse");
-    let mut draft = BlueprintDraft::new(document);
+"#;
+
+pub fn patch_batch(input: &[u8]) -> Option<Result<(), Vec<ValidationIssue>>> {
+    let ops: Vec<ToolingPatchOp> = serde_json::from_str(bounded_text(input)?).ok()?;
+    let document = parse_blueprint(PATCH_FIXTURE).expect("the sandbox fixture must parse");
+    let draft = BlueprintDraft::new(document);
     let namespace = MountId("mod.sample".into());
     let mut policy = SandboxPolicy::for_mount(namespace.clone());
     policy.limits.max_patch_ops_per_batch = 2;
@@ -86,19 +100,75 @@ template Main {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = draft
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            Some(namespace.clone()),
+            &policy,
+        )
         .expect("the sandbox fixture must mount");
 
-    let source_before = draft.clone();
     let tree_before = tree.snapshot(SnapshotMode::Public);
     let store_before = store.snapshot();
-    let result = draft.apply(&mut tree, &mut store, &mut mounted, &policy, ops);
-    if result.is_err() {
-        assert_eq!(draft.source(), source_before.source());
-        assert_eq!(
-            BlueprintDraft::from_mounted(&mounted).source(),
-            source_before.source(),
+
+    let result: Result<(), Vec<ValidationIssue>> = (|| {
+        if ops.len() > policy.limits.max_patch_ops_per_batch {
+            return Err(vec![ValidationIssue {
+                kind: ValidationKind::Limit(SandboxLimit::PatchOpsPerBatch),
+                span: SourceSpan::default(),
+                message: format!(
+                    "PatchOpsPerBatch limit of {} exceeded",
+                    policy.limits.max_patch_ops_per_batch
+                ),
+            }]);
+        }
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "entry.fret".into(),
+            Source::new("entry.fret", PATCH_FIXTURE),
         );
+        let mut tag_scopes = BTreeMap::new();
+        tag_scopes.insert("entry.fret".into(), TagScope::default());
+        let snapshot = PatchSnapshot {
+            entry: "entry.fret".into(),
+            sources,
+            context: Default::default(),
+            catalog: standard_descriptor_catalog(),
+            tag_scopes,
+        };
+        let batch = PatchBatch {
+            protocol: 2,
+            baseline: snapshot.baseline(),
+            ops,
+        };
+        let plan = plan_patch(&snapshot, &batch, None).map_err(|error| {
+            vec![ValidationIssue {
+                kind: ValidationKind::Blueprint,
+                span: SourceSpan::default(),
+                message: error.to_string(),
+            }]
+        })?;
+        let patched_text = plan
+            .drafts
+            .get("entry.fret")
+            .map(Source::text)
+            .unwrap_or(PATCH_FIXTURE);
+        let candidate = parse_blueprint(patched_text).map_err(|error| vec![error.into()])?;
+        // Preflight sandbox admission on a throwaway draft so typed `ValidationIssue`
+        // kinds (such as `ValidationKind::Tag`) are preserved before live reload.
+        let _ = BlueprintDraft::new(candidate.clone()).mount(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            "Main",
+            Some(namespace),
+            &policy,
+        )?;
+        patch_blueprint(&mut tree, &mut store, &mut mounted, candidate)
+            .map_err(|error| vec![error.into()])
+    })();
+
+    if result.is_err() {
         assert_eq!(tree.snapshot(SnapshotMode::Public), tree_before);
         assert_eq!(store.snapshot(), store_before);
     }
@@ -119,201 +189,213 @@ pub fn stateful_ui(input: &[u8]) -> (Vec<UiOp>, Observations) {
 }
 
 struct ReferenceFretb {
-    manifest: EngineSchemaManifest,
-    v2: Vec<u8>,
-    v1: Vec<u8>,
-    fretsym: Vec<u8>,
+    fretb: Vec<u8>,
+    fretpak: Vec<u8>,
+    binding_hash: [u8; 16],
 }
 
 fn reference_fretb() -> &'static ReferenceFretb {
     static REFERENCE: OnceLock<ReferenceFretb> = OnceLock::new();
     REFERENCE.get_or_init(|| {
-        let source = r#"@fret(1)
-extern count: Int
-action apply(Int)
-template Screen {
-    box {
-        width: 100%;
-        button {
-            key: "apply";
-            value: f"Step {count}";
-            width: 120px;
-            on click => emit apply(count + 1);
+        let host_source = r##"@fret(1)
+extern readonly count: Int = "count"
+action apply(Int) = "apply"
+tokens Palette {
+    accent: Color = #3b82f6
+}
+export component Screen() {
+    frame &card(w: 100%, bg: $Palette.accent) as export part card: Skin<Paint> {
+        button(key: "apply", w: 120px) {
+            on click => emit apply(count + 1)
+            text(f"Step {count}")
         }
     }
 }
+"##;
+        let mod_source = r#"@fret(1)
+@mod override Screen {
+    part card {
+        when .hover { opacity: 0.5 }
+    }
+}
 "#;
-        let module = parse_blueprint(source)
-            .expect("reference .fretb blueprint parses")
-            .compile(&[])
-            .expect("reference .fretb blueprint compiles");
-        let digest = "0".repeat(64);
-        let manifest = module
-            .engine_schema_manifest(
-                1,
-                EngineRegistryPins {
-                    intrinsics: digest.clone(),
-                    codecs: digest.clone(),
-                    directives: digest.clone(),
-                    capabilities: digest.clone(),
-                    reflection: digest,
-                },
-            )
-            .expect("reference manifest builds");
-        let (ir, debug) = module.compiled_ir().expect("reference IR builds");
-        let v2 = ir
-            .to_fretb(&manifest, &[])
-            .expect("reference FRETB2 encodes");
-        let v1 = ir
-            .to_fretb_v1(&manifest, &[])
-            .expect("reference FRETB1 encodes");
-        let fretsym = debug.to_fretsym(&v2).expect("reference FRETSYM encodes");
+        let mut fs = MemoryPackageFs::new();
+        fs.insert_text("fret.toml", "[workspace]\nmembers = ['host', 'patch']\n");
+        fs.insert_text(
+            "host/fret.toml",
+            "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[exports]\n'.' = 'src/main.fret'\n",
+        );
+        fs.insert_text("host/src/main.fret", host_source);
+        fs.insert_text(
+            "patch/fret.toml",
+            "[package]\nname = 'patch'\nversion = '1.0.0'\nrole = 'mod'\nentry = 'src/main.fret'\n[mod]\ntarget = 'app'\ntarget_version = '>=1.0, <2.0'\n",
+        );
+        fs.insert_text("patch/src/main.fret", mod_source);
+
+        let app_out = compile_package(&fs, "host", None, &CompileOptions::default());
+        let fretb = app_out
+            .fretb
+            .unwrap_or_else(|| panic!("reference ABI v1 .fretb compiles: {:?}", app_out.diagnostics));
+        let binding_hash: [u8; 16] = fretb[16..32]
+            .try_into()
+            .expect("64-byte ABI v1 .fretb header carries 16-byte binding hash");
+
+        let mod_out = compile_package(
+            &fs,
+            "patch",
+            None,
+            &CompileOptions {
+                pack_mod: true,
+                ..Default::default()
+            },
+        );
+        let fretpak = mod_out
+            .fretpak
+            .unwrap_or_else(|| panic!("reference ABI v1 .fretpak compiles: {:?}", mod_out.diagnostics));
+
         ReferenceFretb {
-            manifest,
-            v2,
-            v1,
-            fretsym,
+            fretb,
+            fretpak,
+            binding_hash,
         }
     })
 }
 
-/// Returns a deterministic valid FRETB2 archive matching the fuzz verifier manifest.
+/// Returns a deterministic valid ABI v1 `.fretb` bundle matching the fuzz verifier profile.
 #[must_use]
-pub fn sample_fretb_v2() -> &'static [u8] {
-    &reference_fretb().v2
+pub fn sample_fretb() -> &'static [u8] {
+    &reference_fretb().fretb
 }
 
-/// Returns a deterministic valid legacy FRETB1 archive matching the fuzz verifier manifest.
+/// Returns a deterministic valid ABI v1 `.fretpak` mod archive matching the fuzz verifier profile.
 #[must_use]
-pub fn sample_fretb_v1() -> &'static [u8] {
-    &reference_fretb().v1
+pub fn sample_fretpak() -> &'static [u8] {
+    &reference_fretb().fretpak
 }
-
-/// Returns a deterministic valid FRETSYM debug map matching [`sample_fretb_v2`].
-#[must_use]
-pub fn sample_fretsym() -> &'static [u8] {
-    &reference_fretb().fretsym
-}
-
-const FRETB_HEADER_BYTES: usize = 20 + 64;
 
 fn repair_fretb_digest(bytes: &mut [u8]) {
-    if bytes.len() >= FRETB_HEADER_BYTES {
-        let payload = &bytes[FRETB_HEADER_BYTES..];
-        let raw = fret_data::sha256_digest(payload);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for (i, &byte) in raw.iter().enumerate() {
-            bytes[20 + i * 2] = HEX[usize::from(byte >> 4)];
-            bytes[20 + i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
-        }
+    if bytes.len() >= FRETB_HEADER_LEN {
+        let digest = blake3_128_domain(DOMAIN_CONTENT, &bytes[..48], &bytes[FRETB_HEADER_LEN..]);
+        bytes[48..FRETB_HEADER_LEN].copy_from_slice(&digest);
     }
 }
 
-/// Builds deterministic layer-specific FRETB2 mutations whose outer container SHA-256 digest
-/// is recomputed (except for the digest corruption case), allowing corpus tests and fuzzers
-/// to penetrate past framing into proof, manifest pin, TOC, and record decoding.
+/// Builds deterministic layer-specific ABI v1 `.fretb` and `.fretpak` mutations whose outer
+/// `BLAKE3_128` content digest is recomputed (except for the digest corruption cases), allowing
+/// corpus tests and fuzzers to penetrate past framing into binding hash, reserved padding,
+/// section directory, static admission, type table, expression DAG, and `.fretpak` checks.
 #[must_use]
 pub fn sample_fretb_layer_mutations() -> Vec<(&'static str, Vec<u8>)> {
-    let base = sample_fretb_v2();
-    let payload = &base[FRETB_HEADER_BYTES..];
-    let proof_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-    let manifest_offset = FRETB_HEADER_BYTES + 4 + proof_len;
-    let toc_len_offset = manifest_offset + 64;
-    let toc_len =
-        u32::from_le_bytes(base[toc_len_offset..toc_len_offset + 4].try_into().unwrap()) as usize;
-    let record_offset = toc_len_offset + 4 + toc_len;
+    let base = sample_fretb();
+    let profile = MountProfile::default();
+    let parsed = FretBundle::from_fretb(base, &profile).expect("reference .fretb verifies");
 
-    // 1. Corrupt outer digest only -> FretbError::Digest.
+    // 1. Corrupt magic byte -> LoadError::InvalidHeaderOrDigest.
+    let mut bad_magic = base.to_vec();
+    bad_magic[0] ^= 0xff;
+
+    // 2. Corrupt outer BLAKE3_128 content digest -> LoadError::InvalidHeaderOrDigest.
     let mut bad_digest = base.to_vec();
-    bad_digest[20] = if bad_digest[20] == b'0' { b'1' } else { b'0' };
+    bad_digest[48] ^= 0x55;
 
-    // 2. Corrupt proof section + repair outer digest -> penetrates digest check into proof decode.
-    let mut bad_proof = base.to_vec();
-    if proof_len > 0 {
-        bad_proof[FRETB_HEADER_BYTES + 4] ^= 0xff;
+    // 3. Corrupt 16-byte host_schema_hash + repair digest -> LoadError::BindingOrVersionMismatch.
+    let mut bad_binding_hash = base.to_vec();
+    bad_binding_hash[16] ^= 0x01;
+    repair_fretb_digest(&mut bad_binding_hash);
+
+    // 4. Dirty zero-padded reserved header byte + repair digest -> LoadError::InvalidHeaderOrDigest.
+    let mut bad_header_padding = base.to_vec();
+    bad_header_padding[11] = 1;
+    repair_fretb_digest(&mut bad_header_padding);
+
+    // 5. Corrupt section directory entry offset/length + repair digest -> LoadError::InvalidHeaderOrDigest.
+    let mut bad_section_dir = base.to_vec();
+    bad_section_dir[FRETB_HEADER_LEN + 8] ^= 0x01;
+    repair_fretb_digest(&mut bad_section_dir);
+
+    // 6. Corrupt 0x01 StaticAdmission summary + repair digest.
+    let mut bad_admission = base.to_vec();
+    if let Some(entry) = parsed.section_entry(SectionKind::StaticAdmission) {
+        let off = entry.byte_offset as usize;
+        if off + 47 < bad_admission.len() {
+            // Corrupt reserved trailing bytes in the 48-byte StaticAdmission record.
+            bad_admission[off + 47] = 0x7f;
+        }
     }
-    repair_fretb_digest(&mut bad_proof);
+    repair_fretb_digest(&mut bad_admission);
 
-    // 3. Corrupt 64-byte manifest pin + repair outer digest -> penetrates digest & proof into manifest check.
-    let mut bad_manifest_pin = base.to_vec();
-    bad_manifest_pin[manifest_offset] = if bad_manifest_pin[manifest_offset] == b'0' {
-        b'f'
-    } else {
-        b'0'
-    };
-    repair_fretb_digest(&mut bad_manifest_pin);
-
-    // 4. Corrupt TOC span entry + repair outer digest -> penetrates digest & proof into TOC validation.
-    let mut bad_toc = base.to_vec();
-    if toc_len > 4 {
-        bad_toc[toc_len_offset + 4] ^= 0x01;
+    // 7. Corrupt 0x0D FlatExprDag bytecode + repair digest -> penetrates into DAG verifier.
+    let mut bad_expr_dag = base.to_vec();
+    if let Some(entry) = parsed.section_entry(SectionKind::FlatExprDag) {
+        let off = entry.byte_offset as usize;
+        let len = entry.byte_len as usize;
+        if len > 0 && off + len <= bad_expr_dag.len() {
+            bad_expr_dag[off + len - 1] ^= 0xff;
+        }
     }
-    repair_fretb_digest(&mut bad_toc);
+    repair_fretb_digest(&mut bad_expr_dag);
 
-    // 5. Corrupt template record bytes + repair outer digest -> penetrates TOC into template decode.
-    let mut bad_record = base.to_vec();
-    if record_offset + 8 < bad_record.len() {
-        let last = bad_record.len() - 1;
-        bad_record[last] ^= 0x7f;
-    }
-    repair_fretb_digest(&mut bad_record);
-
-    // 6. Corrupt FRETSYM binding digest & symbol table bytes.
-    let mut bad_fretsym = sample_fretsym().to_vec();
-    if bad_fretsym.len() > 24 {
-        bad_fretsym[20] ^= 0x33;
-        let last = bad_fretsym.len() - 1;
-        bad_fretsym[last] ^= 0x55;
+    // 8. Corrupt .fretpak outer payload digest -> LoadError::InvalidHeaderOrDigest.
+    let mut bad_fretpak_digest = sample_fretpak().to_vec();
+    if let Some(last) = bad_fretpak_digest.last_mut() {
+        *last ^= 0x33;
     }
 
     vec![
+        ("bad_magic", bad_magic),
         ("bad_digest", bad_digest),
-        ("bad_proof", bad_proof),
-        ("bad_manifest_pin", bad_manifest_pin),
-        ("bad_toc_span", bad_toc),
-        ("bad_record", bad_record),
-        ("bad_fretsym", bad_fretsym),
+        ("bad_binding_hash", bad_binding_hash),
+        ("bad_header_padding", bad_header_padding),
+        ("bad_section_dir", bad_section_dir),
+        ("bad_admission", bad_admission),
+        ("bad_expr_dag", bad_expr_dag),
+        ("bad_fretpak_digest", bad_fretpak_digest),
     ]
 }
 
-/// Exercises `.fretb` archive framing, template decoding, proof/digest admission,
-/// sandbox policy checks, and `.fretsym` debug map parsing against arbitrary bytes.
-pub fn decode_fretb(input: &[u8]) -> Option<Result<(), FretbError>> {
+fn bundle_load_error(error: BundleError) -> LoadError {
+    match error {
+        BundleError::Load(load) => load,
+        _ => LoadError::InvalidHeaderOrDigest,
+    }
+}
+
+/// Exercises ABI v1 `.fretb` and `.fretpak` framing, `BLAKE3_128` digests, pinned binding hashes,
+/// section directory zero-padding, type tables, flat expression DAG verification, and strict
+/// signature/profile rejection against arbitrary untrusted bytes.
+pub fn decode_fretb(input: &[u8]) -> Option<Result<(), LoadError>> {
     if input.len() > MAX_FRETB_BYTES {
         return None;
     }
     let reference = reference_fretb();
-    let host = FretbHost::new(&reference.manifest, &[]).expect("reference host builds");
+    let profile = MountProfile::default();
+    let strict_signed = MountProfile {
+        require_ed25519_signature: true,
+        ..MountProfile::default()
+    };
 
-    if let Ok(archive) = FretbArchive::open(input) {
-        let names: Vec<String> = archive
-            .templates()
-            .take(16)
-            .map(|entry| entry.name().to_owned())
-            .collect();
-        for name in names {
-            let _ = archive.decode_template(&name);
-        }
+    let _ = verify_fretb_envelope(input, None, &profile, blake3_128_domain, |_, _| false);
+    let _ = verify_fretpak_envelope(
+        input,
+        profile.max_mod_pak_bytes,
+        blake3_128_domain,
+        blake3_128,
+    );
+    let _ = FretBundle::from_fretb(input, &strict_signed);
+
+    if input.starts_with(&FRETPAK_MAGIC) {
+        let _ = FretBundle::from_fretb(input, &profile);
+        let outcome = ModArchive::from_fretpak(input, &profile)
+            .map(|_| ())
+            .map_err(bundle_load_error);
+        return Some(outcome);
     }
 
-    let _ = DebugMap::from_fretsym(input, &reference.v2);
-
-    let namespace = MountId("fuzz.mod".into());
-    let sandbox = SandboxPolicy::for_mount(namespace.clone());
-    let _ = host.load_fretb(input, &sandbox, Some(&namespace));
-
-    let trusted = host.load_fretb(input, &SandboxPolicy::trusted(), None);
-    if let Ok(module) = &trusted
-        && let Ok((ir, _)) = module.compiled_ir()
-        && let Ok(reencoded) = ir.to_fretb(&reference.manifest, &[])
-    {
-        assert!(
-            host.load_fretb(&reencoded, &SandboxPolicy::trusted(), None)
-                .is_ok(),
-            "accepted .fretb archive must roundtrip cleanly",
-        );
-    }
-    Some(trusted.map(|_| ()))
+    let _ = ModArchive::from_fretpak(input, &profile);
+    let outcome = FretBundle::from_fretb_with_binding_hash(input, &profile, reference.binding_hash)
+        .map(|_| ())
+        .map_err(bundle_load_error);
+    Some(outcome)
 }
 
 /// Summary of one extreme layout and BiDi/IME torture pass.

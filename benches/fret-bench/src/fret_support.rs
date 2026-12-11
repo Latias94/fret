@@ -1,5 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     layout::{FlexDirection, LayoutPass, Length, ViewportMetrics},
@@ -12,10 +13,6 @@ use fret_data::{
         CompiledModule, CustomTagSpec, MountOptions, MountedBlueprint, VirtualAdapterError,
         VirtualAdapters, VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle,
         VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,
-    },
-    schema::{
-        AdapterDescriptor, AdapterTopology, EngineRegistryPins, EngineSchemaManifest,
-        FieldDescriptor, TagDescriptor, TypeDescriptor,
     },
 };
 use fret_render::{Color, DrawList};
@@ -32,25 +29,17 @@ pub fn compile(source: &str, tags: &[CustomTagSpec]) -> Arc<CompiledModule> {
         .expect("linked benchmark source")
 }
 
-pub fn archive(program: &CompiledModule) -> (Vec<u8>, EngineSchemaManifest) {
-    let fixture_digest = "0".repeat(64);
-    let manifest = program
-        .engine_schema_manifest(
-            1,
-            EngineRegistryPins {
-                intrinsics: fixture_digest.clone(),
-                codecs: fixture_digest.clone(),
-                directives: fixture_digest.clone(),
-                capabilities: fixture_digest.clone(),
-                reflection: fixture_digest,
-            },
-        )
-        .expect("benchmark schema pins");
-    let (ir, _) = program.compiled_ir().expect("portable benchmark IR");
-    let bytes = ir
-        .to_fretb(&manifest, program.custom_tags())
-        .expect("encode benchmark FRETB2");
-    (bytes, manifest)
+pub fn compile_fretb(source: &str) -> Vec<u8> {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'bench'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    );
+    fs.insert_text("src/main.fret", source);
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    output
+        .fretb
+        .unwrap_or_else(|| panic!("encode benchmark ABI v1 .fretb: {:?}", output.diagnostics))
 }
 
 pub fn spawn_child(tree: &mut UiTree, parent: NodeId, kind: NodeKind, style: NodeStyle) -> NodeId {
@@ -109,40 +98,9 @@ impl FrameOutput {
     }
 }
 
-const ADAPTER: &str = "bench.rows";
+const ADAPTER: &str = "rows";
 const WINDOW_CAPACITY: usize = 48;
 pub const WINDOW_OVERSCAN: usize = 2;
-
-fn viewport_descriptor() -> TagDescriptor {
-    let mut result =
-        CustomTagSpec::new("bench_viewport", &[]).descriptor("fret", 1, "bench.viewport");
-    result.adapters.push(AdapterDescriptor {
-        id: ADAPTER.into(),
-        viewport: "root".into(),
-        topology: AdapterTopology::Fixed,
-        dimensions: 1,
-        capacity: WINDOW_CAPACITY as u32,
-        row_type: Some("BenchRow".into()),
-        cell_type: None,
-        writable_fields: Default::default(),
-        reset: "bench.reset".into(),
-        lease: "bench.lease".into(),
-    });
-    result.types.push(TypeDescriptor {
-        id: "BenchRow".into(),
-        codec: "record".into(),
-        fields: [("label", "String"), ("index", "Int")]
-            .map(|(key, kind)| FieldDescriptor {
-                key: key.into(),
-                kind: kind.into(),
-                nullable: false,
-                required: true,
-                writable: false,
-            })
-            .into(),
-    });
-    result
-}
 
 #[derive(Debug)]
 struct RowKeys {
@@ -228,6 +186,7 @@ pub struct WindowedList {
     pub tree: UiTree,
     pub root: NodeId,
     pub viewport: NodeId,
+    pub content: NodeId,
     pub rows: usize,
     pub visible: Range<usize>,
     store: DataStore,
@@ -237,28 +196,43 @@ pub struct WindowedList {
 
 impl WindowedList {
     pub fn new(rows: usize, size: [u32; 2]) -> Self {
+        let total_height = rows as f32 * ROW_HEIGHT;
         let source = format!(
             r#"@fret(1)
-template Main {{
-    bench_viewport @virtual(adapter: "bench.rows") {{
-        key: "viewport"
-        width: 100vw; height: 100vh; scroll-axis: "vertical"
-        box {{ position: "absolute"; width: 1px; height: {}px; pointer-filter: "ignore-tree" }}
-        for row @virtual(adapter: "bench.rows", capacity: 48, overscan: 2) {{
-            text {{
-                value: row.label
-                position: "absolute"; inset-top: row.index * {ROW_HEIGHT}px
-                width: 100%; height: {ROW_HEIGHT}px; font-size: 12px; color: #ffffff
-                bg: #23324b
+export struct BenchRow {{
+    label: String,
+    index: Int,
+}}
+extern readonly rows: VirtualAdapter<BenchRow>
+export component Main() {{
+    scroll_view &viewport(
+        key: "viewport",
+        axis: .y,
+        w: 100vw,
+        h: 100vh,
+    ) {{
+        stack &content(
+            key: "content",
+            w: 100%,
+            h: {total_height}px,
+        ) {{
+            for row in @virtual(rows, extent: {ROW_HEIGHT}px, capacity: 48, overscan: 2) {{
+                text(
+                    row.label,
+                    anchor: .top_start,
+                    offset_y: row.index * {ROW_HEIGHT}px,
+                    w: 100%,
+                    h: {ROW_HEIGHT}px,
+                    font_size: 12px,
+                    color: #ffffff,
+                    bg: #23324b,
+                )
             }}
         }}
     }}
-}}"#,
-            rows as f32 * ROW_HEIGHT
+}}"#
         );
-        let tags = [CustomTagSpec::new("bench_viewport", &[])
-            .with_authoring_descriptor(viewport_descriptor)];
-        let program = compile(&source, &tags);
+        let program = compile(&source, &[]);
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let visible = row_window(0.0, size[1] as f32, rows);
@@ -279,10 +253,12 @@ template Main {{
         let viewport = tree
             .find_by_key(root, "viewport")
             .expect("authored viewport");
+        let content = tree.find_by_key(root, "content").expect("authored content");
         Self {
             tree,
             root,
             viewport,
+            content,
             rows,
             visible,
             store,
@@ -310,7 +286,7 @@ template Main {{
     }
 
     pub fn row_at(&self, index: usize) -> Option<NodeId> {
-        self.tree.children(self.viewport).iter().copied().find(|&node| {
+        self.tree.children(self.content).iter().copied().find(|&node| {
             matches!(self.mount.virtual_item_key(&self.tree, node), Some(fret_data::patch::VirtualItemKey::Row(ValueKey::I64(key))) if *key == index as i64)
         })
     }

@@ -1,9 +1,8 @@
 @fret(1)
 
 // A small panel with an authored width and a raw string.
-template Main {
-    box &panel {
-        width: 50%
+export component Main() {
+    frame &panel(w: 50%) {
         text(r#"Café — prêt"#)
     }
 }

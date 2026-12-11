@@ -115,11 +115,10 @@ fn activatable_stack(seat: SeatId) {
 
 fn calendar(months: usize) {
     let source = r#"@fret(1)
-template Main {
-    calendar {
-        key: "calendar"
-        col @part(grid) { key: "grid" }
-        box @part(next-month) { key: "next"; width: 50px; height: 20px; }
+export component Main() {
+    calendar(key: "calendar") {
+        col(key: "grid") as export part grid
+        frame(key: "next", w: 50px, h: 20px) as export part next_month
     }
 }
 "#;
@@ -185,13 +184,20 @@ template Main {
 
 fn table(rows: usize) {
     let mut ui = FretTester::mount_with_options(
-        parse_blueprint("@fret(1)\ntemplate Main { data_table { key: \"table\"; width: 120px; height: 80px; } }").unwrap(),
+        parse_blueprint(
+            "@fret(1)\nexport component Main() { data_table(key: \"table\", w: 120px, h: 80px) }",
+        )
+        .unwrap(),
         "Main",
         (120.0, 80.0),
         &[DATA_TABLE_TAG],
         DataStore::new(),
-        MountOptions { track_changes: true, ..Default::default() },
-    ).unwrap();
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let id = ui.tree.find_by_key(ui.root(), "table").unwrap();
     let mut tables = Tables::default();
     ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mounted, delta| {

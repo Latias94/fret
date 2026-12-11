@@ -6,7 +6,7 @@ use fret_bench::{
     FramePacer, Report,
     fixtures::PAGE_SIZE,
     fret_support::{
-        FrameOutput, archive, compile,
+        FrameOutput, compile, compile_fretb,
         offscreen::{Offscreen, capture_if_requested},
         retained_grid,
     },
@@ -15,13 +15,14 @@ use fret_bench::{
 use fret_core::{NodeId, NodeKind, UiTree};
 use fret_data::{
     DataStore, GpuAdmissionLimits, GpuSurfaceBounds, MountId, SandboxPolicy, UiValue,
-    parse_blueprint,
-    patch::{CompiledIr, MountOptions, patch_blueprint},
+    patch::MountOptions,
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_game::{
     combat::{DamageNumberEvent, DamageNumberMotion, DamageNumberPool, format_damage_into},
     mount::{GAME_TAGS, GameHudMount},
 };
+use fret_loader::MountProfile;
 use fret_render::Color;
 use serde_json::json;
 
@@ -48,19 +49,21 @@ fn telemetry() -> Report {
     const TELEMETRY: usize = 16;
     let mut source = String::from(
         r#"@fret(1)
-template Main {
-    col { width: 960px; height: 768px
-        row { height: 24px
+export component Main() {
+    col(w: 960px, h: 768px) {
+        row(h: 24px) {
 "#,
     );
     for channel in 0..TELEMETRY {
-        writeln!(source, r#"text("0") {{ key: "counter-{channel}"; width: 56px; height: 22px; white-space: "nowrap"; clip-children: true; font-size: 12px; color: #ffffff }}"#).unwrap();
+        writeln!(source, r#"text("0", key: "counter-{channel}", w: 56px, h: 22px, wrap: false, overflow: .clip, font_size: 12px, color: #ffffff)"#).unwrap();
     }
-    source.push_str(r#"}
-        game_damage_numbers { key: "damage"; width: 944px; height: 720px; pointer-filter: "ignore-tree"
-"#);
+    source.push_str(
+        r#"}
+        game_damage_numbers(key: "damage", w: 944px, h: 720px, hit: .none) {
+"#,
+    );
     for slot in 0..SLOTS {
-        writeln!(source, r#"text("0") @part(slot) {{ key: "damage-{slot}"; item-key: "{slot}"; position: "absolute"; inset-left: 0px; inset-top: 0px; width: 64px; height: 22px; clip-children: true; white-space: "nowrap"; font-size: 12px; color: #ffffff }}"#).unwrap();
+        writeln!(source, r#"text("0", key: "damage-{slot}", item_key: "{slot}", anchor: .top_start, offset_x: 0px, offset_y: 0px, w: 64px, h: 22px, overflow: .clip, wrap: false, font_size: 12px, color: #ffffff) as part slot"#).unwrap();
     }
     source.push_str("}}}");
 
@@ -227,10 +230,10 @@ fn scene() -> Report {
 }
 
 fn reload_source(alternate: bool) -> String {
-    let mut source = String::from("@fret(1)\ntemplate Main { col { key: \"page\"\n");
+    let mut source = String::from("@fret(1)\nexport component Main() { col(key: \"page\") {\n");
     let fill = if alternate { "#e77c95" } else { "#23324b" };
     for row in 0..49 {
-        writeln!(source, "row {{ key: \"row-{row}\"").unwrap();
+        writeln!(source, "row(key: \"row-{row}\") {{").unwrap();
         for cell in 0..101 {
             let color = if row == 0 && cell == 0 {
                 fill
@@ -239,7 +242,7 @@ fn reload_source(alternate: bool) -> String {
             };
             writeln!(
                 source,
-                "box {{ key: \"cell-{cell}\"; width: 8px; height: 8px; bg: {color} }}"
+                "frame(key: \"cell-{cell}\", w: 8px, h: 8px, bg: {color})"
             )
             .unwrap();
         }
@@ -250,12 +253,15 @@ fn reload_source(alternate: bool) -> String {
 }
 
 fn reload() -> Report {
-    let sources = [reload_source(false), reload_source(true)];
-    let module = compile(&sources[0], &[]);
+    let bundles = [false, true].map(|alternate| {
+        let bytes = compile_fretb(&reload_source(alternate));
+        FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap()
+    });
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    let options = BundleMountOptions::default();
+    let mut mount = bundles[0]
+        .mount("Main", &mut tree, &mut store, options)
         .unwrap();
     let root = mount.root();
     let changed = tree.find_by_key(root, "cell-0").unwrap();
@@ -268,19 +274,21 @@ fn reload() -> Report {
     let mut alternate = false;
     let report = sample(
         "HudReload5000",
-        "240 Hz hostless frames during keyed 5,000-node live reload every 24 frames. Parse before frame start, measure main-thread compile and patch publication plus layout and DrawList",
+        "240 Hz hostless frames during keyed 5,000-node verified ABI v1 binary reload every 24 frames. Compile and verify off-thread before frame start, measure main-thread reload publication plus layout and DrawList",
         |index| {
-            let patch = index.is_multiple_of(24).then(|| {
+            let candidate = index.is_multiple_of(24).then(|| {
                 alternate = !alternate;
-                parse_blueprint(&sources[usize::from(alternate)]).unwrap()
+                &bundles[usize::from(alternate)]
             });
-            let reloading = patch.is_some();
+            let reloading = candidate.is_some();
             let mut publication_ms = None;
             let deadline = pacer.start_frame(index);
             let measurement = measure(|| {
-                if let Some(patch) = patch {
+                if let Some(bundle) = candidate {
                     let start = std::time::Instant::now();
-                    patch_blueprint(&mut tree, &mut store, &mut mount, patch).unwrap();
+                    mount
+                        .reload(bundle, "Main", &mut tree, &mut store, options)
+                        .unwrap();
                     publication_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 }
                 output.extract(&mut tree, root, PAGE_SIZE);
@@ -318,22 +326,20 @@ fn reload() -> Report {
 }
 
 fn reject() -> Report {
-    let module = compile(
-        "@fret(1)\ntemplate Main { box { width: 128px; height: 64px; bg: #23324b } }",
-        &[],
+    let live_bytes = compile_fretb(
+        "@fret(1)\nexport component Main() { frame(w: 128px, h: 64px, bg: #23324b) }",
     );
+    let live_bundle = FretBundle::from_fretb(&live_bytes, &MountProfile::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    let mount = live_bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
         .unwrap();
     let mut output = FrameOutput::default();
     output.extract(&mut tree, mount.root(), PAGE_SIZE);
-    let candidate = compile(
-        "@fret(1)\ntemplate Main { box { isolate-layer: true; width: 256px; height: 256px } }",
-        &[],
+    let bytes = compile_fretb(
+        "@fret(1)\nexport component Main() { frame(isolation: .isolate, w: 256px, h: 256px) }",
     );
-    let (bytes, manifest) = archive(&candidate);
     let namespace = MountId("mod.bench".into());
     let mut policy = SandboxPolicy::for_mount(namespace.clone());
     policy.gpu_surface = Some(GpuSurfaceBounds {
@@ -345,17 +351,21 @@ fn reject() -> Report {
         max_isolated_layers: 0,
         ..policy.limits.gpu
     };
+    let profile = MountProfile::default();
     let live = tree.len();
     let revision = store.value_revision();
     let mut pacer = FramePacer::new(HZ);
     let mut boundary = String::new();
-    sample("HudRejectFretb", "Attempt to admit a FRETB2 isolated layer against a zero-layer host budget with an existing live mount. Verify rejection and draw the existing HUD", |index| {
+    sample("HudRejectFretb", "Attempt to admit an ABI v1 .fretb isolated layer against a zero-layer host budget with an existing live mount. Verify rejection and draw the existing HUD", |index| {
         let mut rejection = None;
         let deadline = pacer.start_frame(index);
         let measurement = measure(|| {
-            rejection = Some(match CompiledIr::load_fretb(&bytes, &manifest, &[], &policy, Some(&namespace)) {
-                Ok(candidate) => candidate.mount(&mut tree, &mut store, "Main", MountOptions {
-                    namespace: Some(namespace.clone()), ..Default::default()
+            rejection = Some(match FretBundle::from_fretb(&bytes, &profile) {
+                Ok(candidate) => candidate.mount("Main", &mut tree, &mut store, BundleMountOptions {
+                    namespace: Some(&namespace),
+                    profile,
+                    sandbox: Some(&policy),
+                    ..Default::default()
                 }).expect_err("over-budget mount").to_string(),
                 Err(error) => error.to_string(),
             });
