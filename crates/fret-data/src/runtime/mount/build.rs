@@ -1609,6 +1609,7 @@ impl Build<'_> {
             text_reveal_mask: 0,
             media_mask: 0,
             authored_pseudo_mask: fret_core::PseudoState::empty(),
+            authored_display: None,
             projected_text_hash: None,
             motion: None,
             host_slot_style: None,

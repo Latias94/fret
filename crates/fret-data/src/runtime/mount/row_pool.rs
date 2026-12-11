@@ -245,7 +245,7 @@ impl PreparedRowMount {
             if active {
                 mount.update_choreography(tree, store, None)?;
             }
-            mount.activate_events(tree, store, events, None, false);
+            mount.activate_events(tree, store, events, None, false, None);
             mount.bind_structure_reads(store);
             mount.bind_invalidation(tree, store);
             if active {
@@ -361,6 +361,7 @@ impl MountedBundle {
             node.text_reveal_mask = 0;
             node.media_mask = 0;
             node.authored_pseudo_mask = fret_core::PseudoState::empty();
+            node.authored_display = None;
             node.projected_text_hash = None;
             node.motion = None;
             ids.insert(staged, node.node);

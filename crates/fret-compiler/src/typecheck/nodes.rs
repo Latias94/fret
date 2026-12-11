@@ -747,7 +747,7 @@ impl Controller {
             "PinInput" | "pin_input" => PinInput,
             "Slider" | "slider" => Slider,
             "DragNumber" | "drag_number" => DragNumber,
-            "Meter" | "meter" => Meter,
+            "Meter" if explicit => Meter,
             "ScrollBar" | "scroll_bar" => ScrollBar,
             "ScrollArea" | "scroll_area" => ScrollArea,
             "SplitPane" | "split_pane" => SplitPane,

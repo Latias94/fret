@@ -748,6 +748,7 @@ struct Retained {
     text_reveal_mask: u8,
     media_mask: u8,
     authored_pseudo_mask: fret_core::PseudoState,
+    authored_display: Option<fret_core::layout::DisplayMode>,
     projected_text_hash: Option<u64>,
     motion: Option<Box<motion::Projection>>,
     host_slot_style: Option<Box<NodeStyle>>,
@@ -1031,7 +1032,7 @@ impl FretBundle {
                 return Err(error);
             }
         };
-        mount.activate_events(tree, store, events, None, false);
+        mount.activate_events(tree, store, events, None, false, None);
         mount.publish_sandbox_gpu(None, store, surface);
         mount.bind_structure_reads(store);
         mount.bind_invalidation(tree, store);

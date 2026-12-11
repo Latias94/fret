@@ -595,7 +595,15 @@ export component Main() {
 "#;
 
 fn feedback(tag: &str) -> (FretTester, ControlId) {
-    let mut ui = mount(&FEEDBACK.replace("OVERLAY", tag));
+    let source = if tag == "popover" {
+        FEEDBACK.replace(
+            "OVERLAY(key: \"overlay\", dismiss_on_backdrop: false)",
+            "popover(key: \"overlay\", dismiss_on_backdrop: false, dismiss_on_blur: false)",
+        )
+    } else {
+        FEEDBACK.replace("OVERLAY", tag)
+    };
+    let mut ui = mount(&source);
     let deck = control(&ui, "deck");
     ui.base
         .push_toast(

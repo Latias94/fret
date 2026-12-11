@@ -195,20 +195,7 @@ impl Checker<'_> {
                         }
                     }
                     K::ConstDecl | K::PureAlias | K::State | K::Computed | K::ContextDecl => {
-                        let scope = if matches!(node.kind(), K::ConstDecl | K::PureAlias) {
-                            Scope::Const
-                        } else {
-                            Scope::Component
-                        };
-                        let name = decl_name(node);
-                        if let Some(owner) =
-                            self.add_owner(site.in_scope(scope), node, name.clone())
-                            && let Some(value) = self.global(owner, module, node)
-                            && self.role == PackageRole::Library
-                            && scope == Scope::Const
-                        {
-                            self.emit_value(owner, node, &name, value, None);
-                        }
+                        let _ = self.global(site, module, node);
                     }
                     K::Action => self.action(site, node),
                     K::Component => {
@@ -395,8 +382,32 @@ impl Checker<'_> {
             self.error(site, node, "E216", "cyclic global value definition");
             return None;
         }
-        let site = Site { module, ..site };
-        let result = self.global_value(site, node);
+        let scope = if matches!(node.kind(), K::ConstDecl | K::PureAlias) {
+            Scope::Const
+        } else {
+            Scope::Component
+        };
+        let name = decl_name(node);
+        let owner_site = self.add_owner(
+            Site {
+                module,
+                owner: 0,
+                scope,
+                pseudo: false,
+            },
+            node,
+            name.clone(),
+        );
+        let result = owner_site.and_then(|owner_site| {
+            let value = self.global_value(owner_site, node);
+            if let Some(value) = &value
+                && self.role == PackageRole::Library
+                && scope == Scope::Const
+            {
+                self.emit_value(owner_site, node, &name, value.clone(), None);
+            }
+            value
+        });
         self.active_values.remove(&k);
         if let Some(value) = &result {
             self.globals.insert(k, value.clone());
@@ -3099,7 +3110,7 @@ impl Checker<'_> {
                     }
                     if matches!(k.as_str(), "extent" | "row_extent" | "col_extent")
                         && (v.ty != TY_LENGTH_ID
-                            || scalar(&v).is_some_and(|bits| {
+                            || scalar(&v).is_none_or(|bits| {
                                 let (unit, size) = super::expr::length_parts(bits);
                                 let size = f32::from_bits(size);
                                 unit == super::expr::LENGTH_PERCENT

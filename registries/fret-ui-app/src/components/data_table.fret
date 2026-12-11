@@ -183,12 +183,7 @@ export component DataTable(
             } else {
                 slot row {
                     if let window = adapter {
-                        for row in @virtual(
-                            window,
-                            extent: row_height * 1px,
-                            capacity: 128,
-                            overscan: 4,
-                        ) {
+                        for row in @virtual(window, extent: 30px, capacity: 128, overscan: 4) {
                             TableRow(row: row, selected: selected, row_height: row_height)
                                 as export part row = row {
                                 fill cell(row: row, relay: true) {

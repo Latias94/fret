@@ -1649,7 +1649,14 @@ impl UiTree {
             current,
         );
         let scope = trap.unwrap_or(root);
-        let current = current.filter(|&id| self.is_within(id, scope));
+        let current = current.filter(|&id| {
+            self.is_within(id, scope)
+                || self
+                    .layers()
+                    .layer(self.routed_root(id))
+                    .is_some_and(|layer| layer.kind == LayerKind::Persistent)
+                    && self.surface_ancestors(id).any(|node| node == scope)
+        });
         if let Some(from) = current
             && self.request_linked_logical_focus(root, seat, from, step, |tree, owner| {
                 tree.is_within(owner, scope)
@@ -2004,7 +2011,17 @@ impl UiTree {
                 let tab_stop =
                     self.can_focus(id) && eligible(id) && self.forwarded_focus(id, eligible) == id;
                 visit(id, rank, tab_stop.then_some(id));
-                pending.extend(self.inline_children(id).rev());
+                pending.extend(
+                    self.children(id)
+                        .iter()
+                        .copied()
+                        .filter(|&child| {
+                            self.layers()
+                                .layer(child)
+                                .is_none_or(|layer| layer.kind == LayerKind::Persistent)
+                        })
+                        .rev(),
+                );
             }
         }
     }

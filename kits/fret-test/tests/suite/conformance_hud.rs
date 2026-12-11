@@ -217,11 +217,6 @@ export component Scene() {
     assert_eq!(stick.movement(), [1.0, 0.0]);
     assert!(stick.sprinting());
     publish_stick(&mut ui, &stick);
-    eprintln!(
-        "diagnostic touch neutral={neutral:?} thumb={:?} translation={:?}",
-        point(&ui, thumb),
-        ui.tree.transform(thumb)
-    );
     assert!(point(&ui, thumb)[0] > neutral[0] + 16.0);
 
     touch(&mut ui, DOWN.at(SECOND_BUTTON_TOUCH, jump), None);

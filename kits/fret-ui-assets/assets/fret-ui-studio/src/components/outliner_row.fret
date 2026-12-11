@@ -3,6 +3,8 @@ import { Icon, Icons } from "@fret_ui/icons"
 
 import { StudioTokens } from "../themes/dark.fret"
 
+import { StudioDensityTokens } from "../themes/density.fret"
+
 import { StudioSelectionSkin } from "./icon_button.fret"
 
 import { StudioInputSkin } from "./scrub_number.fret"
@@ -102,6 +104,8 @@ export(package) component OutlinerPoolRow(
 ) {
     row(
         w: 1fr,
+        h: $StudioDensityTokens.density.row,
+        overflow: .clip,
         align_y: .center,
         skin: StudioSelectionSkin,
         key: "row",

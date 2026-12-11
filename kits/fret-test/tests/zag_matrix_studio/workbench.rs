@@ -322,14 +322,6 @@ LogConsole(rows: rows, empty_label: "No matching log entries") {
     let search = part(&ui, "search");
     let query_logs = |ui: &mut FretTester, query| {
         replace_text(ui, search, query);
-        let editor = ui.tree.text_edit(search).unwrap();
-        eprintln!(
-            "diagnostic log query={query:?}, draft={:?}, prop={:?}",
-            editor.draft(),
-            ui.mounted()
-                .unwrap()
-                .active_prop(&ui.store, search, "value")
-        );
         let output = ui.take_output();
         assert!(
             matches!(

@@ -1405,7 +1405,7 @@ impl UiTree {
         id: NodeId,
         text: impl Into<SmolStr>,
     ) -> Result<(), TreeError> {
-        use crate::layout::{AlignItems, Length, Overflow};
+        use crate::layout::{AlignItems, AxisSizing, Length, Overflow};
         use crate::text::WhiteSpace;
         let text = text.into();
         use crate::text::TextContent;
@@ -1419,8 +1419,19 @@ impl UiTree {
             || style.max_lines.is_some_and(|lines| lines.get() == 1),
             |leaf| leaf.max_lines.is_some_and(|lines| lines.get() == 1),
         );
-        let fixed =
+        let fixed_len =
             |length| matches!(length, Length::Px(value) if value.is_finite() && value >= 0.0);
+        let fixed_axis = |sizing: Option<AxisSizing>, legacy: Length| match sizing {
+            Some(AxisSizing::Fixed(length) | AxisSizing::Length(length)) => fixed_len(length),
+            Some(AxisSizing::Clamp { min, value, max }) => {
+                fixed_len(value)
+                    && (min == Length::Auto || fixed_len(min))
+                    && (max == Length::Auto || fixed_len(max))
+            }
+            Some(_) => false,
+            None => fixed_len(legacy),
+        };
+        let [w, h] = self.styles.sizing.get(id);
         let single_line = |value: &str| {
             !value.contains([
                 '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -1434,12 +1445,14 @@ impl UiTree {
             });
             align == Some(AlignItems::BASELINE)
         });
-        let hides_axis =
-            |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
+        let hides_axis = |axis| {
+            matches!(axis, Overflow::Hidden | Overflow::Clip)
+                || (axis == Overflow::Visible && flags.clip_children())
+        };
         if !matches!(self.text_content(id), Some(TextContent::Plain(old)) if single_line(old))
             || !single_line(&text)
-            || !fixed(layout.width)
-            || !fixed(layout.height)
+            || !fixed_axis(w, layout.width)
+            || !fixed_axis(h, layout.height)
             || !hides_axis(flags.overflow_x)
             || !hides_axis(flags.overflow_y)
             || !capped_to_one_line

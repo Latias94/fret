@@ -1468,11 +1468,12 @@ impl MountedBundle {
         };
         let mut staging = UiTree::new();
         staging.set_reduced_motion(tree.reduced_motion());
-        staging.set_root_language(
-            super::style::layout_direction(tree, self.root),
-            tree.root_locale().map(SmolStr::new),
-        );
         store.sync_tree_language(&mut staging);
+        let locale = tree
+            .root_locale()
+            .map(SmolStr::new)
+            .or_else(|| staging.root_locale().map(SmolStr::new));
+        staging.set_root_language(super::style::layout_direction(tree, self.root), locale);
         let mut candidate =
             bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reconcile)))?;
         candidate.virtual_placements.clear();
@@ -2135,6 +2136,11 @@ impl MountedBundle {
             node.material = matches!(node.defaults.kind, super::NodeKind::Box)
                 && matches!(tree.kind(node.node), Some(super::NodeKind::Custom { .. }));
             let reset_node = plan.reset || reset_sessions.contains(&node.node);
+            node.authored_display = if !reset_node {
+                old.as_ref().and_then(|old| old.authored_display)
+            } else {
+                None
+            };
             node.projected_text_hash = if !reset_node {
                 old.as_ref().and_then(|old| old.projected_text_hash)
             } else {
@@ -2207,6 +2213,19 @@ impl MountedBundle {
             .retain(|&id, _| managed.contains(&id) || exiting_portals.contains(&id));
         candidate.changed_properties.clear();
         candidate.inherit_control_changes(self, &managed);
+        let preserved_routes = if !plan.reset {
+            let mut map = super::events::PreservedRoutes::new();
+            for &id in &managed {
+                if !reset_sessions.contains(&id)
+                    && let Some(routes) = store.bundle_route_fingerprints(tree.id(), id)
+                {
+                    map.insert(id, routes);
+                }
+            }
+            (!map.is_empty()).then_some(map)
+        } else {
+            None
+        };
         self.clear_event_routes(tree, store);
         let surface = self.sandbox_presentation_surface(tree);
         candidate.publish_sandbox_gpu(Some(self), store, surface);
@@ -2257,7 +2276,14 @@ impl MountedBundle {
             }
         }
         if let Some(nodes) = window_nodes {
-            self.activate_events(tree, store, events, Some(&previous), plan.reset);
+            self.activate_events(
+                tree,
+                store,
+                events,
+                Some(&previous),
+                plan.reset,
+                preserved_routes.as_ref(),
+            );
             self.bind_structure_reads(store);
             self.bind_invalidation(tree, store);
             if let Some(dirty) = &mut self.invalidation {
@@ -2268,7 +2294,14 @@ impl MountedBundle {
             self.refresh_dirty(tree, store)?;
         } else {
             self.publish_nodes(tree, store)?;
-            self.activate_events(tree, store, events, Some(&previous), plan.reset);
+            self.activate_events(
+                tree,
+                store,
+                events,
+                Some(&previous),
+                plan.reset,
+                preserved_routes.as_ref(),
+            );
         }
         self.refresh_virtual_geometry(tree, store)?;
         self.install_shortcuts(tree, store)?;

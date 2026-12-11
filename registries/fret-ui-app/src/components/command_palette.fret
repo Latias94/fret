@@ -163,12 +163,7 @@ component CommandPalettePanel(
             as export part empty: Skin<Paint, Typography>
         for candidate in active_adapters key 0 {
             if let window = candidate {
-                for item in @virtual(
-                    window,
-                    extent: $AppDensityTokens.control.row_height,
-                    capacity: 64,
-                    overscan: 4,
-                ) {
+                for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                     CommandRow(item: item) as export part option = option {
                         export part option_label = option_label
                         export part shortcut = shortcut

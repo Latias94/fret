@@ -1038,12 +1038,17 @@ impl MountedBundle {
                 }
                 self.computed_styles.remove(&id);
             } else {
+                let authored_display = style.display_mode;
+                let current_display = tree.style(id).map(|current| current.display);
                 computed.publish(
                     style,
                     density,
+                    node.authored_display,
+                    current_display,
                     &mut tree.node_mut(id).map_err(tree_error)?,
                     &mut self.computed_styles,
                 )?;
+                node.authored_display = Some(authored_display);
             }
             if node.transform || transform.is_some() {
                 tree.node_mut(id)
@@ -1395,6 +1400,7 @@ impl MountedBundle {
             text_reveal_mask,
             media_mask,
             authored_pseudo_mask,
+            authored_display,
             projected_text_hash,
             motion,
             drag,
@@ -1440,6 +1446,7 @@ impl MountedBundle {
         node.text_reveal_mask = text_reveal_mask;
         node.media_mask = media_mask;
         node.authored_pseudo_mask = authored_pseudo_mask;
+        node.authored_display = Some(authored_display);
         node.projected_text_hash = projected_text_hash;
         if let Some(style) = host_slot_style {
             node.host_slot_style = Some(style);
@@ -2472,6 +2479,7 @@ struct Published {
     text_reveal_mask: u8,
     media_mask: u8,
     authored_pseudo_mask: PseudoState,
+    authored_display: DisplayMode,
     projected_text_hash: Option<u64>,
     motion: motion::Projection,
     drag: DragConfig,
@@ -4038,6 +4046,8 @@ impl<'a> Projection<'a> {
             tree.set_viewport_stretch_shrink(node, shrink)
                 .map_err(tree_error)?;
         }
+        let authored_display = self.style.display_mode;
+        let current_display = tree.style(node).map(|current| current.display);
         let mut target = tree.node_mut(node).map_err(tree_error)?;
         let host_slot_style = if retained.host_slot.is_some() {
             let resolved = self.computed.resolve_style(self.style, self.density);
@@ -4049,8 +4059,14 @@ impl<'a> Projection<'a> {
                 Some(Box::new(resolved))
             }
         } else {
-            self.computed
-                .publish(self.style, self.density, &mut target, computed)?;
+            self.computed.publish(
+                self.style,
+                self.density,
+                retained.authored_display,
+                current_display,
+                &mut target,
+                computed,
+            )?;
             None
         };
         if let Some(key) = self.key {
@@ -4248,6 +4264,7 @@ impl<'a> Projection<'a> {
             text_reveal_mask,
             media_mask,
             authored_pseudo_mask: self.local_pseudo_mask,
+            authored_display,
             projected_text_hash: self.projected_text_hash,
             motion: self.motion,
             drag: if visible {
@@ -4504,13 +4521,22 @@ impl ComputedLengths {
 
     fn publish(
         self,
-        style: NodeStyle,
+        mut style: NodeStyle,
         density: f32,
+        previous_display: Option<DisplayMode>,
+        current_display: Option<fret_core::layout::Display>,
         node: &mut fret_core::NodeMut<'_>,
         cache: &mut ComputedStyles,
     ) -> Result<(), BundleError> {
         if self == Self::default() {
             cache.remove(&node.id());
+            if previous_display == Some(style.display_mode)
+                && style.display_mode != DisplayMode::None
+                && current_display == Some(fret_core::layout::Display::None)
+            {
+                style.display = fret_core::layout::Display::None;
+                style.display_mode = DisplayMode::None;
+            }
             return node.set_style(style).map_err(tree_error);
         }
         if let Some(old) = cache.get_mut(&node.id())

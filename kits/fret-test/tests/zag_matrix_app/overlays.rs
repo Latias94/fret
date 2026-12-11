@@ -239,15 +239,7 @@ fn select_drag_inside_dialog_flips_and_reopens_with_a_fresh_layer_generation() {
     let mouse = PointerId::Mouse;
     ui.dispatch(PointerPhase::Move([0.0; 2]).at(mouse, start));
     let response = ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(mouse, start));
-    eprintln!(
-        "diagnostic select pressed {response:?}: {:?}",
-        ui.tree.pointer_capture(mouse)
-    );
     frame(&mut ui);
-    eprintln!(
-        "diagnostic select presented: {:?}",
-        ui.tree.pointer_capture(mouse)
-    );
     let generation = ui
         .tree
         .layer_open_generation(panel)
@@ -371,7 +363,6 @@ export component Main() {
     let exiting = opacity(&mut ui);
     assert!(exiting > 0.0 && exiting < 1.0);
     hover(&mut ui, at);
-    eprintln!("diagnostic tooltip {exiting} -> {}", opacity(&mut ui));
     assert!((opacity(&mut ui) - exiting).abs() < 0.01);
     advance(&mut ui, 120);
     assert_eq!(ui.tree.style(panel).unwrap().opacity, 1.0);
@@ -432,13 +423,6 @@ export component Main() {
     );
 
     let viewport = fret_render::Rect::new(0.0, 0.0, SIZE.0, SIZE.1);
-    eprintln!(
-        "diagnostic hover card: panel {:?}, scroll {:?}, tail {:?}, limit {:?}",
-        ui.tree.visual_bounds(panel),
-        ui.tree.visual_bounds(scroll),
-        ui.tree.visual_bounds(tail),
-        ui.tree.scroll_limit(scroll)
-    );
     assert!(ui.tree.scroll_limit(scroll)[1] > 100.0);
     assert_eq!(
         inspect_overlay_tail_reachability(&ui.tree, viewport, scroll, tail).verdict,
@@ -728,10 +712,6 @@ export component Main() {{
         ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, outside));
         frame(&mut ui);
         if dismisses {
-            eprintln!(
-                "diagnostic outside dismissal: {tag}, inside={inside:?}, outside={outside:?}, outside hit={:?}",
-                ui.tree.hit_test(ui.root(), outside)
-            );
             let write = commit(&mut ui, "shown", false.into());
             accept(&mut ui, &write, false.into());
             assert!(ui.tree.layer_open_generation(content).is_none(), "{tag}");

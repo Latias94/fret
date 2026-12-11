@@ -72,12 +72,7 @@ export component Combobox(
                 }
                 if virtualized {
                     if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                             ChoiceRow(
                                 key_value: item.id,
                                 label: item.label,
@@ -249,12 +244,7 @@ export component Autocomplete<T>(
                 }
                 if virtualized {
                     if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                             ChoiceRow(
                                 key_value: item.id,
                                 label: item.label,

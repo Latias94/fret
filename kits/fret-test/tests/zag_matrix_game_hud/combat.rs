@@ -166,11 +166,6 @@ fn cross_hotbar_bank_switch_updates_current_while_rtl_preserves_physical_banks()
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(left).aria_current(), Some(AriaCurrent::False));
     assert_eq!(a11y.node(right).aria_current(), Some(AriaCurrent::True));
-    eprintln!(
-        "diagnostic cross hotbar left {:?}, right {:?}",
-        ui.tree.visual_bounds(left),
-        ui.tree.visual_bounds(right)
-    );
     assert_eq!(center(&ui, left)[1], center(&ui, right)[1]);
     assert_ne!(ui.tree.style(right).unwrap().border_color, inactive);
     silent(&mut ui);
@@ -324,10 +319,6 @@ fn cast_terminal_states_replace_progress_and_ticks_with_distinct_statuses() {
     let start = ui.tree.visual_bounds(fill).unwrap();
     let rail = ui.tree.visual_bounds(track).unwrap();
     assert!((start.width / rail.width - 0.25).abs() < 0.01);
-    eprintln!(
-        "diagnostic cast fill={start:?}, track={rail:?}, rtl={}",
-        ui.tree.resolved_layout_direction(fill).is_rtl()
-    );
     assert!((start.x + start.width - rail.x - rail.width).abs() < 0.01);
     assert!(ui.tree.is_painted(tick));
 

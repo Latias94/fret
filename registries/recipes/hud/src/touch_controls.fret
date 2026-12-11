@@ -24,7 +24,7 @@ export component TouchControls(
     let zone_radius = max(24.0, radius) * $GameViewportTokens.scale
     let travel = max(
         0.0,
-        zone_radius - 17.0 * $GameViewportTokens.scale - $GameTokens.outline_width / 1dp,
+        zone_radius - 17.0 * $GameViewportTokens.scale - $GameTokens.outline_width / 1px,
     )
     row &controls(
         w: .fill,

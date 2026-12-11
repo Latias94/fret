@@ -387,14 +387,6 @@ export component Main() {
     active(&ui, editor, Some(aster));
 
     for accepted in [false, true] {
-        let point = center(&ui, aster);
-        let hit = ui.tree.hit_test(ui.root(), point);
-        eprintln!(
-            "diagnostic autocomplete aster={aster:?} hit={hit:?} hit_kind={:?} hit_part={:?} active={:?}",
-            hit.and_then(|id| ui.tree.kind(id)),
-            hit.and_then(|id| ui.mounted().unwrap().part(id)),
-            ui.tree.state_attr(aster, "data-active")
-        );
         click(&mut ui, aster);
         let write = commit(&mut ui, "picked", UiValue::from("Aster"));
         assert!(matches!(

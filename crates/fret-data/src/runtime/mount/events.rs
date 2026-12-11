@@ -10,11 +10,12 @@ use fret_core::{
     layout::Direction,
 };
 use fret_loader::{
-    ACTION_FLAG_HAS_SECRET_FIELD, ActionDesc, DagOwnerKind, EXTERN_FLAG_CONTAINS_SECRET,
-    EXTERN_FLAG_IS_OUTER_SECRET, EXTERN_FLAG_READONLY, OP_FIELD_OR_TUPLE_GET, OP_INDEX_LIST,
-    OP_IS_PROVIDED, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE,
-    OP_LOAD_STATE, OP_LOAD_TOKEN, OP_SELECT, TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET,
-    TAINT_PUBLIC, TY_BOOL_ID, blake3_64, type_assignable_to_slot,
+    ACTION_FLAG_HAS_SECRET_FIELD, ActionDesc, Blake3Hasher, DagOwnerKind,
+    EXTERN_FLAG_CONTAINS_SECRET, EXTERN_FLAG_IS_OUTER_SECRET, EXTERN_FLAG_READONLY, OP_CONST_COLOR,
+    OP_CONST_SCALAR, OP_FIELD_OR_TUPLE_GET, OP_INDEX_LIST, OP_IS_PROVIDED, OP_LOAD_CONTEXT,
+    OP_LOAD_EXTERN, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN, OP_SELECT,
+    TAINT_CONTAINS_SECRET, TAINT_OUTER_SECRET, TAINT_PUBLIC, TY_BOOL_ID, blake3_64,
+    type_assignable_to_slot,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -239,6 +240,205 @@ impl Reachability<'_> {
             }
         }
         Some(false)
+    }
+}
+
+pub(super) type PreservedRoutes = BTreeMap<NodeId, SmallVec<[(EventKind, u64, u64); 2]>>;
+
+struct RouteFingerprint<'a> {
+    image: &'a Image,
+    frames: &'a [Frame],
+    visited: FxHashSet<(usize, usize)>,
+    remaining: usize,
+    hash: Blake3Hasher,
+}
+
+impl RouteFingerprint<'_> {
+    fn visit(&mut self) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(())
+    }
+
+    fn hash_str(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) => {
+                self.hash.update(&[1]);
+                self.hash.update(&(text.len() as u32).to_le_bytes());
+                self.hash.update(text.as_bytes());
+            }
+            None => self.hash.update(&[0]),
+        }
+    }
+
+    fn hash_dag(&mut self, frame: usize, dag_id: u32) -> Option<()> {
+        if dag_id == rom::NO_REF {
+            self.hash.update(&[0]);
+            return Some(());
+        }
+        let dag = self.image.bundle.dag(dag_id)?;
+        self.hash.update(&[1]);
+        self.hash.update(&(dag.ops.len() as u32).to_le_bytes());
+        let (ops, tail) = dag.ops.as_chunks::<8>();
+        if !tail.is_empty() {
+            return None;
+        }
+        for &raw in ops {
+            self.visit()?;
+            let op = raw[0];
+            let flags = raw[1];
+            let a = u16::from_le_bytes([raw[2], raw[3]]);
+            let b = u16::from_le_bytes([raw[4], raw[5]]);
+            self.hash.update(&[op, flags]);
+            match op {
+                OP_CONST_SCALAR | OP_CONST_COLOR => {
+                    use crate::runtime::bundle::ConstantValue;
+                    let id = dag.const_base.checked_add(u32::from(a))?;
+                    let constant = self.image.bundle.constant(id)?;
+                    match constant.value {
+                        ConstantValue::Bits(bits) => {
+                            self.hash.update(&[1]);
+                            self.hash.update(&bits.to_le_bytes());
+                        }
+                        ConstantValue::String(text) => {
+                            let offset = text.byte_offset();
+                            let bytes = self
+                                .image
+                                .bundle
+                                .text_bytes()
+                                .get(offset..offset.checked_add(text.len as usize)?)?;
+                            self.hash.update(&[2]);
+                            self.hash.update(&(bytes.len() as u32).to_le_bytes());
+                            self.hash.update(bytes);
+                        }
+                        ConstantValue::Color(words) => {
+                            self.hash.update(&[3]);
+                            for word in words {
+                                self.hash.update(&word.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                OP_LOAD_EXTERN => {
+                    let &(path, extern_flags) = self.image.externs.get(&a)?;
+                    self.hash.update(&path.0.to_le_bytes());
+                    self.hash.update(&extern_flags.to_le_bytes());
+                }
+                OP_LOAD_STATE => {
+                    let scope = self.frames.get(frame)?.state_scope;
+                    let path = self
+                        .image
+                        .state
+                        .get(&(scope, a))
+                        .or_else(|| self.image.global_state.get(&a))
+                        .copied();
+                    self.hash
+                        .update(&path.map_or(u32::MAX, |path| path.0).to_le_bytes());
+                }
+                OP_LOAD_PARAM => {
+                    if let Some(&path) = self.image.backing.get(&(frame, a)) {
+                        self.hash.update(&[1]);
+                        self.hash.update(&path.0.to_le_bytes());
+                    } else {
+                        self.hash.update(&[2]);
+                        self.hash.update(&a.to_le_bytes());
+                    }
+                }
+                OP_LOAD_TOKEN => {
+                    self.hash.update(&a.to_le_bytes());
+                    self.hash.update(&b.to_le_bytes());
+                    if let Some(token) = self.image.pools.value(a, b, None) {
+                        self.hash.update(&[token.tag]);
+                        for word in token.words {
+                            self.hash.update(&word.to_le_bytes());
+                        }
+                    }
+                }
+                _ => self.hash.update(&raw[2..]),
+            }
+        }
+        Some(())
+    }
+
+    fn block(&mut self, frame: usize, block: usize, depth: usize) -> Option<()> {
+        if depth >= MAX_DEPTH || !self.visited.insert((frame, block)) {
+            return Some(());
+        }
+        let owner = self.image.rom.owners.get(&self.frames.get(frame)?.owner)?;
+        for (child, record) in owner.children(block) {
+            self.visit()?;
+            self.hash.update(&record.tag.to_le_bytes());
+            self.hash.update(&record.flags.to_le_bytes());
+            self.hash_str(self.image.bundle.string(record.symbol));
+            match record.tag {
+                rom::SET => {
+                    for &dag in owner.payload(record) {
+                        self.hash_dag(frame, dag)?;
+                    }
+                }
+                rom::EMIT if record.flags == 1 => {
+                    for &dag in owner.payload(record) {
+                        self.hash_dag(frame, dag)?;
+                    }
+                }
+                rom::EMIT => {
+                    let payload = owner.payload(record);
+                    let (args, tail) = payload.as_chunks::<3>();
+                    if !tail.is_empty() {
+                        return None;
+                    }
+                    for &[dag, slot, key] in args {
+                        self.hash.update(&slot.to_le_bytes());
+                        self.hash_str(if key == rom::NO_REF {
+                            None
+                        } else {
+                            self.image.bundle.string(key)
+                        });
+                        self.hash_dag(frame, dag)?;
+                    }
+                    if let Some(name) = self.image.bundle.string(record.symbol)
+                        && let Some(event) =
+                            self.image.component_event_name(&self.frames[frame], name)
+                        && let Some((caller, handler)) =
+                            self.image.forwarded_handler(self.frames, frame, event)
+                    {
+                        self.hash.update(&[0xFE]);
+                        self.block(caller, handler, depth + 1)?;
+                    }
+                }
+                rom::HANDLER | rom::ELSE_HANDLER => self.block(frame, child, depth + 1)?,
+                rom::IF_HANDLER => {
+                    let &[dag, yes, no] = owner.payload(record) else {
+                        return None;
+                    };
+                    self.hash_dag(frame, dag)?;
+                    if yes != rom::NO_REF {
+                        self.block(frame, yes as usize, depth + 1)?;
+                    }
+                    if no != rom::NO_REF {
+                        self.block(frame, no as usize, depth + 1)?;
+                    }
+                }
+                rom::MATCH_HANDLER => {
+                    let &[dag, _, count] = owner.payload(record) else {
+                        return None;
+                    };
+                    self.hash_dag(frame, dag)?;
+                    self.hash.update(&count.to_le_bytes());
+                    for (arm, arm_record) in owner.children(child) {
+                        self.visit()?;
+                        if arm_record.tag != rom::HANDLER_ARM {
+                            continue;
+                        }
+                        if let Some(&arm_dag) = owner.payload(arm_record).first() {
+                            self.hash_dag(frame, arm_dag)?;
+                        }
+                        self.block(frame, arm, depth + 1)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(())
     }
 }
 
@@ -554,6 +754,7 @@ impl MountedBundle {
         prepared: Option<PreparedEvents>,
         previous: Option<&Self>,
         reset: bool,
+        preserved: Option<&PreservedRoutes>,
     ) {
         let Some(PreparedEvents {
             registration,
@@ -798,7 +999,16 @@ impl MountedBundle {
                 readbacks: readbacks.clone(),
                 reachable: OnceLock::new(),
             });
-            store.install_bundle_events(tree, node.node, token, &lifetime, routes);
+            store.install_bundle_events(
+                tree,
+                node.node,
+                token,
+                &lifetime,
+                routes,
+                preserved
+                    .and_then(|map| map.get(&node.node))
+                    .map(SmallVec::as_slice),
+            );
         }
         self.event_scope = Some(Scope {
             has_handlers,
@@ -1007,6 +1217,34 @@ impl MountedBundle {
 impl BundleEventRoute {
     pub(crate) fn kind(&self) -> &EventKind {
         &self.kind
+    }
+
+    pub(crate) fn route_fingerprint(&self) -> Option<u64> {
+        let frames = self
+            .image
+            .frames
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut fingerprint = RouteFingerprint {
+            image: &self.image,
+            frames: &frames,
+            visited: FxHashSet::default(),
+            remaining: MAX_OPERATIONS,
+            hash: Blake3Hasher::new(),
+        };
+        if let Some(signature) = &self.signature {
+            fingerprint
+                .hash
+                .update(&(signature.len() as u32).to_le_bytes());
+            for (name, _) in signature {
+                fingerprint.hash_str(name.as_deref());
+            }
+        }
+        fingerprint.block(self.frame, self.handler, 0)?;
+        let digest = fingerprint.hash.finalize();
+        Some(u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]))
     }
 
     pub(crate) fn delivers(&self) -> bool {

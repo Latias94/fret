@@ -971,6 +971,22 @@ impl DataStore {
         true
     }
 
+    pub(crate) fn bundle_route_fingerprints(
+        &self,
+        tree: fret_core::TreeId,
+        node: NodeId,
+    ) -> Option<SmallVec<[(EventKind, u64, u64); 2]>> {
+        let events = self.events.get(&(tree, node))?;
+        if events.bundle_routes.is_empty() || events.retired_epoch.is_some() {
+            return None;
+        }
+        events
+            .bundle_routes
+            .iter()
+            .map(|(id, route)| Some((route.kind().clone(), *id, route.route_fingerprint()?)))
+            .collect()
+    }
+
     pub(crate) fn install_bundle_events(
         &mut self,
         tree: &mut UiTree,
@@ -978,8 +994,27 @@ impl DataStore {
         mount: MountToken,
         lifetime: &Arc<()>,
         routes: impl Iterator<Item = BundleEventRoute>,
+        preserved: Option<&[(EventKind, u64, u64)]>,
     ) {
-        let bundle_routes: Vec<_> = routes.map(|route| (next_id(), Arc::new(route))).collect();
+        let routes: Vec<_> = routes.collect();
+        let reuse = preserved.filter(|prior| {
+            prior.len() == routes.len()
+                && prior.iter().zip(&routes).all(|((kind, _, fp), route)| {
+                    kind == route.kind() && route.route_fingerprint() == Some(*fp)
+                })
+        });
+        let bundle_routes: Vec<_> = if let Some(prior) = reuse {
+            prior
+                .iter()
+                .zip(routes)
+                .map(|((_, id, _), route)| (*id, Arc::new(route)))
+                .collect()
+        } else {
+            routes
+                .into_iter()
+                .map(|route| (next_id(), Arc::new(route)))
+                .collect()
+        };
         publish_bundle_event_handlers(tree, node, lifetime, &bundle_routes, None);
         self.events.insert(
             (tree.id(), node),

@@ -216,23 +216,11 @@ ColorPickerPopover(
     let hex = part(&ui, panel, "hex");
     publish(&mut ui, "locked", true);
     tick(&mut ui);
-    eprintln!(
-        "diagnostic sdr after lock: generation={:?}, hex={:?}, native={:?}",
-        ui.tree.layer_open_generation(panel),
-        ui.tree.visual_bounds(hex),
-        AccessFrame::read(&ui).bridge.published_id(hex)
-    );
     assert!(AccessFrame::read(&ui).node(hex).is_read_only());
     publish(&mut ui, "locked", false);
     publish(&mut ui, "hex_value", "#336699");
     tick(&mut ui);
     let native = AccessFrame::read(&ui);
-    eprintln!(
-        "diagnostic sdr after unlock: generation={:?}, hex={:?}, native={:?}",
-        ui.tree.layer_open_generation(panel),
-        ui.tree.visual_bounds(hex),
-        native.bridge.published_id(hex)
-    );
     assert!(!native.node(hex).is_disabled());
     assert_eq!(native.node(hex).value(), Some("#336699"));
     assert!(

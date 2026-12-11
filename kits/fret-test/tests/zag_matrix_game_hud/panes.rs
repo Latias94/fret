@@ -174,19 +174,6 @@ export component Scene() {
     ui.pump_until_settled().unwrap();
     assert!(ui.tree.scroll_offset(log)[1] > initial);
     super::key(&mut ui, KeyCode::Tab);
-    for id in ui
-        .tree
-        .focused()
-        .into_iter()
-        .chain(Some(crate::package_fixtures::part(&ui, "input")))
-    {
-        eprintln!(
-            "diagnostic chat {id:?} {:?} {:?} {:?}",
-            ui.tree.key(id),
-            ui.tree.focus_mode(id),
-            ui.tree.visual_bounds(id)
-        );
-    }
     assert_eq!(
         ui.tree.focused(),
         Some(crate::package_fixtures::part(&ui, "input"))
@@ -497,7 +484,7 @@ fn pause_and_seat_modal_keep_local_focus_during_live_preferences_and_tail_scroll
 
     let viewport = fret_render::Rect::new(0.0, 0.0, SIZE.0, SIZE.1);
     assert!(ui.tree.scroll_limit(scroller)[1] > 0.0);
-    ui.tree.set_scroll_offset(scroller, [0.0; 2]);
+    let _ = ui.tree.set_scroll_offset(scroller, [0.0; 2]);
     present(&mut ui);
     assert_eq!(ui.tree.scroll_offset(scroller)[1], 0.0);
     assert_eq!(

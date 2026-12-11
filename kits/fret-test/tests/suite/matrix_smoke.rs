@@ -343,24 +343,7 @@ fn with_revision_check(
         Some(original),
         "initial fixture background"
     );
-    contract(session).inspect_err(|error| {
-        let message = error.to_string();
-        if message.contains("could not reach") {
-            let ui = session.tester();
-            for id in ui.tree.node_ids().filter(|id| message.contains(&format!("{id:?}"))) {
-                eprintln!("diagnostic focus {id:?} {:?} {:?} {:?} {:?} focused {:?} visible {:?}", ui.tree.key(id), ui.tree.kind(id), ui.tree.focus_mode(id), ui.tree.visual_bounds(id), ui.tree.focused(), ui.tree.is_painted(id));
-            }
-        }
-        if let StepError::Test(fret_test::TestError::Missed { node, hit, .. }) = error {
-            let ui = session.tester();
-            let mount = ui.mounted().unwrap();
-            for id in std::iter::once(*node).chain(hit.iter().copied()) {
-                eprintln!("diagnostic matrix {id:?}: key={:?}, part={:?}, kind={:?}, parent={:?}, bounds={:?}, label={:?}",
-                    ui.tree.key(id), mount.part(id), ui.tree.kind(id), ui.tree.parent(id),
-                    ui.tree.visual_bounds(id), ui.tree.semantic_node(id).map(|node| node.label));
-            }
-        }
-    })?;
+    contract(session)?;
     let expected = if session.perturbation() == Perturbation::MidGestureHotReload {
         Color::from_srgb8(0x55, 0x22, 0x88, 0xff)
     } else {

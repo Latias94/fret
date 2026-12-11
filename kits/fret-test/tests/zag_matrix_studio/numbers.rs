@@ -401,20 +401,6 @@ impl VectorCase<'_> {
             .collect();
         let start = center(&ui, handle(&ui, editors[0]));
         let end = [start[0] + 8.0, start[1]];
-        for (&editor, &control) in editors.iter().zip(&controls) {
-            let control = ui.base.state(control).unwrap();
-            let mount = ui.mounted().unwrap();
-            eprintln!(
-                "diagnostic vector: path={:?}, editor={:?}, scrubber={:?}, accepted={:?}, position={:?}",
-                ui.store.find_path("position"),
-                mount.active_prop(&ui.store, editor, "value"),
-                mount.active_prop(&ui.store, control.node(), "value"),
-                control.accepted_value(),
-                ui.store
-                    .find_path("position")
-                    .and_then(|path| ui.store.get(path))
-            );
-        }
         assert_eq!(values(&ui, &controls, false), self.before);
         down(&mut ui, start);
         move_to(&mut ui, start, end);
