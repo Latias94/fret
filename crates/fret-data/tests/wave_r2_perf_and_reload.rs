@@ -861,3 +861,51 @@ fn package_blueprint_snapshots_retain_source_uris() {
         "expected package snapshots to retain URIs, got {uris:?}"
     );
 }
+
+#[test]
+fn deep_component_mount_fits_within_half_mib_debug_stack() {
+    // 10 nested component wrappers with slots + a keyed loop + primitive containers produce
+    // >80 `Build::walk` steps (just under MAX_EXPANSION_DEPTH = 96) and must mount cleanly on a
+    // 512 KiB debug thread stack with O(1) Rust call stack depth.
+    let mut source = String::from("@fret(1)\n");
+    for level in 0..9 {
+        let next = level + 1;
+        source.push_str(&format!(
+            "component Layer{level}(label: String) {{\n    col(pad: 1px) {{\n        Layer{next}(label: label) {{\n            slot\n        }}\n    }}\n}}\n"
+        ));
+    }
+    source.push_str(
+        "component Layer9(label: String) {\n\
+             row(gap: 2px) {\n\
+                 text(label, key: \"leaf\")\n\
+                 slot\n\
+             }\n\
+         }\n\
+         export component Main() {\n\
+             let items: List<String> = [\"deep-ok\"]\n\
+             col &root {\n\
+                 for item in items key item {\n\
+                     Layer0(label: item) {\n\
+                         frame(key: \"tail\", w: 4px, h: 4px)\n\
+                     }\n\
+                 }\n\
+             }\n\
+         }\n",
+    );
+    let bundle = FretBundle::compile_single_module(&source).unwrap();
+    let handle = std::thread::Builder::new()
+        .name("deep-mount-512kib".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+            let mut mount = bundle
+                .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+                .unwrap();
+            mount.flush(&mut tree, &mut store).unwrap();
+            let leaf = tree.find_by_key(mount.root(), "leaf").unwrap();
+            assert_eq!(text(&tree, leaf), "deep-ok");
+            assert!(tree.find_by_key(mount.root(), "tail").is_some());
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

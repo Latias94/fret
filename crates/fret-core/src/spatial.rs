@@ -2,7 +2,6 @@
 
 use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect};
 use slotmap::SparseSecondaryMap;
-use smallvec::SmallVec;
 
 use crate::{
     DirtyFlags, NodeId, UiTree,
@@ -11,6 +10,8 @@ use crate::{
 };
 
 pub(crate) type Matrix4 = [[f32; 4]; 4];
+
+const NEAR_W: f64 = 1.0e-4_f32 as f64;
 
 pub(crate) fn multiply_matrices(left: Matrix4, right: Matrix4) -> Matrix4 {
     right.map(|[x, y, z, w]| {
@@ -106,6 +107,522 @@ impl TransformSpace {
     }
 }
 
+fn snap_world((scale, origin): (f32, [f32; 2]), world: Affine2d) -> Option<PixelSnap> {
+    let world = if origin == [0.0; 2] {
+        world
+    } else {
+        Affine2d::translation(origin.map(|pixel| pixel / scale)).compose(world)
+    };
+    PixelSnap::new(scale, world)
+}
+
+fn clip_overlap(subject: Rect, clip: Rect, closed: bool) -> Option<Rect> {
+    if !closed {
+        return subject.intersection(clip);
+    }
+    if ![
+        subject.x,
+        subject.y,
+        subject.width,
+        subject.height,
+        clip.x,
+        clip.y,
+        clip.width,
+        clip.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return None;
+    }
+    let left = subject.x.max(clip.x);
+    let top = subject.y.max(clip.y);
+    let width = (subject.x + subject.width).min(clip.x + clip.width) - left;
+    let height = (subject.y + subject.height).min(clip.y + clip.height) - top;
+    (width >= 0.0 && height >= 0.0).then_some(Rect::new(left, top, width, height))
+}
+
+fn rounded_corner_geometry(contour: ClipContour<'_>) -> Option<([f64; 4], [f64; 4], [f64; 4])> {
+    if contour.radii == [0.0; 4] {
+        return None;
+    }
+    let decode_inset = |bits: u32| {
+        let bits = bits & 0xffff;
+        let value = if bits == 0 {
+            0
+        } else if bits < 0x0400 {
+            let shift = bits.leading_zeros() - 21;
+            ((113 - shift) << 23) | (((bits << shift) & 0x03ff) << 13)
+        } else {
+            (bits << 13) + (112 << 23)
+        };
+        f32::from_bits(value)
+    };
+    let [lr, tb] = contour.insets;
+    let [left_in, right_in, top_in, bottom_in] = [lr, lr >> 16, tb, tb >> 16].map(decode_inset);
+    let horiz = [left_in, right_in, right_in, left_in];
+    let vert = [top_in, top_in, bottom_in, bottom_in];
+    let rx_raw: [f32; 4] = std::array::from_fn(|i| (contour.radii[i] - horiz[i]).max(0.0));
+    let ry_raw: [f32; 4] = std::array::from_fn(|i| (contour.radii[i] - vert[i]).max(0.0));
+    let scale = (contour.bounds.width
+        / (rx_raw[0] + rx_raw[1])
+            .max(rx_raw[2] + rx_raw[3])
+            .max(1e-20))
+    .min(
+        contour.bounds.height
+            / (ry_raw[0] + ry_raw[3])
+                .max(ry_raw[1] + ry_raw[2])
+                .max(1e-20),
+    )
+    .min(1.0);
+    let rx = std::array::from_fn(|i| f64::from(rx_raw[i] * scale));
+    let ry = std::array::from_fn(|i| f64::from(ry_raw[i] * scale));
+    let x0 = f64::from(contour.bounds.x);
+    let y0 = f64::from(contour.bounds.y);
+    let x1 = x0 + f64::from(contour.bounds.width);
+    let y1 = y0 + f64::from(contour.bounds.height);
+    Some((rx, ry, [x0, y0, x1, y1]))
+}
+
+fn map_homography_point(relative: Homography2d, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+    let [c0, c1, c2] = relative.0;
+    let px = f64::from(c0[0]) * x + f64::from(c1[0]) * y + f64::from(c2[0]);
+    let py = f64::from(c0[1]) * x + f64::from(c1[1]) * y + f64::from(c2[1]);
+    let pw = f64::from(c0[2]) * x + f64::from(c1[2]) * y + f64::from(c2[2]);
+    if !pw.is_finite() || pw == 0.0 {
+        return None;
+    }
+    let mapped = [px / pw, py / pw];
+    mapped.into_iter().all(f64::is_finite).then_some(mapped)
+}
+
+/// Returns a separating half-plane in anchor-local coordinates if `point` lies outside
+/// one of `contour`'s rounded corner ellipses (and therefore strictly outside the contour).
+fn separating_rounded_plane(
+    point: [f64; 2],
+    relative: Homography2d,
+    contour: ClipContour<'_>,
+    closed: bool,
+) -> Option<[f64; 3]> {
+    let local = map_homography_point(relative, point)?;
+    let check_boundary = |boundary: ClipContour<'_>| -> Option<[f64; 3]> {
+        let (rx_arr, ry_arr, [x0, y0, x1, y1]) = rounded_corner_geometry(boundary)?;
+        for corner in 0..4 {
+            let (rx, ry) = (rx_arr[corner], ry_arr[corner]);
+            if rx <= 0.0 || ry <= 0.0 {
+                continue;
+            }
+            let (cx, cy, sign_x, sign_y) = match corner {
+                0 => (x0 + rx, y0 + ry, -1.0, -1.0),
+                1 => (x1 - rx, y0 + ry, 1.0, -1.0),
+                2 => (x1 - rx, y1 - ry, 1.0, 1.0),
+                _ => (x0 + rx, y1 - ry, -1.0, 1.0),
+            };
+            if (local[0] - cx) * sign_x <= 0.0 || (local[1] - cy) * sign_y <= 0.0 {
+                continue;
+            }
+            let qx = (local[0] - cx) / rx;
+            let qy = (local[1] - cy) / ry;
+            let dist_sq = qx * qx + qy * qy;
+            let outside = if closed {
+                dist_sq > 1.0 + 1e-12
+            } else {
+                dist_sq >= 1.0 - 1e-12
+            };
+            if !outside {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let nx = -(qx / dist) / rx;
+            let ny = -(qy / dist) / ry;
+            let offset = 1.0 - nx * cx - ny * cy;
+            let [c0, c1, c2] = relative.0;
+            let pw = f64::from(c0[2]) * point[0] + f64::from(c1[2]) * point[1] + f64::from(c2[2]);
+            let sign = if pw < 0.0 { -1.0 } else { 1.0 };
+            let pull = |col: [f32; 3]| {
+                sign * (nx * f64::from(col[0])
+                    + ny * f64::from(col[1])
+                    + offset * f64::from(col[2]))
+            };
+            return Some([pull(c0), pull(c1), pull(c2)]);
+        }
+        None
+    };
+    check_boundary(contour).or_else(|| contour.outer_boundary().and_then(check_boundary))
+}
+
+fn convex_region_overlaps_rounded(
+    region: &ConvexRegion<ANCHOR_CLIP_VERTICES>,
+    relative: Homography2d,
+    contour: ClipContour<'_>,
+    closed: bool,
+) -> bool {
+    let points = region.points();
+    if points.is_empty() {
+        return false;
+    }
+    let mut local = [[0.0_f64; 2]; ANCHOR_CLIP_VERTICES];
+    let mut len = 0;
+    for &point in points {
+        let Some(mapped) = map_homography_point(relative, point) else {
+            return false;
+        };
+        local[len] = mapped;
+        len += 1;
+    }
+    let mapped = &local[..len];
+    rounded_boundary_overlaps(mapped, contour, closed)
+        && contour
+            .outer_boundary()
+            .is_none_or(|outer| rounded_boundary_overlaps(mapped, outer, closed))
+}
+
+fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, closed: bool) -> bool {
+    let Some((rx_arr, ry_arr, [x0, y0, x1, y1])) = rounded_corner_geometry(contour) else {
+        return true;
+    };
+    for corner in 0..4 {
+        let rx = rx_arr[corner];
+        let ry = ry_arr[corner];
+        if rx <= 0.0 || ry <= 0.0 {
+            continue;
+        }
+        let (cx, cy, sign_x, sign_y) = match corner {
+            0 => (x0 + rx, y0 + ry, -1.0, -1.0),
+            1 => (x1 - rx, y0 + ry, 1.0, -1.0),
+            2 => (x1 - rx, y1 - ry, 1.0, 1.0),
+            _ => (x0 + rx, y1 - ry, -1.0, 1.0),
+        };
+        let in_quadrant =
+            |&[px, py]: &[f64; 2]| (px - cx) * sign_x >= 0.0 && (py - cy) * sign_y >= 0.0;
+        if !points.iter().all(in_quadrant) {
+            continue;
+        }
+        let mut min_dist_sq = f64::INFINITY;
+        for index in 0..points.len() {
+            let a = points[index];
+            let b = points[(index + 1) % points.len()];
+            let qa = [(a[0] - cx) / rx, (a[1] - cy) / ry];
+            let qb = [(b[0] - cx) / rx, (b[1] - cy) / ry];
+            let dx = qb[0] - qa[0];
+            let dy = qb[1] - qa[1];
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq > 0.0 {
+                ((-qa[0] * dx - qa[1] * dy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = qa[0] + t * dx;
+            let py = qa[1] + t * dy;
+            min_dist_sq = min_dist_sq.min(px * px + py * py);
+        }
+        let disjoint = if closed {
+            min_dist_sq > 1.0 + 1e-12
+        } else {
+            min_dist_sq >= 1.0 - 1e-12
+        };
+        if disjoint {
+            return false;
+        }
+    }
+    true
+}
+
+fn contour_overlaps(contour: ClipContour<'_>, part: Rect, closed: bool) -> bool {
+    if !closed || part.width > 0.0 && part.height > 0.0 {
+        return contour.intersects_rect(part);
+    }
+    let start = [part.x, part.y];
+    let end = [part.x + part.width, part.y + part.height];
+    if contour.contains(start) || contour.contains(end) {
+        return true;
+    }
+    if start == end {
+        return false;
+    }
+    let expand = |start: f32, extent: f32| {
+        if extent == 0.0 {
+            (start.next_down(), start.next_up() - start.next_down())
+        } else {
+            (start, extent)
+        }
+    };
+    let (left, width) = expand(part.x, part.width);
+    let (top, height) = expand(part.y, part.height);
+    contour.intersects_rect(Rect::new(left, top, width, height))
+}
+
+fn projected_clip(view: Rect, contour: ClipContour<'_>, space: TransformSpace) -> Option<Rect> {
+    if contour.is_empty() {
+        return None;
+    }
+    if contour.axes == [true; 2] {
+        return view.intersection(space.contour_bounds(contour)?);
+    }
+    if let Some(affine) = space.snap_affine() {
+        let bounds = contour.coarse_bounds(affine);
+        if bounds != ClipContour::UNBOUNDED {
+            return view.intersection(bounds);
+        }
+    }
+
+    view.intersection(clip_plane_to_contour(
+        view,
+        Homography2d::IDENTITY,
+        contour,
+        space,
+    )?)
+}
+
+fn clip_plane_to_contour(
+    rect: Rect,
+    plane: Homography2d,
+    contour: ClipContour<'_>,
+    space: TransformSpace,
+) -> Option<Rect> {
+    if contour.is_empty() {
+        return None;
+    }
+    let into_contour = space.homography().inverse()?.compose(plane);
+    clip_mapped_rect(
+        rect,
+        into_contour,
+        contour.bounds,
+        contour.axes,
+        &mapped_depth_planes(plane, into_contour),
+    )
+}
+
+fn mapped_depth_planes(source: Homography2d, relative: Homography2d) -> [[f64; 3]; 3] {
+    let divisor = relative.0.map(|column| f64::from(column[2]));
+    let source_depth = source.0.map(|column| f64::from(column[2]));
+    let [x, y, w] = source_depth;
+    // The contour's forward w is surface_depth / divisor. The divisor can be
+    // arbitrarily small on the visible side of the contour's plane.
+    [
+        [x, y, w - NEAR_W],
+        divisor,
+        std::array::from_fn(|i| source_depth[i] - NEAR_W * divisor[i]),
+    ]
+}
+
+/// Bounds the part of a local rectangle that projects into a surface rectangle.
+/// Clipping in the local plane keeps the forward near plane and handles views that cross a horizon.
+pub(crate) fn clip_projected_rect(rect: Rect, plane: Homography2d, view: Rect) -> Option<Rect> {
+    let [x, y, w] = plane.0.map(|column| f64::from(column[2]));
+    clip_mapped_rect(rect, plane, view, [true; 2], &[[x, y, w - NEAR_W]])
+}
+
+pub(crate) fn map_rect_between_planes(
+    rect: Rect,
+    source: Homography2d,
+    destination: Homography2d,
+) -> Option<Rect> {
+    let relative = destination.inverse()?.compose(source);
+    let [source_near, _, destination_near] = mapped_depth_planes(source, relative);
+    let mut region = ConvexRegion::<6>::from_rect(rect)?;
+    let near_planes = [source_near, destination_near];
+    for plane in near_planes {
+        region.clip(plane).ok()?;
+    }
+    if !region.inside_depths(&near_planes) {
+        return None;
+    }
+    let matrix = relative.0.map(|column| column.map(f64::from));
+    region.bounds(|[x, y]| {
+        let [horizontal, vertical, w] =
+            std::array::from_fn(|axis| matrix[0][axis] * x + matrix[1][axis] * y + matrix[2][axis]);
+        // A positive divisor keeps points on the visible side of both planes.
+        (w.is_finite() && w > 0.0).then(|| [horizontal / w, vertical / w])
+    })
+}
+
+fn clip_mapped_rect(
+    rect: Rect,
+    projection: Homography2d,
+    clip: Rect,
+    axes: [bool; 2],
+    depths: &[[f64; 3]],
+) -> Option<Rect> {
+    let mut region = ConvexRegion::<11>::from_rect(rect)?;
+    for plane in depths
+        .iter()
+        .copied()
+        .chain(rect_planes(projection, clip, axes))
+    {
+        region.clip(plane).ok()?;
+    }
+    if !region.inside_depths(depths) {
+        return None;
+    }
+    region.bounds(Some)
+}
+
+fn rect_planes(
+    projection: Homography2d,
+    clip: Rect,
+    axes: [bool; 2],
+) -> impl Iterator<Item = [f64; 3]> {
+    let divisor = projection.0.map(|column| f64::from(column[2]));
+    let edges = [[clip.x, clip.width], [clip.y, clip.height]];
+    axes.into_iter()
+        .enumerate()
+        .filter(|&(_, clips)| clips)
+        .flat_map(move |(axis, _)| {
+            let [min, size] = edges[axis].map(f64::from);
+            let pos = projection.0.map(|column| f64::from(column[axis]));
+            [
+                std::array::from_fn(|i| pos[i] - min * divisor[i]),
+                std::array::from_fn(|i| (min + size) * divisor[i] - pos[i]),
+            ]
+        })
+}
+
+fn plane_distance([nx, ny, offset]: [f64; 3], [x, y]: [f64; 2]) -> f64 {
+    nx * x + ny * y + offset
+}
+
+struct ConvexRegion<const CAPACITY: usize> {
+    vertices: [[f64; 2]; CAPACITY],
+    len: usize,
+}
+
+enum ClipPlaneError {
+    NonFinite,
+    Capacity,
+}
+
+impl<const CAPACITY: usize> ConvexRegion<CAPACITY> {
+    fn from_rect(rect: Rect) -> Option<Self> {
+        let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+        if ![left, top, width, height].into_iter().all(f64::is_finite)
+            || width < 0.0
+            || height < 0.0
+        {
+            return None;
+        }
+        let (right, bottom) = (left + width, top + height);
+        let mut vertices = [[0.0; 2]; CAPACITY];
+        vertices.get_mut(..4)?.copy_from_slice(&[
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+        ]);
+        Some(Self { vertices, len: 4 })
+    }
+
+    fn points(&self) -> &[[f64; 2]] {
+        &self.vertices[..self.len]
+    }
+
+    fn clip(&mut self, plane: [f64; 3]) -> Result<(), ClipPlaneError> {
+        let Some(&last) = self.points().last() else {
+            return Ok(());
+        };
+        if !plane.into_iter().all(f64::is_finite) {
+            return Err(ClipPlaneError::NonFinite);
+        }
+        let distance = |point| plane_distance(plane, point);
+        let mut from = last;
+        let mut start = distance(from);
+        let mut clipped = [[0.0; 2]; CAPACITY];
+        let mut count = 0;
+        for &to in self.points() {
+            let end = distance(to);
+            if start < 0.0 && end > 0.0 || start > 0.0 && end < 0.0 {
+                let weight = start / (start - end);
+                *clipped.get_mut(count).ok_or(ClipPlaneError::Capacity)? = [
+                    from[0] + weight * (to[0] - from[0]),
+                    from[1] + weight * (to[1] - from[1]),
+                ];
+                count += 1;
+            }
+            if end >= 0.0 {
+                *clipped.get_mut(count).ok_or(ClipPlaneError::Capacity)? = to;
+                count += 1;
+            }
+            from = to;
+            start = end;
+        }
+        self.vertices = clipped;
+        self.len = count;
+        Ok(())
+    }
+
+    fn fan_section(&self, vertices: &[[f64; 2]]) -> Option<Self> {
+        let len = 1 + vertices.len();
+        let mut section = [[0.0; 2]; CAPACITY];
+        *section.first_mut()? = *self.points().first()?;
+        section.get_mut(1..len)?.copy_from_slice(vertices);
+        Some(Self {
+            vertices: section,
+            len,
+        })
+    }
+
+    fn inside_depths(&self, depths: &[[f64; 3]]) -> bool {
+        depths.iter().all(|&plane| {
+            self.points()
+                .iter()
+                .any(|&vertex| plane_distance(plane, vertex) > 0.0)
+        })
+    }
+
+    fn overlaps(&self, closed: bool) -> bool {
+        let Some((&[x, y], rest)) = self.points().split_first() else {
+            return false;
+        };
+        closed
+            || rest.windows(2).any(|pair| {
+                let [[ax, ay], [bx, by]] = [pair[0], pair[1]];
+                (ax - x) * (by - y) != (ay - y) * (bx - x)
+            })
+    }
+
+    fn bounds(&self, mut map: impl FnMut([f64; 2]) -> Option<[f64; 2]>) -> Option<Rect> {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for &vertex in self.points() {
+            for (axis, value) in map(vertex)?.into_iter().enumerate() {
+                if !value.is_finite() {
+                    return None;
+                }
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
+            }
+        }
+        let [x, y, width, height] =
+            [min[0], min[1], max[0] - min[0], max[1] - min[1]].map(|value| value as f32);
+        [x, y, width, height, x + width, y + height]
+            .into_iter()
+            .all(f32::is_finite)
+            .then_some(Rect::new(x, y, width, height))
+    }
+}
+
+fn contour_planes(
+    projection: Homography2d,
+    contour: ClipContour<'_>,
+) -> impl Iterator<Item = [f64; 3]> {
+    let polygon = contour.polygon();
+    let linear_box = polygon
+        .is_none()
+        .then(|| rect_planes(projection, contour.bounds, contour.axes));
+    let polygon_edges = polygon.into_iter().flat_map(move |polygon| {
+        polygon.planes().iter().map(move |plane| {
+            let [nx, ny, offset] = plane.map(f64::from);
+            projection.0.map(|column| {
+                let [x, y, w] = column.map(f64::from);
+                -(nx * x + ny * y + offset * w)
+            })
+        })
+    });
+    linear_box.into_iter().flatten().chain(polygon_edges)
+}
+
+const ANCHOR_CLIP_VERTICES: usize = 64;
+
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
     bounds: DenseColumn<Rect>,
@@ -195,21 +712,20 @@ impl UiTree {
             return Some(bounds);
         }
         let local = self.local_bounds(id)?;
-        let mut parents: SmallVec<[NodeId; 16]> = SmallVec::new();
         let mut parent = self.layout.parent(id);
-        let mut origin = [0.0; 2];
+        let mut sum = [0.0_f64; 2];
         while let Some(id) = parent {
             if let Some(bounds) = self.exit_snapshot_bounds(id) {
-                origin = [bounds.x, bounds.y];
+                sum[0] += f64::from(bounds.x);
+                sum[1] += f64::from(bounds.y);
                 break;
             }
-            parents.push(id);
+            let rect = self.spatial.bounds[id];
+            sum[0] += f64::from(rect.x);
+            sum[1] += f64::from(rect.y);
             parent = self.layout.parent(id);
         }
-        let origin = parents.iter().rev().fold(origin, |[x, y], &id| {
-            let rect = self.spatial.bounds[id];
-            [x + rect.x, y + rect.y]
-        });
+        let origin = sum.map(|origin| origin as f32);
         Some(local.translated(origin))
     }
 
@@ -262,6 +778,8 @@ impl UiTree {
         parent: Option<NodeId>,
         effect: impl FnOnce(&Self, NodeId, Rect) -> Option<TransformSpace>,
     ) -> Option<TransformSpace> {
+        #[cfg(test)]
+        tests::PARENT_SPACE_VISITS.set(tests::PARENT_SPACE_VISITS.get() + 1);
         let local = self.local_bounds(id)?;
         let position = if parent == self.layout.parent(id) {
             local
@@ -313,17 +831,36 @@ impl UiTree {
     }
 
     pub(crate) fn world_space(&self, id: NodeId) -> Option<TransformSpace> {
-        if !self.spatial.dirty_transforms
-            && let Some(&cached) = self.spatial.transformed.get(id)
-        {
-            return Some(cached);
+        self.cached_world_space(id)
+            .or_else(|| self.compute_world_space(id))
+    }
+
+    fn cached_world_space(&self, id: NodeId) -> Option<TransformSpace> {
+        if self.spatial.dirty_transforms {
+            return None;
         }
-        self.compute_world_space(id)
+        self.spatial.transformed.get(id).copied()
     }
 
     fn compute_world_space(&self, id: NodeId) -> Option<TransformSpace> {
-        self.local_bounds(id)?;
-        self.world_space_with(id, |node, parent| self.parent_space(node, parent))
+        let mut world = TransformSpace::IDENTITY;
+        let mut node = id;
+        let mut remaining = self.len();
+        loop {
+            remaining = remaining.checked_sub(1)?;
+            let parent = self.route_parent(node);
+            world = self.parent_space(node, parent)?.compose(world);
+            if let Some(parent) = parent {
+                world = self
+                    .child_space(parent, TransformSpace::IDENTITY)
+                    .compose(world);
+                node = parent;
+            } else if let Some(panel) = self.portal_parent(node) {
+                node = panel;
+            } else {
+                return Some(world);
+            }
+        }
     }
 
     pub(crate) fn world_space_with(
@@ -331,22 +868,27 @@ impl UiTree {
         id: NodeId,
         to_parent: impl Fn(NodeId, Option<NodeId>) -> Option<TransformSpace>,
     ) -> Option<TransformSpace> {
-        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
-        let mut parent = None;
-        let mut world = path
-            .last()
-            .and_then(|&root| self.portal_parent(root))
-            .map_or(Some(TransformSpace::IDENTITY), |panel| {
-                self.world_space(panel)
-            })?;
-        while let Some(node) = path.pop() {
+        let mut world = TransformSpace::IDENTITY;
+        let mut node = id;
+        // Prepend edges while walking up. A portal root joins its panel's border space,
+        // while a routed child joins the parent's scrolled content space.
+        let mut remaining = self.len();
+        loop {
+            remaining = remaining.checked_sub(1)?;
+            let parent = self.route_parent(node);
+            world = to_parent(node, parent)?.compose(world);
             if let Some(parent) = parent {
-                world = self.child_space(parent, world);
+                world = self
+                    .child_space(parent, TransformSpace::IDENTITY)
+                    .compose(world);
+                node = parent;
+            } else if let Some(panel) = self.portal_parent(node) {
+                // Only the first routed branch uses the caller's geometry (for example FLIP preview).
+                return Some(self.world_space(panel)?.compose(world));
+            } else {
+                return Some(world);
             }
-            world = world.compose(to_parent(node, parent)?);
-            parent = Some(node);
         }
-        Some(world)
     }
 
     pub(crate) fn invalidate_affines(&mut self) {
@@ -468,13 +1010,7 @@ impl UiTree {
     }
 
     pub(crate) fn clip_snap(&self, id: NodeId, world: Affine2d) -> Option<PixelSnap> {
-        let (scale, origin) = self.screen_snap(id)?;
-        let world = if origin == [0.0; 2] {
-            world
-        } else {
-            Affine2d::translation(origin.map(|pixel| pixel / scale)).compose(world)
-        };
-        PixelSnap::new(scale, world)
+        snap_world(self.screen_snap(id)?, world)
     }
 
     pub(crate) fn clip_in_surface(&self, id: NodeId) -> Option<Rect> {
@@ -486,68 +1022,144 @@ impl UiTree {
         id: NodeId,
         except: impl Fn(NodeId) -> bool,
     ) -> Option<Rect> {
-        self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _| true)
+        self.clip_surface_rect(id, ClipContour::UNBOUNDED, false, except, |_, _| true)
+    }
+
+    /// Bounds the collision viewport after projecting each ancestor contour into its plane.
+    /// A missing transform uses surface coordinates. A missing result indicates no visible area.
+    pub(crate) fn clip_in_plane(
+        &self,
+        id: NodeId,
+        viewport: Rect,
+        plane_to_surface: Option<Homography2d>,
+    ) -> Option<Rect> {
+        viewport.intersection(viewport)?;
+        let mut clip = viewport;
+        self.visit_clip_contours(
+            id,
+            false,
+            |_| false,
+            |contour, world| {
+                clip = if let Some(plane) = plane_to_surface {
+                    clip_plane_to_contour(clip, plane, contour, world)?.intersection(clip)?
+                } else {
+                    projected_clip(clip, contour, world)?
+                };
+                Some(())
+            },
+        )?;
+        Some(clip)
     }
 
     fn clip_surface_rect(
         &self,
         id: NodeId,
         mut clip: Rect,
+        closed: bool,
         except: impl Fn(NodeId) -> bool,
         mut intersects: impl FnMut(ClipContour<'_>, TransformSpace) -> bool,
     ) -> Option<Rect> {
-        let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
+        self.visit_clip_contours(id, true, except, |contour, world| {
+            clip = clip_overlap(clip, world.contour_bounds(contour)?, closed)?;
+            intersects(contour, world).then_some(())
+        })?;
+        Some(clip)
+    }
+
+    fn visit_clip_contours(
+        &self,
+        id: NodeId,
+        clip_to_portal_viewport: bool,
+        except: impl Fn(NodeId) -> bool,
+        mut visit: impl FnMut(ClipContour<'_>, TransformSpace) -> Option<()>,
+    ) -> Option<()> {
+        self.local_bounds(id)?;
+        let root = self.routed_root(id);
         if let Some(map) = self.surface_mapping(id).filter(|map| map.has_letterbox()) {
             let [width, height] = map.logical_size();
-            clip = clip.intersection(Rect::new(0.0, 0.0, width, height))?;
+            let view = ClipBox::rect(Rect::new(0.0, 0.0, width, height));
+            visit(view.resolve(None), TransformSpace::IDENTITY)?;
         }
-        let mut origin = None;
-        let mut world = TransformSpace::IDENTITY;
-        if let Some(&root) = path.last()
-            && let Some((space, panel)) = self.portal_space(root)
-        {
-            let surface = self.layer_surface(root)?;
-            clip = clip.intersection(self.placement_viewport(surface)?)?;
+        let portal = self.portal_space(root);
+        if let Some((space, panel)) = portal {
+            if clip_to_portal_viewport {
+                let view = ClipBox::rect(self.placement_viewport(self.layer_surface(root)?)?);
+                visit(view.resolve(None), TransformSpace::IDENTITY)?;
+            }
             if let Some(panel) = panel {
-                let contour = panel.resolve(self.space_snap(root, space));
-                clip = clip.intersection(space.contour_bounds(contour)?)?;
-                if !intersects(contour, space) {
-                    return None;
-                }
+                visit(panel.resolve(self.space_snap(root, space)), space)?;
             }
-            world = space;
         }
-        while let Some(node) = path.pop() {
-            let bounds = match origin {
-                Some(origin) => self.local_bounds(node)?.translated(origin),
-                None => self.bounds(node)?,
+        let Some(deepest_clip) = self.ancestors(id).find(|&node| {
+            self.styles.box_clip_path(node).is_some()
+                || node != id && self.styles.clip_axes(node) != [false; 2]
+        }) else {
+            return Some(());
+        };
+        let base = match (portal, self.portal_parent(root)) {
+            (Some((space, _)), _) => space,
+            (None, Some(panel)) => self.world_space(panel)?,
+            (None, None) => TransformSpace::IDENTITY,
+        };
+        let snap = self.screen_snap(id);
+        self.visit_clip_ancestry(deepest_clip, self.len(), base, &mut |node, world| {
+            if except(node) {
+                return Some(());
+            }
+            let local = self.local_bounds(node)?;
+            let bounds = Rect::new(0.0, 0.0, local.width, local.height);
+            if let Some(authored) = self.styles.box_clip_path(node) {
+                let polygon = authored.resolve(bounds)?;
+                visit(polygon.contour(), world)?;
+            }
+            if node != id
+                && let Some(shape) = self.child_clip_shape(node, bounds)
+            {
+                let snap = world
+                    .snap_affine()
+                    .and_then(|affine| snap_world(snap?, affine));
+                visit(shape.resolve(snap), world)?;
+            }
+            Some(())
+        })?;
+        Some(())
+    }
+
+    fn visit_clip_ancestry(
+        &self,
+        id: NodeId,
+        mut remaining: usize,
+        base: TransformSpace,
+        visit: &mut impl FnMut(NodeId, TransformSpace) -> Option<()>,
+    ) -> Option<TransformSpace> {
+        let mut path = [id; 64];
+        let mut len = 0;
+        let mut parent = Some(id);
+        for slot in &mut path {
+            let Some(node) = parent else {
+                break;
             };
-            if let Some(local) = self.space_for_bounds(node, bounds) {
-                world = world.compose(local);
-            }
-            if !except(node) {
-                if let Some(authored) = self.styles.box_clip_path(node) {
-                    let polygon = authored.resolve(bounds)?;
-                    let contour = polygon.contour();
-                    clip = clip.intersection(world.contour_bounds(contour)?)?;
-                    if !intersects(contour, world) {
-                        return None;
-                    }
-                }
-                if node != id
-                    && let Some(shape) = self.child_clip_shape(node, bounds)
-                {
-                    let contour = shape.resolve(self.space_snap(id, world));
-                    clip = clip.intersection(world.contour_bounds(contour)?)?;
-                    if !intersects(contour, world) {
-                        return None;
-                    }
-                }
-            }
-            world = self.child_space(node, world);
-            origin = Some([bounds.x, bounds.y]);
+            remaining = remaining.checked_sub(1)?;
+            *slot = node;
+            len += 1;
+            parent = self.route_parent(node);
         }
-        Some(clip)
+        let mut world = if let Some(parent) = parent {
+            self.visit_clip_ancestry(parent, remaining, base, visit)?
+        } else {
+            base
+        };
+        for &node in path[..len].iter().rev() {
+            world = if let Some(cached) = self.cached_world_space(node) {
+                cached
+            } else {
+                let parent_world = parent.map_or(world, |parent| self.child_space(parent, world));
+                parent_world.compose(self.parent_space(node, parent)?)
+            };
+            visit(node, world)?;
+            parent = Some(node);
+        }
+        Some(world)
     }
 
     pub(crate) fn visible_anchor_rect(
@@ -557,48 +1169,207 @@ impl UiTree {
         viewport: Rect,
     ) -> Option<Rect> {
         let transform = self.node_to_surface(id)?;
-        let bounds_in_view = transform.bounds(bounds)?.intersection(viewport)?;
+        let closed = bounds.width == 0.0 || bounds.height == 0.0;
+        if closed {
+            viewport.intersection(viewport)?;
+        }
+        let point = bounds.width == 0.0 && bounds.height == 0.0;
+        let projected = if point {
+            let [left, top] = transform.point([bounds.x, bounds.y])?;
+            Rect::new(left, top, 0.0, 0.0)
+        } else {
+            transform.bounds(bounds)?
+        };
+        let bounds_in_view = clip_overlap(projected, viewport, closed)?;
         let shaped = |contour: ClipContour<'_>, world| {
             world != TransformSpace::IDENTITY
                 || contour.radii != [0.0; 4]
                 || contour.polygon().is_some()
         };
         let mut needs_precision = false;
+        let mut has_polygon = false;
+        let mut has_rounding = false;
         let clipped = self.clip_surface_rect(
             id,
             bounds_in_view,
+            closed,
             |_| false,
             |contour, world| {
                 needs_precision |= shaped(contour, world);
+                has_polygon |= contour.polygon().is_some();
+                has_rounding |= contour.radii != [0.0; 4];
                 true
             },
         )?;
         if !needs_precision {
             return Some(clipped);
         }
+        if has_polygon && !point {
+            let projection = transform.homography();
+            let [x, y, w] = projection.0.map(|column| f64::from(column[2]));
+            let near = [x, y, w - NEAR_W];
+            let mut region = ConvexRegion::from_rect(bounds)?;
+            for plane in std::iter::once(near).chain(rect_planes(projection, clipped, [true; 2])) {
+                region.clip(plane).ok()?;
+            }
+            return (region.inside_depths(&[near])
+                && self.polygonal_anchor_overlap(id, projection, region, 0, closed, has_rounding))
+            .then_some(clipped);
+        }
         self.clip_surface_rect(
             id,
             clipped,
+            closed,
             |_| false,
             |contour, world| {
                 if !shaped(contour, world) {
                     return true;
                 }
+                if point {
+                    return world
+                        .unproject([projected.x, projected.y])
+                        .is_some_and(|local| contour.contains(local));
+                }
                 let part = match (world.affine(), transform.affine()) {
                     (Some(world), Some(transform)) => world.inverse(1e-6).and_then(|inverse| {
-                        inverse
-                            .bounds(clipped)
-                            .intersection(inverse.compose(transform).bounds(bounds))
+                        clip_overlap(
+                            inverse.bounds(clipped),
+                            inverse.compose(transform).bounds(bounds),
+                            closed,
+                        )
                     }),
-                    _ => world.homography().inverse().and_then(|inverse| {
-                        inverse
-                            .bounds(clipped)?
-                            .intersection(inverse.compose(transform.homography()).bounds(bounds)?)
-                    }),
+                    _ => {
+                        let world = world.homography();
+                        map_rect_between_planes(bounds, transform.homography(), world)
+                            .and_then(|local| clip_projected_rect(local, world, clipped))
+                    }
                 };
-                part.is_some_and(|part| contour.intersects_rect(part))
+                part.is_some_and(|part| contour_overlaps(contour, part, closed))
             },
         )
+    }
+
+    fn polygonal_anchor_overlap(
+        &self,
+        id: NodeId,
+        projection: Homography2d,
+        mut region: ConvexRegion<ANCHOR_CLIP_VERTICES>,
+        skip: usize,
+        closed: bool,
+        has_rounding: bool,
+    ) -> bool {
+        let mut index = 0;
+        let mut overflow = None;
+        let visible = self.visit_clip_contours(
+            id,
+            true,
+            |_| false,
+            |contour, world| {
+                let relative = world.homography().inverse()?.compose(projection);
+                let depths = mapped_depth_planes(projection, relative);
+                for plane in depths.into_iter().chain(contour_planes(relative, contour)) {
+                    if index >= skip {
+                        match region.clip(plane) {
+                            Ok(()) => {}
+                            Err(ClipPlaneError::Capacity) => {
+                                overflow = Some(index);
+                                return None;
+                            }
+                            Err(ClipPlaneError::NonFinite) => return None,
+                        }
+                    }
+                    index += 1;
+                }
+                (region.overlaps(closed) && region.inside_depths(&depths)).then_some(())
+            },
+        );
+        if visible.is_some() {
+            if !has_rounding {
+                return true;
+            }
+            // Fast single-contour reject, followed by convex cutting-plane refinement so
+            // multiple rounded ancestors must share a single common visible point.
+            let mut active = region;
+            for _ in 0..16 {
+                let mut rounded_count = 0usize;
+                let all_overlap = self
+                    .visit_clip_contours(
+                        id,
+                        true,
+                        |_| false,
+                        |contour, world| {
+                            if contour.polygon().is_some() || contour.radii == [0.0; 4] {
+                                return Some(());
+                            }
+                            rounded_count += 1;
+                            let relative = world.homography().inverse()?.compose(projection);
+                            convex_region_overlaps_rounded(&active, relative, contour, closed)
+                                .then_some(())
+                        },
+                    )
+                    .is_some();
+                if !all_overlap {
+                    return false;
+                }
+                if rounded_count <= 1 {
+                    return true;
+                }
+                let pts = active.points();
+                if pts.is_empty() {
+                    return false;
+                }
+                let inv_n = 1.0 / (pts.len() as f64);
+                let centroid = [
+                    pts.iter().map(|p| p[0]).sum::<f64>() * inv_n,
+                    pts.iter().map(|p| p[1]).sum::<f64>() * inv_n,
+                ];
+                let mut separator = None;
+                let _ = self.visit_clip_contours(
+                    id,
+                    true,
+                    |_| false,
+                    |contour, world| {
+                        if contour.polygon().is_some() || contour.radii == [0.0; 4] {
+                            return Some(());
+                        }
+                        let relative = world.homography().inverse()?.compose(projection);
+                        if let Some(plane) =
+                            separating_rounded_plane(centroid, relative, contour, closed)
+                        {
+                            separator = Some(plane);
+                            return None;
+                        }
+                        Some(())
+                    },
+                );
+                let Some(plane) = separator else {
+                    return true;
+                };
+                if active.clip(plane).is_err() || !active.overlaps(closed) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let Some(skip) = overflow else {
+            return false;
+        };
+        let points = region.points();
+        let middle = points.len() / 2;
+        [&points[1..=middle], &points[middle..]]
+            .into_iter()
+            .any(|section| {
+                region.fan_section(section).is_some_and(|region| {
+                    self.polygonal_anchor_overlap(
+                        id,
+                        projection,
+                        region,
+                        skip,
+                        closed,
+                        has_rounding,
+                    )
+                })
+            })
     }
 
     pub(crate) fn visible_rect(&self, id: NodeId, bounds: Rect) -> Option<Rect> {
@@ -606,4 +1377,173 @@ impl UiTree {
             .bounds(bounds)?
             .intersection(self.clip_in_surface(id)?)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{NodeKind, NodeStyle, Transform2d, layout::Overflow};
+
+    thread_local! {
+        pub(super) static PARENT_SPACE_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn deep_clips_compose_uncached_ancestor_spaces_linearly() {
+        for depth in [20, 70] {
+            let mut tree = UiTree::new();
+            let clip_style = NodeStyle::default().with(|style| style.clip_children = true);
+            let root = tree.spawn(NodeKind::Box, clip_style.clone());
+            let extent = 3.0 * depth as f32 + 4.0;
+            tree.set_bounds(root, Rect::new(0.0, 0.0, extent, extent));
+            let mut ancestor = root;
+            for level in 1..depth {
+                ancestor = tree
+                    .spawn_child(ancestor, NodeKind::Box, clip_style.clone())
+                    .unwrap();
+                let origin = 2.0 * level as f32;
+                tree.set_bounds(ancestor, Rect::new(origin, origin, extent, extent));
+                tree.set_transform(
+                    ancestor,
+                    Transform2d {
+                        translate: [1.0; 2],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let anchor = tree
+                .spawn_child(ancestor, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            let origin = 2.0 * depth as f32;
+            let bounds = Rect::new(origin, origin, 40.0, 40.0);
+            tree.set_bounds(anchor, bounds);
+            tree.refresh_affines();
+            tree.set_transform(
+                root,
+                Transform2d {
+                    translate: [2.0; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(tree.spatial.dirty_transforms);
+
+            PARENT_SPACE_VISITS.set(0);
+            let viewport = Rect::new(0.0, 0.0, 400.0, 400.0);
+            let offset = 3.0 * depth as f32 + 1.0;
+            assert_eq!(
+                tree.visible_anchor_rect(anchor, bounds, viewport),
+                Some(Rect::new(offset, offset, 5.0, 5.0)),
+            );
+            let visits = PARENT_SPACE_VISITS.get();
+            assert!(
+                (depth..=3 * (depth + 1)).contains(&visits),
+                "{visits} visits"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_anchor_accepts_carets_but_not_area_only_touching_an_edge() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.clip_children = true),
+        );
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 50.0, 40.0));
+        tree.set_transform(
+            root,
+            Transform2d {
+                translate: [5.0, 0.0],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let anchor = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let viewport = Rect::new(0.0, 0.0, 55.0, 80.0);
+        for (bounds, visible) in [
+            (
+                Rect::new(20.0, 12.0, 0.0, 8.0),
+                Some(Rect::new(25.0, 12.0, 0.0, 8.0)),
+            ),
+            (
+                Rect::new(50.0, 38.0, 0.0, 4.0),
+                Some(Rect::new(55.0, 38.0, 0.0, 2.0)),
+            ),
+            (
+                Rect::new(50.0, 40.0, 0.0, 0.0),
+                Some(Rect::new(55.0, 40.0, 0.0, 0.0)),
+            ),
+            (Rect::new(50.0, 38.0, 2.0, 2.0), None),
+            (Rect::new(51.0, 38.0, 0.0, 1.0), None),
+        ] {
+            tree.set_bounds(anchor, bounds);
+            assert_eq!(tree.visible_anchor_rect(anchor, bounds, viewport), visible);
+        }
+    }
+
+    #[test]
+    fn clip_in_plane_projects_the_strip_before_intersecting_the_viewport() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.overflow_x = Overflow::Clip),
+        );
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 40.0, 30.0));
+        tree.set_transform(
+            root,
+            Transform2d {
+                origin: [0.0; 2],
+                rotation: std::f32::consts::FRAC_PI_4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let anchor = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let plane = tree.world_homography(root).unwrap();
+        let viewport = Rect::new(-10.0, -100.0, 80.0, 200.0);
+        assert_eq!(tree.clip_in_surface(anchor), Some(ClipContour::UNBOUNDED));
+        let surface_clip = tree
+            .clip_in_plane(anchor, Rect::new(0.0, 0.0, 100.0, 100.0), None)
+            .unwrap();
+        let diagonal = 40.0 * std::f32::consts::SQRT_2;
+        assert_eq!((surface_clip.x, surface_clip.y), (0.0, 0.0));
+        assert!(
+            (surface_clip.width - diagonal).abs() < 1e-4,
+            "{surface_clip:?}"
+        );
+        assert!(
+            (surface_clip.height - diagonal).abs() < 1e-4,
+            "{surface_clip:?}"
+        );
+        assert_eq!(
+            tree.clip_in_plane(root, viewport, Some(plane)),
+            Some(viewport),
+        );
+        let clip = tree.clip_in_plane(anchor, viewport, Some(plane)).unwrap();
+        assert!(clip.x.abs() < 1e-4, "{clip:?}");
+        assert!((clip.width - 40.0).abs() < 1e-4, "{clip:?}");
+        assert_eq!((clip.y, clip.height), (viewport.y, viewport.height));
+        assert_eq!(
+            tree.clip_in_plane(anchor, Rect::new(-20.0, -100.0, 10.0, 200.0), Some(plane),),
+            None,
+        );
+    }
+}
+#[test]
+fn viewport_crossing_an_inverse_horizon_keeps_the_visible_local_slice() {
+    let plane = Homography2d([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let local = Rect::new(0.0, 0.0, 4.0, 2.0);
+    let view = Rect::new(0.5, 0.0, 1.0, 1.0);
+    assert_eq!(
+        clip_projected_rect(local, plane, view),
+        Some(Rect::new(1.0, 0.0, 3.0, 2.0))
+    );
 }

@@ -754,7 +754,6 @@ tree_columns! {
         pub(crate) root_direction: Direction,
         pub(crate) root_locale: Option<SmolStr>,
         pub(crate) focus: FocusState,
-        pub(crate) layers: LayerStack,
         pub(crate) scope_tree: ScopeTree,
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
@@ -773,6 +772,7 @@ tree_columns! {
         paint_slots: paint_slots::PaintSlots,
     }
     groups {
+        pub(crate) layers: LayerStack,
         pub(crate) styles: StyleColumns,
         pub(crate) layout: LayoutState,
         pub(crate) spatial: SpatialCache,
@@ -1052,12 +1052,20 @@ impl UiTree {
         };
         pub(crate) fn set_corners(&mut self, id: NodeId, corners: Corners) -> Result<(), TreeError> = {
             self.links.get(id).ok_or(TreeError::MissingNode)?;
-            if self.styles.set_corners(id, corners) { self.style_changed(id, PAINT_HIT, false, true); }
+            let direction = self.layout.direction(id);
+            let previous = self.styles.resolved_corners(id, direction);
+            if self.styles.set_corners(id, corners) {
+                if self.styles.resolved_corners(id, direction) != previous {
+                    self.request_placement_refresh(id);
+                }
+                self.style_changed(id, PAINT_HIT, false, true);
+            }
             Ok(())
         };
         pub(crate) fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
             let local = self.relative_bounds(id, rect);
             if self.write_local_bounds(id, local) {
+                self.request_placement_refresh(id);
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
                 self.invalidate_pointer_geometry();
@@ -1184,6 +1192,9 @@ impl UiTree {
     ) {
         let state_parent = self.state_parent(child);
         let bounds = self.bounds(child).unwrap_or_default();
+        let inherited_direction_changed = self.styles.layout[child].direction
+            == LayoutDirection::Inherit
+            && self.lexical_layout_direction(old) != self.lexical_layout_direction(parent);
         self.unlink(child, old);
         self.links[child].parent = parent;
         if let Some(parent) = parent {
@@ -1199,6 +1210,9 @@ impl UiTree {
         self.children_changed(old.into_iter().chain(parent));
         self.refresh_theme_subtree_if_used(child);
         self.mark_dirty(child, Dirty::ALL);
+        if inherited_direction_changed {
+            self.invalidate_inheriting_direction_descendants(child);
+        }
         let masked = |id| self.text_presentation(id).is_masked();
         if !self.semantics.is_empty() && old.is_some_and(masked) != parent.is_some_and(masked) {
             self.invalidate_text_presentation(child);
@@ -1564,8 +1578,12 @@ impl UiTree {
         }
         self.motion
             .retarget_style(id, &mut self.styles, &mut style, replace);
+        let clip_changed = self.styles.clip_path(id) != style.clip_path.as_ref();
         let old = self.styles.keys(id, self.layout.direction(id));
         let flags = self.styles.replace(id, style);
+        if clip_changed {
+            self.request_placement_refresh(id);
+        }
         self.finish_style_change(id, old, flags);
         Ok(())
     }
@@ -1631,6 +1649,9 @@ impl UiTree {
             && let Some(parent) = self.parent(id)
         {
             self.update_child_z(parent, new.order.1 != 0);
+        }
+        if old.hit.1 != new.hit.1 {
+            self.request_placement_refresh(id);
         }
         let changed = self.style_changed(id, flags, old.order != new.order, old.hit != new.hit);
         if old.order.0 != Display::None && new.order.0 == Display::None {
@@ -1743,6 +1764,9 @@ impl UiTree {
         }
         let old = self.styles.keys(id, self.layout.direction(id));
         if let Some(flags) = self.styles.apply_property(id, prop, value) {
+            if prop == "clip-path" && !flags.is_empty() {
+                self.request_placement_refresh(id);
+            }
             return self.finish_style_change(id, old, flags);
         }
         if self.kinds[id].text_content().is_none() {
@@ -1852,6 +1876,9 @@ impl UiTree {
                 || flags.contains(TEXT_LAYOUT) && self.kinds[id].text_content().is_some()
             {
                 self.mark_semantics(id);
+            }
+            if flags.contains(Dirty::STYLE | Dirty::LAYOUT) {
+                self.invalidate_authored_direction(id);
             }
             self.layout.invalidate(id, flags);
             if flags.contains(DirtyFlags::HIT) {
@@ -2087,8 +2114,9 @@ impl UiTree {
         let projection = projection.filter(|projection| {
             projection.offset != [0.0; 2] || projection.origin != Transform2d::default().origin
         });
-        let changed = update_sparse(&mut self.layer_projections, id, projection);
-        self.spatial_changed(id, changed);
+        if update_sparse(&mut self.layer_projections, id, projection) {
+            self.publish_spatial_change(id);
+        }
     }
 
     fn transform_geometry_changed(&mut self, id: NodeId, changed: bool, projective: bool) -> bool {
@@ -2423,11 +2451,16 @@ impl UiTree {
 
     pub(crate) fn spatial_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if changed {
-            self.invalidate_affines();
-            self.mark_semantic_geometry(id);
-            self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
+            self.request_placement_refresh(id);
+            self.publish_spatial_change(id);
         }
         changed
+    }
+
+    pub(crate) fn publish_spatial_change(&mut self, id: NodeId) {
+        self.invalidate_affines();
+        self.mark_semantic_geometry(id);
+        self.invalidate(id, PAINT_HIT, InvalidationCause::Transform);
     }
 }
 

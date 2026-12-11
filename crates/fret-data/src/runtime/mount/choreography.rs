@@ -343,39 +343,44 @@ impl MountedBundle {
         {
             return Err(rom::INVALID.into());
         }
-        let cue = vm::evaluate(&self.bundle, cue, input, tree)
-            .ok()
-            .and_then(|result| self.bundle.cue_id(result.value().as_asset()?))
-            .ok_or(rom::INVALID)?;
+        let cue = vm::evaluate_with(&self.bundle, cue, input, tree, |result, _| {
+            self.bundle.cue_id(result.value().as_asset()?)
+        })
+        .ok()
+        .flatten()
+        .ok_or(rom::INVALID)?;
         let haptic = if haptic == NO_REF {
             HapticKind::None
         } else {
             use HapticKind as H;
-            let value =
-                vm::evaluate(&self.bundle, haptic, input, tree).map_err(|_| rom::INVALID)?;
-            style::enum_value(
-                value.value(),
-                &[
-                    ("none", H::None),
-                    ("light", H::Light),
-                    ("medium", H::Medium),
-                    ("heavy", H::Heavy),
-                    ("selection", H::Selection),
-                    ("success", H::Success),
-                    ("warning", H::Warning),
-                    ("error", H::Error),
-                ],
-            )
+            vm::evaluate_with(&self.bundle, haptic, input, tree, |value, _| {
+                style::enum_value(
+                    value.value(),
+                    &[
+                        ("none", H::None),
+                        ("light", H::Light),
+                        ("medium", H::Medium),
+                        ("heavy", H::Heavy),
+                        ("selection", H::Selection),
+                        ("success", H::Success),
+                        ("warning", H::Warning),
+                        ("error", H::Error),
+                    ],
+                )
+            })
+            .map_err(|_| rom::INVALID)?
             .ok_or(rom::INVALID)?
         };
         let param = if param == NO_REF {
             None
         } else {
             Some(
-                vm::evaluate(&self.bundle, param, input, tree)
-                    .ok()
-                    .and_then(|result| style::number(result.value()))
-                    .ok_or(rom::INVALID)?,
+                vm::evaluate_with(&self.bundle, param, input, tree, |result, _| {
+                    style::number(result.value())
+                })
+                .ok()
+                .flatten()
+                .ok_or(rom::INVALID)?,
             )
         };
         Ok(CueSpec { cue, haptic, param })
@@ -397,10 +402,12 @@ impl MountedBundle {
                 dag.owner == owner && dag.result_ty == TY_DURATION_ID && dag.taint == TAINT_PUBLIC
             })
             .ok_or(rom::INVALID)?;
-        let ms = vm::evaluate(&self.bundle, dag, input, tree)
-            .ok()
-            .and_then(|value| value.value().as_f64())
-            .ok_or(rom::INVALID)?;
+        let ms = vm::evaluate_with(&self.bundle, dag, input, tree, |value, _| {
+            value.value().as_f64()
+        })
+        .ok()
+        .flatten()
+        .ok_or(rom::INVALID)?;
         Duration::try_from_secs_f64(ms / 1000.0)
             .ok()
             .filter(|duration| duration.as_secs_f64() <= FINITE_MOTION_SECONDS as f64)
@@ -526,15 +533,19 @@ impl Playback {
                 frame.theme_parent,
                 Some(tree),
             );
-            let Ok(value) = vm::evaluate(&mount.bundle, declaration.observer, &input, tree) else {
-                continue;
-            };
-            let value = value.value();
-            let Some(ordinal) = value
-                .as_bool()
-                .map(u64::from)
-                .or_else(|| value.to_owned_value(tree, false).ok()?.as_u64())
-            else {
+            let Ok(Some(ordinal)) = vm::evaluate_with(
+                &mount.bundle,
+                declaration.observer,
+                &input,
+                tree,
+                |value, tree| {
+                    let value = value.value();
+                    value
+                        .as_bool()
+                        .map(u64::from)
+                        .or_else(|| value.to_owned_value(tree, false).ok()?.as_u64())
+                },
+            ) else {
                 continue;
             };
             let observed = UiValue::from(ordinal.to_string());

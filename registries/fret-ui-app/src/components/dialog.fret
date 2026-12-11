@@ -78,8 +78,7 @@ export component Dialog(
                 w: clamp(0dp, 416dp, 100vw),
                 skin: ModalMotionSkin,
                 anchor: .center,
-            ) as export part panel: Skin<Paint> @portal(to: &host) {
-                export part content = content
+            ) as export part content = content @portal(to: &host) {
                 export part close = close
                 export part footer = footer
                 export part title = title
@@ -113,8 +112,7 @@ export component Dialog(
             }
         } else if open {
             DialogPanel(title: title, description: description, role: role, w: 100%)
-                as export part panel: Skin<Paint> {
-                export part content = content
+                as export part content = content {
                 export part close = close
                 export part footer = footer
                 export part title = title
