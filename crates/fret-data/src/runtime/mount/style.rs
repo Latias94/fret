@@ -4,7 +4,8 @@ use fret_core::{
     ModFrameUsage, NodeId, NodeKind, NodeStyle, PseudoState, Transform2d, UiTree,
     behaviors::MotionProperty,
     layout::{
-        ContainerTopology, Direction, DisplayMode, EdgeInsets, LayoutDirection, Length, Overflow,
+        AxisSizing, ContainerQueryLayout, ContainerTopology, Direction, DisplayMode, EdgeInsets,
+        LayoutDirection, Length, Overflow,
     },
     semantics::{SemanticsFlags, SemanticsNumeric, SemanticsRole},
     text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
@@ -49,6 +50,7 @@ pub(super) struct Inputs<'a> {
     probe: Option<&'a super::ports::ProbeValues>,
     skin_params: Option<&'a [(u16, UiValue)]>,
     skin_guards: Option<&'a std::collections::BTreeMap<u32, bool>>,
+    container: [Option<f32>; 2],
 }
 
 impl<'a> Inputs<'a> {
@@ -79,6 +81,9 @@ impl<'a> Inputs<'a> {
             probe: None,
             skin_params: None,
             skin_guards: None,
+            container: node.zip(tree).map_or([None; 2], |(index, tree)| {
+                mount.queries.extents(index, tree)
+            }),
         }
     }
 
@@ -334,7 +339,13 @@ impl vm::VmInputs for Inputs<'_> {
                 }
             }
             OP_LOAD_PSEUDO_STATE => vm::Input::Bits(u64::from(self.pseudo & a == a)),
-            OP_LOAD_I18N | OP_LOAD_CONTAINER => return None,
+            OP_LOAD_CONTAINER => {
+                let extent = self.container.get(usize::from(a)).copied().flatten()?;
+                vm::Input::Bits(
+                    u64::from(fret_loader::LEN_TAG_PX) << 32 | u64::from(extent.to_bits()),
+                )
+            }
+            OP_LOAD_I18N => return None,
             _ => return None,
         };
         Some(vm::InputValue { ty, value })
@@ -730,14 +741,35 @@ fn gates_pass_in(
 ) -> bool {
     gates.iter().all(|gate| {
         inputs.instance = Some(gate.instance);
-        !container_condition(inputs.image.bundle, gate.dag)
-            && vm::evaluate_in_with(inputs.image.bundle, gate.dag, &inputs, tree, |result, _| {
-                result.value().as_bool()
+        vm::evaluate_in_with(inputs.image.bundle, gate.dag, &inputs, tree, |result, _| {
+            result.value().as_bool()
+        })
+        .ok()
+        .flatten()
+            == Some(gate.sense)
+    })
+}
+
+pub(super) fn plain_gates_pass(
+    mount: &MountedBundle,
+    gates: &[super::Guard],
+    store: &DataStore,
+    tree: &mut UiTree,
+    index: usize,
+) -> bool {
+    let mut inputs = Inputs::app(mount, store, None, Some(index), Some(tree));
+    gates
+        .iter()
+        .filter(|gate| !container_condition(&mount.bundle, gate.dag))
+        .all(|gate| {
+            inputs.instance = Some(gate.instance);
+            vm::evaluate_with(&mount.bundle, gate.dag, &inputs, tree, |output, _| {
+                output.value().as_bool()
             })
             .ok()
             .flatten()
                 == Some(gate.sense)
-    })
+        })
 }
 
 impl MountedBundle {
@@ -970,10 +1002,12 @@ impl MountedBundle {
             return self.publish_nodes(tree, store);
         };
         dirty.collect(self, store, tree);
+        self.queries.collect_matches(tree, &mut dirty);
         dirty.update_values(self, store, tree);
         let result = self.update_choreography(tree, store, None).and_then(|()| {
             dirty.collect_pseudo(self, tree);
-            self.publish_projection(tree, store, Some(&mut dirty))
+            self.publish_projection(tree, store, Some(&mut dirty))?;
+            self.refresh_query_scopes(tree, store, |index| dirty.mark_node(index))
         });
         self.invalidation = Some(dirty);
         result
@@ -1170,6 +1204,7 @@ impl MountedBundle {
         node.gradient = gradient;
         node.material = material;
         settle_motion(node, motion, &mut self.motion_faults);
+        self.queries.note_projection(index);
         Ok(())
     }
 
@@ -1425,9 +1460,10 @@ impl MountedBundle {
             }
         }
         projection.property_origin = StyleOrigin::Inline;
-        for prop in &node.props {
-            if (node.features.has(Features::SKIN)
-                && bundle.string(prop.binding.name) == Some("skin"))
+        for (property, prop) in node.props.iter().enumerate() {
+            if self.queries.uses_native_layout(index, property)
+                || (node.features.has(Features::SKIN)
+                    && bundle.string(prop.binding.name) == Some("skin"))
                 || !gates_pass_in(&prop.guards, scope, tree)
             {
                 continue;
@@ -3375,6 +3411,85 @@ pub(super) fn project_layout_and_paint(
         }
         _ => {}
     }
+}
+
+pub(super) fn container_layout(
+    base: &NodeStyle,
+    name: &str,
+    value: vm::ValueRef<'_>,
+    density: f32,
+    root_font: f32,
+) -> ContainerQueryLayout {
+    let mut layout = ContainerQueryLayout::default();
+    if !matches!(
+        name,
+        "w" | "h"
+            | "size"
+            | "display"
+            | "dir"
+            | "axis"
+            | "wrap"
+            | "gap"
+            | "gap_x"
+            | "gap_y"
+            | "column_gap"
+            | "row_gap"
+            | "pad"
+            | "padding"
+            | "align"
+            | "align_x"
+            | "align_y"
+            | "distribute"
+            | "cross_stretch"
+    ) {
+        return layout;
+    }
+    let mut style = base.clone();
+    project_layout_and_paint(&mut style, name, value, density, root_font);
+    match name {
+        "w" | "h" | "size" => {
+            if name != "h" {
+                layout.w = Some(style.w.unwrap_or(AxisSizing::Auto));
+            }
+            if name != "w" {
+                layout.h = Some(style.h.unwrap_or(AxisSizing::Auto));
+            }
+        }
+        "display" => layout.display = Some(style.display_mode),
+        "dir" | "axis" if base.topology == Some(ContainerTopology::Flow) => {
+            layout.flow_axis = Some(style.flow_axis);
+        }
+        "wrap" => layout.wrap = Some(style.flex_wrap),
+        "gap" => layout.gap = Some(style.gap),
+        "column_gap" | "gap_x" => layout.column_gap = style.column_gap,
+        "row_gap" | "gap_y" => layout.row_gap = style.row_gap,
+        "pad" | "padding" => layout.padding = Some(style.padding),
+        "align" => layout.align_items = Some(style.align_items),
+        "distribute" => layout.justify_content = Some(style.justify_content),
+        "cross_stretch" if value.as_bool() == Some(true) => {
+            layout.align_items = Some(style.align_items)
+        }
+        "align_x" | "align_y" => {
+            let main_is_inline = match style.topology {
+                Some(ContainerTopology::Row) => Some(true),
+                Some(ContainerTopology::Col) => Some(false),
+                Some(ContainerTopology::Flow) => {
+                    Some(style.flow_axis == fret_core::layout::LayoutAxis::X)
+                }
+                _ => None,
+            };
+            let inline = name == "align_x";
+            if main_is_inline == Some(inline) {
+                layout.justify_content = Some(style.justify_content);
+            } else if main_is_inline.is_none() && inline {
+                layout.justify_items = style.justify_items;
+            } else {
+                layout.align_items = Some(style.align_items);
+            }
+        }
+        _ => {}
+    }
+    layout
 }
 
 fn project_border_width(style: &mut NodeStyle, name: &str, width: f32) {

@@ -1247,6 +1247,30 @@ fn repeated_fills(
     scopes
 }
 
+pub(super) fn node_directives(node: &ast::Node) -> Vec<ast::DirectiveAttachment> {
+    let mut directives = node.directives().collect::<Vec<_>>();
+    if let Some(body) = node.body() {
+        directives.extend(body.syntax().children().filter_map(|item| {
+            ast::DirectiveAttachment::cast(item.clone())
+                .or_else(|| ast::Directive::cast(item)?.attachment())
+        }));
+    }
+    directives
+}
+
+fn portal_reference(reference: &ast::Ref) -> Option<BuiltinDirective> {
+    std::iter::successors(reference.syntax().parent(), |node| node.parent())
+        .take_while(|node| node.kind() != K::Node)
+        .find_map(|node| ast::DirectiveAttachment::cast(node.clone()))?
+        .builtin()
+        .filter(|directive| {
+            matches!(
+                directive,
+                BuiltinDirective::Portal | BuiltinDirective::AnchorTo
+            )
+        })
+}
+
 fn check_handles(
     source: Source<'_>,
     component: &ast::Component,
@@ -1256,6 +1280,7 @@ fn check_handles(
     let mut declarations = BTreeMap::<String, Vec<Option<(u32, u32)>>>::new();
     let mut siblings = BTreeSet::new();
     let mut uses = Vec::new();
+    let mut targets = BTreeMap::<String, Vec<ast::Node>>::new();
     for reference in component.syntax().descendants().filter_map(ast::Ref::cast) {
         let Some(name) = reference.name().map(|name| name.text().to_owned()) else {
             continue;
@@ -1282,17 +1307,30 @@ fn check_handles(
                     format!("duplicate sibling handle `&{name}`"),
                 );
             }
+            if let Some(target) = reference
+                .syntax()
+                .parent()
+                .cloned()
+                .and_then(ast::Node::cast)
+            {
+                targets.entry(name.clone()).or_default().push(target);
+            }
             declarations.entry(name).or_default().push(scope);
         } else {
             uses.push((name, reference));
         }
     }
+    let mut dependencies = BTreeMap::<u32, (SyntaxNode, BTreeSet<u32>)>::new();
     for (name, reference) in uses {
         let range = reference.syntax().range();
         if !declarations.contains_key(&name) {
             source.error(
                 diagnostics,
-                "E202",
+                if portal_reference(&reference).is_some() {
+                    "E310"
+                } else {
+                    "E202"
+                },
                 reference.syntax(),
                 format!("unknown NodeRef `&{name}`"),
             );
@@ -1309,6 +1347,70 @@ fn check_handles(
                 reference.syntax(),
                 format!("handle `&{name}` is local to a repeated slot or loop"),
             );
+            continue;
+        }
+        let Some(directive) = portal_reference(&reference) else {
+            continue;
+        };
+        let Some([target]) = targets.get(&name).map(Vec::as_slice) else {
+            continue;
+        };
+        if directive == BuiltinDirective::Portal
+            && source.component(target).is_none()
+            && !node_directives(target)
+                .iter()
+                .any(|directive| directive.builtin() == Some(BuiltinDirective::PortalHost))
+        {
+            source.error(
+                diagnostics,
+                "E310",
+                reference.syntax(),
+                "@portal target requires @portal_host",
+            );
+            continue;
+        }
+        let Some(portal) = std::iter::successors(reference.syntax().parent(), |node| node.parent())
+            .find_map(|node| ast::Node::cast(node.clone()))
+        else {
+            continue;
+        };
+        let (_, edges) = dependencies
+            .entry(portal.syntax().range().start)
+            .or_insert_with(|| (portal.syntax().clone(), BTreeSet::new()));
+        edges.extend(
+            std::iter::successors(Some(target.syntax()), |node| node.parent())
+                .filter_map(|node| ast::Node::cast(node.clone()))
+                .filter(|node| {
+                    node_directives(node)
+                        .iter()
+                        .any(|directive| directive.builtin() == Some(BuiltinDirective::Portal))
+                })
+                .map(|node| node.syntax().range().start),
+        );
+    }
+    let mut done = BTreeSet::new();
+    for (&root, (syntax, _)) in &dependencies {
+        let mut active = BTreeSet::new();
+        let mut pending = vec![(root, false)];
+        while let Some((node, leaving)) = pending.pop() {
+            if leaving {
+                active.remove(&node);
+                done.insert(node);
+            } else if !done.contains(&node) {
+                if !active.insert(node) {
+                    source.error(
+                        diagnostics,
+                        "E310",
+                        syntax,
+                        "portal host and anchor dependencies form a cycle",
+                    );
+                    return;
+                }
+                pending.push((node, true));
+                if let Some((_, edges)) = dependencies.get(&node) {
+                    pending.extend(edges.iter().map(|&target| (target, false)));
+                }
+            }
         }
     }
 }

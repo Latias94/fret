@@ -67,6 +67,8 @@ pub(super) struct Projection {
     cache: SmallVec<[Cached; 4]>,
     mod_claims: SmallVec<[(bool, u64); 4]>,
     pub(super) delay_faults: SmallVec<[DelayFault; 2]>,
+    reduced_motion: bool,
+    exit_base: SmallVec<[(MotionProperty, UiValue); 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +209,15 @@ impl Projection {
                 .collect();
             (Arc::new(animation), endpoints)
         };
+        if track.exiting() {
+            self.reduced_motion = tree.tree().reduced_motion()
+                || input
+                    .mount
+                    .environment
+                    .is_some_and(|env| env.reduced_motion == Some(true));
+        }
+        // Track names are cascade keys. A higher-priority declaration can change phase.
+        self.cache.retain(|cached| cached.name != track.name);
         self.cache.push(Cached {
             key,
             animation,
@@ -226,7 +237,9 @@ impl Projection {
         style: &NodeStyle,
         transform: Transform2d,
     ) -> Result<(), BundleError> {
+        let mut exits = SmallVec::<[&Cached; 4]>::new();
         for cached in &mut self.cache {
+            // Release the retained borrow before collecting this cache entry.
             for endpoint in cached.endpoints.iter() {
                 let track = &cached.animation.tracks[endpoint.track];
                 let base = underlying(track.property(), style, transform);
@@ -258,7 +271,7 @@ impl Projection {
                     KeyframeTrack::new(property, stops).map_err(|_| rom::INVALID)?;
             }
             if cached.exiting {
-                self.effects.exit = Some(Arc::clone(&cached.animation));
+                exits.push(cached);
             } else {
                 self.effects.animation(
                     cached.name.clone().ok_or(rom::INVALID)?,
@@ -267,6 +280,36 @@ impl Projection {
                 );
             }
         }
+        self.effects.exit = match exits.as_slice() {
+            [] => None,
+            [only] => Some(Arc::clone(&only.animation)),
+            _ => {
+                let reduced_motion = self.reduced_motion;
+                let sample = |property| underlying(property, style, transform);
+                for cached in &exits {
+                    let animation = &cached.animation;
+                    if animation.delay == 0.0
+                        && matches!(
+                            animation.fill,
+                            AnimationFill::Forwards | AnimationFill::Both
+                        )
+                    {
+                        continue;
+                    }
+                    for track in &animation.tracks {
+                        let property = track.property();
+                        if !self
+                            .exit_base
+                            .iter()
+                            .any(|(existing, _)| *existing == property)
+                        {
+                            self.exit_base.push((property, sample(property)));
+                        }
+                    }
+                }
+                Some(compose_exits(&exits, sample, reduced_motion)?)
+            }
+        };
         Ok(())
     }
 
@@ -278,6 +321,323 @@ impl Projection {
 
     pub(super) fn is_empty(&self) -> bool {
         self.effects == Effects::default() && self.cache.is_empty()
+    }
+}
+
+fn compose_exits(
+    exits: &[&Cached],
+    underlying: impl Fn(MotionProperty) -> UiValue,
+    reduced_motion: bool,
+) -> Result<Arc<Animation>, LoadError> {
+    let mut exits = exits.iter().map(|cached| cached.animation.as_ref());
+    let first = exits.next().ok_or(rom::INVALID)?;
+    let same_clock = exits.clone().all(|other| {
+        first.duration == other.duration
+            && first.delay == other.delay
+            && first.iterations == other.iterations
+            && first.direction == other.direction
+            && first.fill == other.fill
+            && first.essential == other.essential
+    });
+    // The later declaration owns each shared channel. Markers and retention
+    // include every surviving track name.
+    let mut markers = Vec::new();
+    let mut composed = if same_clock {
+        let mut lanes = BTreeMap::new();
+        for animation in std::iter::once(first).chain(exits) {
+            markers.extend(animation.markers.iter().cloned());
+            for track in &animation.tracks {
+                lanes.insert(track.property(), (track, animation.curve));
+            }
+        }
+        let tracks = lanes
+            .into_values()
+            .map(|(track, curve)| {
+                let mut projected = track.clone();
+                if curve != first.curve {
+                    for (offset, _) in track.frames().iter().take(track.frames().len() - 1) {
+                        projected = projected
+                            .with_stop_curve(*offset, curve)
+                            .map_err(|_| rom::INVALID)?;
+                    }
+                }
+                Ok(projected)
+            })
+            .collect::<Result<_, LoadError>>()?;
+        Animation {
+            duration: first.duration,
+            delay: first.delay,
+            iterations: first.iterations,
+            direction: first.direction,
+            fill: first.fill,
+            curve: first.curve,
+            essential: first.essential,
+            tracks,
+            markers,
+        }
+    } else {
+        let playbacks = std::iter::once(first)
+            .chain(exits)
+            .map(|animation| ExitPlayback::new(animation, reduced_motion))
+            .collect::<Result<SmallVec<[_; 4]>, _>>()?;
+        let duration = playbacks.iter().map(|clip| clip.end()).fold(0.0, f64::max);
+        // Core applies this flag to the whole playhead. Only opt out when all
+        // decorative playback has already collapsed or has zero elapsed time.
+        let essential = playbacks.iter().any(|clip| clip.animation.essential)
+            && playbacks
+                .iter()
+                .all(|clip| clip.animation.essential || clip.end() == 0.0);
+        let mut lanes = BTreeMap::new();
+        for playback in &playbacks {
+            markers.extend(playback.markers(duration));
+            for track in &playback.animation.tracks {
+                lanes.insert(track.property(), (playback, track));
+            }
+        }
+        let mut tracks = Vec::with_capacity(lanes.len());
+        for (property, (playback, track)) in lanes {
+            tracks.push(playback.track(track, &underlying(property), duration, first.curve)?);
+        }
+        Animation {
+            duration: duration as f32,
+            fill: AnimationFill::Forwards,
+            curve: first.curve,
+            essential,
+            tracks,
+            markers,
+            ..Animation::default()
+        }
+    };
+    composed
+        .markers
+        .sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    Ok(Arc::new(composed))
+}
+
+struct ExitPlayback<'a> {
+    animation: &'a Animation,
+    delay: f64,
+    duration: f64,
+    count: NonZeroU32,
+    snapped: bool,
+}
+
+impl<'a> ExitPlayback<'a> {
+    fn new(animation: &'a Animation, reduced_motion: bool) -> Result<Self, LoadError> {
+        let AnimationIterations::Count(count) = animation.iterations else {
+            return Err(rom::INVALID);
+        };
+        let snapped = reduced_motion && !animation.essential;
+        Ok(Self {
+            animation,
+            delay: if snapped {
+                0.0
+            } else {
+                f64::from(animation.delay)
+            },
+            duration: if snapped {
+                0.0
+            } else {
+                f64::from(animation.duration)
+            },
+            count,
+            snapped,
+        })
+    }
+
+    fn end(&self) -> f64 {
+        self.delay + self.duration * f64::from(self.count.get())
+    }
+
+    fn offset(&self, iteration: u32, fraction: f64, total: f64) -> f32 {
+        if total == 0.0 {
+            return 1.0;
+        }
+        ((self.delay + (f64::from(iteration) + fraction) * self.duration) / total) as f32
+    }
+
+    fn iterations(&self) -> impl Iterator<Item = u32> {
+        // Heterogeneous clocks require explicit stops. Bound their expansion even
+        // for tiny first-party durations, retaining the final iteration on time.
+        // All admitted Mod iterations fit within this limit.
+        const MAX_ITERATIONS: u32 = 16;
+        let last = self.count.get() - 1;
+        let earlier = if self.snapped {
+            0
+        } else {
+            last.min(MAX_ITERATIONS - 1)
+        };
+        (0..earlier).chain(std::iter::once(last))
+    }
+
+    fn alternating(&self) -> bool {
+        matches!(
+            self.animation.direction,
+            AnimationDirection::Alternate | AnimationDirection::AlternateReverse
+        )
+    }
+
+    fn reversed(&self, iteration: u32) -> bool {
+        matches!(
+            self.animation.direction,
+            AnimationDirection::Reverse | AnimationDirection::AlternateReverse
+        ) ^ (self.alternating() && !iteration.is_multiple_of(2))
+    }
+
+    fn markers(&self, total: f64) -> impl Iterator<Item = AnimationMarker> + '_ {
+        self.iterations().flat_map(move |iteration| {
+            self.animation.markers.iter().filter_map(move |marker| {
+                let fraction = f64::from(marker.offset);
+                let at = if self.reversed(iteration) {
+                    1.0 - fraction
+                } else {
+                    fraction
+                };
+                if self.snapped {
+                    // An alternating reverse turn has already crossed the authored `to`.
+                    if fraction != 1.0
+                        || self.count.get() > 1 && self.alternating() && self.reversed(iteration)
+                    {
+                        return None;
+                    }
+                } else if self.alternating() && iteration != 0 && at == 0.0 {
+                    return None;
+                }
+                Some(AnimationMarker {
+                    offset: self.offset(iteration, at, total),
+                    event: marker.event.clone(),
+                })
+            })
+        })
+    }
+
+    fn track(
+        &self,
+        track: &KeyframeTrack,
+        base: &UiValue,
+        total: f64,
+        default_curve: Curve,
+    ) -> Result<KeyframeTrack, LoadError> {
+        let mut stops = Vec::<(f32, UiValue, Curve)>::new();
+        let mut push = |at, value: &UiValue, curve| {
+            // A very short segment can collapse to a single representable stop.
+            let stop = (at, value.clone(), curve);
+            if let Some(last) = stops.last_mut().filter(|(offset, _, _)| *offset == at) {
+                *last = stop;
+            } else {
+                stops.push(stop);
+            }
+        };
+        let frames = track.frames();
+        let hold = Curve::Steps(1, false);
+        if self.delay > 0.0 {
+            let backwards = matches!(
+                self.animation.fill,
+                AnimationFill::Backwards | AnimationFill::Both
+            );
+            let first = if self.reversed(0) {
+                frames.last()
+            } else {
+                frames.first()
+            };
+            push(
+                0.0,
+                if backwards {
+                    &first.ok_or(rom::INVALID)?.1
+                } else {
+                    base
+                },
+                hold,
+            );
+        }
+        let last_iteration = self.count.get() - 1;
+        let end = self.offset(last_iteration, 1.0, total);
+        if self.duration == 0.0 {
+            let last = if self.reversed(last_iteration) {
+                frames.first()
+            } else {
+                frames.last()
+            };
+            let value = &last.ok_or(rom::INVALID)?.1;
+            push(end, value, hold);
+            if end == 0.0 && self.delay == 0.0 {
+                // Core eases from a live sample across the full playhead for a
+                // lone stop at zero. Give an instantaneous track its own edge.
+                push(end.next_up(), value, hold);
+            }
+        } else {
+            for iteration in self.iterations() {
+                let start = self.offset(iteration, 0.0, total);
+                let end = self.offset(iteration, 1.0, total);
+                let last_stop = if iteration < last_iteration && !self.alternating() {
+                    end.next_down().max(start)
+                } else {
+                    end
+                };
+                let reversed = self.reversed(iteration);
+                let curve = if reversed {
+                    reverse_curve(self.animation.curve)
+                } else {
+                    self.animation.curve
+                };
+                for (index, (forward, backward)) in
+                    frames.iter().zip(frames.iter().rev()).enumerate()
+                {
+                    let (at, value) = if reversed {
+                        (1.0 - f64::from(backward.0), &backward.1)
+                    } else {
+                        (f64::from(forward.0), &forward.1)
+                    };
+                    let curve = if index + 1 == frames.len() {
+                        hold
+                    } else {
+                        curve
+                    };
+                    push(
+                        self.offset(iteration, at, total).min(last_stop),
+                        value,
+                        curve,
+                    );
+                }
+            }
+        }
+        if !self.snapped
+            && end < 1.0
+            && matches!(
+                self.animation.fill,
+                AnimationFill::None | AnimationFill::Backwards
+            )
+        {
+            push(end.next_up(), base, hold);
+        }
+        let mut curves = SmallVec::<[_; 4]>::new();
+        let last = stops.last().map(|(at, _, _)| *at);
+        let frames = stops
+            .into_iter()
+            .map(|(at, value, curve)| {
+                if Some(at) != last && curve != default_curve {
+                    curves.push((at, curve));
+                }
+                (at, value)
+            })
+            .collect();
+        let mut track = KeyframeTrack::new(track.property(), frames).map_err(|_| rom::INVALID)?;
+        for (at, curve) in curves {
+            track = track.with_stop_curve(at, curve).map_err(|_| rom::INVALID)?;
+        }
+        Ok(track)
+    }
+}
+
+fn reverse_curve(curve: Curve) -> Curve {
+    match curve {
+        Curve::CubicBezier(x1, y1, x2, y2) => {
+            Curve::CubicBezier(1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1)
+        }
+        Curve::Steps(count, jump_start) => Curve::Steps(count, !jump_start),
+        // Core's spring curve starts at rest. The shared forward playhead cannot
+        // express the time reversal of that oscillator as another spring segment.
+        Curve::Spring { .. } | Curve::Linear => curve,
     }
 }
 

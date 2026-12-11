@@ -376,7 +376,7 @@ impl MountedBundle {
         self.properties.clear();
         self.computed_styles.clear();
         self.control_properties.clear();
-        self.portal_seats.clear();
+        self.portal_bindings.clear();
         self.clear_control_nodes();
         self.reindex_nodes();
         self.refresh(tree, store)?;
@@ -505,7 +505,17 @@ impl MountedBundle {
         options: BundleMountOptions<'_>,
         replacement: bool,
     ) -> Result<Box<PreparedReload>, BundleError> {
-        self.prepare_reconciliation(bundle, entry, tree, store, options, replacement, false)
+        self.prepare_reconciliation(
+            bundle,
+            entry,
+            tree,
+            store,
+            options,
+            super::reload::Reconcile {
+                replacement,
+                reset: false,
+            },
+        )
     }
 
     pub(crate) fn row_reload_compatible(&self, prepared: &PreparedReload) -> bool {
@@ -533,8 +543,7 @@ impl MountedBundle {
             let _ = tree.close_layer(self.nodes[index].node);
         }
         self.focus_observations.clear();
-        self.portal_seats.clear();
-        self.retired_portals.clear();
+        self.portal_bindings.clear();
         self.forget_choreography(store);
     }
 
