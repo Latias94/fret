@@ -334,6 +334,13 @@ impl MountedBundle {
         build.mount.branches = branches;
         build.mount.has_structural_loops = !loop_dags.is_empty();
         build.mount.nodes.shrink_to_fit();
+        for (index, node) in build.mount.nodes.iter_mut().enumerate() {
+            node.features = super::dirty::Features::read(&build.mount.bundle, &node.props);
+            if node.features.has(super::dirty::Features::FOCUS_REQUEST) {
+                build.mount.focus_sites.push(index as u32);
+            }
+        }
+        build.mount.reindex_nodes();
         Ok(())
     }
 }
@@ -372,6 +379,7 @@ impl Build<'_> {
         self.mount.decorator_sites.clear();
         self.mount.portal_sites.clear();
         self.mount.event_sites.clear();
+        self.mount.focus_sites.clear();
         self.mount.virtual_windows.clear();
         self.mount.caller_styles.clear();
         self.mount.port_schedule = Default::default();
@@ -1333,6 +1341,7 @@ impl Build<'_> {
             parent: site.parent,
             theme_parent: site.projection.map_or(site.parent, |(_, parent)| parent),
             props,
+            features: Default::default(),
             visual_sources,
             gates: site.gates.clone(),
             theme_scope,

@@ -27,9 +27,10 @@ pub(super) fn wrapped_controller(
         } else {
             spec.tag
         };
-        tag.bytes()
+        tag.bytes().filter(|&byte| byte != b'_').eq(controller
+            .bytes()
             .filter(|&byte| byte != b'_')
-            .eq(controller.bytes().map(|byte| byte.to_ascii_lowercase()))
+            .map(|byte| byte.to_ascii_lowercase()))
     })
 }
 

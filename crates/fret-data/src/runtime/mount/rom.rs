@@ -104,7 +104,7 @@ impl ReadRecord for SafeBytes<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Binding {
     pub(super) name: u32,
     pub(super) dag: u32,
@@ -114,7 +114,7 @@ pub(super) struct Binding {
     pub(super) handle: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Record {
     pub(super) tag: u16,
     pub(super) end: usize,
@@ -439,7 +439,7 @@ impl Owner {
                     binding.taint == TAINT_PUBLIC
                         && bundle.string(binding.name) == Some("@animation:track")
                 })
-                .and_then(|binding| track_name(bundle, binding.dag))
+                .and_then(|binding| literal_text(bundle, binding.dag))
                 .filter(|name| !name.is_empty() && blake3_64(name.as_bytes()) == track.key)
                 .ok_or(INVALID)?;
             track.name = Some(SmolStr::new(name));
@@ -465,7 +465,7 @@ pub(super) fn literal(bundle: &FretBundle, id: u32) -> Option<crate::runtime::bu
     )
 }
 
-fn track_name(bundle: &FretBundle, id: u32) -> Option<&str> {
+pub(super) fn literal_text(bundle: &FretBundle, id: u32) -> Option<&str> {
     let ConstantValue::String(text) = literal(bundle, id)?.value else {
         return None;
     };
@@ -573,6 +573,7 @@ impl Skin {
 
 #[derive(Debug)]
 pub(super) struct Templates {
+    pub(super) symbol_limit: u32,
     pub(super) owners: BTreeMap<u16, Owner>,
     pub(super) entries: BTreeMap<SmolStr, u16>,
     pub(super) caps: BTreeMap<(u64, u64), u8>,
@@ -585,8 +586,42 @@ pub(super) struct Templates {
 }
 
 impl Templates {
+    pub(super) fn same_style_sites(&self, other: &Self) -> bool {
+        self.skin_luts == other.skin_luts
+            && self.keyframes == other.keyframes
+            && self.tracks == other.tracks
+            && self.owners.len() == other.owners.len()
+            && self
+                .owners
+                .iter()
+                .zip(&other.owners)
+                .all(|((id, left), (next_id, right))| {
+                    id == next_id
+                        && left.name == right.name
+                        && (left.records[0].tag == COMPONENT
+                            || (left.records == right.records
+                                && left.words == right.words
+                                && left.bindings == right.bindings))
+                        && left.motion.len() == right.motion.len()
+                        && left.motion.iter().zip(&right.motion).all(
+                            |((site, before), (next, after))| {
+                                site == next
+                                    && before.flags == after.flags
+                                    && before.key == after.key
+                                    && before.frames == after.frames
+                                    && before.duration_dag == after.duration_dag
+                                    && before.delay_dag == after.delay_dag
+                                    && before.iterations_dag == after.iterations_dag
+                                    && before.curve_dag == after.curve_dag
+                                    && before.restart_dag == after.restart_dag
+                            },
+                        )
+                })
+    }
+
     pub(super) fn read(bundle: &FretBundle) -> Result<Self, LoadError> {
         let mut rom = Self {
+            symbol_limit: 0,
             owners: BTreeMap::new(),
             entries: BTreeMap::new(),
             caps: BTreeMap::new(),
@@ -852,6 +887,33 @@ impl Templates {
             }
             reader.done()?;
         }
+        rom.symbol_limit = rom.owners.values().fold(0, |limit, owner| {
+            let symbols = std::iter::once(owner.name)
+                .chain(owner.bindings.iter().map(|binding| binding.name))
+                .chain(owner.records.iter().flat_map(|record| {
+                    let payload = owner.payload(record);
+                    let symbols = match record.tag {
+                        COMPONENT | PART | EXPORT_PART => payload.iter().step_by(1),
+                        EVENT => payload.iter().step_by(2),
+                        EMIT if record.flags == 2 => {
+                            payload.get(2..).unwrap_or_default().iter().step_by(3)
+                        }
+                        NODE if record.flags & NODE_TEXT == 0 => payload
+                            .get(usize::from(record.flags & NODE_COMPONENT != 0)..)
+                            .unwrap_or_default()
+                            .iter()
+                            .step_by(3),
+                        _ => [].iter().step_by(1),
+                    };
+                    [record.symbol, record.handle]
+                        .into_iter()
+                        .chain(symbols.copied())
+                }));
+            symbols
+                .filter(|&id| id != NO_REF)
+                .max()
+                .map_or(limit, |id| limit.max(id + 1))
+        });
         Ok(rom)
     }
 

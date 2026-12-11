@@ -24,7 +24,7 @@ const THEME_LAYOUT: u8 = 4;
 const THEME_GEOMETRY: u8 = THEME_METRICS | THEME_LAYOUT;
 const THEME_ALL: u8 = THEME_PAINT | THEME_GEOMETRY;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Token {
     pub(super) tag: u8,
     pub(super) words: [u32; 4],
@@ -88,6 +88,44 @@ pub(super) struct Pools {
 }
 
 impl Pools {
+    pub(super) fn changed_tokens(&self, next: &Self) -> Option<Vec<Address>> {
+        let mut changed = Vec::new();
+        compare_tokens(&self.tokens, &next.tokens, |address, before, after| {
+            if self.token_changed(next, before, after) {
+                changed.push(address);
+            }
+        })?;
+        if self.themes.len() != next.themes.len() {
+            return None;
+        }
+        for ((name, before), (next_name, after)) in self.themes.iter().zip(&next.themes) {
+            if (name, before.schema, before.diff) != (next_name, after.schema, after.diff) {
+                return None;
+            }
+            compare_tokens(
+                &before.values,
+                &after.values,
+                |slot, before_token, after_token| {
+                    if self.token_changed(next, before_token, after_token) {
+                        changed.push((before.schema, slot));
+                    }
+                },
+            )?;
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        Some(changed)
+    }
+
+    fn token_changed(&self, next: &Self, before: Token, after: Token) -> bool {
+        if before.tag == 12 {
+            self.text_styles.get(before.words[0] as usize)
+                != next.text_styles.get(after.words[0] as usize)
+        } else {
+            before != after
+        }
+    }
+
     pub(super) fn read(
         bundle: &FretBundle,
         rom: &Templates,
@@ -310,6 +348,23 @@ impl Pools {
             .or_else(|| self.tokens.get(&(schema, slot)))
             .copied()
     }
+}
+
+fn compare_tokens<K: Copy + Eq>(
+    before: &BTreeMap<K, Token>,
+    after: &BTreeMap<K, Token>,
+    mut compare: impl FnMut(K, Token, Token),
+) -> Option<()> {
+    if before.len() != after.len() {
+        return None;
+    }
+    for ((&key, &old), (&next_key, &next)) in before.iter().zip(after) {
+        if (key, old.tag) != (next_key, next.tag) {
+            return None;
+        }
+        compare(key, old, next);
+    }
+    Some(())
 }
 
 fn read_token(

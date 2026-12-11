@@ -1,12 +1,12 @@
 //! Projection of the ABI's inheritable text metrics and leaf-only glyph paints.
 
 use fret_core::{
-    UiTree,
     layout::{Length, ViewportMetrics},
     runtime::{LayoutNodeFlags as Flags, MetricField::Literal, TextMetrics},
     text::{Alignment, FontStyle, OverflowWrap, TextShadow, TextStroke},
 };
 use fret_loader::{LEN_TAG_STATIC_CALC, SafeBytes, SectionKind, TextStyleTokenSlots, blake3_64};
+use smol_str::SmolStr;
 
 use super::{FretBundle, pools, rom::Binding, style::Inputs, vm};
 
@@ -37,6 +37,7 @@ pub(super) struct Typography {
     pub(super) overrides: Flags,
     pub(super) stroke: Option<TextStroke>,
     pub(super) shadow: Option<TextShadow>,
+    names: [Option<Option<SmolStr>>; 2],
 }
 
 impl Typography {
@@ -45,7 +46,7 @@ impl Typography {
         bundle: &FretBundle,
         binding: Binding,
         input: &Inputs<'_>,
-        tree: &mut UiTree,
+        tree: &mut vm::Scratch<'_>,
     ) -> bool {
         if binding.pool != 5 {
             return false;
@@ -105,7 +106,11 @@ impl Typography {
         true
     }
 
-    fn name(&mut self, index: usize, name: Option<&str>, tree: &mut UiTree) {
+    fn name(&mut self, index: usize, name: Option<&str>, tree: &mut vm::Scratch<'_>) {
+        let Some(tree) = tree.live() else {
+            self.names[usize::from(index != 0)] = Some(name.map(Into::into));
+            return;
+        };
         if index == 0 {
             if let Some(id) = name.and_then(|name| tree.intern_theme_font_family(name)) {
                 self.metrics.font_family = Literal(id);
@@ -120,6 +125,17 @@ impl Typography {
         }
     }
 
+    pub(super) fn publish_names(&mut self, tree: &mut fret_core::UiTree) {
+        let mut tree = vm::Scratch::Live(tree);
+        let [font, locale] = std::mem::take(&mut self.names);
+        if let Some(name) = font {
+            self.name(0, name.as_deref(), &mut tree);
+        }
+        if let Some(name) = locale {
+            self.name(8, name.as_deref(), &mut tree);
+        }
+    }
+
     fn literal(
         &mut self,
         index: usize,
@@ -127,7 +143,7 @@ impl Typography {
         bits: u32,
         bundle: &FretBundle,
         input: &Inputs<'_>,
-        tree: &mut UiTree,
+        tree: &mut vm::Scratch<'_>,
     ) {
         let flag = match index {
             0 => return self.name(index, bundle.font_family(bits), tree),
@@ -200,7 +216,7 @@ impl Typography {
         value: vm::ValueRef<'_>,
         bundle: &FretBundle,
         input: &Inputs<'_>,
-        tree: &mut UiTree,
+        tree: &mut vm::Scratch<'_>,
     ) {
         if name == "text_style" {
             for (index, name) in NAMES.iter().enumerate().filter(|(index, _)| *index != 4) {
@@ -264,6 +280,21 @@ impl Typography {
 fn metric_record(bundle: &FretBundle, id: u32) -> Option<&[u8]> {
     let offset = (id as usize).checked_mul(80)?.checked_add(16)?;
     SafeBytes(bundle.section(SectionKind::TextMetricsPool)?).slice(offset, 80)
+}
+
+pub(super) fn metric_tokens(
+    bundle: &FretBundle,
+    binding: Binding,
+) -> impl Iterator<Item = (u16, u16)> {
+    (binding.pool == 5)
+        .then(|| metric_record(bundle, binding.handle))
+        .flatten()
+        .into_iter()
+        .flat_map(|record| record.as_chunks::<8>().0)
+        .filter_map(|&[provenance, _, _, _, a, b, c, d]| {
+            matches!(provenance, 2 | 3)
+                .then_some((u16::from_le_bytes([c, d]), u16::from_le_bytes([a, b])))
+        })
 }
 
 fn style_member(style: TextStyleTokenSlots, member: u8) -> Option<(u32, u32)> {

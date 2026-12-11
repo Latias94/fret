@@ -38,9 +38,10 @@ pub(crate) struct PreparedReload {
     events: Option<super::events::PreparedEvents>,
 }
 
-#[cfg(feature = "source")]
 pub(crate) enum PreparedBundleUpdate {
     Structure(Box<PreparedReload>),
+    Presentation(super::presentation_reload::PresentationReload),
+    #[cfg(feature = "source")]
     Window(Box<PreparedVirtualUpdate>),
 }
 
@@ -49,7 +50,7 @@ impl PreparedBundleUpdate {
     pub(crate) fn structure(&self) -> Option<&PreparedReload> {
         match self {
             Self::Structure(plan) => Some(plan),
-            Self::Window(_) => None,
+            Self::Presentation(_) | Self::Window(_) => None,
         }
     }
 }
@@ -688,6 +689,10 @@ impl MountedBundle {
             for frame in frames {
                 if let Some(parameter) = self.instances[frame].parameters.get_mut(&slot) {
                     undo.push((frame, slot, std::mem::replace(parameter, value.clone())));
+                    if let Some(dirty) = &mut self.invalidation {
+                        dirty.parameter_changed(frame, slot);
+                    }
+                    self.refresh_event_value(Some(frame), fret_loader::OP_LOAD_PARAM, slot);
                 }
             }
         }
@@ -847,7 +852,7 @@ impl MountedBundle {
         .map(Some)
     }
 
-    fn structure_is_current(
+    pub(super) fn structure_is_current(
         &self,
         tree: &mut UiTree,
         store: &DataStore,
@@ -864,24 +869,19 @@ impl MountedBundle {
                     .iter()
                     .all(|(&path, &revision)| store.revision(path) == revision))
             && (self.branches.is_empty()
+                || same_view
+                    && self
+                        .invalidation
+                        .as_ref()
+                        .is_some_and(|dirty| !dirty.structure_inputs_changed(self, tree))
                 || self.branch_probe.matches(self, store, tree, environment))
             && self.virtual_revisions.iter().all(|(adapter, &revision)| {
                 adapters.get(adapter).map(super::adapter_revision) == revision
             })
-            && !self.nodes.iter().enumerate().any(|(index, node)| {
-                tree.kind(node.node).is_none()
-                    && std::iter::successors(Some(index), |&index| self.nodes[index].parent).all(
-                        |index| {
-                            super::style::gates_pass(
-                                self,
-                                &self.nodes[index].gates,
-                                store,
-                                tree,
-                                index,
-                            )
-                        },
-                    )
-            })
+            && self
+                .invalidation
+                .as_ref()
+                .is_none_or(|dirty| !dirty.has_missing_visible(self, tree, store))
     }
 
     /// Admits a replacement App image before reconciling its retained nodes.
@@ -896,7 +896,22 @@ impl MountedBundle {
         options: BundleMountOptions<'_>,
     ) -> Result<(), BundleError> {
         let prepared = self.prepare_replacement(bundle, entry, tree, store, options)?;
-        self.publish_reconciliation(*prepared, tree, store)
+        match prepared {
+            PreparedBundleUpdate::Structure(prepared) => {
+                self.publish_reconciliation(*prepared, tree, store)
+            }
+            PreparedBundleUpdate::Presentation(prepared) => {
+                tree.defer_observer_invalidations(|tree| {
+                    self.publish_presentation_reload(prepared, tree, store)
+                });
+                tree.flush_observer_invalidations();
+                Ok(())
+            }
+            #[cfg(feature = "source")]
+            PreparedBundleUpdate::Window(_) => {
+                unreachable!("replacement cannot change a virtual window directly")
+            }
+        }
     }
 
     pub(crate) fn prepare_replacement(
@@ -906,8 +921,16 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
-    ) -> Result<Box<PreparedReload>, BundleError> {
+    ) -> Result<PreparedBundleUpdate, BundleError> {
+        self.check_owner(tree, store)?;
+        bundle.check_app_header(options)?;
+        if let Some(prepared) =
+            self.prepare_presentation_reload(bundle, entry, tree, store, options)
+        {
+            return Ok(PreparedBundleUpdate::Presentation(prepared));
+        }
         self.prepare_reconciliation(bundle, entry, tree, store, options, true, false)
+            .map(PreparedBundleUpdate::Structure)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -922,6 +945,7 @@ impl MountedBundle {
         reset: bool,
     ) -> Result<Box<PreparedReload>, BundleError> {
         self.check_owner(tree, store)?;
+        bundle.check_app_header(options)?;
         let checkpoint = store.action_interner().checkpoint();
         let prepared = self
             .prepare_reload(bundle, entry, store, options, tree, reset)
@@ -1255,6 +1279,15 @@ impl MountedBundle {
             if let Some(index) = prior {
                 let old = &self.nodes[index];
                 node.node = old.node;
+                if old.features.has(super::dirty::Features::COMMAND_CONTEXT)
+                    && !node.features.has(super::dirty::Features::COMMAND_CONTEXT)
+                {
+                    tree.set_owned_command_context_slots(
+                        node.node,
+                        [],
+                        std::sync::Arc::downgrade(&self.lifetime),
+                    );
+                }
                 if !plan.reset
                     && !reset_sessions.contains(&old.node)
                     && old.input_role == node.input_role
@@ -1483,6 +1516,7 @@ impl MountedBundle {
         self.activate_events(tree, store, events, Some(&previous), plan.reset);
         previous.retire_events(store);
         self.bind_structure_reads(store);
+        self.bind_invalidation(tree, store);
         let remaining_positional: BTreeSet<_> = self
             .nodes
             .iter()

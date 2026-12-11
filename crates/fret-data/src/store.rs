@@ -1,6 +1,7 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0006`).
 
 mod attribution;
+pub(crate) mod bundle_changes;
 mod columns;
 mod compat;
 mod computed;
@@ -1113,6 +1114,7 @@ pub struct SecretFieldAttrGrant {
 pub struct DataStore {
     id: StoreId,
     value_revision: u64,
+    pub(crate) bundle_changes: bundle_changes::BundleChanges,
     privacy_generation: u64,
     evaluation_faults: EvaluationFaultCounts,
     materials: MaterialRegistry,
@@ -1156,7 +1158,7 @@ impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
-            formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
+            formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None, bundle_changes: Default::default(),
             journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(), nested_vector_readers: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
@@ -2465,6 +2467,7 @@ impl DataStore {
             .collect();
         affected.extend(channel_paths);
         for affected_path in affected {
+            self.bundle_changes.changed(affected_path);
             for tree in self.trees.values_mut() {
                 let ids: SmallVec<[BindingId; 4]> = tree
                     .subs
@@ -2849,6 +2852,7 @@ impl DataStore {
         } else {
             self.state.values.replace(index, value);
             self.state.paths[index] = slot;
+            self.bundle_changes.changed(path);
         }
         if let Some(journal) = &mut self.journal {
             journal.added.push(path);
@@ -3467,6 +3471,7 @@ impl DataStore {
     }
 
     fn remove_path_slot(&mut self, path: PathId) {
+        self.bundle_changes.changed(path);
         if let Some(lens) = self.value_lenses.remove(&path) {
             self.state.forget_projection(path);
             if let Entry::Occupied(mut entry) = self.nested_vector_readers.entry(lens.base) {
@@ -4063,6 +4068,9 @@ impl DataStore {
         self.value_revision = journal.value_revision;
         self.privacy_generation = journal.privacy_generation;
         self.evaluation_faults = journal.evaluation_faults;
+        for &path in journal.touched.keys().chain(&journal.added) {
+            self.bundle_changes.changed(path);
+        }
         journal.rollback(&mut self.state, self.attributions.as_mut());
     }
 
@@ -5754,6 +5762,7 @@ impl DataStore {
         if let Some(secret) = &mut slot.secret {
             *secret = value;
             self.value_revision = self.value_revision.wrapping_add(1);
+            self.bundle_changes.changed(path);
             return Some(None);
         }
         Some(Some(self.state.values.replace(idx, value)))
@@ -5857,6 +5866,7 @@ impl DataStore {
         pending: &mut ProjectionUpdates,
     ) {
         self.value_revision = self.value_revision.wrapping_add(1);
+        self.bundle_changes.changed(path);
         if self.journal.is_none() {
             self.notify(path, old, row_index.is_none());
         }

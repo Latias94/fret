@@ -31,7 +31,9 @@ type Dependencies = BTreeMap<usize, SmallVec<[usize; 2]>>;
 
 impl MountedBundle {
     pub(super) fn observe_focus_requests(&mut self, tree: &mut UiTree, store: &mut DataStore) {
-        for (index, node) in self.nodes.iter().enumerate() {
+        for &index in &self.focus_sites {
+            let index = index as usize;
+            let node = &self.nodes[index];
             let Some(prop) = self.directive_property(node, "@focus:request") else {
                 continue;
             };
@@ -460,10 +462,8 @@ impl MountedBundle {
 
     fn find_handle(&self, (instance, hash): (usize, u64)) -> Option<(usize, &Retained)> {
         let id = self.scoped_handle(instance, hash)?;
-        self.nodes
-            .iter()
-            .enumerate()
-            .find(|(_, node)| node.node == id)
+        let index = self.node_index(id)?;
+        Some((index, &self.nodes[index]))
     }
 
     fn portal_anchor(

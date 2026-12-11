@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, ops::Range};
 
 use fret_loader::*;
 
@@ -38,6 +38,10 @@ pub struct Dag<'a> {
 }
 
 impl Dag<'_> {
+    pub(in crate::runtime) fn same_sources(&self, other: &Self) -> bool {
+        self.sources == other.sources
+    }
+
     /// Looks up the exact expected type for the source identified by these operands.
     pub fn source_type(&self, opcode: u8, a: u16, b: u16) -> Option<u16> {
         let index = find_source(self.sources, (opcode, a, b))?;
@@ -77,6 +81,37 @@ pub(super) struct DagTable {
 }
 
 impl DagTable {
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn constant_range(
+        &self,
+        bytes: &[u8],
+        id: u32,
+        total: usize,
+    ) -> Option<Range<usize>> {
+        let start = self.descriptor(bytes, id)?.u32_le(12)? as usize;
+        let end = self
+            .descriptor(bytes, id + 1)
+            .and_then(|next| next.u32_le(12))
+            .map_or(total, |end| end as usize);
+        Some(start..end)
+    }
+
+    pub(super) fn dag_using_constant(&self, bytes: &[u8], constant: u32) -> Option<u32> {
+        let descriptors = bytes
+            .get(HEADER_WIDTH..self.op_base)?
+            .as_chunks::<DESC_WIDTH>()
+            .0;
+        let index = descriptors.partition_point(|raw| {
+            SafeBytes(raw)
+                .u32_le(12)
+                .is_some_and(|base| base <= constant)
+        });
+        u32::try_from(index.checked_sub(1)?).ok()
+    }
+
     pub(super) fn decode(
         section: Option<(&[u8], u32)>,
         verify: Verification<'_>,

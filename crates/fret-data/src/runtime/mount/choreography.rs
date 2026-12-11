@@ -204,9 +204,8 @@ impl MountedBundle {
                             }
                             rom::MOTION_TARGET => {
                                 let name = self.bundle.string(item.handle).ok_or(rom::INVALID)?;
-                                let target = frame.handles.get(name).and_then(|id| {
-                                    self.nodes.iter().position(|node| node.node == *id)
-                                });
+                                let target =
+                                    frame.handles.get(name).and_then(|&id| self.node_index(id));
                                 if let Some(target) = target {
                                     targets.insert(SmolStr::new(name), target);
                                 }
