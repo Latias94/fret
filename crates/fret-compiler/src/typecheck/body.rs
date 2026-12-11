@@ -2800,6 +2800,33 @@ impl Checker<'_> {
                     );
                     None
                 }
+                ("container", "axis") => {
+                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
+                        self.validate_native_property(
+                            site,
+                            a.syntax(),
+                            "axis",
+                            NativeProperty::Keyword(&["inline", "block", "both"]),
+                            value,
+                        ) && self.public(site, a.syntax(), value, "container axis", true)
+                    })
+                }
+                ("animation", "direction") => {
+                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
+                        self.validate_native_property(
+                            site,
+                            a.syntax(),
+                            "direction",
+                            NativeProperty::Keyword(&[
+                                "normal",
+                                "reverse",
+                                "alternate",
+                                "alternate_reverse",
+                            ]),
+                            value,
+                        ) && self.public(site, a.syntax(), value, "animation direction", true)
+                    })
+                }
                 _ => self.property(site, env, &k, ast, None, true),
             };
             if let Some(v) = value {

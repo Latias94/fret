@@ -75,7 +75,7 @@ export component InventorySlotCard(
     col &trigger(
         skin: InventorySlotSkin(rarity: rarity, selected: selected),
         w: clamp(56dp * $GameViewportTokens.scale, .fit, 240dp * $GameViewportTokens.scale),
-        align_y: .between,
+        align_y: .space_between,
         selected: selected,
         disabled: !activation.enabled,
         a11y_label: activation.label == "" ? name : f"{name}, {activation.label}",

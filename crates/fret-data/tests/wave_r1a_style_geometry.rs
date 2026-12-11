@@ -460,6 +460,8 @@ export component App() {
         frame &decorated(
             w: 120px,
             h: 40px,
+            color_matrix: "saturate(0.25)",
+            backdrop_saturation: 0.4,
             bg_image: {
                 src: asset("assets/frame.png"),
                 slice: { top: 4px, bottom: 4px, start: 6px, end: 6px },
@@ -549,6 +551,12 @@ export component App() {
         } if *id == texture => list.texture_bg_image(*paint_id).is_some(),
         _ => false,
     }));
+    let decorated = mount.named_node("decorated").unwrap();
+    assert_eq!(
+        tree.color_matrix(decorated),
+        Some(&fret_render::ColorMatrix::saturate(0.25))
+    );
+    assert_eq!(tree.backdrop_saturation(decorated), 0.4);
     let left = tree.bounds(mount.named_node("left").unwrap()).unwrap();
     let right = tree.bounds(mount.named_node("right").unwrap()).unwrap();
     assert_eq!(left.y, right.y, "flow(wrap: false) must not wrap children");

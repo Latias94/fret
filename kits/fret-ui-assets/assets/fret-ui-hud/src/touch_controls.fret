@@ -29,7 +29,7 @@ export component TouchControls(
     row &controls(
         w: .fill,
         wrap: true,
-        align_x: .between,
+        align_x: .space_between,
         align_y: .center,
         gap: $GameTokens.space_sm,
         hit: .passthrough,

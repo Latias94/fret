@@ -113,6 +113,26 @@ fn every_layout_perf_and_a11y_lint_uses_manifest_levels() {
             "small_coarse_touch_target",
             "export component App() { row(role: .button, size: 32dp) }\n",
         ),
+        (
+            "layout",
+            "misplaced_controller_config",
+            "export component Charge() wraps headless::HoldButton { out hold_duration: Duration = 700ms\n row }\n",
+        ),
+        (
+            "layout",
+            "incompatible_controller_topology",
+            "export component Split() wraps headless::SplitPane { flow { box; box } }\n",
+        ),
+        (
+            "a11y",
+            "invalid_a11y_relation_ref",
+            "export component App() { row(labelled_by: \"#field_label\") }\n",
+        ),
+        (
+            "a11y",
+            "overlay_dismiss_deadlock",
+            "export component App(open: Bool) { stack &host @portal_host(space: .surface, clip: .surface, modal: .surface) { box(open: open) @portal(to: &host) { text(\"Locked\") } } }\n",
+        ),
     ] {
         let warn = check(source, &format!("{code} = 'warn'"));
         assert_eq!(
@@ -218,4 +238,142 @@ action clicked()
     let output = check(source, "a11y = 'warn'");
     assert_eq!(lint(&output, "redundant_accessible_role"), None);
     assert_eq!(lint(&output, "small_coarse_touch_target"), None);
+}
+
+#[test]
+fn new_authoring_lints_catch_real_traps_and_stay_quiet_on_valid_patterns() {
+    // 1. misplaced_controller_config catches stale alias & config out ports, allows root config.
+    let bad_alias = check(
+        "export component Charge() wraps headless::HoldButton { out cancel_distance: Length = 9px\n row }\n",
+        "",
+    );
+    assert_eq!(
+        lint(&bad_alias, "misplaced_controller_config"),
+        Some(Severity::Warning)
+    );
+    let good_charge = check(
+        "export component Charge() wraps headless::HoldButton { row(hold_duration: 700ms, cancel_threshold: 9px) }\n",
+        "",
+    );
+    assert_eq!(lint(&good_charge, "misplaced_controller_config"), None);
+
+    // 2. incompatible_controller_topology catches wrapping flow, allows flow(wrap: false) and row.
+    let good_split_flow = check(
+        "export component Split() wraps headless::SplitPane { flow(wrap: false) { box; box } }\n",
+        "",
+    );
+    assert_eq!(
+        lint(&good_split_flow, "incompatible_controller_topology"),
+        None
+    );
+
+    // 3. invalid_a11y_relation_ref catches string branch, stays quiet on scoped &handle even when condition compares a string.
+    let bad_ternary = check(
+        "export component App(label: String) { col { text &lbl(label); row(labelled_by: label == \"\" ? null : \"#lbl\") } }\n",
+        "",
+    );
+    assert_eq!(
+        lint(&bad_ternary, "invalid_a11y_relation_ref"),
+        Some(Severity::Warning)
+    );
+    let good_handle = check(
+        "export component App(label: String) { col { text &lbl(label); row(labelled_by: label == \"\" ? null : &lbl) } }\n",
+        "",
+    );
+    assert_eq!(lint(&good_handle, "invalid_a11y_relation_ref"), None);
+
+    // 4. overlay_dismiss_deadlock catches duplicate simultaneous close parts, allows mutually exclusive branches and close actions.
+    let dup_close = check(
+        "export component Sheet() wraps headless::Dialog { col { button as part close; button as part close } }\n",
+        "",
+    );
+    assert_eq!(
+        lint(&dup_close, "overlay_dismiss_deadlock"),
+        Some(Severity::Warning)
+    );
+    let branch_close = check(
+        "export component Sheet(alt: Bool) wraps headless::Dialog { col { if alt { button as part close } else { button as part close } } }\n",
+        "",
+    );
+    assert_eq!(lint(&branch_close, "overlay_dismiss_deadlock"), None);
+    let good_portal = check(
+        "export component App(open: Bool) { stack &host @portal_host(space: .surface, clip: .surface, modal: .surface) { box(open: open) @portal(to: &host) { button { on press => emit close_it() } } } }\naction close_it()\n",
+        "",
+    );
+    assert_eq!(lint(&good_portal, "overlay_dismiss_deadlock"), None);
+
+    // 5. Strengthened empty_stretch_in_fit catches spacer(1fr) in .fit or unstretched auto row, stays quiet with w: .fill or skin w: .fill.
+    let bad_toolbar = check(
+        "export component App() { col(w: 1fr) { row { text(\"Menu\"); spacer(1fr); text(\"Cmd\") } } }\n",
+        "",
+    );
+    assert_eq!(
+        lint(&bad_toolbar, "empty_stretch_in_fit"),
+        Some(Severity::Warning)
+    );
+    let good_toolbar = check(
+        "skin Bar { w: .fill }\nexport component App() { col(w: 1fr) { row(skin: Bar) { text(\"Menu\"); spacer(1fr); text(\"Cmd\") } } }\n",
+        "",
+    );
+    assert_eq!(lint(&good_toolbar, "empty_stretch_in_fit"), None);
+    let good_stretched_col = check(
+        "export component App() { col(w: 1fr, align_x: .stretch) { row { text(\"Menu\"); spacer(1fr); text(\"Cmd\") } } }\n",
+        "",
+    );
+    assert_eq!(lint(&good_stretched_col, "empty_stretch_in_fit"), None);
+}
+
+#[test]
+fn closed_builtin_dot_enums_reject_invalid_cases_and_suggest_typos() {
+    let bad_between = check(
+        "export component App() { row(w: .fill, align_x: .between) }\n",
+        "",
+    );
+    assert!(
+        bad_between
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E205" && d.message.contains(".space_between")),
+        "{:#?}",
+        bad_between.diagnostics
+    );
+    for source in [
+        "export component App() { row(blend_mode: .invented) }\n",
+        "export component App() { text(\"x\", font_style: .oblique) }\n",
+        "export component App() { text(\"x\", font_numeric: .random) }\n",
+        "export component App() { row(role: .rowgroup) }\n",
+        "export component App() { row(w: 100dp) @container(axis: .diagonal) }\n",
+        "keyframes f { to { opacity: 0.0 } }\nexport component App() { row @animation(frames: f, duration: 100ms, direction: .sideways, track: \"f\") }\n",
+    ] {
+        let out = check(source, "");
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == "E205" && d.severity == Severity::Error),
+            "expected E205 for:\n{source}\ngot: {:#?}",
+            out.diagnostics
+        );
+    }
+    let valid = check(
+        r#"
+keyframes f { to { opacity: 0.0 } }
+export component App() {
+    row(w: 100dp, align_x: .space_between, role: .column_header, cursor: .col_resize, blend_mode: .dst_in)
+        @container(axis: .inline)
+        @animation(frames: f, duration: 100ms, direction: .alternate, track: "f")
+    {
+        text("ok", font_style: .italic, font_numeric: .tabular, visible_chars_mode: .after_shaping)
+    }
+}
+"#,
+        "",
+    );
+    assert!(
+        valid
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != Severity::Error),
+        "{:#?}",
+        valid.diagnostics
+    );
 }

@@ -51,7 +51,7 @@ export component CastBar(
         aria_live: casting ? .off : .polite,
         ...root,
     ) as export part root: Skin<Paint, Typography, Motion> {
-        row(w: .fill, align_x: .between, align_y: .baseline, gap: $GameTokens.space_sm) {
+        row(w: .fill, align_x: .space_between, align_y: .baseline, gap: $GameTokens.space_sm) {
             HudLabel(label: spell, w: 1fr, font_weight: 700)
             if casting {
                 HudLabel(label: remaining, font_numeric: .tabular)

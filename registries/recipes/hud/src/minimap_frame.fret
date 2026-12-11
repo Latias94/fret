@@ -60,7 +60,7 @@ export component MinimapFrame(
                 text(north_label, color: $GameTokens.accent, font_weight: 700, selectable: false)
             }
         }
-        row(w: .fill, align_x: .between, align_y: .center, gap: $GameTokens.space_xs) {
+        row(w: .fill, align_x: .space_between, align_y: .center, gap: $GameTokens.space_xs) {
             if coordinates != "" {
                 HudLabel(
                     label: coordinates,
