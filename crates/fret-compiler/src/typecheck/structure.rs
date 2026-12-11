@@ -639,6 +639,7 @@ struct Component {
     params: BTreeMap<String, ParamMode>,
     root_caps: Option<u8>,
     verified_root: Option<u32>,
+    root_lacks_portal_host: bool,
     slots: Slots,
     parts: BTreeMap<String, u8>,
     roots: Cardinality,
@@ -1271,8 +1272,18 @@ fn portal_reference(reference: &ast::Ref) -> Option<BuiltinDirective> {
         })
 }
 
+fn lacks_portal_host(node: &ast::Node, callee: Option<Site>, components: &Components) -> bool {
+    !has_directive(node, BuiltinDirective::PortalHost)
+        && callee.is_none_or(|site| {
+            components
+                .get(&site)
+                .is_some_and(|contract| contract.root_lacks_portal_host)
+        })
+}
+
 fn check_handles(
     source: Source<'_>,
+    components: &Components,
     component: &ast::Component,
     repeated: &[(u32, u32)],
     diagnostics: &mut Vec<CompilerDiagnostic>,
@@ -1323,7 +1334,7 @@ fn check_handles(
     let mut dependencies = BTreeMap::<u32, (SyntaxNode, BTreeSet<u32>)>::new();
     for (name, reference) in uses {
         let range = reference.syntax().range();
-        if !declarations.contains_key(&name) {
+        let Some(scopes) = declarations.get(&name) else {
             source.error(
                 diagnostics,
                 if portal_reference(&reference).is_some() {
@@ -1335,11 +1346,10 @@ fn check_handles(
                 format!("unknown NodeRef `&{name}`"),
             );
             continue;
-        }
-        if let Some(scopes) = declarations.get(&name)
-            && !scopes.iter().any(|scope| {
-                scope.is_none_or(|(start, end)| range.start >= start && range.end <= end)
-            })
+        };
+        if !scopes
+            .iter()
+            .any(|scope| scope.is_none_or(|(start, end)| range.start >= start && range.end <= end))
         {
             source.error(
                 diagnostics,
@@ -1355,19 +1365,20 @@ fn check_handles(
         let Some([target]) = targets.get(&name).map(Vec::as_slice) else {
             continue;
         };
-        if directive == BuiltinDirective::Portal
-            && source.component(target).is_none()
-            && !node_directives(target)
-                .iter()
-                .any(|directive| directive.builtin() == Some(BuiltinDirective::PortalHost))
-        {
-            source.error(
-                diagnostics,
-                "E310",
-                reference.syntax(),
-                "@portal target requires @portal_host",
-            );
-            continue;
+        if directive == BuiltinDirective::Portal {
+            let callee = source.component(target);
+            // A slot declaration can also supply this handle.
+            if (callee.is_none() || scopes.len() == 1)
+                && lacks_portal_host(target, callee, components)
+            {
+                source.error(
+                    diagnostics,
+                    "E310",
+                    reference.syntax(),
+                    "@portal target requires @portal_host",
+                );
+                continue;
+            }
         }
         let Some(portal) = std::iter::successors(reference.syntax().parent(), |node| node.parent())
             .find_map(|node| ast::Node::cast(node.clone()))
@@ -2538,11 +2549,12 @@ impl ComponentCheck<'_, '_> {
         body: &SyntaxNode,
         declares_root: bool,
         cardinality: Cardinality,
-    ) -> Option<u32> {
+    ) -> Option<ast::Node> {
         let mut roots = body.children().filter(flow_item);
-        let root = roots.next().filter(|node| {
-            node.kind() == K::Node && roots.next().is_none() && cardinality == Cardinality::ONE
-        });
+        let root = roots
+            .next()
+            .and_then(ast::Node::cast)
+            .filter(|_| roots.next().is_none() && cardinality == Cardinality::ONE);
         let requires_root = declares_root || component.wraps().is_some();
         if requires_root && root.is_none() {
             self.source.error(
@@ -2563,14 +2575,14 @@ impl ComponentCheck<'_, '_> {
                 );
                 return None;
             }
-            return root.map(|node| node.range().start);
+            return root;
         };
         let mut valid = root.is_some();
         for (index, spread) in std::iter::once(first).chain(spreads).enumerate() {
             let enclosing = spread.syntax().parent().and_then(SyntaxNode::parent);
             let on_root = enclosing
                 .zip(root.as_ref())
-                .is_some_and(|(node, root)| node.range() == root.range());
+                .is_some_and(|(node, root)| node.range() == root.syntax().range());
             let error = if !declares_root {
                 "...root requires a declared ...root: Props parameter"
             } else if root.is_none() {
@@ -2586,7 +2598,7 @@ impl ComponentCheck<'_, '_> {
             self.source
                 .error(self.diagnostics, "E411", spread.syntax(), error);
         }
-        root.filter(|_| valid).map(|node| node.range().start)
+        root.filter(|_| valid)
     }
 
     fn run(
@@ -2654,7 +2666,13 @@ impl ComponentCheck<'_, '_> {
 
         let mut slots = collect_slots(self.source, component, body.syntax(), self.diagnostics);
         let repeated = repeated_fills(self.source, self.components, component, &mut slots);
-        check_handles(self.source, component, &repeated, self.diagnostics);
+        check_handles(
+            self.source,
+            self.components,
+            component,
+            &repeated,
+            self.diagnostics,
+        );
         repeated_regions.extend(repeated);
         for declaration in body.syntax().descendants().filter_map(ast::Slot::cast) {
             let id = key(declaration.key()).unwrap_or_default();
@@ -2702,19 +2720,19 @@ impl ComponentCheck<'_, '_> {
 
         let roots = flow.one(body.syntax());
         let verified_root = self.verify_root(component, body.syntax(), root_caps.is_some(), roots);
+        let root_callee = verified_root
+            .as_ref()
+            .and_then(|root| self.source.component(root));
         if let Some(caps) = root_caps
-            && let Some(root) = body
-                .syntax()
-                .children()
-                .filter_map(ast::Node::cast)
-                .find(|node| Some(node.syntax().range().start) == verified_root)
-            && let Some(callee) = self
-                .source
-                .component(&root)
-                .and_then(|site| self.components.get(&site))
+            && let Some(root) = &verified_root
+            && let Some(callee) = root_callee.and_then(|site| self.components.get(&site))
         {
-            root_style(self.source, &root, callee, caps, self.diagnostics);
+            root_style(self.source, root, callee, caps, self.diagnostics);
         }
+        // Callee contracts are available in dependency order, using each root's lexical module.
+        let root_lacks_portal_host = verified_root
+            .as_ref()
+            .is_some_and(|root| lacks_portal_host(root, root_callee, self.components));
         let mut flow_items = body.syntax().children().filter(flow_item);
         let root_slot = flow_items
             .next()
@@ -2752,7 +2770,8 @@ impl ComponentCheck<'_, '_> {
         Some(Component {
             params,
             root_caps,
-            verified_root,
+            verified_root: verified_root.map(|node| node.syntax().range().start),
+            root_lacks_portal_host,
             slots,
             parts,
             roots,

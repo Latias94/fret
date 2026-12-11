@@ -430,10 +430,11 @@ impl LayerStack {
         }
     }
 
-    pub(crate) fn is_unprojectable_non_modal(&self, root: NodeId) -> bool {
+    pub(crate) fn is_placement_hidden(&self, root: NodeId) -> bool {
         self.open_layer(root).is_some_and(|entry| {
-            entry.layer.kind != LayerKind::Modal
-                && entry.placement == PlacementStatus::Unprojectable
+            entry.placement == PlacementStatus::Hidden
+                || entry.layer.kind != LayerKind::Modal
+                    && entry.placement == PlacementStatus::Unprojectable
         })
     }
 
@@ -1150,7 +1151,7 @@ impl UiTree {
             .filter_map(|(seat, node)| {
                 let root = self.routed_root(node);
                 self.layers
-                    .is_unprojectable_non_modal(root)
+                    .is_placement_hidden(root)
                     .then_some((seat, node, root))
             })
             .collect();
@@ -1975,7 +1976,7 @@ impl UiTree {
                 return !self.anchor_presents_on(surface, anchor);
             }
             let anchor_root = self.routed_root(anchor);
-            if self.layers.is_unprojectable_non_modal(anchor_root) {
+            if self.layers.is_placement_hidden(anchor_root) {
                 return true;
             }
             if dependencies.panel.is_some()

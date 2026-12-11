@@ -6,7 +6,7 @@
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::{
     UiTree,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
 };
 use fret_data::{
     DataStore, SurfaceEnvironment, UiValue,
@@ -60,6 +60,198 @@ export component Main() {
     assert_eq!([bounds.width, bounds.height], [48.0, 40.0]);
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(leaf).unwrap().background, Color::WHITE);
+}
+
+#[test]
+fn structural_reload_reinstalls_only_its_live_query_scopes() {
+    let bundle = app(r#"@fret(1)
+extern readonly extra: Bool = "extra"
+export component Main() {
+    col &host(w: 120px, h: 80px) @container(axis: .inline) {
+        frame &leaf(w: 20px, h: 20px) {
+            when container.w > 100px { w: 40px }
+        }
+        if extra { frame(w: 8px, h: 8px) }
+    }
+}
+"#);
+    for with_foreign_mount in [false, true] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let extra = store.path("extra");
+        assert!(store.set(extra, false.into()));
+        let options = BundleMountOptions {
+            extern_paths: &[extra],
+            ..Default::default()
+        };
+        let foreign = with_foreign_mount.then(|| {
+            bundle
+                .mount("Main", &mut tree, &mut store, options)
+                .unwrap()
+        });
+        let mut mount = bundle
+            .mount("Main", &mut tree, &mut store, options)
+            .unwrap();
+        let host = mount.named_node("host").unwrap();
+        let leaf = mount.named_node("leaf").unwrap();
+        let viewport = ViewportMetrics::new([240.0, 160.0]);
+        tree.layout(LayoutPass::new(viewport));
+        assert_eq!(tree.container_query_matches(host), Some(1));
+        let foreign = foreign.as_ref().map(|mount| {
+            let host = mount.named_node("host").unwrap();
+            assert_eq!(tree.container_query_matches(host), Some(1));
+            host
+        });
+
+        for extra_visible in [true, false] {
+            assert!(store.set(extra, extra_visible.into()));
+            mount.flush(&mut tree, &mut store).unwrap();
+            assert_eq!(mount.named_node("host"), Some(host));
+            assert_eq!(mount.named_node("leaf"), Some(leaf));
+            tree.layout(LayoutPass::new(viewport).for_root(mount.root(), RootSizing::Surface));
+            assert_eq!(tree.container_query_matches(host), Some(1));
+            assert_eq!(tree.bounds(leaf).unwrap().width, 40.0);
+            if let Some(foreign) = foreign {
+                assert_eq!(tree.container_query_matches(foreign), Some(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn queried_mixed_length_uses_the_target_nodes_calc_table() {
+    let bundle = app(r#"@fret(1)
+export component Main() {
+    col(w: 120px, h: 80px) @container(axis: .inline) {
+        frame &leaf(w: 12px, h: 20px) {
+            when container.w > 100px { w: 1rem + 4px }
+        }
+    }
+}
+"#);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let leaf = mount.named_node("leaf").unwrap();
+    let viewport = ViewportMetrics::new([240.0, 160.0]);
+    assert_eq!(viewport.root_font_size, 16.0);
+    tree.layout(LayoutPass::new(viewport));
+    mount.flush(&mut tree, &mut store).unwrap();
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(tree.bounds(leaf).unwrap().width, 20.0);
+}
+
+#[test]
+fn rem_breakpoint_uses_the_same_default_environment_for_layout_and_paint() {
+    let bundle = app(r##"@fret(1)
+export component Main() {
+    col(w: 120px, h: 80px) @container(axis: .inline) {
+        frame &leaf(w: 20px, h: 20px, bg: #000) {
+            when container.w > 6rem { w: 40px; bg: #fff }
+        }
+    }
+}
+"##);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let leaf = mount.named_node("leaf").unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
+    assert_eq!(tree.bounds(leaf).unwrap().width, 40.0);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(leaf).unwrap().background, Color::WHITE);
+}
+
+#[test]
+fn later_query_wins_per_property_across_different_axis_hosts() {
+    let bundle = app(r##"@fret(1)
+export component Main() {
+    col(w: 120px, h: 80px) @container(axis: .block) {
+        col(w: 120px, h: 60px) @container(axis: .inline) {
+            frame &leaf(w: 20px, h: 20px) {
+                when container.w > 100px { w: 40px; h: 30px; bg: #000 }
+                when container.h > 60px { w: 80px; bg: #fff }
+            }
+        }
+    }
+}
+"##);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let leaf = mount.named_node("leaf").unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
+    let bounds = tree.bounds(leaf).unwrap();
+    assert_eq!([bounds.width, bounds.height], [80.0, 30.0]);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(leaf).unwrap().background, Color::WHITE);
+}
+
+#[test]
+fn paint_breakpoint_crossings_only_reproject_subscribers_without_allocating() {
+    use fret_core::layout::AxisSizing;
+
+    let bundle = app(r##"@fret(1)
+export component LeafQuery() {
+    frame &host(w: 80px, h: 80px, bg: #000) @container(axis: .inline) {
+        when container.w > 100px { bg: #fff }
+    }
+}
+export component DescendantQuery() {
+    col &host(w: 80px, h: 80px) @container(axis: .inline) {
+        frame &leaf(w: 20px, h: 20px, bg: #000) {
+            when container.w > 100px { bg: #fff }
+        }
+        frame(w: 20px, h: 20px)
+    }
+}
+"##);
+    for entry in ["LeafQuery", "DescendantQuery"] {
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let mut mount = bundle
+            .mount(entry, &mut tree, &mut store, BundleMountOptions::default())
+            .unwrap();
+        let host = mount.named_node("host").unwrap();
+        let leaf = mount.named_node("leaf");
+        if leaf.is_none() {
+            // A leaf layout root isolates query evaluation from flex and grid solver scratch.
+            tree.detach_subtree(host).unwrap();
+        }
+        let viewport = ViewportMetrics::new([240.0, 160.0]);
+        let mut cross = || {
+            let mut allocations = allocation_counter::AllocationInfo::default();
+            for (width, color, mask) in [(120.0, Color::WHITE, 1), (80.0, Color::BLACK, 0)] {
+                tree.node_mut(host)
+                    .unwrap()
+                    .edit_style(|style| style.w = Some(AxisSizing::Fixed(Length::Px(width))))
+                    .unwrap();
+                if leaf.is_some() {
+                    tree.layout(LayoutPass::new(viewport));
+                }
+                allocations += allocation_counter::measure(|| {
+                    if leaf.is_none() {
+                        tree.layout(LayoutPass::new(viewport));
+                    }
+                    mount.flush(&mut tree, &mut store).unwrap();
+                });
+                assert_eq!(mount.last_flush_node_count(), 1);
+                assert_eq!(tree.container_query_matches(host), Some(mask));
+                assert_eq!(tree.style(leaf.unwrap_or(host)).unwrap().background, color);
+            }
+            allocations
+        };
+        cross();
+        cross();
+        let mut allocations = allocation_counter::AllocationInfo::default();
+        for _ in 0..16 {
+            allocations += cross();
+        }
+        assert_eq!(allocations.count_total, 0, "{entry}: {allocations:?}");
+        assert_eq!(allocations.bytes_total, 0, "{entry}: {allocations:?}");
+    }
 }
 
 #[test]

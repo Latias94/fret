@@ -1524,7 +1524,7 @@ impl UiTree {
             let scope = self.focused_for_seat(seat).filter(|&id| {
                 (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                     && self.is_available(id) && blocking.is_none_or(|layer| self.layer_contains_hit(layer, id))
-                    && !self.layers.is_unprojectable_non_modal(self.routed_root(id))
+                    && !self.layers.is_placement_hidden(self.routed_root(id))
                     && self.mount_scope(id).is_none()
                     && self.portal_modal_panel(self.routed_root(id)).is_none()
             }).and_then(|id| self.scopes(id).find(|&(scope, _)| self.scope_traps_pointer(scope)
@@ -1550,7 +1550,7 @@ impl UiTree {
             if !self.is_available(root) { return None; }
             focused.filter(|&id| self.anchor_presents_on(root, id))
                 .filter(|&id| layer.is_none_or(|scope| self.scope_contains(scope, id)))
-                .filter(|&id| !self.layers.is_unprojectable_non_modal(self.routed_root(id)))
+                .filter(|&id| !self.layers.is_placement_hidden(self.routed_root(id)))
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|&(scope, _)| self.focus_scope_policy(scope).traps_tab
                     && self.layers.layer(self.routed_root(scope)).is_none_or(|owner| {

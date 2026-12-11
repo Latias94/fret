@@ -209,7 +209,7 @@ impl UiTree {
         let mut shield = None;
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
-            if self.layers().is_unprojectable_non_modal(layer.root)
+            if self.layers().is_placement_hidden(layer.root)
                 || !self.portal_is_live(layer.root)
                 || self.portal_parent(layer.root).is_some_and(|_| {
                     !self.portal_contains_point(layer.root, point)

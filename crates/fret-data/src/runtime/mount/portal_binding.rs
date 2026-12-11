@@ -5,14 +5,13 @@ use std::{collections::BTreeSet, sync::Arc};
 use fret_core::{
     CommandContext, NodeId, OccupantId, PseudoState, SeatStamp, UiTree,
     behaviors::{
-        FallbackStrategy, FloatingSpec, Layer, LayerKind, OpenPresentation, OpeningId,
-        PlacementPipeline, PlacementStep, PlacementTarget, PortalClip, PortalHost, PortalModal,
-        PresentationDestination, PresentationSeat, PresentationSource, PresentationUpdate,
+        BehindPolicy, FallbackStrategy, FloatingSpec, Layer, LayerKind, OffscreenPolicy,
+        OpenPresentation, OpeningId, PlacementPipeline, PlacementStep, PlacementTarget, PortalClip,
+        PortalHost, PortalModal, PresentationSeat, PresentationSource, PresentationUpdate,
     },
     layout::AnchorPlacement,
 };
 use fret_loader::blake3_64;
-use fret_render::Rect;
 use smallvec::SmallVec;
 
 use super::{BundleError, DataStore, MountedBundle, mount_error, overlay, rom, tree_error};
@@ -76,6 +75,13 @@ struct PortalTargets {
 }
 
 impl MountedBundle {
+    pub(super) fn foreign_portal_opening(&self, node: NodeId, tree: &UiTree) -> bool {
+        let owned = self.portal_bindings.get(&node);
+        tree.layer_surface(node).is_some()
+            && !matches!(owned, Some(PortalBinding::Open { opening, .. })
+                if tree.retained_opening_id(node) == Some(*opening))
+    }
+
     pub(super) fn validate_portal_topology(
         &self,
         tree: &mut UiTree,
@@ -111,7 +117,10 @@ impl MountedBundle {
             if tree.kind(id).is_none() || tree.is_exiting_snapshot(id) || node.exiting {
                 continue;
             }
-            let live = tree.opening_id(id);
+            // A controller can take over the same root, even with the same destination.
+            if self.foreign_portal_opening(id, tree) {
+                continue;
+            }
             if !node.visible {
                 tree.park_layer(id).map_err(tree_error)?;
                 self.portal_bindings.insert(id, PortalBinding::Parked);
@@ -127,24 +136,10 @@ impl MountedBundle {
                         self.portal_bindings.insert(id, PortalBinding::SeatRetired);
                         continue;
                     }
-                    // Canceling an exit can reopen the same portal with a new credential.
-                    live.filter(|current| {
-                        current == opening
-                            || current.root() == opening.root()
-                                && tree.presentation_destination(id)
-                                    == Some(PresentationDestination::PortalOverlayPlane {
-                                        host: policy.host,
-                                        seat: policy.seat,
-                                    })
-                    })
-                    .map(|current| (current, policy.as_ref()))
+                    (tree.opening_id(id) == Some(*opening)).then_some((*opening, policy.as_ref()))
                 }
                 _ => None,
             };
-            // A host controller can take over presentation of the same retained content.
-            if live.is_some() && owned.is_none() {
-                continue;
-            }
             let Some(stamp) = stamp else {
                 tree.park_layer(id).map_err(tree_error)?;
                 continue;
@@ -157,12 +152,6 @@ impl MountedBundle {
             };
             let opening = if let Some((opening, prior)) = owned {
                 if policy == *prior {
-                    if let Some(PortalBinding::Open {
-                        opening: recorded, ..
-                    }) = self.portal_bindings.get_mut(&id)
-                    {
-                        *recorded = opening;
-                    }
                     continue;
                 } else if policy.can_update(prior) {
                     tree.update_presentation(
@@ -182,6 +171,10 @@ impl MountedBundle {
                         .map_err(tree_error)?
                 }
             } else {
+                if tree.layer_surface(id).is_some() {
+                    // The owned opening can still be retained while its input route is inactive.
+                    continue;
+                }
                 tree.open_presentation(policy.request(id))
                     .map_err(tree_error)?
             };
@@ -202,6 +195,10 @@ impl MountedBundle {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn cancel_portal_exit(&mut self, tree: &mut UiTree, node: NodeId) {
+        PortalBinding::cancel_exit(self.portal_bindings.get_mut(&node), tree, node);
     }
 
     fn live_portal_seat_stamp(&self, tree: &UiTree, index: usize) -> Option<SeatStamp> {
@@ -380,15 +377,14 @@ impl MountedBundle {
                     .map(|(_, hash)| hash)
             };
             let placement = anchor_placement(option("@anchor_to:placement"));
-            let pipeline = collision_pipeline(option("@anchor_to:collision"))?;
-            let projection =
-                ProjectionPolicy::read(option("@anchor_to:behind"), option("@anchor_to:offscreen"));
-            let Some(target) = projection.target(tree, surface, anchor.node) else {
-                return Ok(None);
-            };
+            let pipeline = collision_pipeline(option("@anchor_to:collision"))?
+                .with_anchor_projection(
+                    behind_policy(option("@anchor_to:behind")),
+                    offscreen_policy(option("@anchor_to:offscreen")),
+                );
             Some(FloatingSpec {
                 pipeline,
-                ..FloatingSpec::new(target, placement)
+                ..FloatingSpec::new(PlacementTarget::Anchor(anchor.node), placement)
             })
         } else {
             None
@@ -466,6 +462,23 @@ impl MountedBundle {
     }
 }
 
+impl PortalBinding {
+    pub(super) fn cancel_exit(binding: Option<&mut Self>, tree: &mut UiTree, root: NodeId) {
+        if tree.layer_surface(root).is_none() {
+            tree.cancel_exit(root);
+        } else if let Some(Self::Open { opening, .. }) = binding
+            && tree.retained_opening_id(root) == Some(*opening)
+            && tree.pseudo_state(root).contains(PseudoState::EXITING)
+        {
+            if let Ok(reopened) = tree.reopen_presentation(*opening) {
+                *opening = reopened;
+            } else {
+                let _ = tree.park_layer(root);
+            }
+        }
+    }
+}
+
 fn portal_error() -> BundleError {
     mount_error("E310", "invalid lexical portal host or anchor")
 }
@@ -511,103 +524,19 @@ fn collision_pipeline(collision: Option<u64>) -> Result<PlacementPipeline, Bundl
     PlacementPipeline::try_from_steps(&steps).map_err(|_| rom::INVALID.into())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Offscreen {
-    Visible,
-    Hide,
-    ClampRect,
-    ClampEllipse,
-}
-
-struct ProjectionPolicy {
-    clamp_behind: bool,
-    offscreen: Offscreen,
-}
-
-impl ProjectionPolicy {
-    fn read(behind: Option<u64>, offscreen: Option<u64>) -> Self {
-        let offscreen = match offscreen {
-            Some(mode) if mode == blake3_64(b"hide") => Offscreen::Hide,
-            Some(mode) if mode == blake3_64(b"clamp_rect") => Offscreen::ClampRect,
-            Some(mode) if mode == blake3_64(b"clamp_ellipse") => Offscreen::ClampEllipse,
-            _ => Offscreen::Visible,
-        };
-        Self {
-            clamp_behind: behind == Some(blake3_64(b"clamp")),
-            offscreen,
-        }
-    }
-
-    fn target(self, tree: &UiTree, surface: NodeId, anchor: NodeId) -> Option<PlacementTarget> {
-        let node = PlacementTarget::Anchor(anchor);
-        if !self.clamp_behind && self.offscreen == Offscreen::Visible {
-            return Some(node);
-        }
-        let geometry = tree
-            .local_bounds(anchor)
-            .zip(tree.world_homography(anchor))
-            .zip(tree.placement_viewport(surface));
-        let Some(((bounds, projection), view)) = geometry else {
-            return Some(node);
-        };
-        if view.width <= 0.0 || view.height <= 0.0 {
-            return Some(node);
-        }
-        let shape_is_ellipse = self.offscreen == Offscreen::ClampEllipse;
-        let visible = projection.bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height));
-        if let Some(rect) = visible {
-            if self.offscreen == Offscreen::Hide {
-                let outside = rect.x > view.x + view.width
-                    || rect.x + rect.width < view.x
-                    || rect.y > view.y + view.height
-                    || rect.y + rect.height < view.y;
-                return (!outside).then_some(node);
-            }
-            if self.offscreen == Offscreen::Visible {
-                return Some(node);
-            }
-            let [x, y] = center(rect);
-            let [cx, cy] = center(view);
-            return Some(
-                clamp_anchor(view, [x - cx, y - cy], shape_is_ellipse, false)
-                    .map_or(node, PlacementTarget::Point),
-            );
-        }
-        if !self.clamp_behind {
-            return Some(node);
-        }
-        // Subtract the center in homogeneous space to retain the screen-side ray
-        // when the reference plane lies behind the camera.
-        let [[xx, xy, xw], [yx, yy, yw], [tx, ty, tw]] = projection.0.map(|v| v.map(f64::from));
-        let [x, y] = [
-            f64::from(bounds.width) * 0.5,
-            f64::from(bounds.height) * 0.5,
-        ];
-        let [cx, cy] = center(view);
-        let w = xw * x + yw * y + tw;
-        let ray = [xx * x + yx * y + tx - cx * w, xy * x + yy * y + ty - cy * w];
-        Some(clamp_anchor(view, ray, shape_is_ellipse, true).map_or(node, PlacementTarget::Point))
-    }
-}
-
-fn clamp_anchor(view: Rect, [dx, dy]: [f64; 2], ellipse: bool, force: bool) -> Option<[f32; 2]> {
-    let [cx, cy] = center(view);
-    let x = dx / (f64::from(view.width) * 0.5);
-    let y = dy / (f64::from(view.height) * 0.5);
-    let length = if ellipse {
-        x.hypot(y)
+fn behind_policy(behind: Option<u64>) -> BehindPolicy {
+    if behind == Some(blake3_64(b"clamp")) {
+        BehindPolicy::Clamp
     } else {
-        x.abs().max(y.abs())
-    };
-    if !length.is_finite() || length == 0.0 || length <= 1.0 && !force {
-        return None;
+        BehindPolicy::Hide
     }
-    Some([(cx + dx / length) as f32, (cy + dy / length) as f32])
 }
 
-fn center(rect: Rect) -> [f64; 2] {
-    [
-        f64::from(rect.x) + f64::from(rect.width) * 0.5,
-        f64::from(rect.y) + f64::from(rect.height) * 0.5,
-    ]
+fn offscreen_policy(offscreen: Option<u64>) -> OffscreenPolicy {
+    match offscreen {
+        Some(mode) if mode == blake3_64(b"hide") => OffscreenPolicy::Hide,
+        Some(mode) if mode == blake3_64(b"clamp_rect") => OffscreenPolicy::ClampRect,
+        Some(mode) if mode == blake3_64(b"clamp_ellipse") => OffscreenPolicy::ClampEllipse,
+        _ => OffscreenPolicy::Visible,
+    }
 }

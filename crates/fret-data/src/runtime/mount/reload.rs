@@ -223,15 +223,6 @@ impl RowExit {
                     store.bundle_choreography.holds_exit(owner.0, owner.1, node)
                 }))
     }
-
-    fn reopen(&self, tree: &mut UiTree) {
-        for &node in &self.participants {
-            if node != self.root {
-                tree.cancel_exit(node);
-            }
-        }
-        tree.cancel_exit(self.root);
-    }
 }
 
 #[derive(Default)]
@@ -1207,7 +1198,11 @@ impl MountedBundle {
                 let participants = branch
                     .iter()
                     .copied()
-                    .filter(|&node| tree.is_available(node) && tree.can_retain_exit(node))
+                    .filter(|&node| {
+                        tree.is_painted(node)
+                            && !tree.is_exiting_snapshot(node)
+                            && tree.can_retain_exit(node)
+                    })
                     .collect::<Vec<_>>();
                 if (!participants.is_empty()
                     || branch
@@ -1279,6 +1274,8 @@ impl MountedBundle {
         let schema_mask = theme_schemas(&candidate);
         self.release_preview_paint(tree);
         self.clear_query_scopes(tree)?;
+        // Staging registrations belong to the staging tree, even when its IDs match live IDs.
+        candidate.queries = Default::default();
         let reset_sessions = plan.reset_sessions;
         if plan.reset {
             for node in &self.nodes {
@@ -1307,7 +1304,19 @@ impl MountedBundle {
 
         for exit in &self.row_exits {
             if plan.reopened_roots.contains(&exit.root) {
-                exit.reopen(tree);
+                for node in exit
+                    .participants
+                    .iter()
+                    .copied()
+                    .filter(|&node| node != exit.root)
+                    .chain(std::iter::once(exit.root))
+                {
+                    super::portal_binding::PortalBinding::cancel_exit(
+                        self.portal_bindings.get_mut(&node),
+                        tree,
+                        node,
+                    );
+                }
             }
         }
         for (index, (node, &prior)) in candidate.nodes.iter_mut().zip(&plan.previous).enumerate() {
@@ -1348,7 +1357,9 @@ impl MountedBundle {
                         || !node.features.has(portal)
                         || reset_sessions.contains(&old.node))
                 {
-                    tree.unregister_layer(old.node);
+                    if !self.foreign_portal_opening(old.node, tree) {
+                        tree.unregister_layer(old.node);
+                    }
                     self.portal_bindings.remove(&old.node);
                 }
             } else if let Some(&id) = plan.reopening.get(&index) {

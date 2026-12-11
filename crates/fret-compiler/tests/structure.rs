@@ -712,3 +712,95 @@ export component Main(active: Bool = false) {
 }
 "#));
 }
+
+#[test]
+fn portal_targets_reject_plain_component_roots() {
+    for target in ["Plain", "Wrapper"] {
+        let output = app(&format!(
+            r#"
+component Plain() {{ stack }}
+component Wrapper() {{ Plain() }}
+export component Main() {{
+    {target} &panel()
+    frame @portal(to: &panel)
+}}
+"#
+        ));
+        contains(&output, "E310");
+        assert!(output.fretb.is_none(), "{target}");
+    }
+}
+
+#[test]
+fn portal_targets_accept_wrapped_hosts_across_modules_and_branches() {
+    let mut fs = app_fs(
+        r#"
+import { Wrapper as WrappedHost } from "./hosts.fret"
+component Host() { stack }
+export component Main(active: Bool = false) {
+    WrappedHost &mounted()
+    if active { WrappedHost &parked() }
+    frame @portal(to: &mounted)
+    frame @portal(to: &parked)
+}
+"#,
+        "",
+    );
+    module(
+        &mut fs,
+        "app/src/hosts.fret",
+        r#"
+component Host() {
+    stack &surface {
+        @portal_host(space: .local, clip: .panel, modal: .local)
+    }
+}
+export component Wrapper() { Host() }
+"#,
+    );
+    let output = compile_package(&fs, "app", None, &CompileOptions::default());
+    clean(&output);
+    assert!(output.fretb.is_some());
+}
+
+#[test]
+fn portal_targets_accept_host_directives_on_forwarding_calls() {
+    clean(&app(r#"
+component Plain() { stack }
+component Wrapper() {
+    Plain &surface() @portal_host(space: .local, clip: .panel, modal: .local)
+}
+export component Main(active: Bool = false) {
+    if active {
+        Plain &direct() @portal_host(space: .local, clip: .panel, modal: .local)
+        Wrapper &forwarded()
+    }
+    frame @portal(to: &direct)
+    frame @portal(to: &forwarded)
+}
+"#));
+}
+
+#[test]
+fn portal_targets_defer_ambiguous_roots_and_slot_handles() {
+    clean(&app(r#"
+component Plain() { stack }
+component Conditional(active: Bool) {
+    if active { stack &surface @portal_host(space: .local, clip: .panel, modal: .local) }
+    else { Plain() }
+}
+export component Main(active: Bool = false) {
+    Conditional &branch(active: !active)
+    if active { Plain &projected() }
+    else {
+        col {
+            slot panel(handle: &projected) {
+                stack &surface @portal_host(space: .local, clip: .panel, modal: .local)
+            }
+        }
+    }
+    frame @portal(to: &branch)
+    frame @portal(to: &projected)
+}
+"#));
+}

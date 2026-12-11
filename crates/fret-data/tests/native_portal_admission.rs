@@ -2,7 +2,7 @@
 
 use fret_core::{
     ActionId, ChangeSource, EventKind, NodeKind, SeatId, UiAction, UiTree, UiValue,
-    behaviors::{Layer, LayerKind, PortalClip, PortalModal},
+    behaviors::{Layer, LayerKind, PlacementStatus, PortalClip, PortalModal},
     layout::{LayoutPass, RootSizing, ViewportMetrics},
 };
 #[cfg(feature = "hot-reload")]
@@ -217,6 +217,178 @@ export component Main() {
 }
 
 #[test]
+fn anchorless_portal_uses_the_host_queued_command_context() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool
+export component Main() {
+    stack &host(w: 200px, h: 150px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &opener(w: 20px, h: 10px)
+        frame &menu(w: 40px, h: 20px, visible: shown) @portal(to: &host)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let shown = store.path("shown");
+    assert!(store.set(shown, false.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let menu = mount.named_node("menu").unwrap();
+    let opener = mount.named_node("opener").unwrap();
+    assert_eq!(tree.opening_id(menu), None);
+    let captured = tree
+        .capture_command_context(mount.root(), SeatId::PRIMARY, Some(opener))
+        .unwrap();
+    assert!(tree.set_next_layer_command_context(menu, std::sync::Arc::new(captured.clone())));
+
+    assert!(store.set(shown, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let command = tree.layer_command_context(menu, SeatId::PRIMARY).unwrap();
+    assert_eq!(command.target(), captured.target());
+    assert_eq!(command.surface_origin(), captured.surface_origin());
+    assert_eq!(command.route(), captured.route());
+    assert!(command.is_valid_in(&tree));
+    assert!(!tree.clear_next_command_opener(menu));
+}
+
+#[cfg(feature = "hot-reload")]
+#[test]
+fn authored_portal_leaves_replaced_openings_and_foreign_seats_in_control() {
+    use fret_core::behaviors::{FloatingSpec, OpenPresentation, PlacementTarget};
+    use fret_core::layout::AnchorPlacement;
+
+    let source = r#"@fret(1)
+export component Main() {
+    stack &panel(w: 200px, h: 150px) @portal_host(space: .local, clip: .surface, modal: .local) {
+        frame &anchor(w: 20px, h: 10px, anchor: .top_start, offset_x: 24px, offset_y: 40px)
+        frame &overlay(w: 10px, h: 10px) @portal(to: &panel)
+            @anchor_to(&anchor, placement: .bottom_start)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let anchor = mount.named_node("anchor").unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    let authored = tree.opening_id(overlay).unwrap();
+    let host = tree.portal_host(overlay).unwrap();
+    let request = |tree: &UiTree, seat| {
+        let mut request = OpenPresentation::portal_overlay(
+            host,
+            Layer::new(overlay, LayerKind::Persistent),
+            tree.capture_presentation_seat(seat),
+        );
+        request.floating = Some(FloatingSpec::new(
+            PlacementTarget::Anchor(anchor),
+            AnchorPlacement::TopStart,
+        ));
+        request
+    };
+    let taken = tree
+        .replace_presentation(authored, request(&tree, SeatId::PRIMARY))
+        .unwrap();
+    assert_ne!(taken, authored);
+    layout(&mut tree, mount.root());
+    let expected = Rect::new(24.0, 30.0, 10.0, 10.0);
+    assert_eq!(tree.layer_placement(overlay).unwrap().bounds, expected);
+
+    let revised = source.replace("placement: .bottom_start", "placement: .end_end");
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree, mount.root());
+    assert_eq!(tree.opening_id(overlay), Some(taken));
+    assert_eq!(tree.layer_placement(overlay).unwrap().bounds, expected);
+
+    let other_seat = SeatId(8);
+    let transferred = tree
+        .replace_presentation(taken, request(&tree, other_seat))
+        .unwrap();
+    tree.retire_input_seat(SeatId::PRIMARY);
+    mount.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree, mount.root());
+    assert_eq!(tree.opening_id(overlay), Some(transferred));
+    assert_eq!(
+        tree.presentation_seat(overlay),
+        Some(tree.seat_stamp(other_seat))
+    );
+    assert_eq!(tree.layer_placement(overlay).unwrap().bounds, expected);
+}
+
+#[test]
+fn first_layout_hides_an_offscreen_anchor_and_clamp_tracks_it_on_layout_alone() {
+    let source = r#"@fret(1)
+export component Main() {
+    stack &panel(w: 200px, h: 150px) @portal_host(space: .local, clip: .surface, modal: .local) {
+        frame &anchor(w: 20px, h: 10px, anchor: .top_start, offset_x: 250px, offset_y: 55px)
+        frame &hidden(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .hide)
+        frame &clamped(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .clamp_rect)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [anchor, hidden, clamped] =
+        ["anchor", "hidden", "clamped"].map(|name| mount.named_node(name).unwrap());
+    let opening = tree.opening_id(hidden).unwrap();
+    layout(&mut tree, mount.root());
+    assert_eq!(tree.placement_status(hidden), Some(PlacementStatus::Hidden));
+    assert_eq!(tree.visual_bounds(hidden), None);
+    assert!(!tree.is_painted(hidden));
+    let first = tree.layer_placement(clamped).unwrap().bounds;
+    assert_eq!(first.x, 200.0);
+
+    let move_anchor = |tree: &mut UiTree, translate| {
+        tree.node_mut(anchor)
+            .unwrap()
+            .set_transform(fret_core::Transform2d {
+                translate,
+                ..Default::default()
+            })
+            .unwrap();
+        layout(tree, mount.root());
+    };
+    move_anchor(&mut tree, [0.0, 16.0]);
+    let second = tree.layer_placement(clamped).unwrap().bounds;
+    assert_eq!(second.x, 200.0);
+    assert_eq!(second.y - first.y, 10.0);
+    assert_eq!(tree.opening_id(hidden), Some(opening));
+    assert_eq!(tree.visual_bounds(hidden), None);
+
+    move_anchor(&mut tree, [-100.0, 16.0]);
+    assert_eq!(tree.opening_id(hidden), Some(opening));
+    assert_eq!(
+        tree.layer_placement(hidden).unwrap().bounds,
+        Rect::new(150.0, 81.0, 10.0, 10.0)
+    );
+    assert_eq!(tree.layer_placement(clamped), tree.layer_placement(hidden));
+}
+
+#[test]
 fn portal_projection_distinguishes_offscreen_and_behind_policies() {
     let source = r#"@fret(1)
 export component Main() {
@@ -254,7 +426,10 @@ export component Main() {
     layout(&mut tree, root);
     mount.flush(&mut tree, &mut store).unwrap();
     layout(&mut tree, root);
-    assert_eq!(tree.opening_id(hidden), None);
+    assert_eq!(tree.placement_status(hidden), Some(PlacementStatus::Hidden));
+    assert!(!tree.is_painted(hidden));
+    assert_eq!(tree.visual_bounds(hidden), None);
+    assert_eq!(tree.layer_placement(hidden), None);
     assert!(tree.layer_placement(visible).unwrap().bounds.x > 200.0);
     let rect = tree.layer_placement(rect).unwrap().bounds;
     let ellipse = tree.layer_placement(ellipse).unwrap().bounds;

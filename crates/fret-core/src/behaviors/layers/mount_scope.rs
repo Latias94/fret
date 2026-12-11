@@ -518,7 +518,7 @@ impl UiTree {
 
     /// Reports whether a layer can participate in interaction at this surface-local point.
     pub fn layer_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
-        if self.layers.is_unprojectable_non_modal(root) {
+        if self.layers.is_placement_hidden(root) {
             return false;
         }
         if self.portal_modal_panel(root).is_some() {

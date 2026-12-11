@@ -4,7 +4,7 @@ use fret_core::{
     ModFrameUsage, NodeId, NodeKind, NodeStyle, PseudoState, Transform2d, UiTree,
     behaviors::MotionProperty,
     layout::{
-        AxisSizing, ContainerQueryLayout, ContainerTopology, Direction, DisplayMode, EdgeInsets,
+        ContainerQueryLayout, ContainerTopology, Direction, DisplayMode, EdgeInsets,
         LayoutDirection, Length, Overflow,
     },
     semantics::{SemanticsFlags, SemanticsNumeric, SemanticsRole},
@@ -51,6 +51,7 @@ pub(super) struct Inputs<'a> {
     skin_params: Option<&'a [(u16, UiValue)]>,
     skin_guards: Option<&'a std::collections::BTreeMap<u32, bool>>,
     container: [Option<f32>; 2],
+    container_units: bool,
 }
 
 impl<'a> Inputs<'a> {
@@ -81,6 +82,7 @@ impl<'a> Inputs<'a> {
             probe: None,
             skin_params: None,
             skin_guards: None,
+            container_units: false,
             container: node.zip(tree).map_or([None; 2], |(index, tree)| {
                 mount.queries.extents(index, tree)
             }),
@@ -364,7 +366,10 @@ impl vm::VmInputs for Inputs<'_> {
     }
 
     fn viewport(&self) -> Option<fret_core::layout::ViewportMetrics> {
-        self.environment.map(|env| env.viewport)
+        self.environment.map(|env| env.viewport).or_else(|| {
+            self.container_units
+                .then(|| super::queries::query_units(None).0)
+        })
     }
 
     fn localize(
@@ -734,14 +739,26 @@ pub(super) fn gates_pass(
     gates_pass_in(gates, inputs, &mut vm::Scratch::Live(tree))
 }
 
-fn gates_pass_in(
+fn gates_pass_in(gates: &[super::Guard], inputs: Inputs<'_>, tree: &mut vm::Scratch<'_>) -> bool {
+    query_gates_pass(gates, inputs, tree, None)
+}
+
+fn query_gates_pass(
     gates: &[super::Guard],
-    mut inputs: Inputs<'_>,
+    inputs: Inputs<'_>,
     tree: &mut vm::Scratch<'_>,
+    matched: Option<bool>,
 ) -> bool {
     gates.iter().all(|gate| {
-        inputs.instance = Some(gate.instance);
-        vm::evaluate_in_with(inputs.image.bundle, gate.dag, &inputs, tree, |result, _| {
+        let mut guard = inputs;
+        if container_condition(inputs.image.bundle, gate.dag) {
+            if let Some(matched) = matched {
+                return matched;
+            }
+            guard.container_units = true;
+        }
+        guard.instance = Some(gate.instance);
+        vm::evaluate_in_with(inputs.image.bundle, gate.dag, &guard, tree, |result, _| {
             result.value().as_bool()
         })
         .ok()
@@ -1005,6 +1022,7 @@ impl MountedBundle {
         let result = self.update_choreography(tree, store, None).and_then(|()| {
             dirty.collect_pseudo(self, tree);
             self.publish_projection(tree, store, Some(&mut dirty))?;
+            dirty.collect_query_definitions(&mut self.queries);
             self.refresh_query_scopes(tree, store, |index| dirty.mark_node(index))
         });
         self.invalidation = Some(dirty);
@@ -1111,19 +1129,19 @@ impl MountedBundle {
         if self.nodes[index].features.has(Features::COMMAND_CONTEXT) {
             self.refresh_command_context(index, tree, store, present);
         }
-        let retained = &mut self.nodes[index];
-        if retained.exiting {
+        if self.nodes[index].exiting {
             if present {
-                tree.cancel_exit(node);
-                retained.visible = true;
+                self.cancel_portal_exit(tree, node);
+                self.nodes[index].visible = true;
             } else if tree.animation_running(node) {
                 self.record_control_node(node, index, false);
                 return Ok(());
             } else {
                 tree.clear_completed_exit(node);
             }
-            retained.exiting = false;
+            self.nodes[index].exiting = false;
         }
+        let retained = &mut self.nodes[index];
         if tree.is_exiting_snapshot(node) {
             self.record_control_node(node, index, false);
             return Ok(());
@@ -1202,7 +1220,6 @@ impl MountedBundle {
         node.gradient = gradient;
         node.material = material;
         settle_motion(node, motion, &mut self.motion_faults);
-        self.queries.note_projection(index);
         Ok(())
     }
 
@@ -1429,12 +1446,14 @@ impl MountedBundle {
         let bundle = image.bundle;
         projection.property_origin = StyleOrigin::Skin;
         if node.features.has(Features::SKIN) {
-            for prop in node
+            for (property, prop) in node
                 .props
                 .iter()
-                .filter(|prop| bundle.string(prop.binding.name) == Some("skin"))
+                .enumerate()
+                .filter(|(_, prop)| bundle.string(prop.binding.name) == Some("skin"))
             {
-                if !gates_pass_in(&prop.guards, scope, tree) {
+                let (_, matched) = self.queries.projection(index, property, tree.tree());
+                if !query_gates_pass(&prop.guards, scope, tree, matched) {
                     continue;
                 }
                 scope.instance = Some(prop.instance);
@@ -1459,10 +1478,11 @@ impl MountedBundle {
         }
         projection.property_origin = StyleOrigin::Inline;
         for (property, prop) in node.props.iter().enumerate() {
-            if self.queries.uses_native_layout(index, property)
+            let (native_layout, matched) = self.queries.projection(index, property, tree.tree());
+            if native_layout
                 || (node.features.has(Features::SKIN)
                     && bundle.string(prop.binding.name) == Some("skin"))
-                || !gates_pass_in(&prop.guards, scope, tree)
+                || !query_gates_pass(&prop.guards, scope, tree, matched)
             {
                 continue;
             }
@@ -3409,15 +3429,8 @@ pub(super) fn project_layout_and_paint(
     }
 }
 
-pub(super) fn container_layout(
-    base: &NodeStyle,
-    name: &str,
-    value: vm::ValueRef<'_>,
-    density: f32,
-    root_font: f32,
-) -> ContainerQueryLayout {
-    let mut layout = ContainerQueryLayout::default();
-    if !matches!(
+pub(super) fn is_query_layout(name: &str) -> bool {
+    matches!(
         name,
         "w" | "h"
             | "size"
@@ -3437,20 +3450,35 @@ pub(super) fn container_layout(
             | "align_y"
             | "distribute"
             | "cross_stretch"
-    ) {
+    )
+}
+
+pub(super) fn container_layout(
+    base: &NodeStyle,
+    name: &str,
+    value: vm::ValueRef<'_>,
+    density: f32,
+    root_font: f32,
+) -> ContainerQueryLayout {
+    let mut layout = ContainerQueryLayout::default();
+    if matches!(name, "w" | "h" | "size") {
+        let mut mixed = false;
+        let axis = axis_input(value).and_then(|input| {
+            sizing(input, |value| {
+                let length = value.to_core(density);
+                mixed |= length.is_none();
+                length
+            })
+        });
+        if let Some(axis) = axis.filter(|_| !mixed) {
+            layout.w = (name != "h").then_some(axis);
+            layout.h = (name != "w").then_some(axis);
+        }
         return layout;
     }
     let mut style = base.clone();
     project_layout_and_paint(&mut style, name, value, density, root_font);
     match name {
-        "w" | "h" | "size" => {
-            if name != "h" {
-                layout.w = Some(style.w.unwrap_or(AxisSizing::Auto));
-            }
-            if name != "w" {
-                layout.h = Some(style.h.unwrap_or(AxisSizing::Auto));
-            }
-        }
         "display" => layout.display = Some(style.display_mode),
         "dir" | "axis" if base.topology == Some(ContainerTopology::Flow) => {
             layout.flow_axis = Some(style.flow_axis);

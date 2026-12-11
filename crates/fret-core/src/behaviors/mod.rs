@@ -32,10 +32,11 @@ pub use motion::{
     SpringState, TransitionSpec,
 };
 pub use placement::{
-    FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacedLayer, Placement,
-    PlacementAdjustments, PlacementAlign, PlacementConfigError, PlacementConstraints,
-    PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
-    PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
+    BehindPolicy, FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput,
+    OffscreenPolicy, PlacedLayer, Placement, PlacementAdjustments, PlacementAlign,
+    PlacementConfigError, PlacementConstraints, PlacementOutcome, PlacementPipeline, PlacementSide,
+    PlacementSize, PlacementStatus, PlacementStep, PlacementTarget, PlacementVisibility,
+    compute_placement,
 };
 pub(crate) use placement::{LayerGeometry, PlacementMeasure, PlacementMeasurement};
 pub use scope::{

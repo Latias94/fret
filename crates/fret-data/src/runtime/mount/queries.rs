@@ -25,7 +25,6 @@ use crate::runtime::bundle::{ConstantValue, Dag};
 pub(super) struct Queries {
     subscribers: BTreeMap<usize, Subscriber>,
     scopes: BTreeMap<NodeId, Scope>,
-    native_layout: BTreeMap<usize, Vec<usize>>,
     layout_revision: u64,
     needs_refresh: bool,
 }
@@ -39,14 +38,34 @@ struct Declaration {
     property: usize,
     tests: SmallVec<[Test; 2]>,
     conjunction_host: Option<NodeId>,
+    projection: Option<Projection>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Projection {
+    breakpoint: u8,
+    native_layout: bool,
+}
+
+struct Subscription {
+    node: usize,
+    bits: u8,
 }
 
 #[derive(Default)]
 struct Scope {
-    definition: ContainerQueryScope,
-    subscribers: Vec<usize>,
+    definition: Option<ContainerQueryScope>,
+    subscribers: Vec<Subscription>,
     mask: Option<u8>,
     settled: Option<[f32; 2]>,
+    needs_refresh: bool,
+}
+
+#[derive(Default)]
+struct Definition {
+    scope: ContainerQueryScope,
+    subscriptions: Vec<u8>,
+    projections: Vec<(usize, usize, Option<Projection>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,16 +81,9 @@ enum Threshold {
     Token { schema: u16, slot: u16 },
 }
 
-impl Scope {
-    fn register(
-        &mut self,
-        subscriber: usize,
-        breakpoint: ContainerBreakpoint,
-    ) -> Result<u8, BundleError> {
-        if self.subscribers.last() != Some(&subscriber) {
-            self.subscribers.push(subscriber);
-        }
-        let breakpoints = &mut self.definition.breakpoints;
+impl Definition {
+    fn register(&mut self, breakpoint: ContainerBreakpoint) -> Result<u8, BundleError> {
+        let breakpoints = &mut self.scope.breakpoints;
         if let Some(index) = breakpoints.iter().position(|value| *value == breakpoint) {
             return Ok(index as u8);
         }
@@ -85,10 +97,33 @@ impl Scope {
 }
 
 impl Queries {
-    pub(super) fn uses_native_layout(&self, node: usize, property: usize) -> bool {
-        self.native_layout
-            .get(&node)
-            .is_some_and(|properties| properties.binary_search(&property).is_ok())
+    pub(super) fn has_subscribers(&self) -> bool {
+        !self.subscribers.is_empty()
+    }
+
+    pub(super) fn projection(
+        &self,
+        node: usize,
+        property: usize,
+        tree: &UiTree,
+    ) -> (bool, Option<bool>) {
+        let Some(declaration) = self.subscribers.get(&node).and_then(|subscriber| {
+            let index = subscriber
+                .declarations
+                .binary_search_by_key(&property, |declaration| declaration.property)
+                .ok()?;
+            subscriber.declarations.get(index)
+        }) else {
+            return (false, None);
+        };
+        let Some(projection) = declaration.projection else {
+            return (false, None);
+        };
+        let matched = declaration
+            .conjunction_host
+            .and_then(|host| tree.container_query_matches(host))
+            .is_some_and(|mask| mask & (1 << projection.breakpoint) != 0);
+        (projection.native_layout, Some(matched))
     }
 
     pub(super) fn extents(&self, index: usize, tree: &UiTree) -> [Option<f32>; 2] {
@@ -122,128 +157,240 @@ impl Queries {
             scope.settled = tree
                 .local_bounds(host)
                 .map(|bounds| [bounds.width, bounds.height]);
-            if scope.mask.replace(mask) != Some(mask) {
-                for &index in &scope.subscribers {
-                    dirty.mark_node(index);
+            let changed = scope.mask.replace(mask).map_or(u8::MAX, |old| old ^ mask);
+            for subscriber in &scope.subscribers {
+                if subscriber.bits & changed != 0 {
+                    dirty.mark_node(subscriber.node);
                 }
             }
         }
     }
 
-    pub(super) fn note_projection(&mut self, index: usize) {
-        self.needs_refresh |= self.subscribers.contains_key(&index);
+    pub(super) fn definition_inputs(
+        &self,
+        mount: &MountedBundle,
+        index: usize,
+        mut link: impl FnMut(usize, u32),
+    ) -> Option<bool> {
+        let subscriber = self.subscribers.get(&index)?;
+        let node = &mount.nodes[index];
+        let mut alignment = false;
+        for declaration in &subscriber.declarations {
+            let prop = &node.props[declaration.property];
+            let name = mount.bundle.string(prop.binding.name).unwrap_or_default();
+            let native = declaration.conjunction_host.is_some() && style::is_query_layout(name);
+            alignment |= native && matches!(name, "align_x" | "align_y");
+            if native {
+                link(prop.instance, prop.binding.dag);
+            }
+            if native {
+                for guard in &prop.guards {
+                    if !style::container_condition(&mount.bundle, guard.dag) {
+                        link(guard.instance, guard.dag);
+                    }
+                }
+            }
+        }
+        if alignment {
+            for prop in &node.props {
+                if matches!(mount.bundle.string(prop.binding.name), Some("dir" | "axis")) {
+                    link(prop.instance, prop.binding.dag);
+                    for guard in &prop.guards {
+                        if !style::container_condition(&mount.bundle, guard.dag) {
+                            link(guard.instance, guard.dag);
+                        }
+                    }
+                }
+            }
+        }
+        Some(subscriber.declarations.iter().any(|declaration| {
+            declaration
+                .tests
+                .iter()
+                .any(|test| matches!(test.threshold, Threshold::Token { .. }))
+        }))
     }
 
-    fn definitions(
+    pub(super) fn invalidate_definitions(&mut self, index: usize) {
+        if let Some(subscriber) = self.subscribers.get(&index) {
+            for host in subscriber.hosts.into_iter().flatten() {
+                if let Some(scope) = self.scopes.get_mut(&host) {
+                    scope.needs_refresh = true;
+                    self.needs_refresh = true;
+                }
+            }
+        }
+    }
+
+    fn define_scope(
         &self,
         mount: &MountedBundle,
         tree: &mut UiTree,
         store: &DataStore,
-    ) -> Result<Definitions, BundleError> {
-        let mut definitions = Definitions::default();
-        let (view, density) = query_units(mount);
-        for (&index, subscriber) in &self.subscribers {
+        host: NodeId,
+        scope: &Scope,
+    ) -> Result<Definition, BundleError> {
+        let mut next = Definition::default();
+        let (view, density) = query_units(mount.environment);
+        for subscription in &scope.subscribers {
+            let index = subscription.node;
             let node = &mount.nodes[index];
-            if tree.kind(node.node).is_none() || tree.is_exiting_snapshot(node.node) {
-                continue;
-            }
-            // The ordinary projection owns partial padding, whose edges can cascade
-            // independently. Core's padding slot is a complete EdgeInsets value.
-            let partial_padding = subscriber.declarations.iter().any(|declaration| {
-                mount
-                    .bundle
-                    .string(node.props[declaration.property].binding.name)
-                    .is_some_and(|name| name.starts_with("pad_"))
-            });
-            let mut resting = None;
-            for declaration in &subscriber.declarations {
+            let subscriber = self.subscribers.get(&index).ok_or(rom::INVALID)?;
+            let present = tree.kind(node.node).is_some() && !tree.is_exiting_snapshot(node.node);
+            let layouts = if present {
+                subscriber.layouts(mount, tree, store, index, view, density)
+            } else {
+                SmallVec::new()
+            };
+            let mut bits = 0;
+            for (ordinal, declaration) in subscriber.declarations.iter().enumerate() {
                 let prop = &node.props[declaration.property];
                 let inputs =
                     style::Inputs::app(mount, store, Some(prop.instance), Some(index), Some(tree));
-                let predicates = declaration
-                    .tests
-                    .iter()
-                    .map(|test| test.resolve(&inputs, view, density))
-                    .collect::<Option<SmallVec<[_; 2]>>>()
-                    .ok_or_else(invalid_comparison)?;
-                if let Some(host) = declaration.conjunction_host {
-                    let [first, second @ ..] = predicates.as_slice() else {
-                        return Err(rom::INVALID.into());
+                let resolve = |test: &Test| {
+                    test.resolve(&inputs, view, density)
+                        .ok_or_else(invalid_comparison)
+                };
+                if declaration.conjunction_host == Some(host) {
+                    let projection = if present {
+                        let [first, tail @ ..] = declaration.tests.as_slice() else {
+                            return Err(rom::INVALID.into());
+                        };
+                        let breakpoint = next.register(ContainerBreakpoint {
+                            predicate: resolve(first)?,
+                            and: tail.first().map(resolve).transpose()?,
+                        })?;
+                        bits |= 1 << breakpoint;
+                        let layout = layouts.get(ordinal).copied().unwrap_or_default();
+                        let native_layout = layout != ContainerQueryLayout::default();
+                        if native_layout
+                            && style::plain_gates_pass(mount, &prop.guards, store, tree, index)
+                        {
+                            next.scope.rules.push(ContainerQueryRule {
+                                breakpoint,
+                                target: node.node,
+                                priority: u32::try_from(declaration.property).map_err(|_| QUOTA)?,
+                                layout,
+                            });
+                        }
+                        Some(Projection {
+                            breakpoint,
+                            native_layout,
+                        })
+                    } else {
+                        None
                     };
-                    let scope = definitions.scopes.entry(host).or_default();
-                    let breakpoint = scope.register(
-                        index,
-                        ContainerBreakpoint {
-                            predicate: *first,
-                            and: second.first().copied(),
-                        },
-                    )?;
-                    let name = mount.bundle.string(prop.binding.name).ok_or(rom::INVALID)?;
-                    if (partial_padding && matches!(name, "pad" | "padding"))
-                        || mount.caller_styles.contains_key(&index)
-                        || prop.binding.taint != TAINT_PUBLIC
-                    {
-                        continue;
+                    next.projections.push((index, ordinal, projection));
+                } else if present && declaration.conjunction_host.is_none() {
+                    for test in &declaration.tests {
+                        if subscriber.hosts[test.axis] == Some(host) {
+                            bits |= 1
+                                << next.register(ContainerBreakpoint {
+                                    predicate: resolve(test)?,
+                                    and: None,
+                                })?;
+                        }
                     }
-                    let style =
-                        resting.get_or_insert_with(|| tree.style(node.node).unwrap_or_default());
-                    let Ok(layout) = vm::evaluate_with(
+                }
+            }
+            next.subscriptions.push(bits);
+        }
+        Ok(next)
+    }
+}
+
+impl Subscriber {
+    fn layouts(
+        &self,
+        mount: &MountedBundle,
+        tree: &mut UiTree,
+        store: &DataStore,
+        index: usize,
+        view: ViewportMetrics,
+        density: f32,
+    ) -> SmallVec<[ContainerQueryLayout; 4]> {
+        let node = &mount.nodes[index];
+        let name = |declaration: &Declaration| {
+            mount
+                .bundle
+                .string(node.props[declaration.property].binding.name)
+                .unwrap_or_default()
+        };
+        // The ordinary projection owns partial padding, whose edges cascade independently.
+        let partial_padding = self
+            .declarations
+            .iter()
+            .any(|declaration| name(declaration).starts_with("pad_"));
+        let mut base = None;
+        let mut normal_axes = 0;
+        let mut size_declared = false;
+        let mut layouts: SmallVec<[ContainerQueryLayout; 4]> = self
+            .declarations
+            .iter()
+            .map(|declaration| {
+                let prop = &node.props[declaration.property];
+                let name = name(declaration);
+                let layout = if declaration.conjunction_host.is_some()
+                    && style::is_query_layout(name)
+                    && !(partial_padding && matches!(name, "pad" | "padding"))
+                    && !mount.caller_styles.contains_key(&index)
+                    && prop.binding.taint == TAINT_PUBLIC
+                {
+                    let base =
+                        base.get_or_insert_with(|| tree.style(node.node).unwrap_or_default());
+                    let inputs = style::Inputs::app(
+                        mount,
+                        store,
+                        Some(prop.instance),
+                        Some(index),
+                        Some(tree),
+                    );
+                    vm::evaluate_with(
                         &mount.bundle,
                         prop.binding.dag,
                         &inputs,
                         tree,
                         |output, _| {
                             style::container_layout(
-                                style,
+                                base,
                                 name,
                                 output.value(),
                                 density,
                                 view.root_font_size,
                             )
                         },
-                    ) else {
-                        continue;
-                    };
-                    if layout != ContainerQueryLayout::default() {
-                        definitions
-                            .native_layout
-                            .entry(index)
-                            .or_default()
-                            .push(declaration.property);
-                        if style::plain_gates_pass(mount, &prop.guards, store, tree, index) {
-                            scope.definition.rules.push(ContainerQueryRule {
-                                breakpoint,
-                                target: node.node,
-                                layout,
-                            });
-                        }
-                    }
-                    // Restore the base for the next independent declaration.
-                    resting = None;
+                    )
+                    .unwrap_or_default()
                 } else {
-                    for (test, predicate) in declaration.tests.iter().zip(predicates) {
-                        let host = subscriber.hosts[test.axis].ok_or_else(missing_scope)?;
-                        if tree.kind(host).is_some() {
-                            definitions.scopes.entry(host).or_default().register(
-                                index,
-                                ContainerBreakpoint {
-                                    predicate,
-                                    and: None,
-                                },
-                            )?;
-                        }
-                    }
+                    ContainerQueryLayout::default()
+                };
+                size_declared |= name == "size";
+                if layout == ContainerQueryLayout::default() {
+                    normal_axes |= size_axes(name);
+                }
+                layout
+            })
+            .collect();
+        // Overlapping sizes use a single cascade when any declaration needs a node-local calc.
+        if normal_axes != 0 {
+            let normal_axes = if size_declared { 3 } else { normal_axes };
+            for (layout, declaration) in layouts.iter_mut().zip(&self.declarations) {
+                if size_axes(name(declaration)) & normal_axes != 0 {
+                    *layout = ContainerQueryLayout::default();
                 }
             }
         }
-        Ok(definitions)
+        layouts
     }
 }
 
-#[derive(Default)]
-struct Definitions {
-    scopes: BTreeMap<NodeId, Scope>,
-    native_layout: BTreeMap<usize, Vec<usize>>,
+fn size_axes(name: &str) -> u8 {
+    match name {
+        "w" => 1,
+        "h" => 2,
+        "size" => 3,
+        _ => 0,
+    }
 }
 
 impl MountedBundle {
@@ -252,7 +399,7 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
     ) -> Result<(), BundleError> {
-        let mut subscribers = BTreeMap::new();
+        let mut queries = Queries::default();
         for (index, node) in self.nodes.iter().enumerate() {
             let mut hosts = [None; 2];
             let mut declarations = Vec::new();
@@ -304,10 +451,20 @@ impl MountedBundle {
                     property,
                     tests,
                     conjunction_host,
+                    projection: None,
                 });
             }
             if !declarations.is_empty() {
-                subscribers.insert(
+                for host in hosts.into_iter().flatten() {
+                    let scope = queries.scopes.entry(host).or_default();
+                    if scope.subscribers.last().is_none_or(|sub| sub.node != index) {
+                        scope.subscribers.push(Subscription {
+                            node: index,
+                            bits: 0,
+                        });
+                    }
+                }
+                queries.subscribers.insert(
                     index,
                     Subscriber {
                         hosts,
@@ -316,14 +473,27 @@ impl MountedBundle {
                 );
             }
         }
-        self.queries.subscribers = subscribers;
-        self.queries.needs_refresh = true;
+        // Only records from this mount's live registry can keep or clear a core scope.
+        for (host, previous) in std::mem::take(&mut self.queries.scopes) {
+            if let Some(scope) = queries.scopes.get_mut(&host) {
+                scope.definition = previous.definition;
+                scope.settled = previous.settled;
+            } else if previous.definition.is_some() && tree.kind(host).is_some() {
+                tree.set_container_query_scope(host, None)
+                    .map_err(tree_error)?;
+            }
+        }
+        queries.needs_refresh = !queries.scopes.is_empty();
+        for scope in queries.scopes.values_mut() {
+            scope.needs_refresh = true;
+        }
+        self.queries = queries;
         self.refresh_query_scopes(tree, store, |_| {})
     }
 
     pub(super) fn clear_query_scopes(&mut self, tree: &mut UiTree) -> Result<(), BundleError> {
-        for &host in self.queries.scopes.keys() {
-            if tree.kind(host).is_some() {
+        for (&host, scope) in &self.queries.scopes {
+            if scope.definition.is_some() && tree.kind(host).is_some() {
                 tree.set_container_query_scope(host, None)
                     .map_err(tree_error)?;
             }
@@ -341,41 +511,48 @@ impl MountedBundle {
         if !self.queries.needs_refresh {
             return Ok(());
         }
-        let Definitions {
-            mut scopes,
-            native_layout,
-        } = self.queries.definitions(self, tree, store)?;
-        for (&host, scope) in &mut scopes {
-            let previous = self.queries.scopes.get(&host);
-            scope.settled = previous.and_then(|scope| scope.settled);
-            if let Some(previous) =
-                previous.filter(|previous| previous.definition == scope.definition)
-            {
-                scope.mask = previous.mask;
-            } else {
-                tree.set_container_query_scope(host, Some(scope.definition.clone()))
-                    .map_err(tree_error)?;
-                // Revisit any settled normal style whose core registration changed.
-                for &subscriber in &scope.subscribers {
-                    mark(subscriber);
+        let mut scopes = std::mem::take(&mut self.queries.scopes);
+        let result = (|| {
+            for (&host, scope) in scopes.iter_mut().filter(|(_, scope)| scope.needs_refresh) {
+                if tree.kind(host).is_none() {
+                    continue;
                 }
+                let Definition {
+                    scope: definition,
+                    subscriptions,
+                    projections,
+                } = self.queries.define_scope(self, tree, store, host, scope)?;
+                if scope.definition.as_ref() != Some(&definition) {
+                    tree.set_container_query_scope(host, Some(definition.clone()))
+                        .map_err(tree_error)?;
+                    scope.definition = Some(definition);
+                    scope.mask = None;
+                    for subscriber in &scope.subscribers {
+                        mark(subscriber.node);
+                    }
+                }
+                for (subscriber, bits) in scope.subscribers.iter_mut().zip(subscriptions) {
+                    subscriber.bits = bits;
+                }
+                for (index, ordinal, projection) in projections {
+                    if let Some(declaration) = self
+                        .queries
+                        .subscribers
+                        .get_mut(&index)
+                        .and_then(|subscriber| subscriber.declarations.get_mut(ordinal))
+                        && declaration.projection != projection
+                    {
+                        declaration.projection = projection;
+                        mark(index);
+                    }
+                }
+                scope.needs_refresh = false;
             }
-        }
-        for &host in self.queries.scopes.keys() {
-            if !scopes.contains_key(&host) && tree.kind(host).is_some() {
-                tree.set_container_query_scope(host, None)
-                    .map_err(tree_error)?;
-            }
-        }
-        for &index in self.queries.subscribers.keys() {
-            if self.queries.native_layout.get(&index) != native_layout.get(&index) {
-                mark(index);
-            }
-        }
+            Ok(())
+        })();
         self.queries.scopes = scopes;
-        self.queries.native_layout = native_layout;
-        self.queries.needs_refresh = false;
-        Ok(())
+        self.queries.needs_refresh = result.is_err();
+        result
     }
 
     fn lexical_container(
@@ -586,12 +763,12 @@ fn read_tests(
     })
 }
 
-fn query_units(mount: &MountedBundle) -> (ViewportMetrics, f32) {
-    mount
-        .environment
-        .map_or((ViewportMetrics::new([0.0; 2]), 1.0), |env| {
-            (env.viewport, env.scale)
-        })
+pub(super) fn query_units(
+    environment: Option<crate::SurfaceEnvironment>,
+) -> (ViewportMetrics, f32) {
+    environment.map_or((ViewportMetrics::new([0.0; 2]), 1.0), |env| {
+        (env.viewport, env.scale)
+    })
 }
 
 impl Test {

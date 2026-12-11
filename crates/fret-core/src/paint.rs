@@ -762,7 +762,7 @@ fn extract_impl<const PUBLIC: bool>(
         }
         if preview.is_none()
             && tree.layers().contains(id)
-            && tree.layers().is_unprojectable_non_modal(id)
+            && tree.layers().is_placement_hidden(id)
             && !tree.is_exiting_snapshot(id)
         {
             index = end;

@@ -560,9 +560,7 @@ impl UiTree {
     pub(crate) fn seat_scope_target(&self, surface: NodeId, seat: SeatId) -> Option<NodeId> {
         let presents_for_input = |&node: &NodeId| {
             self.anchor_presents_on(surface, node)
-                && !self
-                    .layers()
-                    .is_unprojectable_non_modal(self.routed_root(node))
+                && !self.layers().is_placement_hidden(self.routed_root(node))
         };
         self.focused_for_seat(seat)
             .filter(presents_for_input)
@@ -1180,7 +1178,7 @@ impl UiTree {
     }
 
     pub(super) fn layer_interaction_is_live(&self, root: NodeId) -> bool {
-        !self.layers().is_unprojectable_non_modal(root) && self.layer_presentation_is_live(root)
+        !self.layers().is_placement_hidden(root) && self.layer_presentation_is_live(root)
     }
 
     /// Returns the opening generation of a live presented layer.
@@ -1311,7 +1309,7 @@ impl UiTree {
 
     pub(crate) fn layer_scope_policy(&self, root: NodeId) -> Option<ScopePolicy> {
         let scope = self.scope_tree.presentation(root)?;
-        (scope.active && !self.layers().is_unprojectable_non_modal(root)).then_some(scope.policy)
+        (scope.active && !self.layers().is_placement_hidden(root)).then_some(scope.policy)
     }
 
     pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> {
@@ -1376,7 +1374,7 @@ impl UiTree {
         let scope = self.routed_layer_scope(surface, target?)?;
         let layer = self.layers().layer(scope.node)?;
         (layer.kind.is_popover()
-            && !self.layers().is_unprojectable_non_modal(scope.node)
+            && !self.layers().is_placement_hidden(scope.node)
             && !scope.policy.shortcut
             && !closing.contains(&scope.node)
             && blocking.is_none_or(|boundary| self.scope_contains(boundary, scope.node)))
@@ -1398,7 +1396,7 @@ impl UiTree {
             .paint_order_in(surface)
             .rfind(|layer| {
                 layer.kind.paint_rank() == 0
-                    && !self.layers().is_unprojectable_non_modal(layer.root)
+                    && !self.layers().is_placement_hidden(layer.root)
                     && self.layer_local_extent(layer.root) == self.layer_local_extent(root)
                     && self
                         .scope_tree

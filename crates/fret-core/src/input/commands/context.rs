@@ -505,7 +505,7 @@ impl CommandContext {
                 .map(|scope| scope.node)
                 == self.layer
             && self.layer.is_none_or(|layer| {
-                !tree.layers().is_unprojectable_non_modal(layer)
+                !tree.layers().is_placement_hidden(layer)
                     && self.layer_generation.is_none_or(|generation| {
                         tree.layer_open_generation(layer) == Some(generation)
                     })
@@ -520,7 +520,7 @@ impl CommandContext {
                 .chain(&self.source_openings)
                 .all(|opening| {
                     tree.layer_open_generation(opening.root) == Some(opening.generation)
-                        && !tree.layers().is_unprojectable_non_modal(opening.root)
+                        && !tree.layers().is_placement_hidden(opening.root)
                         && tree
                             .portal_domain_hit(opening.root)
                             .is_none_or(|hit| self.domain_hit() == Some(hit))

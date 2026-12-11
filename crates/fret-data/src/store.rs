@@ -898,7 +898,7 @@ impl LayoutSample {
                     }
                     // An unrelated surface can settle while this opening is still pending.
                     Some(PlacementStatus::Pending) => self.settled.placement,
-                    Some(PlacementStatus::Unprojectable) | None => None,
+                    Some(PlacementStatus::Hidden | PlacementStatus::Unprojectable) | None => None,
                 }
             } else {
                 None
@@ -2641,10 +2641,11 @@ impl DataStore {
             self.evaluate_node_binding(expr, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, NodeMetrics)) -> Result<UiValue, EvalError> =
             self.state.eval_binding(expr, &mut self.scratch, None, inputs);
-        pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> NodeMetrics = {
-            self.trees.get(&tree).and_then(|tree| {
-                let owner = tree.nodes.get(node)?.owner;
-                Some(tree.subs.layout.get(&owner)?.get(node)?.settled.metrics())
+        pub(crate) fn layout_sample(&self, tree: &UiTree, node: NodeId) -> NodeMetrics = {
+            self.trees.get(&tree.id()).and_then(|subscriptions| {
+                let owner = subscriptions.nodes.get(node)?.owner;
+                let sample = subscriptions.subs.layout.get(&owner)?.get(node)?;
+                Some(sample.settled.binding_metrics(tree, node))
             }).unwrap_or_default()
         };
         pub(crate) fn last_good_binding(&self, (tree, node, name): (TreeId, NodeId, &str), expr: &BindingExpr) -> Option<&UiValue> = {
@@ -3102,7 +3103,7 @@ impl DataStore {
             }
         };
         let hosts = FxHashSet::default();
-        let inputs = (limit, self.layout_sample(tree.id(), node));
+        let inputs = (limit, self.layout_sample(tree, node));
         let before =
             self.evaluate_staged(readback, &StagedWrites::default(), &hosts, inputs, scope);
         let after = self.evaluate_staged(readback, staged, &hosts, inputs, scope);
@@ -4805,7 +4806,7 @@ impl DataStore {
                         || !binding_can_run(tree, binding, &self.mounts)
                             && !(binding.pending == Some(PlacementCleared)
                                 && !binding_exiting(tree, binding.node)
-                                && matches!(tree.placement_status(binding.node), None | Some(PlacementStatus::Unprojectable)))
+                                && matches!(tree.placement_status(binding.node), None | Some(PlacementStatus::Hidden | PlacementStatus::Unprojectable)))
                     {
                         return true;
                     }
@@ -6652,7 +6653,7 @@ mod tests {
         let pending = store.has_pending_layout_feedback(&tree, second);
         assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
         assert_eq!(
-            store.layout_sample(tree.id(), popup).available,
+            store.layout_sample(&tree, popup).available,
             Some(before.available_size)
         );
         assert_eq!(tree.style(popup).unwrap().opacity, 0.5);
@@ -6667,7 +6668,7 @@ mod tests {
         assert!(store.has_pending_layout_feedback(&tree, second));
         assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
         assert_eq!(
-            store.layout_sample(tree.id(), popup).available,
+            store.layout_sample(&tree, popup).available,
             Some(after.available_size)
         );
         assert_eq!(tree.style(popup).unwrap().opacity, 0.25);
@@ -6703,7 +6704,122 @@ mod tests {
         assert!(!store.has_pending_layout_feedback(&tree, first));
         assert!(store.has_pending_layout_feedback(&tree, second));
         assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
-        assert_eq!(store.layout_sample(tree.id(), popup).available, None);
+        assert_eq!(store.layout_sample(&tree, popup).available, None);
+    }
+
+    #[test]
+    fn reopened_pending_layer_rejects_previous_placement_metrics() {
+        use crate::{
+            expr::{SelfMetric, tests::metric},
+            patch::test_support::{prop, px, state},
+        };
+        use fret_core::{
+            behaviors::{Layer, LayerKind, PlacementTarget},
+            layout::{LayoutPass, RootSizing, ViewportMetrics},
+        };
+        use fret_render::{Color, Rect};
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let fixture = BlueprintFixture::default();
+        let opacity = fixture.expression(
+            Some("opacity"),
+            Expr::select(
+                metric(SelfMetric::AvailableHeight).is_present(),
+                fixture.path("requested_opacity"),
+                Expr::literal(0.25.into()),
+            ),
+        );
+        let blueprint = fixture.finish([
+            state("requested_opacity", "float", 0.5),
+            template(
+                "Main",
+                [node(
+                    "box",
+                    [
+                        prop("key", "popup"),
+                        prop("width", px(17.0)),
+                        prop("height", px(12.0)),
+                        opacity,
+                    ],
+                    [],
+                )],
+            ),
+        ]);
+        let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+        let surface = mount.root();
+        let popup = tree.find_by_key(surface, "popup").unwrap();
+        let path = mount
+            .module_local_path(&store, popup, "requested_opacity")
+            .unwrap();
+        let owner = store.mount_roots[&(tree.id(), surface)];
+        let mut staged = StagedWrites::default();
+        store
+            .stage_value(&mut staged, path, 0.875.into(), None)
+            .unwrap();
+        let readback_changes = |store: &mut DataStore, tree: &UiTree| {
+            store.changes_request_readback(
+                &staged,
+                popup,
+                "opacity",
+                (owner, tree, SeatId::PRIMARY, surface),
+            )
+        };
+        let layer = |y| {
+            Layer::new(popup, LayerKind::Persistent).with(|layer| {
+                layer.placement_target =
+                    Some(PlacementTarget::Rect(Rect::new(20.0, y, 30.0, 10.0)));
+            })
+        };
+        let layout = |tree: &mut UiTree| {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([240.0, 180.0]))
+                    .for_root(surface, RootSizing::Surface),
+            );
+        };
+
+        tree.open_layer(surface, layer(20.0)).unwrap();
+        let opening = tree.opening_id(popup).unwrap();
+        layout(&mut tree);
+        store.flush(&mut tree);
+        let before = tree.layer_placement(popup).unwrap().available_size;
+        assert_eq!(before[1], 150.0);
+        assert_eq!(store.layout_sample(&tree, popup).available, Some(before));
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.5);
+        assert!(readback_changes(&mut store, &tree));
+
+        assert!(tree.close_presentation(opening));
+        tree.open_layer(surface, layer(40.0)).unwrap();
+        let reopened = tree.opening_id(popup).unwrap();
+        assert_ne!(opening, reopened);
+        assert_eq!(tree.layer_surface(popup), Some(surface));
+        assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+        assert_eq!(store.layout_sample(&tree, popup).available, None);
+        assert!(!readback_changes(&mut store, &tree));
+
+        assert!(store.set(path, 0.75.into()));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.25);
+
+        // Updating another property refreshes the entire mounted style.
+        assert!(mount.set_transition_value(
+            &mut tree,
+            &mut store,
+            popup,
+            "background",
+            Some(UiValue::Color(Color::BLACK)),
+        ));
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.25);
+        assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+
+        layout(&mut tree);
+        assert_eq!(tree.opening_id(popup), Some(reopened));
+        let after = tree.layer_placement(popup).unwrap().available_size;
+        assert_eq!(after[1], 130.0);
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+        assert_eq!(store.layout_sample(&tree, popup).available, Some(after));
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.75);
+        assert!(readback_changes(&mut store, &tree));
     }
 
     #[test]
