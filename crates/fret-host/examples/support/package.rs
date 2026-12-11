@@ -37,15 +37,6 @@ pub(super) fn compile(
     modules: &[(&str, &str)],
     registries: &[(&str, &str)],
 ) -> Result<UiBlueprint, Box<dyn std::error::Error>> {
-    compile_with_sources(entry, modules, registries, |_| Ok(()))
-}
-
-pub(super) fn compile_with_sources(
-    entry: &str,
-    modules: &[(&str, &str)],
-    registries: &[(&str, &str)],
-    project: impl FnOnce(&mut [(String, Vec<u8>)]) -> Result<(), Box<dyn std::error::Error>>,
-) -> Result<UiBlueprint, Box<dyn std::error::Error>> {
     let mut manifest = format!(
         "[package]\nname = \"host_example\"\nversion = \"1.0.0\"\nrole = \"app\"\nentry = \"src/{entry}\"\n\n[dependencies]\n"
     );
@@ -77,13 +68,10 @@ pub(super) fn compile_with_sources(
                 .iter()
                 .any(|(_, dependency)| *dependency == "stories" || *dependency == directory)
         {
-            read_package(
-                &root.join(directory),
-                &format!("registries/{directory}"),
-                &mut files,
-            )?;
+            let package = root.join(directory);
+            read_package(&package, &format!("registries/{directory}"), &mut files)
+                .map_err(|error| format!("read package at {}: {error}", package.display()))?;
         }
     }
-    project(&mut files)?;
     Ok(UiBlueprint::from_package_files("host-example", files)?)
 }

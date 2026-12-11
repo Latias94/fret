@@ -107,6 +107,41 @@ fn native_watch_reloads_atomic_saves_with_more_than_300_cached_files() {
     assert_eq!(ready(&mut assets, "asset-0.fret", b"old"), untouched);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn directory_watch_publishes_consecutive_atomic_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("watched");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("hud.fret");
+    fs::write(&source, b"before").unwrap();
+
+    let (send, wake) = mpsc::channel();
+    let mut assets = FsAssetProvider::with_watcher::<notify::NullWatcher>(&root, move || {
+        let _ = send.send(());
+    })
+    .unwrap();
+    assets.watch_atomic_saves().unwrap();
+    let revision = ready(&mut assets, "hud.fret", b"before");
+    assert!(assets.poll_changes().changed.is_empty());
+
+    for (bytes, change) in [(b"first".as_slice(), 1), (b"second".as_slice(), 2)] {
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        staged.write_all(bytes).unwrap();
+        staged.persist(&source).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        let changes = assets.poll_changes();
+        assert!(changes.errors.is_empty());
+        assert_eq!(changes.changed, [AssetUri::new("hud.fret").unwrap()]);
+        assert_eq!(ready(&mut assets, "hud.fret", bytes), revision + change);
+    }
+    drop(assets);
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(5)),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
 fn wait_for_change(assets: &mut FsAssetProvider, wake: &Receiver<()>, uri: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

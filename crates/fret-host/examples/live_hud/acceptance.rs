@@ -64,12 +64,41 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
     assert_eq!(panel_insets(&hud), Some([18.0; 4]));
     assert!(has_cooldown_paint(&hud));
     let source = fs::read_to_string(root.join(BLUEPRINT))?;
+    let title = hud.node("title").ok_or("missing HUD title")?;
+    let changed_font = enlarge_title(&source)?;
+    assets.insert(
+        BLUEPRINT,
+        AssetBytes::Shared(changed_font.into_bytes().into()),
+    )?;
+    hud.patch(
+        sources
+            .load(&mut HudAssets(&mut assets), Some(&atlas))?
+            .ok_or("HUD imports pending")?,
+    )?;
+    hud.extract(SURFACE, now)?;
+    check_font_reload(&hud, focus, title)?;
+
     let (before, background) = source
         .split_once("            bg_image: {")
         .ok_or("missing HUD background")?;
-    let (_, after) = background
+    let (background, after) = background
         .split_once("\n            },")
         .ok_or("missing end of HUD background")?;
+    let painted = format!(
+        "{before}            bg_image: {{ fit: .cover, sampling: .nearest, tint: #ff0000,{background}\n            }},{after}"
+    );
+    assets.insert(BLUEPRINT, AssetBytes::Shared(painted.into_bytes().into()))?;
+    hud.patch(
+        sources
+            .load(&mut HudAssets(&mut assets), Some(&atlas))?
+            .ok_or("HUD imports pending")?,
+    )?;
+    hud.extract(SURFACE, now)?;
+    let paint = panel_image(&hud).ok_or("missing authored HUD background")?;
+    assert_eq!(paint.modes_packed.to_le_bytes(), [2, 0, 1, 0]);
+    assert_eq!(paint.tint_rgba, [1.0, 0.0, 0.0, 1.0]);
+    let fill = hud.tree.style(panel).unwrap().background;
+
     assets.insert(
         BLUEPRINT,
         AssetBytes::Shared(format!("{before}{after}").into_bytes().into()),
@@ -82,6 +111,7 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
     hud.extract(SURFACE, now)?;
     assert_eq!(hud.node("panel"), Some(panel));
     assert_eq!(hud.tree.kind(panel), Some(&fret_core::NodeKind::Box));
+    assert_eq!(hud.tree.style(panel).unwrap().background, fill);
     assert_eq!(panel_insets(&hud), None);
     assert!(has_cooldown_paint(&hud));
 
@@ -111,6 +141,28 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn enlarge_title(source: &str) -> Result<String> {
+    let edited = source.replacen("font_size: 34px", "font_size: 35px", 1);
+    if edited == source {
+        return Err("headless acceptance needs the original HUD title font size".into());
+    }
+    Ok(edited)
+}
+
+fn check_font_reload(hud: &Hud, shield: NodeId, title: NodeId) -> Result<()> {
+    let bounds = hud.tree.bounds(title).ok_or("missing HUD title bounds")?;
+    let has_larger_glyphs = hud
+        .list
+        .glyphs()
+        .iter()
+        .any(|glyph| bounds.contains(glyph.x, glyph.y) && glyph.key.size_px_q4 == 35 * 16);
+    if !hud.preserved_event_route(shield) || hud.node("title") != Some(title) || !has_larger_glyphs
+    {
+        return Err("HUD presentation reload must keep the shield route and render the retained title at 35 px".into());
+    }
+    Ok(())
+}
+
 fn has_cooldown_paint(hud: &Hud) -> bool {
     hud.list
         .commands()
@@ -119,6 +171,10 @@ fn has_cooldown_paint(hud: &Hud) -> bool {
 }
 
 fn panel_insets(hud: &Hud) -> Option<[f32; 4]> {
+    Some(panel_image(hud)?.slice_insets)
+}
+
+fn panel_image(hud: &Hud) -> Option<&fret_render::GpuBgImagePayload> {
     hud.list.commands().iter().find_map(|cmd| {
         let DrawCmd::Sprite {
             paint: Some(paint), ..
@@ -127,12 +183,7 @@ fn panel_insets(hud: &Hud) -> Option<[f32; 4]> {
             return None;
         };
         let image = hud.list.texture_bg_image(*paint)?;
-        Some(
-            hud.list
-                .paint_payloads()?
-                .bg_image(image.index)?
-                .slice_insets,
-        )
+        hud.list.paint_payloads()?.bg_image(image.index)
     })
 }
 
@@ -255,40 +306,51 @@ pub(super) fn run(repository: &Path) -> Result<()> {
     }
 
     let mut max = [Duration::ZERO; 2];
-    let mut apply =
-        |live: &mut Live, file: &Path, bytes: &[u8], glow: Option<[f32; 3]>| -> Result<()> {
-            let (start, applied) = edit(live, &wake, file, bytes)?;
-            let reload = applied?;
-            let committed = start.elapsed();
-            output.draw(live, now)?;
-            let submitted = start.elapsed();
-            let expected = glow.map(|_| ShaderChange::Parameters);
-            if reload.shader != expected {
-                return Err(format!(
-                    "expected shader reload {expected:?}, got {:?}",
-                    reload.shader
-                )
-                .into());
-            }
-            if let Some(glow) = glow {
-                verify_glow(&live.hud, &output.pixels(&live.gpu)?, glow)?;
-            }
-            max[0] = max[0].max(committed);
-            max[1] = max[1].max(submitted);
-            println!(
-                "{}{} save to commit {:.2} ms, save to GPU submit {:.2} ms, processing {:.2} ms",
-                file.file_name().unwrap_or_default().to_string_lossy(),
-                if glow.is_some() {
-                    " (shader parameters)"
-                } else {
-                    ""
-                },
-                committed.as_secs_f64() * 1000.0,
-                submitted.as_secs_f64() * 1000.0,
-                reload.elapsed.as_secs_f64() * 1000.0,
-            );
-            Ok(())
-        };
+    let mut apply = |live: &mut Live,
+                     file: &Path,
+                     bytes: &[u8],
+                     glow: Option<[f32; 3]>|
+     -> Result<()> {
+        let (start, applied) = edit(live, &wake, file, bytes)?;
+        let reload = applied?;
+        let committed = start.elapsed();
+        output.draw(live, now)?;
+        let submitted = start.elapsed();
+        let expected = glow.map(|_| ShaderChange::Parameters);
+        if reload.shader != expected {
+            return Err(format!(
+                "expected shader reload {expected:?}, got {:?}",
+                reload.shader
+            )
+            .into());
+        }
+        if let Some(glow) = glow {
+            verify_glow(&live.hud, &output.pixels(&live.gpu)?, glow)?;
+        }
+        max[0] = max[0].max(committed);
+        max[1] = max[1].max(submitted);
+        println!(
+            "{}{} save to commit {:.2} ms, save to GPU submit {:.2} ms, processing {:.2} ms (source {:.2} ms, mount {:.2} ms)",
+            file.file_name().unwrap_or_default().to_string_lossy(),
+            if glow.is_some() {
+                " (shader parameters)"
+            } else {
+                ""
+            },
+            committed.as_secs_f64() * 1000.0,
+            submitted.as_secs_f64() * 1000.0,
+            reload.elapsed.as_secs_f64() * 1000.0,
+            reload.source_time.as_secs_f64() * 1000.0,
+            reload.mount_time.as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    };
+    let title = live.hud.node("title").ok_or("missing HUD title")?;
+    let changed_font = enlarge_title(&blueprint)?;
+    apply(&mut live, &blueprint_file, changed_font.as_bytes(), None)?;
+    check_font_reload(&live.hud, focus, title)?;
+    println!("HUD font reload retained the shield event route and the title node.");
+
     apply(
         &mut live,
         &blueprint_file,
@@ -296,7 +358,6 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         None,
     )?;
     let updated = output.pixels(&live.gpu)?;
-    let title = live.hud.node("title").ok_or("no title after reload")?;
     if updated == before
         || !live
             .hud

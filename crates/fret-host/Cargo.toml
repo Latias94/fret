@@ -24,7 +24,7 @@ backend-wgpu = ["fret-driver/backend-wgpu", "dep:fret-wgpu", "dep:wgpu", "dep:po
 bundled-fonts = ["fret-core/bundled-fonts", "dep:ttf-noto-sans"]
 complex-scripts = ["fret-core/complex-scripts"]
 devtools = ["dep:fret-devtools"]
-hot-reload = ["dep:notify"]
+hot-reload = ["dep:kqueue", "dep:notify"]
 system-fonts = ["fret-core/system-fonts", "dep:fontique", "dep:fonttide"]
 vello = ["backend-wgpu", "fret-wgpu/vello", "fret-driver/vello"]
 
@@ -77,7 +77,7 @@ fonttide = { version = "0.2.0", default-features = false, features = ["platform-
 fret-devtools = { workspace = true, optional = true }
 fret-dockspace = { version = "0.2.0", path = "../../kits/fret-dockspace" }
 fret-wgpu = { workspace = true, optional = true }
-notify = { version = "9", default-features = false, features = ["macos_kqueue"], optional = true }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 pollster = { workspace = true, optional = true }
 raw-window-handle = "0.6"
 softbuffer = { version = "0.4", default-features = false, optional = true, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
@@ -99,6 +99,7 @@ web-sys = { version = "0.3", optional = true, features = [
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+kqueue = { version = "1.2.1", optional = true }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSEvent", "NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSValue"] }
@@ -131,6 +132,7 @@ fret-datetime = { path = "../../kits/fret-datetime" }
 fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
 fret-inspector = { workspace = true }
+fret-loader = { workspace = true }
 fret-syntax = { workspace = true }
 fret-table = { path = "../../kits/fret-table" }
 fret-tooling = { path = "../../kits/fret-tooling" }

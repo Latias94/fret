@@ -986,15 +986,12 @@ impl HostApp for Editor {
                     runtime.controls,
                     mount,
                 ));
-                trace_repaint(runtime.frame.tree, mount.root(), "assets");
                 inspector.capture_color_text_commits(runtime.frame.tree, runtime.frame.store);
                 runtime.flush_with_controller_mount(
                     [&mut *mount, inspector.skin_mount()],
                     hierarchy.controller_mount(),
                 )?;
-                trace_repaint(runtime.frame.tree, mount.root(), "publish");
                 report(hierarchy.project(runtime.frame.tree, &document.targets.objects));
-                trace_repaint(runtime.frame.tree, mount.root(), "outliner");
                 inspector.retire_closed_color(runtime.frame.tree, runtime.frame.store);
                 report(diagnostics.sync(
                     runtime.frame.tree,
@@ -1408,14 +1405,6 @@ impl PaintOverlay for Editor {
     }
 }
 
-fn trace_repaint(tree: &UiTree, root: NodeId, stage: &str) {
-    if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
-        let dirty = tree.dirty_nodes();
-        let samples: Vec<_> = dirty.iter().rev().take(8).map(|&node| (node, tree.key(node))).collect();
-        eprintln!("{stage}: {} nodes, visuals={}, {samples:?}", dirty.len(), tree.has_dirty_surface_visuals(root));
-    }
-}
-
 fn report<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Option<T> {
     result.map_err(|error| eprintln!("editor: {error}")).ok()
 }
@@ -1470,26 +1459,7 @@ const EDITOR_REGISTRIES: &[(&str, &str)] = &[
     ("icons", "fret-ui-icons"),
 ];
 fn compile_editor(source: &str) -> Result<UiBlueprint> {
-    compile_workbench_package("editor.fret", &[("editor.fret", source)], STUDIO_REGISTRY)
-}
-
-fn compile_workbench_package(
-    entry: &str,
-    modules: &[(&str, &str)],
-    registries: &[(&str, &str)],
-) -> Result<UiBlueprint> {
-    package::compile_with_sources(entry, modules, registries, |files| {
-        for (path, bytes) in files {
-            if path == "registries/fret-ui-studio/src/themes/dark.fret" {
-                // Keep workbench captions on the font's natural line grid so the
-                // retained layout and the rounded text geometry have the same extent.
-                *bytes = std::str::from_utf8(bytes)?
-                    .replace("line_height: RatioScale = 1.4x", "line_height: RatioScale = 1.0x")
-                    .into_bytes();
-            }
-        }
-        Ok(())
-    })
+    package::compile("editor.fret", &[("editor.fret", source)], STUDIO_REGISTRY)
 }
 
 struct EditorSources {
@@ -1507,13 +1477,13 @@ fn load_editor_sources() -> Result<EditorSources> {
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
     Ok(EditorSources {
         workbench: compile_editor(&source)?,
-        outliner: compile_workbench_package(
+        outliner: package::compile(
             "outliner.fret",
             &[("outliner.fret", include_str!("outliner.fret"))],
             EDITOR_REGISTRIES,
         )?
         .compile(CONTROL_TAGS)?,
-        inspector: compile_workbench_package(
+        inspector: package::compile(
             "workbench_inspector.fret",
             &[
                 (
@@ -1524,7 +1494,7 @@ fn load_editor_sources() -> Result<EditorSources> {
             ],
             EDITOR_REGISTRIES,
         )?,
-        preview: compile_workbench_package(
+        preview: package::compile(
             "preview_inspector.fret",
             &[(
                 "preview_inspector.fret",

@@ -293,7 +293,6 @@ impl Gpu {
             SCENE => {
                 app.workspace.sync_preview_history(ui)?;
                 app.prepare_scene(ui, input, text)?;
-                super::trace_repaint(&ui.tree, ui.root, "prepare scene");
                 app.workspace.draw_scene(
                     ui,
                     &self.device,
@@ -301,7 +300,6 @@ impl Gpu {
                     &mut self.renderer,
                     encoder,
                 );
-                super::trace_repaint(&ui.tree, ui.root, "scene material");
             }
             CONSOLE => app.prepare_console(ui)?,
             PREVIEW => app.prepare_preview(ui)?,
@@ -501,46 +499,11 @@ fn check_scene_update(
     phase: &str,
     replace_view: bool,
 ) -> Result<FrameStats> {
-    if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct InvalidationTrace(AtomicUsize);
-        impl fret_core::observe::UiObserver for InvalidationTrace {
-            fn on_frame(&self, _: fret_core::observe::CoreFrameStats) {}
-            fn on_invalidation(
-                &self,
-                node: NodeId,
-                flags: fret_core::DirtyFlags,
-                cause: fret_core::observe::InvalidationCause,
-            ) {
-                if format!("{node:?}").starts_with("NodeId(76v1)")
-                    && self.0.fetch_add(1, Ordering::Relaxed) < 2
-                {
-                    eprintln!("{node:?} {flags:?} {cause:?}\n{}", std::backtrace::Backtrace::force_capture());
-                }
-            }
-        }
-        for node in ui.tree.node_ids().filter(|node| {
-            matches!(format!("{node:?}").as_str(), "NodeId(76v1)" | "NodeId(129v1)")
-        }) {
-            eprintln!("{node:?} {:?} {:?}", ui.tree.kind(node), ui.tree.style(node));
-        }
-        ui.tree.set_observer(Some(std::sync::Arc::new(InvalidationTrace(AtomicUsize::new(0)))));
-    }
     let mut warm = false;
     for _ in 0..16 {
         let before = ui.draw_list().cache_key();
         let (stats, submission) = gpu.frame(editor, SCENE, ui, size)?;
         gpu.wait(submission)?;
-        if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
-            eprintln!(
-                "{phase}: {:?} -> {:?}, motion={}, uploads={} / {}",
-                before,
-                ui.draw_list().cache_key(),
-                ui.tree.has_active_animations(),
-                stats.instance_upload_bytes,
-                stats.atlas_upload_bytes,
-            );
-        }
         if ui.draw_list().cache_key() == before
             && stats.external_textures == SCENE_TEXTURES
             && stats.glyph_instances != 0
@@ -2805,10 +2768,16 @@ mod tests {
         assert_eq!(scene.tree.root_direction(), Direction::Rtl);
         assert!(scene.tree.node_ids().any(|node| {
             scene.tree.eligibility(node).is_painted()
-                && scene.tree.text_content(node).is_some_and(|text| text.as_str() == status)
+                && scene
+                    .tree
+                    .text_content(node)
+                    .is_some_and(|text| text.as_str() == status)
         }));
         assert!(scene.tree.node_ids().any(|node| {
-            scene.tree.text_content(node).is_some_and(|text| text.as_str() == rename)
+            scene
+                .tree
+                .text_content(node)
+                .is_some_and(|text| text.as_str() == rename)
                 && std::iter::successors(Some(node), |&node| scene.tree.parent(node))
                     .any(|node| node == row)
         }));
@@ -2820,19 +2789,28 @@ mod tests {
             assert!(root.contains(rect.x, rect.y));
             assert!(root.contains(rect.x + rect.width, rect.y + rect.height));
         }
-        check_layout_anomalies(&scene, &mut editor.text);
+        check_layout_anomalies(&scene, &editor.app.workspace.mount, &mut editor.text);
         Ok(())
     }
 
-    fn check_layout_anomalies(scene: &HostedSurface, text: &mut TextLayoutCache) {
+    fn check_layout_anomalies(
+        scene: &HostedSurface,
+        mount: &fret_data::patch::MountedBlueprint,
+        text: &mut TextLayoutCache,
+    ) {
         use fret_tooling::oracle::{
-            LayoutInput, LayoutIssueKind, LayoutPolicy, OracleVerdict, inspect_layout,
+            LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutSource, OracleVerdict, inspect_layout,
         };
 
         let anomalies: Vec<_> = inspect_layout(LayoutInput {
             tree: &scene.tree,
             root: scene.root,
-            source: None,
+            source: Some(LayoutSource {
+                store: &scene.store,
+                mount,
+                blueprint: None,
+                uri: "editor.fret",
+            }),
             text,
             root_font_size: frame_input(scene.root, SIZE).viewport.root_font_size,
             scale_factor: 1.0,
@@ -2852,13 +2830,27 @@ mod tests {
                 )
         })
         .collect();
-        assert!(anomalies.is_empty(), "{:#?}", anomalies.into_iter().map(|issue| {
-            let node = issue.node;
-            let ancestry: Vec<_> = std::iter::successors(Some(node), |&node| scene.tree.parent(node))
-                .take(5).filter_map(|node| scene.tree.key(node)).collect();
-            let style = scene.tree.style(node).unwrap();
-            (node, ancestry, scene.tree.kind(node), scene.tree.text_content(node).map(|text| text.as_str().to_owned()), (style.width, style.height, style.display), issue.kind, issue.finding.measurements)
-        }).collect::<Vec<_>>());
+        assert!(
+            anomalies.is_empty(),
+            "{:#?}",
+            anomalies
+                .iter()
+                .map(|issue| {
+                    let ancestry: Vec<_> =
+                        std::iter::successors(Some(issue.node), |&node| scene.tree.parent(node))
+                            .filter_map(|node| scene.tree.key(node))
+                            .take(4)
+                            .collect();
+                    (
+                        issue.node,
+                        mount.source_span(issue.node),
+                        ancestry,
+                        &issue.kind,
+                        &issue.finding.measurements,
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

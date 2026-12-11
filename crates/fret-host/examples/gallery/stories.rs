@@ -34,6 +34,9 @@ impl StoryFixture {
     }
 
     pub(super) fn seed(self, store: &mut DataStore) {
+        if self == Self::AppWorkspace {
+            seed_quality_options(store);
+        }
         if self == Self::AppCraft {
             seed_disclosure(
                 store,
@@ -124,6 +127,26 @@ impl StoryFixture {
     }
 }
 
+pub(super) fn seed_quality_options(store: &mut DataStore) {
+    set_list(
+        store,
+        "gallery.quality_options",
+        [
+            (1u64, "Draft", false),
+            (2, "Balanced", false),
+            (3, "High", false),
+            (4, "Ultra", true),
+        ]
+        .map(|(id, label, disabled)| {
+            record([
+                ("id", id.into()),
+                ("label", text(label)),
+                ("disabled", disabled.into()),
+            ])
+        }),
+    );
+}
+
 pub(super) fn seed_disclosure(
     store: &mut DataStore,
     tabs: [(&str, &str); 2],
@@ -204,7 +227,9 @@ impl StoryCatalog {
     pub(super) fn discover() -> Result<Self> {
         let root = package::registries_dir().join("stories/src");
         let mut catalog = Self(BTreeMap::new());
-        catalog.visit(&root, &root)?;
+        catalog
+            .visit(&root, &root)
+            .map_err(|error| format!("discover stories at {}: {error}", root.display()))?;
         Ok(catalog)
     }
 

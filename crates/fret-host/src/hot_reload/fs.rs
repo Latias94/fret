@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use fret_data::asset::{
@@ -15,6 +15,10 @@ use fret_data::asset::{
 };
 use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use thiserror::Error;
+
+#[cfg(target_os = "macos")]
+#[path = "atomic_save.rs"]
+mod atomic_save;
 
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINK_HOPS: usize = 40;
@@ -93,14 +97,15 @@ impl Retry {
 
 #[derive(Debug)]
 struct RetryTimer {
-    schedule: Sender<Option<Instant>>,
+    schedule: Option<Sender<Option<Instant>>>,
     armed: Option<Instant>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl RetryTimer {
     fn new(wake: Arc<Wake>) -> io::Result<Self> {
         let (schedule, updates) = mpsc::channel::<Option<Instant>>();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("fret-asset-retry".into())
             .spawn(move || {
                 let mut deadline: Option<Instant> = None;
@@ -124,15 +129,27 @@ impl RetryTimer {
                 }
             })?;
         Ok(Self {
-            schedule,
+            schedule: Some(schedule),
             armed: None,
+            thread: Some(thread),
         })
     }
 
     fn arm(&mut self, deadline: Option<Instant>) {
         if self.armed != deadline {
             self.armed = deadline;
-            let _ = self.schedule.send(deadline);
+            if let Some(schedule) = &self.schedule {
+                let _ = schedule.send(deadline);
+            }
+        }
+    }
+}
+
+impl Drop for RetryTimer {
+    fn drop(&mut self) {
+        drop(self.schedule.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -529,6 +546,8 @@ pub struct FsAssetProvider {
     package_roots: PackageRoots,
     packages: HashMap<String, PathBuf>,
     unmapped_packages: UnmappedPackagePolicy,
+    #[cfg(target_os = "macos")]
+    atomic_save: Option<atomic_save::AtomicSaveWatch>,
     events: Receiver<notify::Result<Event>>,
     wake: Arc<Wake>,
     timer: RetryTimer,
@@ -550,12 +569,38 @@ impl FsAssetProvider {
 
     /// Invokes `wake` when a poll is needed. The callback may run on a background thread.
     /// Call [`Self::poll_changes`] to consume the wake and rearm notifications.
-    /// On macOS, failure to start native file watches uses a polling watcher.
+    /// On macOS, failure to start the native event stream uses a polling watcher.
     pub fn with_wakeup(
         root: impl AsRef<Path>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
         Self::with_wakeup_and_package_policy(root, UnmappedPackagePolicy::Reject, wake)
+    }
+
+    /// Watches a workspace with an early wake for atomic saves in its root directory.
+    /// On macOS a directory notification can arrive before the recursive event stream.
+    pub fn with_atomic_save_wakeup(
+        root: impl AsRef<Path>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, FsAssetError> {
+        let assets = Self::with_wakeup(root, wake)?;
+        #[cfg(target_os = "macos")]
+        let assets = {
+            let mut assets = assets;
+            assets.watch_atomic_saves()?;
+            assets
+        };
+        Ok(assets)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_atomic_saves(&mut self) -> Result<(), FsAssetError> {
+        let wake = Arc::clone(&self.wake);
+        self.atomic_save = Some(
+            atomic_save::AtomicSaveWatch::new(&self.root, move || wake.request())
+                .map_err(notify::Error::io)?,
+        );
+        Ok(())
     }
 
     /// Opens a watched workspace with an explicit policy for unmapped packages.
@@ -575,10 +620,7 @@ impl FsAssetProvider {
                 Config::default(),
             ) {
                 Err(FsAssetError::Watch(error))
-                    if matches!(
-                        error.kind,
-                        notify::ErrorKind::WatchStartFailed | notify::ErrorKind::MaxFilesWatch
-                    ) =>
+                    if matches!(error.kind, notify::ErrorKind::WatchStartFailed) =>
                 {
                     let config = Config::default()
                         .with_poll_interval(Duration::from_millis(500))
@@ -643,6 +685,8 @@ impl FsAssetProvider {
             package_roots: PackageRoots::new(),
             packages: HashMap::new(),
             unmapped_packages,
+            #[cfg(target_os = "macos")]
+            atomic_save: None,
             events,
             wake,
             timer,
@@ -758,6 +802,12 @@ impl FsAssetProvider {
         let mut errors = std::mem::take(&mut self.watch_errors);
         let mut paths = HashSet::new();
         let mut rescan = false;
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = &self.atomic_save
+            && watch.take_changed()
+        {
+            paths.insert(self.root.clone());
+        }
         for event in self.events.try_iter() {
             match event {
                 Ok(event) => {

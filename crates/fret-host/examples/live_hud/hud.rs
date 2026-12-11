@@ -16,10 +16,11 @@ use fret_core::{
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
 use fret_data::atlas::{AtlasPage, AtlasRect, ResourceMap};
 use fret_data::blueprint::SourceSpan;
-use fret_data::patch::{MountOptions, MountedBlueprint};
+use fret_data::patch::{MountOptions, MountedBlueprint, ReloadDecision};
 use fret_data::{DataStore, UiValue};
 use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
 use fret_host::session::NativeKey;
+use fret_loader::blake3_64;
 use fret_render::{
     BgImageRomTemplate, Color, DrawList, MaterialId, NineSliceInsets, PaintInkRef, PaintTemplateId,
     Rect, UiSurface, UvRect,
@@ -68,6 +69,7 @@ pub(super) struct Hud {
     pub list: DrawList,
     mounted: MountedBlueprint,
     panel: Option<NodeId>,
+    panel_texture: NonZeroU32,
     cooldown: Option<NodeId>,
     material: MaterialId,
     glow: Option<[f32; 3]>,
@@ -110,6 +112,7 @@ impl Hud {
             list: DrawList::with_capacity(64, 256),
             mounted,
             panel: None,
+            panel_texture: sprite.texture,
             cooldown: None,
             material,
             glow: None,
@@ -140,6 +143,16 @@ impl Hud {
         Ok(())
     }
 
+    pub(super) fn preserved_event_route(&self, node: NodeId) -> bool {
+        self.mounted.reload_impact().is_some_and(|impact| {
+            impact.survivors.iter().any(|survivor| {
+                survivor.previous == node
+                    && survivor.current == Some(node)
+                    && survivor.resources.event_route == ReloadDecision::Preserve
+            })
+        })
+    }
+
     fn resolve_paint_nodes(&mut self, material: Option<SourceSpan>) {
         self.panel = self.node("panel");
         self.cooldown = material.and_then(|site| {
@@ -154,12 +167,15 @@ impl Hud {
 
     pub fn set_sprite(&mut self, sprite: PanelSprite) {
         write_sprite(&mut self.store, sprite);
+        self.panel_texture = sprite.texture;
     }
 
     fn update_panel_background(&mut self) {
         let Some(panel) = self.panel else {
             return;
         };
+        // The bundle evaluates the authored image record. The host resolves its
+        // atlas-backed image to the texture registered by the renderer.
         let image = self.mounted.active_prop(&self.store, panel, "bg_image");
         let paint = image
             .as_ref()
@@ -174,15 +190,10 @@ impl Hud {
                 }
             });
             let mode = |name, names: &[&str]| {
-                let Some(value) = image.get(name) else {
-                    return 0;
-                };
-                if let Some(text) = value.as_str() {
-                    return names.iter().position(|name| *name == text).unwrap_or(0) as u8;
-                }
-                value
-                    .as_u64()
-                    .filter(|&index| index < names.len() as u64)
+                let variant = image.get(name).and_then(UiValue::as_u64);
+                names
+                    .iter()
+                    .position(|name| variant == Some(blake3_64(name.as_bytes())))
                     .unwrap_or(0) as u8
             };
             let tint = match image.get("tint") {
@@ -193,7 +204,7 @@ impl Hud {
             self.tree.set_bg_image_template(
                 PANEL_IMAGE,
                 BgImageRomTemplate {
-                    asset_id: PANEL_TEXTURE.get(),
+                    asset_id: self.panel_texture.get(),
                     tint: PANEL_TINT,
                     fit: mode("fit", &["fill", "contain", "cover", "scale_down"]),
                     repeat: mode("repeat", &["none", "x", "y", "both"]),

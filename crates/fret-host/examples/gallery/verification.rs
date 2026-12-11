@@ -1,7 +1,8 @@
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
-    UiValue, input::PointerPhase,
+    UiValue,
     behaviors::LayerKind,
+    input::PointerPhase,
     observe::SnapshotMode,
     semantics::{SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -38,16 +39,41 @@ pub(super) fn select_page(
         _ => return Err(format!("unknown Gallery section {label}").into()),
     };
     let group = by_role_label(ui, SemanticsRole::RadioGroup, "Gallery section")?;
-    let segment = by_role_label(ui, SemanticsRole::RadioButton, label)?;
-    assert_eq!(ui.tree.parent(segment), Some(group));
+    let segment = ui
+        .tree
+        .children(group)
+        .iter()
+        .copied()
+        .find(|&node| {
+            ui.tree.semantic_node(node).is_some_and(|entry| {
+                entry.role == SemanticsRole::RadioButton && entry.label.as_deref() == Some(label)
+            })
+        })
+        .ok_or_else(|| format!("missing {label} in Gallery section navigation"))?;
     click_node(gallery, APP_SURFACE, ui, segment, screen)?;
     step_headless(gallery, APP_SURFACE, ui, screen)?;
     assert!(
         ui.tree
             .semantic_flags(segment)
-            .contains(SemanticsFlags::CHECKED)
+            .contains(SemanticsFlags::CHECKED),
+        "Gallery did not select {label}, open layers: {:?}",
+        ui.tree
+            .surface_layers(ui.root)
+            .map(|layer| (
+                layer.kind,
+                ui.tree
+                    .semantic_node(layer.root)
+                    .and_then(|node| node.label)
+            ))
+            .collect::<Vec<_>>()
     );
-    by_heading(ui, heading)?;
+    let viewport = by_role_label(ui, SemanticsRole::ScrollView, "Component gallery")?;
+    let title = by_heading(ui, heading)?;
+    assert!(
+        std::iter::successors(ui.tree.parent(title), |&node| ui.tree.parent(node))
+            .any(|node| node == viewport),
+        "{heading} must be in the Gallery viewport"
+    );
     Ok(())
 }
 
@@ -58,6 +84,7 @@ pub(super) fn by_heading(ui: &HostedSurface, text: &str) -> Result<NodeId> {
         .into_iter()
         .find(|node| {
             node.semantics.role == SemanticsRole::Heading
+                && ui.tree.eligibility(node.id).is_painted()
                 && ui
                     .tree
                     .text_content(node.id)
@@ -76,13 +103,25 @@ pub(super) fn scroll_page(
     let [_, before] = ui.tree.scroll_offset(scroll);
     let [_, limit] = ui.tree.scroll_limit(scroll);
     assert!(limit > 0.0, "Gallery section has no scrollable content");
-    let bounds = ui.tree.visual_bounds(scroll).ok_or("missing Gallery scroll bounds")?;
-    let point = [bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0];
+    let bounds = ui
+        .tree
+        .visual_bounds(scroll)
+        .ok_or("missing Gallery scroll bounds")?;
+    // Use the page margin so a nested scroller or value field cannot claim the wheel.
+    let point = [bounds.x + 4.0, bounds.y + bounds.height / 2.0];
     let delta = if before < limit { 620.0 } else { -620.0 };
     let event = PointerPhase::Wheel([0.0, delta], Default::default()).at(PointerId::Mouse, point);
-    dispatch_gallery_event(gallery, APP_SURFACE, ui, event);
+    let (response, _) = dispatch_gallery_event(gallery, APP_SURFACE, ui, event);
+    assert!(
+        response.consumed,
+        "Gallery viewport did not handle the wheel event"
+    );
     step_headless(gallery, APP_SURFACE, ui, screen)?;
-    assert_ne!(ui.tree.scroll_offset(scroll)[1], before);
+    assert_ne!(
+        ui.tree.scroll_offset(scroll)[1],
+        before,
+        "Gallery viewport did not scroll after a wheel event"
+    );
     Ok(())
 }
 
@@ -96,15 +135,31 @@ pub(super) fn by_role_label(
     label: &str,
 ) -> Result<NodeId> {
     let snapshot = ui.tree.snapshot(SnapshotMode::Public);
-    snapshot.nodes.iter()
+    snapshot
+        .nodes
+        .iter()
         .find(|node| node.semantics.role == role && node.semantics.label.as_deref() == Some(label))
         .map(|node| node.id)
         .ok_or_else(|| {
-            let matches: Vec<_> = snapshot.nodes.iter().filter_map(|node| {
-                (node.semantics.label.as_deref() == Some(label)
-                    || ui.tree.text_content(node.id).is_some_and(|text| text.as_str() == label))
-                    .then(|| (node.id, node.key.clone(), node.semantics.role, node.semantics.label.clone()))
-            }).collect();
+            let matches: Vec<_> = snapshot
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.semantics.label.as_deref() == Some(label)
+                        || ui
+                            .tree
+                            .text_content(node.id)
+                            .is_some_and(|text| text.as_str() == label)
+                })
+                .map(|node| {
+                    (
+                        node.id,
+                        &node.key,
+                        node.semantics.role,
+                        &node.semantics.label,
+                    )
+                })
+                .collect();
             format!("missing {role:?} {label}, matches {matches:?}").into()
         })
 }
@@ -289,11 +344,6 @@ pub(super) fn verify_settings(
             step_headless(gallery, surface, ui, screen)?;
         }
         assert_eq!(modal(ui), Some(panel));
-        if std::env::var_os("FRET_AUDIT_TRACE").is_some() {
-            for node in [panel, name, samples].into_iter().chain(ui.tree.focused()) {
-                eprintln!("settings {node:?} {:?} {:?} {:?}", ui.tree.semantic_node(node).map(|node| (node.label, node.role)), ui.tree.style(node).map(|s| s.autofocus), ui.tree.eligibility(node));
-            }
-        }
         assert_eq!(ui.tree.focused(), Some(name));
         Ok(())
     };

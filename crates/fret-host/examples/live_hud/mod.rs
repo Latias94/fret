@@ -71,6 +71,8 @@ struct Changes {
 #[derive(Debug)]
 struct Reload {
     elapsed: Duration,
+    source_time: Duration,
+    mount_time: Duration,
     shader: Option<ShaderChange>,
 }
 
@@ -97,7 +99,7 @@ struct Live {
 
 impl Live {
     fn new(mut gpu: Gpu, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
-        let mut assets = FsAssetProvider::with_wakeup(root, wake)?;
+        let mut assets = FsAssetProvider::with_atomic_save_wakeup(root, wake)?;
         let text = hud::fonts(&mut assets)?;
         let (sprite, page) = hud::atlas(&mut assets)?;
         let atlas_bytes = hud::read_asset(&mut assets, page.image.as_str())?;
@@ -154,6 +156,7 @@ impl Live {
         } else {
             None
         };
+        let source_start = Instant::now();
         let blueprint = if self.pending.blueprint {
             let atlas_bytes = atlas
                 .as_ref()
@@ -168,6 +171,7 @@ impl Live {
         } else {
             None
         };
+        let source_time = source_start.elapsed();
         let shader = self
             .pending
             .shader
@@ -180,10 +184,12 @@ impl Live {
             .transpose()?;
 
         // Patch validates before touching the tree. Publish prepared resources only after it succeeds.
+        let mount_start = Instant::now();
         if let Some(blueprint) = blueprint {
             self.hud.patch(blueprint)?;
             self.sources.commit(&mut self.assets);
         }
+        let mount_time = mount_start.elapsed();
         let shader = shader.map(|shader| {
             let change = shader.change();
             let (material, glow) = self.gpu.install_shader(shader);
@@ -201,6 +207,8 @@ impl Live {
         self.pending = Changes::default();
         Ok(Some(Reload {
             elapsed: start.elapsed(),
+            source_time,
+            mount_time,
             shader,
         }))
     }
