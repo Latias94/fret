@@ -4,7 +4,7 @@
 mod body;
 pub(crate) mod expr;
 pub(crate) mod i18n;
-mod nodes;
+pub(crate) mod nodes;
 mod pattern;
 pub(crate) mod resources;
 pub(crate) mod skin;

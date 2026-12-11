@@ -115,6 +115,7 @@ class BoundaryReportTests(unittest.TestCase):
             patch.object(check_boundaries.subprocess, "check_output", side_effect=check_output),
             patch.object(check_boundaries.subprocess, "run", side_effect=run),
             patch.object(check_boundaries, "read_manifest", side_effect=read_manifest),
+            patch.object(check_boundaries, "collect_legacy_sources", return_value={}),
             redirect_stdout(stdout), redirect_stderr(stderr),
         ):
             status = check_boundaries.main()
@@ -611,6 +612,30 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertTrue(any("do not publicly re-export taffy items from fret-core" in e for e in src_errs))
         self.assertTrue(any("ffi/fret-ffi/src/leak.rs:3: taffy must remain encapsulated" in e for e in src_errs))
         self.assertTrue(any("crates/fret-data/src/grouped.rs:1: taffy must remain encapsulated" in e for e in src_errs))
+
+    def test_no_legacy_artifacts_ratchet(self):
+        clean: list[str] = []
+        check_boundaries.check_no_legacy_artifacts(
+            {check_boundaries.ROOT / "crates" / "fret-loader" / "src" / "lib.rs": "const MAGIC: &[u8; 4] = b\"FRTB\";\n"},
+            clean,
+        )
+        self.assertEqual(clean, [])
+
+        bad: list[str] = []
+        check_boundaries.check_no_legacy_artifacts(
+            {
+                check_boundaries.ROOT / "crates" / "fret-loader" / "src" / "old.rs": (
+                    "const LEGACY: &str = \"" + "FRETB" + "2\";\n"
+                ),
+                check_boundaries.ROOT / "docs" / "note.md": (
+                    "See " + "Route " + "\u03a9" + " and " + "omega" + "-spec.\n"
+                ),
+            },
+            bad,
+        )
+        self.assertEqual(len(bad), 3, bad)
+        self.assertTrue(any("crates/fret-loader/src/old.rs:1:" in e for e in bad))
+        self.assertTrue(any("docs/note.md:1:" in e for e in bad))
 
 
 if __name__ == "__main__":

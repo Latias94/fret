@@ -938,6 +938,8 @@ impl MountedBundle {
             text_reveal: projection.text_reveal,
             sprite: projection.sprite,
             bg_image: projection.bg_image,
+            color_matrix: projection.color_matrix,
+            backdrop_saturation: projection.backdrop_saturation,
         })
     }
 
@@ -964,6 +966,8 @@ impl MountedBundle {
             text_reveal,
             sprite,
             bg_image,
+            color_matrix,
+            backdrop_saturation,
         } in nodes
         {
             let node = &mut self.nodes[index];
@@ -1012,7 +1016,13 @@ impl MountedBundle {
                 );
             }
             node.text_reveal_mask = text_reveal.publish(tree, id, node.text_reveal_mask)?;
-            node.media_mask = publish_media(tree, id, sprite, bg_image, node.media_mask)?;
+            node.media_mask = MediaProjection {
+                sprite,
+                bg_image,
+                color_matrix,
+                backdrop_saturation,
+            }
+            .publish(tree, id, node.media_mask)?;
             motion.effects.apply_exit_animations(tree, id, old);
             let deferred = tree.layer_placement(id).is_none() && tree.portal_host(id).is_some();
             motion
@@ -1973,6 +1983,8 @@ struct Projection<'a> {
     sprite_fit: fret_render::TextureFit,
     sprite: Option<SpriteProjection>,
     bg_image: Option<Option<BgImageProjection>>,
+    color_matrix: Option<Option<fret_render::ColorMatrix>>,
+    backdrop_saturation: Option<f32>,
     viewport: Option<(NodeKind, f32)>,
     material: Option<material::Projection>,
     transform: Option<Transform2d>,
@@ -2018,6 +2030,8 @@ pub(super) struct PreparedNode {
     text_reveal: TextReveal,
     sprite: Option<SpriteProjection>,
     bg_image: Option<Option<BgImageProjection>>,
+    color_matrix: Option<Option<fret_render::ColorMatrix>>,
+    backdrop_saturation: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -2060,99 +2074,131 @@ struct BgImageProjection {
 const MEDIA_NINE_SLICE_STYLE: u8 = 1 << 0;
 const MEDIA_RADIAL_FILL: u8 = 1 << 1;
 const MEDIA_BG_IMAGE: u8 = 1 << 2;
+const MEDIA_COLOR_MATRIX: u8 = 1 << 3;
+const MEDIA_BACKDROP_SATURATION: u8 = 1 << 4;
 
-fn publish_media(
-    tree: &mut UiTree,
-    id: NodeId,
+struct MediaProjection {
     sprite: Option<SpriteProjection>,
     bg_image: Option<Option<BgImageProjection>>,
-    previous_mask: u8,
-) -> Result<u8, BundleError> {
-    use slotmap::Key as _;
+    color_matrix: Option<Option<fret_render::ColorMatrix>>,
+    backdrop_saturation: Option<f32>,
+}
 
-    let mut mask = 0u8;
-    if let Some(sprite) = sprite {
-        let mut nine_slice = sprite.nine_slice;
-        if let Some(scale) = sprite.inset_scale {
-            nine_slice.get_or_insert_default().inset_scale = scale;
-        }
-        let kind = NodeKind::Sprite {
-            texture: sprite.texture,
-            uv: sprite.uv,
-            nine_slice,
-        };
-        if tree.kind(id) != Some(&kind) {
-            tree.node_mut(id)
-                .map_err(tree_error)?
-                .set_kind(kind)
-                .map_err(tree_error)?;
-        }
-        if let Some(style) = sprite.nine_slice_style {
-            mask |= MEDIA_NINE_SLICE_STYLE;
-            if tree.nine_slice_style(id) != style {
-                tree.set_nine_slice_style(id, style).map_err(tree_error)?;
+impl MediaProjection {
+    fn publish(self, tree: &mut UiTree, id: NodeId, previous_mask: u8) -> Result<u8, BundleError> {
+        let Self {
+            sprite,
+            bg_image,
+            color_matrix,
+            backdrop_saturation,
+        } = self;
+        use slotmap::Key as _;
+
+        let mut mask = 0u8;
+        if let Some(sprite) = sprite {
+            let mut nine_slice = sprite.nine_slice;
+            if let Some(scale) = sprite.inset_scale {
+                nine_slice.get_or_insert_default().inset_scale = scale;
             }
-        } else if previous_mask & MEDIA_NINE_SLICE_STYLE != 0 {
-            let default = fret_render::NineSliceStyle::default();
-            if tree.nine_slice_style(id) != default {
-                tree.set_nine_slice_style(id, default).map_err(tree_error)?;
+            let kind = NodeKind::Sprite {
+                texture: sprite.texture,
+                uv: sprite.uv,
+                nine_slice,
+            };
+            if tree.kind(id) != Some(&kind) {
+                tree.node_mut(id)
+                    .map_err(tree_error)?
+                    .set_kind(kind)
+                    .map_err(tree_error)?;
             }
-        }
-        if let Some(amount) = sprite.radial_fill {
-            mask |= MEDIA_RADIAL_FILL;
-            let fill = amount
-                .filter(|amount| amount.is_finite() && *amount < 1.0)
-                .map(|amount| {
-                    fret_render::SpriteRadialFill {
-                        amount,
-                        start_angle: sprite.radial_start_angle,
-                        clockwise: sprite.radial_clockwise,
-                    }
-                    .sanitized()
-                });
-            if tree.sprite_radial_fill(id) != fill {
-                tree.set_sprite_radial_fill(id, fill).map_err(tree_error)?;
-            }
-        } else if previous_mask & MEDIA_RADIAL_FILL != 0 && tree.sprite_radial_fill(id).is_some() {
-            tree.set_sprite_radial_fill(id, None).map_err(tree_error)?;
-        }
-    }
-    if let Some(bg_image) = bg_image {
-        match bg_image {
-            Some(bg) => {
-                mask |= MEDIA_BG_IMAGE;
-                let slot = (id.data().as_ffi() as u32) & 0x3fff_ffff;
-                let template_id = fret_render::PaintTemplateId(0x8000_0000 | slot);
-                let ink_ref = fret_render::PaintInkRef(slot);
-                tree.set_themed_paint_ink(None, ink_ref, bg.tint);
-                tree.set_bg_image_template(
-                    template_id,
-                    fret_render::BgImageRomTemplate {
-                        asset_id: bg.texture.0,
-                        tint: ink_ref,
-                        fit: bg.fit,
-                        repeat: bg.repeat,
-                        sampling: bg.sampling,
-                        flags: 0,
-                        slice_insets: bg.slice_insets,
-                    },
-                );
-                let themed = fret_core::ThemedBackground {
-                    image: Some(template_id),
-                    ..Default::default()
-                };
-                tree.set_node_themed_background(id, themed);
-            }
-            None => {
-                if previous_mask & MEDIA_BG_IMAGE != 0 {
-                    tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+            if let Some(style) = sprite.nine_slice_style {
+                mask |= MEDIA_NINE_SLICE_STYLE;
+                if tree.nine_slice_style(id) != style {
+                    tree.set_nine_slice_style(id, style).map_err(tree_error)?;
+                }
+            } else if previous_mask & MEDIA_NINE_SLICE_STYLE != 0 {
+                let default = fret_render::NineSliceStyle::default();
+                if tree.nine_slice_style(id) != default {
+                    tree.set_nine_slice_style(id, default).map_err(tree_error)?;
                 }
             }
+            if let Some(amount) = sprite.radial_fill {
+                mask |= MEDIA_RADIAL_FILL;
+                let fill = amount
+                    .filter(|amount| amount.is_finite() && *amount < 1.0)
+                    .map(|amount| {
+                        fret_render::SpriteRadialFill {
+                            amount,
+                            start_angle: sprite.radial_start_angle,
+                            clockwise: sprite.radial_clockwise,
+                        }
+                        .sanitized()
+                    });
+                if tree.sprite_radial_fill(id) != fill {
+                    tree.set_sprite_radial_fill(id, fill).map_err(tree_error)?;
+                }
+            } else if previous_mask & MEDIA_RADIAL_FILL != 0
+                && tree.sprite_radial_fill(id).is_some()
+            {
+                tree.set_sprite_radial_fill(id, None).map_err(tree_error)?;
+            }
         }
-    } else if previous_mask & MEDIA_BG_IMAGE != 0 {
-        tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+        if let Some(bg_image) = bg_image {
+            match bg_image {
+                Some(bg) => {
+                    mask |= MEDIA_BG_IMAGE;
+                    let slot = (id.data().as_ffi() as u32) & 0x3fff_ffff;
+                    let template_id = fret_render::PaintTemplateId(0x8000_0000 | slot);
+                    let ink_ref = fret_render::PaintInkRef(slot);
+                    tree.set_themed_paint_ink(None, ink_ref, bg.tint);
+                    tree.set_bg_image_template(
+                        template_id,
+                        fret_render::BgImageRomTemplate {
+                            asset_id: bg.texture.0,
+                            tint: ink_ref,
+                            fit: bg.fit,
+                            repeat: bg.repeat,
+                            sampling: bg.sampling,
+                            flags: 0,
+                            slice_insets: bg.slice_insets,
+                        },
+                    );
+                    let themed = fret_core::ThemedBackground {
+                        image: Some(template_id),
+                        ..Default::default()
+                    };
+                    tree.set_node_themed_background(id, themed);
+                }
+                None => {
+                    if previous_mask & MEDIA_BG_IMAGE != 0 {
+                        tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+                    }
+                }
+            }
+        } else if previous_mask & MEDIA_BG_IMAGE != 0 {
+            tree.set_node_themed_background(id, fret_core::ThemedBackground::default());
+        }
+        if let Some(matrix) = color_matrix {
+            mask |= MEDIA_COLOR_MATRIX;
+            if tree.color_matrix(id) != matrix.as_ref() {
+                tree.set_color_matrix(id, matrix).map_err(tree_error)?;
+            }
+        } else if previous_mask & MEDIA_COLOR_MATRIX != 0 && tree.color_matrix(id).is_some() {
+            tree.set_color_matrix(id, None).map_err(tree_error)?;
+        }
+        if let Some(saturation) = backdrop_saturation {
+            mask |= MEDIA_BACKDROP_SATURATION;
+            if tree.backdrop_saturation(id) != saturation {
+                tree.set_backdrop_saturation(id, saturation)
+                    .map_err(tree_error)?;
+            }
+        } else if previous_mask & MEDIA_BACKDROP_SATURATION != 0
+            && tree.backdrop_saturation(id) != 1.0
+        {
+            tree.set_backdrop_saturation(id, 1.0).map_err(tree_error)?;
+        }
+        Ok(mask)
     }
-    Ok(mask)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -2349,6 +2395,8 @@ impl<'a> Projection<'a> {
             sprite: matches!(node.defaults.kind, NodeKind::Sprite { .. })
                 .then(SpriteProjection::default),
             bg_image: None,
+            color_matrix: None,
+            backdrop_saturation: None,
             viewport: matches!(node.defaults.kind, NodeKind::Viewport { .. })
                 .then(|| (node.defaults.kind.clone(), 1.0)),
             material: None,
@@ -2541,9 +2589,22 @@ impl<'a> Projection<'a> {
         }
         match name {
             "key" if node.parent.is_some() => {
+                let mut num_buf = [0u8; 32];
                 let key = value
                     .as_text()
-                    .and_then(|text| text.resolve(tree, bundle.text_bytes()));
+                    .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                    .or_else(|| {
+                        use std::io::Write as _;
+                        let mut cursor = std::io::Cursor::new(&mut num_buf[..]);
+                        if let Some(u) = value.as_u64() {
+                            write!(&mut cursor, "{u}").ok()?;
+                        } else {
+                            let i = value.as_i64()?;
+                            write!(&mut cursor, "{i}").ok()?;
+                        }
+                        let len = cursor.position() as usize;
+                        std::str::from_utf8(&num_buf[..len]).ok()
+                    });
                 if tree.tree().key(node.node) != key {
                     self.key = Some(key.map(Into::into));
                 }
@@ -3084,6 +3145,24 @@ impl<'a> Projection<'a> {
                         sampling,
                         slice_insets,
                     }));
+                }
+            }
+            "color_matrix" | "filter" => {
+                if value.is_null() == Ok(true) {
+                    self.color_matrix = Some(None);
+                } else if let Some(text) = value
+                    .as_text()
+                    .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                    && let Some(matrix) = crate::patch::parse_color_matrix(text)
+                {
+                    self.color_matrix = Some(matrix);
+                }
+            }
+            "backdrop_saturation" => {
+                if value.is_null() == Ok(true) {
+                    self.backdrop_saturation = Some(1.0);
+                } else if let Some(sat) = number(value).filter(|&n| n >= 0.0) {
+                    self.backdrop_saturation = Some(sat);
                 }
             }
             "wrap" => {
@@ -3640,8 +3719,13 @@ impl<'a> Projection<'a> {
         let text_reveal_mask = self
             .text_reveal
             .publish(tree, node, retained.text_reveal_mask)?;
-        let media_mask =
-            publish_media(tree, node, self.sprite, self.bg_image, retained.media_mask)?;
+        let media_mask = MediaProjection {
+            sprite: self.sprite,
+            bg_image: self.bg_image,
+            color_matrix: self.color_matrix,
+            backdrop_saturation: self.backdrop_saturation,
+        }
+        .publish(tree, node, retained.media_mask)?;
         if !retained.visible {
             motion.set_transitions(tree, node, &empty);
         }

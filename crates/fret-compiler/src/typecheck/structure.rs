@@ -224,7 +224,14 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
         "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
         | "cursor" | "visible" | "border_style" => CAP_PAINT,
-        "backdrop_blur" | "box_shadow" | "clip_path" | "blend_mode" | "isolation" => CAP_COMPOSITE,
+        "backdrop_blur"
+        | "backdrop_saturation"
+        | "box_shadow"
+        | "clip_path"
+        | "blend_mode"
+        | "isolation"
+        | "color_matrix"
+        | "filter" => CAP_COMPOSITE,
         "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
         | "font_style" | "font_numeric" | "letter_spacing" | "lang" | "overflow_wrap"
         | "text_style" | "max_lines" | "truncate" | "text_outline" | "text_shadow"

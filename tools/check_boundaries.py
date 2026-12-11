@@ -995,6 +995,47 @@ def check_taffy_encapsulation(
             errors.append(f"{report_path}:{line}: {message}")
 
 
+FORBIDDEN_LEGACY_MARKERS: tuple[tuple[str, str], ...] = (
+    ("FRETB" + "1", "retired binary container magic"),
+    ("FRETB" + "2", "retired binary container magic"),
+    ("FRET" + "SYM", "retired binary symbol section magic"),
+    ("Route " + "\u03a9", "retired internal design codename"),
+    ("omega" + "-spec", "retired internal spec filename"),
+)
+
+
+LEGACY_SCAN_SUFFIXES = {".rs", ".py", ".md", ".toml", ".fret"}
+
+
+def collect_legacy_sources() -> dict[Path, str]:
+    excluded = {
+        (ROOT / "tools" / "check_boundaries.py").resolve(),
+        (ROOT / "tools" / "test_check_boundaries.py").resolve(),
+    }
+    sources: dict[Path, str] = {}
+    for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "docs", ROOT / "tools"):
+        if not base_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [d for d in dirnames if d not in {"target", ".git", "node_modules"}]
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                if path.suffix not in LEGACY_SCAN_SUFFIXES or path.resolve() in excluded:
+                    continue
+                sources[path] = path.read_text(encoding="utf-8", errors="ignore")
+    return sources
+
+
+def check_no_legacy_artifacts(sources: dict[Path, str], errors: list[str]) -> None:
+    """Ratchet: forbid retired pre-v1 container magics and internal codenames from re-entering the repo."""
+    for path in sorted(sources):
+        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+        for lineno, line in enumerate(sources[path].splitlines(), 1):
+            for marker, reason in FORBIDDEN_LEGACY_MARKERS:
+                if marker in line:
+                    errors.append(f"{report_path}:{lineno}: forbidden legacy marker {marker!r} ({reason})")
+
+
 def main() -> int:
     cargo = CargoQueries()
     errors: list[str] = []
@@ -1053,6 +1094,7 @@ def main() -> int:
         core_manifest=read_manifest(ROOT / "crates" / "fret-core" / "Cargo.toml"),
         other_manifests=other_manifests,
     )
+    check_no_legacy_artifacts(collect_legacy_sources(), errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"

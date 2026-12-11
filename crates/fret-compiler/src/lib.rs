@@ -64,6 +64,13 @@ mod typecheck;
 pub use semver_check::{AbiSnapshot, ExportedTokenAbi, diff_app_abi};
 pub use typecheck::Taint;
 
+/// Canonical closed built-in property and dot-enum tables shared with runtime parity tests.
+pub mod contract {
+    pub use crate::typecheck::nodes::{
+        BUILTIN_PROPERTY_KEYWORDS, COMMON_PROPERTIES, CONTROLLER_KEYWORDS, ELEMENT_PROPERTIES,
+    };
+}
+
 /// Compilation and packaging policy supplied by the host.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {

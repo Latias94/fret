@@ -82,12 +82,13 @@ component MenuCaption(
     glyph: AssetRef<Icon>? = null,
     shortcut: String? = null,
     nested: Bool = false,
+    fit: Bool = false,
 ) {
-    row(w: 1fr, align_y: .center, gap: $StudioTokens.space.sm, hit: .none) {
+    row(w: fit ? .fit : 1fr, align_y: .center, gap: $StudioTokens.space.sm, hit: .none) {
         if let icon = glyph {
             Icon(glyph: icon, size: 14dp, a11y: .decorative)
         }
-        text(label, w: 1fr, truncate: true, selectable: false)
+        text(label, w: fit ? .fit : 1fr, truncate: !fit, selectable: false)
             as export part label: Skin<Paint, Typography>
         if let keys = shortcut {
             text(
@@ -272,7 +273,13 @@ component MenuFlyout(
         ) as export part trigger: Skin<Paint> {
             on press => emit self::open()
             slot trigger {
-                MenuCaption(label: label, glyph: glyph, shortcut: shortcut, nested: nested)
+                MenuCaption(
+                    label: label,
+                    glyph: glyph,
+                    shortcut: shortcut,
+                    nested: nested,
+                    fit: !nested,
+                )
             }
         }
         scroll_view(

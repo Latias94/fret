@@ -1,4 +1,4 @@
-mod gpu;
+pub(crate) mod gpu;
 pub(crate) mod text_effect;
 
 use std::{iter::successors, sync::Arc};
