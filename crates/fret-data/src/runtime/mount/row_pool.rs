@@ -367,6 +367,7 @@ impl MountedBundle {
             node.gradient = false;
             node.material = false;
             node.text_reveal_mask = 0;
+            node.media_mask = 0;
             node.motion = None;
             ids.insert(staged, node.node);
         }
