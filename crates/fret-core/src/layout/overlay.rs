@@ -150,6 +150,7 @@ struct PendingPlacement {
     dependencies: PlacementDependencies,
     incoming: usize,
     first_dependent: Option<usize>,
+    blocked: bool,
 }
 
 #[derive(Debug)]
@@ -166,6 +167,7 @@ impl PlacementGraph {
             dependencies,
             incoming: 0,
             first_dependent: None,
+            blocked: false,
         });
     }
 
@@ -211,8 +213,40 @@ impl PlacementGraph {
         }
     }
 
+    /// A failed visit defers every dependent until an upstream result is available.
+    pub(super) fn visit_ready(&mut self, mut visit: impl FnMut(NodeId) -> bool) {
+        for &index in &self.ordered {
+            let node = &mut self.nodes[index];
+            if node.blocked || !visit(node.root) {
+                node.blocked = true;
+                let mut dependent = node.first_dependent;
+                while let Some(edge) = dependent.map(|edge| &self.edges[edge]) {
+                    self.nodes[edge.index].blocked = true;
+                    dependent = edge.next;
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn ready(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.ordered.iter().map(|&index| self.nodes[index].root)
+        self.ordered.iter().filter_map(|&index| {
+            let node = &self.nodes[index];
+            (!node.blocked).then_some(node.root)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn roots(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.iter().map(|node| node.root)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn is_unavailable(&self, root: NodeId) -> bool {
+        self.indices.get(&root).is_some_and(|&index| {
+            let node = &self.nodes[index];
+            node.blocked || node.incoming != 0
+        })
     }
 
     pub(super) fn unresolved(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -252,7 +286,7 @@ impl UiTree {
         evicted: &[NodeId],
     ) -> Result<(), TreeError> {
         let mut graph = std::mem::take(&mut self.layout.placement_graph);
-        for (candidate, dependencies) in self.positioned_layer_dependencies() {
+        for (candidate, dependencies) in self.layer_placement_dependencies(false) {
             if candidate != root
                 && !evicted.contains(&candidate)
                 && !self.layout.is_exiting(candidate)

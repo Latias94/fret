@@ -22,6 +22,31 @@ pub(super) struct LayoutPublication {
     external: bool,
 }
 
+struct PublicationGuard<'a> {
+    tree: &'a mut UiTree,
+    placing: Option<bool>,
+}
+
+impl Drop for PublicationGuard<'_> {
+    fn drop(&mut self) {
+        self.tree.layout.placing = self.placing;
+        if let Some(change) = self.tree.layout.publication.take() {
+            self.tree.publish_layout_change(change);
+        }
+    }
+}
+
+struct FeedbackGuard<'a> {
+    tree: &'a mut UiTree,
+    previous: bool,
+}
+
+impl Drop for FeedbackGuard<'_> {
+    fn drop(&mut self) {
+        self.tree.layout.applying_feedback = self.previous;
+    }
+}
+
 impl UiTree {
     /// Returns the settled border-box and content extents in logical pixels, in that order.
     /// Content includes scrollable overflow and the full measured extent of a revealed box.
@@ -101,19 +126,22 @@ impl UiTree {
             return publish(self);
         }
         self.layout.publication = Some(LayoutPublication::default());
-        let result = publish(self);
-        if let Some(change) = self.layout.publication.take() {
-            self.publish_layout_change(change);
-        }
-        result
+        let placing = self.layout.placing;
+        let guard = PublicationGuard {
+            tree: self,
+            placing,
+        };
+        publish(guard.tree)
     }
 
     /// Applies changes derived from settled layout metrics without rearming layout feedback.
     pub fn with_layout_feedback<T>(&mut self, apply: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.layout.applying_feedback, true);
-        let result = apply(self);
-        self.layout.applying_feedback = previous;
-        result
+        let guard = FeedbackGuard {
+            tree: self,
+            previous,
+        };
+        apply(guard.tree)
     }
 
     /// Observes changes to the node's untransformed border box in surface layout coordinates.

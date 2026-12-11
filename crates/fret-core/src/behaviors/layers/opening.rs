@@ -1064,10 +1064,7 @@ impl UiTree {
         {
             scope.overlays += 1;
         }
-        let stack = &mut self.layers.open;
-        let index =
-            stack.partition_point(|entry| entry.layer.kind.paint_rank() <= layer.kind.paint_rank());
-        stack.insert(index, entry);
+        self.layers.insert_open_layer(entry);
         self.layers.links.insert(
             id,
             LayerLinks {
@@ -1357,6 +1354,8 @@ impl UiTree {
                 self.mark_dirty(root, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
             }
             self.request_layer_placement_update(root);
+        } else if layer.hide_when_detached && !old.hide_when_detached {
+            self.request_placement_refresh(surface);
         }
         if scope_changed {
             self.update_layer_scope(layer);

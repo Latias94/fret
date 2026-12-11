@@ -4,7 +4,7 @@ use std::hint::black_box;
 
 use allocation_counter::measure;
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, UiTree,
+    Direction, NodeId, NodeKind, NodeStyle, UiTree,
     behaviors::{
         AnchorPlacement, AnchorPlacementSpec, FallbackStrategy, FitStatus, FloatingEngine,
         FloatingSpec, GeometryInput, Layer, LayerKind, OpenPresentation, PlacedLayer, Placement,
@@ -359,6 +359,44 @@ fn viewport_attachments_apply_offsets_before_limited_shift() {
         place(input, &stages).bounds,
         Rect::new(80.0, 97.0, 20.0, 20.0)
     );
+}
+
+#[test]
+fn typed_viewport_targets_use_the_tree_surfaces_rtl_direction() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let size = [20.0, 12.0];
+    let stages = pipeline(&[Offset {
+        main: 0.0,
+        cross: 10.0,
+    }]);
+    for target in [
+        PlacementTarget::ViewportCenter,
+        PlacementTarget::ViewportTop(5.0),
+    ] {
+        let popup = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(size[0]);
+                style.height = Length::Px(size[1]);
+            }),
+        );
+        let mut spec = FloatingSpec::new(target, A::Bottom);
+        spec.pipeline = stages;
+        let mut request =
+            OpenPresentation::surface(surface, Layer::new(popup, LayerKind::Persistent));
+        request.floating = Some(spec);
+        tree.open_presentation(request).unwrap();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([100.0, 100.0])).with_direction(Direction::Rtl),
+        );
+
+        let mut input = GeometryInput::new(surface, target, viewport, size);
+        input.rtl = true;
+        assert_eq!(place(input, &stages).bounds.x, 30.0);
+        assert_eq!(tree.layer_placement(popup).unwrap().bounds.x, 30.0);
+    }
 }
 
 #[test]

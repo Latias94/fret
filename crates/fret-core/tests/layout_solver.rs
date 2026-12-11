@@ -1,8 +1,8 @@
 use allocation_counter::measure;
 use fret_core::behaviors::{
-    FallbackStrategy, FloatingSpec, Layer, LayerKind, OpenPresentation, PlacementPipeline,
-    PlacementSide, PlacementSize, PlacementStatus, PlacementStep, PlacementTarget, PortalClip,
-    PortalModal,
+    FallbackStrategy, FloatingSpec, Layer, LayerKind, OpenPresentation, OpeningId,
+    PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus, PlacementStep,
+    PlacementTarget, PortalClip, PortalModal, PresentationUpdate,
 };
 use fret_core::input::SeatId;
 use fret_core::layout::{
@@ -19,7 +19,7 @@ use fret_core::runtime::{
 use fret_core::semantics::{SemanticsFlags, SemanticsNode, SemanticsRole};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{Direction, NodeId, NodeKind, NodeStyle, Transform2d, TreeError, UiTree, UiValue};
-use fret_render::{Color, DrawCmd, DrawList, Rect};
+use fret_render::{Color, Corners, DrawCmd, DrawList, Rect, SurfaceMapping};
 
 use AxisSizing::{Auto, Fill, Fit, Fixed, Fr, Percent};
 use ContainerTopology::{Col, Flow, Frame, Grid, Row, Stack};
@@ -716,6 +716,18 @@ fn scoped_and_full_layout_restore_the_requested_direction_on_shared_nodes() {
     tree.layout(full());
     assert_eq!([first, second].map(|id| geometry(&tree, id).x), [80., 50.]);
     assert_eq!(tree.resolved_layout_direction(first), Direction::Rtl);
+    #[cfg(feature = "test-support")]
+    {
+        let mut text = TextLayoutCache::new();
+        let live = [first, second].map(|node| (node, tree.local_bounds(node).unwrap()));
+        let clean = tree.clean_layout_rects(
+            Some(surface),
+            ViewportMetrics::new([100., 60.]),
+            &mut text,
+            1.,
+        );
+        assert!(live.into_iter().all(|entry| clean.contains(&entry)));
+    }
 }
 
 fn directional_surface_pass(surface: NodeId, direction: Direction) -> LayoutPass<'static> {
@@ -789,6 +801,37 @@ fn a_surface_default_change_does_not_dirty_a_layer_on_another_surface() {
     tree.layout(presenting_pass());
     assert_eq!(tree.layout_solve_count(), 0);
     assert_eq!(tree.local_bounds(first), before);
+}
+
+#[test]
+fn lexical_reparenting_restores_the_presenting_surfaces_direction_fallback() {
+    let (mut tree, lexical_surface, presenting_surface, explicit_parent, first) =
+        cross_surface_direction_fixture();
+    let popup = tree.parent(first).unwrap();
+    let wrapper = child(&mut tree, explicit_parent, fixed(75., 30.));
+    let inheriting_parent = child(&mut tree, lexical_surface, fixed(80., 40.));
+    tree.append_child(wrapper, popup).unwrap();
+    tree.node_mut(explicit_parent)
+        .unwrap()
+        .edit_style(|style| style.direction = LayoutDirection::Ltr)
+        .unwrap();
+    let lexical = || directional_surface_pass(lexical_surface, Direction::Ltr);
+    let presenting = || directional_surface_pass(presenting_surface, Direction::Rtl);
+    tree.layout(lexical());
+    tree.layout(presenting());
+    let opening = tree.opening_id(popup).unwrap();
+    assert_eq!(tree.resolved_layout_direction(wrapper), Direction::Ltr);
+    assert_eq!(tree.resolved_layout_direction(first), Direction::Ltr);
+    assert_eq!(tree.local_bounds(first).unwrap().x, 0.);
+
+    tree.append_child(inheriting_parent, wrapper).unwrap();
+    tree.layout(lexical());
+    assert_eq!(tree.resolved_layout_direction(wrapper), Direction::Ltr);
+    assert!(tree.needs_layout(&presenting()));
+    tree.layout(presenting());
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert_eq!(tree.resolved_layout_direction(first), Direction::Rtl);
+    assert_eq!(tree.local_bounds(first).unwrap().x, 50.);
 }
 
 #[test]
@@ -1336,6 +1379,200 @@ fn panel_local_floating_hide_and_flip_respect_the_inner_scrollport() {
     assert_eq!(placed.surface_bounds(), Rect::new(45., 60., 20., 45.));
 }
 
+fn open_reference_visibility_popup(
+    tree: &mut UiTree,
+    surface: NodeId,
+    panel: Option<NodeId>,
+    layer: Layer,
+    anchor: NodeId,
+) -> OpeningId {
+    let mut request = if let Some(panel) = panel {
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        OpenPresentation::portal_panel(host, layer, tree.capture_presentation_seat(SeatId::PRIMARY))
+    } else {
+        OpenPresentation::surface(surface, layer)
+    };
+    request.floating = Some(bottom_start_floating(
+        PlacementTarget::Anchor(anchor),
+        &[PlacementStep::Hide],
+    ));
+    tree.open_presentation(request).unwrap()
+}
+
+const CORNER_CUT: &str = "polygon(100% 0%, 100% 100%, 0% 100%)";
+
+#[test]
+fn panel_local_hide_uses_rounded_and_polygonal_ancestor_contours() {
+    for rounded in [true, false] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+        let panel = child(
+            &mut tree,
+            surface,
+            topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))),
+        );
+        let clipper = child(
+            &mut tree,
+            panel,
+            topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+                if rounded {
+                    style.clip_children = true;
+                    style.corners = Corners::all(50.);
+                } else {
+                    assert!(style.apply_property("clip-path", &UiValue::Str(CORNER_CUT.into())));
+                }
+            }),
+        );
+        let anchor = child(
+            &mut tree,
+            clipper,
+            fixed(2., 2.).with(|style| {
+                style.offset_x = Some(Px(2.));
+                style.offset_y = Some(Px(2.));
+            }),
+        );
+        let popup = child(&mut tree, panel, fixed(20., 12.));
+        open_reference_visibility_popup(
+            &mut tree,
+            surface,
+            Some(panel),
+            Layer::new(popup, LayerKind::Persistent),
+            anchor,
+        );
+
+        tree.layout(pass(100., 100.));
+        assert_eq!(tree.visual_bounds(anchor), Some(Rect::new(2., 2., 2., 2.)));
+        let visibility = tree.layer_placement(popup).unwrap().visibility();
+        assert!(visibility.reference_hidden, "rounded={rounded}");
+        assert!(!visibility.escaped, "rounded={rounded}");
+    }
+}
+
+#[test]
+fn editing_a_warm_clip_refreshes_visibility_and_detachment_during_hover() {
+    for clip_path in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+        let clipper = child(
+            &mut tree,
+            surface,
+            topology(Stack, Fixed(Px(100.)), Fixed(Px(100.)))
+                .with(|style| style.clip_children = true),
+        );
+        let anchor = child(
+            &mut tree,
+            clipper,
+            fixed(2., 2.).with(|style| {
+                style.offset_x = Some(Px(2.));
+                style.offset_y = Some(Px(2.));
+            }),
+        );
+        let popup = child(&mut tree, surface, fixed(20., 12.));
+        let auto_close = child(&mut tree, surface, fixed(20., 12.));
+        open_reference_visibility_popup(
+            &mut tree,
+            surface,
+            None,
+            Layer::new(popup, LayerKind::Persistent),
+            anchor,
+        );
+        open_reference_visibility_popup(
+            &mut tree,
+            surface,
+            None,
+            Layer::new(auto_close, LayerKind::Persistent)
+                .with(|layer| layer.hide_when_detached = true),
+            anchor,
+        );
+        tree.layout(pass(100., 100.));
+        assert!(
+            !tree
+                .layer_placement(popup)
+                .unwrap()
+                .visibility()
+                .reference_hidden
+        );
+        assert!(tree.layer_placement(auto_close).is_some());
+
+        tree.track_layout_solves(true);
+        let mut clipper = tree.node_mut(clipper).unwrap();
+        if clip_path {
+            assert!(clipper.apply_property("clip-path", &UiValue::Str(CORNER_CUT.into())));
+        } else {
+            clipper.set_corners(Corners::all(50.)).unwrap();
+        }
+        tree.reconcile_pointer_hover(surface);
+        assert!(
+            tree.layer_placement(popup)
+                .unwrap()
+                .visibility()
+                .reference_hidden
+        );
+        assert!(tree.opening_id(auto_close).is_none());
+        assert_eq!(tree.layout_solve_count(), 0);
+    }
+}
+
+#[test]
+fn a_deep_panel_with_identity_screen_projection_keeps_its_reference_visible() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let panel = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            style.clip_children = true;
+            style.corners = Corners::all(10.);
+        }),
+    );
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            perspective: 1.,
+            translate_z: -20_000.,
+            scale: [20_001.; 2],
+            origin: [0.; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    let anchor = child(
+        &mut tree,
+        panel,
+        fixed(12., 10.).with(|style| {
+            style.offset_x = Some(Px(20.));
+            style.offset_y = Some(Px(20.));
+        }),
+    );
+    for host in [Some(panel), None] {
+        let popup = child(&mut tree, panel, fixed(20., 12.));
+        open_reference_visibility_popup(
+            &mut tree,
+            surface,
+            host,
+            Layer::new(popup, LayerKind::Persistent),
+            anchor,
+        );
+        tree.layout(pass(100., 100.));
+        assert_eq!(
+            tree.visual_bounds(anchor),
+            Some(Rect::new(20., 20., 12., 10.))
+        );
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(
+            tree.placement_status(popup),
+            Some(PlacementStatus::Placed(placed))
+        );
+        assert!(
+            !placed.visibility().reference_hidden,
+            "panel-local={}",
+            host.is_some()
+        );
+        assert_eq!(placed.surface_bounds(), Rect::new(20., 30., 20., 12.));
+    }
+}
+
 #[test]
 fn hide_when_detached_keeps_a_zero_width_caret_inside_the_viewport_and_on_its_edge() {
     let mut tree = UiTree::new();
@@ -1516,6 +1753,73 @@ fn a_full_pass_uses_its_shorter_viewport_instead_of_the_previous_scoped_viewport
 }
 
 #[test]
+fn full_layout_replaces_scoped_letterbox_geometry_even_when_the_viewport_is_unchanged() {
+    for width in [100., 200.] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+        let anchor = child(
+            &mut tree,
+            surface,
+            fixed(20., 10.).with(|style| {
+                style.offset_x = Some(Px(150.));
+                style.offset_y = Some(Px(20.));
+            }),
+        );
+        let popup = child(&mut tree, surface, fixed(20., 12.));
+        let opening = open_reference_visibility_popup(
+            &mut tree,
+            surface,
+            None,
+            Layer::new(popup, LayerKind::Persistent),
+            anchor,
+        );
+        let mapping = SurfaceMapping::new(
+            [440., 240.],
+            Rect::new(20.25, 15.25, width * 2., 200.),
+            2.,
+            2.,
+            [0.; 4],
+        );
+        tree.layout(pass(200., 100.));
+        tree.layout(
+            pass(width, 100.)
+                .for_root(surface, RootSizing::Surface)
+                .with_mapping(mapping),
+        );
+        assert!(mapping.has_letterbox());
+        assert_eq!(tree.surface_mapping(anchor), Some(mapping));
+        assert_eq!(
+            tree.layer_placement(popup)
+                .unwrap()
+                .visibility()
+                .reference_hidden,
+            width == 100.
+        );
+        assert!(tree.needs_layout(&pass(200., 100.)));
+        tree.update_presentation(
+            opening,
+            PresentationUpdate {
+                hide_when_detached: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        tree.layout(pass(200., 100.));
+        assert_eq!(tree.surface_mapping(anchor), None);
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert!(
+            !tree
+                .layer_placement(popup)
+                .unwrap()
+                .visibility()
+                .reference_hidden
+        );
+        assert!(!tree.needs_layout(&pass(200., 100.)));
+    }
+}
+
+#[test]
 fn a_declarative_portal_preserves_its_intrinsic_cap_without_placement_caps() {
     let mut tree = UiTree::new();
     let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
@@ -1550,8 +1854,6 @@ fn a_declarative_portal_preserves_its_intrinsic_cap_without_placement_caps() {
 #[cfg(feature = "test-support")]
 #[test]
 fn clean_layout_oracle_uses_floating_specs_and_fresh_geometry_in_dependency_order() {
-    use fret_core::behaviors::PresentationUpdate;
-
     let mut tree = UiTree::new();
     let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
     let upstream = child(&mut tree, surface, fixed(17., 14.));
@@ -1607,6 +1909,49 @@ fn clean_layout_oracle_uses_floating_specs_and_fresh_geometry_in_dependency_orde
     assert_eq!(
         tree.visual_bounds(dependent),
         Some(Rect::new(30., 44., 80., 10.))
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn clean_layout_skips_the_dependents_of_a_detached_retained_layer() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let anchor = child(&mut tree, surface, fixed(60., 10.));
+    let upstream = child(&mut tree, surface, fixed(17., 14.));
+    let dependent = child(&mut tree, surface, fixed(19., 10.));
+    let grandchild = child(&mut tree, dependent, fixed(7., 5.));
+    let other = child(&mut tree, surface, fixed(24., 10.));
+    for (root, target) in [(upstream, anchor), (dependent, upstream)] {
+        tree.open_layer(
+            surface,
+            Layer::new(root, LayerKind::Persistent).with(|layer| {
+                layer.placement_target = Some(PlacementTarget::Anchor(target));
+                layer.placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
+            }),
+        )
+        .unwrap();
+    }
+    let viewport = ViewportMetrics::new([240., 180.]);
+    tree.layout(LayoutPass::new(viewport));
+    assert_eq!(
+        [upstream, dependent].map(|root| geometry(&tree, root).width),
+        [60., 60.]
+    );
+    tree.detach_subtree(anchor).unwrap();
+    tree.layout(LayoutPass::new(viewport));
+    let live = [upstream, dependent].map(|root| tree.layer_placement(root).unwrap());
+    assert_eq!(live.map(|placed| placed.bounds.width), [60., 60.]);
+
+    let clean = tree.clean_layout_rects(Some(surface), viewport, &mut TextLayoutCache::new(), 1.);
+    assert!(clean.contains(&(other, tree.local_bounds(other).unwrap())));
+    for (node, bounds) in clean {
+        assert!(![upstream, dependent, grandchild].contains(&node));
+        assert_eq!(tree.local_bounds(node), Some(bounds));
+    }
+    assert_eq!(
+        [upstream, dependent].map(|root| tree.layer_placement(root).unwrap()),
+        live
     );
 }
 

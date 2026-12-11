@@ -531,12 +531,18 @@ impl InlineEdgePrecedence {
 impl UiTree {
     /// Resolves the current lexical direction using the presenting surface's default.
     pub fn resolved_layout_direction(&self, node: NodeId) -> Direction {
-        let fallback = self.layout.direction(node);
-        std::iter::successors(Some(node), |&node| self.parent(node))
-            .filter_map(|node| self.authored_layout_direction(node))
-            .find(|direction| *direction != LayoutDirection::Inherit)
-            .unwrap_or_default()
-            .resolve(fallback)
+        self.lexical_layout_direction(Some(node))
+            .unwrap_or_else(|| self.layout.direction(node))
+    }
+
+    pub(crate) fn lexical_layout_direction(&self, node: Option<NodeId>) -> Option<Direction> {
+        std::iter::successors(node, |&node| self.parent(node)).find_map(|node| {
+            match self.authored_layout_direction(node)? {
+                LayoutDirection::Inherit => None,
+                LayoutDirection::Ltr => Some(Direction::Ltr),
+                LayoutDirection::Rtl => Some(Direction::Rtl),
+            }
+        })
     }
 
     /// Re-solves the surface in empty Taffy scratch storage for testing. Placed layers
@@ -553,7 +559,10 @@ impl UiTree {
     ) -> Vec<(NodeId, Rect)> {
         let metrics = metrics.normalized();
         let scope = LayoutScope::new(self, root);
-        let direction = self.resolved_layout_direction_for_surface(scope.surface);
+        let presented = self.layout.surface(scope.surface);
+        let direction = presented
+            .viewport
+            .map_or(self.root_direction, |_| presented.direction);
         let mut spatial = SpatialCache::default();
         let mut scratch = LayoutState {
             queries: self.layout.queries.clone(),
@@ -615,6 +624,7 @@ impl UiTree {
             viewport: metrics,
             scope: &scope,
             previous: SurfaceLayout::default(),
+            direction_changed: false,
             root_direction: direction,
             resolved: &mut styles,
             cold,
@@ -631,23 +641,13 @@ impl UiTree {
         let mut measure =
             text_leaf_measure(text, self.id(), scale, |_, _, _, _, _| SolverSize::ZERO);
         let mut graph = PlacementGraph::default();
-        self.order_layer_placements(&mut graph, |root| {
+        self.order_layer_placements(&mut graph, false, |root| {
             scope.includes(&self.layout.nodes, &self.layers, root)
         });
-        let mut unavailable: FxHashSet<_> = graph.unresolved().collect();
+        graph.visit_ready(|root| !self.retain_detached_placement(root));
         let initial: Vec<_> = graph
-            .ready()
-            .filter_map(|root| {
-                if self.retain_detached_placement(root) {
-                    unavailable.insert(root);
-                }
-                Some((root, self.placement_status(root)?))
-            })
-            .chain(
-                graph
-                    .unresolved()
-                    .filter_map(|root| Some((root, self.placement_status(root)?))),
-            )
+            .roots()
+            .filter_map(|root| Some((root, self.stored_placement_status(root)?)))
             .collect();
         let mut projection = self.layer_projections.clone();
         for &(root, _) in &initial {
@@ -681,9 +681,6 @@ impl UiTree {
         publish_clean_bounds(tree);
         tree.refresh_sticky_offsets_in(None, |_, _| {});
         for root in graph.ready() {
-            if unavailable.contains(&root) {
-                continue;
-            }
             let geometry = tree.layer_geometry(root);
             let (_, plan, size) = measure_overlay(geometry, None, [0.0; 2], |placement| {
                 solve_layout_root(
@@ -708,7 +705,7 @@ impl UiTree {
             .keys()
             .filter(|&node| {
                 scope.includes(&tree.layout.nodes, &tree.layers, node)
-                    && (unavailable.is_empty() || !unavailable.contains(&tree.layout.root_of(node)))
+                    && !graph.is_unavailable(tree.layout.root_of(node))
             })
             .map(|node| (node, layout_rect(tree.layout.nodes[node].measured)))
             .collect()
@@ -1449,7 +1446,6 @@ pub(crate) struct LayoutState {
     roots: FxHashSet<NodeId>,
     pending: FxHashMap<NodeId, PendingLayout>,
     default_surface: SurfaceLayout,
-    full_viewport_dirty: bool,
     surfaces: SparseSecondaryMap<NodeId, SurfaceLayout>,
     root_sizing: SparseSecondaryMap<NodeId, RootSizing>,
     reveal_natural_boxes: SparseSecondaryMap<NodeId, RevealBox>,
@@ -1494,7 +1490,6 @@ struct SurfaceLayout {
     text_input: Option<(FontScope, f32, Option<f32>)>,
     direction: Direction,
     direction_override: Option<Direction>,
-    direction_dirty: bool,
     dirty_visuals: bool,
 }
 
@@ -1506,6 +1501,7 @@ struct LayoutSyncArgs<'a, TextUnits> {
     viewport: ViewportMetrics,
     scope: &'a LayoutScope,
     previous: SurfaceLayout,
+    direction_changed: bool,
     root_direction: Direction,
     resolved: &'a mut ResolvedStyles,
     cold: bool,
@@ -1515,6 +1511,32 @@ struct LayoutSyncArgs<'a, TextUnits> {
 struct LayoutScope {
     surface: Option<NodeId>,
     all_roots: bool,
+}
+
+struct LayoutPassGuard<'a> {
+    tree: &'a mut UiTree,
+    scope: &'a LayoutScope,
+    previous_scope: Option<NodeId>,
+    finished: bool,
+}
+
+impl Drop for LayoutPassGuard<'_> {
+    fn drop(&mut self) {
+        let layout = &mut self.tree.layout;
+        layout.placement_scope = self.previous_scope;
+        if self.finished {
+            return;
+        }
+        // A leaf callback can unwind after the base geometry has been published.
+        // Schedule a fresh solve even if that publication already drained pending work.
+        layout.measures.clear();
+        layout.surface_mut(self.scope).viewport = None;
+        if self.scope.all_roots {
+            for (_, surface) in &mut layout.surfaces {
+                surface.viewport = None;
+            }
+        }
+    }
 }
 
 fn flattened_children(
@@ -1703,11 +1725,17 @@ impl LayoutState {
             .find(|&node| !self.nodes[node].contents)
     }
 
+    fn surface(&self, root: Option<NodeId>) -> &SurfaceLayout {
+        root.and_then(|id| self.surfaces.get(id))
+            .unwrap_or(&self.default_surface)
+    }
+
     fn surface_mut(&mut self, scope: &LayoutScope) -> &mut SurfaceLayout {
+        let default = self.default_surface;
         scope
             .surface
             .and_then(|id| self.surfaces.entry(id))
-            .map_or(&mut self.default_surface, |entry| entry.or_default())
+            .map_or(&mut self.default_surface, |entry| entry.or_insert(default))
     }
 
     fn has_pending(&self, scope: &LayoutScope, layers: &LayerStack) -> bool {
@@ -1968,6 +1996,7 @@ impl LayoutState {
             viewport,
             scope,
             previous,
+            direction_changed,
             root_direction,
             resolved,
             cold,
@@ -1991,7 +2020,7 @@ impl LayoutState {
                 }
             }
         }
-        if cold && (self.default_surface.viewport.is_some() || !self.surfaces.is_empty()) {
+        if cold {
             // The thread-local style arena was recreated. Repopulate each surface on demand.
             for (id, entry) in self
                 .nodes
@@ -2013,7 +2042,7 @@ impl LayoutState {
             (work.style && scope.includes(nodes, layers, node)).then_some(node)
         }));
         self.root_direction = root_direction;
-        if previous.direction != root_direction || previous.direction_dirty {
+        if direction_changed {
             stack.extend(
                 self.roots
                     .iter()
@@ -2049,20 +2078,6 @@ impl LayoutState {
                                 && scope.includes(nodes, layers, child)
                         }),
                 );
-
-                // Scoped and full passes share resolved directions on overlapping roots.
-                if scope.surface.is_some() && self.default_surface.direction != root_direction {
-                    self.default_surface.direction_dirty = true;
-                }
-                if !self.surfaces.is_empty() {
-                    let surface = layout_surface_of(nodes, layers, node);
-                    if Some(surface) != scope.surface
-                        && let Some(other) = self.surfaces.get_mut(surface)
-                        && other.direction != root_direction
-                    {
-                        other.direction_dirty = true;
-                    }
-                }
             }
         }
         if styles.has_topology_or_axis_sizing() || !self.parent_placements.is_empty() {
@@ -2301,6 +2316,10 @@ impl UiTree {
         if std::mem::replace(&mut node.authored_direction, authored) == authored {
             return;
         }
+        self.invalidate_inheriting_direction_descendants(root);
+    }
+
+    pub(crate) fn invalidate_inheriting_direction_descendants(&mut self, root: NodeId) {
         let mut stack = std::mem::take(&mut self.layout.stack);
         stack.extend_from_slice(self.children(root));
         while let Some(child) = stack.pop() {
@@ -2314,16 +2333,6 @@ impl UiTree {
             }
         }
         self.layout.stack = stack;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn resolved_layout_direction_for_surface(&self, surface: Option<NodeId>) -> Direction {
-        surface
-            .and_then(|id| self.layout.surfaces.get(id))
-            .filter(|layout| layout.viewport.is_some())
-            .unwrap_or(&self.layout.default_surface)
-            .direction_override
-            .unwrap_or(self.root_direction)
     }
 
     /// Sets or removes the split scope established by this node's content box.
@@ -2385,10 +2394,11 @@ impl UiTree {
         if state.surfaces.is_empty() {
             return &state.default_surface;
         }
-        state.surfaces.get(id).unwrap_or_else(|| {
-            let root = layout_surface_of(&state.nodes, &self.layers, id);
-            state.surfaces.get(root).unwrap_or(&state.default_surface)
-        })
+        state.surface(Some(self.layout_surface_root(id)))
+    }
+
+    pub(crate) fn layout_surface_root(&self, id: NodeId) -> NodeId {
+        layout_surface_of(&self.layout.nodes, &self.layers, id)
     }
 
     pub(crate) fn layout_view(&self, id: NodeId) -> Option<ViewportMetrics> {
@@ -2732,25 +2742,19 @@ impl UiTree {
     }
 
     /// Reports whether this pass would update the surface's layout or coordinate mapping.
-    /// Includes pending floating remeasurement, and projection refreshes on scoped passes.
+    /// Includes floating refreshes that can change measurement or retire a presentation.
     /// This does not track editor reveal or application-owned virtual rows.
     pub fn needs_layout(&self, pass: &LayoutPass<'_>) -> bool {
         let layout = &self.layout;
         let scope = LayoutScope::new(self, pass.root.map(|(root, _)| root));
-        let previous = if let Some((root, sizing)) = pass.root {
+        if let Some((root, sizing)) = pass.root {
             if self.kind(root).is_none() || layout.is_exiting(root) {
                 return false;
             }
             if layout.root_sizing.get(root) != Some(&sizing) {
                 return true;
             }
-            let Some(previous) = scope.surface.and_then(|root| layout.surfaces.get(root)) else {
-                return true;
-            };
-            previous
-        } else {
-            &layout.default_surface
-        };
+        }
         let snap = pass.pixel_snap();
         let text_input = pass.text.as_ref().map(|(cache, scale)| {
             (
@@ -2759,20 +2763,57 @@ impl UiTree {
                 snap.map(|(scale, _)| scale),
             )
         });
-        let placement_pending = if scope.all_roots {
-            layout.placement_work.values().any(|work| work.remeasure)
-        } else {
-            layout.has_placement_work(&scope, true)
+        let viewport = Some(pass.metrics.normalized());
+        let direction = pass.direction.unwrap_or(self.root_direction);
+        let differs = |previous: &SurfaceLayout| {
+            previous.viewport != viewport
+                || previous.direction_override != pass.direction
+                || previous.direction != direction
+                || (previous.snap, previous.mapping, previous.text_input)
+                    != (snap, pass.mapping, text_input)
         };
-        previous.viewport != Some(pass.metrics.normalized())
-            || previous.direction_override != pass.direction
-            || previous.direction != pass.direction.unwrap_or(self.root_direction)
-            || previous.direction_dirty
-            || (previous.snap, previous.mapping, previous.text_input)
-                != (snap, pass.mapping, text_input)
-            || scope.all_roots && layout.full_viewport_dirty
-            || placement_pending
+        differs(layout.surface(scope.surface))
+            || scope.all_roots && layout.surfaces.iter().any(|(_, surface)| differs(surface))
             || layout.has_pending(&scope, &self.layers)
+            || self.needs_placement_layout(&scope)
+    }
+
+    fn needs_placement_layout(&self, scope: &LayoutScope) -> bool {
+        let layout = &self.layout;
+        if !scope.all_roots {
+            return layout.has_placement_work(scope, true);
+        }
+        if layout.placement_work.values().any(|work| work.remeasure) {
+            return true;
+        }
+        if !layout.has_placement_work(scope, false) {
+            return false;
+        }
+        self.layer_placement_dependencies(true)
+            .any(|(root, dependencies)| {
+                let surface = self.layout_surface_root(root);
+                if !layout
+                    .placement_work
+                    .get(&surface)
+                    .is_some_and(|work| work.refresh)
+                {
+                    return false;
+                }
+                // A dependent can only confirm reuse after its upstream projections settle.
+                self.layers
+                    .layer(root)
+                    .is_some_and(|layer| layer.hide_when_detached)
+                    || !self.retain_detached_placement(root)
+                        && (dependencies
+                            .into_iter()
+                            .flatten()
+                            .any(|node| self.layers.is_positioned(self.routed_root(node)))
+                            || reusable_overlay_plan(
+                                self.layer_geometry(root),
+                                self.placement_measurement(root),
+                            )
+                            .is_none())
+            })
     }
 
     /// Enables or resets per-root counts of calls into the layout solver.
@@ -2815,7 +2856,7 @@ impl UiTree {
         work.external |= self.layout.placing.is_none() && !self.layout.applying_feedback;
     }
 
-    fn placement_input_is_external(&self, surface: NodeId) -> bool {
+    pub(crate) fn placement_input_is_external(&self, surface: NodeId) -> bool {
         self.layout
             .placing
             .map_or(!self.layout.applying_feedback, |external| {
@@ -2847,12 +2888,11 @@ impl UiTree {
 
     /// Whether the presenting surface has published geometry and has no pending layout work.
     pub fn has_settled_surface_layout(&self, surface: NodeId) -> bool {
+        let scope = LayoutScope::new(self, Some(surface));
         self.kind(surface).is_some()
-            && self.layout_view(surface).is_some()
-            && (self.layout.pending.is_empty()
-                || !self
-                    .layout
-                    .has_pending(&LayoutScope::new(self, Some(surface)), &self.layers))
+            && self.layout.surface(scope.surface).viewport.is_some()
+            && !self.layout.has_pending(&scope, &self.layers)
+            && !self.layout.has_placement_work(&scope, true)
     }
 
     /// Reveals the current row after placement has fit this opening to the viewport.
@@ -2894,13 +2934,6 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn has_pending_nav_layout(&self, surface: NodeId) -> bool {
-        !self.layout.pending.is_empty()
-            && self
-                .layout
-                .has_pending(&LayoutScope::new(self, Some(surface)), &self.layers)
-    }
-
     /// Lays out pending branches and publishes the resulting input geometry.
     pub fn layout(&mut self, pass: LayoutPass<'_>) {
         self.with_layout_publication(|tree| tree.layout_pass(pass));
@@ -2925,24 +2958,14 @@ impl UiTree {
         }
         let scope = LayoutScope::new(self, root.map(|(id, _)| id));
         let previous_scope = std::mem::replace(&mut self.layout.placement_scope, scope.surface);
-        let surface = self.layout.surface_mut(&scope);
-        if (surface.snap, surface.mapping) != (snap, mapping) {
-            surface.snap = snap;
-            surface.mapping = mapping;
-            surface.dirty_visuals = true;
-            self.dirty_visuals = true;
-            self.invalidate_pointer_geometry();
-            if let Some(surface) = scope.surface {
-                self.request_placement_refresh(surface);
-            } else if self.layers.len() != 0 {
-                for root in self.layout.roots.iter().copied() {
-                    let surface = layout_surface_of(&self.layout.nodes, &self.layers, root);
-                    let work = self.layout.placement_work.entry(surface).or_default();
-                    work.refresh = true;
-                    work.external |= !self.layout.applying_feedback;
-                }
-            }
-        }
+        let mut guard = LayoutPassGuard {
+            tree: self,
+            scope: &scope,
+            previous_scope,
+            finished: false,
+        };
+        let tree = &mut *guard.tree;
+        tree.set_layout_mapping(&scope, snap, mapping);
         let measure = |id,
                        kind: &NodeKind,
                        style: ResolvedTextStyle<'_>,
@@ -2960,18 +2983,13 @@ impl UiTree {
             })
         };
         if let Some((cache, scale)) = text {
-            let raw_scale = mapping.map_or(scale, SurfaceMapping::scale);
-            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
-                raw_scale
-            } else {
-                1.0
-            };
-            layout_with_text(self, (metrics, direction), &scope, cache, scale, measure);
+            let scale = layout_scale(mapping.map_or(scale, SurfaceMapping::scale));
+            layout_with_text(tree, (metrics, direction), &scope, cache, scale, measure);
         } else {
-            self.set_layout_text_input(&scope, None);
+            tree.set_layout_text_input(&scope, None);
             let mut measure = measure;
             layout_surface(
-                self,
+                tree,
                 (metrics, direction),
                 &scope,
                 |input| {
@@ -2989,9 +3007,46 @@ impl UiTree {
                 |_, _| {},
             );
         }
-        self.settle_layer_reveals(&scope);
-        self.settle_nav_continuations(scope.surface);
-        self.layout.placement_scope = previous_scope;
+        tree.settle_layer_reveals(&scope);
+        tree.settle_nav_continuations(scope.surface);
+        guard.finished = true;
+    }
+
+    fn set_layout_mapping(
+        &mut self,
+        scope: &LayoutScope,
+        snap: Option<(f32, [f32; 2])>,
+        mapping: Option<SurfaceMapping>,
+    ) {
+        let update = |surface: &mut SurfaceLayout| {
+            if (surface.snap, surface.mapping) == (snap, mapping) {
+                return false;
+            }
+            surface.snap = snap;
+            surface.mapping = mapping;
+            surface.dirty_visuals = true;
+            true
+        };
+        let mut changed = update(self.layout.surface_mut(scope));
+        if scope.all_roots {
+            for (_, surface) in &mut self.layout.surfaces {
+                changed |= update(surface);
+            }
+        }
+        if changed {
+            self.dirty_visuals = true;
+            self.invalidate_pointer_geometry();
+            if let Some(surface) = scope.surface {
+                self.request_placement_refresh(surface);
+            } else if self.layers.len() != 0 {
+                for root in self.layout.roots.iter().copied() {
+                    let surface = layout_surface_of(&self.layout.nodes, &self.layers, root);
+                    let work = self.layout.placement_work.entry(surface).or_default();
+                    work.refresh = true;
+                    work.external |= !self.layout.applying_feedback;
+                }
+            }
+        }
     }
 
     fn set_layout_text_input(&mut self, scope: &LayoutScope, next: Option<(FontScope, f32)>) {
@@ -2999,7 +3054,16 @@ impl UiTree {
         // A geometric density change can move an editor's snapped text origin.
         let next =
             next.map(|(fonts, raster)| (fonts, raster, surface.snap.map(|(scale, _)| scale)));
-        if std::mem::replace(&mut surface.text_input, next) != next && surface.viewport.is_some() {
+        let update = |surface: &mut SurfaceLayout| {
+            std::mem::replace(&mut surface.text_input, next) != next && surface.viewport.is_some()
+        };
+        let mut changed = update(surface);
+        if scope.all_roots {
+            for (_, surface) in &mut self.layout.surfaces {
+                changed |= update(surface);
+            }
+        }
+        if changed {
             if scope.all_roots {
                 self.invalidate_text_measurements();
             } else {
@@ -3194,14 +3258,19 @@ fn layout_surface(
     let metrics = metrics.normalized();
     let direction = direction_override.unwrap_or(tree.root_direction);
     let layout = &mut tree.layout;
-    let mixed_viewports = scope.all_roots && layout.full_viewport_dirty;
     let surface = layout.surface_mut(scope);
     let mut previous = *surface;
     surface.direction_override = direction_override;
-    if mixed_viewports {
-        previous.viewport = None;
+    let mut direction_changed = previous.direction != direction;
+    if scope.all_roots {
+        for (_, surface) in &mut layout.surfaces {
+            if surface.viewport != Some(metrics) {
+                previous.viewport = None;
+            }
+            direction_changed |= surface.direction != direction;
+            surface.direction_override = direction_override;
+        }
     }
-    let direction_changed = previous.direction != direction || previous.direction_dirty;
     let same_view = previous.viewport == Some(metrics) && !direction_changed;
     if same_view
         && !layout.has_pending(scope, &tree.layers)
@@ -3244,7 +3313,7 @@ fn layout_surface(
     }
     let viewport_changed = previous.viewport != Some(metrics);
     let external = viewport_changed
-        || previous.direction != direction
+        || direction_changed
         || layout
             .pending
             .iter()
@@ -3269,6 +3338,7 @@ fn layout_surface(
         viewport: metrics,
         scope,
         previous,
+        direction_changed,
         root_direction: direction,
         resolved: &mut resolved,
         cold,
@@ -3328,17 +3398,12 @@ fn layout_surface(
     let surface = layout.surface_mut(scope);
     surface.viewport = Some(metrics);
     surface.direction = direction;
-    surface.direction_dirty = false;
     if scope.all_roots {
-        layout.full_viewport_dirty = false;
         for (_, surface) in &mut layout.surfaces {
             surface.viewport = Some(metrics);
+            surface.direction = direction;
+            surface.dirty_visuals |= viewport_changed || direction_changed;
         }
-    } else {
-        layout.full_viewport_dirty |= layout
-            .default_surface
-            .viewport
-            .is_some_and(|view| view != metrics);
     }
     layout
         .pending
@@ -3424,7 +3489,7 @@ fn layout_placements(
             if candidates.contains(&root) {
                 tree.invalidate_layer_measurement(root);
             }
-            return false;
+            return Some(false);
         }
         let geometry = tree.layer_geometry(root);
         let previous = tree
@@ -3441,7 +3506,7 @@ fn layout_placements(
             let surface = tree.layers.surface(root).unwrap_or(root);
             tree.publish_settled_layout(tree.placement_input_is_external(surface));
         }
-        metrics_changed
+        Some(metrics_changed)
     });
     (solved, changed)
 }
@@ -3457,10 +3522,11 @@ fn reusable_overlay_plan(
 ) -> Option<Option<FitPlan>> {
     let measurement = measurement?;
     let plan = geometry.and_then(|geometry| geometry.plan(measurement.natural));
-    let unchanged = geometry.is_none_or(|geometry| {
-        geometry.base() == measurement.base
-            && geometry.constraints(plan, measurement.base) == measurement.applied
+    let base = geometry.map_or(PlacementMeasure::UNCONSTRAINED, LayerGeometry::base);
+    let constraints = geometry.map_or(base.constraints, |geometry| {
+        geometry.constraints(plan, base)
     });
+    let unchanged = base == measurement.base && constraints == measurement.applied;
     unchanged.then_some(plan)
 }
 
@@ -3499,9 +3565,10 @@ impl UiTree {
     fn order_layer_placements(
         &self,
         graph: &mut PlacementGraph,
+        include_detach_checks: bool,
         includes: impl Fn(NodeId) -> bool,
     ) {
-        for (root, dependencies) in self.positioned_layer_dependencies() {
+        for (root, dependencies) in self.layer_placement_dependencies(include_detach_checks) {
             if !self.layout.is_exiting(root) && includes(root) {
                 graph.insert(root, dependencies);
             }
@@ -3514,7 +3581,7 @@ impl UiTree {
         scope: &LayoutScope,
         measuring: bool,
         external: bool,
-        mut settle: impl FnMut(&mut Self, NodeId) -> bool,
+        mut settle: impl FnMut(&mut Self, NodeId) -> Option<bool>,
     ) {
         if self.layout.placing.is_some() {
             return;
@@ -3530,16 +3597,32 @@ impl UiTree {
                         .is_some_and(|work| work.refresh))
         };
         self.layout.placing = Some(external);
-        self.retire_detached_layers_matching(None, includes, true);
+        self.retire_invalid_layer_sources(includes);
         let mut graph = std::mem::take(&mut self.layout.placement_graph);
-        self.order_layer_placements(&mut graph, |root| includes(self, root));
-        for root in graph.ready() {
-            if settle(self, root) {
-                self.publish_placement_metrics_change(self.layers.surface(root).unwrap_or(root));
+        self.order_layer_placements(&mut graph, true, |root| includes(self, root));
+        graph.visit_ready(|root| {
+            let Some(surface) = self.layers.surface(root) else {
+                return true;
+            };
+            if self.retire_layer_with_detached_anchor(root, measuring)
+                || !self.layers.is_positioned(root)
+            {
+                return true;
             }
-        }
+            match settle(self, root) {
+                Some(metrics_changed) => {
+                    if metrics_changed {
+                        self.publish_placement_metrics_change(surface);
+                    }
+                    true
+                }
+                None => false,
+            }
+        });
         for root in graph.unresolved() {
-            if self.clear_overlay_placement(root, PlacementStatus::Unprojectable) {
+            if self.layers.is_positioned(root)
+                && self.clear_overlay_placement(root, PlacementStatus::Unprojectable)
+            {
                 self.publish_placement_metrics_change(self.layers.surface(root).unwrap_or(root));
             }
         }
@@ -3563,7 +3646,7 @@ impl UiTree {
         self.with_layout_publication(|tree| {
             tree.visit_layer_placements(&scope, false, false, |tree, root| {
                 if tree.retain_detached_placement(root) {
-                    return false;
+                    return Some(false);
                 }
                 let geometry = tree.layer_geometry(root);
                 let Some(plan) = reusable_overlay_plan(geometry, tree.placement_measurement(root))
@@ -3571,10 +3654,10 @@ impl UiTree {
                     let surface = layout_surface_of(&tree.layout.nodes, &tree.layers, root);
                     let work = tree.layout.placement_work.entry(surface).or_default();
                     work.remeasure = true;
-                    return false;
+                    return None;
                 };
                 let size = tree.layout.nodes[root].measured.size;
-                tree.settle_layer_geometry(root, geometry, plan, [size.width, size.height])
+                Some(tree.settle_layer_geometry(root, geometry, plan, [size.width, size.height]))
             });
         });
     }
@@ -3852,6 +3935,66 @@ mod tests {
         let ordered = tree.layout.placement_graph.order_count;
         tree.layout(pass());
         assert_eq!(tree.layout.placement_graph.order_count, ordered);
+    }
+
+    #[test]
+    fn clean_layout_preserves_the_raw_placement_of_a_revoked_domain_hit() {
+        use crate::{
+            SeatId,
+            behaviors::{PortalClip, PortalModal},
+        };
+
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let style = NodeStyle::default().with(|style| {
+            style.width = Length::Px(80.0);
+            style.height = Length::Px(30.0);
+        });
+        let panel = tree
+            .spawn_child(surface, NodeKind::Box, style.clone())
+            .unwrap();
+        let popup = tree.spawn_child(panel, NodeKind::Box, style).unwrap();
+        let metrics = ViewportMetrics::new([240.0, 180.0]);
+        tree.layout(LayoutPass::new(metrics));
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        let registration = tree
+            .register_domain_hit(host, panel, 1_i64.into(), 1, Rect::new(9.0, 5.0, 7.0, 3.0))
+            .unwrap();
+        tree.open_portal(
+            host,
+            Layer::new(popup, LayerKind::Persistent),
+            None,
+            Some(&registration.hit()),
+            SeatId::PRIMARY,
+        )
+        .unwrap();
+        tree.layout(LayoutPass::new(metrics));
+        let placed = tree.layer_placement(popup).unwrap();
+        assert_eq!(
+            tree.stored_placement_status(popup),
+            Some(PlacementStatus::Placed(placed))
+        );
+        drop(registration);
+        assert_eq!(tree.opening_id(popup), None);
+        assert!(!tree.portal_is_live(popup));
+
+        let snapshot = |tree: &UiTree| {
+            (
+                tree.layer_placement(popup),
+                tree.stored_placement_status(popup),
+                tree.layer_projections.get(popup).copied(),
+                tree.visual_bounds(popup),
+            )
+        };
+        let before = snapshot(&tree);
+        assert_eq!(before.0, Some(placed));
+        assert!(before.2.is_some());
+        tree.clean_layout_rects(Some(surface), metrics, &mut TextLayoutCache::new(), 1.0);
+        assert_eq!(snapshot(&tree), before);
+        tree.layout(LayoutPass::new(metrics));
+        assert!(!tree.layers.contains(popup));
     }
 
     #[test]

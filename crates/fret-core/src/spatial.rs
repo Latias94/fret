@@ -11,6 +11,8 @@ use crate::{
 
 pub(crate) type Matrix4 = [[f32; 4]; 4];
 
+const NEAR_W: f64 = 1.0e-4_f32 as f64;
+
 pub(crate) fn multiply_matrices(left: Matrix4, right: Matrix4) -> Matrix4 {
     right.map(|[x, y, z, w]| {
         std::array::from_fn(|row| {
@@ -105,20 +107,6 @@ impl TransformSpace {
     }
 }
 
-impl From<Homography2d> for TransformSpace {
-    fn from(Homography2d([horizontal, vertical, offset]): Homography2d) -> Self {
-        let column =
-            |[horizontal, vertical, divisor]: [f32; 3]| [horizontal, vertical, 0.0, divisor];
-        let space = Self::Projective([
-            column(horizontal),
-            column(vertical),
-            [0.0, 0.0, 1.0, 0.0],
-            column(offset),
-        ]);
-        space.snap_affine().map_or(space, Self::Affine)
-    }
-}
-
 fn snap_world((scale, origin): (f32, [f32; 2]), world: Affine2d) -> Option<PixelSnap> {
     let world = if origin == [0.0; 2] {
         world
@@ -192,31 +180,80 @@ fn projected_clip(view: Rect, contour: ClipContour<'_>, space: TransformSpace) -
         }
     }
 
-    let axis = usize::from(contour.axes[1]);
-    let [min, size] = if axis == 0 {
-        [contour.bounds.x, contour.bounds.width]
-    } else {
-        [contour.bounds.y, contour.bounds.height]
+    view.intersection(clip_plane_to_contour(
+        view,
+        Homography2d::IDENTITY,
+        contour,
+        space,
+    )?)
+}
+
+fn clip_plane_to_contour(
+    rect: Rect,
+    plane: Homography2d,
+    contour: ClipContour<'_>,
+    space: TransformSpace,
+) -> Option<Rect> {
+    if contour.is_empty() {
+        return None;
     }
-    .map(f64::from);
-    let inverse = space.homography().inverse()?.0;
-    let divisor = inverse.map(|column| f64::from(column[2]));
-    let position = inverse.map(|column| f64::from(column[axis]));
-    let lower = std::array::from_fn(|axis| position[axis] - min * divisor[axis]);
-    let upper = std::array::from_fn(|axis| (min + size) * divisor[axis] - position[axis]);
-    let near = [
-        -divisor[0],
-        -divisor[1],
-        f64::from(1.0e-4_f32).recip() - divisor[2],
+    let into_contour = space.homography().inverse()?.compose(plane);
+    let divisor = into_contour.0.map(|column| f64::from(column[2]));
+    let surface_depth = plane.0.map(|column| f64::from(column[2]));
+    let [x, y, w] = surface_depth;
+    // The contour's forward w is surface_depth / divisor. The divisor can be
+    // arbitrarily small on the visible side of the contour's plane.
+    let depths = [
+        [x, y, w - NEAR_W],
+        divisor,
+        std::array::from_fn(|i| surface_depth[i] - NEAR_W * divisor[i]),
     ];
-    let [left, top, width, height] = [view.x, view.y, view.width, view.height].map(f64::from);
+    clip_mapped_rect(rect, into_contour, contour.bounds, contour.axes, &depths)
+}
+
+/// Bounds the part of a local rectangle that projects into a surface rectangle.
+/// Clipping in the local plane keeps the forward near plane and handles views that cross a horizon.
+pub(crate) fn clip_projected_rect(rect: Rect, plane: Homography2d, view: Rect) -> Option<Rect> {
+    let [x, y, w] = plane.0.map(|column| f64::from(column[2]));
+    clip_mapped_rect(rect, plane, view, [true; 2], &[[x, y, w - NEAR_W]])
+}
+
+fn clip_mapped_rect(
+    rect: Rect,
+    projection: Homography2d,
+    clip: Rect,
+    axes: [bool; 2],
+    depths: &[[f64; 3]],
+) -> Option<Rect> {
+    let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+    if ![left, top, width, height].into_iter().all(f64::is_finite) || width < 0.0 || height < 0.0 {
+        return None;
+    }
+    let divisor = projection.0.map(|column| f64::from(column[2]));
+    let edges = [[clip.x, clip.width], [clip.y, clip.height]];
+    let edges = axes
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, clips)| clips)
+        .flat_map(|(axis, _)| {
+            let [min, size] = edges[axis].map(f64::from);
+            let pos = projection.0.map(|column| f64::from(column[axis]));
+            [
+                std::array::from_fn(|i| pos[i] - min * divisor[i]),
+                std::array::from_fn(|i| (min + size) * divisor[i] - pos[i]),
+            ]
+        });
     let (right, bottom) = (left + width, top + height);
-    let mut polygon = [[0.0; 2]; 7];
+    // A rectangular subject gains at most one vertex per half-plane.
+    let mut polygon = [[0.0; 2]; 11];
     polygon[..4].copy_from_slice(&[[left, top], [right, top], [right, bottom], [left, bottom]]);
     let mut len = 4_usize;
-    for [nx, ny, offset] in [lower, upper, near] {
+    for [nx, ny, offset] in depths.iter().copied().chain(edges) {
+        if ![nx, ny, offset].into_iter().all(f64::is_finite) {
+            return None;
+        }
         let distance = |[horizontal, vertical]: [f64; 2]| nx * horizontal + ny * vertical + offset;
-        let mut clipped = [[0.0; 2]; 7];
+        let mut clipped = [[0.0; 2]; 11];
         let mut count = 0;
         let mut from = *polygon.get(len.checked_sub(1)?)?;
         let mut start = distance(from);
@@ -240,15 +277,23 @@ fn projected_clip(view: Rect, contour: ClipContour<'_>, space: TransformSpace) -
         polygon = clipped;
         len = count;
     }
+    let polygon = &polygon[..len];
+    if polygon.is_empty()
+        || !depths
+            .iter()
+            .all(|&[nx, ny, offset]| polygon.iter().any(|&[x, y]| nx * x + ny * y + offset > 0.0))
+    {
+        return None;
+    }
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
-    for point in &polygon[..len] {
+    for point in polygon {
         for axis in 0..2 {
             min[axis] = min[axis].min(point[axis]);
             max[axis] = max[axis].max(point[axis]);
         }
     }
-    view.intersection(Rect::new(
+    Some(Rect::new(
         min[0] as f32,
         min[1] as f32,
         (max[0] - min[0]) as f32,
@@ -664,7 +709,7 @@ impl UiTree {
         &self,
         id: NodeId,
         viewport: Rect,
-        surface_to_plane: Option<TransformSpace>,
+        plane_to_surface: Option<Homography2d>,
     ) -> Option<Rect> {
         viewport.intersection(viewport)?;
         let mut clip = viewport;
@@ -673,8 +718,11 @@ impl UiTree {
             false,
             |_| false,
             |contour, world| {
-                let space = surface_to_plane.map_or(world, |plane| plane.compose(world));
-                clip = projected_clip(clip, contour, space)?;
+                clip = if let Some(plane) = plane_to_surface {
+                    clip_plane_to_contour(clip, plane, contour, world)?.intersection(clip)?
+                } else {
+                    projected_clip(clip, contour, world)?
+                };
                 Some(())
             },
         )?;
@@ -853,11 +901,8 @@ impl UiTree {
                         )
                     }),
                     _ => world.homography().inverse().and_then(|inverse| {
-                        clip_overlap(
-                            inverse.bounds(clipped)?,
-                            inverse.compose(transform.homography()).bounds(bounds)?,
-                            closed,
-                        )
+                        let local = inverse.compose(transform.homography()).bounds(bounds)?;
+                        clip_projected_rect(local, world.homography(), clipped)
                     }),
                 };
                 part.is_some_and(|part| contour_overlaps(contour, part, closed))
@@ -1000,7 +1045,7 @@ mod tests {
         let anchor = tree
             .spawn_child(root, NodeKind::Box, NodeStyle::default())
             .unwrap();
-        let inverse = tree.world_homography(root).unwrap().inverse().unwrap();
+        let plane = tree.world_homography(root).unwrap();
         let viewport = Rect::new(-10.0, -100.0, 80.0, 200.0);
         assert_eq!(tree.clip_in_surface(anchor), Some(ClipContour::UNBOUNDED));
         let surface_clip = tree
@@ -1017,22 +1062,26 @@ mod tests {
             "{surface_clip:?}"
         );
         assert_eq!(
-            tree.clip_in_plane(root, viewport, Some(inverse.into())),
+            tree.clip_in_plane(root, viewport, Some(plane)),
             Some(viewport),
         );
-        let clip = tree
-            .clip_in_plane(anchor, viewport, Some(inverse.into()))
-            .unwrap();
+        let clip = tree.clip_in_plane(anchor, viewport, Some(plane)).unwrap();
         assert!(clip.x.abs() < 1e-4, "{clip:?}");
         assert!((clip.width - 40.0).abs() < 1e-4, "{clip:?}");
         assert_eq!((clip.y, clip.height), (viewport.y, viewport.height));
         assert_eq!(
-            tree.clip_in_plane(
-                anchor,
-                Rect::new(-20.0, -100.0, 10.0, 200.0),
-                Some(inverse.into()),
-            ),
+            tree.clip_in_plane(anchor, Rect::new(-20.0, -100.0, 10.0, 200.0), Some(plane),),
             None,
         );
     }
+}
+#[test]
+fn viewport_crossing_an_inverse_horizon_keeps_the_visible_local_slice() {
+    let plane = Homography2d([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let local = Rect::new(0.0, 0.0, 4.0, 2.0);
+    let view = Rect::new(0.5, 0.0, 1.0, 1.0);
+    assert_eq!(
+        clip_projected_rect(local, plane, view),
+        Some(Rect::new(1.0, 0.0, 3.0, 2.0))
+    );
 }

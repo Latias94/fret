@@ -8,6 +8,7 @@ use super::LayerStack;
 use crate::{
     AttrChannel, DirtyFlags, NodeId, UiTree,
     layout::{ArrowLayout, PlacementDependencies},
+    spatial::clip_projected_rect,
     tree::LayerProjection,
 };
 use geometry::ReferenceClipping;
@@ -320,20 +321,24 @@ impl UiTree {
         self.layers.placement_dependencies(root, None)[2]
     }
 
-    pub(crate) fn positioned_layer_dependencies(
+    pub(crate) fn layer_placement_dependencies(
         &self,
+        include_detach_checks: bool,
     ) -> impl Iterator<Item = (NodeId, PlacementDependencies)> + '_ {
-        self.layers
-            .entries()
-            .filter(|entry| self.layers.entry_is_positioned(entry))
-            .map(|entry| {
-                let root = entry.layer.root;
-                (
-                    root,
-                    self.layers
-                        .entry_dependencies(entry, self.layer_mount(root)),
-                )
-            })
+        self.layers.entries().filter_map(move |entry| {
+            let positioned = self.layers.entry_is_positioned(entry);
+            if !positioned && !(include_detach_checks && entry.layer.hide_when_detached) {
+                return None;
+            }
+            let root = entry.layer.root;
+            let mut dependencies = self
+                .layers
+                .entry_dependencies(entry, self.layer_mount(root));
+            if !positioned {
+                dependencies[2] = entry.layer.placement_anchor();
+            }
+            Some((root, dependencies))
+        })
     }
 
     pub(crate) fn placement_measurement(&self, root: NodeId) -> Option<PlacementMeasurement> {
@@ -407,10 +412,12 @@ impl UiTree {
         let target = target.unwrap_or(PlacementTarget::Point([0.0; 2]));
         let mut input = GeometryInput::new(surface, target, viewport, [0.0; 2]);
         input.surface_viewport = Some(surface_view);
-        input.rtl = matches!(
-            target,
-            PlacementTarget::Anchor(_) | PlacementTarget::Point(_) | PlacementTarget::Rect(_)
-        ) && self.resolved_layout_direction(root).is_rtl();
+        input.rtl = (entry.floating.is_some()
+            || matches!(
+                target,
+                PlacementTarget::Anchor(_) | PlacementTarget::Point(_) | PlacementTarget::Rect(_)
+            ))
+            && self.resolved_layout_direction(root).is_rtl();
         let panel_projection = panel.and_then(|panel| self.world_homography(panel));
         if overlay {
             input.local_to_collision = panel_projection;
@@ -502,15 +509,15 @@ impl UiTree {
             } else {
                 to_panel.bounds(local)?
             };
-            input.reference_clip = input
-                .surface_viewport
-                .and_then(|view| inverse.bounds(view))
-                .and_then(|view| view.intersection(input.viewport))
-                .and_then(|view| self.clip_in_plane(anchor, view, Some(inverse.into())));
-            input.visible_reference = input
-                .reference_clip
-                .and_then(|clip| geometry::overlap(bounds, clip));
+            let surface_view = input.surface_viewport?;
+            input.reference_clip = clip_projected_rect(input.viewport, panel, surface_view)
+                .and_then(|view| self.clip_in_plane(anchor, view, Some(panel)));
+            input.visible_reference = self
+                .visible_anchor_rect(anchor, self.bounds(anchor)?, surface_view)
+                .and_then(|visible| clip_projected_rect(bounds, panel, visible))
+                .and_then(|visible| geometry::overlap(visible, input.reference_clip?));
             clipping.empty = input.reference_clip.is_none();
+            clipping.hidden = input.visible_reference.is_none();
             return Some((bounds, rtl));
         }
         let layout = self.bounds(anchor)?;
@@ -554,6 +561,11 @@ impl UiTree {
             self.layer_projections
                 .insert(root, placed.projection(bounds));
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn stored_placement_status(&self, root: NodeId) -> Option<PlacementStatus> {
+        Some(self.layers.open_layer(root)?.placement)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -619,6 +631,9 @@ impl UiTree {
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-side", None);
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-align", None);
             self.mark_dirty(root, DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y);
+            if !modal && status == PlacementStatus::Unprojectable {
+                self.reconcile_unprojectable_focus();
+            }
         }
         metrics_changed
     }
@@ -680,6 +695,10 @@ pub(crate) struct LayerGeometry {
 }
 
 impl LayerGeometry {
+    pub(crate) fn reference_is_hidden(self) -> bool {
+        !self.projectable || self.clipping.hidden
+    }
+
     pub(crate) fn base(self) -> PlacementMeasure {
         PlacementMeasure {
             constraints: FloatingEngine::initial_constraints(

@@ -27,6 +27,7 @@ use crate::{
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
     semantics::SemanticsFlags as F,
+    tree::release_column,
     tree::{accessors, records},
 };
 
@@ -154,6 +155,7 @@ records! {
     pub struct LayerStack {
         // Persistent layers follow overlays in paint order.
         open: Vec<OpenLayer>,
+        open_indices: FxHashMap<NodeId, usize>,
         mounts: FxHashMap<NodeId, mount_scope::MountScope>,
         // Closed layers retain their routing boundary until removal.
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
@@ -354,6 +356,46 @@ impl LayerKind {
 }
 
 impl LayerStack {
+    pub(crate) fn release_heap_columns(
+        mut self,
+        record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
+    ) {
+        release_column(
+            record,
+            "layers.open_indices",
+            std::mem::take(&mut self.open_indices),
+        );
+        release_column(record, "layers", self);
+    }
+
+    fn open_index(&self, root: NodeId) -> Option<usize> {
+        #[cfg(test)]
+        OPEN_INDEX_LOOKUPS.with(|count| count.set(count.get() + 1));
+        self.open_indices.get(&root).copied()
+    }
+
+    fn insert_open_layer(&mut self, entry: OpenLayer) {
+        let rank = entry.layer.kind.paint_rank();
+        let index = self
+            .open
+            .partition_point(|entry| entry.layer.kind.paint_rank() <= rank);
+        self.open.insert(index, entry);
+        self.reindex_open_layers(index);
+    }
+
+    fn remove_open_layer(&mut self, index: usize) -> OpenLayer {
+        let entry = self.open.remove(index);
+        self.open_indices.remove(&entry.layer.root);
+        self.reindex_open_layers(index);
+        entry
+    }
+
+    fn reindex_open_layers(&mut self, start: usize) {
+        for (index, entry) in self.open.iter().enumerate().skip(start) {
+            self.open_indices.insert(entry.layer.root, index);
+        }
+    }
+
     pub(crate) fn is_unprojectable_non_modal(&self, root: NodeId) -> bool {
         self.open_layer(root).is_some_and(|entry| {
             entry.layer.kind != LayerKind::Modal
@@ -364,12 +406,18 @@ impl LayerStack {
     accessors! {
         pub(crate) fn len(&self) -> usize = self.open.len();
         pub(super) fn entries(&self) -> impl Iterator<Item = &OpenLayer> + '_ = self.open.iter();
-        pub(super) fn open_layer(&self, root: NodeId) -> Option<&OpenLayer> = self.open.iter().find(|entry| entry.layer.root == root);
+        pub(super) fn open_layer(&self, root: NodeId) -> Option<&OpenLayer> = self.open.get(self.open_index(root)?);
         pub(super) fn return_target(&self, tree: &UiTree, root: NodeId, seat: SeatId) -> Option<NodeId> =
             self.open_layer(root)?.return_focus.iter().find(|focus| focus.seat == seat)?.live_target(tree);
-        pub(super) fn open_layer_mut(&mut self, root: NodeId) -> Option<&mut OpenLayer> = self.open.iter_mut().find(|entry| entry.layer.root == root);
-        pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open.iter().find(|entry| entry.layer.root == root).map(|entry| entry.layer);
-        pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = self.open.iter().find(|entry| entry.layer.root == root && entry.layer.kind == LayerKind::Menu).map(|entry| entry.menu_group);
+        pub(super) fn open_layer_mut(&mut self, root: NodeId) -> Option<&mut OpenLayer> = {
+            let index = self.open_index(root)?;
+            self.open.get_mut(index)
+        };
+        pub(crate) fn layer(&self, root: NodeId) -> Option<Layer> = self.open_layer(root).map(|entry| entry.layer);
+        pub(crate) fn menu_group(&self, root: NodeId) -> Option<NodeId> = {
+            let entry = self.open_layer(root)?;
+            (entry.layer.kind == LayerKind::Menu).then_some(entry.menu_group)
+        };
         pub(crate) fn is_menu_anchor(&self, menu: NodeId, id: NodeId) -> bool = self.menu_group(menu).is_some_and(|group| {
             self.open.iter().any(|entry| entry.layer.kind == LayerKind::Menu && entry.menu_group == group && entry.layer.anchor == Some(id))
         });
@@ -405,6 +453,11 @@ impl LayerStack {
         fn overlay(&self, surface: NodeId, matches: impl Fn(Layer) -> bool) -> Option<Layer> =
             self.paint_order_in(surface).rfind(|l| l.kind.paint_rank() == 0 && matches(*l));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPEN_INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl UiTree {
@@ -883,7 +936,7 @@ impl UiTree {
             available_size,
             menu_group,
             ..
-        } = self.layers.open.remove(index);
+        } = self.layers.remove_open_layer(index);
         self.layers.portals.remove(&root);
         if let Some(scope) = self
             .layer_mount(root)
@@ -1796,7 +1849,7 @@ impl UiTree {
     }
 
     pub(crate) fn retire_detached_layers(&mut self, changed_subtree: Option<NodeId>) {
-        self.retire_detached_layers_matching(changed_subtree, |_, _| true, true);
+        self.retire_detached_layers_matching(changed_subtree, |_, _| true);
     }
 
     pub(crate) fn retire_invalid_layer_sources(
@@ -1804,15 +1857,14 @@ impl UiTree {
         includes: impl Fn(&Self, NodeId) -> bool,
     ) {
         if !self.layers.portals.is_empty() || !self.layers.world_overlay_hosts.is_empty() {
-            self.retire_detached_layers_matching(None, includes, false);
+            self.retire_detached_layers_matching(None, includes);
         }
     }
 
-    pub(crate) fn retire_detached_layers_matching(
+    fn retire_detached_layers_matching(
         &mut self,
         changed_subtree: Option<NodeId>,
         includes: impl Fn(&Self, NodeId) -> bool,
-        check_detached: bool,
     ) {
         let check_world_host = !self.layers.world_overlay_hosts.is_empty();
         let detached: SmallVec<[_; 4]> = self
@@ -1821,47 +1873,18 @@ impl UiTree {
             .iter()
             .filter(|entry| {
                 check_world_host
-                    || check_detached && entry.layer.hide_when_detached
+                    || changed_subtree.is_some() && entry.layer.hide_when_detached
                     || self.layers.portals.contains_key(&entry.layer.root)
             })
             .filter(|entry| includes(self, entry.surface))
             .filter(|entry| changed_subtree.is_some() || !self.layer_is_retiring(entry.layer.root))
             .filter(|entry| self.exit_snapshot_portal_space(entry.layer.root).is_none())
-            .filter_map(|entry| {
-                if !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer)
+            .filter(|entry| {
+                !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer)
                     || !self.portal_entry_is_live(entry)
-                {
-                    return Some(entry.layer.root);
-                }
-                if !check_detached
-                    || !entry.layer.hide_when_detached
-                    || entry.layer.kind == LayerKind::Modal
-                        && self.portal_parent(entry.layer.root).is_some()
-                {
-                    return None;
-                }
-                let lost_opener =
-                    self.stored_layer_opener(entry.layer.root)
-                        .is_some_and(|opener| {
-                            !opener.is_live_in(self)
-                                || !self.anchor_presents_on(entry.surface, opener.node)
-                        });
-                let check_visibility = changed_subtree.is_none()
-                    && (entry.measurement.is_some() || !self.layers.entry_is_positioned(entry));
-                let [_, _, anchor, _] = self.layers.entry_dependencies(entry, None);
-                let anchor = anchor.or(entry.layer.placement_anchor());
-                let lost_anchor = anchor.is_some_and(|anchor| {
-                    if check_visibility {
-                        self.visible_anchor_bounds(entry.surface, anchor).is_none()
-                    } else {
-                        !self.anchor_presents_on(entry.surface, anchor)
-                    }
-                });
-                let detached = entry.layer.anchor.is_some_and(|opener| {
-                    Some(opener) != anchor && !self.anchor_presents_on(entry.surface, opener)
-                });
-                (lost_opener || lost_anchor || detached).then_some(entry.layer.root)
+                    || changed_subtree.is_some() && self.layer_anchor_detached(entry, false)
             })
+            .map(|entry| entry.layer.root)
             .collect();
         if !detached.is_empty() {
             let recoveries =
@@ -1870,6 +1893,72 @@ impl UiTree {
                 changed_subtree.is_none_or(|root| !tree.is_within(id, root))
             });
         }
+    }
+
+    fn layer_anchor_detached(&self, entry: &OpenLayer, check_visibility: bool) -> bool {
+        let layer = entry.layer;
+        let surface = entry.surface;
+        if !layer.hide_when_detached
+            || layer.kind == LayerKind::Modal && self.portal_parent(layer.root).is_some()
+        {
+            return false;
+        }
+        let [_, panel, reference, _] = self.layers.entry_dependencies(entry, None);
+        let anchor = reference.or(layer.placement_anchor());
+        let lost_anchor = anchor.is_some_and(|anchor| {
+            if !check_visibility {
+                return !self.anchor_presents_on(surface, anchor);
+            }
+            let anchor_root = self.routed_root(anchor);
+            if self.layers.is_unprojectable_non_modal(anchor_root) {
+                return true;
+            }
+            if panel.is_some()
+                && reference.is_some()
+                && self.layers.overlay_panel(layer.root).is_none()
+            {
+                self.layer_geometry(layer.root)
+                    .is_none_or(|geometry| geometry.reference_is_hidden())
+            } else {
+                self.visible_anchor_bounds(surface, anchor).is_none()
+            }
+        });
+        lost_anchor
+            || self.stored_layer_opener(layer.root).is_some_and(|opener| {
+                !opener.is_live_in(self) || !self.anchor_presents_on(surface, opener.node)
+            })
+            || layer.anchor.is_some_and(|opener| {
+                Some(opener) != anchor && !self.anchor_presents_on(surface, opener)
+            })
+    }
+
+    pub(crate) fn retire_layer_with_detached_anchor(
+        &mut self,
+        root: NodeId,
+        measuring: bool,
+    ) -> bool {
+        let Some(entry) = self.layers.open_layer(root) else {
+            return false;
+        };
+        if !entry.layer.hide_when_detached || self.layer_is_retiring(root) {
+            return false;
+        }
+        // Before the first layout, hover has no new anchor geometry to test.
+        let visibility =
+            measuring || entry.measurement.is_some() || !self.layers.entry_is_positioned(entry);
+        if !self.layer_anchor_detached(entry, visibility) {
+            return false;
+        }
+        let close = |tree: &mut Self| {
+            let recoveries = tree.close_layers_where(None, LayerClose::Cancel, |_, id| id == root);
+            tree.restore_layer_focus(recoveries, |_, _| true);
+        };
+        if self.placement_input_is_external(entry.surface) {
+            close(self);
+        } else {
+            self.with_layout_feedback(close);
+        }
+        true
     }
 
     fn close_layers_where(
@@ -1922,12 +2011,7 @@ impl UiTree {
                 self.revalidate_menu_group_dismissal(root);
                 continue;
             }
-            let Some(index) = self
-                .layers
-                .open
-                .iter()
-                .position(|entry| entry.layer.root == root)
-            else {
+            let Some(index) = self.layers.open_index(root) else {
                 continue;
             };
             if normal_exit != Some(root) {
@@ -2160,4 +2244,98 @@ fn authored_within_links(
     root: NodeId,
 ) -> bool {
     successors(Some(id), |&node| links.get(node).and_then(|l| l.parent)).any(|node| node == root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        NodeKind, NodeStyle,
+        layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
+    };
+    use fret_render::Rect;
+
+    #[test]
+    fn dirty_overlay_passes_use_linear_index_lookups_and_allocate_nothing() {
+        let lookups = [50, 100].map(|count| {
+            let mut tree = UiTree::new();
+            let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let style = NodeStyle::default().with(|style| {
+                style.width = Length::Px(20.0);
+                style.height = Length::Px(10.0);
+            });
+            let moving = tree
+                .spawn_child(surface, NodeKind::Box, style.clone())
+                .unwrap();
+            let still = tree
+                .spawn_child(surface, NodeKind::Box, style.clone())
+                .unwrap();
+            let popups: Vec<_> = (0..count)
+                .map(|index| {
+                    let root = tree.spawn(NodeKind::Box, style.clone());
+                    let anchor = if index == 0 { moving } else { still };
+                    tree.open_layer(
+                        surface,
+                        Layer::new(root, LayerKind::Persistent).with(|layer| {
+                            layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+                        }),
+                    )
+                    .unwrap();
+                    root
+                })
+                .collect();
+            // Inserting and removing a lower paint rank shifts every persistent layer.
+            let front = tree.spawn(NodeKind::Box, style);
+            tree.open_layer(surface, Layer::new(front, LayerKind::Popover))
+                .unwrap();
+            assert_eq!(tree.layers.open_index(front), Some(0));
+            assert_eq!(tree.layers.open_index(popups[0]), Some(1));
+            assert!(tree.retire_layer(front));
+            assert_eq!(tree.layers.open_index(front), None);
+            for (index, &root) in popups.iter().enumerate() {
+                assert_eq!(tree.layers.open_index(root), Some(index));
+            }
+            let pass = || {
+                LayoutPass::new(ViewportMetrics::new([240.0, 180.0]))
+                    .for_root(surface, RootSizing::Surface)
+            };
+            tree.layout(pass());
+            let fixed = tree.layer_placement(popups[1]).unwrap();
+            let frame = |tree: &mut UiTree, x| {
+                tree.set_bounds(moving, Rect::new(x, 20.0, 20.0, 10.0));
+                tree.layout(pass());
+                tree.clear_dirty();
+            };
+            for x in [30.0, 42.0, 30.0, 42.0] {
+                frame(&mut tree, x);
+            }
+            tree.track_layout_solves(true);
+            OPEN_INDEX_LOOKUPS.set(0);
+            let allocations = allocation_counter::measure(|| {
+                for _ in 0..8 {
+                    frame(&mut tree, 42.0);
+                    frame(&mut tree, 30.0);
+                }
+            });
+            let lookups = OPEN_INDEX_LOOKUPS.get();
+            assert_eq!(tree.layout_solve_count(), 0);
+            assert_eq!(
+                tree.layer_placement(popups[0]).unwrap().bounds,
+                Rect::new(30.0, 30.0, 20.0, 10.0)
+            );
+            assert!(
+                popups[1..]
+                    .iter()
+                    .all(|&root| tree.layer_placement(root) == Some(fixed))
+            );
+            assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+            assert!(
+                lookups >= count * 16,
+                "{lookups} lookups for {count} layers over 16 frames"
+            );
+            lookups
+        });
+        assert!(lookups[1] <= 2 * lookups[0], "{lookups:?}");
+        println!("50 and 100 layers over 16 dirty frames: {lookups:?} indexed lookups");
+    }
 }
