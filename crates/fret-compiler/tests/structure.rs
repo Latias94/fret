@@ -614,8 +614,8 @@ export component ScopedGridHints(
             text("match arms")
         }
         scroll_view(w: 200dp, h: 120dp, axis: .both) {
-            for cell, _idx in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: 8, cols: 4) {
-                text(f"{cell}")
+            for cell, (r, c) in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: 8, cols: 4) {
+                text(f"{cell.value}:{r}:{c}:{cell.row_key}:{cell.col_key}:{cell.region}")
             }
         }
     }
@@ -669,6 +669,32 @@ export component ScopedGridHints(
         ),
         "E205",
     );
+}
+
+#[test]
+fn virtual_extents_must_fold_to_length_constants() {
+    for options in [
+        "extent: step",
+        "row_extent: step, col_extent: 40dp",
+        "row_extent: 20dp, col_extent: step",
+    ] {
+        let axis = if options.starts_with("extent") {
+            "y"
+        } else {
+            "both"
+        };
+        let source = format!(
+            r#"export component App(adapter: VirtualAdapter<Int>, step: Length = 20dp) {{
+    scroll_view(w: 120dp, h: 80dp, axis: .{axis}) {{
+        for item in @virtual(adapter, {options}) {{
+            frame(w: 16dp, h: 16dp)
+        }}
+    }}
+}}"#
+        );
+        contains(&app(&source), "E205");
+        clean(&app(&source.replace("extent: step", "extent: 8dp + 12dp")));
+    }
 }
 
 #[test]

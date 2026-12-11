@@ -9,7 +9,7 @@ use fret_core::{
     semantics::{LiveAnnouncement, LiveRegion},
 };
 
-use crate::ExposureIdentity;
+use crate::{ExposureIdentity, VirtualLive};
 
 const SCROLL_INTERVAL: Duration = Duration::from_millis(100);
 const VALUE_INTERVAL: Duration = Duration::from_millis(250);
@@ -82,9 +82,24 @@ impl ValueState {
 }
 
 #[derive(Debug)]
+pub(super) struct ScheduledAnnouncement {
+    pub(super) message: LiveAnnouncement,
+    pub(super) origin: Option<VirtualLive>,
+}
+
+impl From<LiveAnnouncement> for ScheduledAnnouncement {
+    fn from(message: LiveAnnouncement) -> Self {
+        Self {
+            message,
+            origin: None,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct PendingAnnouncement {
     due: Duration,
-    message: LiveAnnouncement,
+    announcement: ScheduledAnnouncement,
 }
 
 /// Holds intent and dirty addresses. Deferred values and geometry are read from the retained
@@ -273,44 +288,57 @@ impl A11yThrottleScheduler {
 
     pub(super) fn live_messages(
         &mut self,
-        incoming: Vec<LiveAnnouncement>,
+        incoming: Vec<ScheduledAnnouncement>,
         timed: bool,
         public: bool,
+        is_current: impl Fn(VirtualLive) -> bool,
     ) -> Vec<LiveAnnouncement> {
         if !public {
             self.clear_live();
             return Vec::new();
         }
+        let eligible =
+            |announcement: &ScheduledAnnouncement| announcement.origin.is_none_or(&is_current);
         if !timed {
             return self
                 .assertive
                 .take()
                 .into_iter()
                 .chain(self.polite.take())
-                .map(|pending| pending.message)
+                .map(|pending| pending.announcement)
                 .chain(incoming)
+                .filter(eligible)
+                .map(|announcement| announcement.message)
                 .collect();
         }
-        for message in incoming {
-            let (lane, interval) = match message.priority {
+        for announcement in incoming.into_iter().filter(eligible) {
+            let (lane, interval) = match announcement.message.priority {
                 LiveRegion::Polite => (&mut self.polite, POLITE_INTERVAL),
                 LiveRegion::Assertive => (&mut self.assertive, ASSERTIVE_INTERVAL),
             };
-            if let Some(pending) = lane {
-                pending.message = message;
+            if let Some(pending) = lane
+                .as_mut()
+                .filter(|pending| eligible(&pending.announcement))
+            {
+                pending.announcement = announcement;
             } else {
                 *lane = Some(PendingAnnouncement {
                     due: self.now.saturating_add(interval),
-                    message,
+                    announcement,
                 });
             }
         }
         for lane in [&mut self.assertive, &mut self.polite] {
-            if lane.as_ref().is_some_and(|pending| self.now >= pending.due) {
+            if lane
+                .as_ref()
+                .is_some_and(|pending| !eligible(&pending.announcement))
+            {
+                *lane = None;
+            } else if lane.as_ref().is_some_and(|pending| self.now >= pending.due) {
                 return lane
                     .take()
                     .into_iter()
-                    .map(|pending| pending.message)
+                    .map(|pending| pending.announcement.message)
                     .collect();
             }
         }

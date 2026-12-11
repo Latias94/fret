@@ -4,16 +4,11 @@ use fret_render::{ClipBox, Homography2d, Rect};
 
 use super::{
     FloatingSpec, Layer, LayerKind, OpenLayer, OpenPresentation, PlacementStatus, PlacementTarget,
-    PresentationSource, authored_within,
+    PresentationSeat, PresentationSource, authored_within,
 };
-use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::behaviors) struct ManagedPortal {
-    pub(super) host: PortalHost,
-    pub(super) seat: super::PresentationSeat,
-    pub(super) floating: Option<FloatingSpec>,
-}
+use crate::{
+    CommandContext, NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace,
+};
 
 /// Clipping boundary for a portal's presented content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +53,8 @@ impl PortalHost {
             && tree.interaction_mount_live(self.panel())
     }
 
-    pub(super) fn surface(self) -> NodeId {
+    /// Returns the surface that presents the host panel.
+    pub fn surface(self) -> NodeId {
         self.surface.node
     }
 
@@ -70,6 +66,91 @@ impl PortalHost {
         tree.same_interaction_mount(self.panel(), node)
             && tree.command_scope_owner(self.panel()) == tree.command_scope_owner(node)
             && tree.interaction_mount_live(node)
+    }
+}
+
+/// A mounted declarative portal's resolved destination and authored presentation policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortalSpec {
+    /// Admitted host, including its clip and modal extent.
+    pub host: PortalHost,
+    /// Seat configured by the mount for authored openings.
+    pub seat: PresentationSeat,
+    /// Retained geometric anchor, if declared.
+    pub anchor: Option<OccupantId>,
+    /// Logical placement and collision/projection policies.
+    pub floating: Option<FloatingSpec>,
+    /// Layer category selected by an explicit `layer` property or semantic anatomy.
+    pub kind: Option<LayerKind>,
+    /// Authored safe focus endpoint, if one was resolved.
+    pub initial_focus: Option<NodeId>,
+    /// Explicit Escape policy, if authored.
+    pub dismiss_on_escape: Option<bool>,
+    /// Explicit outside-press policy, if authored.
+    pub dismiss_on_backdrop: Option<bool>,
+    /// Explicit focus-blur dismissal policy, if authored.
+    pub dismiss_on_blur: Option<bool>,
+    /// Explicit outside-wheel dismissal policy, if authored.
+    pub dismiss_on_wheel: Option<bool>,
+    /// Command invocation associated with the declared anchor and seat.
+    pub command: Option<Arc<CommandContext>>,
+}
+
+#[derive(Debug)]
+pub(in crate::behaviors) struct DeclarativePortal {
+    owner: NodeId,
+    root: OccupantId,
+    managed: bool,
+    spec: Option<PortalSpec>,
+}
+
+impl UiTree {
+    /// Publishes the mount's resolved portal policy for headless presentation controllers.
+    pub fn publish_declarative_portal(
+        &mut self,
+        owner: NodeId,
+        root: NodeId,
+        managed: bool,
+        spec: Option<PortalSpec>,
+    ) {
+        if let Some(root) = self.occupant_id(root) {
+            self.layers.declarative_portals.insert(
+                root.node,
+                DeclarativePortal {
+                    owner,
+                    root,
+                    managed,
+                    spec,
+                },
+            );
+        }
+    }
+
+    /// Retains portal declarations still present in a mount after reconciliation.
+    pub fn retain_declarative_portals(&mut self, owner: NodeId, includes: impl Fn(NodeId) -> bool) {
+        self.layers
+            .declarative_portals
+            .retain(|node, portal| portal.owner != owner || includes(*node));
+    }
+
+    /// Returns the resolved policy of a mounted, available declarative portal.
+    pub fn declarative_portal_spec(&self, root: NodeId) -> Option<&PortalSpec> {
+        self.declarative_portal(root)?.spec.as_ref()
+    }
+
+    /// Returns a controller-managed declaration and its policy when its endpoints are available.
+    pub fn controlled_portal(&self, root: NodeId) -> Option<Option<&PortalSpec>> {
+        let portal = self.declarative_portal(root)?;
+        portal.managed.then_some(portal.spec.as_ref())
+    }
+
+    fn declarative_portal(&self, root: NodeId) -> Option<&DeclarativePortal> {
+        let portal = self.layers.declarative_portals.get(&root)?;
+        portal.root.is_live_in(self).then_some(portal)
+    }
+
+    pub(crate) fn forget_declarative_portal(&mut self, root: NodeId) {
+        self.layers.declarative_portals.remove(&root);
     }
 }
 
@@ -181,33 +262,6 @@ impl Presentation {
 }
 
 impl UiTree {
-    /// Supplies the authored destination for a controller's layer. A missing
-    /// destination keeps the layer parked until its host and seat become available.
-    /// Returns whether the destination changed.
-    pub fn configure_managed_portal(
-        &mut self,
-        root: NodeId,
-        destination: Option<(PortalHost, super::PresentationSeat)>,
-        floating: Option<FloatingSpec>,
-    ) -> Result<bool, TreeError> {
-        self.kind(root).ok_or(TreeError::MissingNode)?;
-        let next = destination.map(|(host, seat)| ManagedPortal {
-            host,
-            seat,
-            floating,
-        });
-        if self.layers.managed_portals.get(&root) == Some(&next) {
-            return Ok(false);
-        }
-        let previous = self.layers.managed_portals.insert(root, next).flatten();
-        if !self.layers.is_layer_root(root)
-            || self.opening_id(root).is_some() && previous.map(|p| p.host) != next.map(|p| p.host)
-        {
-            self.park_layer(root)?;
-        }
-        Ok(true)
-    }
-
     /// Captures a portal destination for a live panel on `surface` using explicit clipping
     /// and modal policies. Returns `None` when either occupant or their presentation is unavailable.
     pub fn capture_portal_host(

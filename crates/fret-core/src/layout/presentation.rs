@@ -146,6 +146,15 @@ impl UiTree {
         self.layout.settled_revision
     }
 
+    /// Returns the most recent geometry publication for the node's layout surface.
+    pub fn surface_geometry_revision(&self, node: NodeId) -> u64 {
+        self.layout
+            .surface_geometry
+            .get(self.layout_surface_root(node))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Advances when settled floating placements publish different available space.
     pub fn placement_metrics_revision(&self) -> u64 {
         self.layout.placement_metrics_revision

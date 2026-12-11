@@ -122,19 +122,19 @@ fn tracks(
 }
 
 #[derive(Debug)]
-pub(in crate::patch) struct GridPlacement {
+pub(crate) struct GridPlacement {
     rows: Vec<Track>,
     columns: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(in crate::patch) struct CellPlacement {
-    pub(in crate::patch) rect: Rect,
-    pub(in crate::patch) clip: Option<Rect>,
+pub(crate) struct CellPlacement {
+    pub(crate) rect: Rect,
+    pub(crate) clip: Option<Rect>,
 }
 
 impl GridPlacement {
-    pub(in crate::patch) fn cell(&self, row: usize, column: usize) -> CellPlacement {
+    pub(crate) fn cell(&self, row: usize, column: usize) -> CellPlacement {
         let x = self.columns[column];
         let y = self.rows[row];
         let [left, right] = x.clip;

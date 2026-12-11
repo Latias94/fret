@@ -523,6 +523,7 @@ pub struct BaseRuntime {
     autoplay_carousels: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
+    pub(crate) floating: crate::overlay::FloatingTree,
     tabs_count: usize,
     tabs_lifecycle: FxHashSet<ControlId>,
     tab_close_width_locks: FxHashMap<ControlId, InputDeviceId>,
@@ -759,6 +760,7 @@ impl BaseRuntime {
         if self.owns(tree, store) && self.check_bundle_owner(tree, store, mount).is_ok() {
             let delta = mount.take_delta();
             self.reconcile_controls(tree, store, ControlMount::Bundle(mount), &delta);
+            self.floating.refresh(tree);
             self.retire_stale_edits(tree);
             self.settle_logical_focus(tree);
         }
@@ -2191,8 +2193,7 @@ impl BaseRuntime {
         input_capture::InputCapture::advance(self, tree);
         slot_transfer::SlotTransfer::advance(self, tree);
         self.reconcile_number_step_holds(tree);
-        self.advance_menu_corridors(tree);
-        self.reconcile_pending_layer_hover(tree);
+        self.settle_floating_hover(tree, store);
         carousel::Carousel::refresh_timers(self, tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();
@@ -2436,6 +2437,79 @@ mod audit_tests {
         layout::{LayoutPass, ViewportMetrics},
     };
     use fret_data::runtime::{BundleMountOptions, FretBundle};
+
+    #[test]
+    fn managed_portal_reanchored_to_surface_is_independent_of_old_parent() {
+        use crate::overlay::{FloatingRequest, FloatingTree, layer};
+        use fret_core::{
+            NodeKind,
+            behaviors::{LayerKind, PortalClip, PortalModal, PortalSpec},
+        };
+
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, Default::default());
+        let outside = tree
+            .spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        let parent = tree
+            .spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        let inside = tree
+            .spawn_child(parent, NodeKind::Box, Default::default())
+            .unwrap();
+        let child = tree
+            .spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        let seat = tree.capture_presentation_seat(SeatId::PRIMARY);
+        let mut floating = FloatingTree::default();
+        floating
+            .present(
+                &mut tree,
+                FloatingRequest::new(surface, seat, layer(parent, LayerKind::Popover)),
+            )
+            .unwrap();
+        let host = tree
+            .capture_portal_host(surface, surface, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        let declare = |tree: &mut UiTree, anchor| {
+            tree.publish_declarative_portal(
+                surface,
+                child,
+                true,
+                Some(PortalSpec {
+                    host,
+                    seat,
+                    anchor: tree.occupant_id(anchor),
+                    floating: None,
+                    kind: None,
+                    initial_focus: None,
+                    dismiss_on_escape: None,
+                    dismiss_on_backdrop: None,
+                    dismiss_on_blur: None,
+                    dismiss_on_wheel: None,
+                    command: None,
+                }),
+            );
+        };
+        declare(&mut tree, inside);
+        let old = floating
+            .present(
+                &mut tree,
+                FloatingRequest::new(surface, seat, layer(child, LayerKind::Popover)),
+            )
+            .unwrap();
+        assert_eq!(
+            tree.presentation_layer(old).unwrap().parent_layer,
+            Some(parent)
+        );
+        declare(&mut tree, outside);
+        floating.refresh(&mut tree);
+        let new = floating.opening(&tree, child).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(tree.presentation_layer(new).unwrap().parent_layer, None);
+        assert!(floating.close(&mut tree, parent));
+        assert_eq!(floating.opening(&tree, child), Some(new));
+    }
 
     #[test]
     fn binary_tabs_sync_navigation_and_root_changes_without_property_capture() {

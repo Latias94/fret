@@ -1,11 +1,14 @@
 use fret_core::{
     ChangeReason, CoreEditProposal,
-    behaviors::{Layer, LayerKind, Placement, PlacementSize},
+    behaviors::{LayerKind, Placement, PlacementSize, PresentationSeat},
 };
 use fret_data::{frame::SettlementOutcome, patch::EventRoute};
 
 use crate::{
-    DismissAttempt, pending_intent::PendingIntent, port::WriteRoute,
+    DismissAttempt,
+    overlay::{self, FloatingRequest, FloatingTree, PendingDismiss},
+    pending_intent::PendingIntent,
+    port::WriteRoute,
     runtime::layers::delegate_dismiss,
 };
 
@@ -19,7 +22,8 @@ pub(super) struct CollectionOpenRequest {
     pub(super) root: OccupantId,
     pub(super) focus_revision: u64,
     pub(super) command_context: Option<Arc<fret_core::CommandContext>>,
-    opening: Option<u64>,
+    pub(super) seat: PresentationSeat,
+    pub(super) dismissal: Option<PendingDismiss>,
     pub(super) applied: bool,
 }
 
@@ -51,15 +55,6 @@ impl CollectionOpenRequest {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum CollectionFocusSettle {
-    /// Edge-triggered blur during input dispatch: only closes when focus actually
-    /// transitioned out of the collection branch during this event.
-    Transition { before: Option<NodeId> },
-    /// Programmatic focus settlement requested explicitly by the host.
-    Programmatic,
-}
-
 impl Collection {
     pub(crate) fn is_controlled_open(&self) -> bool {
         self.authored_open.is_some()
@@ -86,10 +81,9 @@ impl Collection {
             && self.open_request.as_ref().is_some_and(|request| {
                 !request.open
                     && request.is_live(tree, request.origin.target.node)
-                    && request.opening
-                        == self
-                            .content
-                            .and_then(|node| tree.layer_open_generation(node))
+                    && request.dismissal.is_some_and(|pending| {
+                        self.content.and_then(|node| tree.opening_id(node)) == Some(pending.opening)
+                    })
             })
     }
 
@@ -109,51 +103,29 @@ impl Collection {
         })
     }
 
-    pub(super) fn contains_focus(
-        &self,
-        tree: &UiTree,
-        control_root: NodeId,
-        focus: NodeId,
-    ) -> bool {
-        if within(tree, focus, control_root) {
-            return true;
-        }
-        let Some(content) = self.content else {
-            return false;
-        };
-        let Some(mut layer_root) = tree
-            .layers()
-            .paint_order()
-            .rev()
-            .find(|layer| within(tree, focus, layer.root))
-            .map(|layer| layer.root)
-        else {
-            return false;
-        };
-        while let Some(layer) = tree
-            .layers()
-            .paint_order()
-            .find(|layer| layer.root == layer_root)
-        {
-            if layer.root == content {
-                return true;
-            }
-            let Some(parent) = layer.parent_layer else {
-                break;
-            };
-            layer_root = parent;
-        }
-        false
-    }
-
     pub(super) fn popup(&self) -> bool {
         self.kind != ControlKind::Listbox
     }
 
-    pub(super) fn defers_focus_close(&self, tree: &UiTree) -> bool {
-        self.content.is_some_and(|content| {
-            tree.has_pending_outside_press(content) || tree.has_pending_dismiss_attempt(content)
-        })
+    pub(super) fn accepts_close_readback(&mut self, tree: &mut UiTree) -> bool {
+        let Some(pending) = self
+            .open_request
+            .take_if(|request| !request.open)
+            .and_then(|request| request.dismissal)
+            .or_else(|| self.delegated_dismissal.take())
+        else {
+            return true;
+        };
+        self.delegated_dismissal = None;
+        let surface = tree
+            .layer_surface(pending.opening.root().node)
+            .unwrap_or_default();
+        pending.settle(
+            tree,
+            surface,
+            self.open_writer_generation,
+            self.content == Some(pending.opening.root().node),
+        )
     }
 }
 
@@ -169,18 +141,24 @@ impl BaseRuntime {
         };
         collection.authored_open = Some(false);
         collection.observed_open = Some(false);
-        collection.close(tree, &mut self.owners);
-        self.anchored_overlays.remove(&id);
+        if collection.accepts_close_readback(tree) {
+            collection.close(tree, &mut self.owners, &mut self.floating);
+            self.anchored_overlays.remove(&id);
+        }
     }
 
     pub(in crate::runtime) fn detached_collection(&self, tree: &UiTree, id: ControlId) -> bool {
-        self.collection(id)
-            .is_some_and(|collection| collection.open.presented && !collection.layer_live(tree))
+        self.collection(id).is_some_and(|collection| {
+            !collection.embedded && collection.open.presented != collection.layer_live(tree)
+        })
     }
 
     pub(in crate::runtime) fn retire_collection(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
-        let Some(collection) = self.collection_mut(id) else {
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        let Behavior::Collection(collection) = &mut control.behavior else {
             return;
         };
         collection.clear_select_press(tree);
@@ -189,7 +167,7 @@ impl BaseRuntime {
         if collection.popup()
             && let Some(content) = collection.content
         {
-            tree.unregister_layer(content);
+            self.floating.unregister(tree, content);
         }
         for node in rows {
             tree.clear_logical_focus_item(node);
@@ -251,7 +229,13 @@ impl BaseRuntime {
                 tree.capture_command_context(surface, seat, None)
                     .map(Arc::new)
             });
-        if !self.present_collection(tree, surface, id, seat, context) {
+        if !self.present_collection(
+            tree,
+            surface,
+            id,
+            tree.capture_presentation_seat(seat),
+            context,
+        ) {
             return false;
         }
         if let Some(collection) = self.collection_mut(id) {
@@ -306,9 +290,13 @@ impl BaseRuntime {
         tree: &mut UiTree,
         surface: NodeId,
         id: ControlId,
-        seat: SeatId,
+        opening_seat: PresentationSeat,
         context: Option<Arc<fret_core::CommandContext>>,
     ) -> bool {
+        if !tree.is_presentation_seat_live(opening_seat) {
+            return false;
+        }
+        let seat = opening_seat.seat();
         let Some(control) = self.state(id) else {
             return false;
         };
@@ -341,7 +329,6 @@ impl BaseRuntime {
             .or(owner)
             .filter(|&node| !within(tree, node, content));
         let input = collection.parts.input;
-        let captured = context.is_some();
         let embedded_context = embedded
             .then(|| {
                 context.clone().or_else(|| {
@@ -354,10 +341,7 @@ impl BaseRuntime {
             let Some(input) = input.filter(|&node| within(tree, node, content)) else {
                 return false;
             };
-            if !embedded && let Some(context) = context {
-                tree.set_next_layer_command_context(content, context);
-            }
-            Layer::new(content, LayerKind::Modal).with(|layer| {
+            overlay::layer(content, LayerKind::Modal).with(|layer| {
                 layer.placement_target =
                     Some(PlacementTarget::ViewportTop(collection.placement_inset));
                 layer.initial_focus = Some(input);
@@ -374,7 +358,7 @@ impl BaseRuntime {
             }) else {
                 return false;
             };
-            Layer::new(content, LayerKind::Popover).with(|layer| {
+            overlay::layer(content, LayerKind::Popover).with(|layer| {
                 if collection.multi_combobox() {
                     // The chips belong to the opener even when they sit beside the input.
                     layer.anchor = Some(control.root);
@@ -398,8 +382,13 @@ impl BaseRuntime {
                 crate::overlay::OverlayDismissMode::SwallowOutsidePress,
             );
             layer.dismiss_on_escape = true;
+            layer.dismiss_on_focus_outside = !palette;
+            layer.focus_outside_requires_receipt = collection.is_controlled_open();
+            layer.auto_focus = palette;
             layer.dismiss_on_backdrop = true;
         });
+        let mut request = FloatingRequest::new(surface, opening_seat, layer);
+        request.command = context;
         let control = &mut self.controls[id];
         let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
@@ -413,27 +402,18 @@ impl BaseRuntime {
         if embedded {
             tree.set_control_hidden(content, false);
             collection.open.set_presented(true);
-        } else if collection.open.present(tree, surface, layer).is_err() {
-            collection.open.set_requested_open(false);
-            return false;
         } else {
-            tree.set_control_hidden(content, false);
-            if !palette {
-                self.anchored_overlays.insert(id);
+            let presented = self.floating.present(tree, request).is_ok();
+            if !presented && !self.floating.is_suspended(tree, content) {
+                collection.open.set_requested_open(false);
+                return false;
             }
+            tree.set_control_hidden(content, false);
+            collection.open.set_presented(presented);
+            self.anchored_overlays.insert(id);
         }
         collection.embedded_context = embedded_context;
-        collection.opening_seat = if palette && !embedded && !captured {
-            tree.focused_seats()
-                .find(|(seat, focus)| {
-                    *seat != SeatId::PRIMARY
-                        && Some(*focus) == owner
-                        && tree.layer_command_context(content, *seat).is_some()
-                })
-                .map_or(seat, |(seat, _)| seat)
-        } else {
-            seat
-        };
+        collection.opening_seat = seat;
         collection.sync_bound_query(tree);
         collection.sync_row_visibility(tree);
         collection.active = collection
@@ -445,7 +425,9 @@ impl BaseRuntime {
             collection.sync_command_slots(tree);
             collection.index_rows();
         }
-        if let Some(owner) = owner.filter(|&node| tree.focused_for_seat(seat) != Some(node)) {
+        if collection.open.presented
+            && let Some(owner) = owner.filter(|&node| tree.focused_for_seat(seat) != Some(node))
+        {
             let _ = tree.set_focus_for_seat(surface, seat, owner);
         }
         true
@@ -485,38 +467,41 @@ impl BaseRuntime {
         }
         if collection.is_controlled_open() {
             let palette = collection.palette();
+            let generation = collection.open_writer_generation;
             let origin = (attempt.surface, attempt.seat, attempt.source);
             let can_delegate =
                 !palette || store.has_deliverable_event(tree, attempt.root, &EventKind::Dismiss);
-            if palette && self.propose_collection_open(tree, owner.control, origin, false, None) {
-                let _ = tree.resolve_dismiss_attempt(attempt, false);
-                return true;
+            let mut dismissal =
+                PendingDismiss::capture(tree, attempt.root, attempt.seat, generation);
+            if let Some(pending) = &mut dismissal {
+                pending.attempt = Some(attempt);
             }
-            let delegated = if can_delegate {
-                delegate_dismiss(
+            let proposed = self.propose_collection_open(tree, owner.control, origin, false, None);
+            let delegated = (!palette || !proposed)
+                && can_delegate
+                && delegate_dismiss(
                     tree,
                     attempt.root,
                     attempt.seat,
                     attempt.source,
                     Some(attempt),
-                )
-            } else {
-                let _ = tree.resolve_dismiss_attempt(attempt, false);
-                false
-            };
-            let requested =
-                !palette && self.propose_collection_open(tree, owner.control, origin, false, None);
-            return delegated || requested;
+                );
+            let consumed = delegated || tree.resolve_dismiss_attempt(attempt, false);
+            if let Some(collection) = self.collection_mut(owner.control) {
+                if proposed && let Some(request) = &mut collection.open_request {
+                    request.dismissal = dismissal.map(PendingDismiss::delivered);
+                } else if delegated {
+                    collection.delegated_dismissal = dismissal.map(PendingDismiss::delivered);
+                }
+            }
+            return consumed;
         }
-        let collection = self
-            .collection_mut(owner.control)
-            .expect("attached collection");
-        if collection.open.resolve_dismissal(tree, attempt, true) {
+        if tree.resolve_dismiss_attempt(attempt, true) {
             self.close_collection(tree, owner.control, attempt.source);
+            true
         } else {
-            return false;
+            false
         }
-        true
     }
 
     pub(in crate::runtime) fn collection_accepted(&mut self, tree: &mut UiTree, key: EditKey) {
@@ -576,15 +561,19 @@ impl BaseRuntime {
         if let Some(collection) = self.collection(id).filter(|collection| {
             collection.open.presented
                 && (collection.embedded || collection.layer_live(tree))
-                && collection.authored_open.is_some()
+                && collection.is_controlled_open()
         }) {
             let seat = collection.opening_seat;
             let surface = tree.interaction_root(self.controls[id].root);
             let dismiss = collection.content.filter(|_| collection.palette_dismiss);
+            let generation = collection.open_writer_generation;
             if !self.propose_collection_open(tree, id, (surface, seat, source), false, None)
                 && let Some(content) = dismiss
+                && let Some(dismissal) = PendingDismiss::capture(tree, content, seat, generation)
+                && delegate_dismiss(tree, content, seat, source, None)
+                && let Some(collection) = self.collection_mut(id)
             {
-                let _ = delegate_dismiss(tree, content, seat, source, None);
+                collection.delegated_dismissal = Some(dismissal);
             }
             return;
         }
@@ -599,59 +588,9 @@ impl BaseRuntime {
         let Behavior::Collection(collection) = &mut control.behavior else {
             return;
         };
-        collection.close(tree, &mut self.owners);
+        collection.close(tree, &mut self.owners, &mut self.floating);
         self.anchored_overlays.remove(&id);
         self.cancel(tree, id, false);
-    }
-
-    /// Settles collection popups after the host changes focus programmatically.
-    pub fn settle_collection_focus(&mut self, tree: &mut UiTree, surface: NodeId, seat: SeatId) {
-        if self.owner.is_some_and(|owner| owner.0 == tree.id()) {
-            self.settle_collection_popups(
-                tree,
-                surface,
-                seat,
-                ChangeSource::Programmatic,
-                CollectionFocusSettle::Programmatic,
-            );
-        }
-    }
-
-    pub(super) fn settle_collection_popups(
-        &mut self,
-        tree: &mut UiTree,
-        surface: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
-        focus_settle: CollectionFocusSettle,
-    ) {
-        let focused = tree.focused_for_seat(seat);
-        let closing: SmallVec<[ControlId; 2]> = tree
-            .surface_layers(surface)
-            .filter_map(|layer| {
-                let owner = self.part_owner(layer.root)?;
-                let collection = self.collection(owner.control)?;
-                let root = self.controls[owner.control].root;
-                let focus_left = !collection.palette()
-                    && !collection.defers_focus_close(tree)
-                    && focused.is_none_or(|focus| !collection.contains_focus(tree, root, focus))
-                    && match focus_settle {
-                        CollectionFocusSettle::Programmatic => true,
-                        CollectionFocusSettle::Transition { before } => {
-                            before != focused
-                                && before
-                                    .is_some_and(|node| collection.contains_focus(tree, root, node))
-                        }
-                    };
-                (collection.open.presented
-                    && collection.opening_seat == seat
-                    && (!collection.layer_live(tree) || focus_left))
-                    .then_some(owner.control)
-            })
-            .collect();
-        for id in closing {
-            self.close_collection(tree, id, source);
-        }
     }
 
     fn propose_collection_open(
@@ -667,7 +606,7 @@ impl BaseRuntime {
         let Some(collection) = self.collection_mut(id) else {
             return false;
         };
-        if collection.authored_open == Some(open) {
+        if collection.authored_open == Some(open) && (open || !collection.open.requested_open) {
             return true;
         }
         let trigger = collection
@@ -760,9 +699,17 @@ impl BaseRuntime {
                 root,
                 focus_revision: tree.focus_revision_for_seat(seat),
                 command_context,
-                opening: collection
-                    .content
-                    .and_then(|node| tree.layer_open_generation(node)),
+                seat: tree.capture_presentation_seat(seat),
+                dismissal: (!open)
+                    .then(|| {
+                        PendingDismiss::capture(
+                            tree,
+                            collection.content?,
+                            seat,
+                            collection.open_writer_generation,
+                        )
+                    })
+                    .flatten(),
                 applied: false,
             });
         }
@@ -798,7 +745,7 @@ impl BaseRuntime {
         };
         if matches!(outcome, SettlementOutcome::Applied { .. })
             && (request.open && (palette || request.is_live(tree, request.origin.target.node))
-                || palette_close_pending)
+                || !request.open)
         {
             request.applied = true;
         } else {
@@ -836,13 +783,18 @@ impl Collection {
         }
     }
 
-    pub(super) fn close(&mut self, tree: &mut UiTree, owners: &mut FxHashMap<NodeId, PartOwner>) {
+    pub(super) fn close(
+        &mut self,
+        tree: &mut UiTree,
+        owners: &mut FxHashMap<NodeId, PartOwner>,
+        floating: &mut FloatingTree,
+    ) {
         self.clear_select_press(tree);
         if let Some(content) = self.content {
             if self.embedded {
                 tree.set_control_hidden(content, true);
             } else {
-                let _ = tree.retire_layer(content);
+                let _ = floating.retire(tree, content);
             }
             self.exiting = tree.pseudo_state(content).contains(P::EXITING);
         }

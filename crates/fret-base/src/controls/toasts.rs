@@ -1,3 +1,5 @@
+use fret_core::behaviors::{PanelExit, PanelPresence};
+
 use std::{
     collections::VecDeque, fmt, num::ParseIntError, str::FromStr, sync::Arc, time::Duration,
 };
@@ -10,8 +12,8 @@ use fret_core::{
     input::ControlKeys,
     layout::{ContainerTopology, GridPlacement, Line, Position},
     semantics::{
-        ControlSemantics, LiveRegion, SemanticsFlags as Flags, SemanticsNode, SemanticsNumeric,
-        SemanticsProperties, SemanticsRole as Role,
+        LiveRegion, SemanticsFlags as Flags, SemanticsNode, SemanticsNumeric, SemanticsProperties,
+        SemanticsRole as Role,
     },
     text::TextContent,
 };
@@ -259,9 +261,8 @@ struct Slot {
 #[derive(Debug)]
 struct RetainedSlot {
     owner: OccupantId,
-    exiting: bool,
+    exit: Option<PanelExit>,
     deferred: Option<DeferredSlot>,
-    authored_opacity: Option<f32>,
     translation: Option<MotionSampleLease>,
 }
 
@@ -272,55 +273,30 @@ struct DeferredSlot {
 }
 
 impl RetainedSlot {
-    fn conceal(&mut self, tree: &mut UiTree) {
-        let node = self.owner.node;
-        if self.authored_opacity.is_none() {
-            tree.set_transitions_suspended(node, true);
-        }
-        if let Some(style) = tree.style(node) {
-            if self.authored_opacity.is_none() || style.opacity != 0.0 {
-                self.authored_opacity = Some(style.opacity);
-            }
-            if style.opacity != 0.0
-                && let Ok(mut node) = tree.node_mut(node)
-            {
-                let _ = node.set_opacity(0.0);
-            }
-        }
-    }
-
     fn restore(&self, tree: &mut UiTree) {
-        let node = self.owner.node;
         if let Some(lease) = self.translation {
             let _ = tree.release_motion_sample(lease);
         }
-        let Some(opacity) = self
-            .authored_opacity
-            .filter(|_| self.owner.is_live_in(tree))
-        else {
-            return;
-        };
-        if tree.style(node).is_some_and(|style| style.opacity == 0.0)
-            && let Ok(mut node) = tree.node_mut(node)
-        {
-            let _ = node.set_opacity(opacity);
+        if let Some(ticket) = self.exit {
+            tree.cancel_panel_exit(ticket);
         }
-        tree.set_transitions_suspended(node, false);
+        tree.set_panel_presence(self.owner, PanelPresence::InFlowReveal);
     }
 
     fn sync(&mut self, tree: &mut UiTree, deferred: bool) -> bool {
-        let node = self.owner.node;
         if !deferred {
             self.deferred = None;
         }
-        if self.exiting && !tree.animation_running(node) {
-            tree.clear_completed_exit(node);
-            self.exiting = false;
+        self.exit.take_if(|ticket| tree.settle_panel_exit(*ticket));
+        if self.deferred.is_some() && self.exit.is_none() {
+            tree.set_panel_presence(
+                self.owner,
+                PanelPresence::Park {
+                    reserve_layout: true,
+                },
+            );
         }
-        if self.deferred.is_some() && !self.exiting {
-            self.conceal(tree);
-        }
-        self.exiting || self.deferred.is_some()
+        self.exit.is_some() || self.deferred.is_some()
     }
 }
 
@@ -635,7 +611,7 @@ impl Deck {
     }
 
     fn has_exits(&self) -> bool {
-        self.retained.iter().any(|slot| slot.exiting)
+        self.retained.iter().any(|slot| slot.exit.is_some())
     }
 
     fn hover_contains(
@@ -682,12 +658,12 @@ impl Deck {
                         return false;
                     }
                     // Exit paint is outside layout and cannot be used as an interactive anchor.
-                    let bounds = if slot.exiting {
+                    let bounds = if slot.exit.is_some() {
                         held.exit_bounds
                             .zip(tree.placement_viewport(surface))
                             .and_then(|(bounds, viewport)| bounds.intersection(viewport))
                     } else {
-                        tree.overlay_anchor_bounds(surface, slot.owner.node)
+                        tree.parked_panel_bounds(slot.owner)
                     };
                     bounds.is_some_and(contains)
                 }))
@@ -749,13 +725,10 @@ impl Deck {
                 })
             })
             || self.swipe.is_some_and(|swipe| !swipe.has_capture(tree))
-            || self.retained.iter().any(|slot| {
-                !slot.owner.is_live_in(tree)
-                    || slot.authored_opacity.is_some()
-                        && tree
-                            .style(slot.owner.node)
-                            .is_some_and(|style| style.opacity != 0.0)
-            })
+            || self
+                .retained
+                .iter()
+                .any(|slot| !slot.owner.is_live_in(tree))
     }
 
     fn countdowns(&self) -> impl Iterator<Item = ToastDeadline> + '_ {
@@ -804,9 +777,6 @@ impl Deck {
             if nodes.contains(&node) && slot.sync(tree, deferred) {
                 return true;
             }
-            if slot.exiting {
-                tree.cancel_exit(node);
-            }
             slot.restore(tree);
             recycled.push(node);
             false
@@ -826,34 +796,27 @@ impl Deck {
                         contact,
                         exit_bounds: tree.overlay_anchor_bounds(tree.interaction_root(root), node),
                     });
-                let exiting = tree.start_exit(node);
-                if exiting || deferred.is_some() {
+                let exit = tree.set_panel_presence(owner, PanelPresence::ExitPaint);
+                if exit.is_some() || deferred.is_some() {
                     let translation = self
                         .swipe_translation
                         .take_if(|translation| {
-                            exiting && self.swipe.is_none() && translation.node == node
+                            exit.is_some() && self.swipe.is_none() && translation.node == node
                         })
                         .map(|translation| translation.lease);
-                    let mut slot = RetainedSlot {
+                    let slot = RetainedSlot {
                         owner,
-                        exiting,
+                        exit,
                         deferred,
-                        authored_opacity: None,
                         translation,
                     };
-                    if deferred.is_some() {
-                        // Inert slots retain layout while ending paint and interaction independently.
-                        tree.set_control_semantics(
-                            node,
-                            Some(ControlSemantics {
-                                role: Role::Status,
-                                inert: true,
-                                ..Default::default()
-                            }),
+                    if deferred.is_some() && exit.is_none() {
+                        tree.set_panel_presence(
+                            owner,
+                            PanelPresence::Park {
+                                reserve_layout: true,
+                            },
                         );
-                        if !exiting {
-                            slot.conceal(tree);
-                        }
                     }
                     tree.set_touch_drag(node, false);
                     self.retained.push(slot);
@@ -1105,7 +1068,14 @@ impl Deck {
                     );
                     let Some(card) = card.filter(|card| card.node == Some(node)) else {
                         next.semantics.live_off = true;
-                        tree.set_control_hidden(node, true);
+                        if let Some(owner) = tree.occupant_id(node) {
+                            tree.set_panel_presence(
+                                owner,
+                                PanelPresence::Park {
+                                    reserve_layout: false,
+                                },
+                            );
+                        }
                         tree.set_touch_drag(node, false);
                         projector.project(tree, control.spec, node, Some(part), next);
                         continue;
@@ -1114,7 +1084,9 @@ impl Deck {
                         // Urgent toasts are announced via their dedicated assertive alert node.
                         next.semantics.live_off = true;
                     }
-                    tree.set_control_hidden(node, false);
+                    if let Some(owner) = tree.occupant_id(node) {
+                        tree.set_panel_presence(owner, PanelPresence::InFlowReveal);
+                    }
                     let fallback_focus = card.interactive
                         && tree
                             .style(node)
@@ -1833,12 +1805,7 @@ impl BaseRuntime {
                 tree.set_touch_drag(slot.node, false);
             }
             for slot in &deck.retained {
-                if slot.owner.is_live_in(tree) {
-                    if slot.exiting {
-                        tree.cancel_exit(slot.owner.node);
-                    }
-                    slot.restore(tree);
-                }
+                slot.restore(tree);
             }
         }
         self.timed.remove(&id);

@@ -224,6 +224,8 @@ pub struct PresentationUpdate {
     pub click_through_dismiss: Option<bool>,
     /// Replaces or clears the initial focus target.
     pub initial_focus: Option<Option<NodeId>>,
+    /// Searches for authored autofocus targets when settling the opening.
+    pub auto_focus: Option<bool>,
     /// Allows a modal's root to receive initial focus when needed.
     pub initial_focus_or_root: Option<bool>,
     /// Prefers the invoker on focus recovery.
@@ -263,6 +265,7 @@ impl PresentationUpdate {
             dismiss_open_target,
             click_through_dismiss,
             initial_focus,
+            auto_focus,
             initial_focus_or_root,
             prefer_anchor_focus_on_close,
             block_shortcuts,
@@ -372,6 +375,17 @@ impl UiTree {
             .filter(|&seat| self.is_seat_stamp_live(seat))
     }
 
+    /// The opening that contains this node on the given surface.
+    pub fn containing_opening(&self, surface: NodeId, node: NodeId) -> Option<OpeningId> {
+        let scope = self.routed_layer_scope(surface, node)?;
+        self.opening_id(scope.node)
+    }
+
+    /// Reads interaction and geometry policy for this live opening.
+    pub fn presentation_layer(&self, opening: OpeningId) -> Option<Layer> {
+        self.layers.layer(self.require_opening(opening).ok()?)
+    }
+
     /// Validates and opens a layer atomically, returning its live opening credential.
     pub fn open_presentation(
         &mut self,
@@ -438,10 +452,10 @@ impl UiTree {
     /// Opens a layer and saves each affected seat's focus and input surface.
     /// The controller must close an active managed sibling before opening a submenu.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
-        let seat = self
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.seat = self
             .current_input_seat()
             .map(|seat| self.capture_presentation_seat(seat));
-        let request = self.layer_request(surface, layer, seat)?;
         self.open_legacy_presentation(request, false)
     }
 
@@ -452,8 +466,8 @@ impl UiTree {
         layer: Layer,
         seat: SeatId,
     ) -> Result<(), TreeError> {
-        let request =
-            self.layer_request(surface, layer, Some(self.capture_presentation_seat(seat)))?;
+        let mut request = OpenPresentation::surface(surface, layer);
+        request.seat = Some(self.capture_presentation_seat(seat));
         self.open_legacy_presentation(request, false)
     }
 
@@ -464,35 +478,9 @@ impl UiTree {
         layer: Layer,
         opener: Arc<CommandContext>,
     ) -> Result<(), TreeError> {
-        let mut request = self.layer_request(
-            surface,
-            layer,
-            Some(self.capture_presentation_seat(opener.seat())),
-        )?;
+        let mut request = OpenPresentation::surface(surface, layer);
         request.source = PresentationSource::CommandContext(opener);
         self.open_legacy_presentation(request, false)
-    }
-
-    fn layer_request(
-        &self,
-        surface: NodeId,
-        layer: Layer,
-        seat: Option<PresentationSeat>,
-    ) -> Result<OpenPresentation<'static>, TreeError> {
-        if let Some(portal) = self.layers.managed_portals.get(&layer.root) {
-            let portal = portal
-                .filter(|portal| portal.host.surface() == surface)
-                .ok_or(TreeError::InvalidLayer)?;
-            let mut request =
-                OpenPresentation::portal_overlay(portal.host, layer, seat.unwrap_or(portal.seat));
-            if layer.placement_target.is_none() && layer.placement.is_none() {
-                request.floating = portal.floating;
-            }
-            return Ok(request);
-        }
-        let mut request = OpenPresentation::surface(surface, layer);
-        request.seat = seat;
-        Ok(request)
     }
 
     /// Opens an overlay on a portal host's content box for the primary seat.
@@ -680,7 +668,7 @@ impl UiTree {
         };
         if let Some(portal) = &mut portal {
             // Legacy portal callers provide a source independently of the Layer configuration.
-            if entry_point == EntryPoint::Legacy && !portal.overlay {
+            if entry_point == EntryPoint::Legacy {
                 layer.anchor = portal
                     .opener
                     .map(|opener| opener.node)
@@ -702,15 +690,24 @@ impl UiTree {
         })
     }
 
-    fn submit_opening(
-        &mut self,
-        mut request: OpeningRequest,
-        replacing: Option<NodeId>,
-    ) -> Result<OpeningId, TreeError> {
+    /// Resolves the logical parent that a typed request would acquire when opened.
+    pub fn resolved_presentation_parent(
+        &self,
+        request: &OpenPresentation<'_>,
+    ) -> Result<Option<OpeningId>, TreeError> {
+        let mut request = self.presentation_request(request.clone(), EntryPoint::Typed)?;
+        self.resolve_opening_route(&mut request)?;
+        Ok(request
+            .layer
+            .parent_layer
+            .and_then(|root| self.opening_id(root)))
+    }
+
+    fn resolve_opening_route(
+        &self,
+        request: &mut OpeningRequest,
+    ) -> Result<Option<OccupantId>, TreeError> {
         let root = request.layer.root;
-        if replacing.is_some_and(|old| old != root && self.layers.contains(root)) {
-            return Err(TreeError::InvalidLayer);
-        }
         let mount = self.layer_mount_owner(request.layer);
         if request.command.is_none() {
             request.command = self
@@ -769,6 +766,21 @@ impl UiTree {
             request.portal.is_some(),
         )?;
         request.layer = layer;
+        Ok(logical_opener)
+    }
+
+    fn submit_opening(
+        &mut self,
+        mut request: OpeningRequest,
+        replacing: Option<NodeId>,
+    ) -> Result<OpeningId, TreeError> {
+        let root = request.layer.root;
+        if replacing.is_some_and(|old| old != root && self.layers.contains(root)) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let logical_opener = self.resolve_opening_route(&mut request)?;
+        let layer = request.layer;
+        let mount = self.layer_mount_owner(layer);
         if let Some(entry) = self.layers.open_layer(root)
             && replacing != Some(root)
             && !self.layer_is_retiring(root)
@@ -1158,7 +1170,7 @@ impl UiTree {
             for seat in seats {
                 if layer.initial_focus_or_root && trapping {
                     if !self
-                        .autofocus_in(surface, id, seat)
+                        .opening_autofocus(layer, surface, seat)
                         .or(layer.initial_focus)
                         .is_some_and(|child| {
                             self.is_within(child, id)
@@ -1182,7 +1194,7 @@ impl UiTree {
                     })
                     .or_else(|| {
                         (layer.kind == LayerKind::Modal || layer.kind.is_popover())
-                            .then(|| self.autofocus_in(surface, id, seat))
+                            .then(|| self.opening_autofocus(layer, surface, seat))
                             .flatten()
                     })
                     .is_some_and(|child| {
@@ -1206,6 +1218,13 @@ impl UiTree {
             root,
             generation: open_generation,
         }
+    }
+
+    fn opening_autofocus(&self, layer: Layer, surface: NodeId, seat: SeatId) -> Option<NodeId> {
+        layer
+            .auto_focus
+            .then(|| self.autofocus_in(surface, layer.root, seat))
+            .flatten()
     }
 
     fn validate_layer_geometry(

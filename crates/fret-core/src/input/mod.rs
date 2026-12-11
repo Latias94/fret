@@ -50,7 +50,7 @@ pub use keymap::{
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use pen::{PenDynamics, PenInput, PenPhase, PenSample};
 pub use pointer::FocusOnPointer;
-pub use submenu::SafeCorridor;
+pub use submenu::{FloatingHoverRest, SafeCorridor};
 pub use trace::{
     RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
     RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
@@ -1611,7 +1611,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, device: InputDeviceId, seat: SeatStamp, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
+    enum CaptureMode { Pointer, ControllerPointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -1650,11 +1650,13 @@ records! {
         dismiss_keys: SmallVec<[(NodeId, SeatId, Option<PhysicalKey>); 1]>,
         ime: keyboard::ImeOwnership,
         last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
-        context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
+        context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>, context_menu_revision: u64,
+        context_menu_sources: [Option<NodeId>; 32],
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>,
         pointer_drift: FxHashMap<SeatId, pointer::PointerDrift>,
         pointer_seats: FxHashMap<InputDeviceId, SeatId>,
         safe_corridor_stall: Option<std::time::Duration>,
+        floating_hover_elapsed: u64,
         spring_load_targets: FxHashMap<NodeId, drag::SpringLoad>,
         device_projections: SparseSecondaryMap<NodeId, SmallVec<[(SeatId, ActiveInputDevice); 2]>>,
         seat_generations: FxHashMap<SeatId, u64>,
@@ -1674,6 +1676,7 @@ struct PointerInput<'a> {
 struct ContextMenuOpening {
     surface: NodeId,
     occupant: OccupantId,
+    revision: u64,
     point: [f32; 2],
     context: Option<Arc<CommandContext>>,
 }
@@ -2034,6 +2037,11 @@ impl UiTree {
         /// Returns the captured command route for that menu opening, when available.
         pub fn context_menu_command_context(&self, surface: NodeId, source: NodeId) -> Option<Arc<CommandContext>> =
             self.context_menu_opening(surface, source)?.context.clone();
+        /// Returns the publication serial of the latest live context-menu invocation at this source.
+        pub fn context_menu_revision(&self, surface: NodeId, source: NodeId) -> Option<u64> =
+            Some(self.context_menu_opening(surface, source)?.revision);
+        /// Returns the latest context-menu publication serial on this tree.
+        pub fn context_menu_publication_revision(&self) -> u64 = self.input.context_menu_revision;
         fn context_menu_opening(&self, surface: NodeId, source: NodeId) -> Option<&ContextMenuOpening> = {
             self.input.context_points.get(source).filter(|opening| {
                 opening.surface == surface && opening.occupant.is_live_in(self)
@@ -2043,6 +2051,23 @@ impl UiTree {
             .rfind(|position| position.root == root && position.id == id).map(|position| position.point);
         fn pointer_point_for(&self, key: HoverKey) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
             .find(|position| position.key() == key).map(|position| position.point);
+    }
+
+    /// Visits sources published after `revision`, or returns `None` if history expired.
+    pub fn context_menu_sources_since(
+        &self,
+        revision: u64,
+    ) -> Option<impl Iterator<Item = NodeId> + '_> {
+        let sources = &self.input.context_menu_sources;
+        let count = self
+            .context_menu_publication_revision()
+            .wrapping_sub(revision);
+        (count <= sources.len() as u64).then(|| {
+            (1..=count).filter_map(move |offset| {
+                let slot = revision.wrapping_add(offset) % sources.len() as u64;
+                sources[slot as usize]
+            })
+        })
     }
 
     fn trigger_routed(
@@ -2195,11 +2220,15 @@ impl UiTree {
         let command_context = self
             .capture_command_context(surface.root, seat, Some(target))
             .map(Arc::new);
+        self.input.context_menu_revision = self.input.context_menu_revision.wrapping_add(1);
+        let slot = self.input.context_menu_revision % self.input.context_menu_sources.len() as u64;
+        self.input.context_menu_sources[slot as usize] = Some(source);
         self.input.context_points.insert(
             source,
             ContextMenuOpening {
                 surface: surface.root,
                 occupant,
+                revision: self.input.context_menu_revision,
                 point,
                 context: command_context.clone(),
             },
@@ -2785,7 +2814,12 @@ impl UiTree {
             if !pressed_pointer.is_some_and(|pointer| {
                 self.interactive_tooltip_contains_press(root, pointer, response.target)
             }) {
-                self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
+                self.cancel_tooltip_for_target(
+                    root,
+                    response.target.or(previous_focus),
+                    new_focus,
+                    seat,
+                );
             }
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);

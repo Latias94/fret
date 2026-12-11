@@ -299,6 +299,38 @@ fn reserve_keeps_gutters_stable_and_excludes_them_from_child_hits() {
 }
 
 #[test]
+fn scroll_content_extent_sets_signed_limits_and_gutters_without_children() {
+    let mut tree = UiTree::new();
+    tree.set_root_language(Direction::Rtl, None);
+    let root = tree.spawn(
+        NodeKind::Box,
+        fixed(100.0, 80.0).with(|style| {
+            style.overflow_x = Overflow::Auto;
+            style.overflow_y = Overflow::Auto;
+        }),
+    );
+    tree.node_mut(root)
+        .unwrap()
+        .set_scroll_content_extent([210.0, 120.0])
+        .unwrap();
+    tree.layout(pass());
+    assert_eq!(tree.scroll_limit(root), [-122.0, 52.0]);
+    assert_eq!(tree.layout_metrics(root), [100.0, 80.0, 210.0, 120.0]);
+    assert!(tree.children(root).is_empty());
+    assert!(tree.set_scroll_offset(root, [-90.0, 34.0]));
+
+    let revision = tree.surface_geometry_revision(root);
+    tree.node_mut(root)
+        .unwrap()
+        .set_scroll_content_extent([0.0; 2])
+        .unwrap();
+    tree.layout(pass());
+    assert_eq!(tree.scroll_limit(root), [0.0; 2]);
+    assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+    assert_ne!(tree.surface_geometry_revision(root), revision);
+}
+
+#[test]
 fn responsive_calcs_follow_a_reparented_subtree_between_settled_surfaces() {
     use fret_core::layout::RootSizing;
 

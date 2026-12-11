@@ -1,6 +1,10 @@
-use accesskit::{Action, ActionRequest, NodeId as AccessId, TreeId as AccessTreeId};
+use std::{ops::Range, time::Duration};
+
+use accesskit::{Action, ActionRequest, Live, NodeId as AccessId, TreeId as AccessTreeId};
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
-use fret_a11y::{Accessibility, ActionResult, GraftTarget};
+use fret_a11y::{
+    A11yFrame, Accessibility, ActionResult, GraftTarget, VirtualItem, VirtualViewport,
+};
 use fret_core::{
     ChangeSource, EditMode, EditPhase, EventKind, NodeKind, NodeStyle, PointerButton, PointerId,
     SeatId, UiAction, UiTree,
@@ -204,6 +208,113 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
         assert_eq!(store.get(path), Some(&data[index][0]));
     }
     assert_eq!(tree.drain_removals(&mut removals).unwrap().count(), 0);
+}
+
+#[test]
+fn virtual_row_live_regions_announce_only_visible_status_changes() {
+    let module = parse_blueprint(
+        r#"@fret(1)
+export component Row() {
+    state progress: String = ""
+    state error: String = ""
+    row(role: .row, h: 20px) {
+        col(role: .status, aria_live: .polite) { text(progress) }
+        text(error, role: .alert, aria_live: .assertive)
+    }
+}"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mut pool = VirtualRowPool::new(module, "Row", 2, ["progress", "error"]);
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let mut data = [
+        ["Queued".into(), "No error".into()],
+        ["Downloading".into(), "No error".into()],
+        ["Checking".into(), "No error".into()],
+        ["Connecting".into(), "Offline".into()],
+    ];
+    let mut publish = |visible: Range<usize>, data: &[[UiValue; 2]; 4], ms| {
+        pool.reconcile_authoritative(
+            &mut tree,
+            &mut store,
+            root,
+            visible.clone().map(|index| (index, &data[index][..])),
+        )
+        .unwrap();
+        let row = tree.children(pool.row_mount(&visible.start).unwrap().root())[0];
+        let [status, alert] = tree.children(row).try_into().unwrap();
+        assert!(tree.authored_semantics(status).unwrap().live.is_some());
+        assert!(tree.authored_semantics(alert).unwrap().live.is_some());
+        assert_eq!(
+            tree.text_content(alert).unwrap().as_str(),
+            data[visible.start][1].as_str().unwrap()
+        );
+        tree.layout(LayoutPass::new(ViewportMetrics::new([250.0, 80.0])).with_text(&mut text, 1.0));
+        bridge.set_virtual_viewport(
+            &tree,
+            VirtualViewport {
+                container: root,
+                total_count: data.len(),
+                visible,
+                fixed_nodes: &[],
+                a11y_focused_item: None,
+            },
+            |index| {
+                Some(VirtualItem {
+                    key: index.to_string().into(),
+                    node: pool
+                        .row_mount(&index)
+                        .map(|mount| tree.children(mount.root())[0]),
+                })
+            },
+        );
+        let updates = bridge.update_with_dt(
+            &tree,
+            root,
+            &mut text,
+            GraftTarget {
+                tree_id: AccessTreeId::ROOT,
+                scale: 1.0,
+            },
+            A11yFrame {
+                dt: Duration::from_millis(ms),
+                ..Default::default()
+            },
+        );
+        updates
+            .iter()
+            .flat_map(|update| &update.nodes)
+            .filter_map(|(_, node)| {
+                node.live()
+                    .filter(|live| *live != Live::Off)
+                    .map(|live| (node.label().unwrap().to_owned(), live))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(publish(0..2, &data, 0).is_empty());
+    assert!(publish(1..3, &data, 1500).is_empty());
+    data[1] = ["Retry scheduled".into(), "Failed".into()];
+    assert!(publish(1..3, &data, 0).is_empty());
+    assert_eq!(
+        publish(1..3, &data, 400),
+        [("Failed".into(), Live::Assertive)]
+    );
+    assert_eq!(
+        publish(1..3, &data, 600),
+        [("Retry scheduled".into(), Live::Polite)]
+    );
+    assert!(publish(1..3, &data, 1000).is_empty());
+
+    data[1][0] = "Retrying".into();
+    assert!(publish(1..3, &data, 0).is_empty());
+    assert!(publish(2..4, &data, 1000).is_empty());
+    assert!(publish(1..3, &data, 1000).is_empty());
 }
 
 #[test]

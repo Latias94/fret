@@ -1,11 +1,11 @@
 use fret_core::{
-    WakeReason,
-    input::SafeCorridor,
+    SeatStamp, WakeReason,
     text::{TextLayoutCache, TextOverflow, WhiteSpace},
 };
 
 use crate::{
-    hover::{HoverEntry, HoverTracker, TimedCorridor},
+    hover::{HoverEntry, HoverTracker},
+    overlay::AnchorSource,
     runtime::timers::TimedControls,
 };
 
@@ -19,20 +19,10 @@ const HOVER_JITTER: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct LayerHoverMeta {
-    point: [f32; 2],
     origin: [f32; 2],
-    follow_point: Option<[f32; 2]>,
     dwell: Option<Duration>,
     on_trigger: bool,
     on_content: bool,
-    corridor: Option<TimedCorridor>,
-    toward_trigger: bool,
-}
-
-impl LayerHoverMeta {
-    fn holds(&self) -> bool {
-        self.on_trigger || self.on_content || self.corridor.is_some()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -49,20 +39,11 @@ pub(super) struct Hover {
     pub(super) close_attempted: bool,
     pub(super) close_deadline: Option<Duration>,
     pub(super) unavailable_close: bool,
-    // Clock rebasing can change the anchor before the next mutable tree update.
-    pub(super) reposition_cursor: bool,
 }
 
 impl Hover {
     pub(super) fn interested(&self) -> bool {
         self.focus.is_some() || !self.pointers.is_empty()
-    }
-
-    fn follow_point(&self) -> Option<[f32; 2]> {
-        self.pointers
-            .iter()
-            .filter_map(|entry| entry.metadata.follow_point)
-            .last()
     }
 
     pub(super) fn clear_dwell(&mut self) {
@@ -81,20 +62,12 @@ impl Hover {
     pub(super) fn sample(&mut self, tree: &UiTree, surface: NodeId, now: Duration) {
         self.prune_focus(tree, surface);
         self.warm = self.warm.filter(|&deadline| deadline > now);
-        self.retain_eligible_pointers(tree, surface, |entry| {
-            let pointer = &mut entry.metadata;
-            pointer.corridor.take_if(|corridor| !corridor.sample(now));
-            pointer.holds()
-        });
+        self.retain_eligible_pointers(tree, surface, |_| true);
     }
 
     pub(super) fn clear_close_timing(&mut self) {
         self.close_deadline = None;
         self.warm = None;
-        self.pointers.retain_mut(|entry| {
-            entry.metadata.corridor = None;
-            entry.metadata.holds()
-        });
     }
 
     pub(super) fn lose_trigger(&mut self) {
@@ -144,30 +117,36 @@ impl Hover {
     ) -> bool {
         let mut changed = self.prune_focus(tree, surface);
         let removed = self.retain_eligible_pointers(tree, surface, |entry| {
-            if !tree.can_interact_for_seat(surface, entry.seat.seat, trigger, Interaction::Pointer)
-            {
-                return false;
-            }
             let (device, id) = entry.contact;
-            let pointer = &mut entry.metadata;
+            let pointer = entry.metadata;
             let hit = tree.pointer_hit_in_for_device(surface, device, id);
-            let on_trigger = hit.is_some_and(|hit| within(tree, hit, trigger));
-            let on_content = hit.is_some_and(|hit| within(tree, hit, content))
-                || passthrough
-                    && pointer.on_content
-                    && layer_live(tree, content)
-                    && tree
-                        .overlay_anchor_bounds(surface, content)
-                        .is_some_and(|bounds| bounds.contains(pointer.point[0], pointer.point[1]));
-            if pointer.on_trigger && !on_trigger || pointer.on_content && !on_content {
-                changed = true;
-                pointer.on_trigger = on_trigger;
-                pointer.on_content = on_content;
-                pointer.corridor = None;
-                pointer.dwell = None;
-                pointer.follow_point = None;
+            let opening = tree.opening_id(content);
+            let corridor =
+                opening.is_some_and(|opening| tree.floating_hover_held(opening, entry.contact));
+            let on_trigger = !corridor
+                && hit.is_some_and(|hit| within(tree, hit, trigger))
+                && tree.can_interact_for_seat(
+                    surface,
+                    entry.seat.seat,
+                    trigger,
+                    Interaction::Pointer,
+                );
+            let on_content = opening.is_some_and(|opening| {
+                hit.is_some_and(|hit| tree.opening_contains(opening, hit))
+                    || passthrough
+                        && pointer.on_content
+                        && entry.live_position(tree).is_some_and(|point| {
+                            tree.visual_bounds(content)
+                                .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+                        })
+            });
+            changed |= (pointer.on_trigger, pointer.on_content) != (on_trigger, on_content);
+            if !on_trigger {
+                entry.metadata.dwell = None;
             }
-            pointer.holds()
+            entry.metadata.on_trigger = on_trigger;
+            entry.metadata.on_content = on_content;
+            on_trigger || on_content || corridor
         });
         changed || removed
     }
@@ -175,11 +154,10 @@ impl Hover {
     pub(super) fn update_pointer(
         &mut self,
         input: &RoutedInput<'_>,
-        targets: (NodeId, NodeId),
+        (trigger, content): (NodeId, NodeId),
         nearest: bool,
         passthrough: bool,
-        open: bool,
-        (now, delay, close_delay): (Duration, Duration, Duration),
+        (now, delay): (Duration, Duration),
     ) {
         let device = input.pointer_device;
         let (id, point) = match *input.event {
@@ -205,94 +183,46 @@ impl Hover {
             return;
         }
         let seat = input.tree.pointer_device_seat(device);
-        let (trigger, content) = targets;
+        let opening = input.tree.opening_id(content);
+        let corridor =
+            opening.is_some_and(|opening| input.tree.floating_hover_held(opening, contact));
         let on_trigger = nearest
+            && !corridor
             && input
                 .target
                 .is_some_and(|hit| within(input.tree, hit, trigger))
             && input
                 .tree
                 .can_interact_for_seat(input.surface, seat, trigger, Interaction::Pointer);
-        let on_content = open
-            && (input
+        let on_content = opening.is_some_and(|opening| {
+            input
                 .target
-                .is_some_and(|hit| within(input.tree, hit, content))
+                .is_some_and(|hit| input.tree.opening_contains(opening, hit))
                 || passthrough
-                    && input.tree.visual_bounds(content).is_some_and(|bounds| {
-                        point[0] >= bounds.x
-                            && point[0] <= bounds.x + bounds.width
-                            && point[1] >= bounds.y
-                            && point[1] <= bounds.y + bounds.height
-                    }));
-        let previous = self.pointers.get(contact).map(|entry| entry.metadata);
-        if previous.is_some() {
-            // Follow-cursor and dwell ties use the most recent contact sample.
-            self.pointers.remove(contact);
-        }
-        let toward_trigger = previous.is_some_and(|pointer| {
-            pointer.on_content || pointer.toward_trigger && !pointer.on_trigger
+                    && input
+                        .tree
+                        .visual_bounds(content)
+                        .is_some_and(|bounds| bounds.contains(point[0], point[1]))
         });
-        let corridor = if open && !on_trigger && !on_content {
-            (|| {
-                let anchor = input.tree.overlay_anchor_bounds(input.surface, trigger)?;
-                let popup = input
-                    .tree
-                    .overlay_anchor_bounds(input.surface, content)
-                    .or_else(|| {
-                        (!close_delay.is_zero())
-                            .then(|| input.tree.visual_bounds(content))
-                            .flatten()
-                    })?;
-                let placed = input.tree.layer_placement(content)?.side;
-                let in_bridge = in_hover_bridge(anchor, popup, placed, point);
-                if self.close_deadline.is_some_and(|deadline| deadline > now)
-                    && SafeCorridor::rect_poly_contains(anchor, popup, placed, point)
-                {
-                    return Some(TimedCorridor::new(SafeCorridor::new(point), now));
-                }
-                let pointer = previous?;
-                let (bounds, side) = if toward_trigger {
-                    (anchor, opposite(placed))
-                } else {
-                    (popup, placed)
-                };
-                let mut corridor = pointer.corridor.or_else(|| {
-                    (pointer.on_trigger || pointer.on_content)
-                        .then(|| TimedCorridor::new(SafeCorridor::new(pointer.point), now))
-                })?;
-                (corridor
-                    .geometry_mut()
-                    .advance(bounds, Some(side), pointer.point, point)
-                    || corridor.geometry().is_active() && in_bridge)
-                    .then_some(corridor)
-            })()
-        } else {
-            None
-        };
+        let previous = self.pointers.get(contact).map(|entry| entry.metadata);
+        // Dwell and cursor following prefer the most recent contact.
+        self.pointers.remove(contact);
         let stable = previous.filter(|pointer| {
             pointer.on_trigger
                 && (point[0] - pointer.origin[0]).hypot(point[1] - pointer.origin[1])
                     <= HOVER_JITTER
         });
-        if on_trigger || on_content || corridor.is_some() {
-            let dwell = if on_trigger && !open && !self.suppressed {
+        if on_trigger || on_content || corridor {
+            let dwell = if on_trigger && opening.is_none() && !self.suppressed {
                 stable.map_or(Some(now.saturating_add(delay)), |pointer| pointer.dwell)
             } else {
                 None
             };
             self.pointers
                 .upsert_entry(input.tree, input.surface, contact, || LayerHoverMeta {
-                    point,
                     on_trigger,
                     on_content,
-                    corridor,
-                    toward_trigger,
                     dwell,
-                    follow_point: if on_trigger {
-                        Some(point)
-                    } else {
-                        previous.and_then(|pointer| pointer.follow_point)
-                    },
                     origin: stable.map_or(point, |pointer| pointer.origin),
                 });
         }
@@ -316,14 +246,18 @@ impl Layers {
         matches!(self.kind, ControlKind::Tooltip | ControlKind::HoverCard)
     }
 
-    pub(super) fn cursor_follow_point(&self) -> Option<[f32; 2]> {
-        self.follow_cursor
-            .then(|| self.hover.follow_point())
-            .flatten()
-    }
-
-    fn cursor_needs_projection(&self, tree: &UiTree, previous: Option<[f32; 2]>) -> bool {
-        previous != self.cursor_follow_point() && self.presented(tree)
+    pub(super) fn cursor_anchor(&self) -> Option<AnchorSource> {
+        if !self.follow_cursor {
+            return None;
+        }
+        let (device, pointer) = self
+            .hover
+            .pointers
+            .iter()
+            .filter(|entry| entry.metadata.on_trigger)
+            .last()?
+            .contact;
+        Some(AnchorSource::Pointer { device, pointer })
     }
 
     pub(in crate::runtime) fn rebase_deadlines(&mut self, old: Duration, now: Duration) {
@@ -335,15 +269,9 @@ impl Layers {
             .filter(|&deadline| deadline > old)
             .map(rebase);
         hover.close_deadline = hover.close_deadline.map(rebase);
-        hover.pointers.retain_mut(|entry| {
-            let pointer = &mut entry.metadata;
-            pointer.dwell = pointer.dwell.map(rebase);
-            pointer.corridor.take_if(|corridor| {
-                corridor.rebase(old, now);
-                !corridor.geometry().is_active()
-            });
-            pointer.holds()
-        });
+        for entry in hover.pointers.iter_mut() {
+            entry.metadata.dwell = entry.metadata.dwell.map(rebase);
+        }
     }
 
     pub(super) fn schedule_hover(
@@ -359,7 +287,6 @@ impl Layers {
         let waiting_to_open =
             !self.requested_open && !draft_busy && !hover.suppressed && !hover.waiting_for_group;
         let deadline = [
-            hover.reposition_cursor.then_some(now),
             self.hover_close_ready(tree, draft_busy)
                 .then(|| hover.close_deadline.unwrap_or(now)),
             hover.dwell().filter(|_| waiting_to_open),
@@ -367,12 +294,6 @@ impl Layers {
         ]
         .into_iter()
         .flatten()
-        .chain(
-            hover
-                .pointers
-                .iter()
-                .filter_map(|entry| entry.metadata.corridor.map(TimedCorridor::deadline)),
-        )
         .min();
         if let Some(deadline) = deadline {
             timed.schedule_deadline(tree, id, owner, WakeReason::Tooltip, deadline);
@@ -466,18 +387,20 @@ impl BaseRuntime {
             layers.rebase_deadlines(old, now);
             return;
         }
-        let cursor = layers.cursor_follow_point();
-        layers
-            .hover
-            .prune_stale_interest(tree, layers.surface(tree, control.root));
+        layers.hover.prune_stale_interest(
+            tree,
+            self.floating.surface(tree, control.root, layers.content),
+        );
         layers.rebase_deadlines(old, now);
-        layers.hover.reposition_cursor |= layers.cursor_needs_projection(tree, cursor);
         layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
     }
 
-    pub(in crate::runtime) fn reconcile_pending_layer_hover(&mut self, tree: &mut UiTree) {
-        let refresh_geometry =
-            !self.anchored_overlays.is_empty() && tree.has_pending_pointer_hover();
+    pub(in crate::runtime) fn reconcile_pending_layer_hover(
+        &mut self,
+        tree: &mut UiTree,
+        settled: bool,
+    ) {
+        let refresh_geometry = settled || tree.has_pending_pointer_hover();
         if !self.anchored_overlays.is_empty() {
             tree.reconcile_active_pointer_hover();
         }
@@ -514,12 +437,11 @@ impl BaseRuntime {
         if candidates.is_empty() {
             return;
         }
-        let mut repositions = SmallVec::<[ControlId; 4]>::new();
         for id in candidates {
             let group_ready = self.controls.get(id).is_some_and(|control| {
                 matches!(&control.behavior, Behavior::Layers(layers)
                     if layers.hover.waiting_for_group
-                        && self.tooltip_group_peers(tree, layers.surface(tree, control.root), id).is_empty())
+                        && self.tooltip_group_peers(tree, self.floating.surface(tree, control.root, layers.content), id).is_empty())
             });
             let Some(control) = self.controls.get_mut(id) else {
                 continue;
@@ -532,7 +454,7 @@ impl BaseRuntime {
             if !layers.hover_kind() {
                 continue;
             }
-            let owner = layers.surface(tree, control.root);
+            let owner = self.floating.surface(tree, control.root, layers.content);
             if surface.is_some_and(|surface| surface != owner) {
                 continue;
             }
@@ -558,7 +480,6 @@ impl BaseRuntime {
             {
                 continue;
             }
-            let cursor = layers.cursor_follow_point();
             let changed = if let Some((trigger, content)) = parts.filter(|_| refresh_geometry) {
                 layers
                     .hover
@@ -571,9 +492,7 @@ impl BaseRuntime {
             if !layers.close_delay.is_zero() {
                 layers.reconcile_hover_close_deadline(tree, now, draft_busy);
             }
-            if layers.cursor_needs_projection(tree, cursor) {
-                repositions.push(id);
-            } else if group_ready
+            if group_ready
                 || focus_changed && (!layers.requested_open || layers.close_delay.is_zero())
             {
                 self.timed
@@ -581,9 +500,6 @@ impl BaseRuntime {
             } else if focus_changed || changed || refresh_geometry && layers.requested_open {
                 layers.schedule_hover(&mut self.timed, tree, id, control.root, now, draft_busy);
             }
-        }
-        for id in repositions {
-            self.project(tree, id);
         }
     }
 
@@ -657,7 +573,7 @@ impl BaseRuntime {
             if layers.requested_open || !overflows {
                 continue;
             }
-            let surface = layers.surface(tree, control.root);
+            let surface = self.floating.surface(tree, control.root, layers.content);
             let hover = &mut layers.hover;
             hover.reconcile_interest(tree, surface, trigger, content, !layers.interactive);
             let now = self.timed.now(tree);
@@ -698,7 +614,12 @@ impl BaseRuntime {
             && layers.hover.unavailable_close
             && layers.hover_close_ready(tree, hover_draft_busy(control))
         {
-            self.drive_hover(tree, store, id, layers.surface(tree, control.root));
+            self.drive_hover(
+                tree,
+                store,
+                id,
+                self.floating.surface(tree, control.root, layers.content),
+            );
         }
     }
 
@@ -775,8 +696,8 @@ impl BaseRuntime {
         } else {
             let seat = layers
                 .opening_seat
-                .filter(|&stamp| tree.is_seat_stamp_live(stamp))
-                .map_or(SeatId::PRIMARY, |stamp| stamp.seat);
+                .filter(|&seat| tree.is_presentation_seat_live(seat))
+                .map_or(SeatId::PRIMARY, |seat| seat.seat());
             (seat, ChangeSource::Programmatic)
         };
         let reason = ChangeReason::Programmatic;
@@ -793,7 +714,9 @@ impl BaseRuntime {
                 return;
             }
         }
-        let Behavior::Layers(layers) = &mut self.controls[id].behavior else {
+        let control = &mut self.controls[id];
+        let generation = control.generation;
+        let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
         layers.hover.waiting_for_group = false;
@@ -852,6 +775,7 @@ impl BaseRuntime {
                             source,
                         },
                         reason,
+                        generation,
                     )
                 {
                     self.request_layer_close(tree, store, id, target, intent);
@@ -918,7 +842,7 @@ impl BaseRuntime {
             let peer_control = &self.controls[peer];
             if matches!(&peer_control.behavior, Behavior::Layers(other)
                 if other.hover.automatic && !other.requested_open
-                    && other.surface(tree, peer_control.root) == surface
+                    && self.floating.surface(tree, peer_control.root, other.content) == surface
                     && hover_draft_busy(peer_control))
                 && same_group(peer)
                 && !peers.contains(&peer)
@@ -941,6 +865,7 @@ impl BaseRuntime {
         let Some((trigger, content)) = control.part(TRIGGER).zip(control.part(CONTENT)) else {
             return;
         };
+        let generation = control.generation;
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
@@ -957,6 +882,7 @@ impl BaseRuntime {
                 source,
             },
             reason,
+            generation,
         ) {
             layers.hover.close_attempted = true;
             self.request_layer_close(tree, store, id, trigger, intent);
@@ -1067,7 +993,10 @@ pub(super) fn hover_focus(
             && within(tree, node, trigger)
             && tree.focus_cause_for_seat(seat) != Some(fret_core::behaviors::FocusCause::Restored)
             && suppressed_focus != Some((stamp, tree.focus_revision_for_seat(seat)))
-            || interactive && within(tree, node, content))
+            || interactive
+                && tree
+                    .opening_id(content)
+                    .is_some_and(|opening| tree.opening_contains(opening, node)))
         .then_some(stamp)
         .filter(|_| tree.can_interact_for_seat(surface, seat, node, Interaction::Focus))
     })
@@ -1080,32 +1009,4 @@ pub(super) fn opposite(side: PlacementSide) -> PlacementSide {
         PlacementSide::Left => PlacementSide::Right,
         PlacementSide::Right => PlacementSide::Left,
     }
-}
-
-fn in_hover_bridge(
-    anchor: fret_render::Rect,
-    popup: fret_render::Rect,
-    side: PlacementSide,
-    point: [f32; 2],
-) -> bool {
-    let (on_axis, cross) = match side {
-        PlacementSide::Above => (
-            popup.y + popup.height..=anchor.y,
-            anchor.x.min(popup.x)..=(anchor.x + anchor.width).max(popup.x + popup.width),
-        ),
-        PlacementSide::Below => (
-            anchor.y + anchor.height..=popup.y,
-            anchor.x.min(popup.x)..=(anchor.x + anchor.width).max(popup.x + popup.width),
-        ),
-        PlacementSide::Left => (
-            popup.x + popup.width..=anchor.x,
-            anchor.y.min(popup.y)..=(anchor.y + anchor.height).max(popup.y + popup.height),
-        ),
-        PlacementSide::Right => (
-            anchor.x + anchor.width..=popup.x,
-            anchor.y.min(popup.y)..=(anchor.y + anchor.height).max(popup.y + popup.height),
-        ),
-    };
-    let axis = usize::from(matches!(side, PlacementSide::Above | PlacementSide::Below));
-    on_axis.contains(&point[axis]) && cross.contains(&point[1 - axis])
 }

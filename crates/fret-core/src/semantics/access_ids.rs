@@ -115,6 +115,8 @@ impl UiTree {
             epoch: old_epoch,
         };
         let new_epoch = self.occupants.advance(node);
+        self.forget_declarative_portal(node);
+        self.parked_panels.remove(node);
         self.observe_occupant_retired(old_occupant);
         self.wake_registry.retire_owner(node);
         self.cancel_gestures_for_occupant(old_occupant);

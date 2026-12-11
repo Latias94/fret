@@ -69,6 +69,9 @@ node_setters! {
     /// Updates the visual transform and reports whether transform state changed.
     /// Non-finite values are rejected before reaching paint or hit testing.
     set_transform(transform: Transform2d) -> bool;
+    /// Sets the minimum scrollable content width and height in logical pixels, excluding padding.
+    /// An extent of zero uses the measured children alone on that axis.
+    set_scroll_content_extent(extent: [f32; 2]) -> ();
     /// Sets the positive logical content extent used for fitting a viewport image and its input region.
     /// Passing `None` clears the explicit extent.
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();

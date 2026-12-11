@@ -1159,6 +1159,14 @@ impl UiTree {
         }
     }
 
+    pub(super) fn restore_idle_seat_surface(&mut self, seat: SeatId, surface: Option<NodeId>) {
+        let surface = surface.filter(|&surface| self.is_available(surface));
+        let focus = self.focus.seats.get_mut(seat);
+        if focus.target.is_none() {
+            focus.surface = surface;
+        }
+    }
+
     pub(crate) fn sync_focus_surface(&mut self, root: NodeId, seat: SeatId) {
         // Dispatch synchronizes the seat before reactivating an inactive window.
         if !self.focus.logical_requests.is_empty() && !self.window_has_focus(root) {
@@ -1405,7 +1413,7 @@ impl UiTree {
         if cause == FocusCause::Restored
             && id.is_some_and(|id| self.ancestors(id).any(|node| self.has_tooltip(node)))
         {
-            self.cancel_tooltip_for_target(root, id, None);
+            self.cancel_tooltip_for_target(root, id, None, seat);
         }
         true
     }
@@ -1561,7 +1569,7 @@ impl UiTree {
                 .map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
-            self.styles.flags.get(id).filter(|_| self.eligibility(id).allows(Interaction::Focus));
+            self.styles.flags.get(id).filter(|_| self.eligibility(id).is_interaction_branch());
         fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.can_focus(id)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
         pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
@@ -1910,7 +1918,7 @@ impl UiTree {
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
-        self.layers.managed_portals.remove(&id);
+        self.forget_declarative_portal(id);
         self.layers.next_command_openers.remove(&id);
         self.layers.outside_exempt.remove(&id);
         self.scope_tree.retire_node(id);

@@ -508,7 +508,17 @@ impl BaseRuntime {
                         .activate_menus(tree, store, surface, id, target, seat, source, enter);
                 }
                 Behavior::Layers(_) => {
-                    return self.activate_layers(tree, store, surface, id, target, seat, source);
+                    return self.activate_layers(
+                        tree,
+                        store,
+                        id,
+                        EditOrigin {
+                            surface,
+                            target,
+                            seat,
+                            source,
+                        },
+                    );
                 }
                 Behavior::Feedback(_) => {
                     return self.activate_feedback(tree, store, surface, id, target, seat, source);
@@ -734,6 +744,9 @@ impl BaseRuntime {
         options: DispatchOptions<'_>,
         (device, press): (Option<InputDeviceId>, Option<PointerSequenceKey>),
     ) -> InputResponse {
+        if self.owns(tree, store) {
+            self.sample_floating_hover_time(tree);
+        }
         if matches!(sample.event, InputEvent::TextCommit(_))
             && self.owns(tree, store)
             && let Some(response) = self.filter_pin_input_sample(tree, surface, &mut sample)

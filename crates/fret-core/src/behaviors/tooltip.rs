@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use super::{
     FocusCause, Interaction, Layer, LayerKind, MountTimer, Placement, PlacementTarget, finite,
 };
-use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
+use crate::{NodeId, PointerId, SeatId, SeatStamp, TreeError, UiTree, layout::Display};
 
 const WARM_GRACE_NS: u64 = 400_000_000;
 
@@ -72,12 +72,13 @@ impl Provider {
 struct Hover {
     anchor: NodeId,
     pointer: PointerId,
+    seat: SeatStamp,
     origin: [f32; 2],
 }
 
 impl Hover {
     fn same_trigger(self, other: Self) -> bool {
-        (self.anchor, self.pointer) == (other.anchor, other.pointer)
+        (self.anchor, self.pointer, self.seat) == (other.anchor, other.pointer, other.seat)
     }
 
     fn within_jitter(self, next: Self, jitter: f32) -> bool {
@@ -97,6 +98,7 @@ struct Pending {
 struct Shown {
     anchor: NodeId,
     content: NodeId,
+    seat: SeatStamp,
     trigger: Trigger,
 }
 
@@ -331,6 +333,7 @@ impl UiTree {
             matches!(shown.trigger, Trigger::Semantic) || self.tooltip_contains_focus(root, shown)
         }) && let Some(anchor) = self
             .tooltip_focus_candidates(root)
+            .map(|(anchor, _)| anchor)
             .find(|anchor| surface.is_none_or(|surface| !surface.suppressed_focus.contains(anchor)))
             && surface.and_then(SurfaceTooltips::tracked_focus) != Some(anchor)
             && (shown.is_some_and(|shown| shown.anchor == anchor)
@@ -356,12 +359,15 @@ impl UiTree {
                 || shown.is_some_and(|shown| !matches!(shown.trigger, Trigger::Focus)));
         let pending_cleanup = surface.is_some_and(|surface| {
             surface.pending.is_some()
-                || surface
-                    .suppressed_focus
-                    .iter()
-                    .any(|anchor| !self.tooltip_focus_candidates(root).any(|id| id == *anchor))
+                || surface.suppressed_focus.iter().any(|anchor| {
+                    !self
+                        .tooltip_focus_candidates(root)
+                        .any(|(id, _)| id == *anchor)
+                })
                 || surface.tracked_focus().is_some_and(|anchor| {
-                    !self.tooltip_focus_candidates(root).any(|id| id == anchor)
+                    !self
+                        .tooltip_focus_candidates(root)
+                        .any(|(id, _)| id == anchor)
                         && !shown.is_some_and(|shown| self.tooltip_contains_focus(root, shown))
                 })
         });
@@ -394,7 +400,7 @@ impl UiTree {
         if !self.window_has_focus(root) {
             return None;
         }
-        let (pointer, anchor, origin) = self.hovered_trigger(root, |id| {
+        let (device, pointer, anchor, origin) = self.hovered_trigger(root, |id| {
             self.tooltips.providers.contains_key(&id)
                 && self.can_interact_in(root, id, Interaction::Pointer)
         })?;
@@ -402,13 +408,17 @@ impl UiTree {
             Hover {
                 anchor,
                 pointer,
+                seat: self.seat_stamp(self.pointer_device_seat(device)),
                 origin,
             },
             self.tooltips.providers[&anchor],
         ))
     }
 
-    fn tooltip_focus_candidates(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    fn tooltip_focus_candidates(
+        &self,
+        root: NodeId,
+    ) -> impl Iterator<Item = (NodeId, SeatId)> + '_ {
         let active = self.window_has_focus(root);
         self.focused_seats().filter_map(move |(seat, focus)| {
             if !active
@@ -422,7 +432,7 @@ impl UiTree {
             (self.can_interact_for_seat(root, seat, focus, Interaction::Focus)
                 && self.visible_anchor_bounds(root, focus).is_some()
                 && (anchor == focus || self.visible_anchor_bounds(root, anchor).is_some()))
-            .then_some(anchor)
+            .then_some((anchor, seat))
         })
     }
 
@@ -487,6 +497,7 @@ impl UiTree {
         anchor: NodeId,
         provider: Provider,
         trigger: Trigger,
+        seat: SeatId,
     ) -> Option<Shown> {
         let spec = provider.spec;
         let display = self.styles.flags.get(spec.content)?.display();
@@ -496,7 +507,10 @@ impl UiTree {
             return None;
         }
         let _ = self.style_mut(spec.content, |style| style.display = provider.display);
-        if self.open_layer(root, provider.layer(anchor)).is_err() {
+        if self
+            .open_layer_for_seat(root, provider.layer(anchor), seat)
+            .is_err()
+        {
             let _ = self.style_mut(spec.content, |style| style.display = display);
             return None;
         }
@@ -510,6 +524,7 @@ impl UiTree {
         Some(Shown {
             anchor,
             content: spec.content,
+            seat: self.seat_stamp(seat),
             trigger,
         })
     }
@@ -523,9 +538,11 @@ impl UiTree {
             .surfaces
             .remove(&root)
             .and_then(|surface| surface.shown);
-        let shown = if let Some(shown) =
-            previous.filter(|shown| shown.anchor == anchor && self.tooltip_is_open(root, *shown))
-        {
+        let shown = if let Some(shown) = previous.filter(|shown| {
+            shown.anchor == anchor
+                && shown.seat == self.seat_stamp(SeatId::PRIMARY)
+                && self.tooltip_is_open(root, *shown)
+        }) {
             Some(Shown {
                 trigger: Trigger::Semantic,
                 ..shown
@@ -534,7 +551,7 @@ impl UiTree {
             if let Some(shown) = previous {
                 self.close_tooltip(root, shown);
             }
-            self.open_tooltip(root, anchor, provider, Trigger::Semantic)
+            self.open_tooltip(root, anchor, provider, Trigger::Semantic, SeatId::PRIMARY)
         };
         self.tooltips.store(
             root,
@@ -562,6 +579,7 @@ impl UiTree {
             .filter(|hover| hover.anchor == anchor);
         let suppressed_focus = self
             .tooltip_focus_candidates(root)
+            .map(|(anchor, _)| anchor)
             .filter(|&id| id == anchor)
             .collect();
         self.tooltips.surfaces.remove(&root);
@@ -577,14 +595,20 @@ impl UiTree {
         closed
     }
 
-    pub(crate) fn dismiss_visible_tooltip(&mut self, root: NodeId, target: Option<NodeId>) -> bool {
+    pub(crate) fn dismiss_visible_tooltip(
+        &mut self,
+        root: NodeId,
+        target: Option<NodeId>,
+        seat: SeatId,
+    ) -> bool {
         let opened = self
             .tooltips
             .surfaces
             .get(&root)
             .and_then(|surface| surface.shown)
             .is_some_and(|shown| {
-                self.tooltip_is_open(root, shown)
+                shown.seat == self.seat_stamp(seat)
+                    && self.tooltip_is_open(root, shown)
                     && self.mount_scope(shown.anchor).is_none_or(|owner| {
                         target.and_then(|node| self.mount_scope(node)) == Some(owner)
                     })
@@ -651,15 +675,22 @@ impl UiTree {
         root: NodeId,
         target: Option<NodeId>,
         new_focus: Option<NodeId>,
+        seat: SeatId,
     ) {
         if let Some(surface) = self.tooltips.surfaces.get(&root)
-            && let Some(anchor) = surface
+            && let Some((anchor, presenter)) = surface
                 .shown
-                .map(|shown| shown.anchor)
-                .or_else(|| surface.pending.as_ref().map(|pending| pending.hover.anchor))
-            && self
-                .mount_scope(anchor)
-                .is_some_and(|owner| target.and_then(|node| self.mount_scope(node)) != Some(owner))
+                .map(|shown| (shown.anchor, shown.seat))
+                .or_else(|| {
+                    surface
+                        .pending
+                        .as_ref()
+                        .map(|pending| (pending.hover.anchor, pending.hover.seat))
+                })
+            && (presenter != self.seat_stamp(seat)
+                || self.mount_scope(anchor).is_some_and(|owner| {
+                    target.and_then(|node| self.mount_scope(node)) != Some(owner)
+                }))
         {
             return;
         }
@@ -684,6 +715,7 @@ impl UiTree {
         let new_anchor = new_focus.and_then(|id| self.tooltip_anchor_for_focus(id));
         let suppressed_focus = self
             .tooltip_focus_candidates(root)
+            .map(|(anchor, _)| anchor)
             .filter(|&anchor| Some(anchor) != new_anchor)
             .collect();
         if let Some(shown) = surface.shown {
@@ -740,7 +772,7 @@ impl UiTree {
 
         surface.suppressed_focus.retain(|id| {
             self.tooltip_focus_candidates(root)
-                .any(|anchor| anchor == *id)
+                .any(|(anchor, _)| anchor == *id)
         });
         if surface
             .shown
@@ -750,8 +782,8 @@ impl UiTree {
         }
         let focus = self
             .tooltip_focus_candidates(root)
-            .find(|id| !surface.suppressed_focus.contains(id));
-        if let Some(anchor) = focus {
+            .find(|(id, _)| !surface.suppressed_focus.contains(id));
+        if let Some((anchor, seat)) = focus {
             surface.pending = None;
             if let Some(shown) = surface
                 .shown
@@ -770,6 +802,7 @@ impl UiTree {
                 anchor,
                 self.tooltips.providers[&anchor],
                 Trigger::Focus,
+                seat,
             );
             if surface.shown.is_some() {
                 surface.warm_until = None;
@@ -836,6 +869,7 @@ impl UiTree {
                 sample: hover,
                 warm,
             },
+            hover.seat.seat,
         );
         if surface.shown.is_some() {
             surface.warm_until = None;

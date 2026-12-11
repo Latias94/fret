@@ -562,8 +562,7 @@ impl MountedBundle {
             self.publish_reconciliation(*prepared, tree, store)?;
         } else {
             self.refresh_dirty(tree, store)?;
-            self.refresh_portals(tree, store)?;
-            self.observe_focus_requests(tree, store);
+            self.refresh_dirty_effects(tree, store)?;
             self.publish_motion_faults(store);
         }
         self.record_row_projection(tree, store);

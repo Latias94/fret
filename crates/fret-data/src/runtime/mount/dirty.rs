@@ -1,9 +1,11 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fret_core::{Direction, NodeId, RemovalCursor, UiTree};
+use fret_core::{
+    Direction, NodeId, OccupantId, RemovalCursor, SeatId, UiTree, layout::LayoutDirection,
+};
 use fret_loader::{
-    OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N, OP_LOAD_PARAM, OP_LOAD_PSEUDO_STATE,
-    OP_LOAD_STATE, OP_LOAD_TOKEN, TY_LENGTH_ID, TY_SIZE_SPEC_ID,
+    OP_LOAD_CONTAINER, OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_I18N, OP_LOAD_PARAM,
+    OP_LOAD_PSEUDO_STATE, OP_LOAD_STATE, OP_LOAD_TOKEN, TY_LENGTH_ID, TY_SIZE_SPEC_ID,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -120,7 +122,10 @@ struct Readers {
     theme: FxHashMap<usize, Edges>,
     tokens: Edges,
     frame: Edges,
-    direction: Edges,
+    direction: FxHashMap<NodeId, Edges>,
+    layout: FxHashMap<usize, Edges>,
+    locale: Edges,
+    prompts: Edges,
     materials: Edges,
     pseudo: FxHashMap<NodeId, Edges>,
     outputs: Vec<Edges>,
@@ -140,6 +145,62 @@ fn push(list: &mut Edges, target: Target) {
 }
 
 impl Link<'_> {
+    fn branch(&mut self, steps: &[ports::ValueStep], branch: super::build::Branch, target: Target) {
+        let mut pending: SmallVec<[_; 8]> = branch
+            .dags(self.mount)
+            .map(|dag| (Some(branch.instance), branch.parent, dag))
+            .collect();
+        let mut visited = SmallVec::<[_; 8]>::new();
+        let mut linked = SmallVec::<[_; 8]>::new();
+        while let Some(input @ (frame, node, dag)) = pending.pop() {
+            if visited.contains(&input) {
+                continue;
+            }
+            visited.push(input);
+            self.dag(dag, frame, node, target);
+            let Some(dag) = self.mount.bundle.dag(dag) else {
+                continue;
+            };
+            for source in dag.sources() {
+                if !matches!(
+                    source.opcode,
+                    OP_LOAD_PARAM | OP_LOAD_STATE | OP_LOAD_CONTEXT
+                ) {
+                    continue;
+                }
+                let key = (frame, source.opcode, source.a);
+                let mut next = self.slots.get(&key).copied().or_else(|| {
+                    (source.opcode == OP_LOAD_STATE)
+                        .then(|| self.slots.get(&(None, source.opcode, source.a)).copied())
+                        .flatten()
+                });
+                while let Some(index) = next {
+                    if linked.contains(&index) {
+                        break;
+                    }
+                    linked.push(index);
+                    let step = steps[index];
+                    pending.extend(step.inputs(self.mount));
+                    for path in step.native_paths(self.mount) {
+                        self.path(Some(path), target);
+                    }
+                    next = step
+                        .output_slot(self.mount)
+                        .and_then(|slot| self.slots.get(&slot).copied());
+                }
+            }
+        }
+        let origins = self.mount.walk_property_reads(
+            &mut branch
+                .dags(self.mount)
+                .map(|dag| (Some(branch.instance), dag))
+                .collect(),
+        );
+        for origin in origins.targets {
+            self.path(self.mount.diagnostic_target_path(origin), target);
+        }
+    }
+
     fn path(&mut self, path: Option<PathId>, target: Target) {
         if let Some(path) = path {
             push(self.readers.paths.entry(path).or_default(), target);
@@ -200,6 +261,11 @@ impl Link<'_> {
         }
     }
 
+    fn direction(&mut self, node: Option<usize>, target: Target) {
+        let id = node.map_or(self.mount.root, |index| self.mount.nodes[index].node);
+        push(self.readers.direction.entry(id).or_default(), target);
+    }
+
     fn dag(&mut self, dag: u32, frame: Option<usize>, node: Option<usize>, target: Target) {
         let Some(dag) = self.mount.bundle.dag(dag) else {
             return;
@@ -223,9 +289,25 @@ impl Link<'_> {
                         target,
                     );
                 }
+                OP_LOAD_TOKEN if source.a == 0 && matches!(source.b, 4 | 5 | 8) => {
+                    self.direction(node, target);
+                    if source.b != 8 {
+                        push(&mut self.readers.env, target);
+                    }
+                }
                 OP_LOAD_TOKEN if source.a < 2 => push(&mut self.readers.env, target),
                 OP_LOAD_TOKEN => self.theme(node, target),
-                OP_LOAD_I18N => push(&mut self.readers.frame, target),
+                OP_LOAD_CONTAINER => {
+                    if let Some(node) = node {
+                        push(self.readers.layout.entry(node).or_default(), target);
+                    }
+                }
+                OP_LOAD_I18N => {
+                    push(&mut self.readers.locale, target);
+                    if source.a == u16::MAX {
+                        push(&mut self.readers.prompts, target);
+                    }
+                }
                 _ => {}
             }
             match source.opcode {
@@ -263,7 +345,7 @@ impl Link<'_> {
                 if opcode == OP_LOAD_PSEUDO_STATE {
                     self.pseudo(node, target, true);
                     if u16::from_le_bytes([lo, hi]) & (1 << 6) != 0 {
-                        push(&mut self.readers.direction, target);
+                        self.direction(Some(node), target);
                     }
                 }
             }
@@ -305,6 +387,500 @@ struct Removals {
     missing: FxHashSet<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectionSource {
+    parent: Option<NodeId>,
+    authored: Option<LayoutDirection>,
+}
+
+impl DirectionSource {
+    fn sample(tree: &UiTree, node: NodeId) -> Self {
+        Self {
+            parent: tree.parent(node),
+            authored: tree.authored_layout_direction(node),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Directions {
+    sources: FxHashMap<NodeId, (DirectionSource, SmallVec<[NodeId; 2]>)>,
+    surfaces: FxHashMap<NodeId, (Direction, SmallVec<[NodeId; 2]>)>,
+    resolved: FxHashMap<NodeId, Direction>,
+}
+
+impl Directions {
+    fn new(tree: &UiTree, nodes: impl Iterator<Item = NodeId>) -> Self {
+        let mut result = Self::default();
+        for node in nodes {
+            result
+                .resolved
+                .insert(node, style::layout_direction(tree, node));
+            let surface = tree.interaction_root(node);
+            let (_, sites) = result
+                .surfaces
+                .entry(surface)
+                .or_insert_with(|| (style::layout_direction(tree, surface), SmallVec::new()));
+            sites.push(node);
+            for ancestor in std::iter::successors(Some(node), |&node| tree.parent(node)) {
+                let (_, sites) = result
+                    .sources
+                    .entry(ancestor)
+                    .or_insert_with(|| (DirectionSource::sample(tree, ancestor), SmallVec::new()));
+                sites.push(node);
+            }
+        }
+        result
+    }
+
+    fn collect(&mut self, tree: &UiTree, surface_changed: bool, mut changed: impl FnMut(NodeId)) {
+        if self.resolved.is_empty() {
+            return;
+        }
+        let mut visit = |node| {
+            if let Some(previous) = self.resolved.get_mut(&node) {
+                let next = style::layout_direction(tree, node);
+                if *previous != next {
+                    *previous = next;
+                    changed(node);
+                }
+            }
+        };
+        let mut reparented = false;
+        for &node in tree.dirty_nodes() {
+            if let Some((prior, sites)) = self.sources.get_mut(&node) {
+                let next = DirectionSource::sample(tree, node);
+                if *prior != next {
+                    reparented |= prior.parent != next.parent;
+                    *prior = next;
+                    for &site in sites.iter() {
+                        visit(site);
+                    }
+                }
+            }
+        }
+        if surface_changed {
+            for (&surface, (prior, sites)) in &mut self.surfaces {
+                let next = style::layout_direction(tree, surface);
+                if *prior != next {
+                    *prior = next;
+                    for &site in sites.iter() {
+                        visit(site);
+                    }
+                }
+            }
+        }
+        if reparented {
+            *self = Self::new(tree, self.resolved.keys().copied());
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocaleKey {
+    locale: Option<u64>,
+    catalog_revision: Option<u64>,
+}
+
+impl LocaleKey {
+    pub(super) fn sample(store: &DataStore) -> Self {
+        Self {
+            locale: store
+                .catalog_locale()
+                .map(|locale| fret_loader::blake3_64(locale.as_bytes())),
+            catalog_revision: store.localizer().map(crate::i18n::Localizer::revision),
+        }
+    }
+}
+
+struct BranchInputs {
+    readers: Readers,
+    probes: Option<Vec<ports::BranchProbe>>,
+    direction: Directions,
+    layout: u64,
+    samples: Vec<(usize, [Option<f32>; 2])>,
+    view: (Option<SurfaceEnvironment>, Direction, u64),
+    locale: Option<LocaleKey>,
+    prompts: PromptSamples,
+    queue: OrderedBits,
+}
+
+impl BranchInputs {
+    fn new(
+        mount: &MountedBundle,
+        steps: &[ports::ValueStep],
+        tree: &UiTree,
+        store: &DataStore,
+    ) -> Self {
+        let mut link = Link {
+            mount,
+            slots: steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| (step.target, index))
+                .collect(),
+            readers: Readers {
+                outputs: vec![Edges::new(); steps.len()],
+                ..Readers::default()
+            },
+        };
+        for (index, &branch) in mount.branches.iter().enumerate() {
+            link.branch(steps, branch, index as u32);
+        }
+        let readers = link.readers;
+        let samples = readers
+            .layout
+            .keys()
+            .map(|&node| {
+                (
+                    node,
+                    mount
+                        .queries
+                        .extents(node, mount.nodes[node].identity, tree),
+                )
+            })
+            .collect();
+        let direction = Directions::new(tree, readers.direction.keys().copied());
+        let locale = (!readers.locale.is_empty()).then(|| LocaleKey::sample(store));
+        let probes = mount
+            .branches
+            .iter()
+            .map(|branch| {
+                let dags = branch
+                    .dags(mount)
+                    .map(|dag| (branch.instance, dag))
+                    .collect::<SmallVec<[_; 4]>>();
+                ports::BranchProbe::new(mount, &dags)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .ok();
+        Self {
+            direction,
+            layout: tree.settled_layout_revision(),
+            samples,
+            view: Invalidation::view(mount, tree),
+            locale,
+            prompts: SmallVec::new(),
+            probes,
+            readers,
+            queue: OrderedBits::new(mount.branches.len()),
+        }
+    }
+
+    fn matches(
+        &mut self,
+        mount: &MountedBundle,
+        store: &DataStore,
+        tree: &mut UiTree,
+        subscription: Option<&Subscription>,
+        environment: Option<SurfaceEnvironment>,
+    ) -> bool {
+        let mut mark = |readers: &[Target]| {
+            for &index in readers {
+                self.queue.insert(index as usize);
+            }
+        };
+        let view = (
+            environment,
+            tree.root_direction(),
+            tree.motion_preference_revision(),
+        );
+        let layout = tree.settled_layout_revision();
+        self.direction.collect(
+            tree,
+            self.layout != layout || self.view.1 != view.1,
+            |node| {
+                if let Some(readers) = self.readers.direction.get(&node) {
+                    mark(readers);
+                }
+            },
+        );
+        if self.layout != layout {
+            for (node, sample) in &mut self.samples {
+                let next = mount
+                    .queries
+                    .extents(*node, mount.nodes[*node].identity, tree);
+                if *sample != next {
+                    *sample = next;
+                    mark(&self.readers.layout[node]);
+                }
+            }
+        }
+        self.layout = layout;
+        if (self.view.0, self.view.2) != (view.0, view.2) {
+            mark(&self.readers.env);
+        }
+        self.view = view;
+        if let Some(locale) = &mut self.locale {
+            let next = LocaleKey::sample(store);
+            if *locale != next {
+                *locale = next;
+                mark(&self.readers.locale);
+            }
+        }
+        if !self.readers.prompts.is_empty() && sample_prompts(mount, tree, &mut self.prompts) {
+            mark(&self.readers.prompts);
+        }
+        if let Some(subscription) = subscription {
+            subscription.any_pending(|path| {
+                if let Some(readers) = self.readers.paths.get(&path) {
+                    mark(readers);
+                }
+                false
+            });
+        }
+        #[cfg(feature = "source")]
+        for path in store.staged_paths_since(0) {
+            if let Some(readers) = self.readers.paths.get(&path) {
+                mark(readers);
+            }
+        }
+        tree.has_pending_selector_changes(|node| {
+            if let Some(readers) = self.readers.pseudo.get(node) {
+                mark(readers);
+            }
+            false
+        });
+        while let Some(index) = self.queue.pop_from(0) {
+            let Some(probes) = &self.probes else {
+                return mount.branch_probe.matches(mount, store, tree, environment);
+            };
+            let branch = mount.branches[index];
+            let matches = probes[index].with_values(
+                mount,
+                store,
+                &mut super::vm::Scratch::Live(tree),
+                environment,
+                |scratch, values| {
+                    scratch.live().is_some_and(|tree| {
+                        branch
+                            .resolve(mount, store, tree, environment, values)
+                            .is_ok_and(|selected| selected == branch.selected)
+                    })
+                },
+            );
+            if !matches {
+                self.queue.insert(index);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+type PromptSamples = SmallVec<[(SeatId, &'static str, bool); 2]>;
+
+fn sample_prompts(mount: &MountedBundle, tree: &UiTree, samples: &mut PromptSamples) -> bool {
+    let seats = std::iter::once(mount.presentation_seat)
+        .chain(mount.input_roles.iter().map(|(_, seat)| *seat));
+    let locate = |seat| {
+        (
+            seat,
+            tree.controller_glyph_family_for_seat(seat).as_str(),
+            tree.focused_for_seat(seat).is_some_and(|id| {
+                tree.pseudo_state(id)
+                    .contains(fret_core::PseudoState::ENGAGED)
+            }),
+        )
+    };
+    if samples.iter().copied().eq(seats.clone().map(locate)) {
+        return false;
+    }
+    samples.clear();
+    samples.extend(seats.map(locate));
+    true
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Endpoint {
+    occupant: Option<OccupantId>,
+    parent: Option<NodeId>,
+    surface: NodeId,
+    available: bool,
+    opening: Option<fret_core::behaviors::OpeningId>,
+    exiting: bool,
+    command: Option<u64>,
+}
+
+impl Endpoint {
+    fn sample(tree: &UiTree, node: NodeId) -> Self {
+        let surface = tree.interaction_root(node);
+        Self {
+            occupant: tree.occupant_id(node),
+            parent: tree.parent(node),
+            surface,
+            available: tree.is_available(node),
+            opening: tree.retained_opening_id(node),
+            exiting: tree.is_exiting_snapshot(node),
+            command: tree.context_menu_revision(surface, node),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Effects {
+    portal_inputs: FxHashMap<NodeId, (Endpoint, Edges)>,
+    seat_inputs: FxHashMap<SeatId, (u64, Edges, Edges)>,
+    removals: Option<RemovalCursor>,
+    command_revision: u64,
+    portal_queue: OrderedBits,
+    focus_queue: OrderedBits,
+    portals: Vec<usize>,
+    focus: Vec<u32>,
+}
+
+impl Effects {
+    fn new(mount: &MountedBundle, tree: &UiTree) -> Self {
+        let mut effects = Self::default();
+        if !mount.portal_sites.is_empty() {
+            effects.portal_queue = OrderedBits::new(mount.nodes.len());
+            effects.portals.reserve(mount.portal_sites.len());
+        }
+        if !mount.focus_sites.is_empty() {
+            effects.focus_queue = OrderedBits::new(mount.nodes.len());
+            effects.focus.reserve(mount.focus_sites.len());
+        }
+        for &index in &mount.portal_sites {
+            let site = &mount.nodes[index];
+            let endpoints = ["@portal:to", "@anchor_to:", "@anchor_to:target"]
+                .into_iter()
+                .filter_map(|property| {
+                    let prop = mount.directive_property(site, property)?;
+                    let constant = rom::literal(&mount.bundle, prop.binding.dag)?;
+                    let crate::runtime::bundle::ConstantValue::Bits(handle) = constant.value else {
+                        return None;
+                    };
+                    Some(mount.find_handle((prop.instance, handle))?.1.node)
+                });
+            for node in std::iter::once(site.node).chain(endpoints) {
+                for ancestor in std::iter::successors(Some(node), |&node| tree.parent(node)) {
+                    let (_, readers) = effects
+                        .portal_inputs
+                        .entry(ancestor)
+                        .or_insert_with(|| (Endpoint::sample(tree, ancestor), Edges::new()));
+                    push(readers, index as u32);
+                }
+            }
+            let seat = mount.site_seat(index);
+            let (_, readers, _) = effects
+                .seat_inputs
+                .entry(seat)
+                .or_insert_with(|| (tree.input_seat_generation(seat), Edges::new(), Edges::new()));
+            push(readers, index as u32);
+        }
+        for &index in &mount.focus_sites {
+            let seat = mount.site_seat(index as usize);
+            let (_, _, readers) = effects
+                .seat_inputs
+                .entry(seat)
+                .or_insert_with(|| (tree.input_seat_generation(seat), Edges::new(), Edges::new()));
+            push(readers, index);
+        }
+        effects.removals = (!effects.portal_inputs.is_empty()).then(|| tree.removal_cursor());
+        effects.command_revision = tree.context_menu_publication_revision();
+        effects
+    }
+
+    fn collect(&mut self, mount: &MountedBundle, tree: &UiTree) {
+        for (&seat, (generation, portals, focus)) in &mut self.seat_inputs {
+            let next = tree.input_seat_generation(seat);
+            if *generation != next {
+                *generation = next;
+                for &index in portals.iter() {
+                    self.portal_queue.insert(index as usize);
+                }
+                for &index in focus.iter() {
+                    self.focus_queue.insert(index as usize);
+                }
+            }
+        }
+        let Some(cursor) = &mut self.removals else {
+            return;
+        };
+        let mut moved = false;
+        let mut overflow = false;
+        let mut sample_node = |node| {
+            if let Some((sample, readers)) = self.portal_inputs.get_mut(&node) {
+                let next = Endpoint::sample(tree, node);
+                if *sample != next {
+                    moved |= sample.parent != next.parent && next.occupant.is_some();
+                    *sample = next;
+                    for &index in readers.iter() {
+                        self.portal_queue.insert(index as usize);
+                    }
+                }
+            }
+        };
+        match tree.drain_removals(cursor) {
+            Ok(nodes) => nodes.for_each(&mut sample_node),
+            Err(_) => overflow = true,
+        }
+        for &node in tree.dirty_nodes() {
+            sample_node(node);
+        }
+        match tree.context_menu_sources_since(self.command_revision) {
+            Some(nodes) => nodes.for_each(sample_node),
+            None => overflow = true,
+        }
+        self.command_revision = tree.context_menu_publication_revision();
+        if overflow {
+            for &index in &mount.portal_sites {
+                self.portal_queue.insert(index);
+            }
+        }
+        if moved || overflow {
+            self.portal_inputs = Self::new(mount, tree).portal_inputs;
+        }
+    }
+
+    fn mark(&mut self, node: &super::Retained, index: usize) {
+        if node.features.has(Features::PORTAL) {
+            self.portal_queue.insert(index);
+        }
+        if node.features.has(Features::FOCUS_REQUEST) {
+            self.focus_queue.insert(index);
+        }
+        if let Some((_, readers)) = self.portal_inputs.get(&node.node) {
+            for &index in readers {
+                self.portal_queue.insert(index as usize);
+            }
+        }
+    }
+
+    fn publish(
+        &mut self,
+        mount: &mut MountedBundle,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), super::BundleError> {
+        while let Some(index) = self.portal_queue.pop_from(0) {
+            self.portals.push(index);
+        }
+        if !self.portals.is_empty() {
+            std::mem::swap(&mut mount.portal_sites, &mut self.portals);
+            let result = mount.refresh_portals(tree, store);
+            std::mem::swap(&mut mount.portal_sites, &mut self.portals);
+            if result.is_err() {
+                for &index in &self.portals {
+                    self.portal_queue.insert(index);
+                }
+            }
+            self.portals.clear();
+            result?;
+        }
+        while let Some(index) = self.focus_queue.pop_from(0) {
+            self.focus.push(index as u32);
+        }
+        if !self.focus.is_empty() {
+            std::mem::swap(&mut mount.focus_sites, &mut self.focus);
+            mount.observe_focus_requests(tree, store);
+            std::mem::swap(&mut mount.focus_sites, &mut self.focus);
+            self.focus.clear();
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Invalidation {
     steps: Vec<ports::ValueStep>,
     readers: Readers,
@@ -313,6 +889,11 @@ pub(super) struct Invalidation {
     work: Work,
     view: (Option<SurfaceEnvironment>, Direction, u64),
     layout: u64,
+    direction: Directions,
+    locale: Option<LocaleKey>,
+    prompts: PromptSamples,
+    branches: Option<Mutex<BranchInputs>>,
+    effects: Effects,
     theme_generation: u64,
     material_revision: u64,
     removals: Mutex<Removals>,
@@ -431,7 +1012,7 @@ impl Invalidation {
                 }
                 link.pseudo(index, target, false);
                 link.theme(caller.theme_parent, target);
-                push(&mut link.readers.direction, target);
+                link.direction(Some(index), target);
                 push(&mut link.readers.env, target);
                 push(&mut link.readers.frame, target);
             }
@@ -446,12 +1027,12 @@ impl Invalidation {
                 push(&mut link.readers.env, target);
             }
             if node.features.has(Features::SKIN) {
-                push(&mut link.readers.direction, target);
+                link.direction(Some(index), target);
                 for &binding in &skin_materials {
                     link.material(binding, target);
                 }
             }
-            if node.defaults.editor.is_some() || node.tag == "spacer" {
+            if node.tag == "spacer" {
                 push(&mut link.readers.frame, target);
             }
             for &part in &node.parts {
@@ -459,6 +1040,19 @@ impl Invalidation {
             }
         }
         let mut readers = link.readers;
+        let direction = Directions::new(tree, readers.direction.keys().copied());
+        let locale = (!readers.locale.is_empty()).then(|| LocaleKey::sample(store));
+        let branches = if mount.branches.is_empty() {
+            None
+        } else {
+            let inputs = BranchInputs::new(mount, &steps, tree, store);
+            for &path in inputs.readers.paths.keys() {
+                readers.paths.entry(path).or_default();
+            }
+            let branches = Mutex::new(inputs);
+            drop(branches.lock().unwrap_or_else(PoisonError::into_inner));
+            Some(branches)
+        };
         for &path in &mount.structural_paths {
             readers.paths.entry(path).or_default();
         }
@@ -490,6 +1084,11 @@ impl Invalidation {
             subscription,
             view: Self::view(mount, tree),
             layout: tree.settled_layout_revision(),
+            direction,
+            locale,
+            prompts: SmallVec::new(),
+            branches,
+            effects: Effects::new(mount, tree),
             theme_generation: mount.motion_generation,
             material_revision: store.material_registry().revision(),
             removals,
@@ -522,21 +1121,50 @@ impl Invalidation {
         )
     }
 
+    pub(super) fn branches_match(
+        &self,
+        mount: &MountedBundle,
+        store: &DataStore,
+        tree: &mut UiTree,
+        environment: Option<SurfaceEnvironment>,
+    ) -> bool {
+        self.branches.as_ref().is_none_or(|branches| {
+            branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .matches(mount, store, tree, self.subscription.as_ref(), environment)
+        })
+    }
+
+    // Presentation reload can carry pending work only while the current shape is settled.
     pub(super) fn structure_inputs_changed(&self, mount: &MountedBundle, tree: &UiTree) -> bool {
         self.view != Self::view(mount, tree)
-            || self.layout != tree.settled_layout_revision()
             || self.theme_generation != mount.motion_generation
-            || self.subscription.as_ref().is_some_and(|subscription| {
-                subscription.any_pending(|path| mount.structural_paths.contains(&path))
+            || self.branches.as_ref().is_some_and(|branches| {
+                let branches = branches.lock().unwrap_or_else(PoisonError::into_inner);
+                branches.queue.first(0, 0).is_some()
+                    || (!branches.readers.direction.is_empty() || !branches.samples.is_empty())
+                        && branches.layout != tree.settled_layout_revision()
             })
-            || tree.has_pending_selector_changes(|node| mount.node_index(*node).is_some())
-            || !mount.mods.is_empty()
     }
 
     pub(super) fn paths_changed(&self) -> bool {
         self.subscription
             .as_ref()
             .is_some_and(|subscription| subscription.any_pending(|_| true))
+    }
+
+    pub(super) fn environment_changed(
+        &self,
+        mount: &MountedBundle,
+        tree: &UiTree,
+        store: &DataStore,
+    ) -> bool {
+        self.view != Self::view(mount, tree)
+            || self.theme_generation != mount.motion_generation
+            || self
+                .locale
+                .is_some_and(|locale| locale != LocaleKey::sample(store))
     }
 
     #[cfg(feature = "source")]
@@ -597,6 +1225,8 @@ impl Invalidation {
         self.work = previous.work;
         self.view = previous.view;
         self.layout = previous.layout;
+        self.locale = previous.locale;
+        self.prompts = previous.prompts;
         self.theme_generation = previous.theme_generation;
         self.material_revision = previous.material_revision;
         self.removals = previous.removals;
@@ -613,15 +1243,28 @@ impl Invalidation {
             subscription.drain(|index| self.work.extend(&self.path_readers[index]));
         }
         let view = Self::view(mount, tree);
-        if self.view != view {
-            self.view = view;
-            self.work.extend(&self.readers.env);
-            self.work.extend(&self.readers.direction);
-        }
         let layout = tree.settled_layout_revision();
-        if self.layout != layout {
-            self.layout = layout;
-            self.work.extend(&self.readers.direction);
+        let layout_changed = self.layout != layout;
+        self.layout = layout;
+        self.direction
+            .collect(tree, layout_changed || self.view.1 != view.1, |node| {
+                if let Some(readers) = self.readers.direction.get(&node) {
+                    self.work.extend(readers);
+                }
+            });
+        if (self.view.0, self.view.2) != (view.0, view.2) {
+            self.work.extend(&self.readers.env);
+        }
+        self.view = view;
+        if let Some(current) = &mut self.locale {
+            let next = LocaleKey::sample(store);
+            if *current != next {
+                *current = next;
+                self.work.extend(&self.readers.locale);
+            }
+        }
+        if !self.readers.prompts.is_empty() && sample_prompts(mount, tree, &mut self.prompts) {
+            self.work.extend(&self.readers.prompts);
         }
         let material_revision = store.material_registry().revision();
         if self.material_revision != material_revision {
@@ -638,9 +1281,9 @@ impl Invalidation {
                 .node_index(*node)
                 .is_some_and(|index| mount.nodes[index].defaults.editor.is_some())
         }) {
-            self.work
-                .nodes
-                .insert(mount.node_index(node).expect("mounted editor"));
+            if let Some(index) = mount.node_index(node) {
+                self.work.nodes.insert(index);
+            }
         }
         let removed = self
             .removals
@@ -687,6 +1330,30 @@ impl Invalidation {
         self.work.nodes.pop_from(start)
     }
 
+    pub(super) fn project_effects(
+        &mut self,
+        mount: &mut MountedBundle,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), super::BundleError> {
+        self.effects.collect(mount, tree);
+        self.effects.publish(mount, tree, store)
+    }
+
+    pub(super) fn mark_effects(&mut self, node: &super::Retained, index: usize) {
+        self.effects.mark(node, index);
+    }
+
+    pub(super) fn input_seats_changed(&mut self, mount: &MountedBundle, tree: &UiTree) {
+        self.effects = Effects::new(mount, tree);
+        for &index in &mount.portal_sites {
+            self.effects.portal_queue.insert(index);
+        }
+        for &index in &mount.focus_sites {
+            self.effects.focus_queue.insert(index as usize);
+        }
+    }
+
     pub(super) fn mark_node(&mut self, index: usize) {
         self.work.nodes.insert(index);
     }
@@ -708,6 +1375,12 @@ impl Invalidation {
     pub(super) fn theme_changed(&mut self, index: usize) {
         if let Some(targets) = self.readers.theme.get(&index) {
             self.work.extend(targets);
+        }
+        if let Some(branches) = &mut self.branches {
+            let branches = branches.get_mut().unwrap_or_else(PoisonError::into_inner);
+            for &branch in branches.readers.theme.get(&index).into_iter().flatten() {
+                branches.queue.insert(branch as usize);
+            }
         }
     }
 

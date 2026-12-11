@@ -24,6 +24,7 @@ mod rom;
 pub(crate) mod row_pool;
 mod style;
 mod typography;
+mod virtual_window;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -887,6 +888,8 @@ pub struct MountedBundle {
     virtual_sources: Arc<BTreeMap<u16, build::VirtualSource>>,
     virtual_revisions: BTreeMap<SmolStr, Option<VirtualRevision>>,
     virtual_windows: BTreeMap<SmolStr, SmallVec<[build::VirtualWindow; 1]>>,
+    virtual_placements: FxHashMap<NodeId, virtual_window::Placement>,
+    virtual_scrolls: FxHashMap<NodeId, [f32; 2]>,
     structural_virtual_rows: BTreeSet<usize>,
     #[cfg(feature = "source")]
     virtual_budgets: BTreeMap<usize, BTreeMap<SmolStr, crate::patch::WindowBudget>>,
@@ -1227,6 +1230,8 @@ impl FretBundle {
                 .collect(),
             virtual_sources,
             virtual_windows: BTreeMap::new(),
+            virtual_placements: FxHashMap::default(),
+            virtual_scrolls: FxHashMap::default(),
             structural_virtual_rows: BTreeSet::new(),
             #[cfg(feature = "source")]
             virtual_budgets: BTreeMap::new(),
@@ -1271,7 +1276,12 @@ impl FretBundle {
             decorators: Vec::new(),
             portal_sites: Vec::new(),
             portal_bindings: BTreeMap::new(),
-            queries: queries::Queries::default(),
+            queries: queries::Queries::with_settled_extents(
+                prior
+                    .and_then(|(_, reconcile)| reconcile.settled_extents)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
@@ -1295,7 +1305,7 @@ impl FretBundle {
                 options.parameters,
                 options.input_roles,
                 prior.and_then(|(mount, options)| {
-                    (!options.reset).then_some((mount, options.retained_output))
+                    (!options.reset).then_some((mount, options.retained_output, options.edit_pins))
                 }),
                 #[cfg(feature = "source")]
                 row_seed,
@@ -1311,6 +1321,7 @@ impl FretBundle {
             }
             mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
+            mounted.refresh_virtual_geometry(tree, store)?;
             mounted.link_choreography(tree, store)?;
             mounted.install_layout_scopes(tree, store, previous)?;
             Ok::<_, BundleError>(())
@@ -1834,6 +1845,18 @@ impl MountedBundle {
         self.environment = Some(environment);
     }
 
+    fn site_seat(&self, index: usize) -> fret_core::SeatId {
+        self.nodes[index]
+            .input_role
+            .as_ref()
+            .and_then(|role| {
+                self.input_roles
+                    .iter()
+                    .find_map(|(name, seat)| (name == role).then_some(*seat))
+            })
+            .unwrap_or(self.presentation_seat)
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn update_input_seats(
         &mut self,
@@ -1865,6 +1888,10 @@ impl MountedBundle {
             .map(|seat| (seat, tree.input_seat_generation(seat)))
             .collect();
         self.focus_observations.clear();
+        if let Some(mut invalidation) = self.invalidation.take() {
+            invalidation.input_seats_changed(self, tree);
+            self.invalidation = Some(invalidation);
+        }
     }
 
     /// Prepares the frame (`UiTree::begin_frame`), samples externally recorded Mod quotas, and
@@ -1953,6 +1980,9 @@ impl MountedBundle {
         tree: &UiTree,
         surface: NodeId,
     ) {
+        if self.sandbox.is_none() {
+            return;
+        }
         if self.row_exits.is_empty()
             && self.exit_removals.is_empty()
             && self.frozen_bindings.is_empty()
@@ -1998,11 +2028,27 @@ impl MountedBundle {
         store: &mut DataStore,
     ) -> Result<(), BundleError> {
         self.reap_exit_removals(tree, store);
+        self.refresh_virtual_geometry(tree, store)?;
         self.refresh_dirty(tree, store)?;
-        self.refresh_portals(tree, store)?;
-        self.observe_focus_requests(tree, store);
+        self.refresh_dirty_effects(tree, store)?;
         self.publish_motion_faults(store);
         Ok(())
+    }
+
+    fn refresh_dirty_effects(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), BundleError> {
+        if let Some(mut dirty) = self.invalidation.take() {
+            let result = dirty.project_effects(self, tree, store);
+            self.invalidation = Some(dirty);
+            result
+        } else {
+            self.refresh_portals(tree, store)?;
+            self.observe_focus_requests(tree, store);
+            Ok(())
+        }
     }
 
     #[cfg(feature = "source")]

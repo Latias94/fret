@@ -4,8 +4,8 @@ use fret_render::Rect;
 
 use super::{HitFilter, HoverKey, InputDeviceId, PointerId, PointerPosition};
 use crate::{
-    ChangeSource, NodeId, UiTree,
-    behaviors::{Interaction, Layer, LayerKind, PlacementSide},
+    ChangeSource, NodeId, OccupantId, UiTree,
+    behaviors::{Interaction, Layer, LayerKind, OpeningId, PlacementSide, wake::InputClock},
 };
 
 use crate::behaviors::wake::OneShotDeadline;
@@ -216,10 +216,61 @@ impl SafeCorridor {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HoverCorridor {
-    layer: NodeId,
+    opening: OpeningId,
     geometry: SafeCorridor,
-    raw_hit: Option<NodeId>,
+    toward_anchor: bool,
+    raw_hit: Option<OccupantId>,
+    underlay: Option<OccupantId>,
     deadline: OneShotDeadline,
+}
+
+/// An expired corridor, with the original filter-admitted hit beneath a menu shield.
+#[derive(Debug, Clone, Copy)]
+pub struct FloatingHoverRest {
+    /// The opening that held the pointer while it crossed the gap.
+    pub opening: OpeningId,
+    /// The presenting surface.
+    pub surface: NodeId,
+    /// The physical contact that owned the corridor.
+    pub contact: (InputDeviceId, PointerId),
+    /// The current admitted hit above any input shield.
+    pub hit: Option<NodeId>,
+    /// A still-visible target admitted beneath the shield by the original hit filter.
+    pub underlay: Option<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+struct HoverEdges {
+    anchor: NodeId,
+    trigger: Rect,
+    panel: Rect,
+    side: Option<PlacementSide>,
+}
+
+impl HoverEdges {
+    fn advance(
+        self,
+        geometry: &mut SafeCorridor,
+        backward: bool,
+        from: [f32; 2],
+        point: [f32; 2],
+    ) -> bool {
+        let (anchor, destination, side) = if backward {
+            (
+                self.panel,
+                self.trigger,
+                self.side.map(|side| match side {
+                    PlacementSide::Above => PlacementSide::Below,
+                    PlacementSide::Below => PlacementSide::Above,
+                    PlacementSide::Left => PlacementSide::Right,
+                    PlacementSide::Right => PlacementSide::Left,
+                }),
+            )
+        } else {
+            (self.trigger, self.panel, self.side)
+        };
+        geometry.advance_from_anchor(Some(anchor), destination, side, from, point)
+    }
 }
 
 impl UiTree {
@@ -255,31 +306,74 @@ impl UiTree {
         self.input.safe_corridor_stall = Some(stall);
     }
 
+    /// Supplies elapsed interaction time for presenters that advance controllers directly.
+    /// Use the same elapsed timeline as input and motion, including after a host clock handoff.
+    pub fn sample_floating_hover_time(&mut self, elapsed: Duration) {
+        if let Ok(elapsed) = u64::try_from(elapsed.as_nanos()) {
+            self.input.floating_hover_elapsed = self.input.floating_hover_elapsed.max(elapsed);
+        }
+    }
+
+    fn corridor_clock(&self) -> InputClock {
+        self.input_clock()
+            .with_elapsed_floor(self.input.floating_hover_elapsed)
+    }
+
     fn corridor_layers(
         &self,
         surface: NodeId,
         point: [f32; 2],
     ) -> impl Iterator<Item = Layer> + '_ {
         let top = self.interactive_layers(surface).rfind(|layer| {
-            layer.kind != LayerKind::Persistent && self.layer_applies_at(layer.root, point)
+            layer.occlude
+                && layer.kind != LayerKind::Persistent
+                && self.layer_applies_at(layer.root, point)
         });
-        let group = top.and_then(|layer| self.layers.menu_group(layer.root));
-        std::iter::successors(top, move |layer| {
-            let group = group?;
-            let parent = self.layers.layer(layer.parent_layer?)?;
-            (self.layers.menu_group(parent.root) == Some(group)
-                && self.layer_surface(parent.root) == Some(surface)
-                && self.eligibility(parent.root).is_interaction_branch())
-            .then_some(parent)
+        self.dismissal_layers(surface).rev().filter(move |layer| {
+            (layer.safe_corridor || layer.kind == LayerKind::Menu && layer.parent_layer.is_some())
+                && self.layer_applies_at(layer.root, point)
+                && !self.has_pending_dismiss_attempt(layer.root)
+                && top.is_none_or(|top| {
+                    !layer.occlude
+                        || self.scope_contains(layer.root, top.root)
+                        || self.scope_contains(top.root, layer.root)
+                })
         })
-        .filter(|layer| layer.occlude && (layer.safe_corridor || layer.parent_layer.is_some()))
+    }
+
+    /// Whether this contact currently holds an opening or one of its logical descendants.
+    pub fn floating_hover_held(
+        &self,
+        opening: OpeningId,
+        (device, id): (InputDeviceId, PointerId),
+    ) -> bool {
+        let root = opening.root().node;
+        let Some(surface) = self.layer_surface(root) else {
+            return false;
+        };
+        self.opening_id(root) == Some(opening)
+            && self.input.pointer_positions.iter().any(|position| {
+                position.root == surface
+                    && position.device == device
+                    && position.id == id
+                    && position.corridor.is_some_and(|hover| {
+                        hover.geometry.is_active()
+                            && !hover.deadline.is_due(self.corridor_clock())
+                            && self.opening_contains(opening, hover.opening.root().node)
+                            && self.safe_corridor_valid(*position, hover)
+                    })
+            })
     }
 
     pub(super) fn is_corridor_menu_anchor(&self, key: HoverKey, anchor: NodeId) -> bool {
         self.input.pointer_positions.iter().any(|position| {
             position.key() == key
                 && position.corridor.is_some_and(|hover| {
-                    hover.geometry.is_active() && self.layers.is_menu_anchor(hover.layer, anchor)
+                    hover.geometry.is_active()
+                        && self
+                            .layers
+                            .is_menu_anchor(hover.opening.root().node, anchor)
+                        && self.safe_corridor_valid(*position, hover)
                 })
         }) && self.can_interact_for_seat(
             key.root,
@@ -289,28 +383,90 @@ impl UiTree {
         )
     }
 
-    fn corridor_target(
+    fn corridor_edges(
         &self,
+        surface: NodeId,
         layer: Layer,
         hit: Option<NodeId>,
-    ) -> Option<(NodeId, Rect, Option<PlacementSide>)> {
+    ) -> Option<HoverEdges> {
         let anchor = self.geometric_anchor(layer.root).or_else(|| {
             layer
                 .anchor
                 .filter(|_| !self.layers.is_positioned(layer.root))
         })?;
-        if hit.is_some_and(|hit| self.is_within(hit, layer.root) || self.is_within(hit, anchor)) {
+        if hit
+            .is_some_and(|hit| self.scope_contains(layer.root, hit) || self.is_within(hit, anchor))
+        {
             return None;
         }
-        let bounds = self.visible_rect(layer.root, self.bounds(layer.root)?)?;
-        let side = self.layer_placement(layer.root).map(|placed| placed.side);
-        Some((anchor, bounds, side))
+        Some(HoverEdges {
+            anchor,
+            trigger: self.visible_anchor_bounds(surface, anchor)?,
+            panel: self.visible_rect(layer.root, self.bounds(layer.root)?)?,
+            side: self.layer_placement(layer.root).map(|placed| placed.side),
+        })
+    }
+
+    /// Resumes a hover path entered during the controller's close grace period.
+    pub fn resume_floating_hover(
+        &mut self,
+        opening: OpeningId,
+        (device, id): (InputDeviceId, PointerId),
+    ) {
+        let Some(layer) = self.presentation_layer(opening) else {
+            return;
+        };
+        let Some(root) = self.layer_surface(layer.root) else {
+            return;
+        };
+        let key = HoverKey { root, device, id };
+        let Some(index) = self
+            .input
+            .pointer_positions
+            .iter()
+            .position(|p| p.key() == key)
+        else {
+            return;
+        };
+        let position = self.input.pointer_positions[index];
+        if position.corridor.is_some() {
+            return;
+        }
+        let Some(edges) = self.corridor_edges(root, layer, position.hit) else {
+            return;
+        };
+        let point = position.point;
+        if !edges
+            .side
+            .is_some_and(|side| Bridge::between(edges.trigger, edges.panel, side).contains(point))
+        {
+            return;
+        }
+        let stall = self.input.safe_corridor_stall.unwrap_or(STALL);
+        let hover = HoverCorridor {
+            opening,
+            geometry: SafeCorridor::with_stall(point, stall),
+            toward_anchor: false,
+            raw_hit: position.hit.and_then(|hit| self.occupant_id(hit)),
+            underlay: None,
+            deadline: OneShotDeadline::after(self.corridor_clock(), stall),
+        };
+        if self.safe_corridor_valid(position, hover) {
+            self.input.pointer_positions[index].corridor = Some(hover);
+        }
+    }
+
+    /// Releases all physical-contact corridors held by this opening.
+    pub fn clear_floating_hover(&mut self, opening: OpeningId) {
+        if self.opening_id(opening.root().node) == Some(opening) {
+            self.clear_layer_hover_corridors(opening.root().node);
+        }
     }
 
     pub(super) fn safe_corridor_hover(
         &mut self,
         key: HoverKey,
-        from: Option<[f32; 2]>,
+        previous: Option<PointerPosition>,
         point: [f32; 2],
         hit: Option<NodeId>,
         filter: Option<&HitFilter<'_>>,
@@ -320,54 +476,79 @@ impl UiTree {
             .pointer_positions
             .iter()
             .position(|p| p.key() == key)?;
-        let position = self.input.pointer_positions[index];
         self.input.pointer_positions[index].corridor = None;
-        let from = from?;
-        let clock = self.input_clock();
+        let previous = previous?;
+        let from = previous.point;
+        let clock = self.corridor_clock();
         let stall = self.input.safe_corridor_stall.unwrap_or(STALL);
-        let (anchor, layer, geometry, deadline) =
-            self.corridor_layers(key.root, point).find_map(|layer| {
-                let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
-                let retained = position.corridor.filter(|hover| {
-                    hover.layer == layer.root
-                        && hover.geometry.is_active()
-                        && !hover.deadline.is_due(clock)
-                });
-                let mut geometry = retained.map(|hover| hover.geometry).or_else(|| {
-                    let over_anchor = if let Some(filter) = filter {
-                        self.input
-                            .hovers
-                            .iter()
-                            .any(|(pointer, path)| *pointer == key && path.contains(&anchor))
-                            || self
-                                .menu_bar_hit_test_for(key, layer.root, from, Some(filter))
-                                .is_some_and(|hit| self.is_within(hit, anchor))
-                    } else {
-                        self.visible_anchor_bounds(key.root, anchor)
-                            .is_some_and(|bounds| bounds.contains(from[0], from[1]))
-                    };
-                    over_anchor.then(|| SafeCorridor::with_stall(from, stall))
-                })?;
-                let before = geometry.last_motion;
-                let anchor_bounds = self.visible_anchor_bounds(key.root, anchor);
-                if !geometry.advance_from_anchor(anchor_bounds, bounds, side, from, point) {
-                    return None;
-                }
-                let deadline = retained
-                    .filter(|_| before == geometry.last_motion)
-                    .map_or_else(
-                        || OneShotDeadline::after(clock, stall),
-                        |hover| hover.deadline,
-                    );
-                Some((anchor, layer.root, geometry, deadline))
+        let (layer, anchor, hover) = self.corridor_layers(key.root, point).find_map(|layer| {
+            let opening = self.opening_id(layer.root)?;
+            if !self.corridor_seat_matches(layer.root, key.device) {
+                return None;
+            }
+            let edges = self.corridor_edges(key.root, layer, hit)?;
+            let retained = previous.corridor.filter(|hover| {
+                hover.opening == opening
+                    && hover.geometry.is_active()
+                    && !hover.deadline.is_due(clock)
+            });
+            let menu = layer.kind == LayerKind::Menu;
+            let backward = retained.map_or_else(
+                || {
+                    !menu
+                        && (previous
+                            .hit
+                            .is_some_and(|hit| self.opening_contains(opening, hit))
+                            || !layer.occlude && edges.panel.contains(from[0], from[1]))
+                },
+                |hover| hover.toward_anchor,
+            );
+            let mut geometry = retained.map(|hover| hover.geometry).or_else(|| {
+                let over_anchor = if let Some(filter) = filter {
+                    self.input
+                        .hovers
+                        .iter()
+                        .any(|(contact, path)| *contact == key && path.contains(&edges.anchor))
+                        || self
+                            .menu_bar_hit_test_for(key, layer.root, from, Some(filter))
+                            .is_some_and(|hit| self.is_within(hit, edges.anchor))
+                } else {
+                    edges.trigger.contains(from[0], from[1])
+                };
+                (over_anchor || backward).then(|| SafeCorridor::with_stall(from, stall))
             })?;
-        self.input.pointer_positions[index].corridor = Some(HoverCorridor {
-            layer,
-            geometry,
-            raw_hit: hit,
-            deadline,
-        });
-        Some(anchor)
+            let before = geometry.last_motion;
+            if !edges.advance(&mut geometry, backward, from, point) {
+                return None;
+            }
+            let deadline = retained
+                .filter(|_| before == geometry.last_motion)
+                .map_or_else(
+                    || OneShotDeadline::after(clock, stall),
+                    |hover| hover.deadline,
+                );
+            let underlay = (menu && layer.parent_layer.is_none())
+                .then(|| {
+                    self.menu_bar_hit_test_for(key, layer.root, point, filter)
+                        .and_then(|hit| self.occupant_id(hit))
+                })
+                .flatten();
+            Some((
+                layer,
+                edges.anchor,
+                HoverCorridor {
+                    opening,
+                    geometry,
+                    toward_anchor: backward,
+                    raw_hit: hit.and_then(|hit| self.occupant_id(hit)),
+                    underlay,
+                    deadline,
+                },
+            ))
+        })?;
+        self.input.pointer_positions[index].corridor = Some(hover);
+        // A shield routes motion toward its trigger until the corridor expires.
+        layer.occlude.then_some(anchor)
     }
 
     pub(super) fn menu_corridor_gap_at(
@@ -383,8 +564,8 @@ impl UiTree {
             .iter()
             .find(|position| position.key() == key)?;
         let mut hover = position.corridor?;
-        if self.layers.menu_group(hover.layer) != Some(group)
-            || hover.deadline.is_due(self.input_clock())
+        if self.layers.menu_group(hover.opening.root().node) != Some(group)
+            || hover.deadline.is_due(self.corridor_clock())
             || !self.safe_corridor_valid(position, hover)
             || self.interactive_layers(key.root).any(|layer| {
                 self.layers.menu_group(layer.root) == Some(group)
@@ -396,17 +577,10 @@ impl UiTree {
         {
             return None;
         }
-        let (anchor, bounds, side) = self.corridor_target(self.layers.layer(hover.layer)?, None)?;
-        hover
-            .geometry
-            .advance_from_anchor(
-                self.visible_anchor_bounds(key.root, anchor),
-                bounds,
-                side,
-                position.point,
-                point,
-            )
-            .then_some((anchor, hover.layer))
+        let edges = self.corridor_edges(key.root, self.presentation_layer(hover.opening)?, None)?;
+        edges
+            .advance(&mut hover.geometry, false, position.point, point)
+            .then_some((edges.anchor, hover.opening.root().node))
     }
 
     /// Probes the active menu's trigger branch when its shield blocks a pointer move.
@@ -460,8 +634,9 @@ impl UiTree {
             || self.input.pointer_positions.iter().any(|p| {
                 p.key() == key
                     && p.point == point
-                    && p.corridor
-                        .is_some_and(|hover| hover.layer == menu && hover.geometry.is_active())
+                    && p.corridor.is_some_and(|hover| {
+                        hover.opening.root().node == menu && hover.geometry.is_active()
+                    })
             })
             || self.surface_mapping(surface).is_some_and(|mapping| {
                 mapping.has_letterbox() && !mapping.contains_logical_point(point)
@@ -523,36 +698,37 @@ impl UiTree {
         hit: Option<NodeId>,
     ) -> Option<NodeId> {
         let Some(mut hover) = position.corridor.filter(|hover| {
-            hover.geometry.is_active() && !hover.deadline.is_due(self.input_clock())
+            hover.geometry.is_active() && !hover.deadline.is_due(self.corridor_clock())
         }) else {
             return hit;
         };
-        let anchor = (|| {
-            let layer = self
-                .corridor_layers(position.root, position.point)
-                .find(|layer| layer.root == hover.layer)?;
-            let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
-            hover
-                .geometry
-                .advance_from_anchor(
-                    self.visible_anchor_bounds(position.root, anchor),
-                    bounds,
-                    side,
-                    position.point,
-                    position.point,
-                )
-                .then_some(anchor)
-        })();
+        let active = self
+            .safe_corridor_valid(position, hover)
+            .then(|| {
+                let layer = self.presentation_layer(hover.opening)?;
+                let edges = self.corridor_edges(position.root, layer, hit)?;
+                edges
+                    .advance(
+                        &mut hover.geometry,
+                        hover.toward_anchor,
+                        position.point,
+                        position.point,
+                    )
+                    .then_some((layer.occlude, edges.anchor))
+            })
+            .flatten();
         if let Some(current) = self
             .input
             .pointer_positions
             .iter_mut()
             .find(|p| p.key() == position.key())
         {
-            hover.raw_hit = hit;
-            current.corridor = anchor.map(|_| hover);
+            current.corridor = active.map(|_| hover);
         }
-        anchor.or(hit)
+        active
+            .filter(|(occlude, _)| *occlude)
+            .map(|(_, anchor)| anchor)
+            .or(hit)
     }
 
     pub(crate) fn has_safe_corridor_work(&self) -> bool {
@@ -564,15 +740,19 @@ impl UiTree {
 
     pub(crate) fn clear_layer_hover_corridors(&mut self, layer: NodeId) {
         for position in &mut self.input.pointer_positions {
-            if position.corridor.is_some_and(|hover| hover.layer == layer) {
+            if position
+                .corridor
+                .is_some_and(|hover| hover.opening.root().node == layer)
+            {
                 position.corridor = None;
                 position.hit = None;
             }
         }
     }
 
-    pub(crate) fn safe_corridor_wake(&self, root: NodeId, now: u64) -> Option<u64> {
-        let clock = self.input_clock();
+    /// Returns the earliest live floating-hover deadline on the surface.
+    pub fn safe_corridor_wake(&self, root: NodeId, now: u64) -> Option<u64> {
+        let clock = self.corridor_clock();
         self.input
             .pointer_positions
             .iter()
@@ -585,7 +765,8 @@ impl UiTree {
             .min()
     }
 
-    pub(crate) fn tick_safe_corridors(&mut self) -> bool {
+    /// Settles elapsed corridors before controllers process hover timers.
+    pub fn tick_safe_corridors(&mut self) -> bool {
         let mut busy = false;
         for index in 0..self.input.pointer_positions.len() {
             let position = self.input.pointer_positions[index];
@@ -599,24 +780,20 @@ impl UiTree {
                 self.invalidate_pointer_geometry();
                 continue;
             }
-            if !hover.deadline.is_due(self.input_clock()) {
+            if !hover.deadline.is_due(self.corridor_clock()) {
                 continue;
             }
             hover.geometry.remaining = 0.0;
-            let menu = self
-                .layers()
-                .layer(hover.layer)
-                .is_some_and(|layer| layer.kind == LayerKind::Menu);
-            self.input.pointer_positions[index].corridor =
-                (menu || hover.geometry.is_active()).then_some(hover);
+            self.input.pointer_positions[index].corridor = Some(hover);
             busy = true;
-            if hover.geometry.is_active() {
-                continue;
-            }
             let hit = if position.filtered {
                 hover
                     .raw_hit
-                    .filter(|&hit| self.filtered_hit_still_visible(hit, position.point))
+                    .filter(|hit| {
+                        hit.is_live_in(self)
+                            && self.filtered_hit_still_visible(hit.node, position.point)
+                    })
+                    .map(|hit| hit.node)
             } else {
                 self.hit_test(position.root, position.point)
             };
@@ -627,14 +804,23 @@ impl UiTree {
 
     fn safe_corridor_valid(&self, position: PointerPosition, hover: HoverCorridor) -> bool {
         self.window_has_focus(position.root)
+            && self.corridor_seat_matches(hover.opening.root().node, position.device)
             && self.pointer_hover_eligible_for_device(position.device, position.id)
             && self.capture_for(position.device, position.id).is_none()
             && self
                 .legacy_transfer_for(position.device, position.id)
                 .is_none()
+            && self.opening_id(hover.opening.root().node) == Some(hover.opening)
             && self
                 .corridor_layers(position.root, position.point)
-                .any(|layer| layer.root == hover.layer)
+                .any(|layer| layer.root == hover.opening.root().node)
+    }
+
+    fn corridor_seat_matches(&self, root: NodeId, device: InputDeviceId) -> bool {
+        let owner = self
+            .presentation_seat(root)
+            .unwrap_or_else(|| self.seat_stamp(crate::SeatId::PRIMARY));
+        self.seat_stamp(self.pointer_device_seat(device)) == owner
     }
 
     /// Takes a settled submenu hover after the caller advances time and lays out the tree.
@@ -650,6 +836,19 @@ impl UiTree {
     pub fn take_rested_submenu_pointer_hover(
         &mut self,
     ) -> Option<(NodeId, (InputDeviceId, PointerId), Option<NodeId>)> {
+        while let Some(rest) = self.take_rested_floating_hover() {
+            if self
+                .presentation_layer(rest.opening)
+                .is_some_and(|layer| layer.kind == LayerKind::Menu)
+            {
+                return Some((rest.surface, rest.contact, rest.hit));
+            }
+        }
+        None
+    }
+
+    /// Takes a settled hover with the generation of its originating floating presentation.
+    pub fn take_rested_floating_hover(&mut self) -> Option<FloatingHoverRest> {
         while let Some(index) = self
             .input
             .pointer_positions
@@ -659,7 +858,20 @@ impl UiTree {
             let position = self.input.pointer_positions[index];
             let hover = self.input.pointer_positions[index].corridor.take()?;
             if self.safe_corridor_valid(position, hover) {
-                return Some((position.root, (position.device, position.id), position.hit));
+                let underlay = hover
+                    .underlay
+                    .filter(|hit| {
+                        hit.is_live_in(self)
+                            && self.filtered_hit_still_visible(hit.node, position.point)
+                    })
+                    .map(|hit| hit.node);
+                return Some(FloatingHoverRest {
+                    opening: hover.opening,
+                    surface: position.root,
+                    contact: (position.device, position.id),
+                    hit: position.hit,
+                    underlay,
+                });
             }
         }
         None

@@ -136,6 +136,7 @@ impl UiTree {
         if style.is_none_or(|style| style.display() == Display::None)
             || self.layers.is_closed(id)
             || self.layers.is_placement_hidden(id)
+            || self.panel_parked_in_flow(id)
         {
             presentation.insert(Flags::HIDDEN);
         }

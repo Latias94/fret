@@ -773,10 +773,10 @@ fn dual_seat_local_modal_portal_isolates_and_blocks_stale_reopen_after_retiremen
 extern open_p1: Bool = "open_p1"
 extern open_p2: Bool = "open_p2"
 
-component LocalModalPane(open: Bool) wraps headless::Dialog {
+component LocalModalPane(open: Bool) {
     frame &pane(w: 200px, h: 200px)
         @portal_host(space: .local, clip: .panel, modal: .local) {
-        frame &modal(w: 200px, h: 200px, visible: open) as part content
+        frame &modal(w: 200px, h: 200px, visible: open, layer: .modal)
             @portal(to: &pane)
     }
 }
@@ -931,6 +931,8 @@ export component ControlledAlert() wraps headless::AlertDialog {
         )
         .unwrap();
     let panel = mount.named_node("panel").unwrap();
+    let spec = tree.declarative_portal_spec(panel).unwrap();
+    assert_eq!(Some(spec.host.panel()), mount.named_node("host"));
     assert_eq!(
         tree.layer_surface(panel),
         None,
@@ -938,6 +940,239 @@ export component ControlledAlert() wraps headless::AlertDialog {
     );
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(panel), None);
+}
+
+#[test]
+fn shared_context_menu_republishes_the_command_target_at_the_same_anchor() {
+    use fret_core::semantics::SemanticsActions;
+
+    let source = r#"@fret(1)
+export component Main() {
+    col &host(w: 200px, h: 150px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        row &handler(w: 100px, h: 30px) {
+            frame &first(w: 40px, h: 20px)
+            frame &second(w: 40px, h: 20px)
+        }
+        frame &menu(w: 60px, h: 20px) @portal(to: &host) @anchor_to(&handler)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let menu = mount.named_node("menu").unwrap();
+    let handler = mount.named_node("handler").unwrap();
+    tree.set_event_actions(handler, &[(EventKind::ContextMenu, ActionId(7))]);
+    layout(&mut tree, root);
+    for item in ["first", "second"] {
+        let target = mount.named_node(item).unwrap();
+        assert!(tree.run_semantic_navigation(
+            root,
+            target,
+            SemanticsActions::SHOW_CONTEXT_MENU,
+            None
+        ));
+        tree.clear_dirty();
+        mount.flush(&mut tree, &mut store).unwrap();
+        let context = tree.layer_command_context(menu, SeatId::PRIMARY).unwrap();
+        assert_eq!(context.target(), target);
+        assert!(context.is_valid_in(&tree));
+        assert_eq!(
+            tree.declarative_portal_spec(menu)
+                .unwrap()
+                .anchor
+                .unwrap()
+                .node,
+            handler
+        );
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+#[test]
+fn portal_reanchored_outside_an_opening_survives_that_opening_closing() {
+    let source = r#"@fret(1)
+export component Main() {
+    col &host(w: 200px, h: 150px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &outside(w: 40px, h: 20px)
+        frame &parent(w: 120px, h: 80px) @portal(to: &host) {
+            frame &inside(w: 40px, h: 20px)
+        }
+        frame &child(w: 60px, h: 20px) @portal(to: &host) @anchor_to(&inside)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let parent = mount.named_node("parent").unwrap();
+    let child = mount.named_node("child").unwrap();
+    layout(&mut tree, mount.root());
+    let old = tree.opening_id(child).unwrap();
+    assert_eq!(
+        tree.presentation_layer(old).unwrap().parent_layer,
+        Some(parent)
+    );
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&source.replace("@anchor_to(&inside)", "@anchor_to(&outside)")).unwrap(),
+    )
+    .unwrap();
+    let new = tree.opening_id(child).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(tree.presentation_layer(new).unwrap().parent_layer, None);
+    assert!(tree.close_presentation(tree.opening_id(parent).unwrap()));
+    assert_eq!(tree.opening_id(child), Some(new));
+}
+
+#[test]
+fn standalone_dialog_modality_and_safe_focus_follow_the_wrapper() {
+    for (wrapper, modal_prop, layer_prop, kind) in [
+        ("Dialog", ", modal: false", "", LayerKind::Popover),
+        ("Dialog", "", "", LayerKind::Modal),
+        ("Dialog", "", ", layer: .modal", LayerKind::Modal),
+        ("AlertDialog", "", "", LayerKind::Modal),
+    ] {
+        let source = format!(
+            r#"@fret(1)
+export component Main() wraps headless::{wrapper} {{
+    stack &host(w: 200px, h: 150px{modal_prop}) @portal_host(space: .local, clip: .panel, modal: .local) {{
+        col &dialog(w: 120px, h: 80px{layer_prop}) as part content @portal(to: &host) {{
+            button &other(w: 40px, h: 20px)
+            button &safe(w: 40px, h: 20px) as part safe_action
+        }}
+    }}
+}}"#
+        );
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let mount = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let dialog = mount.named_node("dialog").unwrap();
+        let opening = tree.opening_id(dialog).unwrap();
+        let layer = tree.presentation_layer(opening).unwrap();
+        assert_eq!(layer.kind, kind, "{wrapper}{modal_prop}{layer_prop}");
+        assert_eq!(
+            layer.initial_focus,
+            (kind == LayerKind::Modal).then(|| mount.named_node("safe").unwrap())
+        );
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+#[test]
+fn portal_registry_prunes_on_structure_changes_and_skips_single_site_refresh() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool
+export component Main() {
+    col &host(w: 200px, h: 150px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &unrelated(w: 40px, h: 20px)
+        frame &portal(w: 60px, h: 20px, open: shown) @portal(to: &host)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let shown = store.path("shown");
+    assert!(store.set(shown, true.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let portal = mount.named_node("portal").unwrap();
+    let unrelated = mount.named_node("unrelated").unwrap();
+    let spec = tree.declarative_portal_spec(portal).cloned().unwrap();
+    tree.publish_declarative_portal(mount.root(), unrelated, false, Some(spec));
+    assert!(store.set(shown, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.opening_id(portal).is_none());
+    assert!(tree.declarative_portal_spec(unrelated).is_some());
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&source.replace(" @portal(to: &host)", "")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mount.named_node("portal"), Some(portal));
+    assert!(tree.declarative_portal_spec(portal).is_none());
+    assert!(tree.declarative_portal_spec(unrelated).is_none());
+}
+
+#[test]
+fn structural_rebuild_keeps_live_rebound_presentation_and_role_seats() {
+    use fret_data::runtime::{BundleMountOptions, FretBundle};
+
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly extra: Bool
+export component Main() {
+    col &host(w: 200px, h: 150px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &ordinary(w: 60px, h: 20px) @portal(to: &host)
+        frame &mapped(w: 60px, h: 20px) @input_seat(.operator) @portal(to: &host)
+        if extra { frame &added(w: 20px, h: 10px) }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let [presentation, role] = [SeatId(2), SeatId(3)];
+    tree.retire_input_seat(presentation);
+    tree.retire_input_seat(role);
+    tree.retire_input_seat(role);
+    let extra = store.path("extra");
+    assert!(store.set(extra, false.into()));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[extra],
+                presentation_seat: presentation,
+                input_roles: &[("operator".into(), role)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ordinary = mount.named_node("ordinary").unwrap();
+    let mapped = mount.named_node("mapped").unwrap();
+    let openings = [ordinary, mapped].map(|node| tree.opening_id(node).unwrap());
+    assert!(store.set(extra, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(mount.named_node("added").is_some());
+    for ((node, opening), seat) in [ordinary, mapped]
+        .into_iter()
+        .zip(openings)
+        .zip([presentation, role])
+    {
+        assert_eq!(tree.opening_id(node), Some(opening));
+        assert_eq!(tree.presentation_seat(node), Some(tree.seat_stamp(seat)));
+    }
 }
 
 #[test]

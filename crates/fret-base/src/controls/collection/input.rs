@@ -514,18 +514,6 @@ impl BaseRuntime {
                 }
             }
         }
-        let source = input.source();
-        if !input.cleanup_only {
-            self.settle_collection_popups(
-                input.tree,
-                input.surface,
-                seat,
-                source,
-                super::popup::CollectionFocusSettle::Transition {
-                    before: input.before,
-                },
-            );
-        }
         if self.route_select_press(input) {
             return true;
         }
@@ -707,7 +695,7 @@ impl BaseRuntime {
                         target,
                         surface: input.surface,
                         seat,
-                        source,
+                        source: input.source(),
                     },
                     &key,
                 )
