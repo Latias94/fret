@@ -227,7 +227,8 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
         "backdrop_blur" | "box_shadow" | "clip_path" | "blend_mode" | "isolation" => CAP_COMPOSITE,
         "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
         | "font_style" | "font_numeric" | "letter_spacing" | "lang" | "overflow_wrap"
-        | "text_style" | "max_lines" | "truncate" | "text_outline" | "text_shadow" => {
+        | "text_style" | "max_lines" | "truncate" | "text_outline" | "text_shadow"
+        | "visible_ratio" | "visible_chars" | "visible_chars_mode" | "text_effect" => {
             CAP_TYPOGRAPHY
         }
         "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {

@@ -878,6 +878,7 @@ impl MountedBundle {
             origin: projection.origin,
             max_lines: projection.max_lines,
             truncate: projection.truncate,
+            text_reveal: projection.text_reveal,
         })
     }
 
@@ -901,6 +902,7 @@ impl MountedBundle {
             origin,
             max_lines,
             truncate,
+            text_reveal,
         } in nodes
         {
             let node = &mut self.nodes[index];
@@ -951,6 +953,9 @@ impl MountedBundle {
                     },
                 );
             }
+            node.text_reveal_mask = text_reveal
+                .publish(tree, id, node.text_reveal_mask)
+                .expect("admitted presentation node");
             if motion.effects.exit != old.exit {
                 tree.set_exit_animation(id, motion.effects.exit.clone());
             }
@@ -1254,6 +1259,7 @@ impl MountedBundle {
             transform,
             gradient,
             material,
+            text_reveal_mask,
             motion,
             drag,
             properties,
@@ -1294,6 +1300,7 @@ impl MountedBundle {
         node.transform = transform;
         node.gradient = gradient;
         node.material = material;
+        node.text_reveal_mask = text_reveal_mask;
         settle_motion(node, motion, &mut self.motion_faults);
         Ok(())
     }
@@ -1866,6 +1873,7 @@ struct Projection<'a> {
     editor: Option<TextEditConfig>,
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
+    text_reveal: TextReveal,
     selectable: bool,
     hit: Option<fret_core::PointerFilter>,
     sprite_fit: fret_render::TextureFit,
@@ -1907,6 +1915,66 @@ pub(super) struct PreparedNode {
     origin: (fret_core::ChangeSource, fret_core::SeatId),
     max_lines: Option<std::num::NonZeroU16>,
     truncate: bool,
+    text_reveal: TextReveal,
+}
+
+#[derive(Default, Clone, Copy)]
+struct TextReveal {
+    visible_chars: Option<Option<u32>>,
+    visible_ratio: Option<Option<f32>>,
+    visible_chars_mode: Option<fret_core::text::VisibleCharsMode>,
+    text_effect: Option<Option<fret_core::text::TextEffect>>,
+}
+
+impl TextReveal {
+    const CHARS: u8 = 1 << 0;
+    const RATIO: u8 = 1 << 1;
+    const MODE: u8 = 1 << 2;
+    const EFFECT: u8 = 1 << 3;
+
+    fn mask(&self) -> u8 {
+        (u8::from(self.visible_chars.is_some()) * Self::CHARS)
+            | (u8::from(self.visible_ratio.is_some()) * Self::RATIO)
+            | (u8::from(self.visible_chars_mode.is_some()) * Self::MODE)
+            | (u8::from(self.text_effect.is_some()) * Self::EFFECT)
+    }
+
+    fn publish(self, tree: &mut UiTree, id: NodeId, previous_mask: u8) -> Result<u8, BundleError> {
+        let mask = self.mask();
+        if mask == 0 && previous_mask == 0 {
+            return Ok(0);
+        }
+        if tree.text_content(id).is_none() {
+            return Ok(0);
+        }
+        let mut style = tree.text_style(id).cloned().unwrap_or_default();
+        if let Some(chars) = self.visible_chars {
+            style.visible_chars = chars;
+        } else if previous_mask & Self::CHARS != 0 {
+            style.visible_chars = None;
+        }
+        if let Some(ratio) = self.visible_ratio {
+            style.visible_ratio = ratio;
+        } else if previous_mask & Self::RATIO != 0 {
+            style.visible_ratio = None;
+        }
+        if let Some(mode) = self.visible_chars_mode {
+            style.visible_chars_mode = mode;
+        } else if previous_mask & Self::MODE != 0 {
+            style.visible_chars_mode = fret_core::text::VisibleCharsMode::AfterShaping;
+        }
+        if let Some(effect) = self.text_effect {
+            style.text_effect = effect;
+        } else if previous_mask & Self::EFFECT != 0 {
+            style.text_effect = None;
+        }
+        let next = (style != fret_core::text::TextStyle::default()).then_some(style);
+        tree.node_mut(id)
+            .map_err(tree_error)?
+            .set_text_style(next)
+            .map_err(tree_error)?;
+        Ok(mask)
+    }
 }
 
 struct Published {
@@ -1914,6 +1982,7 @@ struct Published {
     transform: bool,
     gradient: bool,
     material: bool,
+    text_reveal_mask: u8,
     motion: motion::Projection,
     drag: DragConfig,
     properties: Vec<PropertySample>,
@@ -2034,6 +2103,7 @@ impl<'a> Projection<'a> {
             editor: node.defaults.editor,
             max_lines: None,
             truncate: false,
+            text_reveal: TextReveal::default(),
             selectable: false,
             hit: None,
             sprite_fit: fret_render::TextureFit::Fill,
@@ -2370,6 +2440,49 @@ impl<'a> Projection<'a> {
             }
             "truncate" => {
                 self.truncate = value.as_bool().unwrap_or(false) || variant(value, "ellipsis")
+            }
+            "visible_chars" => {
+                if value.is_null() == Ok(true) {
+                    self.text_reveal.visible_chars = Some(None);
+                } else if let Some(count) = value
+                    .as_i64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
+                {
+                    self.text_reveal.visible_chars = Some(Some(count));
+                }
+            }
+            "visible_ratio" => {
+                if value.is_null() == Ok(true) {
+                    self.text_reveal.visible_ratio = Some(None);
+                } else if let Some(ratio) = value.as_f64().filter(|n| n.is_finite()) {
+                    self.text_reveal.visible_ratio = Some(Some((ratio as f32).clamp(0.0, 1.0)));
+                }
+            }
+            "visible_chars_mode" => {
+                use fret_core::text::VisibleCharsMode as M;
+                if let Some(mode) = enum_value(
+                    value,
+                    &[
+                        ("after_shaping", M::AfterShaping),
+                        ("after-shaping", M::AfterShaping),
+                        ("before_shaping", M::BeforeShaping),
+                        ("before-shaping", M::BeforeShaping),
+                    ],
+                ) {
+                    self.text_reveal.visible_chars_mode = Some(mode);
+                }
+            }
+            "text_effect" => {
+                if value.is_null() == Ok(true) {
+                    self.text_reveal.text_effect = Some(None);
+                } else if let Some(text) = value
+                    .as_text()
+                    .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                    && let Some(effect) = crate::patch::parse_text_effect(text)
+                {
+                    self.text_reveal.text_effect = Some(effect);
+                }
             }
             "selectable" => {
                 self.selectable = value.as_bool().unwrap_or(false);
@@ -2984,6 +3097,9 @@ impl<'a> Projection<'a> {
             };
             tree.set_node_text_leaf_options(node, text);
         }
+        let text_reveal_mask = self
+            .text_reveal
+            .publish(tree, node, retained.text_reveal_mask)?;
         if !retained.visible {
             motion.set_transitions(tree, node, &empty);
         }
@@ -3007,6 +3123,7 @@ impl<'a> Projection<'a> {
             transform: self.transform.is_some(),
             gradient,
             material,
+            text_reveal_mask,
             motion: self.motion,
             drag: if visible {
                 DragConfig::from_properties(&self.drag_properties, |_| self.drag_preview)

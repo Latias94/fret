@@ -1779,6 +1779,7 @@ impl MountedBundle {
                 old.as_ref().is_some_and(|old| old.visible) || plan.reopening.contains_key(&index);
             node.transform = old.as_ref().is_some_and(|old| old.transform);
             node.gradient = old.as_ref().is_some_and(|old| old.gradient);
+            node.text_reveal_mask = old.as_ref().map_or(0, |old| old.text_reveal_mask);
             // Reopening reuses the snapshot's kind, even when the staged
             // material no longer resolves. Clear that projection during publish.
             node.material = matches!(node.defaults.kind, super::NodeKind::Box)
