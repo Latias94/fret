@@ -810,9 +810,9 @@ impl MountedBlueprint {
                 store.surface_environment(self.tree, self.surface),
             );
         }
-        !self
-            .pending_binding_nodes(tree, store, |_, _| true)
-            .is_empty()
+        let mut pending = false;
+        self.visit_pending_binding_nodes(tree, store, |_, _| true, |_| pending = true);
+        pending
     }
 
     pub(in crate::patch) fn pool_needs_frame_projection(

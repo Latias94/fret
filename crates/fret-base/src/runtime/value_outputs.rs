@@ -10,10 +10,23 @@ use fret_data::{
 use smallvec::SmallVec;
 
 use super::tree_view::{TreeViewPoolMounts, TreeViewPoolReload, TreeViewPoolReloads};
-use super::{BaseRuntime, ControlId, DataStore, InstanceId, MountedBlueprint, UiValue};
+use super::{
+    BaseRuntime, ControlId, ControlMount, DataStore, InstanceId, MountedBlueprint, UiValue,
+};
 use crate::{CONTROL_SPECS, ValuePort, controls::Behavior, port::ReadPort};
 
 impl BaseRuntime {
+    pub(super) fn retained_controller_output(
+        &self,
+        instance: InstanceId,
+        node: NodeId,
+        name: &str,
+    ) -> Option<UiValue> {
+        let control = self.state(self.mount_control(instance, node)?)?;
+        (control.spec.value_port()?.name == name && !control.secret)
+            .then(|| control.accepted_value().clone())
+    }
+
     /// Admits a reload and its affected peers together. The kit sees the final candidate
     /// during admission and receives committed deltas only after a successful publication.
     pub fn reload_with_mount_admission<'mount>(
@@ -47,6 +60,9 @@ impl BaseRuntime {
             {
                 let delta = publication.take_delta(mount).unwrap_or_default();
                 admission.commit(tree, store, mount, &delta);
+                publication
+                    .controls_for_mut(mount)
+                    .recycle_mount_delta(instance, delta);
             }
         }
         Ok(())
@@ -59,6 +75,18 @@ impl BaseRuntime {
                 .entry(instance)
                 .or_default()
                 .insert(id);
+        }
+    }
+
+    pub(super) fn clear_pending_value_outputs(&mut self, instance: InstanceId) {
+        if let Some(pending) = self.pending_value_outputs.get_mut(&instance) {
+            pending.clear();
+        }
+    }
+
+    fn recycle_mount_delta(&mut self, instance: InstanceId, delta: MountDelta) {
+        if let Some(mounted) = self.mount_controls.get_mut(&instance) {
+            mounted.delta = delta;
         }
     }
 }
@@ -136,15 +164,30 @@ impl<'a> BasePublication<'a> {
                 self.controls_for_mut(mount)
                     .settle_published_tree_skins(tree, store, mount);
                 receive(tree, store, mount, &delta);
+                self.controls_for_mut(mount)
+                    .recycle_mount_delta(instance, delta);
             }
         }
     }
 }
 
 impl MountPublication for BasePublication<'_> {
+    fn retained_output(
+        &self,
+        mount: &MountedBlueprint,
+        node: NodeId,
+        name: &str,
+    ) -> Option<UiValue> {
+        self.controls_for(mount)
+            .retained_controller_output(mount.root_instance(), node, name)
+    }
+
     fn admission(&mut self, mount: &MountedBlueprint) -> Option<&mut dyn MountAdmission> {
         let hook = self.admission.as_mut()?;
-        self.admitted.push(mount.root_instance());
+        let instance = mount.root_instance();
+        if !self.admitted.contains(&instance) {
+            self.admitted.push(instance);
+        }
         Some(&mut **hook)
     }
 
@@ -154,12 +197,18 @@ impl MountPublication for BasePublication<'_> {
             return false;
         }
         let instance = mount.root_instance();
-        controls.tabs_lifecycle.iter().any(|&id| {
+        if controls.tabs_lifecycle.iter().any(|&id| {
             let control = &controls.controls[id];
             control.mount_instance == Some(instance)
                 && matches!(control.behavior, Behavior::Tabs(_))
-        }) || !mount
-            .pending_binding_nodes(tree, store, |node, property| {
+        }) {
+            return true;
+        }
+        let mut pending = false;
+        mount.visit_pending_binding_nodes(
+            tree,
+            store,
+            |node, property| {
                 controls
                     .mount_control(instance, node)
                     .or_else(|| controls.part_owner(node).map(|owner| owner.control))
@@ -177,8 +226,10 @@ impl MountPublication for BasePublication<'_> {
                                         ))
                                         || property == "part")))
                     })
-            })
-            .is_empty()
+            },
+            |_| pending = true,
+        );
+        pending
     }
 
     fn stage(
@@ -189,32 +240,43 @@ impl MountPublication for BasePublication<'_> {
         settlements: &[EditSettlement],
     ) {
         let instance = mount.root_instance();
-        let controls = self.controls_for(mount);
-        let mut pending: SmallVec<[ControlId; 4]> = controls
+        let controls = self.controls_for_mut(mount);
+        let mut pending = std::mem::take(&mut controls.value_output_work);
+        let mut seen = std::mem::take(&mut controls.value_output_seen);
+        let mut collect = |id| {
+            if seen.insert(id) {
+                pending.push(id);
+            }
+        };
+        for &id in controls
             .pending_value_outputs
             .get(&instance)
             .into_iter()
             .flatten()
-            .copied()
-            .collect();
-        let changed = mount.pending_binding_nodes(tree, store, |node, _| {
-            controls
-                .mount_control(instance, node)
-                .is_some_and(|id| controls.controls[id].has_value_output)
-        });
-        pending.extend(
-            changed
-                .into_iter()
-                .filter_map(|node| controls.mount_control(instance, node)),
+        {
+            collect(id);
+        }
+        mount.visit_pending_binding_nodes(
+            tree,
+            store,
+            |node, _| {
+                controls
+                    .mount_control(instance, node)
+                    .is_some_and(|id| controls.controls[id].has_value_output)
+            },
+            |node| {
+                if let Some(id) = controls.mount_control(instance, node) {
+                    collect(id);
+                }
+            },
         );
         for settlement in settlements {
             if let Some(id) = controls.mount_control(instance, settlement.occupant.node) {
-                pending.push(id);
+                collect(id);
             }
         }
-        pending.sort_unstable();
-        pending.dedup();
-        for id in pending {
+        for id in pending.drain(..) {
+            seen.remove(&id);
             let Some(control) = controls.controls.get(id).filter(|control| {
                 control.mount_instance == Some(instance)
                     && control.has_value_output
@@ -248,6 +310,8 @@ impl MountPublication for BasePublication<'_> {
             };
             mount.publish_controller_output(store, control.root, port.name, &value);
         }
+        controls.value_output_work = pending;
+        controls.value_output_seen = seen;
     }
 
     fn prepare(
@@ -264,7 +328,13 @@ impl MountPublication for BasePublication<'_> {
             self.candidate_tree_views.push(mount.root_instance());
         }
         let controls = self.controls_for(mount);
-        controls.stage_tabs_candidate(tree, store, mount, &candidate, edits);
+        controls.stage_tabs_candidate(
+            store,
+            mount.root_instance(),
+            &candidate,
+            candidate.owned_parts(tree, mount),
+            edits,
+        );
         let Some(spec) = CONTROL_SPECS
             .iter()
             .find(|spec| spec.tag == candidate.tag())
@@ -330,10 +400,9 @@ impl MountPublication for BasePublication<'_> {
         edits.value(port.name, value);
     }
 
-    fn has_resident_mounts(&self, mount: &MountedBlueprint, reloading: bool) -> bool {
+    fn has_resident_mounts(&self, mount: &MountedBlueprint, _reloading: bool) -> bool {
         let controls = self.controls_for(mount);
-        reloading
-            || self.candidate_tree_views.contains(&mount.root_instance())
+        self.candidate_tree_views.contains(&mount.root_instance())
             || controls
                 .tree_views
                 .iter()
@@ -347,6 +416,11 @@ impl MountPublication for BasePublication<'_> {
         mount: &MountedBlueprint,
         candidate: &ResidentMountCandidate<'_>,
     ) -> Result<SmallVec<[NodeId; 4]>, BlueprintError> {
+        let instance = mount.root_instance();
+        self.resident_reloads
+            .retain(|(owner, _)| *owner != instance);
+        self.replacement_pools
+            .retain(|(owner, _)| *owner != instance);
         let plans = self
             .controls_for(mount)
             .prepare_tree_view_pool_reloads(tree, store, mount, candidate)?;
@@ -400,11 +474,16 @@ impl MountPublication for BasePublication<'_> {
             .position(|(instance, _)| *instance == mount.root_instance())
             .map(|index| self.replacement_pools.swap_remove(index).1);
         let controls = self.controls_for_mut(mount);
-        controls
-            .pending_value_outputs
-            .remove(&mount.root_instance());
+        let instance = mount.root_instance();
+        controls.clear_pending_value_outputs(instance);
         controls.settle_published_edits(tree, store, mount, settlements);
-        let delta = mount.take_delta(store);
+        let mut delta = controls
+            .mount_controls
+            .get_mut(&instance)
+            .map_or_else(MountDelta::default, |mounted| {
+                std::mem::take(&mut mounted.delta)
+            });
+        mount.take_delta_into(store, &mut delta);
         controls.sync_closing_controls(tree, store, mount, presence);
         controls.reconcile(tree, store, mount, &delta);
         if let Some(replacements) = replacements {
@@ -412,10 +491,32 @@ impl MountPublication for BasePublication<'_> {
         }
         controls.retire_stale_edits(tree);
         controls.settle_logical_focus(tree);
-        controls.sync_tabs_mount(mount, store);
+        controls.sync_tabs_mount(ControlMount::Source(mount), store, true);
+        if mount.publish_resumed_bindings(tree, store) {
+            let resumed = mount.take_delta(store);
+            controls.reconcile(tree, store, mount, &resumed);
+            for (changed, resumed) in [
+                (&mut delta.spawned, resumed.spawned),
+                (&mut delta.props_changed, resumed.props_changed),
+                (&mut delta.removed, resumed.removed),
+                (&mut delta.sessions_reset, resumed.sessions_reset),
+                (&mut delta.parts_changed, resumed.parts_changed),
+                (&mut delta.reordered, resumed.reordered),
+                (&mut delta.dirty_parents, resumed.dirty_parents),
+            ] {
+                changed.extend(resumed);
+                changed.sort_unstable();
+                changed.dedup();
+            }
+            delta
+                .props_changed
+                .retain(|node| !delta.spawned.contains(node) && !delta.removed.contains(node));
+        }
         controls.flush_tree_view_selectors(tree, store, mount);
-        if delta != MountDelta::default() {
-            self.deltas.push((mount.root_instance(), delta));
+        if delta == MountDelta::default() {
+            controls.recycle_mount_delta(instance, delta);
+        } else {
+            self.deltas.push((instance, delta));
         }
     }
 }

@@ -1628,7 +1628,7 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
         ui.runtime.part_owner(to).unwrap().control,
         ui.control("relay")
     );
-    assert!(delta.part_nodes_visited <= 3);
+    assert!(delta.part_nodes_visited <= 3, "{delta:?}");
 
     ui.reload(&next.replace("default_value: 10", TWO_WAY[2]))
         .unwrap();

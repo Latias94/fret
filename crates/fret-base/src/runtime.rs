@@ -273,6 +273,7 @@ struct MountedControls {
     module: Option<Weak<CompiledModule>>,
     ids: FxHashSet<ControlId>,
     attached: FxHashSet<ControlId>,
+    delta: MountDelta,
 }
 
 #[derive(Clone, Copy)]
@@ -368,6 +369,18 @@ impl<'mount> ControlMount<'mount> {
         }
     }
 
+    fn set_subtree_bindings(
+        self,
+        store: &mut DataStore,
+        node: NodeId,
+        policy: fret_data::patch::SubtreeBindings,
+    ) {
+        match self {
+            Self::Source(mount) => mount.set_subtree_bindings(store, node, policy),
+            Self::Bundle(mount) => mount.set_subtree_bindings(store, node, policy),
+        };
+    }
+
     fn event_route(self, tree: &UiTree, node: NodeId, event: &EventKind) -> Option<EventRoute> {
         match self {
             Self::Source(mount) => mount.event_route(tree, node, event),
@@ -417,6 +430,9 @@ pub struct BaseRuntime {
     roots: FxHashMap<NodeId, ControlId>,
     mount_controls: FxHashMap<InstanceId, MountedControls>,
     pending_value_outputs: FxHashMap<InstanceId, FxHashSet<ControlId>>,
+    value_output_work: Vec<ControlId>,
+    value_output_seen: FxHashSet<ControlId>,
+    affected_controls: Vec<ControlId>,
     owners: FxHashMap<NodeId, PartOwner>,
     decorators: FxHashMap<NodeId, SmallVec<[ControlId; 2]>>,
     decorator_attachments: Vec<DecoratorAttachment>,
@@ -433,6 +449,7 @@ pub struct BaseRuntime {
     timed: timers::TimedControls,
     spring_loads: FxHashMap<NodeId, ControlId>,
     paused_toasts: FxHashSet<ControlId>,
+    toast_grids: FxHashSet<ControlId>,
     autoplay_carousels: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
@@ -570,6 +587,7 @@ impl BaseRuntime {
             });
         }
         self.attach_controls(tree, store, ControlMount::Bundle(mount), mount.live_nodes());
+        self.sync_tabs_mount(ControlMount::Bundle(mount), store, false);
         Ok(())
     }
 
@@ -602,8 +620,8 @@ impl BaseRuntime {
         mount: &mut MountedBundle,
     ) -> Result<(), BundleError> {
         self.check_bundle_owner(tree, store, mount)?;
-        if let Some(pending) = self.pending_value_outputs.remove(&mount.root_instance()) {
-            for id in pending {
+        if let Some(pending) = self.pending_value_outputs.get(&mount.root_instance()) {
+            for &id in pending {
                 let Some(control) = self.controls.get(id) else {
                     continue;
                 };
@@ -617,8 +635,47 @@ impl BaseRuntime {
                 }
             }
         }
-        mount.flush(tree, store)?;
+        let instance = mount.root_instance();
+        let mut tabs_dirty = self.tabs_lifecycle.iter().any(|&id| {
+            self.control_owned_by(id, instance)
+                && matches!(&self.controls[id].behavior, Behavior::Tabs(tabs)
+                    if tabs.lifecycle == fret_core::behaviors::KeepLifecycle::Destroy)
+        });
+        if self.tabs_count != 0 && !tabs_dirty {
+            mount.visit_pending_control_bindings(
+                store,
+                |node, _| {
+                    self.mount_control(instance, node)
+                        .or_else(|| self.part_owner(node).map(|owner| owner.control))
+                        .is_some_and(|id| {
+                            self.control_owned_by(id, instance)
+                                && matches!(self.controls[id].behavior, Behavior::Tabs(_))
+                        })
+                },
+                |_| tabs_dirty = true,
+            );
+        }
+        mount.flush_with_controllers(
+            tree,
+            store,
+            tabs_dirty,
+            &|node, name| self.retained_controller_output(instance, node, name),
+            |store, candidate, edits| {
+                self.stage_tabs_candidate(
+                    store,
+                    instance,
+                    &candidate,
+                    candidate.bundle_parts(),
+                    edits,
+                );
+            },
+        )?;
+        self.clear_pending_value_outputs(instance);
         self.reconcile_bundle(tree, store, mount);
+        self.sync_tabs_mount(ControlMount::Bundle(mount), store, true);
+        if mount.publish_resumed_bindings(tree, store)? {
+            self.reconcile_bundle(tree, store, mount);
+        }
         Ok(())
     }
 
@@ -932,7 +989,7 @@ impl BaseRuntime {
             .filter(|&node| mount.is_live_node(node))
             .collect();
         let first_descendant = candidates.len();
-        let mut affected = SmallVec::<[ControlId; 8]>::new();
+        let mut affected = std::mem::take(&mut self.affected_controls);
         let mut parts_dirty = FxHashSet::default();
         let mut removed = SmallVec::<[PartBinding; 8]>::new();
         let mut added = SmallVec::<[PartBinding; 8]>::new();
@@ -1015,9 +1072,12 @@ impl BaseRuntime {
                         module: module.map(Arc::downgrade),
                         ids: FxHashSet::default(),
                         attached: FxHashSet::default(),
+                        delta: MountDelta::default(),
                     })
                     .ids
                     .insert(id);
+                self.value_output_work.reserve(self.controls.len());
+                self.value_output_seen.reserve(self.controls.len());
                 affected.push(id);
             }
         }
@@ -1027,10 +1087,10 @@ impl BaseRuntime {
                 continue;
             }
             let part = mount.part(node);
+            self.delta.part_nodes_visited += 1;
             if part.is_none() && previous.is_none() {
                 continue;
             }
-            self.delta.part_nodes_visited += 1;
             let next = part.and_then(|name| {
                 let control = self.mount_control(instance, mount.boundary(tree, node)?)?;
                 let part = self.controls[control]
@@ -1045,7 +1105,8 @@ impl BaseRuntime {
                 continue;
             }
             if let Some(owner) = previous {
-                self.detach_part(tree, node, owner);
+                let exiting = !mount.is_live_node(node) && tree.is_exiting_snapshot(node);
+                self.detach_part(tree, node, owner, exiting);
                 parts_dirty.insert(owner.control);
                 removed.push(PartBinding { node, owner });
             }
@@ -1256,7 +1317,7 @@ impl BaseRuntime {
         }
         affected.sort_unstable();
         affected.dedup();
-        for id in affected {
+        for id in affected.drain(..) {
             let Some(control) = self.controls.get_mut(id) else {
                 continue;
             };
@@ -1412,6 +1473,9 @@ impl BaseRuntime {
                 self.settle_unavailable_hover(tree, store, id);
             }
         }
+        if affected.capacity() > self.affected_controls.capacity() {
+            self.affected_controls = affected;
+        }
         self.sync_changed_tab_panels(tree, delta);
         self.resume_delegated_menu_closes(tree, store);
         self.sync_open_menus(tree, Some(instance));
@@ -1489,7 +1553,7 @@ impl BaseRuntime {
         })
     }
 
-    fn detach_part(&mut self, tree: &mut UiTree, node: NodeId, owner: PartOwner) {
+    fn detach_part(&mut self, tree: &mut UiTree, node: NodeId, owner: PartOwner, exiting: bool) {
         if self.controls[owner.control]
             .draft
             .as_ref()
@@ -1521,7 +1585,7 @@ impl BaseRuntime {
         }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
-            projector.clear(tree, node);
+            projector.clear_part(tree, node, exiting);
         }
     }
 
@@ -1651,9 +1715,6 @@ impl BaseRuntime {
                 && let Some(pending) = self.pending_value_outputs.get_mut(&instance)
             {
                 pending.remove(&id);
-                if pending.is_empty() {
-                    self.pending_value_outputs.remove(&instance);
-                }
             }
         }
     }
@@ -2410,6 +2471,84 @@ export component Main() wraps headless::Tabs {
         let allocations = allocation_counter::measure(|| {
             runtime
                 .flush_bundle(&mut tree, &mut store, &mut mount)
+                .unwrap()
+        });
+        assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
+    }
+
+    #[test]
+    fn binary_destroy_tabs_settle_on_the_first_flush_and_switch_panels() {
+        let bundle = FretBundle::compile_single_module(
+            r#"@fret(1)
+export component Main() {
+    tabs &tabs(default_value: "a", keep_lifecycle: "destroy") {
+        row &a(item_key: "a") as export part tab
+        row &b(item_key: "b") as export part tab
+        row &panel_a(item_key: "a") as export part panel { text &body_a("A") }
+        row &panel_b(item_key: "b") as export part panel { text &body_b("B") }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = bundle
+            .mount(
+                "Main",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    tags: CONTROL_TAGS,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut base = BaseRuntime::default();
+        let panel_a = mount.named_node("panel_a").unwrap();
+        let panel_b = mount.named_node("panel_b").unwrap();
+        let first_body = tree.occupant_id(tree.children(panel_a)[0]).unwrap();
+        let dormant_body = tree.occupant_id(tree.children(panel_b)[0]).unwrap();
+        base.attach_bundle(&mut tree, &mut store, &mount).unwrap();
+        base.flush_bundle(&mut tree, &mut store, &mut mount)
+            .unwrap();
+        assert!(first_body.is_live_in(&tree));
+        assert!(!dormant_body.is_live_in(&tree));
+        assert!(tree.children(panel_b).is_empty());
+        tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 160.0])));
+        let root = mount.root();
+        let a = mount.named_node("a").unwrap();
+        let b = mount.named_node("b").unwrap();
+        assert!(tree.set_focus_in(root, a));
+        assert!(
+            base.dispatch(
+                &mut tree,
+                &mut store,
+                root,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(
+                        KeyCode::Arrow(NavDirection::Right),
+                        Modifiers::default()
+                    ),
+                    repeat: false,
+                },
+                Default::default()
+            )
+            .consumed
+        );
+        assert_eq!(tree.focused(), Some(b));
+        base.flush_bundle(&mut tree, &mut store, &mut mount)
+            .unwrap();
+        assert!(!first_body.is_live_in(&tree));
+        assert!(tree.children(panel_a).is_empty());
+        assert_eq!(
+            tree.text_content(tree.children(panel_b)[0])
+                .unwrap()
+                .as_str(),
+            "B"
+        );
+        let allocations = allocation_counter::measure(|| {
+            base.flush_bundle(&mut tree, &mut store, &mut mount)
                 .unwrap()
         });
         assert_eq!(allocations.bytes_total, 0, "{allocations:?}");

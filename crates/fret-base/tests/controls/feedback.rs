@@ -1483,7 +1483,21 @@ fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
                 .replace("alert_dialog &warning", "dialog &warning")
                 .replace("w: 120px, h: 72px", "role: .alertdialog, w: 120px, h: 72px");
         }
-        let mut ui = Harness::from_source(&source, "Quarry");
+        let initial = QUARRY.replace(
+            "                button &seal(key: \"seal\", value: \"Apply\", w: 42px, h: 24px) {\n                    on click => emit seal_record()\n                }\n",
+            "",
+        );
+        let mut ui = Harness::from_source(&initial, "Quarry");
+        assert!(find_by_key(&ui.tree, &ui.store, &ui.mount, ui.root(), "seal").is_none());
+        ui.runtime
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(&source).unwrap(),
+            )
+            .unwrap();
+        ui.layout();
         let alert = ui.control("warning");
         ui.activate(ui.part(alert, "trigger"));
         let content = ui.part(alert, "content");
@@ -1491,10 +1505,8 @@ fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
             ui.tree.semantic_node(content).unwrap().role,
             SemanticsRole::AlertDialog
         );
-        assert_eq!(
-            ui.tree.focused(),
-            find_by_key(&ui.tree, &ui.store, &ui.mount, ui.root(), "seal")
-        );
+        let seal = find_by_key(&ui.tree, &ui.store, &ui.mount, ui.root(), "seal").unwrap();
+        assert_eq!(ui.tree.focused(), Some(seal));
         let layer = ui
             .tree
             .surface_layers(ui.mount.root())

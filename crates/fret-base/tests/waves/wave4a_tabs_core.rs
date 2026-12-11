@@ -241,14 +241,17 @@ export component Main() {
 #[test]
 fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key() {
     let source = r#"@fret(1)
-action select()
-export component Main() {
-    tabs(key: "tabs", value: "a") {
-        on change => emit select()
-        row(key: "signed", item_key: 7) as part tab
-        row(key: "unsigned", item_key: 1u64) as part tab
+action select(Key)
+component NumericTabs() wraps headless::Tabs {
+    event change(Key)
+    tabs(key: "tabs", value: other_key) {
+        row(key: "numeric", item_key: chosen_key) as part tab
+        row(key: "other", item_key: other_key) as part tab
         row(key: "string", item_key: "a") as part tab
     }
+}
+export component Main() {
+    NumericTabs { on change(key) => emit select(key) }
 }
 "#;
     let handle = |ui: &mut TestUi, header, event| {
@@ -265,12 +268,17 @@ export component Main() {
             },
         )
     };
-    for (header, preview) in [
-        ("string", UiValue::from("a")),
-        ("unsigned", UiValue::U64(1)),
+    for (ty, other, chosen, preview, selected) in [
+        ("Int", "-1", "7", UiValue::I64(-1), UiValue::I64(7)),
+        ("u64", "1u64", "7u64", UiValue::U64(1), UiValue::U64(7)),
     ] {
-        let mut ui = TestUi::new(source);
-        let key = handle(&mut ui, header, ControlEvent::Preview(preview.clone())).unwrap();
+        let mut ui = TestUi::new(
+            &source
+                .replace("Key", ty)
+                .replace("other_key", other)
+                .replace("chosen_key", chosen),
+        );
+        let key = handle(&mut ui, "other", ControlEvent::Preview(preview.clone())).unwrap();
         assert_eq!(
             ui.base.state(key.control).unwrap().draft_value(),
             Some(&preview)
@@ -287,12 +295,17 @@ export component Main() {
         assert_eq!(live.edit_phase(), Some(EditPhase::Live));
         assert_eq!(begin.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(live.edit.as_ref().unwrap().tx.0, key.tx);
-        assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
-        let (queued, _) = ui.tree.queued_authored_input();
-        let [(_, event)] = queued else {
-            panic!("expected one queued tab activation, got {queued:?}");
-        };
-        assert_eq!(event.payload, Some(UiValue::I64(7)));
+        let root = ui.node("tabs");
+        for request in [begin, live] {
+            assert!(
+                matches!(&request.action, UiAction::Trigger { action, source, payload: Some(payload), .. }
+                if ui.store.action_interner().resolve(*action) == Some("select") && *source == root && *payload == preview)
+            );
+        }
+        assert_eq!(
+            handle(&mut ui, "numeric", ControlEvent::Activate),
+            Some(key)
+        );
         let actions = ui
             .store
             .publish_frame(&mut ui.tree, [&mut ui.mount])
@@ -303,9 +316,9 @@ export component Main() {
         };
         assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
         assert_eq!(commit.edit.as_ref().unwrap().tx.0, key.tx);
-        assert_eq!(
-            commit.edit.as_ref().unwrap().mode,
-            EditMode::Absolute(7_i64.into())
+        assert!(
+            matches!(&commit.action, UiAction::Trigger { action, source, payload: Some(payload), .. }
+            if ui.store.action_interner().resolve(*action) == Some("select") && *source == root && *payload == selected)
         );
     }
 }
@@ -502,6 +515,109 @@ fn unbinding_a_destroyed_panel_remounts_the_surviving_nodes_children() {
 #[test]
 fn retagging_a_wrapper_releases_its_descendants_panel_dormancy() {
     assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("row &wrapper", "form &wrapper"));
+}
+
+#[test]
+fn deleting_a_destroyed_panel_does_not_leave_its_identity_dormant() {
+    let mut ui = TestUi::new(DORMANT_PANEL);
+    let previous = ui.tree.occupant_id(ui.node("body")).unwrap();
+    assert!(ui.tree.children(previous.node).is_empty());
+    let deleted = DORMANT_PANEL.replace(
+        "row &body(key: \"body\", item_key: \"b\") as export part panel {\n                text(\"Now ordinary content\", key: \"body-text\")\n            }",
+        "",
+    );
+    let ordinary = DORMANT_PANEL.replace(" as export part panel {", " {");
+    for source in [&deleted, &ordinary] {
+        ui.base
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(source).unwrap(),
+            )
+            .unwrap();
+        assert!(!previous.is_live_in(&ui.tree));
+    }
+    let body = ui.node("body");
+    assert!(ui.base.part_owner(body).is_none());
+    assert_eq!(ui.tree.parent(ui.node("body-text")), Some(body));
+}
+
+#[test]
+fn reload_readmits_only_final_destroy_panels_and_prepares_nested_tabs() {
+    let source = r#"@fret(1)
+extern readonly selected: String
+export component Main() {
+    tabs(key: "outer", value: selected, keep_lifecycle: "destroy") {
+        row(key: "a") as export part tab
+        row(key: "b") as export part tab
+        row(key: "panel-a", item_key: "a") as export part panel
+        row(key: "panel-b", item_key: "b") as export part panel {
+            tabs(key: "inner", default_value: "x", keep_lifecycle: "destroy") {
+                row(key: "x") as export part tab
+                row(key: "y") as export part tab
+                row(key: "panel-x", item_key: "x") as export part panel {
+                    text("Live", key: "nested-live")
+                }
+                row(key: "panel-y", item_key: "y") as export part panel
+            }
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let selected = store.path("selected");
+    assert!(store.set(selected, "a".into()));
+    let mut base = BaseRuntime::default();
+    let namespace = fret_data::MountId("mod.tabs_quota".into());
+    let mut policy = fret_data::SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_read("selected");
+    policy.limits.max_nodes = 12;
+    let mut mount = fret_data::BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            fret_data::patch::MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+                ..Default::default()
+            },
+            &policy,
+            fret_base::CONTROL_TAGS,
+        )
+        .unwrap();
+    base.attach(&mut tree, &mut store, &mount).unwrap();
+    base.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert!(tree.find_by_key(mount.root(), "inner").is_none());
+    let next = source.replace(
+        "row(key: \"panel-y\", item_key: \"y\") as export part panel",
+        r#"row(key: "panel-y", item_key: "y") as export part panel {
+            for id in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] key id {
+                text("Dormant", key: "must-not-mount")
+            }
+        }"#,
+    );
+    store.enable_ingress().submit(selected, "b".into());
+    base.reload(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&next).unwrap(),
+    )
+    .unwrap();
+    let inner = tree.find_by_key(mount.root(), "inner").unwrap();
+    let panel = tree.find_by_key(inner, "panel-y").unwrap();
+    assert!(tree.children(panel).is_empty());
+    assert!(tree.find_by_key(inner, "nested-live").is_some());
+    assert!(tree.find_by_key(inner, "must-not-mount").is_none());
+    assert_eq!(
+        base.state(base.control(inner).unwrap())
+            .unwrap()
+            .accepted_value(),
+        &UiValue::from("x")
+    );
 }
 
 #[test]
@@ -857,12 +973,13 @@ fn primary_w_yields_tab_close_to_bound_shortcuts_and_chord_prefixes() {
 fn reentry_uses_selected_header_with_or_without_a_strip_and_visits_static_panel() {
     let with_strip = ROVING.replace(
         r#"row(key: "a") as export part tab
-row(key: "b") as export part tab"#,
+            row(key: "b") as export part tab"#,
         r#"row as export part strip {
     row(key: "a") as export part tab
     row(key: "b") as export part tab
 }"#,
     );
+    assert!(with_strip != ROVING && with_strip.contains("as export part strip"));
     for source in [ROVING, &with_strip] {
         let mut ui = TestUi::new(source);
         assert_eq!(ui.tree.focus_mode(ui.node("panel")), FocusMode::All);

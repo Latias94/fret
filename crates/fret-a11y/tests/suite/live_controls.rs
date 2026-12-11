@@ -618,7 +618,8 @@ export component Main() {
             .bounding_box()
             .unwrap()
             .width();
-        ui.focus("first");
+        ui.focus("second");
+        assert_eq!(ui.tree.focused(), Some(ui.node("second")));
         let close_button = ui.node("close-first");
         assert_eq!(
             ui.tree.hit_test(ui.mount.root(), ui.center(close_button)),

@@ -27,7 +27,7 @@ component Inventory() wraps headless::SlotTransfer {
     event cancel(key: SourceKey)
     row(key: "inventory", preview_rejected: refused_preview, drop_rejected: refused_drop) {
         row {
-            row(key: "7", item_key: item, w: 80px, h: 32px) as export part slot
+            row(key: "source", item_key: item, w: 80px, h: 32px) as export part slot
             row(key: "text", item_key: "7", w: 80px, h: 32px) as export part slot
         }
     }
@@ -48,23 +48,39 @@ fn inventory(item: UiValue, starts_on_text: bool) -> Scene {
         UiValue::U64(_) => "u64",
         _ => panic!("expected a numeric inventory key"),
     };
-    let (source, destination) = if starts_on_text {
-        ("String", item_type)
-    } else {
-        (item_type, "String")
-    };
-    let fixture = INVENTORY
-        .replace("ItemKey", item_type)
-        .replace("SourceKey", source)
-        .replace("DestinationKey", destination);
     Scene::new(
-        &fixture,
+        &inventory_source(item_type, starts_on_text),
         &[
             ("item", item),
             ("refused_preview", UiValue::Bool(false)),
             ("refused_drop", UiValue::Bool(false)),
         ],
     )
+}
+
+fn inventory_source(item_type: &str, starts_on_text: bool) -> String {
+    let (source, destination) = if starts_on_text {
+        ("String", item_type)
+    } else {
+        (item_type, "String")
+    };
+    INVENTORY
+        .replace("ItemKey", item_type)
+        .replace("SourceKey", source)
+        .replace("DestinationKey", destination)
+}
+
+fn reload_inventory(scene: &mut Scene, source: &str) {
+    scene
+        .base
+        .reload(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mount,
+            fret_data::parse_blueprint(source).unwrap(),
+        )
+        .unwrap();
+    scene.layout();
 }
 
 fn control(scene: &Scene) -> ControlId {
@@ -149,7 +165,7 @@ fn transfer(from: UiValue, to: UiValue) -> UiValue {
 fn slot_transfer_gamepad_pick_preview_drop_and_cancel_preserve_typed_keys() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
     let text = scene.node("text");
     let id = control(&scene);
 
@@ -177,10 +193,16 @@ fn slot_transfer_gamepad_pick_preview_drop_and_cancel_preserve_typed_keys() {
     assert_eq!(scene.base.slot_transfer_picked_row_key(id), None);
     assert_eq!(scene.tree.state_attr(text, "data-drop-target"), None);
 
-    let mut scene = inventory(UiValue::I64(7), true);
-    let id = control(&scene);
-    let text = scene.node("text");
-    focus(&mut scene, seat, text);
+    let instance = scene.mount.root_instance();
+    let text_occupant = scene.tree.occupant_id(text).unwrap();
+    let source_occupant = scene.tree.occupant_id(source).unwrap();
+    // The wrapped event's wire type follows the key type at its source.
+    reload_inventory(&mut scene, &inventory_source("Int", true));
+    assert_eq!(scene.mount.root_instance(), instance);
+    assert_eq!(control(&scene), id);
+    assert!(source_occupant.is_live_in(&scene.tree));
+    assert!(text_occupant.is_live_in(&scene.tree));
+    assert_eq!(scene.tree.focused_for_seat(seat), Some(text));
     assert!(scene.send(confirm(seat)).consumed);
     assert_eq!(scene.base.slot_transfer_picked_key(id), Some("7"));
     assert_trigger(&mut scene, "picked", seat, "7".into());
@@ -193,7 +215,7 @@ fn slot_transfer_gamepad_pick_preview_drop_and_cancel_preserve_typed_keys() {
 fn slot_transfer_pointer_preview_preserves_unsigned_keys_and_deduplicates_hover() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::U64(7), true);
-    let source = scene.center("7");
+    let source = scene.center("source");
     let text = scene.center("text");
     assert!(
         scene
@@ -245,33 +267,51 @@ fn slot_transfer_pointer_preview_preserves_unsigned_keys_and_deduplicates_hover(
 fn slot_transfer_rekeying_the_source_cancels_the_original_pick_once() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
+    let text = scene.node("text");
     let id = control(&scene);
     let occupant = scene.tree.occupant_id(source).unwrap();
     focus(&mut scene, seat, source);
     assert!(scene.send(confirm(seat)).consumed);
     assert_trigger(&mut scene, "picked", seat, UiValue::I64(7));
 
-    // The node falls back from Int(7) to its authored String key with the same spelling.
-    update(&mut scene, "item", UiValue::Null);
+    let unsigned = scene.store.path("unsigned_item");
+    assert!(scene.store.set(unsigned, UiValue::U64(7)));
+    let unsigned_source = inventory_source("Int", false)
+        .replace(
+            "extern item: Int?",
+            "extern item: Int?\nextern readonly unsigned_item: u64",
+        )
+        .replace("item_key: item", "item_key: unsigned_item");
+    reload_inventory(&mut scene, &unsigned_source);
+    assert_eq!(scene.node("source"), source);
     assert_eq!(scene.tree.occupant_id(source), Some(occupant));
-    assert_eq!(scene.base.state(id).unwrap().part_key(source), Some("7"));
+    assert_eq!(control(&scene), id);
+    assert_eq!(
+        scene.mount.active_prop(&scene.store, source, "item-key"),
+        Some(UiValue::U64(7))
+    );
     assert_eq!(scene.base.slot_transfer_picked_row_key(id), None);
     assert_eq!(scene.tree.state_attr(source, "data-picked"), None);
     assert_trigger(&mut scene, "cancelled", seat, UiValue::I64(7));
 
-    update(&mut scene, "item", UiValue::I64(7));
+    reload_inventory(&mut scene, &inventory_source("Int", true));
+    assert_eq!(scene.tree.occupant_id(source), Some(occupant));
+    assert_eq!(
+        scene.mount.active_prop(&scene.store, source, "item-key"),
+        Some(UiValue::I64(7))
+    );
     assert!(publish(&mut scene).is_empty());
-    focus(&mut scene, seat, source);
+    focus(&mut scene, seat, text);
     assert!(scene.send(confirm(seat)).consumed);
-    assert_trigger(&mut scene, "picked", seat, UiValue::I64(7));
+    assert_trigger(&mut scene, "picked", seat, "7".into());
 }
 
 #[test]
 fn slot_transfer_semantic_drop_cancels_a_recycled_source_with_the_same_node_and_key() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
     let text = scene.node("text");
     focus(&mut scene, seat, source);
     assert!(scene.send(confirm(seat)).consumed);
@@ -279,7 +319,7 @@ fn slot_transfer_semantic_drop_cancels_a_recycled_source_with_the_same_node_and_
 
     let occupant = scene.tree.occupant_id(source).unwrap();
     assert!(scene.tree.retire_occupant(source).is_some());
-    assert_eq!(scene.node("7"), source);
+    assert_eq!(scene.node("source"), source);
     assert!(!occupant.is_live_in(&scene.tree));
     let request = SemanticActionRequest {
         semantics_id: scene.tree.semantics_id(text),
@@ -307,7 +347,7 @@ fn slot_transfer_semantic_drop_cancels_a_recycled_source_with_the_same_node_and_
 fn slot_transfer_cancels_through_its_mounted_owner_after_source_deletion() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
     let text = scene.node("text");
     focus(&mut scene, seat, source);
     assert!(scene.send(confirm(seat)).consumed);
@@ -327,7 +367,7 @@ fn slot_transfer_cancels_through_its_mounted_owner_after_source_deletion() {
 #[test]
 fn slot_transfer_preview_and_terminal_actions_are_isolated_by_seat() {
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
     let text = scene.node("text");
     focus(&mut scene, SeatId::PRIMARY, source);
     focus(&mut scene, SECONDARY, source);
@@ -357,7 +397,7 @@ fn slot_transfer_preview_and_terminal_actions_are_isolated_by_seat() {
 fn slot_transfer_projects_host_refusal_and_can_retry_after_it_clears() {
     let seat = SeatId::PRIMARY;
     let mut scene = inventory(UiValue::I64(7), false);
-    let source = scene.node("7");
+    let source = scene.node("source");
     let text = scene.node("text");
     let root = scene.node("inventory");
     let payload = transfer(UiValue::I64(7), "7".into());

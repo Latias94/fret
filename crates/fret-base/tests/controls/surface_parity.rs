@@ -740,6 +740,63 @@ export component Root() {
 }
 
 #[test]
+fn reload_subscribes_to_an_already_edited_local_controller() {
+    let source = r#"@fret(1)
+export component Root() {
+    toggle &flag(key: "flag", default_value: false) {
+        row(key: "trigger") as export part trigger
+    }
+}
+"#;
+    let (mut controls, mut tree, mut store, mut mount) =
+        crate::common::mount(source, "Root", DataStore::new());
+    let toggle = mount.named_node("flag").unwrap();
+    let control = controls.control(toggle).unwrap();
+    let trigger = tree.find_by_key(mount.root(), "trigger").unwrap();
+    let occupant = tree.occupant_id(toggle).unwrap();
+    assert!(
+        controls
+            .handle(
+                &mut tree,
+                &mut store,
+                mount.root(),
+                ControlInput {
+                    target: trigger,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                    event: ControlEvent::Activate,
+                }
+            )
+            .is_some()
+    );
+    controls.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert!(!mount.has_controller_output(toggle, "value"));
+    let next = source.replace(
+        "\n}\n",
+        "\n    if &flag.value { text(\"Active\", key: \"active\") }\n}\n",
+    );
+    controls
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&next).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(tree.occupant_id(toggle), Some(occupant));
+    assert_eq!(controls.control(toggle), Some(control));
+    assert!(tree.find_by_key(mount.root(), "active").is_some());
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+}
+
+#[test]
 fn independent_mount_registrations_keep_projected_writes_on_the_host() {
     let source = r#"@fret(1)
 struct Row {
@@ -1270,6 +1327,251 @@ export component Root() {{
         .unwrap();
     assert_eq!(kit.commits, 1);
     assert_eq!(kit.slot, Some(slot));
+
+    let bound = parse_blueprint(
+        r#"@fret(1)
+extern readonly slot_key: String
+export component Root() {
+    toggle(key: "owner") { row(key: "slot", item_key: slot_key) as export part trigger }
+}
+"#,
+    )
+    .unwrap();
+    let path = store.path("slot_key");
+    assert!(store.set(path, "2".into()));
+    let mut peer = controls
+        .mount(&mut tree, &mut store, bound, "Root", Default::default())
+        .unwrap();
+    let peer_slot = tree.find_by_key(peer.root(), "slot").unwrap();
+    let live_module = std::sync::Arc::clone(mount.module());
+    let live_revision = store.value_revision();
+    store.enable_ingress().submit(path, "bad".into());
+    let error = controls
+        .reload_with_mount_admission(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            blueprint("3"),
+            [&mut peer],
+            &mut kit,
+        )
+        .unwrap_err();
+    assert!(error.message.contains("unique numeric slot key"), "{error}");
+    assert_eq!(kit.commits, 1);
+    assert!(std::sync::Arc::ptr_eq(mount.module(), &live_module));
+    assert_eq!(store.value_revision(), live_revision);
+    assert_eq!(store.get(path), Some(&UiValue::from("2")));
+    assert_eq!(
+        peer.active_prop(&store, peer_slot, "item-key"),
+        Some("2".into())
+    );
+    assert!(store.has_pending_ingress());
+}
+
+#[test]
+fn late_resident_write_rechecks_an_earlier_mount_before_publication() {
+    use fret_data::{PathId, patch::MountPublication};
+
+    struct Resident {
+        earlier: NodeId,
+        path: PathId,
+        observations: Vec<UiValue>,
+    }
+
+    impl MountPublication for Resident {
+        fn has_resident_mounts(&self, _: &MountedBlueprint, _: bool) -> bool {
+            true
+        }
+
+        fn prepare_resident_mounts(
+            &mut self,
+            tree: &mut UiTree,
+            store: &mut DataStore,
+            mount: &MountedBlueprint,
+            candidate: &ResidentMountCandidate<'_>,
+        ) -> Result<smallvec::SmallVec<[NodeId; 4]>, fret_data::BlueprintError> {
+            if mount.root() != self.earlier {
+                let _ = store.set(self.path, "invalid".into());
+                return Ok(Default::default());
+            }
+            let control = candidate.controllers(tree, "toggle").next().unwrap();
+            let trigger = control
+                .owned_parts(tree, mount)
+                .find(|part| part.is_part("trigger"))
+                .unwrap();
+            let key = trigger.property(store, "item-key").unwrap();
+            self.observations.push(key.clone());
+            if key
+                .as_str()
+                .and_then(|key| key.parse::<u64>().ok())
+                .is_none()
+            {
+                return Err(fret_data::BlueprintError::new(
+                    trigger.span(),
+                    "resident requires a numeric slot key",
+                ));
+            }
+            Ok(Default::default())
+        }
+    }
+
+    let source = r#"@fret(1)
+extern readonly slot_key: String
+export component Root() {
+    toggle(key: "owner") { row(key: "slot", item_key: slot_key) as export part trigger }
+    host_slot(key: "child")
+}
+"#;
+    let mut store = DataStore::new();
+    let path = store.path("slot_key");
+    assert!(store.set(path, "1".into()));
+    let (mut base, mut tree, mut store, mut earlier) = crate::common::mount(source, "Root", store);
+    let mut later = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint("@fret(1)\nexport component Root() { row }").unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    tree.append_child(earlier.host_slot("child").unwrap(), later.root())
+        .unwrap();
+    let revision = store.value_revision();
+    let original = std::sync::Arc::clone(earlier.module());
+    let mut resident = Resident {
+        earlier: earlier.root(),
+        path,
+        observations: Vec::new(),
+    };
+    let error = store
+        .reload_mount_group_with(
+            &mut tree,
+            &mut earlier,
+            parse_blueprint(source).unwrap(),
+            [&mut later],
+            &mut resident,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("resident requires a numeric slot key"),
+        "{error}"
+    );
+    assert_eq!(
+        resident.observations,
+        [UiValue::from("1"), UiValue::from("invalid")]
+    );
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(store.get(path), Some(&UiValue::from("1")));
+    assert!(std::sync::Arc::ptr_eq(earlier.module(), &original));
+}
+
+#[test]
+fn closing_layer_freezes_a_child_mount_before_its_first_exit_sample() {
+    let parent_source = r#"@fret(1)
+extern open: Bool
+keyframes exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+skin Closing { @animation(frames: exit, track: "exit", duration: 100ms, curve: .linear, phase: .exit) }
+export component Root() {
+    popover(key: "popup", open: open) {
+        row(w: 60px, h: 30px) as export part trigger
+        row &content(w: 120px, h: 40px, skin: Closing) as export part content {
+            host_slot(key: "nested")
+        }
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let open = store.path("open");
+    let title = store.path("title");
+    assert!(store.set(open, true.into()));
+    assert!(store.set(title, "Open".into()));
+    let (mut base, mut tree, mut store, mut parent) =
+        crate::common::mount(parent_source, "Root", store);
+    let child_source =
+        "@fret(1)\nextern readonly title: String\nexport component Root() { text &title(title) }";
+    let mut child = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(child_source).unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let content = parent.named_node("content").unwrap();
+    let label = child.named_node("title").unwrap();
+    tree.append_child(parent.host_slot("nested").unwrap(), child.root())
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::default();
+    let mut draws = DrawList::default();
+    let root = parent.root();
+    let frame_input =
+        || SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 160.0]), 1.0, 0.0);
+    let flush = |base: &mut BaseRuntime,
+                 tree: &mut UiTree,
+                 store: &mut DataStore,
+                 parent: &mut MountedBlueprint,
+                 child: &mut MountedBlueprint,
+                 text: &mut TextLayoutCache,
+                 paint: &mut PaintCache,
+                 draws: &mut DrawList| {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree,
+                store,
+                text,
+                paint_cache: paint,
+                draw_list: draws,
+            },
+            base,
+        )
+        .step(frame_input(), [child, parent])
+        .unwrap();
+    };
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(tree.layer_open_generation(content).is_some());
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Open");
+    let ingress = store.enable_ingress();
+    ingress.submit(open, false.into());
+    ingress.submit(title, "Must wait".into());
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(tree.is_exiting_snapshot(content));
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Open");
+    ingress.submit(open, true.into());
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(!tree.is_exiting_snapshot(content));
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Must wait");
 }
 
 #[test]

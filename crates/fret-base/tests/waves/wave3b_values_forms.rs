@@ -432,17 +432,15 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     let path = store.path("host.password");
     assert!(store.set(path, "abc".into()));
     assert!(store.set_privacy(path, PathPrivacy::Secret));
-    // The host owns this path's privacy so it can revoke the grant independently of the editor.
-    let mut ui = Harness::new(FORM, store);
+    let source = FORM.replace("secret(\"\")", "secret(\"abc\")");
+    let mut ui = Harness::new(&source, store);
     let [field, editor, form] = ["field", "editor", "form"].map(|key| ui.node(key));
     assert!(
         ui.tree
             .semantic_flags(editor)
             .contains(SemanticsFlags::SECRET)
     );
-    ui.tree
-        .set_text_authoritative(editor, ui.store.get(path).unwrap().as_str().unwrap())
-        .unwrap();
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
     let id = ui.base.control(field).unwrap();
     let grant = |ui: &Harness, name| {
         ui.mount

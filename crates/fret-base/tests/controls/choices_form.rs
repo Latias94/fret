@@ -1125,14 +1125,17 @@ fn toggle_group_publishes_typed_keys_in_authored_order() {
     let source = RACK
         .replace(
             "export component SignalRack()",
-            r#"action mark()
+            r#"action mark((u64, String))
 extern selected_marks: List<String>
+component MarkGroup(selected: List<String>) wraps headless::ToggleGroup {
+    event change((u64, String))
+    toggle_group(key: "marks", multiple: true, allow_empty: false, value: selected) { slot }
+}
 export component SignalRack()"#,
         )
         .replace(
             r#"toggle_group &marks(key: "marks", multiple: true, allow_empty: false) {"#,
-            r#"toggle_group &marks(key: "marks", multiple: true, allow_empty: false, value: selected_marks) {
-            on change => emit mark()"#,
+            "MarkGroup(selected: selected_marks) { on change(value) => emit mark(value)",
         )
         .replace("item_key: \"pin\"", "item_key: 1u64")
         .replace("item_key: \"flag\"", "item_key: \"1\"");
@@ -1150,9 +1153,14 @@ export component SignalRack()"#,
     };
     assert_eq!(request.edit_phase(), Some(EditPhase::Commit));
     assert_eq!(ui.runtime.edit_key_for_action(&request.action), Some(key));
-    assert_eq!(
-        request.edit.as_ref().unwrap().mode,
-        EditMode::Absolute(vec![UiValue::U64(1), "1".into()].into()),
+    assert!(
+        matches!(
+            &request.action,
+            UiAction::Trigger { action, payload: Some(selection), .. }
+                if ui.store.action_interner().resolve(*action) == Some("mark")
+                    && selection.as_list() == Some(&[UiValue::U64(1), "1".into()])
+        ),
+        "{request:?}"
     );
     assert_eq!(ui.control("marks").accepted_value(), &initial);
 }

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ChangeSource, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     input::PointerCapture,
     layout::{AxisSizing, LayoutPass, Length, ViewportMetrics},
     text::TextLayoutCache,
@@ -846,30 +846,34 @@ export component Main() {
 fn accordion_pairs_and_toggles_numeric_and_string_keys_independently() {
     let source = r#"
 @fret(1)
-state opened: u64 = 7u64
-action change()
-export component Main() {
-    accordion(key: "fold", value: opened, multiple: false, reveal_duration: 0) {
-        on change => emit change()
+action change(ChangePayload)
+component Fold() wraps headless::Accordion {
+    event change(ChangePayload)
+    accordion(key: "fold", value: Opened, multiple: Multiple, reveal_duration: 0) {
         row(key: "numeric-trigger", item_key: 7u64) as export part trigger
         row(key: "string-trigger", item_key: "7") as export part trigger
         row(key: "numeric-content", item_key: 7u64) as export part content
         row(key: "string-content", item_key: "7") as export part content
     }
 }
+export component Main() {
+    Fold { on change(value) => emit change(value) }
+}
 "#;
     let numeric = UiValue::U64(7);
     let string = UiValue::from("7");
-    for (source, last_trigger, changes) in [
+    for (multiple, opened, types, last_trigger, changes) in [
         (
-            source.to_owned(),
+            "false",
+            ["7u64", "\"7\"", "7u64"],
+            ["String", "u64?", "u64?"],
             "numeric-trigger",
             [string.clone(), numeric.clone(), UiValue::Null],
         ),
         (
-            source
-                .replace("opened: u64 = 7u64", "opened: List<u64> = [7u64]")
-                .replace("multiple: false", "multiple: true"),
+            "true",
+            ["[7u64]", "(7u64, \"7\")", "[\"7\"]"],
+            ["(u64, String)", "List<String>", "List<String>"],
             "string-trigger",
             [
                 vec![numeric.clone(), string.clone()].into(),
@@ -878,7 +882,14 @@ export component Main() {
             ],
         ),
     ] {
-        let mut ui = Ui::new(&source);
+        let stage = |index: usize| {
+            source
+                .replace("Multiple", multiple)
+                .replace("Opened", opened[index])
+                .replace("ChangePayload", types[index])
+        };
+        let mut ui = Ui::new(&stage(0));
+        let id = ui.runtime.control(ui.node("fold")).unwrap();
         for (trigger, content, open) in [
             ("numeric-trigger", "numeric-content", true),
             ("string-trigger", "string-content", false),
@@ -903,6 +914,19 @@ export component Main() {
             .zip(changes)
             .enumerate()
         {
+            if index > 0 {
+                let accepted = ui.runtime.state(id).unwrap().accepted_value().clone();
+                ui.runtime
+                    .reload(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut ui.mount,
+                        parse_blueprint(&stage(index)).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(ui.runtime.control(ui.node("fold")), Some(id));
+                assert_eq!(ui.runtime.state(id).unwrap().accepted_value(), &accepted);
+            }
             let target = ui.node(trigger);
             let key = ui
                 .runtime
@@ -923,9 +947,10 @@ export component Main() {
                 panic!("expected one accordion request, got {:?}", batch.actions);
             };
             assert_eq!(request.edit_phase(), Some(EditPhase::Commit));
-            assert_eq!(
-                request.edit.as_ref().unwrap().mode,
-                EditMode::Absolute(expected.clone()),
+            assert!(
+                matches!(&request.action, UiAction::Trigger { source, action, payload: Some(payload), .. }
+                if *source == ui.node("fold") && ui.store.action_interner().resolve(*action) == Some("change") && *payload == expected),
+                "{request:?}"
             );
             assert!(ui.runtime.acknowledge_write(
                 &mut ui.tree,

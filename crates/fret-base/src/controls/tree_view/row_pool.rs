@@ -822,6 +822,19 @@ impl Rows {
 }
 
 impl RowHost {
+    pub(super) fn extent(
+        measured: Option<f32>,
+        sizing: Option<AxisSizing>,
+        row_height: f32,
+    ) -> f32 {
+        measured
+            .filter(|&height| height > 0.0)
+            .unwrap_or(match sizing {
+                Some(AxisSizing::Fixed(Length::Px(height))) if height > 0.0 => height,
+                _ => row_height,
+            })
+    }
+
     pub(super) fn measure(
         self,
         tree: &UiTree,
@@ -829,14 +842,11 @@ impl RowHost {
         row_height: f32,
     ) -> RowViewport {
         let measured = tree.scroll_viewport_rect(self.viewport);
-        let extent = measured
-            .map(|rect| rect.height)
-            .filter(|&height| height > 0.0)
-            .or_else(|| match tree.style(self.viewport)?.h {
-                Some(AxisSizing::Fixed(Length::Px(height))) if height > 0.0 => Some(height),
-                _ => None,
-            })
-            .unwrap_or(row_height);
+        let extent = Self::extent(
+            measured.map(|rect| rect.height),
+            tree.style(self.viewport).and_then(|style| style.h),
+            row_height,
+        );
         let origin = canvas
             .filter(|&canvas| {
                 tree.local_bounds(canvas)

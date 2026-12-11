@@ -8,7 +8,7 @@ use std::{
 
 use fret_base::{
     BandInsert, BaseRuntime, CONTROL_TAGS, ControlId, ScrollAnchor, SegmentTree, SizeModel,
-    TreeRow, TreeView, TreeViewError, UiSurfaceRuntime, VirtualAxis,
+    TreeRow, TreeView, TreeViewError, TreeViewSkin, UiSurfaceRuntime, VirtualAxis,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage,
@@ -744,6 +744,22 @@ fn replacement_skin_requires_an_item_even_without_rows() {
     let error = scene.reload_source(&source).unwrap_err();
     assert!(error.message.contains("item"), "{error}");
     assert_eq!(scene.tree.len(), baseline);
+
+    let module = parse_blueprint(&ROW_TEMPLATE.replace(" as export part item", ""))
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert!(matches!(
+        scene.runtime.set_tree_view_skin(
+            &mut scene.tree,
+            &mut scene.store,
+            &scene.mount,
+            scene.id,
+            TreeViewSkin::new(module, "HerbariumSlip", 4),
+        ),
+        Err(TreeViewError::RowPart { name: "item", .. })
+    ));
+    assert_eq!(scene.tree.len(), baseline);
 }
 
 #[test]
@@ -1098,9 +1114,31 @@ fn declarative_skin_reloads_with_the_module_and_rejects_a_missing_template() {
     );
     assert_eq!(row_style(&scene), 0.4);
     assert_eq!(scene.view().slot_token(&key), Some(retained));
+
+    let module = parse_blueprint(ROW_TEMPLATE).unwrap().compile(&[]).unwrap();
+    scene
+        .runtime
+        .set_tree_view_skin(
+            &mut scene.tree,
+            &mut scene.store,
+            &scene.mount,
+            scene.id,
+            TreeViewSkin::new(module, "HerbariumSlip", 8).with_overscan(0),
+        )
+        .unwrap();
+    let explicit = scene.view().slot_token(&key).unwrap();
+    reload(
+        &mut scene,
+        source(0.75, "drawers").replace(
+            ", row_template: \"HerbariumSlip\"",
+            ", row_template: \"Missing\"",
+        ),
+    );
+    assert_eq!(row_style(&scene), 1.0);
+    assert_eq!(scene.view().slot_token(&key), Some(explicit));
     reload(&mut scene, source(0.25, "replacement"));
-    assert_eq!(row_style(&scene), 0.25);
-    assert!(!scene.view().accepts_slot_token(retained));
+    assert_eq!(row_style(&scene), 1.0);
+    assert!(!scene.view().accepts_slot_token(explicit));
 }
 
 #[test]

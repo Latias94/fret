@@ -81,6 +81,84 @@ impl PublishedValue {
 
 impl MountedBundle {
     #[cfg(feature = "source")]
+    #[doc(hidden)]
+    pub fn visit_pending_control_bindings(
+        &self,
+        store: &DataStore,
+        include: impl FnMut(NodeId, &str) -> bool,
+        visit: impl FnMut(NodeId),
+    ) {
+        if let Some(dirty) = &self.invalidation {
+            dirty.pending_controls(store, include, visit);
+        }
+    }
+
+    #[cfg(feature = "source")]
+    pub(super) fn control_binding_readers(
+        &self,
+    ) -> rustc_hash::FxHashMap<PathId, Vec<(NodeId, SmolStr)>> {
+        let mut readers = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+        for node in &self.nodes {
+            if !(node.host_container && node.host_slot.is_none() || node.part_name.is_some()) {
+                continue;
+            }
+            let mut register = |key: SmolStr, reads: PropertyReads| {
+                for path in self.property_reads(&reads).1 {
+                    readers
+                        .entry(path)
+                        .or_default()
+                        .push((node.node, key.clone()));
+                }
+            };
+            for prop in &node.props {
+                if prop.directive.is_some() {
+                    continue;
+                }
+                let Some(name) = self.bundle.string(prop.binding.name) else {
+                    continue;
+                };
+                let mut reads: PropertyReads = node
+                    .gates
+                    .iter()
+                    .chain(&prop.guards)
+                    .map(|guard| (Some(guard.instance), guard.dag))
+                    .collect();
+                reads.push((Some(prop.instance), prop.binding.dag));
+                register(style::property_key(&node.tag, name), reads);
+            }
+            for property in self
+                .control_properties
+                .get(&node.node)
+                .into_iter()
+                .flatten()
+            {
+                register(property.key.clone(), property.published.reads.clone());
+            }
+        }
+        for properties in readers.values_mut() {
+            properties.sort_unstable();
+            properties.dedup();
+        }
+        readers
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn property_is_bound(&self, id: NodeId, name: &str) -> bool {
+        self.node_index(id).is_some_and(|index| {
+            let node = &self.nodes[index];
+            node.props
+                .iter()
+                .rev()
+                .find(|prop| {
+                    self.bundle.string(prop.binding.name).is_some_and(|key| {
+                        style::property_matches(&node.tag, key, name)
+                            || style::property_matches(&node.tag, name, key)
+                    })
+                })
+                .is_some_and(|prop| super::rom::literal(&self.bundle, prop.binding.dag).is_none())
+        })
+    }
+    #[cfg(feature = "source")]
     pub(crate) fn virtual_row(
         &self,
         tree: &UiTree,
@@ -163,9 +241,36 @@ impl MountedBundle {
         if self.store != store.id() {
             return None;
         }
+        let published = self.active_sample(id, name)?;
+        let (known, paths) = self.property_reads(&published.reads);
+        published.public(store, known, &paths)
+    }
+
+    pub(super) fn candidate_property(
+        &self,
+        previous: Option<&Self>,
+        store: &DataStore,
+        id: NodeId,
+        name: &str,
+    ) -> Option<&UiValue> {
+        let published = self.active_sample(id, name)?;
+        let origins = self.walk_property_reads(&mut published.reads.clone());
+        let public = origins.known
+            && origins.targets.into_iter().all(|target| {
+                let path = match target {
+                    WriteTarget::Extern(path) => Some(path),
+                    _ => previous.and_then(|previous| {
+                        super::reload::prior_diagnostic_path(self, previous, target)
+                    }),
+                };
+                path.is_none_or(|path| !store.is_diagnostic_redacted(path))
+            });
+        published.public(store, public, &[])
+    }
+
+    fn active_sample(&self, id: NodeId, name: &str) -> Option<&PublishedValue> {
         let tag = self.tag(id)?;
-        let published = self
-            .properties
+        self.properties
             .get(&id)
             .and_then(|samples| {
                 samples
@@ -181,9 +286,7 @@ impl MountedBundle {
                         property.active && style::property_matches(tag, name, &property.key)
                     })
                     .map(|property| &property.published)
-            })?;
-        let (known, paths) = self.property_reads(&published.reads);
-        published.public(store, known, &paths)
+            })
     }
 
     /// Reports whether the mount has an active declaration even when its value is unavailable.
@@ -336,7 +439,7 @@ impl MountedBundle {
                             origins.native_outputs.push((index, slot));
                             origins
                                 .targets
-                                .extend(output.path().map(WriteTarget::Extern));
+                                .extend(output.paths().map(WriteTarget::Extern));
                             pending.extend(
                                 output
                                     .reads(self)

@@ -33,6 +33,12 @@ impl Default for ControlChanges {
     }
 }
 
+impl ControlChanges {
+    pub(super) fn node_index(&self, node: NodeId) -> Option<usize> {
+        Some((*self.nodes.get(&node)? & !LIVE) as usize)
+    }
+}
+
 impl MountedBundle {
     /// Identifies this attachment across structural updates and compatible reloads.
     pub fn root_instance(&self) -> InstanceId {
@@ -58,7 +64,7 @@ impl MountedBundle {
     }
 
     pub(super) fn node_index(&self, node: NodeId) -> Option<usize> {
-        Some((*self.control_changes.nodes.get(&node)? & !LIVE) as usize)
+        self.control_changes.node_index(node)
     }
 
     pub(super) fn live_node_index(&self, node: NodeId) -> Option<usize> {
@@ -144,7 +150,7 @@ impl MountedBundle {
         });
         self.reindex_nodes();
         self.changed_properties
-            .append(&mut previous.changed_properties);
+            .extend(previous.changed_properties.drain());
         self.changed_parts.append(&mut previous.changed_parts);
         self.reset_sessions.append(&mut previous.reset_sessions);
     }
@@ -160,10 +166,8 @@ impl MountedBundle {
                 .is_some_and(|index| index & LIVE != 0)
                 && !spawned.contains(node)
         };
-        let props_changed = std::mem::take(&mut self.changed_properties)
-            .into_iter()
-            .filter(surviving)
-            .collect();
+        let mut props_changed: Vec<_> = self.changed_properties.drain().filter(surviving).collect();
+        props_changed.sort_unstable();
         let parts_changed = std::mem::take(&mut self.changed_parts)
             .into_iter()
             .filter(surviving)

@@ -115,7 +115,7 @@ impl BaseRuntime {
             let skin = view.skin_override.clone().or_else(|| {
                 TreeViewSkin::from_properties(
                     candidate.program(),
-                    |name| candidate.property(store, control.root, name),
+                    |name| candidate.property(tree, store, control.root, name),
                     |name| candidate.resolve_entry_template(control.root, name),
                 )
             });
@@ -127,7 +127,7 @@ impl BaseRuntime {
                 && rows.pool.has_theme_overrides(store, &themes);
             let row_height = row_height(
                 candidate
-                    .property(store, control.root, "row-height")
+                    .property(tree, store, control.root, "row-height")
                     .as_ref(),
             );
             if same_source
@@ -245,7 +245,7 @@ impl BaseRuntime {
                         |name| node.resolve_entry_template(name),
                     );
                     let Some(skin) = skin else {
-                        if !candidate.reloading() || node.read_binding("row-template").is_some() {
+                        if !candidate.reloading() || node.property_is_bound("row-template") {
                             continue;
                         }
                         return Err(BlueprintError::new(
@@ -304,17 +304,12 @@ impl BaseRuntime {
                         .unwrap_or_else(|| f64::from(tree.scroll_offset(viewport)[1]));
                     let measured = tree
                         .style(viewport)
-                        .filter(|style| style.height == height)
+                        .filter(|style| style.h == height)
                         .and_then(|_| tree.scroll_viewport_rect(viewport))
                         .map(|rect| rect.height);
                     (offset, measured)
                 });
-                let extent = measured
-                    .filter(|&height| height > 0.0)
-                    .unwrap_or(match height {
-                        Length::Px(height) if height > 0.0 => height,
-                        _ => row_height,
-                    });
+                let extent = RowHost::extent(measured, height, row_height);
                 let plan = match plan_tree_window(&axis, offset, f64::from(extent), &skin, &[]) {
                     Ok(plan) => plan,
                     Err(VirtualRowPoolError::Capacity(_)) if !candidate.reloading() => {

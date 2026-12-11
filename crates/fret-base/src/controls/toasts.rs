@@ -8,7 +8,7 @@ use fret_core::{
     UiAction, UiTree,
     behaviors::{FocusScope, Interaction, MotionProperty, MountTimer},
     input::ControlKeys,
-    layout::Position,
+    layout::{ContainerTopology, GridPlacement, Line, Position},
     semantics::{
         ControlSemantics, LiveRegion, SemanticsFlags as Flags, SemanticsNode, SemanticsNumeric,
         SemanticsProperties, SemanticsRole as Role,
@@ -332,10 +332,46 @@ struct SwipeTranslation {
 }
 
 #[derive(Debug)]
+struct SlotRow {
+    owner: OccupantId,
+    authored: i16,
+    applied: i16,
+}
+
+impl SlotRow {
+    fn read(tree: &UiTree, node: NodeId) -> Option<i16> {
+        let Line {
+            start: GridPlacement::Line(row),
+            end: GridPlacement::Auto,
+        } = tree.style(node)?.grid_row?
+        else {
+            return None;
+        };
+        Some(row)
+    }
+
+    fn apply(&mut self, tree: &mut UiTree, row: i16) {
+        if self.applied != row
+            && let Ok(mut node) = tree.node_mut(self.owner.node)
+        {
+            let _ = node.apply_property("grid-row", &UiValue::I64(i64::from(row)));
+            self.applied = row;
+        }
+    }
+
+    fn restore(&mut self, tree: &mut UiTree) {
+        if self.owner.is_live_in(tree) && Self::read(tree, self.owner.node) == Some(self.applied) {
+            self.apply(tree, self.authored);
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Deck {
     queue: VecDeque<Entry>,
     slots: SmallVec<[Slot; 3]>,
     retained: SmallVec<[RetainedSlot; 3]>,
+    grid_rows: SmallVec<[SlotRow; 3]>,
     pointer_dismissed: Option<(ToastId, PointerContact)>,
     hover: HoverTracker<Option<OccupantId>>,
     capacity: usize,
@@ -364,6 +400,7 @@ impl Default for Deck {
             queue: VecDeque::new(),
             slots: SmallVec::new(),
             retained: SmallVec::new(),
+            grid_rows: SmallVec::new(),
             pointer_dismissed: None,
             hover: HoverTracker::default(),
             capacity: 32,
@@ -389,6 +426,81 @@ impl Default for Deck {
 }
 
 impl Deck {
+    fn sync_grid_rows(&mut self, tree: &mut UiTree, nodes: &[NodeId]) {
+        let parent = nodes.first().and_then(|&node| tree.parent(node));
+        let grid = parent
+            .and_then(|id| tree.style(id))
+            .and_then(|style| style.topology)
+            == Some(ContainerTopology::Grid);
+        let rows: SmallVec<[_; 3]> = nodes
+            .iter()
+            .filter_map(|&node| {
+                let owner = tree.occupant_id(node)?;
+                let actual = SlotRow::read(tree, node)?;
+                let authored = self
+                    .grid_rows
+                    .iter()
+                    .find(|row| row.owner.node == node && row.applied == actual)
+                    .map_or(actual, |row| row.authored);
+                (tree.parent(node) == parent).then_some(SlotRow {
+                    owner,
+                    authored,
+                    applied: actual,
+                })
+            })
+            .collect();
+        let distinct_rows = rows.iter().enumerate().all(|(index, row)| {
+            !rows[..index]
+                .iter()
+                .any(|prior| prior.authored == row.authored)
+        });
+        for row in &mut self.grid_rows {
+            if !grid
+                || !distinct_rows
+                || rows.len() != nodes.len()
+                || !rows.iter().any(|current| current.owner == row.owner)
+            {
+                row.restore(tree);
+            }
+        }
+        if !grid || !distinct_rows || rows.len() != nodes.len() {
+            self.grid_rows.clear();
+            return;
+        }
+        self.grid_rows = rows;
+        let held: SmallVec<[_; 3]> = self
+            .retained
+            .iter()
+            .filter_map(|slot| {
+                self.grid_rows
+                    .iter()
+                    .find(|row| row.owner == slot.owner)
+                    .map(|row| row.applied)
+            })
+            .collect();
+        let mut free = SmallVec::<[_; 3]>::new();
+        free.extend(
+            self.grid_rows
+                .iter()
+                .map(|row| row.authored)
+                .filter(|row| !held.contains(row)),
+        );
+        let mut free = free.into_iter();
+        for node in self.slots.iter().map(|slot| slot.node).chain(
+            nodes
+                .iter()
+                .copied()
+                .filter(|node| !self.slots.iter().any(|slot| slot.node == *node)),
+        ) {
+            if let Some(row) = self.grid_rows.iter_mut().find(|row| row.owner.node == node)
+                && !self.retained.iter().any(|slot| slot.owner == row.owner)
+                && let Some(next) = free.next()
+            {
+                row.apply(tree, next);
+            }
+        }
+    }
+
     fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         let count = |name, default| {
             scalar(&prop(name))
@@ -1501,6 +1613,12 @@ impl BaseRuntime {
             })
             .collect();
         deck.sync_slots(tree, root, &nodes, reset_reflow);
+        deck.sync_grid_rows(tree, &nodes);
+        if deck.grid_rows.is_empty() {
+            self.toast_grids.remove(&id);
+        } else {
+            self.toast_grids.insert(id);
+        }
         deck.sync_swipe_translation(tree);
         deck.sync_tab_order(tree, root, &nodes);
         let displaced: SmallVec<[_; 2]> = displaced
@@ -1674,13 +1792,37 @@ impl BaseRuntime {
         }
     }
 
+    pub(super) fn sync_toast_grid_layout(&mut self, tree: &mut UiTree) {
+        // A style projection can restore an authored grid line after the deck has reflowed.
+        let changed: SmallVec<[_; 4]> = self
+            .toast_grids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.toast_deck(id).is_some_and(|deck| {
+                    deck.grid_rows.iter().any(|row| {
+                        !row.owner.is_live_in(tree)
+                            || SlotRow::read(tree, row.owner.node) != Some(row.applied)
+                    })
+                })
+            })
+            .collect();
+        for id in changed {
+            self.project(tree, id);
+        }
+    }
+
     pub(super) fn retire_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
         self.paused_toasts.remove(&id);
+        self.toast_grids.remove(&id);
         let root = self.controls[id].root;
         tree.set_outside_dismiss_exempt(root, false);
         if let Some(deck) = self.toast_deck_mut(id) {
             cancel_swipe(tree, &mut deck.swipe);
             deck.clear_swipe_translation(tree);
+            for mut row in deck.grid_rows.drain(..) {
+                row.restore(tree);
+            }
             if !deck.tab_order.is_empty() {
                 tree.set_focus_scope(root, None);
             }

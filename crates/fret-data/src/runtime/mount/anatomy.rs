@@ -1,8 +1,10 @@
 //! Checks registered part contracts against authored and mounted topology.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "source")]
+use std::collections::BTreeSet;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{
@@ -41,7 +43,6 @@ struct Anatomy<'a> {
 }
 
 enum Attachment<'a> {
-    #[cfg(feature = "source")]
     Deferred,
     Admitted(Option<&'a str>),
 }
@@ -66,16 +67,8 @@ impl Site<'_> {
             )
     }
 
-    fn may_gain_projected_part(&self, _part: &PartSpec) -> bool {
-        #[cfg(feature = "source")]
-        {
-            _part.role == PartRole::Decorator
-                && matches!(self.attachment, Some(Attachment::Deferred))
-        }
-        #[cfg(not(feature = "source"))]
-        {
-            false
-        }
+    fn may_gain_projected_part(&self, part: &PartSpec) -> bool {
+        part.role == PartRole::Decorator && matches!(self.attachment, Some(Attachment::Deferred))
     }
 }
 
@@ -182,6 +175,20 @@ impl<'a> Anatomy<'a> {
                         }
                         continue;
                     }
+                    if let Some(controller) =
+                        site.control.filter(|spec| !spec.projections().is_empty())
+                        && spec.projections().iter().any(|projection| {
+                            projection.part.is_some_and(|name| name.0 == part.name)
+                                && projection.role != fret_core::semantics::SemanticsRole::Auto
+                        })
+                    {
+                        return Err(error(
+                            ControlAttachErrorKind::ProjectionConflict {
+                                controller: controller.tag,
+                            },
+                            site.span,
+                        ));
+                    }
                     let parent = site.parent.expect("a part belongs to an ancestor boundary");
                     let placed = match part.placement {
                         PartPlacement::Descendant => true,
@@ -208,6 +215,69 @@ impl<'a> Anatomy<'a> {
         }
         Ok(())
     }
+
+    fn validate_keys(
+        &self,
+        key: impl Fn(usize) -> Option<crate::ValueKey>,
+        mounted: bool,
+    ) -> Result<(), ControlAttachError> {
+        for (root, owner) in self.nodes.iter().enumerate() {
+            let Some(spec) = owner.control else { continue };
+            let mut keys = BTreeMap::new();
+            for part in spec.parts().iter().filter(|part| {
+                part.paired_key.is_some()
+                    || spec
+                        .parts()
+                        .iter()
+                        .any(|other| other.paired_key == Some(part.name))
+            }) {
+                let mut values = FxHashSet::default();
+                let mut known = true;
+                for &site in self.parts.get(&(root, part.name)).into_iter().flatten() {
+                    if let Some(key) = key(site) {
+                        if !values.insert(key) {
+                            return Err(ControlAttachError {
+                                tag: spec.tag,
+                                part: part.name,
+                                span: self.nodes[site].span,
+                                kind: ControlAttachErrorKind::DuplicateKey,
+                            });
+                        }
+                    } else if mounted {
+                        return Err(ControlAttachError {
+                            tag: spec.tag,
+                            part: part.name,
+                            span: self.nodes[site].span,
+                            kind: ControlAttachErrorKind::UnmatchedKey {
+                                part: part.paired_key.unwrap_or(part.name),
+                            },
+                        });
+                    } else {
+                        known = false;
+                    }
+                }
+                keys.insert(part.name, (values, known));
+            }
+            for part in spec.parts() {
+                let Some(other) = part.paired_key else {
+                    continue;
+                };
+                let (values, _) = &keys[part.name];
+                let Some((other_keys, other_known)) = keys.get(other) else {
+                    continue;
+                };
+                if !owner.deferred && *other_known && !values.is_subset(other_keys) {
+                    return Err(ControlAttachError {
+                        tag: spec.tag,
+                        part: other,
+                        span: owner.span,
+                        kind: ControlAttachErrorKind::UnmatchedKey { part: part.name },
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MountedBundle {
@@ -215,6 +285,7 @@ impl MountedBundle {
         &self,
         tree: &super::UiTree,
         store: &super::DataStore,
+        previous: Option<&Self>,
     ) -> Result<(), BundleError> {
         if self.tags.iter().all(|spec| spec.parts().is_empty()) {
             return Ok(());
@@ -225,21 +296,38 @@ impl MountedBundle {
             .map(|edge| (edge.decorator, edge.route.as_deref()))
             .collect();
         let mut anatomy = Anatomy::default();
-        for node in &self.nodes {
+        for (index, node) in self.nodes.iter().enumerate() {
+            let attachment = attached
+                .get(&node.node)
+                .copied()
+                .map(Attachment::Admitted)
+                .or_else(|| {
+                    self.decorator_sites
+                        .binary_search(&index)
+                        .is_ok()
+                        .then_some(Attachment::Deferred)
+                });
             anatomy.node(
                 node.parent,
                 node.part_name.as_deref(),
                 node.self_part.as_deref(),
                 crate::schema::registered_tag(&self.tags, &node.tag).copied(),
-                attached.get(&node.node).copied().map(Attachment::Admitted),
+                attachment,
                 SourceSpan::default(),
             );
         }
         anatomy.validate().map_err(BundleError::ControlPart)?;
         let key = |index: usize| {
             let node = self.nodes[index].node;
-            self.active_property(store, node, "item-key")
-                .or_else(|| self.active_property(store, node, "key"))
+            let property = |name| {
+                if self.event_scope.is_some() {
+                    self.active_property(store, node, name)
+                } else {
+                    self.candidate_property(previous, store, node, name)
+                }
+            };
+            property("item-key")
+                .or_else(|| property("key"))
                 .filter(|value| **value != crate::UiValue::Null)
                 .and_then(|value| crate::ValueKey::try_from(value).ok())
                 .or_else(|| {
@@ -248,36 +336,17 @@ impl MountedBundle {
                         .map(|key| crate::ValueKey::Str(key.into()))
                 })
         };
-        for (root, owner) in anatomy.nodes.iter().enumerate() {
-            let Some(spec) = owner.control else { continue };
-            for part in spec.parts() {
-                let Some(other) = part.paired_key else {
-                    continue;
-                };
-                let other_keys: SmallVec<[_; 4]> = anatomy
-                    .parts
-                    .get(&(root, other))
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|&index| key(index))
-                    .collect();
-                if anatomy
-                    .parts
-                    .get(&(root, part.name))
-                    .into_iter()
-                    .flatten()
-                    .any(|&index| key(index).is_none_or(|key| !other_keys.contains(&key)))
-                {
-                    return Err(BundleError::ControlPart(ControlAttachError {
-                        tag: spec.tag,
-                        part: other,
-                        span: owner.span,
-                        kind: ControlAttachErrorKind::UnmatchedKey { part: part.name },
-                    }));
-                }
+        for node in &self.nodes {
+            if node.structural_branch
+                && let Some(parent) = node.parent
+                && let Some(root) = anatomy.nodes[parent].boundary
+            {
+                anatomy.nodes[root].deferred = true;
             }
         }
-        Ok(())
+        anatomy
+            .validate_keys(key, true)
+            .map_err(BundleError::ControlPart)
     }
 }
 
@@ -300,10 +369,39 @@ impl FretBundle {
             .filter(|owner| owner.records[0].tag == rom::COMPONENT)
         {
             let mut anatomy = Anatomy::default();
+            let mut key_sites = Vec::new();
+            let mut claims = BTreeSet::new();
             let controller = wrapped_controller(self, owner, tags);
-            let mut pending = vec![(0, None, controller)];
-            while let Some((index, parent, wraps)) = pending.pop() {
+            let mut pending = vec![(0, None, controller, false)];
+            while let Some((index, parent, wraps, conditional)) = pending.pop() {
                 let record = &owner.records[index];
+                if record.tag == rom::NODE && !conditional {
+                    use crate::runtime::bundle::ConstantValue;
+                    for (directive, _) in owner.children(index).filter(|(_, item)| {
+                        item.tag == rom::DIRECTIVE_ATTACHMENT
+                            && self.string(item.symbol) == Some("attach_to")
+                    }) {
+                        let literal = |name| {
+                            let binding = owner
+                                .directive_bindings(directive)
+                                .find(|binding| self.string(binding.name) == Some(name))?;
+                            match rom::literal(self, binding.dag)?.value {
+                                ConstantValue::Bits(value) => Some(value),
+                                _ => None,
+                            }
+                        };
+                        if let Some(target) =
+                            literal("@attach_to:").or_else(|| literal("@attach_to:target"))
+                            && let Some(route) = literal("@attach_to:route")
+                            && !claims.insert((target, route))
+                        {
+                            return Err(super::mount_error(
+                                "E205",
+                                "conflicting exclusive attachment route",
+                            ));
+                        }
+                    }
+                }
                 let (parent, wraps) = match record.tag {
                     rom::NODE if record.flags & rom::NODE_COMPONENT != 0 => {
                         anatomy.defer(parent);
@@ -337,6 +435,7 @@ impl FretBundle {
                             may_attach.then_some(Attachment::Deferred),
                             span((owner.id, index as u32)).unwrap_or_default(),
                         );
+                        key_sites.push(index);
                         (Some(node), None)
                     }
                     rom::IF | rom::MATCH | rom::FOR | rom::SLOT => {
@@ -353,14 +452,41 @@ impl FretBundle {
                     _ => continue,
                 };
                 let start = pending.len();
+                let conditional = conditional
+                    || matches!(
+                        record.tag,
+                        rom::IF | rom::MATCH | rom::FOR | rom::SLOT | rom::WHEN
+                    );
                 pending.extend(
                     owner
                         .children(index)
-                        .map(|(child, _)| (child, parent, wraps)),
+                        .map(|(child, _)| (child, parent, wraps, conditional)),
                 );
                 pending[start..].reverse();
             }
             anatomy.validate().map_err(BundleError::ControlPart)?;
+            anatomy
+                .validate_keys(
+                    |site| {
+                        let bindings = || {
+                            owner
+                                .children(key_sites[site])
+                                .filter(|(_, item)| item.tag == rom::ACTUALS)
+                                .flat_map(|(actuals, _)| owner.children(actuals))
+                                .filter(|(_, item)| item.tag == rom::ACTUAL)
+                                .flat_map(|(_, item)| owner.refs(item))
+                        };
+                        let binding = bindings()
+                            .find(|binding| self.string(binding.name) == Some("item_key"))
+                            .or_else(|| {
+                                bindings().find(|binding| self.string(binding.name) == Some("key"))
+                            })?;
+                        rom::literal_text(self, binding.dag)
+                            .map(|value| crate::ValueKey::Str(value.into()))
+                    },
+                    false,
+                )
+                .map_err(BundleError::ControlPart)?;
         }
         Ok(())
     }

@@ -848,7 +848,7 @@ export component Editor() {
 fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline() {
     let mut ui = Harness::with_source(&FORM.replace(FIELD_VALUE, "").replace(
         "key: \"editor\",",
-        "key: \"editor\", value: secret(\"\"), w: 200px,",
+        "key: \"editor\", value: secret(\"abc\"), w: 200px,",
     ));
     let editor = ui.mount.named_node("editor").unwrap();
     let secret_path = ui.store.path("secret.title");
@@ -862,9 +862,7 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
             .semantic_flags(editor)
             .contains(SemanticsFlags::SECRET)
     );
-    ui.tree
-        .set_text_authoritative(editor, ui.store.get(secret_path).unwrap().as_str().unwrap())
-        .unwrap();
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
     ui.layout();
     let root = ui.node("title");
     let field = ui.field();

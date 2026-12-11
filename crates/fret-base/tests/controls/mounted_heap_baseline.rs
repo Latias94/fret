@@ -9,6 +9,61 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint, patch::MountDelta};
 
 #[test]
+fn warmed_flush_with_many_dirty_controller_bindings_allocates_nothing() {
+    use std::fmt::Write;
+
+    const COUNT: usize = 24;
+    let mut source =
+        String::from("@fret(1)\nextern readonly enabled: Bool\nexport component Main() { col {\n");
+    for index in 0..COUNT {
+        writeln!(
+            source,
+            "toggle &toggle_{index}(value: enabled) {{ row as export part trigger }}"
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "row &output_{index}(opacity: &toggle_{index}.value ? 1.0 : 0.5)"
+        )
+        .unwrap();
+    }
+    source.push_str("} }\n");
+    let mut store = DataStore::new();
+    let input = store.path("enabled");
+    assert!(store.set(input, false.into()));
+    let (mut base, mut tree, mut store, mut mount) = crate::common::mount(&source, "Main", store);
+    let nodes: [_; COUNT] = std::array::from_fn(|index| {
+        (
+            base.control(mount.named_node(&format!("toggle_{index}")).unwrap())
+                .unwrap(),
+            mount.named_node(&format!("output_{index}")).unwrap(),
+        )
+    });
+    let mut flush = |value| {
+        assert!(store.set(input, UiValue::Bool(value)));
+        let allocations = measure(|| base.flush(&mut tree, &mut store, &mut mount).unwrap());
+        for &(id, output) in &nodes {
+            assert_eq!(
+                base.state(id).unwrap().accepted_value(),
+                &UiValue::Bool(value)
+            );
+            assert_eq!(
+                tree.style(output).unwrap().opacity,
+                if value { 1.0 } else { 0.5 }
+            );
+        }
+        tree.clear_dirty();
+        allocations
+    };
+    flush(true);
+    flush(false);
+    for value in [true, false] {
+        let allocations = flush(value);
+        assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
+    }
+}
+
+#[test]
 fn retained_heap_and_warmed_flush_for_mounted_rows_with_controllers() {
     const ROWS: usize = 24;
     let module = parse_blueprint(

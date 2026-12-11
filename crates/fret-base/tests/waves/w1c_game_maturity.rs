@@ -1314,7 +1314,14 @@ fn carousel_rescues_focus_when_nav_button_disables_at_boundary_and_ignores_disab
     let source = r#"@fret(1)
 extern ro_page: Int = "ro.page"
 export component Main() {
-    col {
+    row {
+        carousel(key: "car_readonly", page: ro_page, focus_mode: .all, w: 100px) {
+            row(key: "c1", w: 100px, h: 40px) as export part slide
+            row(key: "c2", w: 100px, h: 40px) as export part slide
+            button(key: "dot_c1", w: 16px, h: 16px) as export part dot
+            button(key: "dot_c2", w: 16px, h: 16px) as export part dot
+        }
+        col {
         carousel(key: "car_with_dots") {
             row(key: "a1", w: 100px, h: 40px) as export part slide
             row(key: "a2", w: 100px, h: 40px) as export part slide
@@ -1329,11 +1336,6 @@ export component Main() {
             button(key: "prev_b", w: 40px, h: 24px) as export part previous
             button(key: "next_b", w: 40px, h: 24px) as export part next
         }
-        carousel(key: "car_readonly", page: ro_page, focus_mode: .all) {
-            row(key: "c1", w: 100px, h: 40px) as export part slide
-            row(key: "c2", w: 100px, h: 40px) as export part slide
-            button(key: "dot_c1", w: 16px, h: 16px) as export part dot
-            button(key: "dot_c2", w: 16px, h: 16px) as export part dot
         }
     }
 }
@@ -1392,9 +1394,9 @@ export component Main() {
     // 3. Read-only (one-way `page: ro_page`) carousel must not advertise roving keys or trap arrows.
     let ro_id = control_id(&tree, &runtime, root, "car_readonly");
     for direction in [NavDirection::Left, NavDirection::Right] {
-        // Spatial navigation may move focus out of the carousel on either arrow.
+        // The read-only carousel is leftmost. Only ArrowRight can move focus out.
         assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
-        let _ = send(
+        let response = send(
             &mut runtime,
             &mut tree,
             &mut store,
@@ -1404,6 +1406,13 @@ export component Main() {
                 repeat: false,
             },
         );
+        if direction == NavDirection::Left {
+            assert!(
+                !response.consumed,
+                "read-only carousel consumed ArrowLeft without a spatial neighbor: {response:?}"
+            );
+            assert_eq!(tree.focused_for_seat(SeatId::PRIMARY), Some(car_readonly));
+        }
         assert!(tree.input_control_key().is_none(), "{direction:?}");
         assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
     }

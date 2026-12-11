@@ -1,5 +1,8 @@
 use crate::runtime::presenting_root;
-use fret_core::text::TextContent;
+use fret_core::{
+    OccupantId,
+    text::{TextContent, TextEditConfig},
+};
 
 use super::*;
 
@@ -13,6 +16,7 @@ pub(super) struct Rename {
     pub(super) seat: SeatId,
     pub(super) surface: NodeId,
     presenting: NodeId,
+    temporary_editor: Option<OccupantId>,
 }
 
 impl TreeView {
@@ -175,6 +179,17 @@ impl BaseRuntime {
         let baseline = entry.row.label.clone();
         let name_revision = entry.name_revision;
         self.cancel_tree_rename(tree, id, false);
+        let temporary_editor = tree.occupant_id(editor).filter(|_| {
+            matches!(tree.kind(editor), Some(fret_core::NodeKind::Text(_)))
+                && tree.is_text_selectable(editor)
+                && tree
+                    .text_edit(editor)
+                    .and_then(|edit| edit.config())
+                    .is_none()
+        });
+        if temporary_editor.is_some() {
+            tree.set_text_input(editor, Some(TextEditConfig::default()));
+        }
         activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let _ = tree
             .node_mut(editor)
@@ -191,11 +206,11 @@ impl BaseRuntime {
                 seat,
                 surface,
                 presenting,
+                temporary_editor,
             });
         }
         self.project(tree, id);
         if tree.set_focus_for_seat(surface, seat, editor) {
-            // Open a draft without changing the row's authored editor contract.
             tree.set_text_editing(editor, true);
             if tree.is_text_editing(editor)
                 && let Some(edit) = tree.text_edit(editor)
@@ -226,6 +241,12 @@ impl BaseRuntime {
         let live = view.rename_binding_is_live(tree, &rename);
         if live {
             let _ = tree.cancel_text_editing(rename.editor);
+        }
+        if let Some(editor) = rename
+            .temporary_editor
+            .filter(|editor| editor.is_live_in(tree))
+        {
+            tree.set_text_input(editor.node, None);
         }
         let root = self.controls[id].root;
         if restore_focus

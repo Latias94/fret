@@ -372,6 +372,63 @@ component Row() {
 }
 
 #[test]
+fn replacing_a_virtual_row_discards_the_unbound_editor_draft() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &list(w: 120px, h: 20px) {
+        for item in @virtual(rows, extent: 20px, capacity: 1, overscan: 0) {
+            text_input(value: f"Row {item}")
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let snapshot = |revision, key, value: i64| {
+        VirtualAdapterSnapshot::new(
+            1,
+            revision,
+            vec![(ValueKey::U64(key), value.into())],
+            0..1,
+            VirtualRowSize::Fixed(20.0),
+        )
+        .unwrap()
+    };
+    let mut adapters = VirtualAdapters::default();
+    adapters.insert("rows", snapshot(1, 10, 10)).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let editor = tree.children(list)[0];
+    let occupant = tree.occupant_id(editor).unwrap();
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "Row 10");
+    tree.set_text_authoritative(editor, "Unbound draft")
+        .unwrap();
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "Unbound draft");
+    assert!(mount.node_write_binding(editor, "value").is_none());
+    mount
+        .set_virtual_adapter(&mut tree, &mut store, "rows", snapshot(2, 20, 20))
+        .unwrap();
+    assert!(!occupant.is_live_in(&tree));
+    let next = tree.children(list)[0];
+    assert_eq!(next, editor);
+    assert_eq!(tree.text_edit(next).unwrap().draft(), "Row 20");
+}
+
+#[test]
 fn binary_window_recycles_only_departing_occupants_after_admission() {
     let bundle = FretBundle::compile_single_module(
         r#"@fret(1)

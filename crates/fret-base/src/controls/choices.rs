@@ -15,7 +15,6 @@ use fret_core::{
 use fret_data::{
     DataStore, SandboxTags, UiValue,
     frame::SettlementOutcome,
-    patch::MountedBlueprint,
     schema::{PartId, PartPlacement, PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -704,13 +703,9 @@ impl Choices {
 
     pub(crate) fn sync_press_binding(
         &mut self,
-        mount: &MountedBlueprint,
-        store: &DataStore,
-        root: NodeId,
-        trigger: Option<NodeId>,
+        root_arg: Option<UiValue>,
+        trigger_arg: Option<UiValue>,
     ) {
-        let root_arg = mount.active_prop(store, root, "arg");
-        let trigger_arg = trigger.and_then(|node| mount.active_prop(store, node, "arg"));
         if self.press_binding.root_arg != root_arg || self.press_binding.trigger_arg != trigger_arg
         {
             self.press_binding.root_arg = root_arg;
