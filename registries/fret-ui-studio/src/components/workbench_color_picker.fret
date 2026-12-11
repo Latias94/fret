@@ -90,19 +90,9 @@ export component WorkbenchColorPicker(
                     hit: .none,
                     a11y: .decorative,
                 ) {}
-                text(
-                    mixed ? "Mixed colors" : "Edit color",
-                    w: 1fr,
-                    truncate: true,
-                    selectable: false,
-                )
-                text(
-                    f"{view.ev:.1} EV",
-                    color: $StudioTokens.signal.hdr.accent,
-                    font_numeric: .tabular,
-                    direction: .ltr,
-                    selectable: false,
-                )
+                if mixed {
+                    text("Mixed colors", w: 1fr, truncate: true, selectable: false)
+                }
             }
         }
         fill plane {

@@ -37,6 +37,11 @@ skin TabSkin {
         bg: $AppTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
+    when .focused && !.selected && !.disabled && !.pressed {
+        bg: $AppTokens.status.info_tint
+        border_color: $AppTokens.status.info
+        border_style: .dashed
+    }
     when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
     ...FocusSkin
 }

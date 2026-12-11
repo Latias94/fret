@@ -1,7 +1,11 @@
 @fret(1)
+import { Icons } from "@fret_ui/icons"
+
 import { StudioTokens } from "../themes/dark.fret"
 
 import { StudioDensityTokens } from "../themes/density.fret"
+
+import { IconButton } from "./icon_button.fret"
 
 import { OutlinerItem, OutlinerPoolRow, OutlinerRow } from "./outliner_row.fret"
 
@@ -38,10 +42,32 @@ export(package) component TreeOutlinerPoolRow() {
 
     OutlinerPoolRow(row_key: row_key, label: label) as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
-        export part guides = guides: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>
         export part label = label: Skin<Paint, Typography>
+    }
+}
+
+export(package) component WorkbenchOutlinerPoolRow() {
+    state row_key: String = ""
+    state label: String = ""
+
+    OutlinerPoolRow(row_key: row_key, label: label, compact: true)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+        fill accessories {
+            IconButton(
+                label: f"Hide {label}",
+                icon: $Icons.eye,
+                icon_color: $StudioTokens.text.secondary,
+            )
+            IconButton(label: f"Lock {label}", icon: $Icons.unlock)
+            IconButton(label: f"Change layer for {label}", icon: $Icons.layers)
+                as export part layer = trigger: Skin<Paint>
+        }
     }
 }
 
@@ -90,7 +116,8 @@ export component TreeOutliner(
     swipe_toggle: Bool = false,
     empty: Bool = false,
     empty_label: String = "No objects",
-    row_template: String = "TreeOutlinerPoolRow",
+    compact: Bool = false,
+    row_template: String = compact ? "WorkbenchOutlinerPoolRow" : "TreeOutlinerPoolRow",
     row_capacity: Int = 32,
     content_key: String = "outliner-content",
     ...root: Props<Layout, Paint, A11y>,
@@ -115,14 +142,23 @@ export component TreeOutliner(
         row(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.section, .fit, 60dp),
+            key: "header",
             pad_x: $StudioTokens.space.sm,
             align_y: .center,
             gap: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
-            border_bottom: { width: 1px, color: $StudioTokens.border.default },
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
         ) as export part header: Skin<Paint> {
-            text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
-                as export part title: Skin<Paint, Typography>
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
             slot tools
         }
         scroll_view(

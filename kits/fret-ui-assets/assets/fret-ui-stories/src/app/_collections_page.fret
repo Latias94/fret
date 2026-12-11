@@ -73,6 +73,7 @@ export component CollectionsPage(hosted_collections: Bool = false) {
                     }
                     app::DataTable &exports_table(
                         variant: .Card,
+                        show_header: false,
                         row_height: 32,
                         viewport_height: 96,
                         columns: export_columns ?? default_columns,
@@ -88,6 +89,7 @@ export component CollectionsPage(hosted_collections: Bool = false) {
                         tile_width: 120,
                         tile_height: 72,
                         viewport_height: 148,
+                        show_header: false,
                     ) {
                         fill tile {
                             if !hosted_collections {

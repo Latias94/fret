@@ -442,6 +442,12 @@ fn dialog_reveal_uses_supplied_progress_and_respects_reduced_motion() {
     a11y.update_with(&ui, &mut changes);
     assert_eq!(changes.0, ["Scout: Take the stairs."]);
     assert_eq!(part(&ui, "announcement"), status);
+    changes.0.clear();
+    assert!(ui.store.set(speaker, "".into()));
+    pump(&mut ui);
+    a11y.update_with(&ui, &mut changes);
+    assert_eq!(changes.0, ["Take the stairs."]);
+    assert_eq!(part(&ui, "announcement"), status);
     ui.tree.set_reduced_motion(true);
     pump(&mut ui);
     assert_eq!(reveal(&ui), Some(1.0));

@@ -39,16 +39,17 @@ export(package) skin OptionSkin {
     radius: $AppTokens.radius.xs
     color: $AppTokens.text.primary
     when .hover && !.disabled && !.selected { bg: $AppTokens.surface.hover }
+    when .selected { bg: $AppTokens.accent.selection_subtle }
     when .active && !.disabled {
-        bg: $AppTokens.accent.subtle;
-        border: { width: 1px, color: $AppTokens.border.strong }
+        bg: $AppTokens.accent.subtle
+        border_color: $AppTokens.border.strong
+        box_shadow: { inset: true, spread: 2px, color: $AppTokens.border.strong }
     }
-    when .selected { bg: $AppTokens.accent.selection_subtle; color: $AppTokens.accent.selection }
     when .pressed && !.disabled {
         bg: $AppTokens.surface.pressed;
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .disabled { color: $AppTokens.text.disabled }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
 }
 
 export(package) component ChoiceRow<K>(

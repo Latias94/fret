@@ -150,7 +150,7 @@ export component PropertyRow(
                     icon_color: $StudioTokens.override.bar,
                     disabled: disabled || read_only,
                 )
-                    @visual_from(&property, .hover, .selected)
+                    @visual_from(&property, .hover, .selected, .focus_visible)
                     as export part reset = trigger: Skin<Paint> {
                     override part trigger {
                         opacity: 0.0
@@ -186,7 +186,7 @@ export component PropertyRow(
                     icon_color: keyframe_ink(keyframe_state),
                     disabled: disabled || read_only || keyframe_state == .Driven,
                 )
-                    @visual_from(&property, .hover, .selected)
+                    @visual_from(&property, .hover, .selected, .focus_visible)
                     as export part keyframe = trigger: Skin<Paint> {
                     override part trigger {
                         opacity: keyframe_state == .None ? 0.0 : 1.0

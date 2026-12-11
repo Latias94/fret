@@ -470,6 +470,43 @@ fn pseudo_bits(mount: &MountedBundle, tree: &UiTree, id: NodeId, preview: bool) 
     pseudo_bits_for_node(tree, id, forced)
 }
 
+fn visual_source_bits(mount: &MountedBundle, tree: &UiTree, id: NodeId, preview: bool) -> u16 {
+    let mut mask = pseudo_bits(mount, tree, id, preview);
+    let state = tree.pseudo_state(id)
+        | if preview {
+            mount.preview_pseudo(tree, id)
+        } else {
+            PseudoState::empty()
+        };
+    if state.contains(PseudoState::FOCUS_WITHIN) {
+        mask |= 1 << 2;
+    }
+    if state.contains(PseudoState::FOCUS_VISIBLE_WITHIN) {
+        mask |= 1 << 3;
+    }
+    mask
+}
+
+fn visual_state_bits(mask: u16) -> PseudoState {
+    const MAP: [(u16, PseudoState); 8] = [
+        (1 << 0, PseudoState::HOVERED),
+        (1 << 2, PseudoState::FOCUS_WITHIN),
+        (1 << 3, PseudoState::FOCUS_VISIBLE_WITHIN),
+        (1 << 4, PseudoState::DISABLED),
+        (1 << 7, PseudoState::SELECTED),
+        (1 << 10, PseudoState::OPEN),
+        (1 << 11, PseudoState::ACTIVE),
+        (1 << 14, PseudoState::INVALID),
+    ];
+    let mut states = PseudoState::empty();
+    for (bit, flag) in MAP {
+        if mask & bit != 0 {
+            states |= flag;
+        }
+    }
+    states
+}
+
 fn projected_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview: bool) -> u16 {
     let mut pseudo = if tree.kind(node.node).is_some() {
         pseudo_bits(mount, tree, node.node, preview)
@@ -481,8 +518,8 @@ fn projected_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, previ
             .scoped_handle(source.instance, source.target)
             .filter(|&id| tree.kind(id).is_some())
         {
-            pseudo =
-                (pseudo & !source.mask) | (pseudo_bits(mount, tree, target, preview) & source.mask);
+            pseudo = (pseudo & !source.mask)
+                | (visual_source_bits(mount, tree, target, preview) & source.mask);
         }
     }
     if preview {
@@ -1162,10 +1199,43 @@ impl MountedBundle {
     }
 
     pub(super) fn bind_invalidation(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        self.sync_visual_links(tree);
         let invalidation = Invalidation::build(self, tree, store);
         invalidation.watch_state_attrs(tree);
         self.invalidation = Some(invalidation);
         self.presentation_sites = super::presentation_reload::Sites::build(self);
+    }
+
+    fn sync_visual_links(&self, tree: &mut UiTree) {
+        for node in &self.nodes {
+            if tree.kind(node.node).is_none() {
+                continue;
+            }
+            let mut target = None;
+            let mut mask = 0u16;
+            for source in &node.visual_sources {
+                let Some(id) = self
+                    .scoped_handle(source.instance, source.target)
+                    .filter(|&id| id != node.node && tree.kind(id).is_some())
+                else {
+                    continue;
+                };
+                match target {
+                    None => {
+                        target = Some(id);
+                        mask |= source.mask;
+                    }
+                    Some(existing) if existing == id => mask |= source.mask,
+                    Some(_) => {}
+                }
+            }
+            let states = visual_state_bits(mask);
+            if let Some(source) = target.filter(|_| !states.is_empty()) {
+                tree.bind_visual_state(source, node.node, states);
+            } else {
+                tree.unbind_visual_state(node.node);
+            }
+        }
     }
 
     pub(super) fn refresh_dirty(
@@ -2878,6 +2948,7 @@ impl<'a> Projection<'a> {
                 node.node,
                 bundle,
                 value,
+                self.editor.is_some(),
                 node.projected_text_hash,
                 &mut self.projected_text_hash,
             );

@@ -22,7 +22,10 @@ export skin TableRowSkin {
     bg: $AppTokens.surface.raised
     border_bottom: { width: 1px, color: $AppTokens.border.subtle }
     when .hover && !.selected { bg: $AppTokens.surface.hover }
-    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .selected {
+        bg: $AppTokens.accent.selection_subtle
+        box_shadow: { inset: true, spread: 1px, color: $AppTokens.status.info }
+    }
     when .active { border_color: $AppTokens.accent.selection }
 }
 
@@ -31,7 +34,10 @@ export skin TableCellSkin {
     pad_start: $AppTokens.space.sm
     pad_end: $AppTokens.space.sm
     color: $AppTokens.text.primary
-    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .selected {
+        bg: $AppTokens.accent.selection_subtle
+        box_shadow: { inset: true, spread: 1px, color: $AppTokens.status.info }
+    }
     when .hover && !.selected { bg: $AppTokens.surface.hover }
 }
 
@@ -82,7 +88,7 @@ component TableRow(
         ...root,
         item_key: row.id,
         role: .row,
-        selected: selected == row.id,
+        selected: selected == row.id ? true : null,
     ) as export part row: Skin<Paint, Typography> {
         slot cell(row: row) {
             TableCells(row: row) {
@@ -120,7 +126,13 @@ export component DataTable(
     ) as export part root: Skin<Paint> {
         when variant == .Card { border_width: 0px; radius: 0px }
         if show_header {
-            row(w: 100%, align_y: .center) as export part header: Skin<Paint> {
+            row(
+                w: 100%,
+                align_y: .center,
+                pad_y: $AppTokens.space.sm,
+                pad_x: $AppTokens.space.md,
+                border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+            ) as export part header: Skin<Paint> {
                 slot header
             }
         }

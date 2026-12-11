@@ -192,7 +192,7 @@ component ModalDialog(
             role: role,
             w: clamp(0dp, 416dp, max(0px, 100vw - 2 * $AppTokens.space.sm)),
             h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
-            skin: ModalMotionSkin,
+            skin: [OverlaySurfaceSkin, ModalMotionSkin],
             anchor: .center,
         ) as export part content = content {
             export part close = close

@@ -362,7 +362,7 @@ impl MountedBundle {
             build.validate_input_roles(entry)?;
         }
         for pass in 0..MAX_SETTLE_PASSES {
-            let instance = build.instance(entry, None, None, parameters)?;
+            let instance = build.instance(entry, None, None, None, parameters)?;
             let site = Site {
                 instance,
                 parent: None,
@@ -578,6 +578,7 @@ impl Build<'_> {
         owner: u16,
         caller: Option<(usize, usize)>,
         theme_parent: Option<usize>,
+        projection: Option<(u64, Option<usize>)>,
         provided: &[(&str, UiValue)],
     ) -> Result<usize, BundleError> {
         let id = self.mount.instances.len();
@@ -590,7 +591,7 @@ impl Build<'_> {
             .bundle
             .string(definition.name)
             .ok_or(rom::INVALID)?;
-        let identity = if let Some((parent, record)) = caller {
+        let mut identity = if let Some((parent, record)) = caller {
             let parent = self.mount.instances.get(parent).ok_or(rom::INVALID)?;
             let caller_owner = self
                 .mount
@@ -601,6 +602,12 @@ impl Build<'_> {
             site_identity(&self.mount.bundle, parent.identity, caller_owner, record)?
         } else {
             blake3_64(name.as_bytes())
+        };
+        let theme_parent = if let Some((projection_id, projected_theme)) = projection {
+            identity = scoped_identity(identity, projection_id);
+            projected_theme
+        } else {
+            theme_parent
         };
         let bundle = self.mount.bundle.clone();
         let params = parameters(&bundle, definition)?;
@@ -1220,12 +1227,7 @@ impl Build<'_> {
         }));
         let projects_directives = !root_directives.is_empty();
         let ports = super::ports::decode(self.mount, callee, ports)?;
-        let instance = self.instance(callee, Some(caller), site.parent, &[])?;
-        if let Some((projection, theme_parent)) = site.projection {
-            let callee = &mut self.mount.instances[instance];
-            callee.identity = scoped_identity(callee.identity, projection);
-            callee.theme_parent = theme_parent;
-        }
+        let instance = self.instance(callee, Some(caller), site.parent, site.projection, &[])?;
         for port in ports {
             if self
                 .ports

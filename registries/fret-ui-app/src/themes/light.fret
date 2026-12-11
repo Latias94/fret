@@ -92,6 +92,7 @@ export tokens AppTokens as app {
     }
     control {
         disabled_fill_mix: Ratio = 0.22
+        scroll_track_hover: Color = $app.border.subtle
     }
     space {
         hairline: Length = 1px

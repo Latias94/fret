@@ -26,6 +26,7 @@ export component Carousel(
 ) wraps headless::Carousel {
     let per_page = max(1, slides_per_page)
     let page_count = ceil(len(slides) * 1.0 / per_page)
+    let visible_page = clamp(min(1.0, page_count), page * 1.0, page_count)
     col(
         w: 100%,
         gap: $AppTokens.space.sm,
@@ -39,10 +40,13 @@ export component Carousel(
         disabled: disabled,
     ) as export part root: Skin<Paint, Typography> {
         if autoplay > 0.0 || show_autoplay_toggle {
-            row(skin: AppControl, w: .fit, a11y_label: "Pause or resume rotation")
-                as export part autoplay_toggle: Skin<Paint> {
+            row(
+                skin: AppControl,
+                w: .fit,
+                a11y_label: autoplay > 0.0 ? "Pause slide rotation" : "Slide rotation unavailable",
+            ) as export part autoplay_toggle: Skin<Paint> {
                 icon($Icons.pause, size: 14px, a11y: .decorative)
-                text("Pause or resume", selectable: false)
+                text(autoplay > 0.0 ? "Pause slide rotation" : "Rotation off", selectable: false)
             }
         }
         flow(dir: vertical ? .col : .row, gap: $AppTokens.space.sm, w: 100%, overflow: .clip) {
@@ -65,7 +69,7 @@ export component Carousel(
                 text(previous_label, selectable: false)
             }
             text(
-                f"{page} / {page_count:.0}",
+                f"{visible_page:.0} / {page_count:.0}",
                 color: $AppTokens.text.secondary,
                 role: .status,
                 aria_live: .polite,

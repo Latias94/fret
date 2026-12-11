@@ -69,41 +69,16 @@ export component ToastViewport(
     expand_label: String = "Toggle notifications",
     inout expanded: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) {
-    state local_expanded: Bool = false
-    frame &host(w: 100%, h: 0px, ...root)
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
-        ToastDeck(
-            tone: tone,
-            dismiss_label: dismiss_label,
-            action_label: action_label,
-            expand_label: expand_label,
-            expanded <=>? expanded ?? local_expanded,
-        ) @portal(to: &host) {
-            export part trigger = trigger
-            export part item = item
-            export part message = message
-            export part toast_action = toast_action
-            export part toast_dismiss = toast_dismiss
-        }
-    }
-}
-
-component ToastDeck(
-    tone: StatusTone,
-    dismiss_label: String,
-    action_label: String,
-    expand_label: String,
-    inout expanded: Bool,
 ) wraps headless::ToastViewport {
     grid(
         key: "toast_viewport",
         w: clamp(0dp, 320dp, 100%),
         cols: [1fr],
         rows: [.fit, .fit, .fit, .fit],
+        gap: $AppTokens.space.xs,
+        ...root,
         anchor: .bottom_end,
         hit: .passthrough,
-        gap: $AppTokens.space.xs,
         expanded <=>? expanded,
         queue_capacity: 8,
         visible_count: 3,

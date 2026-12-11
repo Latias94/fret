@@ -5,7 +5,7 @@ import { Icons } from "@fret_ui/icons"
 
 import { FocusSkin } from "./button.fret"
 
-export(package) skin ChoiceControlSkin {
+export(package) skin ChoiceControlSkin(invalid: Bool = false) {
     pad_x: $AppTokens.space.xs
     pad_y: $AppTokens.space.xs
     align_y: .start
@@ -23,7 +23,7 @@ export(package) skin ChoiceControlSkin {
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
-    ...FocusSkin
+    ...FocusSkin(invalid: invalid)
 }
 
 export component Checkbox(
@@ -35,7 +35,7 @@ export component Checkbox(
     row &trigger(
         key: "checkbox",
         w: 100%,
-        skin: ChoiceControlSkin,
+        skin: ChoiceControlSkin(invalid: aria_invalid),
         ...root,
         value <=>? checked,
         a11y_label: label,
@@ -68,7 +68,7 @@ export component Checkbox(
                     bg: $AppTokens.accent.selection
                     border_color: $AppTokens.accent.selection
                 }
-                when .invalid { border_color: $AppTokens.status.danger }
+                when aria_invalid || .invalid { border_color: $AppTokens.status.danger }
                 icon(
                     $Icons.check,
                     key: "checkbox_glyph",

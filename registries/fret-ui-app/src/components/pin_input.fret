@@ -128,7 +128,7 @@ export component PinInput(
                 opacity: 0.0,
                 autofocus: autofocus,
                 a11y_label: label,
-                a11y_invalid: error != "",
+                aria_invalid: error != "",
             ) as export part input: Skin<Paint>
         }
         if description != "" {

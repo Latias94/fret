@@ -887,3 +887,82 @@ component Receiver(inout! value: Number?) { slider(value <=> value) }
     );
     assert_eq!(store.get(target), Some(&UiValue::Null));
 }
+
+#[test]
+fn self_backed_inout_through_slot_fill_survives_structural_reload_without_flickering_null() {
+    let source = r#"@fret(1)
+extern locked: Bool
+
+struct Item {
+    id: RowKey
+    disabled: Bool = false
+}
+
+component Field() {
+    col {
+        slot(invalid: false)
+    }
+}
+
+component Inner(inout open: Bool? = null, items: List<Item>) {
+    col(key: "ctrl", open <=>? open) {
+        for item in items key item.id {
+            row(disabled: item.disabled)
+        }
+    }
+}
+
+component Outer(inout open: Bool? = null, items: List<Item>) {
+    Field() {
+        fill(invalid) {
+            Inner(open <=>? open, items: items)
+        }
+    }
+}
+
+export component Main() {
+    Outer(items: [{ id: 1u64 }, { id: 2u64, disabled: locked }])
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let locked = store.path("locked");
+    assert!(store.set(locked, false.into()));
+    let mut mount = bundle(source)
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[locked],
+                capture_properties: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut stack = vec![mount.root()];
+    let mut ctrl = None;
+    while let Some(id) = stack.pop() {
+        if tree.key(id) == Some("ctrl") {
+            ctrl = Some(id);
+            break;
+        }
+        stack.extend_from_slice(tree.children(id));
+    }
+    let ctrl = ctrl.unwrap();
+    let open_path = mount.node_write_binding(ctrl, "open").unwrap().path;
+    assert!(store.set(open_path, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        mount.active_property(&store, ctrl, "open"),
+        Some(&UiValue::Bool(true))
+    );
+
+    assert!(store.set(locked, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        mount.active_property(&store, ctrl, "open"),
+        Some(&UiValue::Bool(true)),
+        "self-backed inout value must not flicker to null on the structural reload frame"
+    );
+}

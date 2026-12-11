@@ -11,14 +11,14 @@ export enum ButtonSize { Xs, Sm, Md, Lg, Xl, Icon }
 
 export enum ButtonRole { Auto, Button, Link, MenuItem, Tab }
 
-export(package) skin FocusSkin {
+export(package) skin FocusSkin(invalid: Bool = false) {
     when .focus_visible && !.disabled {
         border_color: $AppTokens.border.focus
         outline: {
             width: $AppTokens.focus.halo_width,
             color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
         }
-        when .invalid {
+        when invalid || .invalid {
             border_color: $AppTokens.status.danger
             outline: {
                 width: $AppTokens.focus.halo_width,
@@ -104,7 +104,10 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
         bg: $AppTokens.surface.elevated
         border_color: $AppTokens.border.subtle
     }
-    when variant == .Outline { bg: $AppTokens.surface.base; border_color: $AppTokens.border.strong }
+    when variant == .Outline {
+        bg: $AppTokens.surface.input
+        border_color: $AppTokens.border.strong
+    }
     when variant == .Ghost { bg: #00000000; border_color: #00000000 }
     when variant == .Destructive {
         bg: $AppTokens.status.danger_tint
@@ -118,12 +121,14 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
     }
     when .hover && !.disabled {
         bg: $AppTokens.surface.hover
+        when variant == .Outline { border_color: $AppTokens.border.strong }
         when variant == .Solid {
             bg: $AppTokens.accent.hover
             border_color: $AppTokens.accent.hover
         }
         when variant == .Destructive {
-            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.12)
+            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.06)
+            border_color: $AppTokens.status.danger
         }
         when variant == .DestructiveSolid {
             bg: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.1)
@@ -137,7 +142,8 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
             border_color: $AppTokens.accent.active
         }
         when variant == .Destructive {
-            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.2)
+            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.10)
+            border_color: $AppTokens.status.danger
         }
         when variant == .DestructiveSolid {
             bg: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.2)
@@ -153,9 +159,12 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
             $AppTokens.text.primary,
             $AppTokens.control.disabled_fill_mix,
         )
-        color: $AppTokens.text.primary
+        color: button_ink(variant, true)
         border_color: $AppTokens.border.default
         border_style: .dashed
+        cursor: .auto
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+        when variant == .Secondary || variant == .Outline { bg: $AppTokens.surface.input }
         when variant == .Ghost { bg: #00000000; border_color: #00000000 }
     }
     when .focus_visible && !.disabled {
@@ -181,7 +190,14 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
 keyframes rotate_loading { from { rotate: 0deg } to { rotate: 360deg } }
 
 fn button_ink(variant: ButtonVariant, disabled: Bool) -> Color {
-    disabled ? $AppTokens.text.primary : match variant {
+    disabled ? match variant {
+        .Secondary | .Outline | .Ghost => mix_color(
+            $AppTokens.text.secondary,
+            $AppTokens.text.disabled,
+            0.72,
+        ),
+        _ => $AppTokens.text.primary,
+    } : match variant {
         .Solid => $AppTokens.text.on_accent,
         .Destructive => $AppTokens.status.danger_ink,
         .DestructiveSolid => $AppTokens.status.danger_on_solid,

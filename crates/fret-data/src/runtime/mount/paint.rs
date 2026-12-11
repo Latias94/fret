@@ -180,11 +180,12 @@ pub(super) fn set_text(
     node: NodeId,
     bundle: &FretBundle,
     value: vm::ValueRef<'_>,
+    is_editor: bool,
     previous_hash: Option<u64>,
     projected_hash: &mut Option<u64>,
 ) -> Result<(), BundleError> {
     if let Some(text) = value.as_text() {
-        if tree.text_edit(node).is_some() {
+        if is_editor || tree.text_edit(node).is_some() {
             if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
                 let (hash, next) = changed_editor_text(tree, node, resolved, previous_hash);
                 if let Some(text) = next {

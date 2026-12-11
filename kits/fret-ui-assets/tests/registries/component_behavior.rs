@@ -1518,7 +1518,7 @@ fn custom_tooltip_trigger_has_one_tab_stop_and_shows_on_focus_or_hover() {
 import "@fret_ui/app/components/tooltip.fret"
 "#,
         r#"
-Tooltip(message: "Open document settings") {
+Tooltip(message: "Open document settings", attached: true) {
     fill trigger(_) {
         button &custom(key: "custom", w: 120px, h: 28px, a11y_label: "Settings")
     }
@@ -1807,10 +1807,10 @@ import "@fret_ui/app/components/button.fret"
 
 #[test]
 fn wave2c_dialog_embedded_confirm_dialog_root_style_and_icon_button_regressions() {
-    use fret_core::layout::FlexDirection;
+    use fret_core::layout::{AxisSizing, ContainerTopology};
 
     // 1. Embedded Dialog renders inline (not modal), toggles via `open`, and ConfirmDialog
-    //    receives the package-exported `.app-dialog` layout styles (`W138` + `W140` regression).
+    //    retains its full-width column layout (`W138` + `W140` regression).
     let mut store = DataStore::new();
     let open = store.path("embedded_open");
     let confirm_open = store.path("confirm_open");
@@ -1871,11 +1871,10 @@ ConfirmDialog(open <=> confirm_open, title: "Archive project")
         "clicking embedded dialog confirm button should emit confirm action: {actions:?}"
     );
 
-    // ConfirmDialog root must inherit exported `.app-dialog` style (`width: 100%`, `flex-direction: column`).
     let confirm_root = keyed(&ui, "confirm_dialog");
     let confirm_style = ui.tree.style(confirm_root).unwrap();
-    assert_eq!(confirm_style.width, Length::Percent(100.0));
-    assert_eq!(confirm_style.flex_direction, FlexDirection::Column);
+    assert_eq!(confirm_style.w, Some(AxisSizing::Percent(100.0)));
+    assert_eq!(confirm_style.topology, Some(ContainerTopology::Col));
 
     // Closing `embedded_open` unmounts the inline panel (only ConfirmDialog's parked panel remains).
     assert!(ui.store.set(open, false.into()));

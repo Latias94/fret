@@ -93,6 +93,7 @@ component MenuOption(item: MenuItem, selected: RowKey?, close_on_select: Bool?) 
         disabled: item.disabled,
         selected: item.id == selected,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
     ) as export part entry: Skin<Paint, Typography> {
         on select => emit self::select(item.id)
         when item.variant == "destructive" && .hover && !.disabled {
@@ -131,6 +132,7 @@ component MenuCheckbox(
         aria_keyshortcuts: item.shortcut,
         disabled: item.disabled,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
     ) as export part entry: Skin<Paint, Typography> {
         on change => {
             if item.checked != null {
@@ -173,6 +175,7 @@ component MenuRadio(
         aria_keyshortcuts: item.shortcut,
         disabled: item.disabled,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
         group: item.group ?? "",
         host_owned_group: item.checked != null,
     ) as export part entry: Skin<Paint, Typography> {
@@ -270,6 +273,7 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             align_y: .center,
             a11y_label: item.label,
             aria_keyshortcuts: item.shortcut,
+            hit: .opaque,
         ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
                 MenuCaption(item: item)
@@ -284,8 +288,8 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad: $AppTokens.space.xs,
             axis: .y,
@@ -293,9 +297,7 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             focusable: false,
             a11y_label: item.label,
         ) as export part content: Skin<Paint, Typography> {
-            col(w: 100%, align_x: .stretch) {
-                slot items
-            }
+            slot items
         }
     }
 }
@@ -310,6 +312,7 @@ component MenuLeaves(items: List<MenuItem> = [], selected: RowKey?, close_on_sel
                 align_y: .center,
                 item_key: item.id,
                 disabled: true,
+                role: .menuitem,
                 a11y_label: item.label,
             ) as export part entry: Skin<Paint, Typography> {
                 MenuCaption(item: item)
@@ -501,8 +504,8 @@ export component Menu(
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             axis: .y,
             overscroll: .contain,
             focusable: false,
@@ -521,15 +524,13 @@ export component Menu(
                     selectable: false,
                 ) as export part title: Skin<Paint, Typography>
             }
-            col(w: 100%, align_x: .stretch) {
-                slot items {
-                    MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
-                        on select(key) => emit self::select(key)
-                        on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
-                        export part label = label
-                        export part indicator = indicator
-                    }
+            slot items {
+                MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
+                    on select(key) => emit self::select(key)
+                    on check_request(request) => emit self::check_request(request)
+                    export part entry = entry
+                    export part label = label
+                    export part indicator = indicator
                 }
             }
         }
@@ -555,8 +556,8 @@ export component ContextMenu(
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             axis: .y,
             overscroll: .contain,
             focusable: false,

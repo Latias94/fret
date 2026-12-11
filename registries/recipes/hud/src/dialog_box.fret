@@ -79,7 +79,7 @@ export component DialogBox(
             gap: $GameTokens.space_xs,
             role: .status,
             aria_live: .polite,
-            aria_label: line,
+            aria_label: speaker == "" ? line : f"{speaker}: {line}",
         ) as export part announcement: Skin<A11y>
         flow(dir: .row, wrap: true, gap: $GameTokens.space_xs) as export part actions: Skin<Paint> {
             for choice in choices key choice.id {

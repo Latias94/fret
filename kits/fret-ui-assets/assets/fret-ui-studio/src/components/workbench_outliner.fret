@@ -7,7 +7,7 @@ import { IconButton } from "./icon_button.fret"
 
 import { StudioInputSkin } from "./scrub_number.fret"
 
-import { OutlinerItem, OutlinerPoolRow, OutlinerRow } from "./outliner_row.fret"
+import { OutlinerItem, OutlinerRow } from "./outliner_row.fret"
 
 import { TreeOutliner } from "./tree_outliner.fret"
 
@@ -69,30 +69,6 @@ export component WorkbenchOutlinerRow(
     }
 }
 
-export(package) component WorkbenchOutlinerPoolRow() {
-    state row_key: String = ""
-    state label: String = ""
-
-    OutlinerPoolRow(row_key: row_key, label: label, compact: true)
-        as export part item = item: Skin<Paint> {
-        export part indent = indent: Skin<Paint>
-        export part guides = guides: Skin<Paint>
-        export part trigger = trigger: Skin<Paint>
-        export part input = input: Skin<Paint, Typography>
-        export part label = label: Skin<Paint, Typography>
-        fill accessories {
-            IconButton(
-                label: f"Hide {label}",
-                icon: $Icons.eye,
-                icon_color: $StudioTokens.text.secondary,
-            )
-            IconButton(label: f"Lock {label}", icon: $Icons.unlock)
-            IconButton(label: f"Change layer for {label}", icon: $Icons.layers)
-                as export part layer = trigger: Skin<Paint>
-        }
-    }
-}
-
 export component WorkbenchOutliner(
     items: List<OutlinerItem>? = null,
     inout query: String = "",
@@ -116,7 +92,7 @@ export component WorkbenchOutliner(
         swipe_toggle: swipe_toggle,
         empty: empty,
         view_height: 1fr,
-        row_template: "WorkbenchOutlinerPoolRow",
+        compact: true,
         row_capacity: 160,
         drag_kind: 1179796820,
         content_key: "outline-content",

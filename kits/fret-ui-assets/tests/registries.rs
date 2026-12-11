@@ -2674,7 +2674,7 @@ export component Fixture() {
 #[test]
 fn official_command_palette_executes_against_the_outliner_before_it_opened() {
     use fret_core::{
-        ChangeSource, CommandContext, CommandDescriptor, KeyChord, SeatId,
+        ChangeSource, CommandContext, CommandDescriptor, ContextTag, KeyChord, SeatId,
         semantics::SemanticsFlags,
     };
 
@@ -2734,12 +2734,22 @@ export component Fixture() {
     ui.pump(Duration::ZERO).unwrap();
     let root = ui.root();
     let row = outliner(&ui).row_node_by_key(&CAMERA_KEY.into()).unwrap();
+    let outline = keyed(&ui, "outline");
+    let console = package_fixtures::part(&ui, "console");
+    ui.tree
+        .set_key_context(outline, Some(ContextTag("Outliner".into())));
+    ui.tree
+        .set_key_context(console, Some(ContextTag("LogConsole".into())));
     let [clear] = Finder::Role(SemanticsRole::Button)
         .and(Finder::Label("Clear"))
+        .within(Finder::Id(console))
         .find(&ui.snapshot())
         .try_into()
         .unwrap();
     let panel = ui.tree.find_by_key(root, "command_palette_panel").unwrap();
+    let result = Finder::Role(SemanticsRole::Option)
+        .and(Finder::Label("Rename"))
+        .within(Finder::Id(panel));
     ui.tree.set_command_entity(row, Some(text("camera")));
 
     let open_from = |ui: &mut FretTester, seat, focus| {
@@ -2775,7 +2785,8 @@ export component Fixture() {
         let opening = ui
             .tree
             .layer_command_context(panel, context.seat())
-            .unwrap();
+            .expect("palette captures the opening seat's command context");
+        assert_eq!(opening.focus(), context.focus());
         let shortcut = ui
             .tree
             .effective_command_shortcut(rename, context)
@@ -2785,16 +2796,16 @@ export component Fixture() {
             .tree
             .evaluate_overlay_command(panel, rename, opening, None)
             != fret_core::CommandAvailability::Enabled;
-        let result = record([
+        let entry = record([
             ("id", UiValue::U64(u64::from(command.action.0))),
             ("label", text(&command.label)),
             ("shortcut", text(&shortcut)),
             ("disabled", UiValue::Bool(disabled)),
             ("detail", UiValue::Null),
         ]);
-        set_list(&mut ui.store, "showcase.palette_results", [result]);
+        set_list(&mut ui.store, "showcase.palette_results", [entry]);
         ui.pump(Duration::ZERO).unwrap();
-        let result = package_fixtures::part(ui, "option");
+        let [result] = result.find(&ui.snapshot()).try_into().unwrap();
         let shortcut = package_fixtures::parts(ui, "shortcut")
             .find(|&node| {
                 std::iter::successors(ui.tree.parent(node), |&node| ui.tree.parent(node))
@@ -2807,6 +2818,7 @@ export component Fixture() {
     };
 
     let log = open_from(&mut ui, SeatId::PRIMARY, clear);
+    assert_eq!(log.focus(), Some(clear));
     assert!(log.tags().iter().any(|tag| tag.0 == "LogConsole"));
     let disabled = render_result(&mut ui, &log, "");
     assert!(
@@ -2814,17 +2826,18 @@ export component Fixture() {
             .semantic_flags(disabled)
             .contains(SemanticsFlags::DISABLED)
     );
-    let result = Finder::Role(SemanticsRole::Option).and(Finder::Label("Rename"));
     ui.click(&result, false).unwrap();
     assert!(ui.take_output().actions.is_empty());
     assert!(ui.store.set(open, UiValue::Bool(false)));
-    ui.pump(Duration::ZERO).unwrap();
+    ui.pump_until_settled().unwrap();
+    assert_eq!(ui.tree.layer_surface(panel), None);
 
     let seat = SeatId(7);
     let captured = open_from(&mut ui, seat, row);
     assert_eq!(captured.seat(), seat);
     assert_eq!(captured.surface(), root);
     assert_eq!(captured.focus(), Some(row));
+    assert!(captured.tags().iter().any(|tag| tag.0 == "Outliner"));
     assert_eq!(captured.entity(), Some(&text("camera")));
     let pick = render_result(&mut ui, &captured, "F2");
     assert!(
@@ -5499,6 +5512,7 @@ fn set_workspace_palette(tester: &mut FretTester, palette: &str) {
 
 #[test]
 fn app_gallery_keeps_checked_styles_in_rtl() {
+
     let mut pack = RegistryFixture::read("app");
     let source = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let ltr = mount_gallery(source.clone(), APP_SIZE, false);

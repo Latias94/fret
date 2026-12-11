@@ -18,24 +18,24 @@ skin AssetTileSkin(lifting: Bool = false, drop_rejected: Bool = false) {
     border: { width: 1px, color: $StudioTokens.border.default }
     radius: $StudioTokens.radius.sm
     @transition(prop: .bg, duration: 90ms, curve: .ease_out)
-    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
-    when .selected {
+    when .hover && !.disabled && !.drop_target { bg: $StudioTokens.surface.hover }
+    when .selected && !.drop_target {
         bg: $StudioTokens.accent.subtle
         border_color: $StudioTokens.accent.text
     }
-    when .pressed && !.disabled {
+    when .pressed && !.disabled && !.drop_target {
         bg: $StudioTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .active && !.disabled && !.drop_target {
         box_shadow: { inset: true, spread: 1px, color: $StudioTokens.border.strong }
     }
-    when lifting {
+    when lifting && !.drop_target {
         bg: $StudioTokens.accent.subtle
         border_color: $StudioTokens.accent.text
         border_style: .dashed
     }
-    when drop_rejected {
+    when drop_rejected && !.drop_target {
         bg: $StudioTokens.status.danger_tint
         border_color: $StudioTokens.status.danger
         border_style: .dashed
@@ -295,14 +295,23 @@ export component AssetGrid(
         row(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.section, .fit, 64dp),
+            key: "header",
             pad_x: $StudioTokens.space.md,
             gap: $StudioTokens.space.sm,
             align_y: .center,
             bg: $StudioTokens.surface.section,
-            border_bottom: { width: 1px, color: $StudioTokens.border.default },
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
         ) as export part header: Skin<Paint> {
-            text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
-                as export part title: Skin<Paint, Typography>
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
             slot tools
         }
         if empty {

@@ -120,6 +120,7 @@ component RadialMenuView(
                             disabled: item.disabled,
                             a11y_label: item.label,
                             role: .menu_item,
+                            hit: .none,
                             selectable: false,
                         ) as export part item: Skin<Paint, Typography, Motion>
                     }

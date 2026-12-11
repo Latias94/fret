@@ -81,6 +81,7 @@ export theme high_contrast for AppTokens {
         blur = 0px
     }
     control {
-        disabled_fill_mix = 0.14
+        disabled_fill_mix = 0.08
+        scroll_track_hover = #656565
     }
 }

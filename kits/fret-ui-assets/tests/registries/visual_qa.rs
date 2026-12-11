@@ -358,11 +358,13 @@ DataTable(
 }
 DataGrid(key: "data_grid", viewport_height: 56, tile_width: 106, w: 264px) {
     fill tile {
-        frame &tile_a(key: "tile_a", w: 106px, h: 54px) {
-            text &atlas("Atlas", key: "atlas", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
-        }
-        frame &tile_b(key: "tile_b", w: 106px, h: 54px) {
-            text &meshes("Meshes", key: "meshes", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
+        row(gap: $AppTokens.space.xs) {
+            col &tile_a(key: "tile_a", skin: GridTileSkin, w: 106px, h: 54px, align_y: .center) {
+                text &atlas("Atlas", key: "atlas", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
+            }
+            col &tile_b(key: "tile_b", skin: GridTileSkin, w: 106px, h: 54px, align_y: .center) {
+                text &meshes("Meshes", key: "meshes", color: $AppTokens.text.primary, font_size: $AppTokens.font.size_md)
+            }
         }
     }
 }

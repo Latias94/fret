@@ -163,7 +163,32 @@ component RenderQuality(inout selected: String? = "Balanced") wraps headless::Ra
     ) {
         text("Render quality", font_weight: 500, selectable: false)
         for quality in ["Draft", "Balanced", "High"] key quality {
-            row(skin: AppControl, item_key: quality, a11y_label: quality) as part item {
+            row &option(skin: AppControl, align_y: .center, item_key: quality, a11y_label: quality)
+                as part item {
+                frame(
+                    size: 16px,
+                    radius: $AppTokens.radius.pill,
+                    border: { width: 1px, color: $AppTokens.border.strong },
+                    bg: $AppTokens.surface.input,
+                    a11y: .decorative,
+                    hit: .none,
+                ) @visual_from(&option, .checked) {
+                    when .checked {
+                        bg: $AppTokens.accent.selection
+                        border_color: $AppTokens.accent.selection
+                    }
+                    frame(
+                        key: "radio_dot",
+                        size: 8px,
+                        anchor: .center,
+                        radius: $AppTokens.radius.pill,
+                        bg: $AppTokens.text.on_selection,
+                        opacity: 0.0,
+                        a11y: .decorative,
+                    ) @visual_from(&option, .checked) {
+                        when .checked { opacity: 1.0 }
+                    }
+                }
                 text(quality, selectable: false)
             }
         }
@@ -555,6 +580,7 @@ component GalleryCollections(hosted_collections: Bool) {
                 }
                 DataTable(
                     variant: .Card,
+                    show_header: false,
                     row_height: 32,
                     viewport_height: 96,
                     columns: export_columns ?? default_columns,

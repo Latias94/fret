@@ -1,5 +1,5 @@
 @fret(1)
-import { Icon, Icons } from "@fret_ui/icons"
+import { Icons } from "@fret_ui/icons"
 
 import { StudioTokens } from "../themes/dark.fret"
 
@@ -44,13 +44,15 @@ export component Breadcrumb(
         for item, index in items key item.id {
             if index > 0 {
                 slot separator {
-                    Icon(
-                        glyph: $Icons.chevron_right,
+                    icon(
+                        $Icons.chevron_right,
                         size: 12px,
                         color: $StudioTokens.text.muted,
-                        mirror_rtl: true,
+                        stroke_width: 3px,
                         a11y: .decorative,
-                    ) as part separator = root: Skin<Paint>
+                    ) as part separator {
+                        when .rtl { scale_x: -1.0 }
+                    }
                 }
             }
             if index + 1 == len(items) {

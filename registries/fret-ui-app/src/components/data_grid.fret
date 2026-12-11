@@ -46,6 +46,7 @@ component GridViewport(
         ...root,
         axis: .y,
         overscroll: .contain,
+        focusable: true,
         a11y_label: label,
         tile_width: tile_width * 1px,
         tile_height: tile_height * 1px,
@@ -94,28 +95,31 @@ export component DataGrid(
                 slot header
             }
         }
-        GridViewport(
-            label: label,
-            viewport_height: viewport_height,
-            tile_width: tile_width,
-            tile_height: tile_height,
-            header_height: header_height,
-            row_heights: row_heights,
-            column_widths: column_widths,
-            overscan: overscan,
-            sticky_headers: sticky_headers,
-            anchor_end: anchor_end,
-            selection <=>? selection,
-            pad: $AppTokens.space.sm,
-        ) as export part viewport = viewport {
-            if empty {
-                slot empty {
-                    text(empty_label, color: $AppTokens.text.secondary, selectable: false)
-                        as export part empty: Skin<Paint, Typography>
+        col(w: 100%, pad: $AppTokens.space.sm) {
+            GridViewport(
+                label: label,
+                viewport_height: viewport_height,
+                tile_width: tile_width,
+                tile_height: tile_height,
+                header_height: header_height,
+                row_heights: row_heights,
+                column_widths: column_widths,
+                overscan: overscan,
+                sticky_headers: sticky_headers,
+                anchor_end: anchor_end,
+                selection <=>? selection,
+            ) as export part viewport = viewport {
+                if empty {
+                    slot empty {
+                        text(empty_label, color: $AppTokens.text.secondary, selectable: false)
+                            as export part empty: Skin<Paint, Typography>
+                    }
+                }
+                flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.xs) {
+                    slot category
+                    slot tile
                 }
             }
-            slot category
-            slot tile
         }
     }
 }

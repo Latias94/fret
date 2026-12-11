@@ -112,6 +112,7 @@ export component DockTabBar(
                                     frame(
                                         w: 6dp,
                                         h: 6dp,
+                                        key: "dirty",
                                         radius: $StudioTokens.radius.pill,
                                         bg: $StudioTokens.dirty.indicator,
                                         item_key: tab.id,
@@ -127,15 +128,18 @@ export component DockTabBar(
                                     row(
                                         w: $StudioDensityTokens.density.input,
                                         h: $StudioDensityTokens.density.input,
+                                        key: "close",
                                         align_x: .center,
                                         align_y: .center,
                                         skin: DockCloseSkin,
+                                        opacity: tab.dirty ? 0.0 : 1.0,
                                         item_key: tab.id,
                                         disabled: tab.disabled,
                                         a11y_label: tab.close_label ?? f"Close {tab.label}",
                                     )
                                         as export part close: Skin<Paint>
                                         @visual_from(&dock_tab, .hover, .focused) {
+                                        when .hover || .focused { opacity: 1.0 }
                                         Icon(
                                             glyph: $Icons.dock_close,
                                             size: 14dp,

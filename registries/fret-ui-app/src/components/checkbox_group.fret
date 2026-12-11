@@ -7,8 +7,8 @@ import { ChoiceItem } from "./select.fret"
 
 import { ChoiceControlSkin } from "./checkbox.fret"
 
-skin GroupCheckboxSkin {
-    ...ChoiceControlSkin
+skin GroupCheckboxSkin(invalid: Bool = false) {
+    ...ChoiceControlSkin(invalid: invalid)
     when .checked && .disabled {
         bg: $AppTokens.surface.raised
         box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
@@ -40,7 +40,7 @@ export component CheckboxGroup(
             row &all(
                 key: "checkbox_group_all",
                 w: 100%,
-                skin: GroupCheckboxSkin,
+                skin: GroupCheckboxSkin(invalid: aria_invalid),
                 a11y_label: select_all_label,
                 aria_invalid: aria_invalid,
             ) as export part trigger: Skin<Paint, Typography> {
@@ -84,7 +84,7 @@ export component CheckboxGroup(
         for item in items key item.id {
             row &option(
                 w: 100%,
-                skin: GroupCheckboxSkin,
+                skin: GroupCheckboxSkin(invalid: aria_invalid),
                 item_key: item.id,
                 disabled: item.disabled,
                 a11y_label: item.label,

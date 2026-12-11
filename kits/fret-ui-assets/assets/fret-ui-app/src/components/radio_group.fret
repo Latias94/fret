@@ -48,7 +48,7 @@ export component RadioGroup(
                 row &option(
                     key: "radio_option",
                     w: orientation == "vertical" ? 100% : clamp(0px, .fit, 100%),
-                    skin: ChoiceControlSkin,
+                    skin: ChoiceControlSkin(invalid: aria_invalid),
                     item_key: item.id,
                     a11y_label: item.label,
                     disabled: item.disabled,

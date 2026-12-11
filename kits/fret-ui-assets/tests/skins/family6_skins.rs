@@ -709,10 +709,12 @@ export component Main() {
         }
         AssetGrid(virtualized: true, selection: picked, view_height: 48px, content_height: 48px) {
             on select(key) => emit choice(key)
-            fill {
+            fill virtual_rows {
                 row() {
                     AssetTile(asset_key: 7u64, label: "First asset", w: 60px, h: 48px)
+                        as part option = option
                     AssetTile(asset_key: 9223372036854775815u64, label: "Second asset", w: 60px, h: 48px)
+                        as part option = option
                 }
             }
         }

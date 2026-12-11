@@ -137,6 +137,7 @@ export component InputGroup(
         skin: FieldSkin,
         gap: $AppTokens.space.sm,
         align_y: .center,
+        overflow: .clip,
         ...root,
         aria_invalid: invalid,
     ) as export part frame: Skin<Paint, Typography> {
@@ -239,12 +240,15 @@ component NumberEditor(
         disabled: disabled,
     ) @visual_from(&editor, .focused, .readonly, .invalid) {
         slot prefix
-        row(
+        row &decrease(
             key: "number_decrease",
             skin: NumberStepSkin,
             a11y_label: t("fret-ui-app-number-field-decrease", args: { label: label }),
         ) as export part decrease: Skin<Paint> {
-            icon($Icons.minus, size: 16px, a11y: .decorative)
+            icon($Icons.minus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
+                @visual_from(&decrease, .disabled) {
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
         text &editor(
             "",
@@ -260,12 +264,15 @@ component NumberEditor(
         ) as export part input: Skin<Paint, Typography> {
             when invalid { aria_invalid: true }
         }
-        row(
+        row &increase(
             key: "number_increase",
             skin: NumberStepSkin,
             a11y_label: t("fret-ui-app-number-field-increase", args: { label: label }),
         ) as export part increase: Skin<Paint> {
-            icon($Icons.plus, size: 16px, a11y: .decorative)
+            icon($Icons.plus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
+                @visual_from(&increase, .disabled) {
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
         slot suffix
     }

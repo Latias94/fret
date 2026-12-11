@@ -132,6 +132,7 @@ export(package) component ScrubField<Value>(
 
     col &scrub(
         w: 1fr,
+        text_style: $StudioTokens.font.body,
         ...root,
         value <=>? value,
         allow_empty: allow_empty,
@@ -196,7 +197,11 @@ export(package) component ScrubField<Value>(
                 ) {}
             }
         }
-        text("", w: 1fr, color: $StudioTokens.status.danger, selectable: true) as part feedback
+        text("", w: 1fr, display: .none, color: $StudioTokens.status.danger, selectable: true)
+            as part feedback
+            @visual_from(&scrub, .invalid) {
+            when .invalid { display: .auto }
+        }
     }
 }
 

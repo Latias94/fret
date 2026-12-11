@@ -177,7 +177,7 @@ export component Gallery() {
                     label: "Scene objects",
                     selection <=> outliner_selection,
                     view_height: 96dp,
-                )
+                ) as part outliner = outliner
                 studio::AssetGrid &asset_library(
                     label: "Asset library",
                     assets: assets,
@@ -185,7 +185,7 @@ export component Gallery() {
                     tile_height: 60dp,
                     view_height: 132dp,
                     selection <=> studio_selected_asset,
-                ) {
+                ) as part asset_browser = asset_browser {
                     on select(key) => {
                         if let id = key {
                             emit fret_ui_studio_assets_select(id)
@@ -324,7 +324,7 @@ export component Gallery() {
             rows: log_entries ?? [],
             view_height: 72dp,
             filters: false,
-        ) {
+        ) as part console = console {
             on clear => emit fret_ui_studio_console_clear()
         }
         studio::StatusBar &scene_status(
