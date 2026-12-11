@@ -186,7 +186,7 @@ macro_rules! style_columns {
             })+
         }
 
-        #[allow(non_camel_case_types)]
+        #[expect(non_camel_case_types, reason = "Each generated variant matches its column name")]
         #[derive(Clone, Copy)]
         #[repr(u8)]
         enum Cold { $($scolumn,)+ $($ocolumn,)+ grid, calcs, cursors }

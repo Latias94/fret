@@ -34,6 +34,7 @@ type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
 struct ExtractionHooks<'a> {
     overlay: Option<&'a mut dyn PaintOverlay>,
     text_spans: Option<&'a mut TextPaintSpans>,
+    scroll_paint: Option<&'a mut ScrollPaint>,
 }
 
 impl ExtractionHooks<'_> {
@@ -506,8 +507,10 @@ pub fn extract_scroll_draw_list<'a>(
             paint_cache,
             scale,
             out,
-            ExtractionHooks::default(),
-            Some(&mut scroll),
+            ExtractionHooks {
+                scroll_paint: Some(&mut scroll),
+                ..ExtractionHooks::default()
+            },
         );
         if !scroll.unsupported && scroll.groups.is_empty() {
             paint_cache.scroll = Some(scroll);
@@ -591,11 +594,9 @@ fn extract<const PUBLIC: bool>(
         scale_factor,
         out,
         hooks,
-        None,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn extract_impl<const PUBLIC: bool>(
     tree: &UiTree,
     root: NodeId,
@@ -604,8 +605,8 @@ fn extract_impl<const PUBLIC: bool>(
     scale_factor: f32,
     out: &mut DrawList,
     mut hooks: ExtractionHooks<'_>,
-    mut scroll_paint: Option<&mut ScrollPaint>,
 ) {
+    let mut scroll_paint = hooks.scroll_paint.take();
     out.recycle_frame();
     let mapping = tree.surface_mapping(root);
     let scale_factor = mapping.map_or(scale_factor, SurfaceMapping::scale);

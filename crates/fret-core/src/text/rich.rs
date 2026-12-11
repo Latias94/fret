@@ -159,19 +159,18 @@ impl UiTree {
         {
             return false;
         }
-        let style = self.text_styles.entry(id).expect("live node").or_default();
+        let Some(entry) = self.text_styles.entry(id) else {
+            return false;
+        };
+        let style = entry.or_default();
         let paints = style.inline_token_paints.as_deref().unwrap_or_default();
         if let Some(index) = paints.iter().position(|paint| paint.slot == slot) {
             if paints[index].visual == visual {
                 return false;
             }
-            Arc::make_mut(
-                style
-                    .inline_token_paints
-                    .as_mut()
-                    .expect("paint slot exists"),
-            )[index]
-                .visual = visual;
+            if let Some(paints) = &mut style.inline_token_paints {
+                Arc::make_mut(paints)[index].visual = visual;
+            }
         } else {
             let mut paints = paints.to_vec();
             paints.push(RichTokenPaint { slot, visual });

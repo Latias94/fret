@@ -361,7 +361,9 @@ impl ScopeTree {
     }
 
     fn remove_row(columns: &mut ScopeColumns, id: ScopeId) {
-        let row = columns.rows.remove(&id).expect("registered scope row");
+        let Some(row) = columns.rows.remove(&id) else {
+            return;
+        };
         columns.ids.swap_remove(row);
         columns.nodes.swap_remove(row);
         columns.occupants.swap_remove(row);
@@ -1015,7 +1017,7 @@ impl UiTree {
         opening_seat: Option<SeatId>,
     ) -> u64 {
         let node = layer.root;
-        let occupant = self.occupant_epoch(node).expect("validated layer root");
+        let occupant = self.occupants.epoch(node);
         // A parked root can reopen using either presentation kind.
         self.scope_tree.close_presentation(node);
         let surface_scope = self.register_surface_scope(surface);

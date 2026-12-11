@@ -800,9 +800,8 @@ impl UiTree {
             .filter(|_| layer.kind == LayerKind::Menu)
             .and_then(|parent| self.layers.menu_group(parent))
             .unwrap_or(id);
-        let mut close = self.layers_to_close(None, |_, root| {
-            Some(root) == replacing || reopening && root == id
-        });
+        let mut close =
+            self.layers_to_close(|_, root| Some(root) == replacing || reopening && root == id);
         let mut sibling = (menu_group != id)
             .then_some(layer.parent_layer)
             .flatten()
@@ -820,7 +819,7 @@ impl UiTree {
         if sibling.is_some_and(Layer::needs_dismiss_receipt) {
             return Err(TreeError::InvalidLayer);
         }
-        let evicted = self.layers_to_close(None, |_, root| {
+        let evicted = self.layers_to_close(|_, root| {
             close.contains(&root) || sibling.is_some_and(|sibling| sibling.root == root)
         });
         let removed = |node| {
@@ -907,7 +906,7 @@ impl UiTree {
             mount,
             modal_panel: panel,
             menu_group,
-            mut close,
+            close,
             keep_visible,
             sibling,
             reopening,
@@ -923,13 +922,14 @@ impl UiTree {
         } = request;
         let id = layer.root;
         self.layers.next_command_openers.remove(&id);
-        if reopening {
-            self.close_exiting_layer_for_reopen(id);
-            close.retain(|root| *root != id);
+        let (phase, keep_visible) = if reopening {
+            self.reverse_exit(id);
+            (super::ClosePhase::Reopen(id), Some(id))
         } else {
             self.cancel_exit(id);
-        }
-        let recoveries = self.close_layer_set(close, LayerClose::Blur, None, keep_visible);
+            (super::ClosePhase::Immediate, keep_visible)
+        };
+        let recoveries = self.close_layer_set(close, LayerClose::Blur, phase, keep_visible);
         self.restore_layer_focus(recoveries, |_, _| true);
         if let Some(sibling) = sibling {
             let _ = self.retire_layer(sibling);

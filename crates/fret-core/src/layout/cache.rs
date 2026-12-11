@@ -31,8 +31,8 @@ impl<T> Default for Pool<T> {
 impl<T> Pool<T> {
     pub(super) fn insert(&mut self, value: T) -> u32 {
         if self.free == NO_SLOT {
-            let id = u32::try_from(self.slots.len()).expect("layout pool index");
-            assert!(id < 1 << 31, "layout pool exhausted");
+            assert!(self.slots.len() < 1 << 31, "layout pool exhausted");
+            let id = self.slots.len() as u32;
             self.slots.push(Slot::Used(value));
             id
         } else {
@@ -219,22 +219,18 @@ impl Pool<LayoutCache> {
 
         // Walk the clock from the front. A used size probe gets a second chance,
         // and the single final layout is pinned because it owns current child geometry.
-        let mut sizes = ids
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, id)| self.get(id).is_some_and(|entry| !entry.is_final()));
-        let first = sizes.clone().next().expect("cache has size probes");
-        let (index, victim) = sizes
-            .find(|&(_, id)| {
-                !self
-                    .get(id)
-                    .expect("live layout cache")
-                    .used
-                    .swap(false, Relaxed)
-            })
+        let mut sizes = ids.into_iter().enumerate().filter_map(|(index, id)| {
+            let probe = self.get(id).filter(|probe| !probe.is_final())?;
+            Some((index, id, probe))
+        });
+        let Some(first) = sizes.clone().next() else {
+            return false;
+        };
+        let (index, victim, probe) = sizes
+            .find(|(_, _, probe)| !probe.used.swap(false, Relaxed))
             .unwrap_or(first);
         if victim != tail {
-            let next = self.get(victim).expect("live layout cache").next;
+            let next = probe.next;
             if index == 0 {
                 *head = next;
             } else {

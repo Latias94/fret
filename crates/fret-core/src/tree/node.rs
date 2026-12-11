@@ -23,12 +23,9 @@ impl UiTree {
 impl NodeMut<'_> {
     /// Updates authoring provenance without invalidating presentation or accessibility.
     pub fn set_source_span(&mut self, span: crate::semantics::SourceSpan) {
-        self.tree
-            .semantics
-            .entry(self.id)
-            .expect("live node")
-            .or_default()
-            .source_span = Some(span);
+        if let Some(entry) = self.tree.semantics.entry(self.id) {
+            entry.or_default().source_span = Some(span);
+        }
     }
 }
 

@@ -21,10 +21,10 @@ pub use focus::{
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
-    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec, Layer,
-    LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy, PortalClip,
-    PortalHost, PortalModal, PresentationDestination, PresentationSeat, PresentationSource,
-    PresentationUpdate,
+    ChildExitPolicy, DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec,
+    Layer, LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy,
+    PortalClip, PortalHost, PortalModal, PresentationDestination, PresentationSeat,
+    PresentationSource, PresentationUpdate,
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,

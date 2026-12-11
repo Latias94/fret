@@ -1,7 +1,7 @@
 //! The node-local part of layout, presentation, and interaction eligibility.
 
 use crate::{
-    NodeId, PointerFilter, PseudoState, UiTree,
+    NodeId, PointerFilter, PseudoState, SeatId, UiTree,
     behaviors::{Interaction, LayerKind},
     layout::Display,
     semantics::SemanticsFlags as Flags,
@@ -157,8 +157,11 @@ impl UiTree {
     }
 
     pub(crate) fn is_text_selection_visible(&self, root: NodeId, id: NodeId) -> bool {
-        self.focused() == Some(id)
-            && self.selection_edit(id).is_some()
-            && self.can_interact_in(root, id, Interaction::Read)
+        self.visible_text_seat(root, id).is_some()
+    }
+
+    pub(crate) fn visible_text_seat(&self, root: NodeId, id: NodeId) -> Option<SeatId> {
+        self.text_selection_seat(root, id)
+            .filter(|&seat| self.can_interact_for_seat(root, seat, id, Interaction::Read))
     }
 }

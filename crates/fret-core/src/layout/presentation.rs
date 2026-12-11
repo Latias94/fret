@@ -4,9 +4,10 @@ use fret_render::Rect;
 use smallvec::SmallVec;
 
 use super::{
-    Display, Edges, LayoutScope, OverflowAnchor, Position, flattened_children, inset_rect,
+    Display, Edges, LayoutScope, LayoutState, OverflowAnchor, Position, flattened_children,
+    inset_rect, layout_root_of,
 };
-use crate::{NodeId, TreeError, UiTree, spatial::TransformSpace};
+use crate::{NodeId, TreeError, UiTree, behaviors::LayerStack, spatial::TransformSpace};
 
 pub(super) struct ScrollAnchor {
     scroller: NodeId,
@@ -20,6 +21,68 @@ pub(super) struct LayoutPublication {
     settled: bool,
     placement_metrics: bool,
     external: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct DeferredLayoutPost {
+    root: NodeId,
+    order: usize,
+    work: Option<LayoutPost>,
+}
+
+#[derive(Debug)]
+enum LayoutPost {
+    Geometry(NodeId),
+    QueryDisplay(NodeId),
+}
+
+impl LayoutState {
+    pub(super) fn defer_overlay_posts(&mut self, layers: &LayerStack) {
+        if layers.len() == 0 {
+            return;
+        }
+        let mut defer = |node, work| {
+            let root = layout_root_of(&self.nodes, node);
+            if !layers.is_positioned(root) {
+                return true;
+            }
+            self.overlay_posts.push(DeferredLayoutPost {
+                root,
+                order: self.overlay_posts.len(),
+                work: Some(work),
+            });
+            false
+        };
+        self.changed
+            .retain(|&node| defer(node, LayoutPost::Geometry(node)));
+        let mut display = self.queries.take_presentation();
+        display.retain(|&node| defer(node, LayoutPost::QueryDisplay(node)));
+        self.queries.return_presentation(display);
+        self.overlay_posts
+            .sort_unstable_by_key(|post| (post.root, post.order));
+    }
+
+    pub(super) fn resume_overlay_posts(&mut self, root: Option<NodeId>) -> bool {
+        let start = root.map_or(0, |root| {
+            self.overlay_posts.partition_point(|post| post.root < root)
+        });
+        let mut resumed = false;
+        for post in self.overlay_posts[start..]
+            .iter_mut()
+            .take_while(|post| root.is_none_or(|root| root == post.root))
+        {
+            match post.work.take() {
+                Some(LayoutPost::Geometry(node)) => self.changed.push(node),
+                Some(LayoutPost::QueryDisplay(node)) => self.queries.queue_presentation(node),
+                None => continue,
+            }
+            resumed = true;
+        }
+        if root.is_none() {
+            self.overlay_posts.clear();
+        }
+        resumed
+    }
 }
 
 struct PublicationGuard<'a> {
@@ -39,11 +102,13 @@ impl Drop for PublicationGuard<'_> {
 struct FeedbackGuard<'a> {
     tree: &'a mut UiTree,
     previous: bool,
+    previous_sticky_deferral: bool,
 }
 
 impl Drop for FeedbackGuard<'_> {
     fn drop(&mut self) {
         self.tree.layout.applying_feedback = self.previous;
+        self.tree.layout.deferring_sticky_offsets = self.previous_sticky_deferral;
     }
 }
 
@@ -136,10 +201,29 @@ impl UiTree {
 
     /// Applies changes derived from settled layout metrics without rearming layout feedback.
     pub fn with_layout_feedback<T>(&mut self, apply: impl FnOnce(&mut Self) -> T) -> T {
-        let previous = std::mem::replace(&mut self.layout.applying_feedback, true);
+        self.apply_layout_feedback(false, apply)
+    }
+
+    pub(super) fn with_layout_geometry_feedback<T>(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.apply_layout_feedback(true, apply)
+    }
+
+    fn apply_layout_feedback<T>(
+        &mut self,
+        defer_sticky: bool,
+        apply: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let layout = &mut self.layout;
+        let previous = std::mem::replace(&mut layout.applying_feedback, true);
+        let previous_sticky_deferral = layout.deferring_sticky_offsets;
+        layout.deferring_sticky_offsets |= defer_sticky;
         let guard = FeedbackGuard {
             tree: self,
             previous,
+            previous_sticky_deferral,
         };
         apply(guard.tree)
     }
@@ -149,11 +233,9 @@ impl UiTree {
         self.kind(id).ok_or(TreeError::MissingNode)?;
         if enabled {
             let previous = self.bounds(id);
-            self.layout
-                .resize_observers
-                .entry(id)
-                .expect("live node")
-                .or_insert(previous);
+            if let Some(entry) = self.layout.resize_observers.entry(id) {
+                entry.or_insert(previous);
+            }
         } else if self.layout.resize_observers.remove(id).is_some() {
             self.layout.resized_nodes.retain(|(node, _)| *node != id);
         }
@@ -193,11 +275,9 @@ impl UiTree {
         if self.styles.flags[id].display() != Display::Contents
             && self.styles.layout[id].position == Position::Sticky
         {
-            self.layout
-                .sticky_nodes
-                .entry(id)
-                .expect("live node")
-                .or_default();
+            if let Some(entry) = self.layout.sticky_nodes.entry(id) {
+                entry.or_default();
+            }
         } else if !self.layout.sticky_nodes.is_empty()
             && let Some(offset) = self.layout.sticky_nodes.remove(id)
         {
@@ -218,18 +298,32 @@ impl UiTree {
     }
 
     pub(crate) fn refresh_sticky_offsets(&mut self) {
-        self.refresh_sticky_offsets_in(None, |tree, node| {
-            tree.spatial_changed(node, true);
-        });
+        if self.layout.deferring_sticky_offsets {
+            return;
+        }
+        self.refresh_sticky_offsets_in(
+            |_, _| true,
+            |tree, node| {
+                tree.spatial_changed(node, true);
+            },
+        );
     }
 
     pub(super) fn refresh_layout_sticky_offsets(&mut self, root: Option<NodeId>) {
-        self.refresh_sticky_offsets_in(root, Self::publish_spatial_change);
+        self.refresh_sticky_offsets_in(
+            |tree, candidate| {
+                root.map_or_else(
+                    || !tree.layers.is_positioned(candidate),
+                    |root| root == candidate,
+                )
+            },
+            Self::publish_spatial_change,
+        );
     }
 
     pub(super) fn refresh_sticky_offsets_in(
         &mut self,
-        root: Option<NodeId>,
+        includes: impl Fn(&Self, NodeId) -> bool,
         mut changed: impl FnMut(&mut Self, NodeId),
     ) {
         if !self.has_sticky_nodes() {
@@ -251,8 +345,7 @@ impl UiTree {
                 depth += 1;
                 ancestor = parent;
             }
-            root.is_none_or(|root| root == ancestor)
-                .then_some((depth, id))
+            includes(self, ancestor).then_some((depth, id))
         }));
         ordered.sort_unstable();
         for (_, id) in ordered.drain(..) {
