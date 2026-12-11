@@ -1892,7 +1892,14 @@ impl vm::VmInputs for Inputs<'_> {
         } else {
             match opcode {
                 OP_LOAD_EXTERN => {
-                    let &(path, flags) = self.image.externs.get(&a)?;
+                    let Some(&(path, flags)) = self.image.externs.get(&a) else {
+                        return (ty & fret_loader::NULLABLE_TYPE_BIT != 0
+                            && self.image.bundle.taint(ty) == Some(TAINT_PUBLIC))
+                        .then_some(vm::InputValue {
+                            ty,
+                            value: vm::Input::Ui(&UiValue::Null),
+                        });
+                    };
                     let privacy = self.store.privacy(path)?;
                     let taint = self.image.bundle.taint(ty)?;
                     let expected = if flags & EXTERN_FLAG_IS_OUTER_SECRET != 0 {

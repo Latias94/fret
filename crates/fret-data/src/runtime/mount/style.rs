@@ -273,7 +273,14 @@ impl vm::VmInputs for Inputs<'_> {
                         value: vm::Input::Stored(value),
                     });
                 }
-                let external = self.mount.bus.externs.get(&a)?;
+                let Some(external) = self.mount.bus.externs.get(&a) else {
+                    return (ty & fret_loader::NULLABLE_TYPE_BIT != 0
+                        && self.image.bundle.taint(ty) == Some(TAINT_PUBLIC))
+                    .then_some(vm::InputValue {
+                        ty,
+                        value: vm::Input::Ui(&UiValue::Null),
+                    });
+                };
                 let privacy = self.store.privacy(external.path)?;
                 let taint = self.image.bundle.taint(ty)?;
                 let flags = external.descriptor.flags;

@@ -974,14 +974,19 @@ impl MountedBundle {
 
     pub(super) fn reap_row_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         let owner = (self.tree, self.root);
+        let mut retired = Vec::new();
         self.row_exits.retain(|exit| {
             if exit.is_running(tree, store, owner) {
                 true
             } else {
+                retired.extend(exit.nodes.iter().map(|&(_, id, _)| id));
                 retire_subtree(tree, store, exit.root);
                 false
             }
         });
+        for id in retired {
+            self.portal_bindings.remove(&id);
+        }
     }
 
     pub(super) fn reap_exit_removals(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -1865,10 +1870,16 @@ impl MountedBundle {
         candidate
             .pseudo_previews
             .retain(|id, (occupant, _)| managed.contains(id) && occupant.is_live_in(tree));
+        let exiting_portals: BTreeSet<_> = candidate
+            .row_exits
+            .iter()
+            .chain(&plan.closing)
+            .flat_map(|exit| exit.nodes.iter().map(|&(_, id, _)| id))
+            .collect();
         candidate.portal_bindings = std::mem::take(&mut self.portal_bindings);
         candidate
             .portal_bindings
-            .retain(|&id, _| managed.contains(&id));
+            .retain(|&id, _| managed.contains(&id) || exiting_portals.contains(&id));
         candidate.changed_properties.clear();
         candidate.inherit_control_changes(self, &managed);
         self.clear_event_routes(tree, store);
@@ -1907,6 +1918,9 @@ impl MountedBundle {
                 );
                 self.row_exits.push(exit);
             } else {
+                for &(_, id, _) in &exit.nodes {
+                    self.portal_bindings.remove(&id);
+                }
                 retire_subtree(tree, store, exit.root);
             }
         }
