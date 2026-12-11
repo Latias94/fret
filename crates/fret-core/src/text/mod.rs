@@ -1,6 +1,7 @@
 //! Native Parley text layout and per-node caches for measurement and drawing.
 
 mod bidi;
+mod buffer;
 mod cache;
 mod edit;
 mod effect;
@@ -172,23 +173,8 @@ impl<'a> From<&'a str> for TextContent<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Brush {
-    color: Option<Color>,
-    overline: bool,
-    decoration_color: Option<Color>,
-    background_color: Option<Color>,
-}
-
-impl Brush {
-    fn color(color: Color) -> Self {
-        Self {
-            color: Some(color),
-            ..Self::default()
-        }
-    }
-}
-
+// Parley retains glyph geometry. Span ink is resolved against its clusters at paint time.
+type Brush = ();
 type TextLayout = Layout<Brush>;
 
 // Declare each field, its default, and any conversion between authored and cached styles.
@@ -416,6 +402,7 @@ impl ResolvedTextStyle<'_> {
     }
 
     fn for_measurement(mut self) -> Self {
+        self.decoration.color = None;
         self.caret_color = None;
         self.selection_color = None;
         self.placeholder_color = None;
@@ -474,10 +461,10 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct RevisionRange { editor_incarnation: u64, doc_revision: DocRevision, start: usize, end: usize }
     #[derive()]
-    struct Composition { owned: ime::ImeRange, replaced: SmolStr, selection: history::EditSelection }
+    struct Composition { owned: ime::ImeRange, replaced: buffer::EditBuffer, selection: history::EditSelection }
     #[derive()]
     struct TextDocument {
-        draft: SmolStr, selection: history::EditSelection, revision: DocRevision,
+        draft: Arc<buffer::EditBuffer>, selection: history::EditSelection, revision: DocRevision,
         content_revision: u64, composition: Option<Composition>, history: history::EditHistory,
     }
     #[derive()]
@@ -485,19 +472,11 @@ records! {
     pub struct TextEditState {
         document: TextDocument, occupant_epoch: OccupantEpoch, editor_incarnation: u64,
         config: Option<TextEditConfig>, session: Option<session::EditorSession>, caret_elapsed: f32,
-        pending_change_echoes: std::collections::VecDeque<SmolStr>,
+        pending_change_echoes: std::collections::VecDeque<Arc<buffer::EditBuffer>>,
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         preferred_x: Option<f32>, published: bool, viewport: EditViewport,
         ime_commit: ime::ImeCommitState, ime_epoch: u64, text_run_epoch: u64,
-        secret_baseline: Option<SecretBaseline>,
-    }
-}
-
-struct SecretBaseline(SmolStr);
-
-impl std::fmt::Debug for SecretBaseline {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("<secret baseline>")
+        secret_baseline: Option<Arc<buffer::EditBuffer>>,
     }
 }
 

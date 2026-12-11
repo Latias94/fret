@@ -46,16 +46,17 @@ png = "0.18"
 pollster = "1"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 slotmap = "1"
 smallvec = "1"
 smol_str = "0.3"
-swash = { version = "0.2", default-features = false, features = ["std"] }
 taffy = { version = "0.16", default-features = false, features = ["std", "flexbox", "grid", "calc"] }
 thiserror = "2"
 toml = "1.2"
 ttf-noto-sans = "0.1"
 wgpu = "30.0.2"
 winit = "0.31.0-beta.4"
+zeno = "0.3"
 
 fret-syntax = { version = "0.2.0", path = "crates/fret-syntax" }
 fret-loader = { version = "0.2.0", path = "crates/fret-loader" }
@@ -88,9 +89,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.fontique]
-opt-level = 2
-
-[profile.dev.package.swash]
 opt-level = 2
 
 [profile.dev.package.zeno]

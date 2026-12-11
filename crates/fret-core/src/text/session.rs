@@ -1,6 +1,6 @@
-use smol_str::SmolStr;
+use std::sync::Arc;
 
-use super::{DocRevision, TextEditState};
+use super::{DocRevision, TextEditState, buffer::EditBuffer};
 use crate::{ChangeSource, NodeId, OccupantId, SeatId, SeatStamp, UiTree, behaviors::Interaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub(super) struct EditorOwner {
 #[derive(Debug)]
 pub(super) struct EditorSession {
     pub owner: EditorOwner,
-    pub baseline: SmolStr,
+    pub baseline: Arc<EditBuffer>,
 }
 
 /// Credentials for a deferred input operation against the current document and seat.

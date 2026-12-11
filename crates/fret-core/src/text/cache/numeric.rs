@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use fret_render::{GlyphKey, PositionedGlyph};
 use parley::{PositionedLayoutItem, fontique::QueryFont, layout::Glyph};
+use skrifa::{FontRef, MetadataProvider};
 use smallvec::SmallVec;
 
 use super::{
@@ -137,7 +138,7 @@ impl TextShaper {
         scale: f32,
     ) -> Option<NumericGlyphs> {
         let (primary, _) = self.primary_family(style)?;
-        let face = swash::FontRef::from_index(primary.blob.as_ref(), primary.index as usize)?;
+        let face = FontRef::from_index(primary.blob.as_ref(), primary.index).ok()?;
         let cmap = face.charmap();
         let mut bytes = SmallVec::<[u8; 24]>::from_slice(b"0123456789");
         bytes.extend(
@@ -148,7 +149,7 @@ impl TextShaper {
         let text = std::str::from_utf8(&bytes).ok()?;
         let mut ids = SmallVec::<[u16; 32]>::new();
         for byte in text.bytes() {
-            let id = cmap.map(char::from(byte));
+            let id = u16::try_from(cmap.map(byte)?.to_u32()).ok()?;
             if id == 0 {
                 return None;
             }

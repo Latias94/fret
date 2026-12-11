@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use etagere::{Allocation, BucketedAtlasAllocator, Size, size2};
-use swash::scale::image::Image;
+use fret_render::raster::RasterImage;
 
 use super::{IconVariant, PADDING, Variant};
 
@@ -137,7 +137,7 @@ impl Page {
         self.uploads.regions.clear();
     }
 
-    pub fn write(&mut self, [x, y, z]: [u32; 3], image: &Image) -> [u32; 2] {
+    pub fn write(&mut self, [x, y, z]: [u32; 3], image: &RasterImage) -> [u32; 2] {
         let (width, height) = (image.placement.width, image.placement.height);
         let size = wgpu::Extent3d {
             width: width + 2 * PADDING,

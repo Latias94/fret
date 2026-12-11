@@ -1,13 +1,11 @@
 use std::{collections::VecDeque, ops::Range};
 
-use parley::Affinity;
-use smol_str::SmolStr;
-
-use super::edit::{is_grapheme_boundary, replacement};
+use super::{buffer::EditBuffer, edit::is_grapheme_boundary};
 use crate::input::{KeyStroke, ShortcutPlatform};
+use parley::Affinity;
 
-const MAX_ENTRIES: usize = 64;
-const MAX_BYTES: usize = 64 * 1024;
+const MAX_ENTRIES: usize = 128;
+const MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EditSelection {
@@ -68,10 +66,8 @@ impl HistoryDirection {
 #[derive(Debug)]
 struct Edit {
     start: usize,
-    removed: String,
-    inserted: String,
-    before: EditSelection,
-    after: EditSelection,
+    removed: EditBuffer,
+    inserted: EditBuffer,
 }
 
 impl Edit {
@@ -79,39 +75,83 @@ impl Edit {
         self.removed.len() + self.inserted.len()
     }
 
-    fn coalesce(
-        &mut self,
-        kind: EditKind,
-        start: usize,
-        removed: &str,
-        inserted: &str,
-        [before, after]: [EditSelection; 2],
-    ) -> bool {
-        if self.after != before || self.byte_len() + removed.len() + inserted.len() > MAX_BYTES {
-            return false;
-        }
+    fn coalesce(&mut self, kind: EditKind, start: usize, removed: &str, inserted: &str) -> bool {
         match kind {
             EditKind::Typing if removed.is_empty() && start == self.start + self.inserted.len() => {
-                self.inserted.push_str(inserted);
+                self.inserted.append(inserted);
             }
             EditKind::Backspace if start + removed.len() == self.start => {
-                self.removed.insert_str(0, removed);
+                self.removed.prepend(removed);
                 self.start = start;
             }
-            EditKind::Delete if start == self.start => self.removed.push_str(removed),
+            EditKind::Delete if start == self.start => self.removed.append(removed),
             _ => return false,
         }
-        self.after = after;
         true
     }
+
+    fn replay(&self, direction: HistoryDirection, draft: &str) -> Option<EditBuffer> {
+        let (expected, inserted) = match direction {
+            HistoryDirection::Undo => (&self.inserted, &self.removed),
+            HistoryDirection::Redo => (&self.removed, &self.inserted),
+        };
+        let range = self.start..self.start.checked_add(expected.len())?;
+        if draft.get(range.clone())? != expected.as_str() {
+            return None;
+        }
+        EditBuffer::replacement(draft, range, inserted)
+    }
+}
+
+#[derive(Debug)]
+struct Transaction {
+    first: Edit,
+    following: Vec<Edit>,
+    before: EditSelection,
+    after: EditSelection,
+    bytes: usize,
+}
+
+impl Transaction {
+    fn replay(
+        &self,
+        direction: HistoryDirection,
+        original: &str,
+    ) -> Option<(EditBuffer, EditSelection)> {
+        let mut draft = None;
+        let mut apply = |edit: &Edit| {
+            draft = Some(edit.replay(direction, draft.as_deref().unwrap_or(original))?);
+            Some(())
+        };
+        let selection = match direction {
+            HistoryDirection::Undo => {
+                self.following.iter().rev().try_for_each(&mut apply)?;
+                apply(&self.first)?;
+                self.before
+            }
+            HistoryDirection::Redo => {
+                apply(&self.first)?;
+                self.following.iter().try_for_each(apply)?;
+                self.after
+            }
+        };
+        Some((draft?, selection))
+    }
+}
+
+#[derive(Debug)]
+struct UndoGroup {
+    depth: usize,
+    recorded: bool,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct EditHistory {
-    edits: VecDeque<Edit>,
+    edits: VecDeque<Transaction>,
     applied: usize,
     bytes: usize,
     group: Option<EditKind>,
+    explicit: Option<UndoGroup>,
 }
 
 impl EditHistory {
@@ -121,6 +161,35 @@ impl EditHistory {
 
     pub(super) fn stop_coalescing(&mut self) {
         self.group = None;
+    }
+
+    pub(super) fn finish_groups(&mut self) {
+        self.stop_coalescing();
+        self.explicit = None;
+    }
+
+    pub(super) fn begin_group(&mut self) -> bool {
+        let group = self.explicit.get_or_insert(UndoGroup {
+            depth: 0,
+            recorded: false,
+        });
+        let Some(depth) = group.depth.checked_add(1) else {
+            return false;
+        };
+        group.depth = depth;
+        self.stop_coalescing();
+        true
+    }
+
+    pub(super) fn end_group(&mut self) -> bool {
+        let Some(group) = &mut self.explicit else {
+            return false;
+        };
+        group.depth -= 1;
+        if group.depth == 0 {
+            self.finish_groups();
+        }
+        true
     }
 
     pub(super) fn record(
@@ -135,54 +204,68 @@ impl EditHistory {
             self.stop_coalescing();
             return false;
         }
-        let bytes = removed.len().saturating_add(inserted.len());
-        if bytes > MAX_BYTES {
-            self.clear();
-            return true;
-        }
+        let bytes = removed.len() + inserted.len();
         self.bytes -= self
             .edits
             .drain(self.applied..)
-            .map(|edit| edit.byte_len())
+            .map(|transaction| transaction.bytes)
             .sum::<usize>();
-        let coalesced = self.group == Some(kind)
-            && self
-                .edits
-                .back_mut()
-                .is_some_and(|edit| edit.coalesce(kind, start, removed, inserted, selection));
-        if !coalesced {
-            if self.edits.len() == MAX_ENTRIES {
-                self.evict_oldest();
+        let edit = || Edit {
+            start,
+            removed: removed.into(),
+            inserted: inserted.into(),
+        };
+        let [before, after] = selection;
+        let explicit = self.explicit.as_ref().is_some_and(|group| group.recorded);
+        let coalesce = self.group == Some(kind);
+        let appended = self.edits.back_mut().is_some_and(|transaction| {
+            let previous = transaction
+                .following
+                .last_mut()
+                .unwrap_or(&mut transaction.first);
+            let merged = coalesce
+                && transaction.after == before
+                && previous.byte_len() + bytes <= MAX_BYTES
+                && previous.coalesce(kind, start, removed, inserted);
+            if !merged && !explicit {
+                return false;
             }
-            let [before, after] = selection;
-            self.edits.push_back(Edit {
-                start,
-                removed: removed.to_owned(),
-                inserted: inserted.to_owned(),
+            if !merged {
+                transaction.following.push(edit());
+            }
+            transaction.after = after;
+            transaction.bytes += bytes;
+            true
+        });
+        if !appended {
+            self.edits.push_back(Transaction {
+                first: edit(),
+                following: Vec::new(),
                 before,
                 after,
+                bytes,
             });
         }
         self.bytes += bytes;
-        while self.bytes > MAX_BYTES {
-            self.evict_oldest();
+        // A large paste or programmatic transaction is still the next undo step.
+        while self.edits.len() > MAX_ENTRIES || self.edits.len() > 1 && self.bytes > MAX_BYTES {
+            if let Some(oldest) = self.edits.pop_front() {
+                self.bytes -= oldest.bytes;
+            }
         }
         self.applied = self.edits.len();
+        if let Some(group) = &mut self.explicit {
+            group.recorded = true;
+        }
         self.group = (kind != EditKind::Isolated).then_some(kind);
         true
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some(edit) = self.edits.pop_front() {
-            self.bytes -= edit.byte_len();
-        }
     }
 
     pub(super) fn step(
         &mut self,
         direction: HistoryDirection,
         draft: &str,
-    ) -> Option<(SmolStr, EditSelection)> {
+    ) -> Option<(EditBuffer, EditSelection)> {
         // The cursor selects the adjacent edit on the branch. An authoritative write
         // clears the branch and a new edit drains the redo tail.
         let (index, applied) = match direction {
@@ -192,16 +275,7 @@ impl EditHistory {
             }
             HistoryDirection::Redo => (self.applied, self.applied.checked_add(1)?),
         };
-        let edit = self.edits.get(index)?;
-        let (expected, inserted, selection) = match direction {
-            HistoryDirection::Undo => (&edit.inserted, &edit.removed, edit.before),
-            HistoryDirection::Redo => (&edit.removed, &edit.inserted, edit.after),
-        };
-        let range = edit.start..edit.start.checked_add(expected.len())?;
-        if draft.get(range.clone())? != expected {
-            return None;
-        }
-        let draft = replacement(draft, range, inserted)?;
+        let (draft, selection) = self.edits.get(index)?.replay(direction, draft)?;
         if !selection
             .bytes
             .into_iter()
@@ -210,7 +284,7 @@ impl EditHistory {
             return None;
         }
         self.applied = applied;
-        self.stop_coalescing();
+        self.finish_groups();
         Some((draft, selection))
     }
 }
@@ -237,5 +311,27 @@ mod tests {
             assert_eq!(history.applied, 0);
         }
         assert_eq!(history.step(Redo, "é字"), Some(("é😀".into(), after)));
+    }
+
+    #[test]
+    fn replay_validates_the_entire_group_before_advancing_history() {
+        let mut history = EditHistory::default();
+        let caret = EditSelection::at(0);
+        assert!(history.begin_group());
+        assert!(history.record(0, "a", "é", [caret; 2], EditKind::Isolated));
+        assert!(history.record(2, "b", "字", [caret; 2], EditKind::Isolated));
+        assert!(history.end_group());
+        assert!(history.step(HistoryDirection::Undo, "û字").is_none());
+        assert_eq!(history.applied, 1);
+        assert_eq!(
+            history.step(HistoryDirection::Undo, "é字"),
+            Some(("ab".into(), caret))
+        );
+        assert!(history.step(HistoryDirection::Redo, "ax").is_none());
+        assert_eq!(history.applied, 0);
+        assert_eq!(
+            history.step(HistoryDirection::Redo, "ab"),
+            Some(("é字".into(), caret))
+        );
     }
 }

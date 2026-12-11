@@ -3,6 +3,8 @@ mod fallback;
 mod features;
 mod numeric;
 mod prompts;
+#[cfg(test)]
+mod raster_tests;
 mod run_paint;
 mod short;
 pub use fallback::CjkLocale;
@@ -16,6 +18,7 @@ use std::{
 };
 
 use entries::LayoutEntries;
+use fallback::FontRange;
 use fret_render::{
     DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PixelSnap, PositionedGlyph,
     Rect,
@@ -32,9 +35,13 @@ use parley::{
     TextWrapMode,
 };
 use prompts::{KeycapLabel, paint_inline_prompts};
-use run_paint::{GlyphPaint, GlyphRunPaint};
+use run_paint::{GlyphPaint, GlyphRunPaint, PaintSpans};
 use rustc_hash::{FxHashMap, FxHasher};
 use short::ShortLayouts;
+use skrifa::{
+    FontRef, MetadataProvider,
+    instance::{LocationRef, NormalizedCoord, Size},
+};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
@@ -47,6 +54,7 @@ use super::{
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, positive_or,
+    rich::LayoutSpan,
     semantics::shape_runs,
     typography::{
         VisualGroup, display_lines, line_advance, line_count, needs_ellipsis, visual_groups,
@@ -80,6 +88,11 @@ struct PrepareUse {
 const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_PLACEHOLDER_BUDGET: usize = 256 * 1024;
 const ELLIPSIS: &str = "…";
+fn cap_height_ratio(font: &FontRef<'_>, coords: LocationRef<'_>) -> Option<f32> {
+    let height = font.metrics(Size::new(1.0), coords).cap_height?;
+    (height.is_finite() && height > 0.0).then_some(height)
+}
+
 const FALLBACK_CAP_HEIGHT_RATIO: f32 = 0.7;
 const FALLBACK_GENERICS: [GenericFamily; 5] = [
     GenericFamily::SystemUi,
@@ -673,14 +686,17 @@ impl TextShaper {
         );
         let id = self.instances.len() as u32;
         let normalized_coords: Vec<_> = coords.collect();
-        let cap_height_ratio = swash::FontRef::from_index(face.data.as_ref(), face.index as usize)
-            .map(|font| {
-                let metrics = font.metrics(&normalized_coords);
-                metrics.cap_height / f32::from(metrics.units_per_em)
+        let cap_height_ratio = FontRef::from_index(face.data.as_ref(), face.index)
+            .ok()
+            .and_then(|face| {
+                let coords = normalized_coords
+                    .iter()
+                    .copied()
+                    .map(NormalizedCoord::from_bits)
+                    .collect::<SmallVec<[NormalizedCoord; 8]>>();
+                cap_height_ratio(&face, LocationRef::new(&coords))
             })
-            .map_or(FALLBACK_CAP_HEIGHT_RATIO, |ratio| {
-                positive_or(ratio, FALLBACK_CAP_HEIGHT_RATIO)
-            });
+            .unwrap_or(FALLBACK_CAP_HEIGHT_RATIO);
         self.instances.push(GlyphFont {
             face: face.clone(),
             normalized_coords,
@@ -772,10 +788,11 @@ impl TextShaper {
         text: &'a str,
         style: ResolvedTextStyle<'_>,
         scale: f32,
+        regions: &[FontRange<'_>],
     ) -> RangedBuilder<'a, Brush> {
         // Parley quantizes vertical metrics. Glyph advances and pen x remain fractional
         // for the renderer's quarter-pixel x masks, including at fractional surface scales.
-        let mut builder = self.font_builder(text, style, scale, true);
+        let mut builder = self.font_builder(text, style, scale, regions);
         builder.set_base_direction(match style.direction {
             TextDirection::Auto | TextDirection::Inherit => BaseDirection::Auto,
             TextDirection::Ltr => BaseDirection::Ltr,
@@ -805,7 +822,6 @@ impl TextShaper {
                 settings.as_slice(),
             )));
         }
-        run_paint::push_default_decoration(&mut builder, style.decoration);
         builder.push_default(if style.wraps() {
             TextWrapMode::Wrap
         } else {
@@ -881,18 +897,30 @@ impl TextShaper {
         });
         let presentation = presentation.shaping_key();
         let (style, scale) = style.normalized(scale);
+        let rich = rich.filter(|_| !presentation.is_masked());
         let same_rich = match (entry.rich.as_ref(), rich) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if (same_rich || presentation.mask.is_some())
+        let same_shape = same_rich
+            || entry
+                .rich
+                .as_ref()
+                .zip(rich)
+                .is_some_and(|(a, b)| a.same_shape(b));
+        if same_shape
             && entry.presentation == presentation
             && entry.matches(text, style, scale, self.font_db_rev)
             && entry
                 .numeric
                 .is_none_or(|line| numeric_width.is_some_and(|width| line.fits(style, width)))
         {
+            if !same_rich {
+                entry.rich = rich.cloned();
+                entry.glyph_key = None;
+                return true;
+            }
             return false;
         }
         let map = match presentation.mask {
@@ -919,7 +947,6 @@ impl TextShaper {
                 display_map(text, style, ranges, entry.map.take())
             }
         };
-        let rich = rich.filter(|_| !presentation.is_masked());
         let style_changed = entry.font_rev != Some(self.font_db_rev)
             || entry.scale() != scale
             || entry.style() != style;
@@ -1041,36 +1068,40 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) {
-        let settings = features::FeatureSettings::new(style);
-        let mut primary = settings
-            .is_scoped()
-            .then(|| self.primary_family(style))
-            .flatten();
-        let scope_features = primary.is_some();
+        let spans: SmallVec<[LayoutSpan<'_>; 4]> = rich
+            .into_iter()
+            .flat_map(|rich| rich.layout_spans(map, text.len()))
+            .collect();
+        let regions = FontRange::for_text(text.len(), &spans);
+        let mut features: SmallVec<[features::FeatureRange; 4]> = regions
+            .iter()
+            .map(|region| {
+                features::FeatureRange::new(region.range.clone(), region.features, style, || {
+                    self.primary_family_for(style, region.features.and(region.family))
+                })
+            })
+            .collect();
         let optical_cap_height = rich
             .filter(|rich| rich.inline_boxes.iter().any(|slot| slot.baseline.is_none()))
             .map(|_| {
-                let primary = primary
-                    .as_ref()
-                    .map(|(font, _)| font.clone())
-                    .or_else(|| self.primary_family(style).map(|(font, _)| font));
+                let primary = self.primary_family(style).map(|(font, _)| font);
                 let ratio = primary.and_then(|font| {
-                    let face = swash::FontRef::from_index(font.blob.as_ref(), font.index as usize)?;
+                    let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
                     let settings = style
                         .font_variations
                         .iter()
-                        .map(|&(tag, value)| (u32::from_be_bytes(tag), value));
-                    let coords: SmallVec<[i16; 8]> =
-                        face.variations().normalized_coords(settings).collect();
-                    let metrics = face.metrics(&coords);
-                    Some(metrics.cap_height / f32::from(metrics.units_per_em))
+                        .map(|(tag, value)| (skrifa::Tag::new(tag), *value));
+                    let location = face.axes().location(settings);
+                    cap_height_ratio(&face, (&location).into())
                 });
                 style.font_size * positive_or(ratio.unwrap_or_default(), FALLBACK_CAP_HEIGHT_RATIO)
             });
-        let mut excluded = features::Exclusions::new();
-        loop {
-            let mut builder = self.builder(text, style, scale);
-            settings.apply(&mut builder, scope_features, &excluded);
+        for pass in 0..2 {
+            let mut builder = self.builder(text, style, scale, &regions);
+            for features in &features {
+                features.apply(&mut builder);
+            }
+            run_paint::push_span_metrics(&mut builder, &spans);
             Self::build_layout(
                 builder,
                 layout,
@@ -1078,10 +1109,9 @@ impl TextShaper {
                 (style, scale),
                 optical_cap_height,
             );
-            let Some(primary) = primary.take() else { break };
-            layout.break_all_lines(None);
-            excluded = features::fallback_ranges(layout, &primary, &mut self.fonts.source_cache);
-            if excluded.is_empty() {
+            if pass != 0
+                || !features::exclude_fallbacks(layout, &mut features, &mut self.fonts.source_cache)
+            {
                 break;
             }
         }
@@ -1104,7 +1134,6 @@ impl TextShaper {
                         .then_some(false)
                 }));
             }
-            run_paint::push_spans(&mut builder, rich, map, text.len(), style.decoration);
             let mut inserted = SmallVec::<[usize; 4]>::new();
             for slot in &rich.inline_boxes {
                 let valid = rich
@@ -1492,7 +1521,7 @@ impl TextLayoutCache {
     /// Registers shared font data after existing generic families and returns the accepted face count.
     pub fn register_font_blob(&mut self, data: Blob<u8>) -> usize {
         let fonts = &mut self.shaper.fonts.collection;
-        let registered = fonts.register_fonts(data, None);
+        let registered = fonts.register_fonts(data.clone(), None);
         let count = registered.iter().map(|(_, faces)| faces.len()).sum();
         if count == 0 {
             return 0;
@@ -1508,6 +1537,21 @@ impl TextLayoutCache {
                 }
             }
             fonts.set_generic_families(generic, families.into_iter());
+        }
+        let mut color_families: SmallVec<[_; 4]> =
+            fonts.generic_families(GenericFamily::Emoji).collect();
+        for (family, faces) in registered {
+            if !color_families.contains(&family)
+                && faces.iter().any(|face| {
+                    FontRef::from_index(data.as_ref(), face.index())
+                        .is_ok_and(|font| fallback::color_font(&font))
+                })
+            {
+                color_families.push(family);
+            }
+        }
+        if !color_families.is_empty() {
+            fonts.set_generic_families(GenericFamily::Emoji, color_families.into_iter());
         }
         self.shaper.bump_font_revision();
         count
@@ -2009,7 +2053,7 @@ impl TextLayoutCache {
             numeric_width: (purpose == ShapePurpose::Display && !track_reveal)
                 .then(|| max_width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite)),
         };
-        let reshaped = self.shaper.prepare(
+        let updated = self.shaper.prepare(
             key,
             entry,
             content,
@@ -2037,7 +2081,7 @@ impl TextLayoutCache {
             && (entry.numeric.is_some()
                 || (!track_groups || entry.has_reveal_groups)
                     && entry.modifier_unit == modifier_unit);
-        if !reshaped && entry.line_width == Some(width) && reuse_glyphs {
+        if !updated && entry.line_width == Some(width) && reuse_glyphs {
             return entries.finish_reused(key);
         }
         self.shaper.reflow(entry, width);
@@ -2051,7 +2095,14 @@ impl TextLayoutCache {
         entry.runs.clear();
         entry.reveal_groups.clear();
         let decoration = entry.style.decoration;
-        let styled = entry.rich.is_some() || !decoration.line.is_empty();
+        let paint_spans = entry
+            .rich
+            .as_ref()
+            .map_or_else(PaintSpans::default, |rich| {
+                PaintSpans::new(rich, entry.map.as_deref(), entry.layout.text_len())
+            });
+        let styled = !paint_spans.is_empty() || !decoration.line.is_empty();
+        let track_clusters = track_groups || !paint_spans.is_empty();
         let editor_line = entry.editor_line(&entry.layout);
         let units = ModifierUnits::new(modifier_unit, &entry.text, entry.layout.lines().count());
         let mut append = |glyph_run: GlyphRun<'_, Brush>,
@@ -2074,26 +2125,48 @@ impl TextLayoutCache {
                 .take(range.start)
                 .map(|glyph| glyph.advance)
                 .sum::<f32>();
-            let mut advance = 0.0;
-            entry.glyphs.extend(glyphs.take(range.len()).map(|glyph| {
-                advance += glyph.advance;
-                PositionedGlyph {
-                    key: GlyphKey {
-                        font_id,
-                        glyph_id: u16::try_from(glyph.id).unwrap_or(0),
-                        size_px_q4,
-                    },
-                    x: (glyph.x + dx) / scale,
-                    y: (glyph.y + dy) / scale,
+            let mut x = glyph_run.offset() + skipped + dx;
+            let left = x;
+            let mut append_span = |count, span| {
+                let first = entry.glyphs.len();
+                let mut advance = 0.0;
+                entry
+                    .glyphs
+                    .extend(glyphs.by_ref().take(count).map(|glyph| {
+                        advance += glyph.advance;
+                        PositionedGlyph {
+                            key: GlyphKey {
+                                font_id,
+                                glyph_id: u16::try_from(glyph.id).unwrap_or(0),
+                                size_px_q4,
+                            },
+                            x: (glyph.x + dx) / scale,
+                            y: (glyph.y + dy) / scale,
+                        }
+                    }));
+                if styled && first < entry.glyphs.len() {
+                    entry.runs.push(GlyphRunPaint::new(
+                        &glyph_run,
+                        first..entry.glyphs.len(),
+                        [x, advance],
+                        [dy, block[0], block[1]],
+                        scale,
+                        (decoration, span),
+                    ));
                 }
-            }));
-            let x = glyph_run.offset() + skipped + dx;
+                x += advance;
+            };
+            if marker_source.is_some() || paint_spans.is_empty() {
+                append_span(range.len(), Default::default());
+            } else {
+                paint_spans.split(groups, prior + range.start..prior + range.end, append_span);
+            }
             if track_groups && start != entry.glyphs.len() {
                 if let Some(marker_source) = marker_source {
                     entry.reveal_groups.push(RevealGroup {
                         glyphs: start..entry.glyphs.len(),
                         source_end: marker_source,
-                        x: x / scale..(x + advance) / scale,
+                        x: left / scale..x / scale,
                         modifier_position: units.position(marker_source.saturating_sub(1), line),
                     });
                 } else {
@@ -2121,17 +2194,6 @@ impl TextLayoutCache {
                     }
                 }
             }
-            if styled && start != entry.glyphs.len() {
-                entry.runs.push(GlyphRunPaint::new(
-                    &glyph_run,
-                    start..entry.glyphs.len(),
-                    x,
-                    advance,
-                    (dy, block[0], block[1]),
-                    scale,
-                    decoration,
-                ));
-            }
         };
         let (limit, ellipsis) = if preserve_text {
             (None, None)
@@ -2149,7 +2211,7 @@ impl TextLayoutCache {
         )
         .enumerate()
         {
-            if track_groups {
+            if track_clusters {
                 groups.clear();
                 groups.extend(visual_groups(line).filter(|group| !group.glyphs.is_empty()));
             }
@@ -2216,14 +2278,14 @@ impl TextLayoutCache {
                 let mut prior = 0;
                 for item in line.items() {
                     if let PositionedLayoutItem::GlyphRun(run) = item {
-                        let count = if track_groups {
+                        let count = if track_clusters {
                             run.glyphs().count()
                         } else {
                             0
                         };
                         append(
                             run,
-                            0..usize::MAX,
+                            0..if track_clusters { count } else { usize::MAX },
                             [0.0, dy],
                             block,
                             (&groups, prior, None, line_index),
@@ -2581,7 +2643,7 @@ fn paint_entry(
             run.paint_marks(
                 out,
                 glyph_paint.origin,
-                fill.modulate_alpha(glyph_paint.opacity),
+                (fill, glyph_paint.style.decoration.color),
                 glyph_paint.opacity,
                 x.as_ref(),
             );
@@ -2830,9 +2892,9 @@ mod tests {
     fn inter_vertical_auto_hinting_concentrates_horizontal_ink_without_changing_advances() {
         use fret_render::{
             Affine2d,
-            raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
+            raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT, RasterImage},
         };
-        use swash::scale::{Render, ScaleContext, Source, image::Image};
+        use skrifa::Tag;
 
         let mut cache = TextLayoutCache::new();
         assert_eq!(cache.register_font_bytes(INTER), 1);
@@ -2840,12 +2902,12 @@ mod tests {
         let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
         let key = (tree.id(), node);
         let style = TextStyle::default().with(|style| style.font_family = "Inter Variable".into());
-        let face = swash::FontRef::from_index(INTER, 0).unwrap();
+        let face = FontRef::from_index(INTER, 0).unwrap();
         for tag in [*b"fpgm", *b"prep", *b"cvt "] {
-            assert!(face.table(u32::from_be_bytes(tag)).is_none());
+            assert!(face.table_data(Tag::new(&tag)).is_none());
         }
 
-        let strongest_row = |image: &Image| {
+        let strongest_row = |image: &RasterImage| {
             let width = image.placement.width as usize;
             image
                 .data
@@ -2862,7 +2924,6 @@ mod tests {
                 / (width - 2) as f32
         };
         let mut rasterizer = GlyphRasterizer::default();
-        let mut reference = ScaleContext::new();
         for ppem in [12.0, 14.0] {
             let glyphs: Vec<_> = cache
                 .shape_glyph_runs(key, "TTT", style.resolved(ppem), None, 1.0)
@@ -2883,22 +2944,23 @@ mod tests {
             let variant = place(1.0);
             assert!(variant.hint_mode);
             assert!(!place(2.0).hint_mode);
-            let mut hinted = Image::new();
+            let mut hinted = RasterImage::new();
             let bitmap = rasterizer
                 .scale(cache.font_scope(), font, variant, MAX_MASK_EXTENT)
                 .unwrap()
                 .render_into(&mut hinted)
                 .unwrap();
             assert!(!bitmap.hint_independent);
-            let unhinted = Render::new(&[Source::Outline])
-                .render(
-                    &mut reference
-                        .builder(face)
-                        .size(ppem)
-                        .normalized_coords(font.normalized_coords.iter())
-                        .build(),
-                    glyphs[0].key.glyph_id,
+            let mut unhinted = RasterImage::new();
+            rasterizer
+                .scale(
+                    cache.font_scope(),
+                    font,
+                    variant.unhinted(),
+                    MAX_MASK_EXTENT,
                 )
+                .unwrap()
+                .render_into(&mut unhinted)
                 .unwrap();
             let aligned = strongest_row(&hinted);
             let original = strongest_row(&unhinted);

@@ -1,4 +1,4 @@
-use swash::scale::image::Image;
+use fret_render::raster::RasterImage;
 
 pub(super) const SPREAD: u32 = 6;
 const FAR: f64 = 1e12;
@@ -13,7 +13,7 @@ pub(super) struct DistanceField {
 }
 
 impl DistanceField {
-    pub(super) fn encode(&mut self, image: &mut Image) {
+    pub(super) fn encode(&mut self, image: &mut RasterImage) {
         let padding = SPREAD as usize;
         let old_width = image.placement.width as usize;
         let old_height = image.placement.height as usize;

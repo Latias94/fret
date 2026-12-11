@@ -1047,10 +1047,13 @@ mod tests {
                 skew_degrees: None,
             })
         });
-        let space = swash::FontRef::from_index(font, 0)
+        use skrifa::MetadataProvider;
+        let space = skrifa::FontRef::from_index(font, 0)
             .unwrap()
             .charmap()
-            .map(' ');
+            .map(' ')
+            .unwrap_or_default()
+            .to_u32() as u16;
         let mut list = DrawList::new();
         list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
             0.0, 0.0, 32.0, 24.0,
@@ -1142,7 +1145,8 @@ mod tests {
             scale_factor: 1.0,
         };
         let data = font_test_data::AHEM;
-        let font = swash::FontRef::from_index(data, 0).unwrap();
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::from_index(data, 0).unwrap();
         let mut pinned = renderer.create_pass_state();
         let mut work = renderer.create_pass_state();
         let fonts = font_resolver(|_| {
@@ -1163,7 +1167,7 @@ mod tests {
                 &[PositionedGlyph {
                     key: GlyphKey {
                         font_id: 0,
-                        glyph_id: font.charmap().map(glyph),
+                        glyph_id: font.charmap().map(glyph).unwrap_or_default().to_u32() as u16,
                         size_px_q4: size * 16,
                     },
                     x: 8.0,

@@ -18,11 +18,12 @@ exclude = ["/tests/"]
 workspace = true
 
 [features]
-raster = ["dep:skrifa", "dep:swash"]
+raster = ["dep:png", "dep:skrifa", "dep:zeno"]
 
 [dependencies]
 bytemuck = { workspace = true }
+png = { workspace = true, optional = true }
 serde = { workspace = true }
-skrifa = { version = "0.50", default-features = false, features = ["std"], optional = true }
+skrifa = { workspace = true, optional = true }
 smallvec = { workspace = true }
-swash = { workspace = true, optional = true, features = ["render"] }
+zeno = { workspace = true, optional = true }

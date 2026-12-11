@@ -811,27 +811,26 @@ impl FontBounds {
 
 fn font_ink_bounds(fonts: &TextLayoutCache, id: u32) -> Option<Rect> {
     let source = fonts.resolve_font(id)?;
-    let face = swash::FontRef::from_index(source.data, source.index as usize)?;
-    let table = |tag| face.table(swash::tag_from_bytes(tag));
+    use skrifa::{FontRef, Tag, raw::TableProvider};
+
+    let face = FontRef::from_index(source.data, source.index).ok()?;
+    let table = |tag| face.table_data(Tag::new(tag)).is_some();
     // The OpenType head box encloses unhinted default-location outlines. Bitmap
     // strikes, color transforms and nondefault variable outlines can escape it.
     if source.normalized_coords.iter().any(|&coord| coord != 0)
-        || table(b"COLR").is_some()
-        || table(b"SVG ").is_some()
-        || face.color_strikes().next().is_some()
-        || face.alpha_strikes().next().is_some()
+        || [b"COLR", b"SVG ", b"sbix", b"CBDT", b"EBDT"]
+            .into_iter()
+            .any(table)
     {
         return None;
     }
-    let head = table(b"head")?;
-    let units = u16::from_be_bytes(head.get(18..20)?.try_into().ok()?);
+    let head = face.head().ok()?;
+    let units = head.units_per_em();
     if units == 0 {
         return None;
     }
-    let edges = head.get(36..44)?;
-    let [left, bottom, right, top] = std::array::from_fn(|i| {
-        f32::from(i16::from_be_bytes([edges[i * 2], edges[i * 2 + 1]])) / f32::from(units)
-    });
+    let [left, bottom, right, top] = [head.x_min(), head.y_min(), head.x_max(), head.y_max()]
+        .map(|edge| f32::from(edge) / f32::from(units));
     if left >= right || bottom >= top {
         return None;
     }

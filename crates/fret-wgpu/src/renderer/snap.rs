@@ -341,12 +341,13 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
     const FRAMES: u32 = 60;
     const DPR: f32 = 1.25;
     let font = ttf_noto_sans::REGULAR;
-    let charmap = swash::FontRef::from_index(font, 0).unwrap().charmap();
+    use skrifa::MetadataProvider;
+    let charmap = skrifa::FontRef::from_index(font, 0).unwrap().charmap();
     let glyphs =
         [('A', 8.0), ('B', 40.0), ('C', 72.0), ('D', 104.0)].map(|(ch, x)| PositionedGlyph {
             key: GlyphKey {
                 font_id: 0,
-                glyph_id: charmap.map(ch),
+                glyph_id: charmap.map(ch).unwrap_or_default().to_u32() as u16,
                 size_px_q4: 48 * 16,
             },
             x,
