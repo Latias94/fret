@@ -3,6 +3,7 @@
 #[path = "../support/common.rs"]
 mod common;
 
+mod bundle_parity_and_coercions;
 mod choices_form;
 mod combobox_multi;
 mod desktop_ergonomics;

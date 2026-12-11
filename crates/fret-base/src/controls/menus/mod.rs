@@ -31,7 +31,10 @@ use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
-    controls::{Behavior, drag_number::scalar},
+    controls::{
+        Behavior,
+        drag_number::{scalar, scalar_px},
+    },
     hover::HoverTracker,
     logical_axis::is_rtl,
     pending_intent::{PendingIntent, PendingIntentSlot},
@@ -94,7 +97,12 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &POPUP_PARTS,
     schema_parts: &schema_parts(POPUP_PARTS),
-    ports: &[OPEN, action_port("open_change"), action_port("select")],
+    ports: &[
+        OPEN,
+        action_port("open_change"),
+        action_port("select"),
+        action_port("dismiss"),
+    ],
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[ITEM],
@@ -105,6 +113,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
         OPEN.value_properties()[0],
         OPEN.value_properties()[1],
         PropSpec::new("menu-group", PropType::Text),
+        CLOSE_ON_SELECT,
     ],
     projections: &[
         project(None, R::Box, P::OPEN.union(P::INVALID), OPEN_STATE),
@@ -337,12 +346,12 @@ impl Menus {
             .unwrap_or_default();
         self.host_owned_group = self.kind == ControlKind::MenuItemRadio
             && prop("host-owned-group").as_bool().unwrap_or_default();
-        self.deadzone = scalar(&prop("deadzone"))
+        self.deadzone = scalar_px(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
         if self.kind == ControlKind::RadialMenu {
             self.confirm_radius = prop("drag-through").as_bool().unwrap_or_default().then(|| {
-                scalar(&prop("confirm-radius"))
+                scalar_px(&prop("confirm-radius"))
                     .unwrap_or(48.0)
                     .clamp(f64::from(self.deadzone), f64::from(f32::MAX)) as f32
             });

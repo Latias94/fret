@@ -53,7 +53,7 @@ use fret_data::{
         MountedBlueprint, SubtreeBindings, TagSpec,
     },
     runtime::{BundleError, MountedBundle},
-    store::{BindingExpr, StoreId},
+    store::StoreId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SlotMap;
@@ -66,7 +66,6 @@ use crate::{
     ValuePort, WriteIssue,
     controls::Behavior,
     mounted_parts::{boundary, mounted_spec},
-    port::ReadPort,
     registry::{self, INPUT},
 };
 
@@ -277,7 +276,7 @@ struct MountedControls {
 }
 
 #[derive(Clone, Copy)]
-enum ControlMount<'a> {
+pub(crate) enum ControlMount<'a> {
     Source(&'a MountedBlueprint),
     Bundle(&'a MountedBundle),
 }
@@ -297,7 +296,7 @@ impl<'mount> ControlMount<'mount> {
         }
     }
 
-    fn is_live_node(self, node: NodeId) -> bool {
+    pub(crate) fn is_live_node(self, node: NodeId) -> bool {
         match self {
             Self::Source(mount) => mount.is_live_node(node),
             Self::Bundle(mount) => mount.is_live_node(node),
@@ -362,14 +361,39 @@ impl<'mount> ControlMount<'mount> {
         }
     }
 
-    fn active_prop(self, store: &DataStore, node: NodeId, prop: &str) -> Option<UiValue> {
+    pub(crate) fn active_prop(
+        self,
+        store: &DataStore,
+        node: NodeId,
+        prop: &str,
+    ) -> Option<UiValue> {
         match self {
             Self::Source(mount) => mount.active_prop(store, node, prop),
             Self::Bundle(mount) => mount.active_property(store, node, prop).cloned(),
         }
     }
 
-    fn set_subtree_bindings(
+    pub(crate) fn write_binding(self, node: NodeId, prop: &str) -> Option<fret_core::WriteBinding> {
+        match self {
+            Self::Source(mount) => mount.write_binding(node, prop),
+            Self::Bundle(mount) => mount.node_write_binding(node, prop),
+        }
+    }
+
+    pub(crate) fn has_authored_prop(self, store: &DataStore, node: NodeId, prop: &str) -> bool {
+        match self {
+            Self::Source(mount) => {
+                mount.property_source(node, prop).is_some()
+                    || mount.active_prop(store, node, prop).is_some()
+            }
+            Self::Bundle(mount) => {
+                mount.has_active_property(node, prop)
+                    || mount.active_property(store, node, prop).is_some()
+            }
+        }
+    }
+
+    pub(crate) fn set_subtree_bindings(
         self,
         store: &mut DataStore,
         node: NodeId,
@@ -381,13 +405,59 @@ impl<'mount> ControlMount<'mount> {
         };
     }
 
-    fn event_route(self, tree: &UiTree, node: NodeId, event: &EventKind) -> Option<EventRoute> {
+    pub(crate) fn event_route(
+        self,
+        tree: &UiTree,
+        node: NodeId,
+        event: &EventKind,
+    ) -> Option<EventRoute> {
         match self {
             Self::Source(mount) => mount.event_route(tree, node, event),
             Self::Bundle(mount) => {
                 mount.is_live_node(node).then_some(())?;
                 tree.authored_handler(node, event).map(EventRoute::Authored)
             }
+        }
+    }
+
+    pub(crate) fn request_route(
+        self,
+        tree: &UiTree,
+        store: &DataStore,
+        node: NodeId,
+        event: &EventKind,
+    ) -> Option<EventRoute> {
+        match self {
+            Self::Source(mount) => mount.request_route(tree, store, node, event),
+            Self::Bundle(mount) => {
+                mount.is_live_node(node).then_some(())?;
+                store
+                    .has_deliverable_event(tree, node, event)
+                    .then(|| tree.authored_handler(node, event).map(EventRoute::Authored))
+                    .flatten()
+            }
+        }
+    }
+
+    pub(crate) fn virtual_row_lease_for_node(
+        self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<fret_data::patch::VirtualRowLease> {
+        match self {
+            Self::Source(mount) => mount.virtual_row_lease_for_node(tree, node),
+            Self::Bundle(_) => None,
+        }
+    }
+
+    pub(crate) fn virtual_item_key(
+        self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<&'mount fret_data::patch::VirtualItemKey> {
+        match self {
+            Self::Source(mount) => mount.virtual_item_key(tree, node),
+            Self::Bundle(_) => None,
         }
     }
 
@@ -1446,16 +1516,18 @@ impl BaseRuntime {
                 _ => {}
             }
             let session_reset = delta.sessions_reset.contains(&root);
+            match self.controls[id].behavior {
+                Behavior::Collection(_) => self.configure_collection_parts(tree, store, mount, id),
+                Behavior::Layers(_) => self.configure_layer_parts(tree, store, mount, id),
+                Behavior::TreeView(_) => {
+                    if let ControlMount::Source(source) = mount {
+                        self.reconcile_tree_view(tree, store, source, id);
+                    }
+                }
+                _ => {}
+            }
             match mount {
                 ControlMount::Source(source) => {
-                    match self.controls[id].behavior {
-                        Behavior::Collection(_) => {
-                            self.configure_collection_parts(tree, store, source, id)
-                        }
-                        Behavior::Layers(_) => self.configure_layer_parts(tree, store, source, id),
-                        Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, source, id),
-                        _ => {}
-                    }
                     self.sync_port(tree, store, source, id, session_reset, !module_changed);
                 }
                 ControlMount::Bundle(bundle) => {
@@ -1467,9 +1539,7 @@ impl BaseRuntime {
             self.queue_value_output(id);
             self.project(tree, id);
             if let Behavior::Layers(layers) = &self.controls[id].behavior {
-                if let Some(source) = source {
-                    layers.sync_modal_exit_bindings(source, store);
-                }
+                layers.sync_modal_exit_bindings(mount, store);
                 self.settle_unavailable_hover(tree, store, id);
             }
         }
@@ -1886,45 +1956,29 @@ impl BaseRuntime {
         id: ControlId,
         session_reset: bool,
     ) {
-        let control = &self.controls[id];
-        let Some(spec) = control.spec.value_port() else {
+        let Some(spec) = self.controls[id].spec.value_port() else {
             return;
         };
+        let editor_changed =
+            self.configure_text_field(tree, store, ControlMount::Bundle(mount), id);
+        let control = &self.controls[id];
         let root = control.root;
+        let unbound_field =
+            control.spec.kind == crate::ControlKind::Field && self.text_field_input(id).is_none();
+        if unbound_field && !editor_changed {
+            return;
+        }
         let input = mount.active_property(store, root, spec.name);
-        let port = if let Some(write) = mount.node_write_binding(root, spec.name) {
-            ValuePort::TwoWay {
-                read: ReadPort::Binding(BindingExpr::Direct(write.path)),
-                write,
-            }
-        } else if mount.has_active_property(root, spec.name) {
-            let request = spec
-                .request_action
-                .filter(|_| input.is_some())
-                .and_then(|request| {
-                    let event = EventKind::named(request);
-                    store
-                        .has_deliverable_event(tree, root, &event)
-                        .then_some(())?;
-                    Some((request, tree.authored_handler(root, &event)?))
-                });
-            match request {
-                Some((request, generation)) => ValuePort::AuthoredControlled {
-                    read: ReadPort::Literal,
-                    request,
-                    generation,
-                },
-                None => ValuePort::Controlled {
-                    read: ReadPort::Literal,
-                },
-            }
-        } else {
+        let port = if unbound_field {
             ValuePort::Local(LocalSlotId(id))
+        } else {
+            ValuePort::resolve_live_mount(tree, store, ControlMount::Bundle(mount), root, id, spec)
         };
         let secret = port.is_secret(store) || self.pin_input_has_private_editor(id);
         let initial = !control.initialized;
         let port_changed = control.port != port;
-        let changed = initial || port_changed || session_reset || control.secret != secret;
+        let changed =
+            initial || port_changed || editor_changed || session_reset || control.secret != secret;
         if port_changed && !initial {
             let previous = &control.port;
             let delta = if previous.mode() == port.mode() {

@@ -15,7 +15,7 @@ use fret_core::{
 use fret_data::{
     DataStore, PathId, SandboxTags, UiValue, WriterAuthority,
     frame::SettlementOutcome,
-    patch::{EventRoute, MountedBlueprint},
+    patch::EventRoute,
     schema::{PropSpec, PropType},
     store::SecretFieldAttrGrant,
 };
@@ -1294,7 +1294,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mount: &MountedBlueprint,
+        mount: crate::runtime::ControlMount<'_>,
         id: ControlId,
     ) -> bool {
         match self.controls[id].spec.kind {
@@ -1340,13 +1340,11 @@ impl BaseRuntime {
         let next = editor.filter(|&node| {
             target.is_some_and(|target| target.control.is_none() && !target.delegated)
                 && !tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
-                && mount.property_source(node, "value").is_none()
-                && mount.active_prop(store, node, "value").is_none()
+                && !mount.has_authored_prop(store, node, "value")
                 && mount.write_binding(node, "value").is_none()
-                && ["value", "default-value"].into_iter().any(|prop| {
-                    mount.property_source(control.root, prop).is_some()
-                        || mount.active_prop(store, control.root, prop).is_some()
-                })
+                && ["value", "default-value"]
+                    .into_iter()
+                    .any(|prop| mount.has_authored_prop(store, control.root, prop))
         });
         let changed = std::mem::replace(&mut field.text_port, next) != next;
         if changed {
@@ -1378,7 +1376,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mount: &MountedBlueprint,
+        mount: crate::runtime::ControlMount<'_>,
         id: ControlId,
     ) -> bool {
         let control = &mut self.controls[id];
@@ -1424,8 +1422,7 @@ impl BaseRuntime {
             });
             if pin.private_editor
                 && (changed || !initialized)
-                && mount.property_source(input, "value").is_none()
-                && mount.active_prop(store, input, "value").is_none()
+                && !mount.has_authored_prop(store, input, "value")
                 && mount.write_binding(input, "value").is_none()
                 && let Some(value) = mount
                     .active_prop(store, root, "value")

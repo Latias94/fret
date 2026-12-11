@@ -1281,7 +1281,8 @@ impl BaseRuntime {
         let Some(spec) = self.controls[id].spec.value_port() else {
             return;
         };
-        let editor_changed = self.configure_text_field(tree, store, mount, id);
+        let editor_changed =
+            self.configure_text_field(tree, store, super::ControlMount::Source(mount), id);
         let control = &self.controls[id];
         let root = control.root;
         let unbound_field =

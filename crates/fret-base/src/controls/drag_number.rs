@@ -368,6 +368,15 @@ pub(crate) fn scalar(value: &UiValue) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+pub(crate) fn scalar_px(value: &UiValue) -> Option<f64> {
+    match value {
+        UiValue::Length(fret_core::layout::Length::Px(px)) if px.is_finite() => {
+            Some(f64::from(*px))
+        }
+        _ => scalar(value),
+    }
+}
+
 // The v1 compiler types `min` and `max` as lengths. Controls use numeric bounds.
 pub(crate) fn numeric_bounds(prop: &impl Fn(&str) -> UiValue) -> [Option<f64>; 2] {
     [("minimum", "min"), ("maximum", "max")]
