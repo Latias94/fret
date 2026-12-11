@@ -36,7 +36,7 @@ use super::{BaseRuntime, RoutedInput, collection::row_keys, rtl, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlSpec, EditKey, EditOrigin,
     PartCardinality as Count, PartId, PortKind, RowKey, Typeahead,
-    controls::{Behavior, drag_number::scalar},
+    controls::{Behavior, drag_number::scalar_px},
     fuzzy::FuzzyMatch,
     projector::activation,
     registry::{CONTENT, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -505,7 +505,7 @@ impl TreeView {
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
         self.swipe_toggle = prop("swipe-toggle") == UiValue::Bool(true);
         let height = row_height(Some(&prop("row-height")));
-        let indentation = scalar(&prop("indentation"))
+        let indentation = scalar_px(&prop("indentation"))
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value >= 0.0)
             .unwrap_or_default();
