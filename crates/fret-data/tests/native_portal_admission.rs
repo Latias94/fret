@@ -41,6 +41,7 @@ export component Main() {
     }
     frame &overlay(w: 15px, h: 10px) @portal(to: &panel) @anchor_to(&anchor)
 }
+
 "#,
     )
     .unwrap()
@@ -66,6 +67,213 @@ export component Main() {
     mount.flush(&mut tree, &mut store).unwrap();
     assert!(mount.named_node("anchor").is_some());
     assert_eq!(tree.layer_surface(overlay), Some(root));
+}
+
+#[test]
+fn present_portal_parks_when_its_lexical_host_unmounts_and_resumes_on_remount() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool
+export component Main() {
+    if shown {
+        stack &panel(w: 100px, h: 70px) @portal_host(space: .local, clip: .panel, modal: .local)
+    }
+    frame &overlay(w: 15px, h: 10px) @portal(to: &panel)
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shown = store.path("shown");
+    assert!(store.set(shown, false.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    assert!(!tree.is_available(overlay));
+    assert_eq!(tree.opening_id(overlay), None);
+
+    for _ in 0..2 {
+        assert!(store.set(shown, true.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        let host = mount.named_node("panel").unwrap();
+        assert_eq!(tree.portal_host(overlay).unwrap().panel(), host);
+        let opening = tree.opening_id(overlay).unwrap();
+        assert!(store.set(shown, false.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.kind(host), None);
+        assert_eq!(mount.named_node("overlay"), Some(overlay));
+        assert!(!tree.is_available(overlay));
+        assert!(!tree.close_presentation(opening));
+    }
+}
+
+#[test]
+fn logical_portal_placements_project_all_sides_and_alignments() {
+    use fret_core::behaviors::{PlacementAlign as Align, PlacementSide as Side};
+
+    let cases = [
+        ("top_start", Side::Above, Align::Start, [80.0, 50.0]),
+        ("top", Side::Above, Align::Center, [95.0, 50.0]),
+        ("top_end", Side::Above, Align::End, [110.0, 50.0]),
+        ("bottom_start", Side::Below, Align::Start, [80.0, 90.0]),
+        ("bottom", Side::Below, Align::Center, [95.0, 90.0]),
+        ("bottom_end", Side::Below, Align::End, [110.0, 90.0]),
+        ("start_start", Side::Left, Align::Start, [70.0, 60.0]),
+        ("start", Side::Left, Align::Center, [70.0, 70.0]),
+        ("start_end", Side::Left, Align::End, [70.0, 80.0]),
+        ("end_start", Side::Right, Align::Start, [120.0, 60.0]),
+        ("end", Side::Right, Align::Center, [120.0, 70.0]),
+        ("end_end", Side::Right, Align::End, [120.0, 80.0]),
+    ];
+    let portals = cases.map(|(name, ..)| {
+        format!(
+            "frame &p_{name}(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&target, placement: .{name})"
+        )
+    });
+    let source = format!(
+        "@fret(1)\nexport component Main() {{
+            stack &panel(w: 200px, h: 150px) @portal_host(space: .local, clip: .surface, modal: .local) {{
+                frame &target(w: 40px, h: 30px, anchor: .top_start, offset_x: 80px, offset_y: 60px)
+                {}
+            }}
+        }}",
+        portals.join("\n")
+    );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    layout(&mut tree, mount.root());
+    for (name, side, align, [x, y]) in cases {
+        let root = mount.named_node(&format!("p_{name}")).unwrap();
+        let placed = tree.layer_placement(root).unwrap();
+        assert_eq!(
+            (placed.side, placed.align, placed.bounds),
+            (side, align, Rect::new(x, y, 10.0, 10.0)),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+#[test]
+fn open_portal_updates_placement_collision_and_anchor_in_place() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"@fret(1)
+export component Main() {
+    stack &panel(w: 200px, h: 150px) @portal_host(space: .local, clip: .surface, modal: .local) {
+        frame &first(w: 20px, h: 10px, anchor: .top_start, offset_x: 24px, offset_y: 40px)
+        frame &second(w: 20px, h: 10px, anchor: .top_start, offset_x: 80px, offset_y: 4px)
+        frame &overlay(w: 10px, h: 10px) @portal(to: &panel)
+            @anchor_to(&first, placement: .bottom_start, collision: .none)
+    }
+}
+"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    let opening = tree.opening_id(overlay).unwrap();
+    let updated = source.replace(
+        "&first, placement: .bottom_start, collision: .none",
+        "&second, placement: .top_end, collision: .flip",
+    );
+    layout(&mut tree, mount.root());
+    assert_eq!(
+        tree.layer_placement(overlay).unwrap().bounds,
+        Rect::new(24.0, 50.0, 10.0, 10.0)
+    );
+    for (source, expected) in [
+        (updated.as_str(), Rect::new(90.0, 14.0, 10.0, 10.0)),
+        (source, Rect::new(24.0, 50.0, 10.0, 10.0)),
+    ] {
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(source).unwrap(),
+        )
+        .unwrap();
+        layout(&mut tree, mount.root());
+        assert_eq!(tree.opening_id(overlay), Some(opening));
+        assert_eq!(tree.layer_placement(overlay).unwrap().bounds, expected);
+    }
+}
+
+#[test]
+fn portal_projection_distinguishes_offscreen_and_behind_policies() {
+    let source = r#"@fret(1)
+export component Main() {
+    stack &panel(w: 200px, h: 150px) @portal_host(space: .local, clip: .surface, modal: .local) {
+        frame &anchor(w: 20px, h: 10px, anchor: .top_start, offset_x: 24px, offset_y: 40px)
+        frame &visible(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .visible)
+        frame &hidden(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .hide)
+        frame &rect(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .clamp_rect)
+        frame &ellipse(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, offscreen: .clamp_ellipse)
+        frame &camera(w: 10px, h: 10px) @portal(to: &panel) @anchor_to(&anchor, behind: .clamp)
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let [anchor, visible, hidden, rect, ellipse, camera] =
+        ["anchor", "visible", "hidden", "rect", "ellipse", "camera"]
+            .map(|name| mount.named_node(name).unwrap());
+    let root = mount.root();
+    layout(&mut tree, root);
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(fret_core::Transform2d {
+            translate: [250.0, 85.0],
+            ..Default::default()
+        })
+        .unwrap();
+    layout(&mut tree, root);
+    mount.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree, root);
+    assert_eq!(tree.opening_id(hidden), None);
+    assert!(tree.layer_placement(visible).unwrap().bounds.x > 200.0);
+    let rect = tree.layer_placement(rect).unwrap().bounds;
+    let ellipse = tree.layer_placement(ellipse).unwrap().bounds;
+    assert!((rect.x - 200.0).abs() < 0.01);
+    assert!(ellipse.x < rect.x && ellipse.y < rect.y);
+
+    tree.node_mut(anchor)
+        .unwrap()
+        .set_transform(fret_core::Transform2d {
+            translate_z: 200.0,
+            perspective: 100.0,
+            ..Default::default()
+        })
+        .unwrap();
+    layout(&mut tree, root);
+    mount.flush(&mut tree, &mut store).unwrap();
+    layout(&mut tree, root);
+    assert!(tree.layer_placement(visible).is_none());
+    assert!(tree.layer_placement(camera).is_some());
 }
 
 #[test]

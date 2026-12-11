@@ -691,3 +691,24 @@ export component App() {
 }
 "#));
 }
+
+#[test]
+fn portal_targets_are_checked_even_when_their_branches_are_absent() {
+    for body in [
+        "frame &target; frame @anchor_to(&target)",
+        "frame @portal(to: &missing)",
+        "if active { frame &target } frame @portal(to: &target)",
+        "if active { stack &target @portal_host(space: .local, clip: .panel, modal: .local) @portal(to: &target) }",
+    ] {
+        let output = app(&format!(
+            "export component Main(active: Bool = false) {{ {body} }}"
+        ));
+        contains(&output, "E310");
+    }
+    clean(&app(r#"
+export component Main(active: Bool = false) {
+    if active { stack &target @portal_host(space: .local, clip: .panel, modal: .local) }
+    frame @portal(to: &target)
+}
+"#));
+}

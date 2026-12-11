@@ -2,12 +2,20 @@
 
 use std::sync::Arc;
 
-use fret_core::{NodeKind, UiTree, runtime::FrameScratchBytes};
-use fret_loader::{OP_LOAD_TOKEN, SafeBytes, SectionKind, TAINT_PUBLIC};
-use rustc_hash::FxHashMap;
+use fret_core::{
+    NodeKind, UiTree,
+    runtime::{FrameScratchBytes, InkSlotId},
+};
+use fret_loader::{
+    BG_IMAGE_TEMPLATE_LEN, GRADIENT_TEMPLATE_LEN, OP_LOAD_TOKEN, SafeBytes, SectionKind,
+    TAINT_PUBLIC,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{BundleMountOptions, DataStore, FretBundle, MountedBundle, pools, rom, style};
+use super::{
+    BundleMountOptions, DataStore, FretBundle, MountedBundle, pools, rom, rom::ReadRecord, style,
+};
 
 pub(crate) struct PresentationReload {
     bundle: FretBundle,
@@ -32,6 +40,7 @@ pub(super) struct Sites {
     shared: FxHashMap<u32, SmallVec<[u16; 4]>>,
     tokens: FxHashMap<(u16, u16), DagReaders>,
     inks: FxHashMap<u32, DagReaders>,
+    template_inks: Option<FxHashSet<u32>>,
     metrics: FxHashMap<u32, DagReaders>,
     skins: Vec<u16>,
     motion: Vec<u16>,
@@ -45,6 +54,7 @@ impl Sites {
         let bundle = &mount.bundle;
         let mut sites = Self {
             slots: vec![BLOCKED; bundle.dag_count()],
+            template_inks: template_inks(bundle),
             ..Self::default()
         };
         for owner in mount.rom.owners.values() {
@@ -61,7 +71,7 @@ impl Sites {
                         _ => UNUSED,
                     };
                 }
-                if binding.pool == 3 && (binding.handle & 0xC000_0000) == 0 {
+                if binding.pool == 3 && InkSlotId(binding.handle).is_static() {
                     sites
                         .inks
                         .entry(binding.handle)
@@ -180,7 +190,10 @@ impl Sites {
             BLOCKED | SKIN | KEYFRAME => {}
             UNUSED => *slot = index,
             SHARED => {
-                let readers = self.shared.get_mut(&dag).expect("linked DAG readers");
+                let Some(readers) = self.shared.get_mut(&dag) else {
+                    *slot = BLOCKED;
+                    return;
+                };
                 if readers.last() != Some(&index) {
                     readers.push(index);
                 }
@@ -192,6 +205,44 @@ impl Sites {
             }
             _ => {}
         }
+    }
+
+    fn extend_ink_changes(
+        &self,
+        old: &FretBundle,
+        next: &FretBundle,
+        changed: &mut SmallVec<[u32; 8]>,
+    ) -> Option<()> {
+        let before = old.section(SectionKind::InkAndGradient);
+        let after = next.section(SectionKind::InkAndGradient);
+        if before == after {
+            return Some(());
+        }
+        let (before, after) = before.zip(after)?;
+        let header = before.get(..16)?;
+        let slots = SafeBytes(header).count(0).ok()?;
+        let end = 16usize.checked_add(slots.checked_mul(16)?)?;
+        if after.get(..16)? != header || before.get(end..)? != after.get(end..)? {
+            return None;
+        }
+
+        let template_inks = self.template_inks.as_ref()?;
+        let (before, _) = before.get(16..end)?.as_chunks::<16>();
+        let (after, _) = after.get(16..end)?.as_chunks::<16>();
+        for (slot, (before, after)) in before.iter().zip(after).enumerate() {
+            if before == after {
+                continue;
+            }
+            let slot = slot as u32;
+            // The fast path only republishes direct style readers of solid ink.
+            if template_inks.contains(&slot) {
+                return None;
+            }
+            if let Some(readers) = self.inks.get(&slot) {
+                changed.extend_from_slice(readers);
+            }
+        }
+        Some(())
     }
 
     fn affected(
@@ -228,6 +279,40 @@ impl Sites {
     }
 }
 
+fn template_inks(bundle: &FretBundle) -> Option<FxHashSet<u32>> {
+    let mut inks = FxHashSet::default();
+    let Some(section) = bundle.section(SectionKind::InkAndGradient) else {
+        return Some(inks);
+    };
+    let mut reader = rom::Reader::new(section);
+    let header = reader.record(16).ok()?;
+    reader.take(header.count(0).ok()?, 16).ok()?;
+    let gradients = reader
+        .take(header.count(4).ok()?, GRADIENT_TEMPLATE_LEN)
+        .ok()?;
+    let images = reader
+        .take(header.count(8).ok()?, BG_IMAGE_TEMPLATE_LEN)
+        .ok()?;
+    reader.done().ok()?;
+
+    let mut record_ink = |raw| {
+        if InkSlotId(raw).is_static() {
+            inks.insert(raw);
+        }
+    };
+    // FretBundle has verified the descriptor records. Use only the occupied stops.
+    for gradient in gradients.0.as_chunks::<GRADIENT_TEMPLATE_LEN>().0 {
+        let gradient = SafeBytes(gradient);
+        for stop in 0..usize::from(gradient.u8_at(1)?) {
+            record_ink(gradient.u32_le(16 + 4 * stop)?);
+        }
+    }
+    for image in images.0.as_chunks::<BG_IMAGE_TEMPLATE_LEN>().0 {
+        record_ink(SafeBytes(image).u32_le(4)?);
+    }
+    Some(inks)
+}
+
 impl MountedBundle {
     pub(super) fn prepare_presentation_reload(
         &self,
@@ -243,8 +328,6 @@ impl MountedBundle {
             || !self.same_linkage(bundle)
             || dirty.paths_changed()
             || self.has_structure && dirty.structure_inputs_changed(self, tree)
-            || !self.row_exits.is_empty()
-            || !self.retired_portals.is_empty()
             || !self.pseudo_previews.is_empty()
             || self.bus.externs.values().any(|external| {
                 store.privacy(external.path)
@@ -262,6 +345,8 @@ impl MountedBundle {
         let expressions_changed = !old.same_expression_layout(bundle)
             || old.section(SectionKind::FlatExprDag) != bundle.section(SectionKind::FlatExprDag);
         let mut changed = changed_dags(old, bundle, expressions_changed)?;
+        self.presentation_sites
+            .extend_ink_changes(old, bundle, &mut changed)?;
         let styles_changed = old.section(SectionKind::SkinAndKeyframe)
             != bundle.section(SectionKind::SkinAndKeyframe);
         let rom = if styles_changed {
@@ -294,33 +379,6 @@ impl MountedBundle {
         } else {
             None
         };
-        let before_ink = old.section(SectionKind::InkAndGradient);
-        let after_ink = bundle.section(SectionKind::InkAndGradient);
-        if before_ink != after_ink {
-            let (before, after) = before_ink.zip(after_ink)?;
-            let header = SafeBytes(before);
-            let inks = header.u32_le(0)? as usize;
-            let gradients = header.u32_le(4)?;
-            let images = header.u32_le(8)?;
-            // Gradients and background images can reference solid ink slots internally;
-            // fall back to structural reconciliation when solid colors change alongside them.
-            if gradients != 0 || images != 0 {
-                return None;
-            }
-            let end = 16usize.checked_add(inks.checked_mul(16)?)?;
-            let (before_rgba, before_tail) = before.get(16..end)?.as_chunks::<16>();
-            let (after_rgba, after_tail) = after.get(16..end)?.as_chunks::<16>();
-            if !before_tail.is_empty() || !after_tail.is_empty() {
-                return None;
-            }
-            for (slot, (prior, next)) in before_rgba.iter().zip(after_rgba).enumerate() {
-                if prior != next
-                    && let Some(readers) = self.presentation_sites.inks.get(&(slot as u32))
-                {
-                    changed.extend_from_slice(readers);
-                }
-            }
-        }
         let before = old.section(SectionKind::TextMetricsPool);
         let after = bundle.section(SectionKind::TextMetricsPool);
         let metrics_changed = before != after;
@@ -357,13 +415,13 @@ impl MountedBundle {
             .into_iter()
             .map(|index| {
                 let index = usize::from(index);
-                let node = &self.nodes[index];
+                let node = self.nodes.get(index)?;
                 if !matches!(
                     tree.kind(node.node),
                     Some(NodeKind::Box | NodeKind::Text(_))
                 ) || !node.visible
                     || node.exiting
-                    || tree.is_exiting_snapshot(node.node)
+                    || tree.is_exiting_subtree(node.node)
                     || node.secret
                     || node.defaults.editor.is_some()
                     || tree.text_edit(node.node).is_some()
@@ -498,16 +556,6 @@ impl MountedBundle {
         {
             return false;
         }
-        let same_ink = old.section(InkAndGradient) == bundle.section(InkAndGradient)
-            || old
-                .section(InkAndGradient)
-                .zip(bundle.section(InkAndGradient))
-                .is_some_and(|(prior, next)| {
-                    let header = SafeBytes(prior);
-                    let end = header.u32_le(0).map(|count| 16 + count as usize * 16);
-                    prior.get(..16) == next.get(..16)
-                        && end.is_some_and(|end| prior.get(end..) == next.get(end..))
-                });
         let symbols = if old.asset_count() != 0
             || old.font_count() != 0
             || self.schema_count != 0
@@ -518,7 +566,7 @@ impl MountedBundle {
         } else {
             self.rom.symbol_limit
         };
-        same_ink && old.same_symbol_prefix(bundle, symbols) && old.same_locales(bundle)
+        old.same_symbol_prefix(bundle, symbols) && old.same_locales(bundle)
     }
 
     pub(crate) fn publish_presentation_reload(

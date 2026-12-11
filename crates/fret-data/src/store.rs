@@ -57,7 +57,7 @@ use fret_core::{
     ActionInterner, CoreEditProposal, EditMode, EditPhase, FrameDiagnosticRecord,
     MaterialPaintLease, NodeId, NodeKind, OccupantId, PseudoState, RemovalCursor, SeatId,
     TransactionId, TreeId, UiAction, UiTree, WakeDemand, WakeReason, WriterAuthority,
-    behaviors::wake::ScopedWakeLease,
+    behaviors::{OpeningId, PlacementStatus, wake::ScopedWakeLease},
     input::{AuthoredInputRoute, InputRoleBinding},
     layout::Direction,
 };
@@ -286,7 +286,7 @@ data_records! {
         pub bindings_patched: usize,
     }
     // Selector work records match changes relative to the last evaluation or seed.
-    [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Layout, Unchanged, }
+    [Clone, Copy, PartialEq, Eq] enum Refresh { Forced, Toggle, Layout, PlacementCleared, Unchanged, }
     [Default] struct NodeSubscriptions {
         bindings: SmallVec<[BindingId; 2]>, owner: MountToken, max_string_bytes: Option<usize>,
     }
@@ -318,8 +318,14 @@ data_records! {
         focus_requests: FxHashMap<NodeId, crate::patch::FocusRequest>,
     }
     [Default] struct LayoutSample {
-        settled_revision: u64, feedback_revision: u64, metrics: NodeMetrics, mask: u8,
+        settled_revision: u64, feedback_revision: u64, settled: LayoutReading, mask: u8,
         delivered: SmallVec<[(SmolStr, u8); 2]>,
+    }
+    [Clone, Copy, Default] struct LayoutReading {
+        layout: [f32; 4], placement: Option<PlacementSample>,
+    }
+    [Clone, Copy] struct PlacementSample {
+        opening: OpeningId, surface: NodeId, available_size: [f32; 2],
     }
     [Clone, Default] struct Environment {
         locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>,
@@ -500,7 +506,7 @@ struct MountPublication {
     notifications: MountNotifications,
 }
 new_key_type! { struct BindingId; }
-use Refresh::{Forced, Layout, Toggle, Unchanged};
+use Refresh::{Forced, Layout, PlacementCleared, Toggle, Unchanged};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindingPhase {
     Values,
@@ -836,24 +842,64 @@ impl Binding {
             Unchanged
         });
         *pending = match (*pending, refresh) {
-            (Forced, _) | (_, Forced) | (Layout, Toggle) | (Toggle, Layout) => Forced,
+            (Forced, _)
+            | (_, Forced)
+            | (Layout | PlacementCleared, Toggle)
+            | (Toggle, Layout | PlacementCleared) => Forced,
             (Toggle, Toggle) => Unchanged,
+            (PlacementCleared, _) | (_, PlacementCleared) => PlacementCleared,
             (Layout, Layout) => Layout,
             (Unchanged, next) | (next, Unchanged) => next,
         };
     }
 }
-impl LayoutSample {
-    fn read(&self, tree: &UiTree, node: NodeId) -> NodeMetrics {
+impl LayoutReading {
+    fn metrics(self) -> NodeMetrics {
         NodeMetrics {
+            layout: self.layout,
+            available: self.placement.map(|sample| sample.available_size),
+        }
+    }
+
+    fn changes(self, previous: Self) -> u8 {
+        let mut changed = self.metrics().changes(previous.metrics());
+        if let (Some(next), Some(old)) = (self.placement, previous.placement)
+            && (next.opening, next.surface) != (old.opening, old.surface)
+        {
+            changed |= NodeMetrics::PLACEMENT;
+        }
+        changed
+    }
+
+    fn binding_metrics(mut self, tree: &UiTree, node: NodeId) -> NodeMetrics {
+        self.placement = self.placement.filter(|sample| {
+            tree.layer_surface(node) == Some(sample.surface)
+                && tree.opening_id(node) == Some(sample.opening)
+        });
+        self.metrics()
+    }
+}
+impl LayoutSample {
+    fn read(&self, tree: &UiTree, node: NodeId) -> LayoutReading {
+        LayoutReading {
             layout: if self.mask & NodeMetrics::LAYOUT != 0 {
                 tree.layout_metrics(node)
             } else {
                 [0.0; 4]
             },
-            available: if self.mask & NodeMetrics::PLACEMENT != 0 {
-                tree.layer_placement(node)
-                    .map(|placed| placed.available_size)
+            placement: if self.mask & NodeMetrics::PLACEMENT != 0 {
+                match tree.placement_status(node) {
+                    Some(PlacementStatus::Placed(placed)) => {
+                        tree.opening_id(node).map(|opening| PlacementSample {
+                            opening,
+                            surface: placed.surface,
+                            available_size: placed.available_size,
+                        })
+                    }
+                    // An unrelated surface can settle while this opening is still pending.
+                    Some(PlacementStatus::Pending) => self.settled.placement,
+                    Some(PlacementStatus::Unprojectable) | None => None,
+                }
             } else {
                 None
             },
@@ -1028,9 +1074,9 @@ impl Subscriptions {
                     continue;
                 }
                 sample.settled_revision = settled_revision;
-                let metrics = sample.read(tree, node);
-                let changed = metrics.changes(sample.metrics);
-                sample.metrics = metrics;
+                let reading = sample.read(tree, node);
+                let changed = reading.changes(sample.settled);
+                sample.settled = reading;
                 if sample.feedback_revision != feedback_revision {
                     sample.feedback_revision = feedback_revision;
                     sample.delivered.clear();
@@ -1043,7 +1089,14 @@ impl Subscriptions {
                             if !binding.is_focus_request() {
                                 sample.deliver(&binding.prop, unread);
                             }
-                            binding.enqueue(id, &mut self.work, Layout);
+                            let refresh = if reading.placement.is_none()
+                                && unread & NodeMetrics::PLACEMENT != 0
+                            {
+                                PlacementCleared
+                            } else {
+                                Layout
+                            };
+                            binding.enqueue(id, &mut self.work, refresh);
                         }
                     }
                 }
@@ -1735,16 +1788,29 @@ impl DataStore {
                 {
                     return false;
                 }
-                let changed = sample.read(tree, node).changes(sample.metrics);
+                let reading = sample.read(tree, node);
+                let mut changed = reading.changes(sample.settled);
+                if changed & NodeMetrics::LAYOUT != 0 && tree.interaction_root(node) != surface {
+                    changed &= !NodeMetrics::LAYOUT;
+                }
+                if changed & NodeMetrics::PLACEMENT != 0
+                    && reading
+                        .placement
+                        .or(sample.settled.placement)
+                        .is_none_or(|placement| placement.surface != surface)
+                {
+                    changed &= !NodeMetrics::PLACEMENT;
+                }
                 changed != 0
-                    && tree.interaction_root(node) == surface
+                    && tree.kind(node).is_some()
                     && nodes[node].bindings.iter().any(|&id| {
                         let binding = &subs.bindings[id];
                         let unread = sample.unread(binding, revision, changed);
                         unread != 0
                             && (binding_can_run(tree, binding, &self.mounts)
                                 || unread & NodeMetrics::PLACEMENT != 0
-                                    && placement_can_clear(tree, binding))
+                                    && reading.placement.is_none()
+                                    && !binding_exiting(tree, node))
                     })
             })
         })
@@ -2578,7 +2644,7 @@ impl DataStore {
         pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> NodeMetrics = {
             self.trees.get(&tree).and_then(|tree| {
                 let owner = tree.nodes.get(node)?.owner;
-                Some(tree.subs.layout.get(&owner)?.get(node)?.metrics)
+                Some(tree.subs.layout.get(&owner)?.get(node)?.settled.metrics())
             }).unwrap_or_default()
         };
         pub(crate) fn last_good_binding(&self, (tree, node, name): (TreeId, NodeId, &str), expr: &BindingExpr) -> Option<&UiValue> = {
@@ -4156,7 +4222,7 @@ impl DataStore {
                 if sample.settled_revision == tree.settled_layout_revision() {
                     continue;
                 }
-                let changed = sample.read(tree, node).changes(sample.metrics);
+                let changed = sample.read(tree, node).changes(sample.settled);
                 work.extend(nodes[node].bindings.iter().copied().filter(|&id| {
                     sample.unread(&subs.bindings[id], tree.layout_feedback_revision(), changed) != 0
                 }));
@@ -4211,7 +4277,9 @@ impl DataStore {
             let metrics = samples
                 .and_then(|samples| samples.get(binding.node))
                 .map_or_else(NodeMetrics::default, |sample| {
-                    sample.read(tree, binding.node)
+                    sample
+                        .read(tree, binding.node)
+                        .binding_metrics(tree, binding.node)
                 });
             self.state
                 .eval_binding(
@@ -4735,17 +4803,19 @@ impl DataStore {
                     }
                     if in_closing_layer(tree, binding.node, closing)
                         || !binding_can_run(tree, binding, &self.mounts)
-                            && !(binding.pending == Some(Layout) && placement_can_clear(tree, binding))
+                            && !(binding.pending == Some(PlacementCleared)
+                                && !binding_exiting(tree, binding.node)
+                                && matches!(tree.placement_status(binding.node), None | Some(PlacementStatus::Unprojectable)))
                     {
                         return true;
                     }
-                    let layout_feedback = binding.pending.take() == Some(Layout);
+                    let layout_feedback = matches!(binding.pending.take(), Some(Layout | PlacementCleared));
                     stats.bindings_evaluated += 1;
                     let links = nodes.get(binding.node);
                     let max_bytes = links.and_then(|node| node.max_string_bytes).unwrap_or(usize::MAX);
                     let metrics = if binding.expr.self_metrics() != 0 {
                         subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
-                            .map_or_else(NodeMetrics::default, |sample| sample.metrics)
+                            .map_or_else(NodeMetrics::default, |sample| sample.settled.binding_metrics(tree, binding.node))
                     } else { NodeMetrics::default() };
                     if let Some(BindingEffect { seat_role }) = binding.effect.as_deref() {
                         let seat = self.mounts.get(&binding.owner)
@@ -6001,12 +6071,6 @@ impl DataStore {
     }
 }
 
-fn placement_can_clear(tree: &UiTree, binding: &Binding) -> bool {
-    binding.expr.self_metrics() & NodeMetrics::PLACEMENT != 0
-        && tree.layers().is_layer_root(binding.node)
-        && tree.layer_placement(binding.node).is_none()
-}
-
 fn resolve_material(
     registry: &MaterialRegistry,
     sources: &FxHashMap<PathId, (u64, MaterialGeneration)>,
@@ -6507,6 +6571,140 @@ mod tests {
             test_support::{BlueprintFixture, node, template},
         },
     };
+
+    #[test]
+    fn pending_placement_on_another_surface_preserves_metrics_and_feedback() {
+        use crate::expr::{
+            SelfMetric,
+            tests::{at_least, metric},
+        };
+        use fret_core::{
+            NodeStyle,
+            behaviors::{Layer, LayerKind, PlacementStatus, PlacementTarget},
+            layout::{AxisSizing, LayoutPass, Length, RootSizing, ViewportMetrics},
+        };
+        use fret_render::Rect;
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let [first, second] = [(); 2].map(|()| tree.spawn(NodeKind::Box, NodeStyle::default()));
+        let popup = tree
+            .spawn_child(
+                second,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.w = Some(AxisSizing::Fixed(Length::Px(17.0)));
+                    style.h = Some(AxisSizing::Fixed(Length::Px(12.0)));
+                }),
+            )
+            .unwrap();
+        let layer = |y| {
+            Layer::new(popup, LayerKind::Persistent).with(|layer| {
+                layer.placement_target =
+                    Some(PlacementTarget::Rect(Rect::new(20.0, y, 30.0, 10.0)));
+            })
+        };
+        let layout = |tree: &mut UiTree, surface, width| {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([width, 180.0]))
+                    .for_root(surface, RootSizing::Surface),
+            );
+        };
+        let move_anchor = |tree: &mut UiTree, y| {
+            tree.with_layout_feedback(|tree| {
+                assert!(tree.update_open_layer(second, layer(y)).unwrap());
+            });
+        };
+
+        tree.open_layer(second, layer(20.0)).unwrap();
+        let opening = tree.opening_id(popup).unwrap();
+        store.replace_bindings(
+            &tree,
+            popup,
+            [(
+                "opacity".into(),
+                Expr::select(
+                    at_least(metric(SelfMetric::AvailableHeight), 140.0),
+                    Expr::literal(UiValue::F64(0.5)),
+                    Expr::literal(UiValue::F64(0.25)),
+                ),
+                None,
+            )],
+        );
+        layout(&mut tree, first, 240.0);
+        layout(&mut tree, second, 240.0);
+        store.flush(&mut tree);
+        let before = tree.layer_placement(popup).unwrap();
+        assert_eq!(before.surface, second);
+        assert_eq!(before.available_size[1], 150.0);
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.5);
+
+        move_anchor(&mut tree, 40.0);
+        assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+        let settled = tree.settled_layout_revision();
+        let feedback = tree.layout_feedback_revision();
+        layout(&mut tree, first, 260.0);
+        assert!(tree.settled_layout_revision() > settled);
+        assert!(tree.layout_feedback_revision() > feedback);
+        assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+        assert_eq!(tree.opening_id(popup), Some(opening));
+        assert_eq!(tree.layer_surface(popup), Some(second));
+        let pending = store.has_pending_layout_feedback(&tree, second);
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
+        assert_eq!(
+            store.layout_sample(tree.id(), popup).available,
+            Some(before.available_size)
+        );
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.5);
+        assert!(!pending);
+
+        let feedback = tree.layout_feedback_revision();
+        layout(&mut tree, second, 240.0);
+        let after = tree.layer_placement(popup).unwrap();
+        assert_eq!(after.available_size[1], 130.0);
+        assert_eq!(tree.layout_feedback_revision(), feedback);
+        assert!(!store.has_pending_layout_feedback(&tree, first));
+        assert!(store.has_pending_layout_feedback(&tree, second));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+        assert_eq!(
+            store.layout_sample(tree.id(), popup).available,
+            Some(after.available_size)
+        );
+        assert_eq!(tree.style(popup).unwrap().opacity, 0.25);
+
+        move_anchor(&mut tree, 60.0);
+        layout(&mut tree, second, 240.0);
+        assert_eq!(
+            tree.layer_placement(popup).unwrap().available_size[1],
+            110.0
+        );
+        assert_eq!(tree.layout_feedback_revision(), feedback);
+        assert!(!store.has_pending_layout_feedback(&tree, second));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
+        assert_eq!(tree.opening_id(popup), Some(opening));
+
+        assert!(tree.close_presentation(opening));
+        tree.open_layer(second, layer(60.0)).unwrap();
+        let reopened = tree.opening_id(popup).unwrap();
+        assert_ne!(reopened, opening);
+        assert_eq!(tree.placement_status(popup), Some(PlacementStatus::Pending));
+        assert!(!store.has_pending_layout_feedback(&tree, second));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 0);
+        layout(&mut tree, second, 240.0);
+        assert_eq!(
+            tree.layer_placement(popup).unwrap().available_size[1],
+            110.0
+        );
+        assert!(store.has_pending_layout_feedback(&tree, second));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+
+        assert!(tree.close_presentation(reopened));
+        assert_eq!(tree.placement_status(popup), None);
+        assert!(!store.has_pending_layout_feedback(&tree, first));
+        assert!(store.has_pending_layout_feedback(&tree, second));
+        assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
+        assert_eq!(store.layout_sample(tree.id(), popup).available, None);
+    }
 
     #[test]
     fn deep_row_projection_pushdown_writeback_and_rollback_fit_a_debug_thread() {

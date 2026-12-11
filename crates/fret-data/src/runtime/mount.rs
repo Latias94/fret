@@ -14,8 +14,10 @@ mod motion;
 mod overlay;
 mod paint;
 mod pools;
+mod portal_binding;
 mod ports;
 mod presentation_reload;
+mod queries;
 mod reload;
 mod rom;
 #[cfg(feature = "source")]
@@ -902,8 +904,8 @@ pub struct MountedBundle {
     decorator_sites: Vec<usize>,
     decorators: Vec<crate::patch::DecoratorAttachment>,
     portal_sites: Vec<usize>,
-    portal_seats: BTreeMap<NodeId, fret_core::SeatStamp>,
-    retired_portals: std::collections::BTreeSet<NodeId>,
+    portal_bindings: BTreeMap<NodeId, portal_binding::PortalBinding>,
+    queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
@@ -1243,8 +1245,8 @@ impl FretBundle {
             decorator_sites: Vec::new(),
             decorators: Vec::new(),
             portal_sites: Vec::new(),
-            portal_seats: BTreeMap::new(),
-            retired_portals: std::collections::BTreeSet::new(),
+            portal_bindings: BTreeMap::new(),
+            queries: queries::Queries::default(),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
@@ -1850,7 +1852,7 @@ impl MountedBundle {
         tree: &UiTree,
         surface: NodeId,
     ) {
-        if self.row_exits.is_empty() && self.retired_portals.is_empty() {
+        if self.row_exits.is_empty() && !self.has_portal_exit(tree) {
             self.sandbox_retained_gpu = GpuAdmissionBudget::default();
         }
         self.publish_sandbox_gpu(None, store, tree.interaction_root(surface));
