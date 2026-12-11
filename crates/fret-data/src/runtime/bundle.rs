@@ -208,10 +208,83 @@ impl FretBundle {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(super) fn same_expression_layout(&self, other: &Self) -> bool {
+        self.0.verified.symbols.same_sources(
+            self.symbols(),
+            &other.0.verified.symbols,
+            other.symbols(),
+        )
+    }
+
+    pub(super) fn constant_rows(&self) -> Option<&[[u8; 24]]> {
+        self.0.verified.symbols.constant_bytes(self.symbols())
+    }
+
+    pub(super) fn dag_constants(&self, id: u32) -> Option<&[[u8; 24]]> {
+        let rows = self.constant_rows()?;
+        let range = self.0.verified.dags.constant_range(
+            self.section(SectionKind::FlatExprDag)?,
+            id,
+            rows.len(),
+        )?;
+        rows.get(range)
+    }
+
+    pub(super) fn string_constants(&self) -> &[u32] {
+        self.0.verified.symbols.string_constants()
+    }
+
+    pub(super) fn dag_count(&self) -> usize {
+        self.0.verified.dags.len()
+    }
+
+    pub(super) fn symbol_count(&self) -> u32 {
+        self.0.verified.symbols.string_count()
+    }
+
+    pub(super) fn same_locales(&self, other: &Self) -> bool {
+        let count = self.0.verified.symbols.locale_count();
+        count == other.0.verified.symbols.locale_count()
+            && (0..count).all(|id| self.locale(id as u16) == other.locale(id as u16))
+    }
+
+    pub(super) fn same_symbol_prefix(&self, other: &Self, count: u32) -> bool {
+        self.0
+            .verified
+            .symbols
+            .symbol_prefix(self.symbols(), count)
+            .is_some_and(|prefix| {
+                other
+                    .0
+                    .verified
+                    .symbols
+                    .symbol_prefix(other.symbols(), count)
+                    == Some(prefix)
+            })
+    }
+
+    pub(super) fn dag_using_constant(&self, constant: u32) -> Option<u32> {
+        self.0
+            .verified
+            .dags
+            .dag_using_constant(self.section(SectionKind::FlatExprDag)?, constant)
+    }
+
     /// Verifies a standalone `.fretb` and takes an owned snapshot of the bytes.
     /// Signature verification fails unless a verifier is supplied when the profile requires it.
     pub fn from_fretb(bytes: &[u8], profile: &MountProfile) -> Result<Self, BundleError> {
         Self::from_fretb_with_signature_verifier(bytes, profile, |_, _| false)
+    }
+
+    /// Verifies a standalone bundle against a generated host binding hash.
+    /// Rejects an incompatible hash before hashing the body or decoding any pools.
+    pub fn from_fretb_with_binding_hash(
+        bytes: &[u8],
+        profile: &MountProfile,
+        binding_hash: [u8; 16],
+    ) -> Result<Self, BundleError> {
+        let verified = VerifiedBundle::decode(bytes, profile, Some(binding_hash), |_, _| false)?;
+        Ok(Self::snapshot(bytes, 0..bytes.len(), verified)?)
     }
 
     /// Loads a `.fretb` using the host's Ed25519 verifier for the ABI's 80-byte signed message.
@@ -220,7 +293,7 @@ impl FretBundle {
         profile: &MountProfile,
         verify_ed25519: impl Fn(&[u8; 80], &[u8; 64]) -> bool,
     ) -> Result<Self, BundleError> {
-        let verified = VerifiedBundle::decode(bytes, profile, verify_ed25519)?;
+        let verified = VerifiedBundle::decode(bytes, profile, None, verify_ed25519)?;
         Ok(Self::snapshot(bytes, 0..bytes.len(), verified)?)
     }
 
@@ -393,14 +466,26 @@ impl VerifiedBundle {
     fn decode(
         bytes: &[u8],
         profile: &MountProfile,
+        expected_binding_hash: Option<[u8; 16]>,
         verify_ed25519: impl Fn(&[u8; 80], &[u8; 64]) -> bool,
     ) -> Result<Self, LoadError> {
-        let (header, directory) =
-            verify_fretb_envelope(bytes, None, profile, blake3_128_domain, verify_ed25519)?;
+        let (header, directory) = verify_fretb_envelope(
+            bytes,
+            expected_binding_hash,
+            profile,
+            blake3_128_domain,
+            verify_ed25519,
+        )?;
         let section = |kind| {
             let entry = find_section(&directory, kind)?;
             Some((entry.slice(bytes)?, entry.elem_count))
         };
+        let raw_bus = section(SectionKind::HostBusBindings);
+        if let Some((bus, _)) = raw_bus
+            && blake3_128_domain(DOMAIN_HOSTABI, &[], bus) != header.binding_hash
+        {
+            return Err(LoadError::BindingOrVersionMismatch);
+        }
         let (raw_admission, count) = section(SectionKind::StaticAdmission).ok_or(INVALID)?;
         if count != 1 {
             return Err(INVALID);
@@ -450,8 +535,8 @@ impl VerifiedBundle {
             symbols.locale_count(),
             header.role,
         )?;
-        let bus = section(SectionKind::HostBusBindings)
-            .map(|(bytes, count)| verify_bus(bytes, count, header.binding_hash))
+        let bus = raw_bus
+            .map(|(bytes, count)| verify_bus(bytes, count))
             .transpose()?;
         let catalog =
             catalog::Catalog::decode(section(SectionKind::I18nCatalog), &symbols, raw_symbols)?;
@@ -507,11 +592,7 @@ fn find_section(
         .copied()
 }
 
-fn verify_bus(
-    bytes: &[u8],
-    count: u32,
-    binding_hash: [u8; 16],
-) -> Result<VerifiedHostBusBindings<'_>, LoadError> {
+fn verify_bus(bytes: &[u8], count: u32) -> Result<VerifiedHostBusBindings<'_>, LoadError> {
     let view = verify_host_bus_bindings(bytes)?;
     let header = view.header;
     let table_counts = [
@@ -524,10 +605,6 @@ fn verify_bus(
     if table_counts.into_iter().try_fold(0u32, u32::checked_add) != Some(count) {
         return Err(INVALID);
     }
-    if blake3_128_domain(DOMAIN_HOSTABI, &[], bytes) != binding_hash {
-        return Err(LoadError::BindingOrVersionMismatch);
-    }
-
     // The bus stores name hashes and dense IDs. The compiler orders records by the original names.
     let mut keys = Vec::new();
     for (table, len) in table_counts.into_iter().enumerate() {
@@ -596,7 +673,7 @@ impl FretBundle {
         let bytes = output
             .fretb
             .ok_or(BundleError::Compile(output.diagnostics))?;
-        let verified = VerifiedBundle::decode(&bytes, &options.mount_profile, |_, _| false)?;
+        let verified = VerifiedBundle::decode(&bytes, &options.mount_profile, None, |_, _| false)?;
         Ok(Self(Arc::new(OwnedBundle {
             bundle: 0..bytes.len(),
             bytes,

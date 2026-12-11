@@ -62,7 +62,7 @@ impl ModArchive {
         if SafeBytes(inner).u8_at(8) != Some(BundleRole::Mod as u8) {
             return Err(INVALID.into());
         }
-        let verified = VerifiedBundle::decode(inner, profile, verify_ed25519)?;
+        let verified = VerifiedBundle::decode(inner, profile, None, verify_ed25519)?;
         let entries = verify_assets(bytes, bundle_range.clone())?;
         let bundle = FretBundle::snapshot(bytes, bundle_range, verified)?;
         // Several bundle descriptors can resolve to one archived payload.

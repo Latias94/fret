@@ -1,13 +1,13 @@
 //! The mount's owned representation for state, computed values, and parameters.
 
-use fret_core::{UiTree, value::UiValue};
+use fret_core::value::UiValue;
 use fret_loader::*;
 use fret_render::GradientStop;
 
 use super::scalar::{
     Gradient, GradientKind, GradientValue, LengthValue, SizeAtom, Track, TrackBreadth, TrackValue,
 };
-use super::text::{Rich, Span, SpanStyle, Text};
+use super::text::{ResolveText, Rich, Span, SpanStyle, Text};
 use super::value::{
     Collection, ColorValue, EnumPayload, Payload, Read, Scope, Type, base, is_nullable,
 };
@@ -80,7 +80,7 @@ fn list<const N: usize>(values: [UiValue; N]) -> UiValue {
 pub(super) fn encode(
     read: Read<'_, '_>,
     slot: ValSlot<'_>,
-    tree: &UiTree,
+    tree: &impl ResolveText,
     allow_secret: bool,
 ) -> VmResult<UiValue> {
     let mut encoder = Encoder {
@@ -92,14 +92,14 @@ pub(super) fn encode(
     encoder.value(slot, 0)
 }
 
-struct Encoder<'r, 'a> {
+struct Encoder<'r, 'a, T> {
     read: Read<'r, 'a>,
-    tree: &'r UiTree,
+    tree: &'r T,
     allow_secret: bool,
     remaining: usize,
 }
 
-impl<'a> Encoder<'_, 'a> {
+impl<'a, T: ResolveText> Encoder<'_, 'a, T> {
     fn text(&self, text: Text<'a>) -> VmResult<UiValue> {
         text.resolve(self.tree, self.read.scope.bundle.text_bytes())
             .map(UiValue::from)

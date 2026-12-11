@@ -248,6 +248,8 @@ impl PreparedRowMount {
                 mount.update_choreography(tree, store, None)?;
             }
             mount.activate_events(tree, store, events, None, false);
+            mount.bind_structure_reads(store);
+            mount.bind_invalidation(tree, store);
             if active {
                 mount.observe_focus_requests(tree, store);
             }
@@ -375,6 +377,8 @@ impl MountedBundle {
         self.computed_styles.clear();
         self.control_properties.clear();
         self.portal_seats.clear();
+        self.clear_control_nodes();
+        self.reindex_nodes();
         self.refresh(tree, store)?;
         self.install_shortcuts(tree, store)?;
         self.link_choreography(tree, store)?;
@@ -382,7 +386,7 @@ impl MountedBundle {
     }
 
     pub(crate) fn row_theme_names(&self, container: NodeId) -> SmallVec<[SmolStr; 4]> {
-        let nearest = self.nodes.iter().position(|node| node.node == container);
+        let nearest = self.node_index(container);
         let mut scopes: SmallVec<[_; 4]> =
             successors(nearest, |&index| self.nodes[index].theme_parent).collect();
         scopes.reverse();
@@ -552,9 +556,7 @@ impl MountedBundle {
         if let Some(prepared) = prepared {
             self.publish_reconciliation(*prepared, tree, store)?;
         } else {
-            self.refresh_values(tree, store)?;
-            self.update_choreography(tree, store, None)?;
-            self.publish_nodes(tree, store)?;
+            self.refresh_dirty(tree, store)?;
             self.refresh_portals(tree, store)?;
             self.observe_focus_requests(tree, store);
             self.publish_motion_faults(store);

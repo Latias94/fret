@@ -39,6 +39,7 @@ pub(super) struct SymbolPool {
     locales_end: usize,
     constants_end: usize,
     directory_end: usize,
+    string_constants: Vec<u32>,
 }
 
 impl SymbolPool {
@@ -64,7 +65,7 @@ impl SymbolPool {
         }
         let locales = take(&mut remaining, locale_count, 4).ok_or(INVALID)?;
         let locales_end = section.len() - remaining.len();
-        take(&mut remaining, n(12)?, CONSTANT_WIDTH).ok_or(INVALID)?;
+        let constants = take(&mut remaining, n(12)?, CONSTANT_WIDTH).ok_or(INVALID)?;
         let constants_end = section.len() - remaining.len();
         let directory = take(&mut remaining, n(16)?, SOURCE_WIDTH).ok_or(INVALID)?;
         let directory_end = section.len() - remaining.len();
@@ -92,12 +93,20 @@ impl SymbolPool {
             return Err(INVALID);
         }
 
+        let string_constants = constants
+            .as_chunks::<CONSTANT_WIDTH>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| (row[2] == 1).then_some(index as u32))
+            .collect();
         let pool = Self {
             strings_end,
             text_end,
             locales_end,
             constants_end,
             directory_end,
+            string_constants,
         };
         let mut previous = "";
         for (index, &raw) in locales.as_chunks::<4>().0.iter().enumerate() {
@@ -157,6 +166,49 @@ impl SymbolPool {
 
     pub(super) fn constant_count(&self) -> u32 {
         ((self.constants_end - self.locales_end) / CONSTANT_WIDTH) as u32
+    }
+
+    pub(super) fn constant_bytes<'a>(
+        &self,
+        section: &'a [u8],
+    ) -> Option<&'a [[u8; CONSTANT_WIDTH]]> {
+        Some(
+            section
+                .get(self.locales_end..self.constants_end)?
+                .as_chunks()
+                .0,
+        )
+    }
+
+    pub(super) fn string_constants(&self) -> &[u32] {
+        &self.string_constants
+    }
+
+    pub(super) fn same_sources(&self, section: &[u8], other: &Self, raw: &[u8]) -> bool {
+        self.directory_end - self.constants_end == other.directory_end - other.constants_end
+            && section
+                .get(self.constants_end..)
+                .is_some_and(|sources| raw.get(other.constants_end..) == Some(sources))
+    }
+
+    pub(super) fn symbol_prefix<'a>(
+        &self,
+        section: &'a [u8],
+        count: u32,
+    ) -> Option<(&'a [u8], &'a [u8])> {
+        let size = (count as usize).checked_mul(8)?;
+        let entries = section.get(32..self.strings_end)?.get(..size)?;
+        let end = if count == 0 {
+            0
+        } else {
+            let last = self.str_ref(section, count - 1)?;
+            last.byte_offset().checked_add(last.len as usize)?
+        };
+        Some((entries, self.text(section).get(..end)?))
+    }
+
+    pub(super) fn string_count(&self) -> u32 {
+        ((self.strings_end - 32) / 8) as u32
     }
 
     pub(super) fn constant(&self, section: &[u8], id: u32) -> Option<Constant> {

@@ -1,11 +1,11 @@
 use core::fmt;
 
-use fret_core::{UiTree, runtime::StrRef, value::UiValue};
+use fret_core::{runtime::StrRef, value::UiValue};
 use fret_loader::*;
 use fret_render::Color;
 
 use super::scalar::{Gradient, GradientValue, LengthValue, SizeAtom, SizeValue, Track, TrackValue};
-use super::text::{Piece, Rich, Span, Text};
+use super::text::{Piece, ResolveText, Rich, Span, Text};
 use super::{FretBundle, MAX_DAG_LEN, Register, ValSlot, VmFault, VmInputs, VmResult};
 
 /// A borrowed runtime value tagged with the adapter's exact ABI type.
@@ -254,7 +254,12 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(super) fn input(self, ty: Type, value: Input<'a>, tree: &UiTree) -> VmResult<Payload<'a>> {
+    pub(super) fn input(
+        self,
+        ty: Type,
+        value: Input<'a>,
+        tree: &impl ResolveText,
+    ) -> VmResult<Payload<'a>> {
         let payload = self.input_value(ty, value)?;
         if let Payload::Text(text) = payload {
             text.resolve(tree, self.bundle.text_bytes())
@@ -768,7 +773,11 @@ impl<'a> ValueRef<'a> {
         })
     }
 
-    pub(in crate::runtime) fn matches_stored(self, tree: &UiTree, value: &UiValue) -> bool {
+    pub(in crate::runtime) fn matches_stored(
+        self,
+        tree: &impl ResolveText,
+        value: &UiValue,
+    ) -> bool {
         let Ok(payload) = super::stored::decode(self.read.scope, self.slot.ty, value) else {
             return false;
         };
@@ -785,7 +794,7 @@ impl<'a> ValueRef<'a> {
     /// `allow_secret` grants access to private payloads and requires private storage.
     pub(in crate::runtime) fn to_owned_value(
         self,
-        tree: &UiTree,
+        tree: &impl ResolveText,
         allow_secret: bool,
     ) -> VmResult<UiValue> {
         super::stored::encode(self.read, self.slot, tree, allow_secret)
@@ -842,7 +851,7 @@ impl<'a> Read<'_, 'a> {
 
 pub(super) fn equal<'a>(
     read: Read<'_, 'a>,
-    tree: &UiTree,
+    tree: &impl ResolveText,
     mut a: ValSlot<'a>,
     mut b: ValSlot<'a>,
 ) -> VmResult<bool> {
@@ -973,7 +982,12 @@ pub(super) fn equal<'a>(
     }
 }
 
-fn equal_text(read: Read<'_, '_>, tree: &UiTree, a: Text<'_>, b: Text<'_>) -> VmResult<bool> {
+fn equal_text(
+    read: Read<'_, '_>,
+    tree: &impl ResolveText,
+    a: Text<'_>,
+    b: Text<'_>,
+) -> VmResult<bool> {
     let rom = read.scope.bundle.text_bytes();
     Ok(a.resolve(tree, rom).ok_or(VmFault::Bounds)?
         == b.resolve(tree, rom).ok_or(VmFault::Bounds)?)

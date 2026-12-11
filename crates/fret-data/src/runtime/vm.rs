@@ -17,7 +17,7 @@ pub(super) use scalar::{
     GradientKind, GradientValue, LengthUnit, LengthValue, SizeAtom, SizeValue, TrackBreadth,
     TrackValue,
 };
-pub(super) use text::{LocaleRequest, Localized, Text, TextScratch};
+pub(super) use text::{LocaleRequest, Localized, ResolveText, Scratch, Text, TextScratch};
 pub(super) use value::{Input, InputValue, RichSpan, ValueRef};
 
 const OP_BYTES: usize = 8;
@@ -97,7 +97,7 @@ pub(super) trait VmInputs {
     fn localize(
         &self,
         _request: LocaleRequest<'_>,
-        _scratch: &mut TextScratch<'_>,
+        _scratch: &mut TextScratch<'_, '_>,
     ) -> Option<Localized> {
         None
     }
@@ -354,6 +354,15 @@ pub(super) fn evaluate<'a>(
     inputs: &'a impl VmInputs,
     tree: &mut UiTree,
 ) -> VmResult<Evaluation<'a>> {
+    evaluate_in(bundle, dag_id, inputs, &mut Scratch::Live(tree))
+}
+
+pub(super) fn evaluate_in<'a>(
+    bundle: &'a FretBundle,
+    dag_id: u32,
+    inputs: &'a impl VmInputs,
+    tree: &mut Scratch<'_>,
+) -> VmResult<Evaluation<'a>> {
     let dag = bundle.dag(dag_id).ok_or(VmFault::InvalidDag)?;
     let is_mod = matches!(dag.kind, DagOwnerKind::ModOverride | DagOwnerKind::ModSkin);
     run(
@@ -373,7 +382,7 @@ fn run<'a>(
     scope: Scope<'a>,
     dag_id: u32,
     dag: Dag<'_>,
-    tree: &mut UiTree,
+    tree: &mut Scratch<'_>,
 ) -> VmResult<Evaluation<'a>> {
     let count = dag.ops.len() / OP_BYTES;
     if count == 0
@@ -643,7 +652,7 @@ fn execute<'a>(
     x: Operands<'_, 'a>,
     source: Source,
     const_base: u32,
-    tree: &mut UiTree,
+    tree: &mut Scratch<'_>,
 ) -> VmResult<Payload<'a>> {
     let [a, b, c] = x.op.operands;
     let scope = x.read.scope;
@@ -813,7 +822,7 @@ fn execute<'a>(
     }
 }
 
-fn load<'a>(x: Operands<'_, 'a>, source: Source, tree: &UiTree) -> VmResult<Payload<'a>> {
+fn load<'a>(x: Operands<'_, 'a>, source: Source, tree: &impl ResolveText) -> VmResult<Payload<'a>> {
     let token = source.opcode == OP_LOAD_TOKEN;
     x.shape(
         0,
