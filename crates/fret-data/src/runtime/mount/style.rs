@@ -54,6 +54,24 @@ pub(super) struct Inputs<'a> {
     container_units: bool,
 }
 
+pub(super) fn layout_direction(tree: &UiTree, node: NodeId) -> Direction {
+    use LayoutDirection::{Inherit, Ltr, Rtl};
+    let surface = tree.interaction_root(node);
+    if tree
+        .local_bounds(surface)
+        .is_some_and(|rect| rect.width > 0.0 || rect.height > 0.0)
+    {
+        return tree.resolved_layout_direction(node);
+    }
+    std::iter::successors(Some(node), |&node| tree.parent(node))
+        .find_map(|node| match tree.authored_layout_direction(node)? {
+            Ltr => Some(Direction::Ltr),
+            Rtl => Some(Direction::Rtl),
+            Inherit => None,
+        })
+        .unwrap_or_else(|| tree.root_direction())
+}
+
 impl<'a> Inputs<'a> {
     pub(super) fn app(
         mount: &'a MountedBundle,
@@ -63,7 +81,9 @@ impl<'a> Inputs<'a> {
         tree: Option<&UiTree>,
     ) -> Self {
         let retained = node.and_then(|index| mount.nodes.get(index));
-        let rtl = tree.is_some_and(|tree| tree.root_direction() == Direction::Rtl);
+        let rtl = tree.is_some_and(|tree| {
+            layout_direction(tree, retained.map_or(mount.root, |node| node.node)).is_rtl()
+        });
         let pseudo = tree.zip(retained).map_or(0, |(tree, retained)| {
             projected_pseudo(mount, tree, retained, false)
         });
@@ -402,7 +422,7 @@ fn pseudo_bits(mount: &MountedBundle, tree: &UiTree, id: NodeId, preview: bool) 
     } else {
         PseudoState::empty()
     };
-    (u16::from(tree.resolved_layout_direction(id) == Direction::Rtl) << 6)
+    (u16::from(layout_direction(tree, id).is_rtl()) << 6)
         | pseudo_mask(tree.pseudo_state(id) | forced)
 }
 
@@ -1177,6 +1197,7 @@ impl MountedBundle {
             self.refresh_one_node(index, tree, store, usage, computed, &mut reads)?;
             if let Some(dirty) = &mut dirty {
                 let node = &self.nodes[index];
+                dirty.mark_effects(node, index);
                 if node.visible != visible {
                     for (child, _) in self
                         .nodes
@@ -1710,6 +1731,12 @@ impl MountedBundle {
             projection.style.display_mode = DisplayMode::None;
             projection.motion = motion::Projection::default();
             projection.material = None;
+        }
+        if let Some(placement) = self.virtual_placements.get(&node.node) {
+            placement.apply(&mut projection.style);
+        }
+        if self.virtual_scrolls.contains(&node.node) {
+            projection.style.overflow_anchor = fret_core::layout::OverflowAnchor::None;
         }
         Ok(visible)
     }

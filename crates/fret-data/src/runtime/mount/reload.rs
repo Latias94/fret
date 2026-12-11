@@ -16,6 +16,9 @@ use super::{
     VirtualAdapterSnapshot, VirtualAdapters, WriteTarget,
     build::{VirtualRow, VirtualWindow, site_identity, virtual_row_identity},
     rom, tree_error,
+    virtual_window::{
+        AdmittedItems, EditPin, EditPins, WindowGeometry, admit_window, occupant_value,
+    },
 };
 
 struct ReloadPlan {
@@ -33,6 +36,7 @@ struct ReloadPlan {
     reset: bool,
     reset_sessions: BTreeSet<NodeId>,
     rebind_parts: BTreeSet<NodeId>,
+    window_nodes: Option<Vec<usize>>,
 }
 
 pub(crate) type RetainedOutput<'a> = dyn Fn(NodeId, &str) -> Option<UiValue> + 'a;
@@ -45,6 +49,8 @@ pub(crate) struct BundleReconcile<'a> {
     pub(crate) dormant_children: Option<&'a FxHashSet<u64>>,
     pub(crate) retained_output: Option<&'a RetainedOutput<'a>>,
     pub(crate) defer_admission: bool,
+    pub(crate) edit_pins: Option<&'a EditPins>,
+    pub(crate) window_only: bool,
 }
 
 pub(crate) struct PreparedReload {
@@ -374,7 +380,51 @@ struct VirtualUpdate {
 
 struct WindowUpdate {
     admitted: Arc<AdmittedWindow>,
-    rows: Option<Vec<VirtualRow>>,
+    rows: Vec<VirtualRow>,
+    geometry: WindowGeometry,
+    edit_pins: SmallVec<[EditPin; 1]>,
+}
+
+struct KeyedRows {
+    survivors: Vec<Option<usize>>,
+    departing: Vec<usize>,
+}
+
+impl KeyedRows {
+    fn new(
+        window: &VirtualWindow,
+        occupants: &[super::virtual_window::Occupant],
+        same_provider: bool,
+    ) -> Self {
+        let mut previous = rustc_hash::FxHashMap::default();
+        if same_provider {
+            previous.extend(
+                window
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (&row.occupant.key, index)),
+            );
+        }
+        let mut retained = vec![false; window.rows.len()];
+        let survivors = occupants
+            .iter()
+            .map(|occupant| {
+                let index = previous.remove(&occupant.key)?;
+                retained[index] = true;
+                Some(index)
+            })
+            .collect();
+        let departing = retained
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, keep)| (!keep).then_some(index))
+            .collect();
+        Self {
+            survivors,
+            departing,
+        }
+    }
 }
 
 struct RecycledRow {
@@ -383,7 +433,7 @@ struct RecycledRow {
     nodes: Vec<(usize, u64)>,
     roots: SmallVec<[usize; 1]>,
     #[cfg(feature = "source")]
-    key: crate::ValueKey,
+    key: crate::patch::VirtualItemKey,
 }
 
 pub(super) struct PriorState<'a> {
@@ -570,7 +620,7 @@ impl MountedBundle {
             .insert(id, snapshot)
             .map_err(BundleError::VirtualAdapter)?;
         if let Some((id, plan)) =
-            self.plan_virtual_update(tree, store, &adapters, self.environment)?
+            self.plan_virtual_update(tree, store, &mut adapters, self.environment)?
         {
             let result = tree.defer_observer_invalidations(|tree| {
                 self.publish_virtual_update(
@@ -605,16 +655,12 @@ impl MountedBundle {
     ) -> Result<Option<PreparedBundleUpdate>, BundleError> {
         if !reconcile.reset
             && !reconcile.force
-            && let Some(adapters) = adapters
+            && let Some(mut adapters) = adapters.cloned()
             && let Some((id, plan)) =
-                self.plan_virtual_update(tree, store, adapters, environment)?
+                self.plan_virtual_update(tree, store, &mut adapters, environment)?
         {
             return Ok(Some(PreparedBundleUpdate::Window(Box::new(
-                PreparedVirtualUpdate {
-                    adapters: adapters.clone(),
-                    id,
-                    plan,
-                },
+                PreparedVirtualUpdate { adapters, id, plan },
             ))));
         }
         self.prepare_structure(tree, store, adapters, environment, reconcile)
@@ -625,22 +671,24 @@ impl MountedBundle {
         &self,
         tree: &mut UiTree,
         store: &DataStore,
-        adapters: &VirtualAdapters,
+        adapters: &mut VirtualAdapters,
         environment: Option<crate::SurfaceEnvironment>,
     ) -> Result<Option<(SmolStr, VirtualUpdate)>, BundleError> {
         let mut changed = self.virtual_revisions.iter().filter_map(|(id, &old)| {
             let next = adapters.get(id);
             (next.map(super::adapter_revision) != old).then_some((id, old, next))
         });
-        let Some((id, Some(_), Some(next))) = changed.next() else {
+        let Some((id, Some(_), Some(_))) = changed.next() else {
             return Ok(None);
         };
         if changed.next().is_some()
-            || !self.structure_is_current(tree, store, &self.virtual_adapters, environment)
+            || !self.structure_dependencies_current(tree, store, environment)
         {
             return Ok(None);
         }
-        self.prepare_virtual_update(tree, id, next)
+        let edit_pins = self.capture_edit_pins(tree, adapters)?;
+        let next = adapters.get(id).ok_or(rom::INVALID)?;
+        self.prepare_virtual_update(tree, id, next, &edit_pins)
             .map(|plan| plan.map(|plan| (id.clone(), plan)))
     }
 
@@ -649,6 +697,7 @@ impl MountedBundle {
         tree: &UiTree,
         id: &str,
         next: &VirtualAdapterSnapshot,
+        edit_pins: &EditPins,
     ) -> Result<Option<VirtualUpdate>, BundleError> {
         let mut plan = VirtualUpdate::default();
         let Some(windows) = self.virtual_windows.get(id) else {
@@ -658,85 +707,73 @@ impl MountedBundle {
         let same_provider = old.generation() == next.generation();
         let mut admission = VirtualAdmission::default();
         for window in windows {
-            let admitted = admission
-                .admit(id, next, window.budget)
-                .map_err(BundleError::VirtualAdapter)?;
-            if admitted.columns.is_some() || window.rows.len() != admitted.rows.len() {
-                return Ok(None);
+            let AdmittedItems {
+                admitted,
+                occupants,
+                pins: edit_pins,
+            } = admit_window(
+                &mut admission,
+                id,
+                next,
+                window.budget,
+                edit_pins.get(&window.identity).cloned().unwrap_or_default(),
+            )?;
+            if occupants.len() as u64 > window.max_items {
+                return Err(super::mount_error(
+                    "W603",
+                    "loop exceeds its @bounded maximum",
+                ));
             }
-            let same_order = same_provider && window.admitted.rows == admitted.rows;
-            let old_positions: rustc_hash::FxHashMap<_, _> = window
-                .admitted
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|_| same_provider && !same_order)
-                .map(|(pos, (_, key))| (key, pos))
-                .collect();
-            let positions: SmallVec<[Option<usize>; 32]> = if same_order {
-                SmallVec::new()
-            } else {
-                admitted
-                    .rows
-                    .iter()
-                    .map(|(_, key)| old_positions.get(key).copied())
-                    .collect()
-            };
-            let mut occupied = SmallVec::<[bool; 32]>::new();
-            if !same_order {
-                occupied.resize(positions.len(), false);
-                for &position in positions.iter().flatten() {
-                    occupied[position] = true;
-                }
-            }
-            let mut vacant = (0..positions.len()).filter(|&pos| !occupied[pos]);
+            let delta = KeyedRows::new(window, &occupants, same_provider);
+            let mut vacant = delta.departing.iter().copied();
             let mut order = SmallVec::<[usize; 32]>::new();
-            for (pos, (index, key)) in admitted.rows.iter().enumerate() {
-                let item = next.row_at(*index).ok_or(rom::INVALID)?;
-                let prior = if same_order {
-                    Some(pos)
-                } else {
-                    positions[pos]
-                };
+            let mut rows = Vec::with_capacity(occupants.len());
+            for (occupant, prior) in occupants.into_iter().zip(delta.survivors) {
+                let item = occupant_value(next, &edit_pins, &occupant)?;
                 let (prior, recycling) = match prior {
                     Some(prior) => (prior, false),
-                    None => (vacant.next().ok_or(rom::INVALID)?, true),
+                    None => {
+                        let Some(slot) = vacant.next() else {
+                            return Ok(None);
+                        };
+                        (slot, true)
+                    }
                 };
-                if !same_order {
-                    order.push(prior);
-                }
+                order.push(prior);
                 let row = &window.rows[prior];
                 if recycling {
-                    let Some(recycled) =
-                        self.prepare_row_recycling(tree, id, next.generation(), key, window, row)?
+                    let Some(recycled) = self.prepare_row_recycling(
+                        tree,
+                        id,
+                        next.generation(),
+                        &occupant.key,
+                        window,
+                        row,
+                    )?
                     else {
                         return Ok(None);
                     };
                     plan.recycled.push(recycled);
                 }
-                let old_index = window.admitted.rows[prior].0;
                 let slots = self.instances[row.frames.start]
                     .loop_inputs
                     .ok_or(rom::INVALID)?;
                 let mut changes = SmallVec::<[(u16, UiValue); 2]>::new();
-                if recycling || old.row_at(old_index) != Some(item) {
+                let old_item = occupant_value(old, &window.edit_pins, &row.occupant).ok();
+                if recycling || old_item != Some(item) {
                     self.check_virtual_item(window.item_ty, item)?;
-                    if let Some(slot) = slots.item {
-                        changes.push((slot, item.clone()));
-                    }
                 }
-                if *index != old_index
+                if let Some(slot) = slots.item
+                    && (recycling || occupant != row.occupant || old_item != Some(item))
+                {
+                    changes.push((slot, occupant.project_value(item, window.budget)?));
+                }
+                if (occupant.row, occupant.column) != (row.occupant.row, row.occupant.column)
                     && let Some(slot) = slots.index
                 {
-                    changes.push((
-                        slot,
-                        UiValue::I64(i64::try_from(*index).map_err(|_| rom::INVALID)?),
-                    ));
+                    changes.push((slot, occupant.index()?));
                 }
-                if !changes.is_empty()
-                    && (self.sandbox.is_some()
-                        || self.structural_virtual_rows.contains(&row.frames.start))
-                {
+                if !changes.is_empty() && self.row_requires_readmission(row) {
                     return Ok(None);
                 }
                 plan.writes.extend(
@@ -744,8 +781,15 @@ impl MountedBundle {
                         .into_iter()
                         .map(|(slot, value)| (row.frames.clone(), slot, value)),
                 );
+                rows.push(VirtualRow {
+                    occupant,
+                    ..row.clone()
+                });
             }
-            let rows = if !same_order && !order.iter().copied().eq(0..order.len()) {
+            if vacant.next().is_some() {
+                return Ok(None);
+            }
+            if !order.iter().copied().eq(0..order.len()) {
                 let roots = |row: &VirtualRow| {
                     row.nodes
                         .clone()
@@ -756,10 +800,6 @@ impl MountedBundle {
                 let parent = window
                     .parent
                     .map_or(self.root, |index| self.nodes[index].node);
-                let rows: Vec<_> = order
-                    .into_iter()
-                    .map(|pos| window.rows[pos].clone())
-                    .collect();
                 let replacements = plan.orders.entry(parent).or_default();
                 for (old, next) in window
                     .rows
@@ -772,11 +812,24 @@ impl MountedBundle {
                         return Ok(None);
                     }
                 }
-                Some(rows)
-            } else {
-                None
-            };
-            plan.windows.push(WindowUpdate { admitted, rows });
+            }
+            let mut geometry = WindowGeometry::default();
+            if let Some(parent) = window.parent {
+                geometry.restore_from(
+                    &window.geometry,
+                    old,
+                    next,
+                    tree.scroll_offset(self.nodes[parent].node),
+                    window.scroll_axes(&self.nodes, tree),
+                    tree.settled_layout_revision(),
+                )?;
+            }
+            plan.windows.push(WindowUpdate {
+                admitted,
+                rows,
+                geometry,
+                edit_pins,
+            });
         }
         Ok(Some(plan))
     }
@@ -786,7 +839,7 @@ impl MountedBundle {
         tree: &UiTree,
         adapter: &str,
         generation: u64,
-        key: &crate::ValueKey,
+        key: &crate::patch::VirtualItemKey,
         window: &VirtualWindow,
         row: &VirtualRow,
     ) -> Result<Option<RecycledRow>, BundleError> {
@@ -856,6 +909,17 @@ impl MountedBundle {
             #[cfg(feature = "source")]
             key: key.clone(),
         }))
+    }
+
+    fn row_requires_readmission(&self, row: &VirtualRow) -> bool {
+        // Only a row whose input controls its topology needs ROM admission. Component
+        // parameters, event reads, motion, controls and drafts all use ordinary value edges.
+        self.sandbox.is_some()
+            || self
+                .structural_virtual_rows
+                .range(row.frames.clone())
+                .next()
+                .is_some()
     }
 
     pub(crate) fn publish_virtual_update(
@@ -941,7 +1005,7 @@ impl MountedBundle {
                 #[cfg(feature = "source")]
                 if let Some(metadata) = self.virtual_row_roots.get_mut(&index) {
                     metadata.generation = next.generation();
-                    metadata.key = crate::patch::VirtualItemKey::Row(row.key.clone());
+                    metadata.key = row.key.clone();
                 }
             }
             for (index, identity) in row.nodes {
@@ -961,15 +1025,17 @@ impl MountedBundle {
             .flatten()
             .zip(plan.windows)
         {
+            let mut geometry = update.geometry;
+            geometry.keep_tail(&mut window.geometry);
+            window.geometry = geometry;
             window.admitted = update.admitted;
-            if let Some(rows) = update.rows {
-                window.rows = rows;
-            }
+            window.rows = update.rows;
+            window.edit_pins = update.edit_pins;
         }
         self.virtual_revisions
             .insert(id, Some(super::adapter_revision(next)));
         self.virtual_adapters = adapters;
-        Ok(())
+        self.refresh_virtual_geometry(tree, store)
     }
 
     pub(super) fn reap_row_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -1076,12 +1142,29 @@ impl MountedBundle {
             capture_properties: self.capture_properties,
             ..Default::default()
         };
+        let window_only = !reconcile.force
+            && !reconcile.reset
+            && self.mods.is_empty()
+            && self.sandbox.is_none()
+            && !self.port_schedule.has_native_outputs()
+            && self.structure_dependencies_current(tree, store, environment)
+            && self
+                .invalidation
+                .as_ref()
+                .is_some_and(|dirty| !dirty.paths_changed())
+            && (self.edit_pins_expired(tree)
+                || self.virtual_revisions.iter().any(|(id, &revision)| {
+                    adapters.get(id).map(super::adapter_revision) != revision
+                }));
         self.prepare_reconciliation(
             &self.bundle,
             &self.entry.name,
             (tree, store),
             options,
-            reconcile,
+            BundleReconcile {
+                window_only,
+                ..reconcile
+            },
         )
         .map(Some)
     }
@@ -1091,6 +1174,19 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
         adapters: &VirtualAdapters,
+        environment: Option<crate::SurfaceEnvironment>,
+    ) -> bool {
+        self.structure_dependencies_current(tree, store, environment)
+            && self.virtual_revisions.iter().all(|(adapter, &revision)| {
+                adapters.get(adapter).map(super::adapter_revision) == revision
+            })
+            && !self.edit_pins_expired(tree)
+    }
+
+    fn structure_dependencies_current(
+        &self,
+        tree: &mut UiTree,
+        store: &DataStore,
         environment: Option<crate::SurfaceEnvironment>,
     ) -> bool {
         let environment = environment.or(self.environment);
@@ -1103,15 +1199,10 @@ impl MountedBundle {
                     .iter()
                     .all(|(&path, &revision)| store.revision(path) == revision))
             && (self.branches.is_empty()
-                || same_view
-                    && self
-                        .invalidation
-                        .as_ref()
-                        .is_some_and(|dirty| !dirty.structure_inputs_changed(self, tree))
-                || self.branch_probe.matches(self, store, tree, environment))
-            && self.virtual_revisions.iter().all(|(adapter, &revision)| {
-                adapters.get(adapter).map(super::adapter_revision) == revision
-            })
+                || match &self.invalidation {
+                    Some(dirty) => dirty.branches_match(self, store, tree, environment),
+                    None => self.branch_probe.matches(self, store, tree, environment),
+                })
             && self
                 .invalidation
                 .as_ref()
@@ -1282,10 +1373,58 @@ impl MountedBundle {
         reconcile: BundleReconcile<'_>,
     ) -> Result<(Self, UiTree), BundleError> {
         options.parent = None;
+        let mut adapters = options.virtual_adapters.cloned().unwrap_or_default();
+        let edit_pins = if reconcile.reset {
+            EditPins::default()
+        } else {
+            self.capture_edit_pins(tree, &mut adapters)?
+        };
+        let reconcile = BundleReconcile {
+            edit_pins: Some(&edit_pins),
+            ..reconcile
+        };
+        let options = BundleMountOptions {
+            virtual_adapters: Some(&adapters),
+            ..options
+        };
         let mut staging = UiTree::new();
-        staging.set_root_language(tree.root_direction(), tree.root_locale().map(SmolStr::new));
+        staging.set_root_language(
+            super::style::layout_direction(tree, self.root),
+            tree.root_locale().map(SmolStr::new),
+        );
         let mut candidate =
             bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reconcile)))?;
+        candidate.virtual_placements.clear();
+        candidate.virtual_scrolls.clear();
+        for (adapter, windows) in &mut candidate.virtual_windows {
+            let next = candidate
+                .virtual_adapters
+                .get(adapter)
+                .ok_or(rom::INVALID)?;
+            for window in windows {
+                window.geometry = WindowGeometry::default();
+                if let Some((prior, old)) = self
+                    .virtual_windows
+                    .get(adapter)
+                    .and_then(|windows| {
+                        windows
+                            .iter()
+                            .find(|prior| prior.identity == window.identity)
+                    })
+                    .zip(self.virtual_adapters.get(adapter))
+                    && let Some(parent) = prior.parent
+                {
+                    window.geometry.restore_from(
+                        &prior.geometry,
+                        old,
+                        next,
+                        tree.scroll_offset(self.nodes[parent].node),
+                        prior.scroll_axes(&self.nodes, tree),
+                        tree.settled_layout_revision(),
+                    )?;
+                }
+            }
+        }
         for (&seat, &generation) in &self.seat_generations {
             if let Some(next) = candidate.seat_generations.get_mut(&seat) {
                 *next = generation;
@@ -1322,7 +1461,10 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &DataStore,
         BundleReconcile {
-            replacement, reset, ..
+            replacement,
+            reset,
+            window_only,
+            ..
         }: BundleReconcile<'_>,
     ) -> Result<ReloadPlan, BundleError> {
         let mut reset_sessions = BTreeSet::new();
@@ -1553,6 +1695,7 @@ impl MountedBundle {
             return Err(rom::QUOTA.into());
         }
         Ok(ReloadPlan {
+            window_nodes: window_only.then(|| self.changed_window_nodes(candidate, &previous)),
             previous,
             retiring_roots,
             retiring_scopes,
@@ -1567,6 +1710,50 @@ impl MountedBundle {
             reset_sessions,
             rebind_parts,
         })
+    }
+
+    fn changed_window_nodes(&self, candidate: &Self, previous: &[Option<usize>]) -> Vec<usize> {
+        let mut nodes: Vec<_> = previous
+            .iter()
+            .enumerate()
+            .filter_map(|(index, old)| old.is_none().then_some(index))
+            .collect();
+        for (id, windows) in &candidate.virtual_windows {
+            let (Some(old), Some(next)) = (
+                self.virtual_adapters.get(id),
+                candidate.virtual_adapters.get(id),
+            ) else {
+                continue;
+            };
+            for window in windows {
+                let Some(earlier) = self
+                    .virtual_windows
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .find(|earlier| earlier.identity == window.identity)
+                else {
+                    continue;
+                };
+                let rows: rustc_hash::FxHashMap<_, _> = earlier
+                    .rows
+                    .iter()
+                    .map(|row| (&row.occupant.key, row))
+                    .collect();
+                for row in &window.rows {
+                    if let Some(prior) = rows.get(&row.occupant.key)
+                        && (prior.occupant != row.occupant
+                            || occupant_value(old, &earlier.edit_pins, &prior.occupant).ok()
+                                != occupant_value(next, &window.edit_pins, &row.occupant).ok())
+                    {
+                        nodes.extend(row.nodes.clone());
+                    }
+                }
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
     }
 
     fn commit_reload(
@@ -1591,6 +1778,9 @@ impl MountedBundle {
         }
         candidate.lifetime = self.lifetime.clone();
         candidate.install_sandbox_scope(tree)?;
+        for window in self.virtual_windows.values_mut().flatten() {
+            window.geometry.remove_tail(tree);
+        }
         let schema_mask = theme_schemas(&candidate);
         self.release_preview_paint(tree);
         self.clear_query_scopes(tree)?;
@@ -1598,6 +1788,7 @@ impl MountedBundle {
         candidate.queries = Default::default();
         candidate.closing_layers = plan.closing_layers;
         let reset_sessions = plan.reset_sessions;
+        let window_nodes = plan.window_nodes;
         if plan.reset {
             for node in &self.nodes {
                 tree.reset_interactive_state(node.node);
@@ -1841,10 +2032,18 @@ impl MountedBundle {
         candidate.property_scratch = std::mem::take(&mut self.property_scratch);
         candidate.frozen_bindings = std::mem::take(&mut self.frozen_bindings);
         candidate.frozen_bindings.retain(|id| managed.contains(id));
-        candidate.computed_styles.clear();
+        if window_nodes.is_some() {
+            candidate.computed_styles = std::mem::take(&mut self.computed_styles);
+            candidate
+                .computed_styles
+                .retain(|id, _| managed.contains(id));
+        } else {
+            candidate.computed_styles.clear();
+        }
         candidate.control_properties = std::mem::take(&mut self.control_properties);
         candidate.control_properties.retain(|id, properties| {
-            if !tree.is_exiting_snapshot(*id)
+            if window_nodes.is_none()
+                && !tree.is_exiting_snapshot(*id)
                 && !crate::store::in_closing_layer(tree, *id, &candidate.closing_layers)
             {
                 for property in properties {
@@ -1906,10 +2105,23 @@ impl MountedBundle {
                 retire_subtree(tree, store, exit.root);
             }
         }
-        self.publish_nodes(tree, store)?;
+        if let Some(nodes) = window_nodes {
+            self.activate_events(tree, store, events, Some(&previous), plan.reset);
+            self.bind_structure_reads(store);
+            self.bind_invalidation(tree, store);
+            if let Some(dirty) = &mut self.invalidation {
+                for index in nodes {
+                    dirty.mark_node(index);
+                }
+            }
+            self.refresh_dirty(tree, store)?;
+        } else {
+            self.publish_nodes(tree, store)?;
+            self.activate_events(tree, store, events, Some(&previous), plan.reset);
+        }
+        self.refresh_virtual_geometry(tree, store)?;
         self.install_shortcuts(tree, store)?;
         self.install_layout_scopes(tree, store, Some(&previous))?;
-        self.activate_events(tree, store, events, Some(&previous), plan.reset);
         previous.retire_events(store);
         self.bind_structure_reads(store);
         self.bind_invalidation(tree, store);

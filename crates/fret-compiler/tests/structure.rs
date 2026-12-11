@@ -614,8 +614,8 @@ export component ScopedGridHints(
             text("match arms")
         }
         scroll_view(w: 200dp, h: 120dp, axis: .both) {
-            for cell, _idx in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: 8, cols: 4) {
-                text(f"{cell}")
+            for cell, (r, c) in @virtual(adapter, row_extent: 24dp, col_extent: 48dp, rows: 8, cols: 4) {
+                text(f"{cell.value}:{r}:{c}:{cell.row_key}:{cell.col_key}:{cell.region}")
             }
         }
     }

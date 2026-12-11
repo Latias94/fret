@@ -125,6 +125,451 @@ fn rows(tree: &UiTree, viewport: NodeId) -> Vec<(u64, NodeId)> {
 }
 
 #[test]
+fn measured_virtual_rows_restore_the_key_and_offset_after_prepend_and_growth() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &list(w: 120px, h: 50px) {
+        for item in @virtual(rows, capacity: 8) { text(f"{item}") }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let snapshot = |revision, keys: &[u64], visible, sizes: &[f32]| {
+        VirtualAdapterSnapshot::new(
+            1,
+            revision,
+            keys.iter()
+                .map(|&key| (ValueKey::U64(key), (key as i64).into()))
+                .collect(),
+            visible,
+            VirtualRowSize::Measured(Arc::from(sizes)),
+        )
+        .unwrap()
+    };
+    let sizes = [20.0, 30.0, 25.0, 60.0, 60.0, 40.0];
+    let mut adapters = VirtualAdapters::default();
+    adapters
+        .insert("rows", snapshot(1, &[1, 2, 3, 4, 5, 6], 1..5, &sizes))
+        .unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let original = rows(&tree, list);
+    let third = original[1].1;
+    let layout = || LayoutPass::new(ViewportMetrics::new([120.0, 50.0]));
+    tree.layout(layout());
+    assert_eq!(tree.scroll_limit(list), [0.0, 185.0]);
+    assert!(tree.set_scroll_offset(list, [0.0, 57.0]));
+    tree.layout(layout());
+    let top = tree.visual_bounds(third).unwrap().y;
+    let mut sizes = [15.0, 20.0, 30.0, 25.0, 60.0, 60.0, 40.0];
+    for (revision, growth) in [(2, 0.0), (3, 26.0)] {
+        sizes[1] += growth;
+        mount
+            .set_virtual_adapter(
+                &mut tree,
+                &mut store,
+                "rows",
+                snapshot(revision, &[0, 1, 2, 3, 4, 5, 6], 2..6, &sizes),
+            )
+            .unwrap();
+        tree.layout(layout());
+        mount.flush(&mut tree, &mut store).unwrap();
+        tree.layout(layout());
+        assert_eq!(rows(&tree, list), original);
+        assert_eq!(tree.scroll_offset(list)[1], 72.0 + growth);
+        assert_eq!(tree.visual_bounds(third).unwrap().y, top);
+    }
+}
+
+#[test]
+fn estimated_virtual_heights_remeasure_after_width_and_font_scale_change() {
+    use fret_data::SurfaceEnvironment;
+
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &list(w: $view.w, h: 100px) {
+        for item in @virtual(rows, capacity: 8) {
+            row(key: f"{item}", h: $view.w < 150px ? 3rem : 2rem)
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let revision = VirtualRevision {
+        generation: 1,
+        revision: 1,
+    };
+    let window = VirtualWindowSnapshot::new(
+        revision,
+        Arc::new(Keys(revision, (0..12).collect())),
+        VirtualAxisWindow {
+            count: 12,
+            visible: 0..4,
+            sticky: vec![],
+            pinned: vec![],
+            sizes: VirtualAxisSize::Estimated {
+                estimate: 32.0,
+                measured: [(0, 32.0)].into_iter().collect(),
+            },
+        },
+        None,
+        (0..4).map(|row| VirtualWindowItem {
+            row,
+            column: None,
+            value: (row as i64).into(),
+            fields: vec![],
+        }),
+    )
+    .unwrap();
+    let mut adapters = VirtualAdapters::default();
+    adapters.insert("rows", window).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let environment = |width, scale| {
+        SurfaceEnvironment::new(ViewportMetrics::new([width, 100.0]), 96.0, 1.0)
+            .with_font_scale(scale)
+    };
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                environment: Some(environment(180.0, 1.0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let second = tree.find_by_key(list, "1").unwrap();
+    for (width, scale, height) in [(180.0, 1.0, 32.0), (120.0, 1.0, 48.0), (120.0, 1.5, 72.0)] {
+        let environment = environment(width, scale);
+        mount.set_surface_environment(environment);
+        for _ in 0..3 {
+            mount.flush(&mut tree, &mut store).unwrap();
+            tree.layout(LayoutPass::new(environment.viewport));
+        }
+        let bounds = tree.local_bounds(second).unwrap();
+        assert_eq!((bounds.y, bounds.height), (height, height));
+        assert_eq!(
+            tree.scroll_limit(list)[1],
+            4.0 * height + 8.0 * 32.0 - 100.0
+        );
+    }
+}
+
+#[test]
+fn sticky_header_tracks_scroll_and_clips_the_scrolling_row_band() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &list(w: 120px, h: 50px) {
+        for item in @virtual(rows, extent: 20px, capacity: 8) { text(f"{item}") }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut adapters = VirtualAdapters::default();
+    adapters
+        .insert("rows", window(1, 1, 0..10, 2..5, vec![0], vec![7]))
+        .unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let placed = rows(&tree, list);
+    let [(0, header), (2, body), (3, _), (4, _), (7, pinned)] = placed[..] else {
+        panic!("unexpected occupants: {placed:?}");
+    };
+    let layout = || LayoutPass::new(ViewportMetrics::new([120.0, 50.0]));
+    tree.layout(layout());
+    assert!(tree.set_scroll_offset(list, [0.0, 45.0]));
+    mount.flush(&mut tree, &mut store).unwrap();
+    tree.layout(layout());
+    assert_eq!(tree.local_bounds(header).unwrap().y, 45.0);
+    assert_eq!(
+        tree.visual_bounds(header).unwrap().y,
+        tree.visual_bounds(list).unwrap().y
+    );
+    assert_eq!(tree.local_bounds(pinned).unwrap().y, 140.0);
+    assert!(tree.style(body).unwrap().clip_path.is_some());
+    assert!(tree.style(header).unwrap().z_index > tree.style(body).unwrap().z_index);
+    let quiet = allocation_counter::measure(|| mount.flush(&mut tree, &mut store).unwrap());
+    assert_eq!(quiet.bytes_total, 0, "{quiet:?}");
+}
+
+#[derive(Debug)]
+struct GridKeys(VirtualRevision);
+
+impl VirtualKeyOracle for GridKeys {
+    fn revision(&self) -> VirtualRevision {
+        self.0
+    }
+
+    fn key_at(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        index: usize,
+    ) -> Result<Option<ValueKey>, VirtualAdapterError> {
+        assert_eq!(revision, self.0);
+        let base = if axis == VirtualAxis::Row { 100 } else { 200 };
+        Ok((index < 10).then_some(ValueKey::U64(base + index as u64)))
+    }
+
+    fn index_of(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        key: &ValueKey,
+    ) -> Result<Option<usize>, VirtualAdapterError> {
+        assert_eq!(revision, self.0);
+        let base = if axis == VirtualAxis::Row { 100 } else { 200 };
+        Ok(match key {
+            ValueKey::U64(key) if (base..base + 10).contains(key) => Some((key - base) as usize),
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn binary_grid_projects_cell_addresses_sizes_and_frozen_bands() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &grid(axis: .both, w: 110px, h: 60px) {
+        for cell, (r, c) in @virtual(rows, row_extent: 20px, col_extent: 40px,
+                capacity: 12, rows: 4, cols: 3, frozen_rows: 1, frozen_cols: 1) {
+            text(f"{cell.row_key}/{cell.col_key} = {cell.value}", key: f"{r}:{c}")
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let snapshot = |rev, visible| {
+        let revision = VirtualRevision {
+            generation: 1,
+            revision: rev,
+        };
+        let axis = |size, visible| VirtualAxisWindow {
+            count: 10,
+            visible,
+            sticky: vec![],
+            pinned: vec![],
+            sizes: VirtualAxisSize::Fixed(size),
+        };
+        VirtualWindowSnapshot::new(
+            revision,
+            Arc::new(GridKeys(revision)),
+            axis(20.0, visible),
+            Some(axis(40.0, 1..3)),
+            (0..4).flat_map(|row| {
+                (0..3).map(move |column| VirtualWindowItem {
+                    row,
+                    column: Some(column),
+                    value: ((row * 10 + column) as i64).into(),
+                    fields: vec![],
+                })
+            }),
+        )
+        .unwrap()
+    };
+    let mut adapters = VirtualAdapters::default();
+    adapters.insert("rows", snapshot(1, 1..3)).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let grid = mount.named_node("grid").unwrap();
+    let [corner, header, frozen, body] =
+        ["0:0", "0:1", "1:0", "1:1"].map(|key| tree.find_by_key(grid, key).unwrap());
+    assert_eq!(tree.text_content(body).unwrap().as_str(), "101/201 = 11");
+    let layout = || LayoutPass::new(ViewportMetrics::new([110.0, 60.0]));
+    tree.layout(layout());
+    assert_eq!(tree.scroll_limit(grid), [290.0, 140.0]);
+    assert!(tree.set_scroll_offset(grid, [50.0, 28.0]));
+    mount
+        .set_virtual_adapter(&mut tree, &mut store, "rows", snapshot(2, 1..4))
+        .unwrap();
+    tree.layout(layout());
+    for (node, x, y) in [
+        (corner, 50.0, 28.0),
+        (header, 40.0, 28.0),
+        (frozen, 50.0, 20.0),
+        (body, 40.0, 20.0),
+    ] {
+        let rect = tree.local_bounds(node).unwrap();
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (x, y, 40.0, 20.0)
+        );
+    }
+    assert_eq!(tree.find_by_key(grid, "1:1"), Some(body));
+    assert!(tree.find_by_key(grid, "3:2").is_some());
+}
+
+#[test]
+fn complex_virtual_rows_keep_composing_editors_through_growth_scroll_and_release() {
+    use fret_core::{InputEvent, SeatId};
+
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+action saved(String)
+component Editor(start: Int) {
+    state draft: String = f"draft {start}"
+    row {
+        text_input(key: "editor", value <=> draft using .enter)
+        button { on click => emit saved(draft) }
+    }
+}
+component Row(start: Int) { col(key: f"row-{start}") { Editor(start: start) } }
+export component Main() {
+    scroll_view &list(w: 180px, h: 64px) {
+        for item in @virtual(rows, extent: 32px, capacity: 4, overscan: 0) { Row(start: item) }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut adapters = VirtualAdapters::default();
+    let sparse = |revision, visible: Range<usize>| {
+        let revision = VirtualRevision {
+            generation: 1,
+            revision,
+        };
+        VirtualWindowSnapshot::new(
+            revision,
+            Arc::new(Keys(revision, (0..10).collect())),
+            VirtualAxisWindow {
+                count: 10,
+                visible: visible.clone(),
+                sticky: vec![],
+                pinned: vec![],
+                sizes: VirtualAxisSize::Fixed(32.0),
+            },
+            None,
+            visible.map(|row| VirtualWindowItem {
+                row,
+                column: None,
+                value: (row as i64).into(),
+                fields: vec![],
+            }),
+        )
+        .unwrap()
+    };
+    adapters.insert("rows", sparse(1, 0..2)).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&adapters),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let first = tree.find_by_key(list, "row-0").unwrap();
+    let editor = tree.find_by_key(first, "editor").unwrap();
+    let occupant = tree.occupant_id(editor).unwrap();
+    let root = mount.root();
+    let layout = || LayoutPass::new(ViewportMetrics::new([180.0, 64.0]));
+    tree.layout(layout());
+    assert!(tree.set_focus_in(root, editor));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::ImePreedit {
+                text: "仮入力".into(),
+                selection_utf16: Some(fret_core::text::Utf16Range::new(1, 2))
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    let edit = tree.text_edit(editor).unwrap();
+    let selection = edit.selection();
+    let draft = edit.draft().to_owned();
+    assert!(tree.text_commit_is_ime(editor));
+    for (revision, visible, scroll) in [
+        (2, 0..3, 0.0),
+        (3, 4..6, 128.0),
+        (4, 0..1, 0.0),
+        (5, 4..6, 128.0),
+    ] {
+        let _ = tree.set_scroll_offset(list, [0.0, scroll]);
+        mount
+            .set_virtual_adapter(&mut tree, &mut store, "rows", sparse(revision, visible))
+            .unwrap();
+        tree.layout(layout());
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert!(occupant.is_live_in(&tree));
+        assert_eq!(tree.find_by_key(first, "editor"), Some(editor));
+        assert_eq!(tree.focused(), Some(editor));
+        assert_eq!(tree.text_edit(editor).unwrap().selection(), selection);
+        assert_eq!(tree.text_edit(editor).unwrap().draft(), draft);
+        assert!(tree.text_commit_is_ime(editor));
+    }
+    assert!(tree.discard_text_preedit(root, editor));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(occupant.is_live_in(&tree));
+    tree.clear_focus_for_seat(SeatId::PRIMARY);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(!occupant.is_live_in(&tree));
+    assert!(tree.find_by_key(list, "row-0").is_none());
+    let fourth = tree.find_by_key(list, "row-4").unwrap();
+    let editor = tree.find_by_key(fourth, "editor").unwrap();
+    assert!(tree.set_focus_in(root, editor));
+    let replacement = window(1, 6, 5..10, 0..2, vec![], vec![]);
+    mount
+        .set_virtual_adapter(&mut tree, &mut store, "rows", replacement)
+        .unwrap();
+    assert!(tree.kind(editor).is_none());
+    assert_ne!(tree.focused(), Some(editor));
+}
+
+#[test]
 fn adapter_reorders_live_rows_after_reaping_an_exiting_sibling() {
     let bundle = FretBundle::compile_single_module(r#"@fret(1)
 extern readonly shown: Bool

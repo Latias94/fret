@@ -1445,6 +1445,7 @@ impl Checker<'_> {
 
     fn for_node(&mut self, site: Site, env: &Env, for_node: &ast::ForNode) -> Option<()> {
         let source = for_node.source()?;
+        let virtualization = source.virtualization();
         let mut bounds = for_node.directives().filter(|directive| {
             directive.builtin() == Some(fret_syntax::BuiltinDirective::Bounded)
         });
@@ -1474,8 +1475,13 @@ impl Checker<'_> {
                 );
             }
         }
-        let value = if let Some(virtualization) = source.virtualization() {
-            self.directive(site, env, &virtualization);
+        let grid = if let Some(virtualization) = &virtualization {
+            self.virtual_grid(site, for_node, virtualization)?
+        } else {
+            false
+        };
+        let value = if let Some(virtualization) = &virtualization {
+            self.directive(site, env, virtualization);
             self.expr(
                 site,
                 env,
@@ -1494,7 +1500,7 @@ impl Checker<'_> {
                     .checked
                     .types
                     .get(value.ty)
-                    .is_some_and(|nominal| nominal.adapter == source.virtualization().is_some())
+                    .is_some_and(|nominal| nominal.adapter == virtualization.is_some())
         }) else {
             self.error(
                 site,
@@ -1504,12 +1510,20 @@ impl Checker<'_> {
             );
             return None;
         };
+        let (ty, index_ty) = if grid {
+            let cell = self.checked.types.virtual_cell(ty);
+            let cell = self.type_result(cell, site, source.syntax())?;
+            let index = self.checked.types.tuple([TY_INT_ID, TY_INT_ID]);
+            (cell, self.type_result(index, site, source.syntax())?)
+        } else {
+            (ty, TY_INT_ID)
+        };
         self.emit_value(site, source.syntax(), "for", value, None);
         let mut env = env.clone();
         let mut slots = [None; 2];
         for ((slot, ty), pat) in slots
             .iter_mut()
-            .zip([ty, TY_INT_ID])
+            .zip([ty, index_ty])
             .zip(for_node.patterns())
         {
             let id = self.alloc_slot(site, pat.syntax(), OP_LOAD_PARAM)?;
@@ -1547,6 +1561,72 @@ impl Checker<'_> {
             self.body(site, &mut env, body.syntax());
         }
         Some(())
+    }
+
+    fn virtual_grid(
+        &mut self,
+        site: Site,
+        for_node: &ast::ForNode,
+        directive: &ast::DirectiveAttachment,
+    ) -> Option<bool> {
+        let options: BTreeSet<_> = directive
+            .payload()?
+            .virtual_options()
+            .filter_map(|option| option.key().map(|name| key(&name)))
+            .collect();
+        let has = |name: &str| options.contains(name);
+        let grid_options = [
+            "row_extent",
+            "col_extent",
+            "cols",
+            "frozen_rows",
+            "frozen_cols",
+        ]
+        .into_iter()
+        .any(has);
+        let viewport = for_node
+            .syntax()
+            .parent()
+            .and_then(SyntaxNode::parent)
+            .and_then(|node| ast::Node::cast(node.clone()));
+        let grid = if let Some(viewport) =
+            viewport.filter(|node| node.name().is_some_and(|tag| name(&tag) == "scroll_view"))
+        {
+            let axis = viewport
+                .actuals()
+                .into_iter()
+                .flat_map(|actuals| actuals.arguments().collect::<Vec<_>>())
+                .find(|arg| arg.key().is_some_and(|name| key(&name) == "axis"));
+            match axis.and_then(|arg| arg.expression().or_else(|| arg.binding()?.expression())) {
+                Some(ast::Expr::DotEnum(axis)) => {
+                    axis.member().is_some_and(|name| name.text() == "both")
+                }
+                None => false,
+                Some(_) => {
+                    self.error(
+                        site,
+                        directive.syntax(),
+                        "E307",
+                        "a virtual scroll viewport requires a static axis",
+                    );
+                    return None;
+                }
+            }
+        } else {
+            grid_options
+        };
+        if (grid && (!has("row_extent") || !has("col_extent") || has("extent")))
+            || (!grid && grid_options)
+        {
+            self.error(
+                site,
+                directive.syntax(),
+                "E307",
+                "virtual extent and frozen bands must match the viewport axes",
+            );
+            return None;
+        }
+        Some(grid)
     }
 
     fn node(&mut self, site: Site, env: &Env, node: &ast::Node) {
@@ -2903,7 +2983,37 @@ impl Checker<'_> {
                     };
                     self.property(site, env, &k, e, expected, true)
                 };
-                if let Some(v) = v {
+                if let Some(v) = v.map(tokens::fold) {
+                    if matches!(
+                        k.as_str(),
+                        "rows" | "cols" | "capacity" | "overscan" | "frozen_rows" | "frozen_cols"
+                    ) && scalar(&v).is_none_or(|bits| {
+                        (bits as i64)
+                            < i64::from(matches!(k.as_str(), "rows" | "cols" | "capacity"))
+                    }) {
+                        self.error(
+                            site,
+                            option.syntax(),
+                            "E205",
+                            "virtual window budgets require a static integer in range",
+                        );
+                        continue;
+                    }
+                    if matches!(k.as_str(), "extent" | "row_extent" | "col_extent")
+                        && scalar(&v).is_some_and(|bits| {
+                            let (unit, size) = super::expr::length_parts(bits);
+                            let size = f32::from_bits(size);
+                            unit == super::expr::LENGTH_PERCENT || !size.is_finite() || size <= 0.0
+                        })
+                    {
+                        self.error(
+                            site,
+                            option.syntax(),
+                            "E205",
+                            "virtual extent requires a positive non-percent length",
+                        );
+                        continue;
+                    }
                     self.emit_value(site, option.syntax(), &format!("@{d}:{k}"), v, None);
                 }
             }
