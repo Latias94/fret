@@ -1112,7 +1112,10 @@ devices! {
 
 impl ActiveInputDevice {
     /// Alias for the stylus modality used by existing Rust integrations.
-    #[allow(non_upper_case_globals)]
+    #[expect(
+        non_upper_case_globals,
+        reason = "The public alias retains its existing name"
+    )]
     pub const Pen: Self = Self::Stylus;
 }
 
@@ -1541,7 +1544,8 @@ pub type GestureCollection<'a> = dyn FnMut(&mut GestureCollector<'_>) + 'a;
 /// Pointer adapter credentials and an optional collection hook for this dispatch.
 #[derive(Default)]
 pub struct PointerDispatchOptions<'a> {
-    /// `None` uses the adapter's default pointer device.
+    /// Identifies the input device. For keyboard and IME input, an explicit
+    /// non-default device routes to the seat registered for that device.
     pub device: Option<InputDeviceId>,
     /// Invoked on a UI-owned primary press after built-in registrations and before the arena seals.
     pub collect_gestures: Option<&'a mut GestureCollection<'a>>,
@@ -1605,7 +1609,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, device: InputDeviceId, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
+    struct Capture { spec: PointerCapture, device: InputDeviceId, seat: SeatStamp, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1643,7 +1647,7 @@ records! {
         cue_origin: Option<(ChangeSource, SeatId)>,
         keyboard_platform: Option<ShortcutPlatform>,
         gamepads: gamepad::Gamepads,
-        dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
+        dismiss_keys: SmallVec<[(NodeId, SeatId, Option<PhysicalKey>); 1]>,
         ime: keyboard::ImeOwnership,
         last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
         context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
@@ -2309,6 +2313,8 @@ impl UiTree {
     /// Retires a disconnected seat's input, focus, and owned layer state.
     /// Advances the seat generation so deferred deliveries can detect the retired session.
     pub fn retire_input_seat(&mut self, seat: SeatId) {
+        self.cancel_text_sessions_for_seat(seat);
+        self.retire_ime_seat(seat);
         let generation = self.input.seat_generations.entry(seat).or_default();
         *generation = generation.wrapping_add(1);
         self.clear_seat_pointer_hovers(seat);
@@ -2438,11 +2444,9 @@ impl UiTree {
     ) -> bool {
         let owner = self.activation_owner(path);
         self.input.activation = owner.or(path.first().copied());
-        let editing = seat == SeatId::PRIMARY
-            && self
-                .input
-                .activation
-                .is_some_and(|id| self.focused() == Some(id) && self.focus_text(root, id));
+        let editing = self.input.activation.is_some_and(|id| {
+            self.focused_for_seat(seat) == Some(id) && self.focus_text_for_seat(root, seat, id)
+        });
         let cue = path
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, seat, point));
@@ -2521,11 +2525,22 @@ impl UiTree {
     /// Resolves an event's seat with the same physical-device mapping as dispatch.
     /// Callers capturing pre-dispatch state should supply the device they will dispatch with.
     pub fn seat_for_input(&self, event: &InputEvent, device: InputDeviceId) -> SeatId {
-        if event.pointer_id().is_some() {
-            self.pointer_device_seat(device)
-        } else {
-            event.explicit_seat().unwrap_or(SeatId::PRIMARY)
+        if let Some(seat) = event.explicit_seat() {
+            return seat;
         }
+        if event.pointer_id().is_some()
+            || device != InputDeviceId::DEFAULT
+                && matches!(
+                    event,
+                    InputEvent::KeyDown { .. }
+                        | InputEvent::KeyUp { .. }
+                        | InputEvent::ImePreedit { .. }
+                        | InputEvent::TextCommit(_)
+                )
+        {
+            return self.pointer_device_seat(device);
+        }
+        SeatId::PRIMARY
     }
 
     pub(crate) fn end_input_frame(&mut self) {
@@ -2664,8 +2679,8 @@ impl UiTree {
                     | InputEvent::GamepadButton { pressed: true, .. }
                     | InputEvent::Cancel { .. }
             );
-        if pressed_pointer.is_some() && primary {
-            self.finish_ime_key_sequence(root);
+        if pressed_pointer.is_some() {
+            self.finish_ime_key_sequence_for_seat(root, seat);
         }
         let mut response = if let Some(pointer) = pointer {
             self.pointer::<TRACE>(root, pointer, &mut path, filters)

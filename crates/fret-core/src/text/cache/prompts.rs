@@ -72,7 +72,7 @@ impl TextShaper {
             height,
             glyphs,
         });
-        self.keycaps.back().expect("inserted caption")
+        &self.keycaps[self.keycaps.len() - 1]
     }
 }
 

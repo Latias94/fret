@@ -244,11 +244,9 @@ impl UiTree {
             let _ = self.remove_subtree(content);
             return Err(error);
         }
-        self.tooltips
-            .providers
-            .get_mut(&anchor)
-            .expect("registered tooltip")
-            .owned = true;
+        if let Some(provider) = self.tooltips.providers.get_mut(&anchor) {
+            provider.owned = true;
+        }
         Ok(())
     }
 

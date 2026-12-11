@@ -50,7 +50,7 @@ mod material {
                         .timelines
                         .iter()
                         .filter_map(super::AnimationSlot::playing)
-                        .chain(self.exit.as_ref())
+                        .chain(&self.exits)
                         .any(|timeline| {
                             timeline.animation.tracks.iter().any(|track| {
                                 matches!(track.property, MotionProperty::MaterialParam(_))
@@ -245,7 +245,7 @@ records! {
     }
     #[derive(Default)]
     struct AnimationPlayer {
-        timelines: SmallVec<[AnimationSlot; 1]>, exit: Option<Timeline>, marker_next: usize,
+        timelines: SmallVec<[AnimationSlot; 1]>, exits: Vec<Timeline>, marker_next: usize,
         manual: SmallVec<[MotionOverride; 4]>,
         animation: ComposedAnimation, sampled: Option<()>,
         base_shadow_absent: [bool; 2], material: Option<Box<MaterialPlayback>>,
@@ -255,10 +255,14 @@ records! {
         AwaitingStyles,
         Animating,
     }
+    #[derive()]
+    struct ExitRegistration {
+        name: Option<SmolStr>, animation: Arc<Animation>,
+    }
     #[derive(Default)]
     struct NodeMotion {
         transitions: SmallVec<[TransitionTrack; 2]>, player: Option<Box<AnimationPlayer>>,
-        exit: Option<Arc<Animation>>, exit_phase: Option<ExitPhase>,
+        exit: Option<Box<SmallVec<[ExitRegistration; 1]>>>, exit_phase: Option<ExitPhase>,
         exit_transition: bool, transitions_suspended: bool,
         frozen: bool, clock: ClockDomain,
     }
@@ -706,9 +710,10 @@ impl MotionProperty {
                 if MaterialParam::vec4(param.byte_offset()) == Some(param) =>
             {
                 for (index, value) in value.into_iter().enumerate() {
-                    let lane = MaterialParam::float(param.byte_offset() + index as u8 * 4)
-                        .expect("aligned material channel");
-                    visit(Self::MaterialParam(lane), scalar(value));
+                    if let Some(lane) = MaterialParam::float(param.byte_offset() + index as u8 * 4)
+                    {
+                        visit(Self::MaterialParam(lane), scalar(value));
+                    }
                 }
             }
             _ => visit(self, value),
@@ -1057,18 +1062,8 @@ impl Timeline {
                 };
         self.settled = reached_edge && !self.markers.pending();
         let changed = self.update_sample(tree.motion.reduced, exit, reached_edge);
-        if self.settled && !reopening && origin_current {
-            if exit && let Some(epoch) = tree.transition_epoch(id) {
-                tree.trigger_transition_completion(
-                    id,
-                    &EventKind::AnimationEnd,
-                    self.origin.source,
-                    self.origin.seat,
-                    epoch,
-                );
-            } else {
-                self.event(tree, id, EventKind::AnimationEnd);
-            }
+        if self.settled && !exit && origin_current {
+            self.event(tree, id, EventKind::AnimationEnd);
         }
         changed || self.settled
     }
@@ -1187,7 +1182,7 @@ impl AnimationPlayer {
         self.timelines
             .iter()
             .filter_map(AnimationSlot::playing)
-            .chain(self.exit.as_ref())
+            .chain(&self.exits)
             .filter(move |timeline| {
                 timeline.needs_tick(tree.motion.reduced)
                     && timeline.paint_eligible(tree, id, &mut painted)
@@ -1196,7 +1191,7 @@ impl AnimationPlayer {
 
     fn has_timeline(&self) -> bool {
         self.timelines.iter().any(|slot| slot.playing().is_some())
-            || self.exit.as_ref().is_some_and(|exit| !exit.settled)
+            || self.exits.iter().any(|exit| !exit.settled)
     }
 
     fn owns(&self, property: MotionProperty) -> bool {
@@ -1247,12 +1242,46 @@ impl AnimationPlayer {
                 }
             }
         }
-        if let Some(exit) = &mut self.exit {
+        let (exits_changed, exits_busy) = self.tick_exits(tree, id, dt, budget);
+        (changed || exits_changed, busy || exits_busy)
+    }
+
+    fn exit_running(&self) -> bool {
+        self.exits
+            .iter()
+            .any(|exit| !exit.settled && exit.rate >= 0.0)
+    }
+
+    fn tick_exits(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        dt: f32,
+        budget: &mut MarkerBudget,
+    ) -> (bool, bool) {
+        let origin = self
+            .exits
+            .iter()
+            .find(|exit| !exit.settled && exit.rate >= 0.0)
+            .map(|exit| exit.origin);
+        let mut changed = false;
+        let mut busy = false;
+        for exit in &mut self.exits {
             changed |= exit.tick(tree, id, dt, true, budget);
-            busy = busy || exit.needs_tick(tree.motion.reduced);
-            if exit.settled && exit.rate < 0.0 {
-                self.exit = None;
-            }
+            busy |= exit.needs_tick(tree.motion.reduced);
+        }
+        self.exits.retain(|exit| !exit.settled || exit.rate >= 0.0);
+        if let Some(origin) =
+            origin.filter(|origin| origin.is_current(tree) && !self.exit_running())
+            && let Some(epoch) = tree.transition_epoch(id)
+        {
+            tree.trigger_transition_completion(
+                id,
+                &EventKind::AnimationEnd,
+                origin.source,
+                origin.seat,
+                epoch,
+            );
         }
         (changed, busy)
     }
@@ -1310,7 +1339,7 @@ impl AnimationPlayer {
                 next: Some(value),
             });
         };
-        if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate < 0.0) {
+        for exit in self.exits.iter().filter(|exit| exit.rate < 0.0) {
             exit.samples(&mut compose);
         }
         for slot in &self.timelines {
@@ -1336,7 +1365,7 @@ impl AnimationPlayer {
                 }
             }
         }
-        if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate >= 0.0) {
+        for exit in self.exits.iter().filter(|exit| exit.rate >= 0.0) {
             exit.samples(&mut compose);
         }
         for entry in &self.manual {
@@ -1419,7 +1448,7 @@ impl AnimationPlayer {
     }
 
     fn empty(&self) -> bool {
-        self.timelines.is_empty() && self.exit.is_none() && self.manual.is_empty()
+        self.timelines.is_empty() && self.exits.is_empty() && self.manual.is_empty()
     }
 }
 
@@ -1582,10 +1611,10 @@ impl NodeMotion {
                 .any(|track| track.property.overlaps(property))
         };
         self.transitions.iter().any(|track| track.property.overlaps(property))
-            || self.exit.as_deref().is_some_and(writes)
+            || self.exit.as_deref().is_some_and(|slots| slots.iter().any(|slot| writes(&slot.animation)))
             || self.player.as_ref().is_some_and(|player| {
                 player.manual.iter().any(|entry| entry.property.overlaps(property))
-                    || player.exit.as_ref().is_some_and(|exit| writes(&exit.animation))
+                    || player.exits.iter().any(|exit| writes(&exit.animation))
                     || player.timelines.iter().any(|slot| {
                         slot.timeline.as_ref().is_some_and(|timeline| writes(&timeline.animation))
                             || matches!(&slot.registration, AnimationRegistration::Entrance(entrance)
@@ -1751,7 +1780,11 @@ impl UiTree {
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
-                if let Some(id) = self.focused() { self.reset_caret_blink(id); }
+                let mut after = None;
+                while let Some((seat, id)) = self.next_focused_seat(after) {
+                    after = Some(seat);
+                    self.reset_caret_blink(id);
+                }
                 self.invalidate_visible_text_effects(false);
                 let _ = self.tick_animations(0.0);
             }
@@ -2067,7 +2100,9 @@ impl UiTree {
             return;
         }
         self.with_node_motion(id, |tree, node| {
-            let player = node.player.as_mut().expect("queued placement animation");
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
             let mut budget = MarkerBudget::default();
             for slot in &mut player.timelines {
                 if let Some(timeline) = &mut slot.timeline
@@ -2267,7 +2302,7 @@ impl UiTree {
         {
             return None;
         }
-        let serial = NonZeroU64::new(crate::tree::next_identity()).expect("nonzero identity");
+        let serial = NonZeroU64::new(crate::tree::next_identity())?;
         let player = self
             .motion
             .nodes
@@ -2327,7 +2362,9 @@ impl UiTree {
             return false;
         }
         self.with_node_motion(lease.owner.node, |tree, node| {
-            let player = node.player.as_mut().expect("live sample lease");
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
             player
                 .manual
                 .retain(|entry| entry.lease != Some(lease.serial));
@@ -2566,8 +2603,12 @@ impl UiTree {
             return false;
         }
         self.with_node_motion(id, |tree, node| {
-            let player = node.player.as_mut().expect("selected timeline");
-            let index = player.index(track).expect("selected track");
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
+            let Some(index) = player.index(track) else {
+                return;
+            };
             if let Some(timeline) = &mut player.timelines[index].timeline {
                 timeline.update_sample(tree.motion.reduced, false, false);
             }
@@ -2592,11 +2633,10 @@ impl UiTree {
                         timeline.cancel(tree, id, Some(surface));
                     }
                 }
-                if let Some(exit) = player.exit.take()
-                    && !exit.settled
-                    && exit.rate >= 0.0
-                {
-                    exit.cancel(tree, id, Some(surface));
+                for exit in player.exits.drain(..) {
+                    if !exit.settled && exit.rate >= 0.0 {
+                        exit.cancel(tree, id, Some(surface));
+                    }
                 }
             }
             node.exit_phase = None;
@@ -2614,14 +2654,6 @@ impl UiTree {
         if let Some(epoch) = self.motion.transition_epochs.remove(&id) {
             self.invalidate_transition_completions(id, epoch);
         }
-    }
-
-    pub(super) fn close_exiting_layer_for_reopen(&mut self, id: NodeId) {
-        self.reverse_exit(id);
-        self.with_node_motion(id, |tree, _| {
-            tree.layers.open_layer_mut(id).unwrap().layer.hide_on_close = false;
-            let _ = tree.close_layer(id);
-        });
     }
 
     /// Reports whether an exit or timeline remains active, including paused or delayed playback.
@@ -2644,10 +2676,37 @@ impl UiTree {
             .is_some_and(|node| node.exit.is_some() || node.exit_transition)
     }
 
-    /// Registers the finite exit timeline without starting it.
+    /// Registers the default finite exit timeline without starting it.
     pub fn set_exit_animation(&mut self, id: NodeId, animation: Option<Arc<Animation>>) {
+        self.set_exit_animation_slot(id, None, animation);
+    }
+
+    /// Sets or clears a named finite timeline for future exits. Later registered
+    /// slots have priority on shared properties. Replacing a slot preserves its priority.
+    pub fn set_named_exit_animation(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        animation: Option<Arc<Animation>>,
+    ) {
+        self.set_exit_animation_slot(id, Some(name), animation);
+    }
+
+    /// Clears all registered exit timelines. An exit already in progress can finish.
+    pub fn clear_exit_animations(&mut self, id: NodeId) {
+        if let Some(node) = self.motion.nodes.get_mut(&id) {
+            node.exit = None;
+            self.motion.prune_idle(id);
+        }
+    }
+
+    fn set_exit_animation_slot(
+        &mut self,
+        id: NodeId,
+        name: Option<&str>,
+        animation: Option<Arc<Animation>>,
+    ) {
         if self.kind(id).is_none()
-            || animation.is_none() && !self.motion.nodes.contains_key(&id)
             || animation.as_ref().is_some_and(|animation| {
                 animation
                     .tracks
@@ -2657,10 +2716,34 @@ impl UiTree {
         {
             return;
         }
-        self.motion.nodes.entry(id).or_default().exit = animation.filter(|animation| {
+        let valid = animation.filter(|animation| {
             animation.valid() && animation.iterations != AnimationIterations::Infinite
         });
-        self.motion.prune_idle(id);
+        if let Some(animation) = valid {
+            let slots = self
+                .motion
+                .nodes
+                .entry(id)
+                .or_default()
+                .exit
+                .get_or_insert_with(Box::default);
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.name.as_deref() == name) {
+                slot.animation = animation;
+            } else {
+                slots.push(ExitRegistration {
+                    name: name.map(SmolStr::new),
+                    animation,
+                });
+            }
+        } else if let Some(node) = self.motion.nodes.get_mut(&id)
+            && let Some(slots) = &mut node.exit
+        {
+            slots.retain(|slot| slot.name.as_deref() != name);
+            if slots.is_empty() {
+                node.exit = None;
+            }
+            self.motion.prune_idle(id);
+        }
     }
 
     /// Registers a node that can retain itself while `:ending` styles start paint transitions.
@@ -2674,7 +2757,7 @@ impl UiTree {
     }
 
     /// Releases the initial exit hold after resolving `:ending` styles.
-    /// Running transitions and the exit timeline continue to retain the node until they settle.
+    /// Running transitions and exit timelines continue to retain the node until they settle.
     pub fn finish_exit_transition(&mut self, id: NodeId) {
         if let Some(node) = self.motion.nodes.get_mut(&id)
             && node.exit_phase == Some(ExitPhase::AwaitingStyles)
@@ -2719,41 +2802,70 @@ impl UiTree {
         if self.pseudo_state(id).contains(PseudoState::EXITING) {
             return self.animation_running(id);
         }
-        let Some(node) = self.motion.nodes.get(&id) else {
-            return false;
-        };
-        let waits_for_styles =
-            node.exit_transition && !self.motion.reduced && !node.transitions_suspended;
-        if node.exit.is_none() && !waits_for_styles {
+        if !self.can_start_exit_motion(id) {
             return false;
         }
+        self.settle_layer_exit_edits(id);
+        let flags = PseudoState::ENDING | PseudoState::EXITING;
+        self.with_cue_origin((source_kind, seat), |tree| {
+            tree.set_pseudo_state(id, flags, true)
+        });
+        let running = self.start_exit_motion(id, source_kind, seat);
+        if !running && !branch {
+            self.set_pseudo_state(id, flags, false);
+        }
+        running
+    }
+
+    pub(super) fn can_start_exit_motion(&self, id: NodeId) -> bool {
+        self.motion
+            .nodes
+            .get(&id)
+            .is_some_and(|node| node.exit.is_some() || self.waits_for_exit_styles(node))
+    }
+
+    fn waits_for_exit_styles(&self, node: &NodeMotion) -> bool {
+        node.exit_transition && !self.motion.reduced && !node.transitions_suspended
+    }
+
+    pub(super) fn start_exit_motion(
+        &mut self,
+        id: NodeId,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
         self.invalidate_exit(id);
         self.motion
             .transition_epochs
             .insert(id, crate::tree::next_identity());
-        let flags = PseudoState::ENDING | PseudoState::EXITING;
         if self.motion.starting.remove(&id) {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
         }
-        // EXITING retires interactive state immediately. Settle blur edits while still live.
-        self.settle_layer_exit_edits(id);
-        self.set_pseudo_state(id, flags, true);
         let origin = MotionOrigin::new(self, source_kind, seat);
-        let running = self.with_node_motion(id, |tree, node| {
+        self.with_node_motion(id, |tree, node| {
+            let waits_for_styles = tree.waits_for_exit_styles(node);
             for track in &mut node.transitions {
                 track.retained_for_reopen = track.running.is_some();
             }
-            if let Some(animation) = node.exit.clone() {
+            if let Some(slots) = &node.exit {
                 let from_live = tree.layers.contains(id)
                     || node
                         .player
                         .as_ref()
                         .is_some_and(|player| !player.animation.tracks.is_empty());
-                let resume_from = from_live.then(|| tree.live_animation_samples(id, &animation));
-                let mut exit = Timeline::new(animation, origin, resume_from, None);
-                exit.tick(tree, id, 0.0, true, &mut MarkerBudget::default());
-                node.player.get_or_insert_with(Box::default).exit =
-                    (!exit.settled || waits_for_styles).then_some(exit);
+                let player = node.player.get_or_insert_with(Box::default);
+                player.exits.clear();
+                player.exits.extend(slots.iter().map(|slot| {
+                    let resume_from =
+                        from_live.then(|| tree.live_animation_samples(id, &slot.animation));
+                    Timeline::new(Arc::clone(&slot.animation), origin, resume_from, None)
+                }));
+                player.tick_exits(tree, id, 0.0, &mut MarkerBudget::default());
+                if !waits_for_styles && !player.exit_running() {
+                    player.exits.clear();
+                }
+            } else if let Some(player) = &mut node.player {
+                player.exits.clear();
             }
             if let Some(player) = &mut node.player {
                 for slot in &mut player.timelines {
@@ -2767,7 +2879,7 @@ impl UiTree {
             } else if node
                 .player
                 .as_ref()
-                .is_some_and(|player| player.exit.is_some())
+                .is_some_and(|player| player.exit_running())
             {
                 Some(ExitPhase::Animating)
             } else {
@@ -2775,16 +2887,13 @@ impl UiTree {
             };
             node.update_player(tree, id);
             node.exit_phase.is_some()
-        });
-        if !running && !branch {
-            self.set_pseudo_state(id, flags, false);
-        }
-        running
+        })
     }
 
     /// Cancels an exit and attempts to reopen a retiring layer. Closes a layer whose
     /// presentation can no longer be reopened.
     pub fn cancel_exit(&mut self, id: NodeId) {
+        self.retire_explicit_exit_ticket(id);
         if self.pseudo_state(id).contains(PseudoState::EXITING)
             && let Some(surface) = self.layer_surface(id)
             && let Some(layer) = self.layers.layer(id)
@@ -2804,14 +2913,14 @@ impl UiTree {
         }
         self.with_node_motion(id, |tree, node| {
             if let Some(player) = &mut node.player {
-                player.exit = None;
+                player.exits.clear();
             }
             node.update_player(tree, id);
         });
         self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
     }
 
-    fn reverse_exit(&mut self, id: NodeId) {
+    pub(super) fn reverse_exit(&mut self, id: NodeId) {
         self.invalidate_exit(id);
         if !self.pseudo_state(id).contains(PseudoState::EXITING) {
             return;
@@ -2830,14 +2939,9 @@ impl UiTree {
                 node.transitions
                     .retain(|track| !track.temporary || track.running.is_some());
             }
-            if let Some(player) = &mut node.player
-                && let Some(mut exit) = player.exit.take()
-            {
-                if !exit.settled {
-                    exit.cancel(tree, id, None);
-                }
-                let resume = exit.sampled.is_some();
-                if retained_layer {
+            if let Some(player) = &mut node.player {
+                let resume = player.exits.iter().any(|exit| exit.sampled.is_some());
+                if !player.exits.is_empty() && retained_layer {
                     for slot in &mut player.timelines {
                         if let AnimationRegistration::Entrance(entrance) = &mut slot.registration {
                             entrance.pending_origin.get_or_insert(origin);
@@ -2845,12 +2949,18 @@ impl UiTree {
                         }
                     }
                 }
-                if resume {
+                player.exits.retain_mut(|exit| {
+                    if !exit.settled {
+                        exit.cancel(tree, id, None);
+                    }
+                    if exit.sampled.is_none() {
+                        return false;
+                    }
                     exit.settled = false;
                     exit.rate = -1.0;
                     exit.markers.reposition(exit.elapsed, &exit.animation, true);
-                    player.exit = Some(exit);
-                }
+                    true
+                });
             }
             node.update_player(tree, id);
         });
@@ -2918,7 +3028,9 @@ impl UiTree {
         let mut finished_layers = SmallVec::<[_; 2]>::new();
         let mut budget = MarkerBudget::for_frame(dt);
         let mut tick_node = |id| {
-            let node = nodes.get_mut(&id).expect("active motion");
+            let Some(node) = nodes.get_mut(&id) else {
+                return false;
+            };
             if node.frozen {
                 return true;
             }
@@ -3009,8 +3121,7 @@ impl UiTree {
             let exit_running = node
                 .player
                 .as_ref()
-                .and_then(|player| player.exit.as_ref())
-                .is_some_and(|exit| !exit.settled);
+                .is_some_and(|player| player.exit_running());
             let transitions_running = node.transitions_running();
             if node.exit_phase.is_some()
                 && !waiting_for_styles
@@ -3026,7 +3137,7 @@ impl UiTree {
                 }
                 if self.layers.contains(id) {
                     if let Some(player) = &mut node.player {
-                        player.exit = None;
+                        player.exits.clear();
                         changed = true;
                     }
                     finished_layers.push(id);

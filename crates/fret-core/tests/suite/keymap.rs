@@ -10,6 +10,97 @@ use fret_core::{
     NodeStyle, SeatId, ShortcutPlatform, ShortcutStroke, UiAction, UiTree,
 };
 
+#[test]
+fn another_seats_capture_or_transfer_preserves_live_chords_and_their_timeout() {
+    use fret_core::input::{DragKindId, DragPayload, PointerCapture};
+    use fret_core::{
+        InputDeviceId, PhysicalSequenceId, PointerButton, PointerId, PointerSequenceKey,
+    };
+
+    let second = SeatId(1);
+    let device = InputDeviceId(2);
+    for transfer in [false, true] {
+        let (mut tree, surface, primary_target) = setup();
+        assert!(!tree.advance_keymap_clock(std::time::Duration::ZERO));
+        let drag_target = focusable(&mut tree, surface);
+        assert!(tree.set_focus_for_seat(surface, second, drag_target));
+        tree.set_pointer_device_seat(device, second);
+        let [fallback, complete, other] = [ActionId(1), ActionId(2), ActionId(3)];
+        commands(&mut tree, &[fallback, complete, other]);
+        assert!(tree.install_keymap(
+            surface,
+            vec![
+                KeyBinding::new(shortcut(&[KeyCode::Function(2)]), fallback),
+                KeyBinding::new(
+                    shortcut(&[KeyCode::Function(2), KeyCode::Function(3)]),
+                    complete
+                ),
+                KeyBinding::new(shortcut(&[KeyCode::GamepadL1, KeyCode::GamepadR1]), other),
+            ],
+        ));
+        let gamepad = |tree: &mut UiTree, button| {
+            tree.dispatch(
+                surface,
+                InputEvent::GamepadButton {
+                    seat: second,
+                    button,
+                    pressed: true,
+                    repeat: false,
+                },
+                Default::default(),
+            )
+        };
+        assert!(key(&mut tree, surface, KeyCode::Function(2)).consumed);
+        assert!(gamepad(&mut tree, KeyCode::GamepadL1).consumed);
+        assert_eq!(tree.pending_key_chords().count(), 2);
+
+        let pointer = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        if transfer {
+            tree.set_drag_source(drag_target, Some(DragPayload::new(DragKindId(7), 42)));
+            let key = PointerSequenceKey {
+                device,
+                pointer,
+                button,
+                sequence: PhysicalSequenceId(1),
+            };
+            let gesture = tree
+                .begin_pointer_sequence(surface, second, key, [0.0; 2], 1)
+                .unwrap();
+            tree.register_transfer_drag_candidate(gesture, drag_target, 1, 6.0, false)
+                .unwrap();
+            assert!(tree.seal_pointer_sequence(gesture).is_empty());
+            let _ = tree.advance_pointer_sequence(key, [20.0, 0.0], 2);
+            assert!(tree.transfer_drag(key).is_some());
+        } else {
+            assert!(tree.capture_pointer_for_device(
+                device,
+                PointerCapture {
+                    id: pointer,
+                    target: drag_target,
+                    button,
+                    pointer_lock: false,
+                    cancel_on_escape: false
+                },
+            ));
+            assert!(tree.transfer_pointer_capture_for_device(device, pointer, primary_target));
+        }
+
+        assert_eq!(
+            tree.pending_key_chords()
+                .map(|chord| chord.seat)
+                .collect::<Vec<_>>(),
+            [SeatId::PRIMARY],
+        );
+        let _ = gamepad(&mut tree, KeyCode::GamepadR1);
+        assert!(tree.pending_actions().is_empty());
+        assert!(key(&mut tree, surface, KeyCode::Function(3)).consumed);
+        assert!(key(&mut tree, surface, KeyCode::Function(2)).consumed);
+        assert!(tree.advance_keymap_clock(std::time::Duration::from_secs(1)));
+        assert_eq!(action_ids(&mut tree), [complete, fallback]);
+    }
+}
+
 fn character(name: &str) -> KeyCode {
     KeyCode::Character(name.into())
 }

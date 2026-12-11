@@ -190,8 +190,8 @@ impl ContainerQueries {
         } else {
             self.values.insert(node, value);
         }
-        if old.display != value.display && !self.presentation.contains(&node) {
-            self.presentation.push(node);
+        if old.display != value.display {
+            self.queue_presentation(node);
         }
         true
     }
@@ -251,6 +251,12 @@ impl ContainerQueries {
 
     pub(super) fn take_presentation(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.presentation)
+    }
+
+    pub(super) fn queue_presentation(&mut self, node: NodeId) {
+        if !self.presentation.contains(&node) {
+            self.presentation.push(node);
+        }
     }
 
     pub(super) fn return_presentation(&mut self, scratch: Vec<NodeId>) {

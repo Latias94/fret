@@ -225,8 +225,9 @@ impl<Value: PartialEq> Interned<Value> {
         let item = self.entries.get_mut(id);
         item.users -= 1;
         if item.users == 0 {
-            if let Some(key) = item.fingerprint {
-                let bucket = self.buckets.get_mut(&key).expect("interned value bucket");
+            if let Some(key) = item.fingerprint
+                && let Some(bucket) = self.buckets.get_mut(&key)
+            {
                 bucket.retain(|other| *other != id);
                 if bucket.is_empty() {
                     self.buckets.remove(&key);
@@ -245,6 +246,7 @@ impl<Value: PartialEq> Interned<Value> {
 #[derive(Debug, Default)]
 pub(super) struct ResolvedStyles {
     owner: Weak<()>,
+    fallback: Style,
     styles: Interned<Style>,
     scratch: Pool<Style>,
     popups: SparseSecondaryMap<NodeId, ConstrainedStyle>,
@@ -437,7 +439,7 @@ impl ResolvedStyles {
     }
 
     pub(super) fn style(&self, id: StyleId) -> &Style {
-        self.get_style(id).expect("synced style")
+        self.get_style(id).unwrap_or(&self.fallback)
     }
 
     // Split widths are probe-local writes into a retained, unshared style. Interned
@@ -501,21 +503,21 @@ impl ResolvedStyles {
         if caps == Size::NONE && width.is_none() {
             return self.popups.remove(node).is_some();
         }
-        let base = match id.scratch() {
+        let Some(base) = (match id.scratch() {
             Some(id) => self.scratch.get(id),
             None => self.styles.get(id.0),
-        }
-        .expect("synced style");
+        }) else {
+            return self.popups.remove(node).is_some();
+        };
         let limits = cap_sizes(base, caps, |handle, basis| self.calc(calcs, handle, basis));
-        let entry = self
-            .popups
-            .entry(node)
-            .expect("live popup")
-            .or_insert_with(|| ConstrainedStyle {
-                caps: Size::NONE,
-                width: None,
-                style: base.clone(),
-            });
+        let Some(entry) = self.popups.entry(node) else {
+            return false;
+        };
+        let entry = entry.or_insert_with(|| ConstrainedStyle {
+            caps: Size::NONE,
+            width: None,
+            style: base.clone(),
+        });
         if (entry.caps, entry.width) == (caps, width) {
             return false;
         }
@@ -653,6 +655,21 @@ pub(super) enum PostState {
     #[default]
     Clean,
     Dirty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ScrollGeometry {
+    overflow: ScrollableOverflow,
+    scrollbar_size: Size<f32>,
+}
+
+impl From<Layout> for ScrollGeometry {
+    fn from(layout: Layout) -> Self {
+        Self {
+            overflow: layout.scrollable_overflow_rect,
+            scrollbar_size: layout.scrollbar_size,
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -859,12 +876,10 @@ impl LayoutCaches {
         let Some(index) = Self::fixed_slot(input.run_mode) else {
             return;
         };
-        let slot = &mut self
-            .fixed
-            .entry(id)
-            .expect("live layout node")
-            .or_default()
-            .0[index];
+        let Some(entry) = self.fixed.entry(id) else {
+            return;
+        };
+        let slot = &mut entry.or_default().0[index];
         let result = LeafResult {
             input,
             size: output.size,
@@ -927,13 +942,23 @@ impl Index<NodeId> for LayoutNodes {
     type Output = LayoutNode;
 
     fn index(&self, id: NodeId) -> &LayoutNode {
-        self.get(id).expect("live layout node")
+        let (owner, row) = &self.0[id];
+        assert_eq!(
+            *owner, id,
+            "layout node must belong to the current occupant"
+        );
+        row
     }
 }
 
 impl IndexMut<NodeId> for LayoutNodes {
     fn index_mut(&mut self, id: NodeId) -> &mut LayoutNode {
-        self.get_mut(id).expect("live layout node")
+        let (owner, row) = &mut self.0[id];
+        assert_eq!(
+            *owner, id,
+            "layout node must belong to the current occupant"
+        );
+        row
     }
 }
 
@@ -1028,6 +1053,7 @@ pub(super) struct Solve<'a> {
     pub(super) measure: &'a mut Measure<'a>,
     pub(super) baselines: bool,
     pub(super) a11y_changes: &'a mut A11yChanges,
+    pub(super) overlay_scroll_geometry: Option<&'a mut FxHashMap<NodeId, ScrollGeometry>>,
 }
 
 pub(super) fn taffy_id(id: NodeId) -> TaffyId {
@@ -1633,11 +1659,15 @@ impl LayoutPartialTree for Solve<'_> {
         if old != layout {
             node.queue_post(id, self.changed);
         }
-        if (old.scrollable_overflow_rect != layout.scrollable_overflow_rect
-            || old.scrollbar_size != layout.scrollbar_size)
-            && self.flags[id].scrolls()
-        {
-            self.a11y_changes.record(id, A11yChange::Transform);
+        if self.flags[id].scrolls() {
+            let previous = ScrollGeometry::from(old);
+            if previous != ScrollGeometry::from(layout) {
+                if let Some(overlay) = &mut self.overlay_scroll_geometry {
+                    overlay.entry(id).or_insert(previous);
+                } else {
+                    self.a11y_changes.record(id, A11yChange::Transform);
+                }
+            }
         }
     }
 

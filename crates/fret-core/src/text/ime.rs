@@ -12,7 +12,7 @@ use super::{
     history::{EditKind, EditSelection},
 };
 use crate::{
-    NodeId, OccupantId, UiTree,
+    NodeId, UiTree,
     behaviors::Interaction,
     input::{ChangeReason, ChangeSource, CommitPolicy, SeatId},
     tree::{accessors, records},
@@ -43,14 +43,17 @@ pub(super) struct ImeRange {
 /// The editor occupant, focus generation, IME epoch, and document range of an in-flight commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImeCommitStamp {
-    occupant: OccupantId,
-    focus_revision: u64,
+    input: super::TextInputStamp,
     range: ImeRange,
 }
 
 impl ImeCommitStamp {
     pub(crate) fn editor(self) -> NodeId {
-        self.occupant.node
+        self.input.occupant.node
+    }
+
+    pub(crate) fn seat(self) -> SeatId {
+        self.input.seat.seat
     }
 }
 
@@ -171,7 +174,8 @@ keyboard_hint! {
 
 impl TextEditState {
     pub(super) fn advance_ime_epoch(&mut self, state: ImeCommitState) {
-        self.ime_epoch = self.ime_epoch.checked_add(1).expect("IME epoch exhausted");
+        assert!(self.ime_epoch < u64::MAX, "IME epoch exhausted");
+        self.ime_epoch += 1;
         self.ime_commit = state;
     }
 
@@ -309,7 +313,10 @@ impl UiTree {
         if text.is_empty() {
             return self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
         }
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| {
@@ -380,7 +387,10 @@ impl UiTree {
     }
 
     fn clear_preedit(&mut self, root: NodeId, id: NodeId, end: PreeditEnd) -> bool {
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| edit.is_editing()) else {
@@ -423,12 +433,24 @@ impl UiTree {
 
     /// Captures the current marked or pending range when queuing an IME composition commit.
     pub fn capture_ime_commit(&self, id: NodeId) -> Option<ImeCommitStamp> {
+        let owner = self.active_text_edit(id)?.owner()?;
+        self.capture_ime_commit_for_seat(owner.surface.node, self.event_seat(), id)
+    }
+
+    pub(crate) fn capture_ime_commit_for_seat(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        id: NodeId,
+    ) -> Option<ImeCommitStamp> {
+        if !self.owns_text_session(root, seat, id) {
+            return None;
+        }
         let edit = self.active_text_edit(id)?;
         let range = edit.composition_commit_range()?;
         edit.validate_ime_range(range)?;
         Some(ImeCommitStamp {
-            occupant: self.occupant_id(id)?,
-            focus_revision: self.focus_revision_for_seat(SeatId::PRIMARY),
+            input: self.text_input_stamp(root, seat, id)?,
             range,
         })
     }
@@ -442,26 +464,29 @@ impl UiTree {
         text: &str,
         source: ChangeSource,
     ) -> bool {
-        let id = stamp.occupant.node;
-        if self.capture_ime_commit(id) != Some(stamp) {
+        let id = stamp.editor();
+        let seat = stamp.seat();
+        if self.capture_ime_commit_for_seat(root, seat, id) != Some(stamp) {
             return false;
         }
-        let settled = if text.is_empty() {
-            self.clear_preedit(root, id, PreeditEnd::Settled)
-        } else {
-            self.replace_draft(
-                root,
-                id,
-                stamp.range.range.start..stamp.range.range.end,
-                text,
-                source,
-                (EditKind::Isolated, ChangeReason::ImeCommit),
-            )
-        };
-        if settled {
-            self.finish_dispatched_composition(id);
-        }
-        settled
+        self.with_input_origin(root, seat, |tree| {
+            let settled = if text.is_empty() {
+                tree.clear_preedit(root, id, PreeditEnd::Settled)
+            } else {
+                tree.replace_draft(
+                    root,
+                    id,
+                    stamp.range.range.start..stamp.range.range.end,
+                    text,
+                    source,
+                    (EditKind::Isolated, ChangeReason::ImeCommit),
+                )
+            };
+            if settled {
+                tree.finish_dispatched_composition(id);
+            }
+            settled
+        })
     }
 
     /// Inserts ordinary text at the editor's current selection.
@@ -494,21 +519,23 @@ impl UiTree {
             true
         };
         /// Admits commit-only payloads from a newly enabled native input method.
-        pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = {
-            if self.focused() == Some(id) && self.window_has_focus(root)
-                && self.can_interact_in(root, id, Interaction::Edit)
+        pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = self.resume_text_ime_for_seat(root, self.event_seat(), id);
+        pub(crate) fn resume_text_ime_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> () = {
+            if self.focused_text_editor(root, seat) == Some(id) && self.window_has_focus(root)
+                && self.can_interact_for_seat(root, seat, id, Interaction::Edit)
                 && let Some(edit) = self.text_edit_mut(id)
                 && matches!(edit.ime_commit, ImeCommitState::Superseded | ImeCommitState::Retired)
             {
                 edit.resume_ime();
-                self.finish_dispatched_composition(id);
+                self.clear_dispatched_composition_for_seat(seat, id);
             }
         };
         /// Returns the focused editor's candidate area using the current layout.
         pub fn ime_query(&self, root: NodeId, text: &mut TextLayoutCache) -> Option<ImeQuery> = {
             if !self.window_has_focus(root) { return None; }
-            let node = self.focused()?;
-            if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
+            let seat = self.event_seat();
+            let node = self.focused_text_editor(root, seat)?;
+            if !self.can_interact_for_seat(root, seat, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
             let view = text.editor_view(self, root, node)?;
             let marked = edit.marked_range();
@@ -530,8 +557,9 @@ impl UiTree {
         /// Reveals the focused editor after a viewport change. For a multiline editor, reveal
         /// the caret so a keyboard occlusion can leave part of the editor outside the viewport.
         pub fn reveal_focused_text_input(&mut self, root: NodeId, text: &mut TextLayoutCache) -> bool = {
-            let Some(node) = self.focused() else { return false; };
-            if !self.window_has_focus(root) || !self.can_interact_in(root, node, Interaction::Edit) {
+            let seat = self.event_seat();
+            let Some(node) = self.focused_text_editor(root, seat) else { return false; };
+            if !self.window_has_focus(root) || !self.can_interact_for_seat(root, seat, node, Interaction::Edit) {
                 return false;
             }
             let Some(edit) = self.active_text_edit(node) else { return false; };

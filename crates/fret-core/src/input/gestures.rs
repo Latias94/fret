@@ -25,7 +25,6 @@ pub(super) struct GestureClock {
     frame_sample: f64,
     advanced_ns: u64,
     clicks: SmallVec<[Click; 4]>,
-    blink_elapsed: f32,
     modifiers: Modifiers,
     inactive_windows: SmallVec<[NodeId; 2]>,
     touch_highlights: SmallVec<[TouchHighlight; 2]>,
@@ -213,7 +212,7 @@ impl UiTree {
         {
             // An editor normally reserves touch for selection. Its axis drag shares
             // the same press with ancestor pans so cross-axis motion can scroll.
-            self.collect_scroll_gestures(id, surface, capture.spec.target);
+            self.collect_scroll_gestures(id, surface, sequence.seat, capture.spec.target);
         }
         Ok(candidate)
     }
@@ -605,7 +604,7 @@ impl UiTree {
             .iter()
             .find(|press| press.device == device && press.key == (pointer, button))
             .and_then(|press| press.sequence);
-        let seat = self.pointer_device_seat(device);
+        let seat = capture.seat.seat;
         let Ok(id) = self.input.arena.begin_legacy(
             (root, seat),
             (device, pointer, button),
@@ -658,7 +657,7 @@ impl UiTree {
                                 .is_some_and(|input| input.touch_drag)
                     }))
         {
-            self.collect_scroll_gestures(id, root, target);
+            self.collect_scroll_gestures(id, root, seat, target);
         }
         if self.input.arena.has_scroll_candidate(id) {
             self.defer_touch_highlight(capture);
@@ -675,7 +674,13 @@ impl UiTree {
         true
     }
 
-    fn collect_scroll_gestures(&mut self, id: GestureId, root: NodeId, target: NodeId) {
+    fn collect_scroll_gestures(
+        &mut self,
+        id: GestureId,
+        root: NodeId,
+        seat: SeatId,
+        target: NodeId,
+    ) {
         let allowed = self
             .routed_ancestors(root, target)
             .fold([true; 2], |axes, node| {
@@ -697,7 +702,7 @@ impl UiTree {
             let [horizontal, vertical] =
                 std::array::from_fn(|axis| allowed[axis] && limits[axis] != 0.0);
             if (horizontal || vertical)
-                && self.can_interact_in(root, scroller, Interaction::Pointer)
+                && self.can_interact_for_seat(root, seat, scroller, Interaction::Pointer)
                 && let Some(occupant) = self.occupant_epoch(scroller)
                 && self
                     .input
@@ -987,12 +992,13 @@ impl UiTree {
                 self.input.gestures.modifiers = Modifiers::default();
                 self.break_click_sequence_in(root);
             }
-            if let Some(id) = self
-                .focused()
-                .filter(|&id| self.surface_ancestors(id).any(|node| node == root))
-            {
-                self.input.gestures.blink_elapsed = 0.0;
-                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+            let mut after = None;
+            while let Some((seat, id)) = self.next_focused_seat(after) {
+                after = Some(seat);
+                if self.surface_ancestors(id).any(|node| node == root) {
+                    self.reset_caret_blink(id);
+                    self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
+                }
             }
             self.mark_semantics(root);
         }
@@ -1110,48 +1116,55 @@ impl UiTree {
         if !advance {
             return highlight;
         }
-        let Some((root, id)) = self.blink_target() else {
-            return highlight;
-        };
-        let Some(half_period) = self.caret_half_period(id) else {
-            return highlight;
-        };
-        if !self.window_has_focus(root) {
-            return highlight;
+        let mut changed = highlight;
+        let mut after = None;
+        while let Some((seat, id)) = self.next_focused_seat(after) {
+            after = Some(seat);
+            if let Some(root) = self.focus_surface(seat)
+                && self.window_has_focus(root)
+                && self.blink_target(root, id) == Some(seat)
+                && let Some(half_period) = self.caret_half_period(id)
+            {
+                let elapsed = self.caret_elapsed(id);
+                let cycle = 2.0 * half_period;
+                let next = (elapsed + dt % cycle) % cycle;
+                self.set_caret_elapsed(id, next);
+                if (elapsed < half_period) != (next < half_period) {
+                    changed = true;
+                    self.mark_dirty(id, DirtyFlags::PAINT);
+                }
+            }
         }
-        let before = self.caret_is_visible(root, id);
-        let elapsed = &mut self.input.gestures.blink_elapsed;
-        *elapsed = (*elapsed + dt % (2.0 * half_period)) % (2.0 * half_period);
-        let changed = self.caret_is_visible(root, id) != before;
-        if changed {
-            self.mark_dirty(id, DirtyFlags::PAINT);
-        }
-        changed || highlight
+        changed
     }
 
     /// Returns the delay until the next caret blink for a host's on-demand redraw scheduler.
     pub fn caret_redraw_after(&self, root: NodeId) -> Option<f32> {
-        let (surface, id) = self.blink_target()?;
-        let half_period = self.caret_half_period(id)?;
-        (surface == root && self.window_has_focus(root))
-            .then(|| half_period - self.input.gestures.blink_elapsed % half_period)
+        if !self.window_has_focus(root) {
+            return None;
+        }
+        self.focused_seats()
+            .filter_map(|(seat, id)| {
+                (self.blink_target(root, id) == Some(seat)).then_some(())?;
+                let half_period = self.caret_half_period(id)?;
+                Some(half_period - self.caret_elapsed(id) % half_period)
+            })
+            .min_by(f32::total_cmp)
     }
 
     pub(crate) fn reset_caret_blink(&mut self, id: NodeId) {
-        if self.focused() == Some(id) {
-            let elapsed = std::mem::take(&mut self.input.gestures.blink_elapsed);
-            if elapsed != 0.0 {
-                self.mark_dirty(id, DirtyFlags::PAINT);
-            }
+        if self.caret_elapsed(id) != 0.0 {
+            self.set_caret_elapsed(id, 0.0);
+            self.mark_dirty(id, DirtyFlags::PAINT);
         }
     }
 
     pub(crate) fn caret_is_visible(&self, root: NodeId, id: NodeId) -> bool {
         self.window_has_focus(root)
-            && self.blink_target() == Some((root, id))
+            && self.blink_target(root, id).is_some()
             && self
                 .caret_half_period(id)
-                .is_none_or(|half_period| self.input.gestures.blink_elapsed < half_period)
+                .is_none_or(|half_period| self.caret_elapsed(id) < half_period)
     }
 
     fn caret_half_period(&self, id: NodeId) -> Option<f32> {
@@ -1166,14 +1179,13 @@ impl UiTree {
         (millis != 0).then_some(millis as f32 / 1000.0)
     }
 
-    fn blink_target(&self) -> Option<(NodeId, NodeId)> {
-        let id = self.focused()?;
-        let root = self.focus_surface(SeatId::PRIMARY)?;
+    fn blink_target(&self, root: NodeId, id: NodeId) -> Option<SeatId> {
         let edit = self.selection_edit(id)?;
-        (self.can_interact_in(root, id, Interaction::Read)
-            && edit.selection().is_empty()
-            && (edit.is_editing() || edit.config().is_some()))
-        .then_some((root, id))
+        if edit.selection().is_empty() && (edit.is_editing() || edit.config().is_some()) {
+            self.visible_text_seat(root, id)
+        } else {
+            None
+        }
     }
 }
 

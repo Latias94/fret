@@ -196,6 +196,7 @@ impl UiTree {
                         ..capture.spec
                     },
                     device: capture.device,
+                    seat: capture.seat,
                     surface: root,
                     press: None,
                     touch_scroll: Some(TouchScroll::Active(source)),

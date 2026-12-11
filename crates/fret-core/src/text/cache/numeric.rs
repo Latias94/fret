@@ -88,12 +88,7 @@ impl TextShaper {
                 && profile.style.font_size == Length::Px(style.font_size)
                 && profile.style.resolved(style.font_size) == style
         });
-        if let Some(index) = index {
-            let profile = self
-                .numeric_profiles
-                .0
-                .remove(index)
-                .expect("profile index");
+        if let Some(profile) = index.and_then(|index| self.numeric_profiles.0.remove(index)) {
             self.numeric_profiles.0.push_front(profile);
         } else {
             let glyphs = self.probe_numeric(key, repertoire, style, scale);
