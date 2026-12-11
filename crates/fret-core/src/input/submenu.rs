@@ -294,7 +294,11 @@ impl UiTree {
         layer: Layer,
         hit: Option<NodeId>,
     ) -> Option<(NodeId, Rect, Option<PlacementSide>)> {
-        let anchor = layer.placement_anchor()?;
+        let anchor = self.geometric_anchor(layer.root).or_else(|| {
+            layer
+                .anchor
+                .filter(|_| !self.layers.is_positioned(layer.root))
+        })?;
         if hit.is_some_and(|hit| self.is_within(hit, layer.root) || self.is_within(hit, anchor)) {
             return None;
         }

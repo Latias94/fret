@@ -1,0 +1,9 @@
+[package]
+name = "preview_localized"
+version = "0.1.0"
+role = "app"
+entry = "src/main.fret"
+
+[i18n]
+canonical = "locales/en.ftl"
+locales = ["ar-XB"]

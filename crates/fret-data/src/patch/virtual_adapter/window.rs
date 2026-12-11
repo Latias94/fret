@@ -402,6 +402,15 @@ impl<'a> VirtualAdmission<'a> {
 }
 
 impl VirtualWindowSnapshot {
+    pub(super) fn same_admitted_window(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && Arc::ptr_eq(&self.oracle, &other.oracle)
+            && Arc::ptr_eq(&self.data, &other.data)
+            && self.geometry.as_ref().map(Arc::as_ptr) == other.geometry.as_ref().map(Arc::as_ptr)
+            && self.persisted.as_ref().map(Arc::as_ptr) == other.persisted.as_ref().map(Arc::as_ptr)
+            && self.check_revision().is_ok()
+    }
+
     /// Validates axis bounds, identities, and supplied items for a windowed snapshot.
     pub fn new(
         revision: VirtualRevision,

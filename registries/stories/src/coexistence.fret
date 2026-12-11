@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "coexistence", "title": "App settings in a Studio workspace", "symbols": ["app::Input", "app::NumberField", "studio::StatusBar"], "viewport": [520, 240]}
+// fret-story {"schema": 1, "title": "App settings in a Studio workspace", "symbols": ["app::Input", "app::NumberField", "studio::StatusBar"], "viewport": [520, 240]}
 @fret(1)
 @story("coexistence")
 

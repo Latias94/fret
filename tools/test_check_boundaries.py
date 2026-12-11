@@ -461,6 +461,18 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("fret-tooling -> helper -> png", stderr)
 
+    def test_tooling_can_parse_compiler_manifests_without_host_dependencies(self):
+        allowed = [{"name": name, "kind": None} for name in ("fret-compiler", "toml")]
+        status, _, stderr, _ = self.report(dependencies={"fret-tooling": allowed})
+        self.assertEqual(status, 0, stderr)
+        for name in ("fret-host", "wgpu"):
+            with self.subTest(name=name):
+                status, _, stderr, _ = self.report(dependencies={
+                    "fret-tooling": [*allowed, {"name": name, "kind": None}],
+                })
+                self.assertEqual(status, 1)
+                self.assertIn(name, stderr)
+
     def test_closures_ignore_features_enabled_by_other_workspace_members(self):
         for manifest, root, other, forbidden in (
             ("Cargo.toml", "fret-core", "fret-host", "wgpu"),

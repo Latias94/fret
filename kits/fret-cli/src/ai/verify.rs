@@ -2,18 +2,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-use fret_data::{
-    SandboxLimits,
-    asset::{AssetStatus, AssetUri},
-};
+use fret_data::{SandboxLimits, asset::AssetUri};
 use fret_tooling::{
     Source, SourceOverlay,
     edit_batch::{SourceEditBatch, plan_source_edits},
     patch::PatchBatch,
-    registry_lock::FRET_LOCK_FILE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,8 +28,8 @@ use super::{ReadSet, builtin_sources, json_output, print_json};
 
 pub(crate) const USAGE: &str = "Usage: fret apply-and-verify <entry.fret> \
 (--edits <batch.json|-> | --ops <protocol-2-batch.json|->) [--verify <entry.fret>]... \
-[--entry <template>] [--size <width>x<height>] [--data <mock.json>] [--root <dir>] \
-[--package @org/pkg=<dir>]... [--format human|json]";
+[--entry <component>] [--size <width>x<height>] [--data <mock.json>] [--root <dir>] \
+[--package @org/pkg=<dir>]... [--catalog <path>] [--format human|json]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,7 +102,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
                     "edit proposal",
                 )?;
             }
-            Some("--root" | "--package" | "--builtin") => {
+            Some("--root" | "--package" | "--builtin" | "--catalog") => {
                 source_option(&mut sources, &arg, &mut args)?
             }
             Some(flag) if flag.starts_with('-') => {
@@ -183,12 +179,11 @@ fn verify_and_publish(
     stage: &mut &'static str,
     report: &mut VerifyReport,
 ) -> CliResult<()> {
-    let (files, path) = sources.resolve(&args.entry)?;
+    let (files, path) = sources.resolve_for_write(&args.entry)?;
     let main = files.project_uri(&path)?;
-    let lock = lock_bytes(&files)?;
     let mut provider = files.provider()?;
     let mut baseline = ReadSet::new(&mut *provider);
-    let (drafts, originals) = match (args.edits, args.ops) {
+    let (drafts, originals, planning) = match (args.edits, args.ops) {
         (Some(batch), None) => {
             let limit = SandboxLimits::default().max_patch_ops_per_batch;
             if batch.files.len() > limit
@@ -211,14 +206,15 @@ fn verify_and_publish(
                     Source::new(&file.uri, String::from_utf8(bytes)?),
                 );
             }
-            (plan_source_edits(&originals, &batch)?, originals)
+            (plan_source_edits(&originals, &batch)?, originals, None)
         }
         (None, Some(batch)) => {
             let (snapshot, plan) =
                 patch::plan_for_verification(&files, &mut baseline, &main, &batch)?;
             let mut drafts = plan.drafts;
             drafts.retain(|uri, draft| snapshot.sources[uri].version() != draft.version());
-            (drafts, snapshot.sources)
+            let planning = (snapshot.baseline(), baseline.digest(&files));
+            (drafts, snapshot.sources, Some(planning))
         }
         _ => return Err("supply exactly one of edits or ops".into()),
     };
@@ -236,46 +232,75 @@ fn verify_and_publish(
     report.files.extend(drafts.keys().cloned());
     report.status = "rolled_back";
     *stage = "verification";
-    let mut entries = vec![(main, args.template)];
+    let mut entries = vec![(args.entry, main.clone(), args.template, None)];
     for entry in args.additional_entries {
-        let entry = workspace_path(files.root(), &entry)?;
-        let uri = files.project_uri(&entry)?;
-        if !entries.iter().any(|(entry, _)| *entry == uri) {
-            entries.push((uri, None));
+        let entry = if entry.to_str().is_some_and(|path| path.starts_with('@')) {
+            entry
+        } else {
+            workspace_path(files.root(), &entry)?
+        };
+        let (entry_files, path) = sources.resolve(&entry)?;
+        let uri = entry_files.project_uri(&path)?;
+        if !entries.iter().any(|(_, entry, _, _)| *entry == uri) {
+            entries.push((entry, uri, None, Some(entry_files)));
         }
     }
-    let assets = {
+    let mut verified_sources = BTreeSet::new();
+    let mut verified_inputs = Vec::new();
+    for (path, uri, template, extra_files) in &entries {
+        let entry_files = extra_files.as_ref().unwrap_or(&files);
+        let options = PreviewOptions {
+            entry: template.clone(),
+            data: args.data.clone(),
+            size,
+            audit: true,
+            restricted: true,
+            catalog: entry_files.catalog().clone(),
+            ..PreviewOptions::default()
+        };
+        let project = entry_files.compile_target(std::slice::from_ref(uri), &drafts)?;
+        let mut provider = entry_files.provider()?;
         let mut overlay = SourceOverlay {
-            provider: &mut baseline,
+            provider: &mut *provider,
             sources: &drafts,
         };
         let mut proposed = ReadSet::new(&mut overlay);
-        for (uri, template) in entries {
-            let options = PreviewOptions {
-                entry: template,
-                data: args.data.clone(),
-                size,
-                audit: true,
-                ..PreviewOptions::default()
-            };
-            let preview = preview::preview_uri(&mut proposed, &uri, &options)?.report;
-            if !preview.verified() {
-                report.diagnostics.push(VerifyDiagnostic {
-                    stage: "verification",
-                    message: format!(
-                        "{uri} has check, lint, preview, oracle, or fixture coverage failures"
-                    ),
-                });
-            }
-            report.verification.push(preview);
+        let preview = if let Some(project) = &project {
+            verified_sources.extend(
+                project
+                    .sources
+                    .values()
+                    .map(|source| source.uri().to_owned()),
+            );
+            preview::preview_project(&mut proposed, uri, project, &options)?
+        } else {
+            preview::preview_uri(&mut proposed, uri, &options)?
         }
-        proposed.assets
-    };
+        .report;
+        verified_sources.extend(proposed.assets.keys().cloned());
+        verified_inputs.push(EntryInputs {
+            path,
+            uri,
+            resolution: entry_files.resolution_digest(),
+            package: project.as_ref().map(|project| project.input_digest()),
+            assets: proposed.digest(entry_files),
+            reads: proposed.assets.into_keys().collect(),
+        });
+        if !preview.verified() {
+            report.diagnostics.push(VerifyDiagnostic {
+                stage: "verification",
+                message: format!(
+                    "{uri} has check, lint, preview, oracle, or fixture coverage failures"
+                ),
+            });
+        }
+        report.verification.push(preview);
+    }
     if !report.diagnostics.is_empty() {
         return Ok(());
     }
     for uri in drafts.keys() {
-        if !assets.contains_key(uri) {
+        if !verified_sources.contains(uri) {
             return Err(format!("edited source {uri} was not loaded by a verified entry").into());
         }
     }
@@ -291,31 +316,22 @@ fn verify_and_publish(
             after: draft.text().as_bytes().to_vec(),
         })
         .collect();
-    let observed = baseline.assets;
-    let verify_inputs = |before: bool| -> CliResult<()> {
-        let (fresh, _) = sources.resolve(&args.entry)?;
-        if fresh.root() != files.root() || lock_bytes(&fresh)? != lock {
-            return Err("workspace or registry lock changed during verification".into());
+    let verify_planning = || -> CliResult<()> {
+        if let Some((expected, reads)) = &planning {
+            let (fresh, path) = sources.resolve(&entries[0].0)?;
+            let uri = fresh.project_uri(&path)?;
+            let mut provider = fresh.provider()?;
+            let mut evidence = ReadSet::new(&mut *provider);
+            let snapshot = patch::planning_snapshot(&fresh, &mut evidence, &uri)?;
+            if snapshot.baseline() != *expected || evidence.digest(&fresh) != *reads {
+                return Err("patch planning inputs changed during verification".into());
+            }
         }
-        let mut provider = fresh.provider()?;
-        for (name, expected) in assets.iter().chain(
-            observed
-                .iter()
-                .filter(|(name, _)| !assets.contains_key(*name)),
-        ) {
-            let uri = AssetUri::new(name)?;
-            if fresh.disk_path(&uri) != files.disk_path(&uri) {
-                return Err(format!("asset mapping changed during verification: {uri}").into());
-            }
-            let actual = provider.fetch(name);
-            let equal = if before && drafts.contains_key(name) {
-                matches!(&actual, AssetStatus::Ready { bytes, .. } if bytes.as_ref() == originals[name].text().as_bytes())
-            } else {
-                equal_asset(expected, &actual)
-            };
-            if !equal {
-                return Err(format!("asset changed during verification: {uri}").into());
-            }
+        Ok(())
+    };
+    let verify_inputs = |drafts: &BTreeMap<String, Source>| -> CliResult<()> {
+        for observed in &verified_inputs {
+            observed.verify(sources, drafts)?;
         }
         Ok(())
     };
@@ -324,8 +340,11 @@ fn verify_and_publish(
     publish_checked(
         files.pinned_root(),
         writes,
-        || verify_inputs(true),
-        || verify_inputs(false),
+        || {
+            verify_planning()?;
+            verify_inputs(&drafts)
+        },
+        || verify_inputs(&BTreeMap::new()),
     )?;
     report.status = "applied";
     Ok(())
@@ -343,22 +362,39 @@ fn writable_path(files: &Files, uri: &AssetUri) -> CliResult<PathBuf> {
     Ok(path)
 }
 
-fn lock_bytes(files: &Files) -> CliResult<Option<Vec<u8>>> {
-    match read_source(files.root(), &files.root().join(FRET_LOCK_FILE)) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+struct EntryInputs<'a> {
+    path: &'a Path,
+    uri: &'a AssetUri,
+    resolution: String,
+    package: Option<String>,
+    assets: String,
+    reads: Vec<String>,
 }
 
-fn equal_asset(before: &AssetStatus, after: &AssetStatus) -> bool {
-    match (before, after) {
-        (AssetStatus::Ready { bytes: before, .. }, AssetStatus::Ready { bytes: after, .. }) => {
-            before.as_ref() == after.as_ref()
+impl EntryInputs<'_> {
+    fn verify(&self, sources: &Sources, drafts: &BTreeMap<String, Source>) -> CliResult<()> {
+        let (files, path) = sources.resolve(self.path)?;
+        let uri = files.project_uri(&path)?;
+        if uri != *self.uri || files.resolution_digest() != self.resolution {
+            return Err(format!(
+                "workspace, catalog, or lock changed during verification of {uri}"
+            )
+            .into());
         }
-        (AssetStatus::NotFound, AssetStatus::NotFound)
-        | (AssetStatus::Pending, AssetStatus::Pending) => true,
-        (AssetStatus::Error(before), AssetStatus::Error(after)) => before == after,
-        _ => false,
+        let package = files.compile_target(std::slice::from_ref(&uri), drafts)?;
+        if package.as_ref().map(|project| project.input_digest()) != self.package {
+            return Err(format!("package inputs changed during verification of {uri}").into());
+        }
+        let mut provider = files.provider()?;
+        let mut overlay = SourceOverlay {
+            provider: &mut *provider,
+            sources: drafts,
+        };
+        let mut current = ReadSet::new(&mut overlay);
+        current.replay(&self.reads);
+        if current.digest(&files) != self.assets {
+            return Err(format!("asset inputs changed during verification of {uri}").into());
+        }
+        Ok(())
     }
 }

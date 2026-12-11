@@ -17,7 +17,7 @@ pub(super) use scalar::{
     GradientKind, GradientValue, LengthUnit, LengthValue, SizeAtom, SizeValue, TrackBreadth,
     TrackValue,
 };
-pub(super) use text::{LocaleRequest, Localized, Text, TextScratch};
+pub(super) use text::{LocaleRequest, Localized, ResolveText, Scratch, Text, TextScratch};
 pub(super) use value::{Input, InputValue, RichSpan, ValueRef};
 
 const OP_BYTES: usize = 8;
@@ -97,7 +97,7 @@ pub(super) trait VmInputs {
     fn localize(
         &self,
         _request: LocaleRequest<'_>,
-        _scratch: &mut TextScratch<'_>,
+        _scratch: &mut TextScratch<'_, '_>,
     ) -> Option<Localized> {
         None
     }
@@ -190,8 +190,27 @@ pub(super) fn accepts_ui<'a>(
         .is_some_and(|ty| check(scope, ty, value, &mut 1_000_000, 0).is_some())
 }
 
-/// Owns the register storage so projected collections can borrow their elements.
-/// Scratch text references are valid during the frame in which this was evaluated.
+/// Borrowed register view exposed only while evaluating a DAG at the leaf frame.
+/// Keeping register arrays off caller frames prevents debug stack blowups.
+pub(super) struct EvalView<'r, 'a> {
+    read: Read<'r, 'a>,
+    root: ValSlot<'a>,
+}
+
+impl<'a> EvalView<'_, 'a> {
+    pub(super) fn value(&self) -> ValueRef<'_> {
+        ValueRef::new(self.read, self.root)
+    }
+
+    pub(super) fn register_value(&self, register: u16) -> Option<ValueRef<'_>> {
+        let register = Register::try_from(register).ok()?;
+        let slot = self.read.reg(register).ok()?;
+        (slot.ty.taint == TAINT_PUBLIC).then(|| ValueRef::new(self.read, slot))
+    }
+}
+
+/// Owns the register storage for unit tests that inspect results directly.
+#[cfg(test)]
 pub(super) struct Evaluation<'a> {
     scope: Scope<'a>,
     slots: [ValSlot<'a>; MAX_DAG_LEN],
@@ -199,15 +218,10 @@ pub(super) struct Evaluation<'a> {
     root: ValSlot<'a>,
 }
 
+#[cfg(test)]
 impl<'a> Evaluation<'a> {
     pub(super) fn value(&self) -> ValueRef<'_> {
         ValueRef::new(self.read(), self.root)
-    }
-
-    pub(super) fn register_value(&self, register: u16) -> Option<ValueRef<'_>> {
-        let register = Register::try_from(register).ok()?;
-        let slot = self.read().reg(register).ok()?;
-        (slot.ty.taint == TAINT_PUBLIC).then(|| ValueRef::new(self.read(), slot))
     }
 
     fn read(&self) -> Read<'_, 'a> {
@@ -219,6 +233,7 @@ impl<'a> Evaluation<'a> {
     }
 }
 
+#[cfg(test)]
 impl core::fmt::Debug for Evaluation<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Evaluation")
@@ -348,6 +363,7 @@ struct Branch {
     live: Live,
 }
 
+#[cfg(test)]
 pub(super) fn evaluate<'a>(
     bundle: &'a FretBundle,
     dag_id: u32,
@@ -356,27 +372,118 @@ pub(super) fn evaluate<'a>(
 ) -> VmResult<Evaluation<'a>> {
     let dag = bundle.dag(dag_id).ok_or(VmFault::InvalidDag)?;
     let is_mod = matches!(dag.kind, DagOwnerKind::ModOverride | DagOwnerKind::ModSkin);
-    run(
-        Scope {
-            bundle,
-            inputs,
-            is_mod,
-            mod_hdr: is_mod && inputs.allow_mod_hdr_headroom(),
-        },
+    let scope = Scope {
+        bundle,
+        inputs,
+        is_mod,
+        mod_hdr: is_mod && inputs.allow_mod_hdr_headroom(),
+    };
+    let mut eval = Evaluation {
+        scope,
+        slots: [ValSlot::UNWRITTEN; MAX_DAG_LEN],
+        pieces: [Piece::EMPTY; MAX_LOCALIZED_PIECES],
+        root: ValSlot::UNWRITTEN,
+    };
+    let root = run_buffers(
+        scope,
         dag_id,
         dag,
-        tree,
+        &mut Scratch::Live(tree),
+        &mut eval.slots,
+        &mut eval.pieces,
+    )?;
+    eval.root = root;
+    Ok(eval)
+}
+
+#[inline(never)]
+pub(super) fn evaluate_with<'a, R>(
+    bundle: &'a FretBundle,
+    dag_id: u32,
+    inputs: &'a impl VmInputs,
+    tree: &mut UiTree,
+    map: impl FnOnce(EvalView<'_, 'a>, &mut UiTree) -> R,
+) -> VmResult<R> {
+    evaluate_in_with(
+        bundle,
+        dag_id,
+        inputs,
+        &mut Scratch::Live(tree),
+        |view, scratch| {
+            let tree = scratch
+                .live()
+                .expect("live scratch passed to evaluate_with");
+            map(view, tree)
+        },
     )
 }
 
-fn run<'a>(
+#[inline(never)]
+pub(super) fn evaluate_in_with<'a, R>(
+    bundle: &'a FretBundle,
+    dag_id: u32,
+    inputs: &'a impl VmInputs,
+    tree: &mut Scratch<'_>,
+    map: impl FnOnce(EvalView<'_, 'a>, &mut Scratch<'_>) -> R,
+) -> VmResult<R> {
+    let dag = bundle.dag(dag_id).ok_or(VmFault::InvalidDag)?;
+    let count = dag.ops.len() / OP_BYTES;
+    if count == 0 || count > MAX_DAG_LEN || dag.ops.len() != count * OP_BYTES {
+        return Err(VmFault::InvalidDag);
+    }
+    let is_mod = matches!(dag.kind, DagOwnerKind::ModOverride | DagOwnerKind::ModSkin);
+    let scope = Scope {
+        bundle,
+        inputs,
+        is_mod,
+        mod_hdr: is_mod && inputs.allow_mod_hdr_headroom(),
+    };
+    let has_i18n = dag
+        .ops
+        .as_chunks::<OP_BYTES>()
+        .0
+        .iter()
+        .any(|op| op[0] == OP_LOAD_I18N);
+    if !has_i18n && count <= 16 {
+        run_sized::<16, 0, R>(scope, dag_id, dag, tree, map)
+    } else if !has_i18n && count <= 64 {
+        run_sized::<64, 0, R>(scope, dag_id, dag, tree, map)
+    } else {
+        run_sized::<MAX_DAG_LEN, MAX_LOCALIZED_PIECES, R>(scope, dag_id, dag, tree, map)
+    }
+}
+
+#[inline(never)]
+fn run_sized<'a, const N_SLOTS: usize, const N_PIECES: usize, R>(
     scope: Scope<'a>,
     dag_id: u32,
     dag: Dag<'_>,
-    tree: &mut UiTree,
-) -> VmResult<Evaluation<'a>> {
+    tree: &mut Scratch<'_>,
+    map: impl FnOnce(EvalView<'_, 'a>, &mut Scratch<'_>) -> R,
+) -> VmResult<R> {
+    let mut slots = [ValSlot::UNWRITTEN; N_SLOTS];
+    let mut pieces = [Piece::EMPTY; N_PIECES];
+    let root = run_buffers(scope, dag_id, dag, tree, &mut slots, &mut pieces)?;
+    let read = Read {
+        scope,
+        slots: &slots,
+        pieces: &pieces,
+    };
+    Ok(map(EvalView { read, root }, tree))
+}
+
+#[inline(never)]
+fn run_buffers<'a>(
+    scope: Scope<'a>,
+    dag_id: u32,
+    dag: Dag<'_>,
+    tree: &mut Scratch<'_>,
+    slots: &mut [ValSlot<'a>],
+    pieces: &mut [Piece],
+) -> VmResult<ValSlot<'a>> {
     let count = dag.ops.len() / OP_BYTES;
     if count == 0
+        || count > slots.len()
         || count > MAX_DAG_LEN
         || dag.ops.len() != count * OP_BYTES
         || dag.reg_types.len() != count
@@ -385,12 +492,6 @@ fn run<'a>(
     {
         return Err(VmFault::InvalidDag);
     }
-    let mut eval = Evaluation {
-        scope,
-        slots: [ValSlot::UNWRITTEN; MAX_DAG_LEN],
-        pieces: [Piece::EMPTY; MAX_LOCALIZED_PIECES],
-        root: ValSlot::UNWRITTEN,
-    };
     let mut piece_count = 0;
     let mut live = Live::default();
     let mut branches = [None::<Branch>; MAX_BRANCH_DEPTH];
@@ -418,7 +519,7 @@ fn run<'a>(
         let [a, b, c] = op.operands;
         let read = Read {
             scope,
-            slots: &eval.slots,
+            slots,
             pieces: &[],
         };
         let reg = |index| -> VmResult<(Register, ValSlot<'a>)> {
@@ -504,7 +605,7 @@ fn run<'a>(
                     b,
                     ty: ty.id,
                 };
-                let (previous, available) = eval.pieces.split_at_mut(piece_count);
+                let (previous, available) = pieces.split_at_mut(piece_count);
                 let read = Read {
                     pieces: previous,
                     ..read
@@ -533,7 +634,13 @@ fn run<'a>(
             let over_budget = match value {
                 Ok(Payload::Text(text)) => text.len() > limits.max_string_bytes,
                 Ok(Payload::Collection(_)) if scope.is_kind(ty.inner, NominalTypeKind::List) => {
-                    eval.read().collection_len(slot).is_err()
+                    Read {
+                        scope,
+                        slots,
+                        pieces,
+                    }
+                    .collection_len(slot)
+                    .is_err()
                 }
                 _ => false,
             };
@@ -541,7 +648,7 @@ fn run<'a>(
                 slot.value = Err(VmFault::Budget);
             }
         }
-        *eval.slots.get_mut(pc).ok_or(VmFault::InvalidDag)? = slot;
+        *slots.get_mut(pc).ok_or(VmFault::InvalidDag)? = slot;
         live.insert(pc);
         pc += 1;
     }
@@ -549,12 +656,17 @@ fn run<'a>(
     if depth != 0 || !live.contains(last) {
         return Err(VmFault::InvalidDag);
     }
-    eval.root = eval.read().reg(last)?;
-    if eval.root.ty.id != dag.result_ty || eval.root.ty.taint != dag.taint {
+    let root = Read {
+        scope,
+        slots,
+        pieces,
+    }
+    .reg(last)?;
+    if root.ty.id != dag.result_ty || root.ty.taint != dag.taint {
         return Err(VmFault::InvalidDag);
     }
-    eval.root.get()?;
-    Ok(eval)
+    root.get()?;
+    Ok(root)
 }
 
 #[derive(Clone, Copy)]
@@ -643,7 +755,7 @@ fn execute<'a>(
     x: Operands<'_, 'a>,
     source: Source,
     const_base: u32,
-    tree: &mut UiTree,
+    tree: &mut Scratch<'_>,
 ) -> VmResult<Payload<'a>> {
     let [a, b, c] = x.op.operands;
     let scope = x.read.scope;
@@ -813,7 +925,7 @@ fn execute<'a>(
     }
 }
 
-fn load<'a>(x: Operands<'_, 'a>, source: Source, tree: &UiTree) -> VmResult<Payload<'a>> {
+fn load<'a>(x: Operands<'_, 'a>, source: Source, tree: &impl ResolveText) -> VmResult<Payload<'a>> {
     let token = source.opcode == OP_LOAD_TOKEN;
     x.shape(
         0,

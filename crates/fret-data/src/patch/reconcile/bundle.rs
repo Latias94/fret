@@ -20,7 +20,7 @@ impl UiBlueprint {
                 && let Ok(source) = std::str::from_utf8(&bytes)
             {
                 let file_id = blueprint.source_snapshots.len() as u32;
-                let snapshot = Arc::new(SourceSnapshot::anonymous(source));
+                let snapshot = Arc::new(SourceSnapshot::for_package_path(&path, source));
                 sources.insert(path.clone(), file_id);
                 blueprint.source_snapshots.push(snapshot);
             }
@@ -400,7 +400,7 @@ impl MountedBlueprint {
                     mount.prepare_replacement(bundle, &self.template, tree, store, options)
                 },
             )
-            .map(|prepared| Some(PreparedBundleUpdate::Structure(prepared)))
+            .map(Some)
             .map_err(|error| self.bundle_runtime_issue(&replacement.source, &error))
         } else {
             let prepared = mount
@@ -529,7 +529,12 @@ impl MountedBlueprint {
                 )
             });
         #[cfg(feature = "hot-reload")]
-        let unchanged = (replacement.is_some() && prepared.is_none()).then(|| {
+        let unchanged = (replacement.is_some()
+            && prepared
+                .as_ref()
+                .and_then(PreparedBundleUpdate::structure)
+                .is_none())
+        .then(|| {
             self.mounted_bundle
                 .as_ref()
                 .expect("mounted bundle")
@@ -558,6 +563,10 @@ impl MountedBlueprint {
         self.bundle_projection_error = match prepared {
             Some(PreparedBundleUpdate::Structure(plan)) => {
                 mount.flush_admitted(tree, store, Some(*plan))
+            }
+            Some(PreparedBundleUpdate::Presentation(plan)) => {
+                mount.publish_presentation_reload(plan, tree, store);
+                Ok(())
             }
             Some(PreparedBundleUpdate::Window(plan)) => {
                 mount.publish_virtual_update(tree, store, *plan)

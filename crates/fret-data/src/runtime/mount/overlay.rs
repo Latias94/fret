@@ -31,7 +31,9 @@ type Dependencies = BTreeMap<usize, SmallVec<[usize; 2]>>;
 
 impl MountedBundle {
     pub(super) fn observe_focus_requests(&mut self, tree: &mut UiTree, store: &mut DataStore) {
-        for (index, node) in self.nodes.iter().enumerate() {
+        for &index in &self.focus_sites {
+            let index = index as usize;
+            let node = &self.nodes[index];
             let Some(prop) = self.directive_property(node, "@focus:request") else {
                 continue;
             };
@@ -454,16 +456,17 @@ impl MountedBundle {
         project: impl FnOnce(vm::ValueRef<'_>) -> Option<T>,
     ) -> Option<T> {
         let input = style::Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
-        let result = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree).ok()?;
-        project(result.value())
+        vm::evaluate_with(&self.bundle, prop.binding.dag, &input, tree, |result, _| {
+            project(result.value())
+        })
+        .ok()
+        .flatten()
     }
 
     fn find_handle(&self, (instance, hash): (usize, u64)) -> Option<(usize, &Retained)> {
         let id = self.scoped_handle(instance, hash)?;
-        self.nodes
-            .iter()
-            .enumerate()
-            .find(|(_, node)| node.node == id)
+        let index = self.node_index(id)?;
+        Some((index, &self.nodes[index]))
     }
 
     fn portal_anchor(
@@ -551,11 +554,21 @@ impl MountedBundle {
                 let name = self.bundle.string(prop.binding.name).ok_or(rom::INVALID)?;
                 let input =
                     style::Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
-                let Ok(output) = vm::evaluate(&self.bundle, prop.binding.dag, &input, tree) else {
+                let Ok(style) =
+                    vm::evaluate_with(&self.bundle, prop.binding.dag, &input, tree, |output, _| {
+                        let mut style = node.defaults.style.clone();
+                        style::project_layout_and_paint(
+                            &mut style,
+                            name,
+                            output.value(),
+                            density,
+                            font,
+                        );
+                        style
+                    })
+                else {
                     continue;
                 };
-                let mut style = node.defaults.style.clone();
-                style::project_layout_and_paint(&mut style, name, output.value(), density, font);
                 let mut layout = ContainerQueryLayout::default();
                 match name {
                     "w" => layout.w = style.w,

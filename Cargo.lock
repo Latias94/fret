@@ -1428,6 +1428,7 @@ name = "fret-tooling"
 version = "0.2.0"
 dependencies = [
  "fret-base",
+ "fret-compiler",
  "fret-core",
  "fret-data",
  "fret-datetime",
@@ -1441,6 +1442,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

@@ -1,0 +1,8 @@
+@fret(1)
+
+export component Main() {
+    col() {
+        text(t("a"))
+        text(t("title"))
+    }
+}

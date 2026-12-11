@@ -1,19 +1,14 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::{
-    asset::{AssetRef, AssetUri, PackageRoots},
+    asset::{AssetUri, PackageRoots},
     schema::DescriptorCatalog,
 };
-use fret_syntax::SyntaxKind as K;
 use fret_tooling::{
-    ByteSpan, Diagnostic, Source,
+    ByteSpan, Source,
     catalog::TagScope,
     semantic::{
-        DocumentIndex, ImportedSymbol, Projection, Reference, ReferenceKind as Ref,
-        SymbolKind as Symbol, SymbolSite,
+        DocumentIndex, ImportedSymbol, Projection, Reference, SymbolKind as Symbol, SymbolSite,
     },
 };
 
@@ -21,7 +16,7 @@ use fret_tooling::{
 struct Document {
     source: Source,
     index: DocumentIndex,
-    imports: Vec<(AssetUri, ByteSpan)>,
+    imports: BTreeMap<String, AssetUri>,
 }
 
 #[derive(Debug)]
@@ -59,19 +54,20 @@ impl Index {
         Some(&self.documents.get(uri)?.index)
     }
 
-    pub(crate) fn insert(&mut self, uri: AssetUri, source: Source) {
+    pub(crate) fn insert(
+        &mut self,
+        uri: AssetUri,
+        source: Source,
+        resolve: impl Fn(&AssetUri, &str) -> Option<AssetUri>,
+    ) {
         self.remove(&uri);
-        let mut tree = fret_syntax::parse(source.text());
-        if tree.revision() != Some("1") {
-            tree = fret_syntax::index_token_tree(source.text());
-        }
-        let index = DocumentIndex::from_parse(uri.as_str(), tree);
-        let imports: Vec<_> = index
+        let index = DocumentIndex::new(uri.as_str(), source.text());
+        let imports: BTreeMap<_, _> = index
             .imports()
             .iter()
-            .filter_map(|import| Some((self.resolve(&uri, &import.path)?, import.span.bytes)))
+            .filter_map(|import| Some((import.path.clone(), resolve(&uri, &import.path)?)))
             .collect();
-        for (target, _) in &imports {
+        for target in imports.values() {
             self.dependents
                 .entry(target.clone())
                 .or_default()
@@ -89,7 +85,7 @@ impl Index {
 
     pub(crate) fn remove(&mut self, uri: &AssetUri) {
         if let Some(previous) = self.documents.remove(uri) {
-            for (target, _) in previous.imports {
+            for target in previous.imports.into_values() {
                 if let Some(importers) = self.dependents.get_mut(&target) {
                     importers.remove(uri);
                     if importers.is_empty() {
@@ -100,17 +96,15 @@ impl Index {
         }
     }
 
-    fn resolve(&self, from: &AssetUri, path: &str) -> Option<AssetUri> {
-        self.roots
-            .resolve_ref(from, &AssetRef::new(path).ok()?)
-            .ok()
+    fn resolve(&self, from: &AssetUri, path: &str) -> Option<&AssetUri> {
+        self.documents.get(from)?.imports.get(path)
     }
 
     pub(crate) fn import_targets(&self, uri: &AssetUri) -> impl Iterator<Item = &AssetUri> {
         self.documents
             .get(uri)
             .into_iter()
-            .flat_map(|doc| doc.imports.iter().map(|(uri, _)| uri))
+            .flat_map(|doc| doc.imports.values())
     }
 
     pub(crate) fn affected_by(&self, uri: &AssetUri) -> BTreeSet<AssetUri> {
@@ -124,53 +118,14 @@ impl Index {
         affected
     }
 
-    pub(crate) fn importing_entries(&self, uri: &AssetUri) -> Vec<AssetUri> {
-        let candidates: BTreeSet<_> = self
-            .affected_by(uri)
-            .into_iter()
-            .filter(|candidate| {
-                candidate != uri
-                    && self.document(candidate).is_some_and(|index| {
-                        index
-                            .symbols()
-                            .iter()
-                            .any(|symbol| symbol.kind == Symbol::Template)
-                    })
-            })
-            .collect();
-        candidates
-            .iter()
-            .filter(|&candidate| {
-                !self
-                    .affected_by(candidate)
-                    .iter()
-                    .any(|higher| higher != candidate && candidates.contains(higher))
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn is_style_fragment(&self, uri: &AssetUri) -> bool {
-        self.document(uri).is_some_and(|index| {
-            !index
-                .symbols()
-                .iter()
-                .any(|symbol| symbol.kind == Symbol::Template)
-                && index
-                    .parse()
-                    .root()
-                    .children()
-                    .any(|node| matches!(node.kind(), K::SharedStyle | K::LayerBlock))
-        })
-    }
-
     pub(crate) fn import_span(&self, from: &AssetUri, target: &AssetUri) -> Option<ByteSpan> {
         let affected = self.affected_by(target);
-        self.documents
-            .get(from)?
-            .imports
-            .iter()
-            .find_map(|(uri, span)| affected.contains(uri).then_some(*span))
+        let doc = self.documents.get(from)?;
+        doc.index.imports().iter().find_map(|import| {
+            affected
+                .contains(doc.imports.get(&import.path)?)
+                .then_some(import.span.bytes)
+        })
     }
 
     pub(crate) fn dependencies(&self, uri: &AssetUri) -> BTreeSet<AssetUri> {
@@ -192,12 +147,13 @@ impl Index {
     }
 
     pub(crate) fn import_at(&self, uri: &AssetUri, byte: usize) -> Option<(&AssetUri, ByteSpan)> {
-        self.documents
-            .get(uri)?
-            .imports
+        let doc = self.documents.get(uri)?;
+        let import = doc
+            .index
+            .imports()
             .iter()
-            .find(|(_, span)| hits(*span, byte))
-            .map(|(uri, span)| (uri, *span))
+            .find(|import| hits(import.span.bytes, byte))?;
+        Some((doc.imports.get(&import.path)?, import.span.bytes))
     }
 
     pub(crate) fn import_sites<'a>(
@@ -209,16 +165,16 @@ impl Index {
             .into_iter()
             .flatten()
             .flat_map(move |uri| {
-                self.documents[uri]
-                    .imports
-                    .iter()
-                    .filter_map(move |(import, span)| (import == target).then_some((uri, *span)))
+                let doc = &self.documents[uri];
+                doc.index.imports().iter().filter_map(move |import| {
+                    (doc.imports.get(&import.path)? == target).then_some((uri, import.span.bytes))
+                })
             })
     }
 
     fn imported_document(&self, from: &DocumentIndex, path: &str) -> Option<&DocumentIndex> {
         let from = self.roots.resolve(from.uri()).ok()?;
-        self.semantic(&self.resolve(&from, path)?)
+        self.semantic(self.resolve(&from, path)?)
     }
 
     pub(crate) fn imported_symbols(&self, uri: &AssetUri, byte: usize) -> Vec<ImportedSymbol<'_>> {
@@ -254,7 +210,7 @@ impl Index {
             .iter()
             .filter_map(|import| {
                 let target = self.resolve(uri, &import.path)?;
-                let target = self.document(&target)?;
+                let target = self.document(target)?;
                 Some((import.path.clone(), target.uri().to_owned()))
             })
             .collect();
@@ -274,7 +230,7 @@ impl Index {
                 package: uri.package_id().unwrap_or_default().to_owned(),
                 ..TagScope::default()
             },
-            |index| TagScope::for_document(index, catalog, |path| self.resolve(uri, path)),
+            |index| TagScope::for_document(index, catalog, |path| self.resolve(uri, path).cloned()),
         )
     }
 
@@ -295,10 +251,7 @@ impl Index {
     }
 
     pub(crate) fn definitions(&self, uri: &AssetUri, byte: usize) -> Vec<Location> {
-        let Some(doc) = self.documents.get(uri) else {
-            return Vec::new();
-        };
-        if let Some((target, _)) = doc.imports.iter().find(|(_, span)| hits(*span, byte)) {
+        if let Some((target, _)) = self.import_at(uri, byte) {
             return vec![Location {
                 uri: target.clone(),
                 span: ByteSpan::default(),
@@ -316,10 +269,12 @@ impl Index {
             })
         {
             return owner
-                .imports
+                .index
+                .imports()
                 .iter()
-                .find(|(_, span)| hits(alias.declaration.bytes, span.start))
-                .map(|(uri, _)| location(uri, ByteSpan::default()))
+                .find(|import| hits(alias.declaration.bytes, import.span.bytes.start))
+                .and_then(|import| owner.imports.get(&import.path))
+                .map(|uri| location(uri, ByteSpan::default()))
                 .into_iter()
                 .collect();
         }
@@ -339,41 +294,6 @@ impl Index {
         self.symbol_references(uri, byte, true, false)
             .into_iter()
             .map(|location| location.uri)
-            .collect()
-    }
-
-    pub(crate) fn recovered_deprecations(&self, uri: &AssetUri) -> Vec<Diagnostic> {
-        let Some(index) = self.semantic(uri) else {
-            return Vec::new();
-        };
-        index
-            .references()
-            .iter()
-            .filter_map(|reference| {
-                if matches!(reference.kind, Ref::ImportItem | Ref::ImportAlias) {
-                    return None;
-                }
-                let (target, _) = index
-                    .resolve_reference(reference, |from, path| self.imported_document(from, path))
-                    .ok()??;
-                if target.index.parse().is_ok() {
-                    return None;
-                }
-                let deprecated = target.symbol().deprecation.as_ref()?;
-                let mut message = format!("`{}` is deprecated", reference.name);
-                if let Some(since) = &deprecated.since {
-                    let _ = write!(message, " since {since}");
-                }
-                if let Some(note) = &deprecated.note {
-                    let _ = write!(message, ": {note}");
-                }
-                Some(Diagnostic::deprecated_usage(
-                    index.uri(),
-                    index.revision(),
-                    reference.span.bytes,
-                    message,
-                ))
-            })
             .collect()
     }
 
@@ -460,38 +380,6 @@ impl Index {
         follow_aliases: bool,
     ) -> Option<Location> {
         let doc = self.semantic(uri)?;
-        let byte = reference.span.bytes.start;
-        if reference.kind == Ref::Param {
-            let (_, invocation) = doc
-                .constructs()
-                .iter()
-                .filter(|item| hits(item.span.bytes, byte))
-                .filter_map(|item| {
-                    let head = item.name_span?.bytes;
-                    let tag = doc.references().iter().find(|candidate| {
-                        candidate.kind == Ref::Node
-                            && candidate.span.bytes.start >= head.start
-                            && candidate.span.bytes.end == head.end
-                    })?;
-                    Some((item.span.bytes.end - item.span.bytes.start, tag))
-                })
-                .min_by_key(|(width, _)| *width)?;
-            let target = self.resolve_symbol(uri, invocation, true)?;
-            let index = self.semantic(&target.uri)?;
-            let template = index.symbols().iter().find(|symbol| {
-                symbol.kind == Symbol::Template && symbol.span.bytes == target.span
-            })?;
-            let mut params = index.symbols().iter().filter(|symbol| {
-                symbol.kind == Symbol::Param
-                    && symbol.name == reference.name
-                    && symbol.scope == template.declaration.bytes
-            });
-            let param = params.next()?;
-            return params
-                .next()
-                .is_none()
-                .then(|| location(&target.uri, param.span.bytes));
-        }
         let (declaration, binding) = self.resolve_reference(doc, reference)?;
         self.symbol_location(if follow_aliases { declaration } else { binding })
     }

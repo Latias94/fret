@@ -1,16 +1,17 @@
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::collections::BTreeMap;
 
 use fret_core::UiTree;
 use fret_data::{
-    BlueprintDraft, DataStore, GpuSurfaceBounds, MountId, SandboxPolicy, UiBlueprint,
+    DataStore, UiBlueprint,
     asset::{AssetBytes, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint},
+    patch::MountOptions,
 };
 use fret_syntax::{SyntaxKind as K, SyntaxNode};
 use fret_tooling::{
     Source,
     patch::{
-        CascadeTier, PatchBatch, PatchBefore, PatchError, PatchNeighbors, PatchNodeExpect, PatchOp,
-        PatchPreview, PatchRole, PatchSnapshot, PatchTarget, ReloadDecision, ReloadResetReason,
+        PatchBatch, PatchBefore, PatchError, PatchNeighbors, PatchNodeExpect, PatchOp,
+        PatchPreview, PatchRole, PatchSnapshot, PatchTarget, ReloadDecision,
         patch_declaration_digest, plan_patch, preview_patch_impact,
     },
 };
@@ -61,7 +62,6 @@ fn target(node: &SyntaxNode, kind: PatchRole, owner: &str) -> PatchTarget {
         kind,
         path: Some(path),
         site: Vec::new(),
-        style: None,
         projection: None,
         edit_scope: None,
         batch_handle: None,
@@ -82,7 +82,7 @@ fn replace(node: &SyntaxNode, kind: PatchRole, owner: &str, replacement: &str) -
 #[test]
 fn inline_insert_and_move_validate_comma_list_neighbors() {
     let source = r#"@fret(1)
-template Main {
+export component Main() {
     rich_text(t("hint", inline: { first: input_prompt(use_key), last: input_prompt(other_key) }))
 }
 "#;
@@ -134,7 +134,7 @@ template Main {
 #[test]
 fn moves_inline_entries_across_lists_with_trailing_comments_and_arg_constraints() {
     let source = r#"@fret(1)
-template Main {
+export component Main() {
     rich_text(t("hint", inline: {
         /// Prompt shown for the primary key.
         prompt: input_prompt(use_key), // Move me with the prompt.
@@ -235,14 +235,14 @@ fn batch(snapshot: &PatchSnapshot, ops: Vec<PatchOp>) -> PatchBatch {
 }
 
 #[test]
-fn structural_roles_address_nominal_types_motion_style_facts_and_inline_objects() {
+fn structural_roles_address_nominal_types_motion_parts_and_inline_objects() {
     let source = r#"@fret(1)
 export enum Mode { Idle, Run(u64) }
 export struct Row { id: u64 }
-@style-facts { active: Bool }
-template Main {
-    choreography phase (mode) { from Idle -> Run { handoff: wait-exit } }
-    box @fact(active, true)
+skin Selected { when .hover { opacity: 0.5 } }
+export component Main() {
+    choreography phase(mode) { from .Idle -> .Run { handoff: .wait_exit } }
+    row(skin: Selected) as export part face: Skin<Paint> @theme(apply: dark)
     rich_text(t("hint", inline: { key: input_prompt(use_key) }))
 }
 "#;
@@ -270,35 +270,35 @@ template Main {
             PatchRole::Choreography,
             "Main",
             "choreography",
-            "choreography phase (mode) { from * -> Idle {} }",
+            "choreography phase(mode) { from * -> .Idle {} }",
         ),
         (
             K::Edge,
             PatchRole::TransitionEdge,
             "Main",
-            "from Idle",
-            "from * -> Idle {}",
+            "from .Idle",
+            "from * -> .Idle {}",
         ),
         (
-            K::StandaloneBlock,
-            PatchRole::StyleFacts,
-            "$module",
-            "@style-facts",
-            "@style-facts { active: Bool; level: Int }",
+            K::Skin,
+            PatchRole::Skin,
+            "Selected",
+            "skin Selected",
+            "skin Selected { when .hover { opacity: 0.75 } }",
         ),
         (
-            K::StyleFact,
-            PatchRole::Fact,
-            "$module",
-            "active:",
-            "level: Int",
+            K::PartSpec,
+            PatchRole::PartSpec,
+            "Main",
+            "as export",
+            "as export part surface: Skin<Paint>",
         ),
         (
             K::DirectiveAttachment,
-            PatchRole::Fact,
+            PatchRole::DirectiveAttachment,
             "Main",
-            "@fact",
-            "@fact(active, false)",
+            "@theme",
+            "@theme(apply: light)",
         ),
         (
             K::RecordField,
@@ -322,9 +322,7 @@ template Main {
     }
     let argument = root
         .descendants()
-        .find(|node| {
-            node.kind() == K::RecordField && node.text().trim_start().starts_with("inline:")
-        })
+        .find(|node| node.kind() == K::Arg && node.text().trim_start().starts_with("inline:"))
         .unwrap();
     let op = replace(
         &argument,
@@ -337,20 +335,19 @@ template Main {
 
 #[test]
 fn preview_preserves_a_named_descendant_when_anonymous_siblings_shift() {
-    let source =
-        "@fret(1)\ntemplate Main { box { box { text_input &editor { key: \"editor\" } } } }\n";
+    let source = "@fret(1)\nexport component Main() { row { col { text_input &editor } } }\n";
     let snapshot = setup(source);
     let parsed = fret_syntax::parse(source);
     let template = parsed
         .root()
         .children()
-        .find(|node| node.kind() == K::Template)
+        .find(|node| node.kind() == K::Component)
         .unwrap();
     let op = replace(
         &template,
-        PatchRole::Template,
+        PatchRole::Component,
         "Main",
-        "template Main { box { box {}; box { text_input &editor { key: \"editor\" } } } }",
+        "export component Main() { row { row {}; col { text_input &editor } } }",
     );
     let plan = plan_patch(&snapshot, &batch(&snapshot, vec![op]), None).unwrap();
     let mut tree = UiTree::new();
@@ -360,8 +357,7 @@ fn preview_preserves_a_named_descendant_when_anonymous_siblings_shift() {
         .unwrap()
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let editor = tree.find_by_key(mount.root(), "editor").unwrap();
-    let container = tree.parent(editor).unwrap();
+    let editor = mount.named_node("editor").unwrap();
     let report = preview_patch_impact(
         &snapshot,
         &plan,
@@ -377,25 +373,17 @@ fn preview_preserves_a_named_descendant_when_anonymous_siblings_shift() {
     assert_eq!(survivor.decision, ReloadDecision::Preserve);
     assert_eq!(survivor.resources.editor, ReloadDecision::Preserve);
     assert_eq!(survivor.current, Some(editor));
-    let container = report
-        .survivors
-        .iter()
-        .find(|entry| entry.previous == container)
-        .unwrap();
-    assert_eq!(
-        container.decision,
-        ReloadDecision::Reset(ReloadResetReason::ContainerShift)
-    );
+    assert_eq!(survivor.evidence.handle.as_deref(), Some("editor"));
     assert!(!report.entering.is_empty());
 }
 
 #[test]
 fn preview_rejects_a_mount_with_different_bytes_at_the_same_uri() {
-    let snapshot = setup("@fret(1)\ntemplate Main { box }\n");
+    let snapshot = setup("@fret(1)\nexport component Main() { box }\n");
     let plan = plan_patch(&snapshot, &batch(&snapshot, Vec::new()), None).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mount = load("@fret(1)\ntemplate Main { box }\n// separate revision\n")
+    let mount = load("@fret(1)\nexport component Main() { box }\n// separate revision\n")
         .compile(&[])
         .unwrap()
         .mount(&mut tree, &mut store, "Main", Default::default())
@@ -410,55 +398,82 @@ fn preview_rejects_a_mount_with_different_bytes_at_the_same_uri() {
 }
 
 #[test]
-fn preview_reports_owner_boundary_reset_and_cascade_abi_and_gpu_changes() {
+fn preview_reports_presentation_bundle_abi_and_removal() {
     let source = r#"@fret(1)
-style (text_input) { opacity: 0.75 }
-template Main {
-    scroll_view { text_input &editor { key: "editor" } }
-    box &obsolete { key: "obsolete" }
+skin EditorSkin { opacity: 0.75 }
+export component Marker() { row }
+export component Main() {
+    col {
+        text_input &editor(skin: EditorSkin)
+        row &obsolete
+    }
 }
-template Helper { box }
 "#;
     let snapshot = setup(source);
     let parsed = fret_syntax::parse(source);
     let root = parsed.root();
-    let template = root
-        .children()
-        .find(|node| node.kind() == K::Template)
-        .unwrap();
-    let style = root
-        .children()
-        .find(|node| node.kind() == K::SharedStyle)
-        .unwrap();
-    let plan = plan_patch(&snapshot, &batch(&snapshot, vec![
-        replace(&template, PatchRole::Template, "Main", "export template Main { scroll_view { isolate-layer: true; text_input &editor { key: \"editor\" } }; Helper }"),
-        replace(&style, PatchRole::SharedStyle, "$module", "style (text_input:not(:disabled)) { opacity: 0.5 }"),
-    ]), None).unwrap();
+    let mut components = root.children().filter(|node| node.kind() == K::Component);
+    let marker = components.next().unwrap();
+    let component = components.next().unwrap();
+    let skin = root.children().find(|node| node.kind() == K::Skin).unwrap();
+    let plan = plan_patch(
+        &snapshot,
+        &batch(
+            &snapshot,
+            vec![
+                replace(
+                    &component,
+                    PatchRole::Component,
+                    "Main",
+                    "export component Main() { col { text_input &editor(skin: EditorSkin) } }",
+                ),
+                replace(
+                    &skin,
+                    PatchRole::Skin,
+                    "EditorSkin",
+                    "skin EditorSkin { opacity: 0.5 }",
+                ),
+                PatchOp::InsertBefore {
+                    expect: Box::new(PatchBefore {
+                        parent: target(&root, PatchRole::Module, "$module"),
+                        anchor: target(&marker, PatchRole::Component, "Marker"),
+                        previous: Some(target(&skin, PatchRole::Skin, "EditorSkin")),
+                    }),
+                    replacement: "export component Helper() { row }".into(),
+                    handle: None,
+                },
+            ],
+        ),
+        None,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let namespace = MountId("mod.preview".into());
-    let mut policy = SandboxPolicy::for_mount(namespace.clone());
-    policy.allow_asset(URI);
-    policy.gpu_surface = Some(GpuSurfaceBounds {
-        attachment_extent: [100, 100],
-        max_scale: 1.0,
-        max_samples_per_pixel: NonZeroU32::MIN,
-    });
-    let mount = BlueprintDraft::new(load(source))
-        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+    let mount = load(source)
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
-    let editor = tree.find_by_key(mount.root(), "editor").unwrap();
-    let obsolete = tree.find_by_key(mount.root(), "obsolete").unwrap();
+    let editor = mount.named_node("editor").unwrap();
+    let obsolete = mount.named_node("obsolete").unwrap();
     let report = preview_patch_impact(
         &snapshot,
         &plan,
         PatchPreview { tree, store, mount },
         |module| {
-            let manifest = module.manifest("Main").map_err(|error| error.to_string())?;
+            let manifest = module.manifest_all().map_err(|error| error.to_string())?;
             Ok(manifest
                 .templates
                 .into_iter()
-                .map(|entry| (entry.name.to_string(), "template".into()))
+                .map(|entry| (entry.name.to_string(), "component".into()))
                 .collect())
         },
     )
@@ -468,14 +483,8 @@ template Helper { box }
         .iter()
         .find(|entry| entry.previous == editor)
         .unwrap();
-    assert_eq!(
-        survivor.decision,
-        ReloadDecision::Reset(ReloadResetReason::OwnerBoundaryReset)
-    );
-    assert_eq!(
-        survivor.resources.ime,
-        ReloadDecision::Reset(ReloadResetReason::OwnerBoundaryReset)
-    );
+    assert_eq!(survivor.decision, ReloadDecision::Preserve);
+    assert!(survivor.current_site.is_some());
     let removed = report
         .survivors
         .iter()
@@ -492,34 +501,22 @@ template Helper { box }
         .unwrap();
     assert!(removed_wire["current_site"].is_null());
     assert!(removed_wire["site"]["start"].is_u64());
-    assert!(json["survivors"].as_array().unwrap().iter().any(|entry| {
-        entry["resources"]["ime"] == serde_json::json!({"reset": "owner_boundary_reset"})
-            && entry["current_site"]["start"].is_u64()
-    }));
-    assert_eq!(json["gpu_quota"]["after"]["isolated_layers"], 1);
-    let cascade = report
-        .cascade
+    let opacity = report
+        .presentation
         .iter()
         .find(|entry| entry.node == editor && entry.property == "opacity")
         .unwrap();
-    let old = cascade.change.before.as_ref().unwrap();
-    let new = cascade.change.after.as_ref().unwrap();
-    let old_winner = &old.declarations[old.winner.unwrap()];
-    let new_winner = &new.declarations[new.winner.unwrap()];
-    assert_ne!(old_winner.source_digest, new_winner.source_digest);
-    assert_eq!(old_winner.tier, Some(CascadeTier::Base));
-    assert_eq!(new_winner.tier, Some(CascadeTier::Refined));
+    let old = opacity.change.before.as_ref().unwrap();
+    let new = opacity.change.after.as_ref().unwrap();
+    assert_eq!(old.origin, new.origin);
+    assert_ne!(old.value_digest, new.value_digest);
+    assert_ne!(report.bundle_hash.before, report.bundle_hash.after);
     let abi = report
         .bindgen_abi
         .iter()
         .find(|entry| entry.symbol == "Helper")
         .unwrap();
     assert_eq!(abi.change.before, None);
-    assert_eq!(abi.change.after.as_deref(), Some("template"));
-    let gpu = report.gpu_quota.unwrap();
-    assert_eq!(
-        (gpu.before.isolated_layers, gpu.after.isolated_layers),
-        (0, 1)
-    );
-    assert!(gpu.after.offscreen_samples > gpu.before.offscreen_samples);
+    assert_eq!(abi.change.after.as_deref(), Some("component"));
+    assert!(report.gpu_quota.is_none());
 }

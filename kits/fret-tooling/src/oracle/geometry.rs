@@ -33,7 +33,7 @@ pub fn inspect_geometry(tree: &UiTree, root: NodeId, base: &BaseRuntime) -> Vec<
 
 fn inspect_rtl_scrollbar(tree: &UiTree, control: &ControlState) -> Option<OracleFinding> {
     let viewport = control.part(PartId("viewport"))?;
-    let track = control.part(PartId("vertical-track"))?;
+    let track = control.part(PartId("vertical_track"))?;
     let overflow = tree.scroll_limit(viewport)[1].abs();
     if !is_rtl(tree, viewport)
         || !overflow.is_finite()
@@ -247,7 +247,8 @@ mod tests {
         let mut text = TextLayoutCache::new();
         let mut paint = PaintCache::default();
         let mut draw = DrawList::default();
-        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 160.0]), 1.0, 0.016);
+        let viewport = ViewportMetrics::new([240.0, 160.0]);
+        let input = SurfaceFrameInput::new(root, viewport, 1.0, 0.016);
         for _ in 0..3 {
             UiSurfaceRuntime::new(
                 SurfaceFrame {
@@ -269,25 +270,15 @@ mod tests {
         format!(
             r#"
             @fret(1)
-            template Story {{
-                scroll_area {{
-                    width: 240px
-                    height: 160px
-                    flex-direction: "column"
-                    visibility: "always"
-                    scroll_view @part(viewport) {{
-                        key: "viewport"
-                        width: 240px
-                        height: 160px
-                        scroll-axis: "vertical"
-                        border-width: 3px
-                        {direction_override}
-                        box {{ width: 100px; height: {height}px; flex-shrink: 0 }}
+            export component Story() wraps headless::ScrollArea {{
+                stack(w: 240px, h: 160px, visibility: "always") {{
+                    scroll_view(w: 100%, h: 100%, axis: .y, border_width: 3px{direction_override})
+                        as export part viewport: Skin<Paint> {{
+                        col {{ box(w: 100px, h: {height}px) }}
                     }}
-                    box @part(vertical-track) {{
-                        key: "track"
-                        width: 8px
-                        box @part(vertical-thumb) {{ width: 8px }}
+                    frame &track(w: 8px, h: 100%, anchor: .end)
+                        as export part vertical_track: Skin<Paint> {{
+                        frame(w: 8px, h: 16px) as export part vertical_thumb: Skin<Paint>
                     }}
                 }}
             }}
@@ -298,7 +289,10 @@ mod tests {
     #[test]
     fn rtl_scrollbar_measures_real_padding_edge_and_detects_the_wrong_side() {
         let (mut tree, root, base) = mounted(&scroll_area(320, ""), Direction::Rtl);
-        let viewport = tree.find_by_key(root, "viewport").unwrap();
+        let viewport = tree
+            .node_ids()
+            .find_map(|node| base.state(base.control(node)?)?.part(PartId("viewport")))
+            .unwrap();
         assert!(tree.scroll_limit(viewport)[1] > 0.0);
         let findings = inspect_geometry(&tree, root, &base);
         let [finding] = findings.as_slice() else {
@@ -344,12 +338,12 @@ mod tests {
         for (height, override_, direction) in [
             (40, "", Direction::Rtl),
             (320, "", Direction::Ltr),
-            (320, r#"direction: "ltr""#, Direction::Rtl),
+            (320, ", direction: .ltr", Direction::Rtl),
         ] {
             let (tree, root, base) = mounted(&scroll_area(height, override_), direction);
             assert!(inspect_geometry(&tree, root, &base).is_empty());
         }
-        let (tree, root, base) = mounted(&scroll_area(320, r#"direction: "rtl""#), Direction::Ltr);
+        let (tree, root, base) = mounted(&scroll_area(320, ", direction: .rtl"), Direction::Ltr);
         assert_eq!(
             inspect_geometry(&tree, root, &base)[0].verdict,
             OracleVerdict::Pass
@@ -358,22 +352,18 @@ mod tests {
 
     fn slider(orientation: &str, second_thumb: bool, value: &str) -> String {
         let second_thumb = if second_thumb {
-            r#"box @part(thumb) { width: 16px; height: 16px; bg: #887766 }"#
+            "frame(w: 16px, h: 16px, bg: #887766) as export part thumb: Skin<Paint>"
         } else {
             ""
         };
         format!(
             r#"
             @fret(1)
-            template Story {{
-                slider {{
-                    orientation: "{orientation}"
-                    value: {value}
-                    box @part(track) {{
-                        width: 120px
-                        height: 40px
-                        box @part(fill) {{ key: "fill"; bg: #223344 }}
-                        box @part(thumb) {{ width: 16px; height: 16px; bg: #887766 }}
+            export component Story() wraps headless::Slider {{
+                col(orientation: "{orientation}", value: {value}) {{
+                    stack(w: 120px, h: 40px) as export part track: Skin<Paint> {{
+                        frame(w: 4px, h: 4px, bg: #223344) as export part fill: Skin<Paint>
+                        frame(w: 16px, h: 16px, bg: #887766) as export part thumb: Skin<Paint>
                         {second_thumb}
                     }}
                 }}

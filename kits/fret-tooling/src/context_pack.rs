@@ -6,54 +6,47 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue,
+    UiBlueprint,
     schema::{BindingMode, DescriptorCatalog, OutputVisibility, PayloadDescriptor, TagDescriptor},
 };
+use fret_syntax::ast::{self, AstNode};
 use serde::Serialize;
 
 use crate::{
     SEMANTIC_TOKENS,
     catalog::{canonical_descriptor_property, general_descriptor_properties},
+    docs::source_key,
+    project_docs::{SourceModules, component_slots, name, payload_signature, token_fields},
 };
 
 pub const CONTEXT_PACK_SCHEMA_VERSION: u32 = 1;
 pub const CONTEXT_PACK_TOKEN_LIMIT: usize = 1_200;
 
 const GRAMMAR: &[&str] = &[
-    "@fret(1) starts the file. Newline, ; or } ends a leaf.",
-    r#"template Main { state n: Int = 0; col { text(f"{n}") } }"#,
-    r#"import "pkg/file.fret" as ui; ui::Widget(name: expr)"#,
-    "tag &handle { key: expr; on event(v) => emit action(v) }",
-    r#""text", true, #fff, 12px, $(space.md)"#,
+    "@fret(1) starts the file. A newline, `;` or `}` ends a leaf.",
+    r#"export component Main() { col(gap: 8dp) { text("Ready") } }"#,
+    r#"import "./widgets.fret" as ui; component Panel() { ui::Widget() }"#,
+    "Use tag &handle(prop: expr) { on event(v) => emit action(v) }.",
+    "Token paths use $AppTokens.space.md. Scope a theme with @theme(apply: light).",
 ];
 
 const CONTRACTS: &[&str] = &[
-    "row/col/grid/spacer lay out nodes. style (.item:hover) { bg: #fff } matches one node.",
-    "reset < base < components < overrides < fixed. ::part(name) styles public parts.",
-    "forward root: Props<Layout> grants ...root.",
-    ": reads; <=> writes; <=>? forwards mode. inout! requires a writer.",
-    "Handle requests on read ports. set writes state; emit write_intent(path, value) asks the host.",
-    "Inject assets, time and data. Use pseudo-states and motion for visuals.",
+    "Use row, col, flow, grid, stack or frame. Size with w/h, .fit, 1fr or clamp(min, val, max).",
+    "Use skin and when .hover for paint. Expose as export part name: Skin<Paint> for override part.",
+    "...root: Props<Layout> grants ...root. Supply slot content with fill.",
+    ": supplies a value, <=> binds a writer, <=>? forwards an optional writer. inout! requires a writer.",
+    "Use set for state and emit write_intent(place, value) for inout.",
 ];
 
 const DEFAULT_TARGETS: &[&str] = &[
     "fret-data::row",
     "fret-data::col",
     "fret-data::grid",
-    "fret-data::spacer",
-    "fret-data::box",
     "fret-data::text",
+    "fret-data::spacer",
 ];
 const COMMON_PROPERTIES: &[&str] = &[
-    "align-items",
-    "bg",
-    "class",
-    "clip-children",
-    "color",
-    "gap",
-    "padding",
-    "pointer-filter",
-    "radius",
+    "w", "h", "align_x", "align_y", "bg", "color", "gap", "pad", "overflow", "radius",
 ];
 
 /// An immutable projection whose compact JSON and text share the same budget.
@@ -82,7 +75,7 @@ struct Target {
 #[serde(rename_all = "snake_case")]
 enum TargetKind {
     Descriptor,
-    Template,
+    Component,
 }
 
 impl ContextPack {
@@ -99,12 +92,12 @@ impl ContextPack {
                 let _ = writeln!(output, "{line}");
             }
         }
-        let _ = writeln!(output, "Properties: {}", self.properties.join(", "));
-        let _ = writeln!(output, "Token paths for $(): {}", self.tokens.join(", "));
+        let _ = writeln!(output, "Properties\n{}", self.properties.join(", "));
+        let _ = writeln!(output, "Token paths\n{}", self.tokens.join(", "));
         for target in &self.targets {
             let kind = match target.kind {
                 TargetKind::Descriptor => "descriptor",
-                TargetKind::Template => "template",
+                TargetKind::Component => "component",
             };
             let _ = write!(output, "{} [{kind}", target.id);
             if let Some(contract) = target.contract {
@@ -117,7 +110,7 @@ impl ContextPack {
         }
         let _ = writeln!(
             output,
-            "Unresolved targets: {}\nTruncated: {}",
+            "Unresolved targets {}\nTruncated {}",
             self.unresolved_targets, self.truncated
         );
         output
@@ -160,7 +153,7 @@ pub fn estimate_tokens(text: &str) -> usize {
     tokens
 }
 
-/// Resolves exact `package::key` descriptor IDs, canonical template names, or unique
+/// Resolves exact `package::key` descriptor IDs, visible component names, or unique
 /// short names, and exact semantic or authored token paths. With no explicit targets,
 /// includes standard layout and text tags if present. Blueprint data must be from
 /// the caller's resolved project projections.
@@ -191,36 +184,41 @@ pub fn context_pack(
         let id = format!("{}::{}", descriptor.package, descriptor.key);
         consider(&id, &descriptor.key, &|| descriptor_target(&id, descriptor));
     }
-    if !implicit {
-        for blueprint in blueprints {
-            for template in blueprint.declarations("template") {
-                if let Some(name) = template.arg(0).and_then(BlueprintEntry::as_str) {
-                    let id = blueprint.canonical_name(template.span.file_id, name);
-                    consider(&id, name, &|| template_target(&id, template));
-                }
+    let mut authored = BTreeSet::new();
+    for blueprint in blueprints {
+        let modules = SourceModules::new(blueprint);
+        for (spelling, binding) in modules.visible(modules.root()) {
+            if let Some(component) =
+                ast::Component::cast(binding.node.clone()).filter(|_| !implicit)
+            {
+                let short = spelling.rsplit("::").next().unwrap_or(spelling);
+                consider(spelling, short, &|| component_target(spelling, &component));
+            }
+            if ast::Tokens::cast(binding.node.clone()).is_some() {
+                authored.extend(
+                    token_fields(&binding.node)
+                        .into_iter()
+                        .map(|(path, _)| format!("{spelling}{path}")),
+                );
             }
         }
     }
-    let mut authored = authored_tokens(blueprints);
     let mut requested_tokens = BTreeSet::new();
     let mut resolved = BTreeSet::new();
     let mut unresolved_targets = 0;
     for query in queries {
-        if let Some(path) = query
-            .strip_prefix("$(")
-            .and_then(|path| path.strip_suffix(')'))
-        {
-            if SEMANTIC_TOKENS.contains(&path) || authored.contains(path) {
-                requested_tokens.insert(path.to_owned());
-            } else {
-                unresolved_targets += 1;
-            }
-            continue;
-        }
+        let path = query.strip_prefix('$').unwrap_or(query);
         match matches.remove(query) {
             Some(candidates) if candidates.len() == 1 => resolved.extend(candidates),
-            None if SEMANTIC_TOKENS.contains(&query) || authored.contains(query) => {
-                requested_tokens.insert(query.to_owned());
+            None if authored.contains(path) => {
+                requested_tokens.insert(path.to_owned());
+            }
+            None => {
+                if let Some(path) = semantic_token(path) {
+                    requested_tokens.insert(format!("AppTokens.{path}"));
+                } else if !implicit {
+                    unresolved_targets += 1;
+                }
             }
             _ if !implicit => unresolved_targets += 1,
             _ => {}
@@ -234,7 +232,7 @@ pub fn context_pack(
         properties: COMMON_PROPERTIES
             .iter()
             .filter_map(|&name| {
-                let descriptor = catalog.get("fret-data", "box")?;
+                let descriptor = catalog.get("fret-data", "col")?;
                 canonical_descriptor_property(descriptor, name).map(|_| name.to_owned())
             })
             .collect(),
@@ -252,7 +250,7 @@ pub fn context_pack(
         if let Some((family, _)) = token.split_once('.')
             && families.insert(family)
         {
-            pack.add_token(token.into());
+            pack.add_token(format!("AppTokens.{token}"));
         }
     }
     let mut pending = VecDeque::new();
@@ -288,9 +286,14 @@ pub fn context_pack(
         }
     }
     for token in SEMANTIC_TOKENS {
-        pack.add_token(token.into());
+        pack.add_token(format!("AppTokens.{token}"));
     }
     pack
+}
+
+fn semantic_token(query: &str) -> Option<&str> {
+    let path = query.strip_prefix("AppTokens.").unwrap_or(query);
+    SEMANTIC_TOKENS.contains(&path).then_some(path)
 }
 
 fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
@@ -304,23 +307,27 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
         } else {
             ":"
         };
-        let mut row = format!("port {} {mode} {}", property.key, property.kind);
+        let mut row = format!(
+            "port {} {mode} {}",
+            source_key(&property.key),
+            property.kind
+        );
         if property.nullable {
             row.push('?');
         }
         if let Some(request) = &port.request {
-            let _ = write!(row, " on {request}");
+            let _ = write!(row, " on {}", source_key(request));
         }
         if let Some(default) = &port.default {
-            let _ = write!(row, " default via {default}");
+            let _ = write!(row, " default via {}", source_key(default));
         }
         let policies = port
             .commit
             .iter()
             .map(|policy| match policy {
-                fret_data::schema::CommitPolicy::Change => "change",
-                fret_data::schema::CommitPolicy::Blur => "blur",
-                fret_data::schema::CommitPolicy::Enter => "enter",
+                fret_data::schema::CommitPolicy::Change => ".change",
+                fret_data::schema::CommitPolicy::Blur => ".blur",
+                fret_data::schema::CommitPolicy::Enter => ".enter",
             })
             .collect::<Vec<_>>();
         if !policies.is_empty() {
@@ -337,7 +344,8 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
         let required = if property.required { " required" } else { "" };
         let mut row = format!(
             "prop {}: {}{nullable}{required}",
-            property.key, property.kind
+            source_key(&property.key),
+            property.kind
         );
         if tag.positional.as_deref() == Some(&property.key) {
             row.push_str(" positional");
@@ -359,20 +367,20 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
                 .collect::<Vec<_>>()
                 .join(", "),
         };
-        rows.push((2, format!("event {}({payload})", event.key)));
+        rows.push((2, format!("event {}({payload})", source_key(&event.key))));
     }
     for slot in &tag.slots {
         let required = if slot.required { " required" } else { "" };
-        rows.push((3, format!("slot {}{required}", slot.id)));
+        rows.push((3, format!("slot {}{required}", source_key(&slot.id))));
     }
     for part in &tag.parts {
         let max = part.max.map_or("*".into(), |max| max.to_string());
-        let mut row = format!("@part({}) {}..{max}", part.id, part.min);
+        let mut row = format!("as part {} {}..{max}", source_key(&part.id), part.min);
         if let Some(parent) = &part.parent {
-            let _ = write!(row, " in {parent}");
+            let _ = write!(row, " in {}", source_key(parent));
         }
         if let Some(condition) = &part.required_when {
-            let _ = write!(row, " when {condition}");
+            let _ = write!(row, " when {}", source_key(condition));
         }
         rows.push((if part.min > 0 { 3 } else { 5 }, row));
     }
@@ -380,8 +388,8 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
         rows.push((
             3,
             format!(
-                "::part({}) styles {}",
-                part.key,
+                "export part {} styles {}",
+                source_key(&part.key),
                 part.style_groups
                     .iter()
                     .cloned()
@@ -392,71 +400,80 @@ fn descriptor_target(id: &str, tag: &TagDescriptor) -> Target {
     }
     for output in &tag.outputs {
         if output.visibility == OutputVisibility::Public {
-            rows.push((4, format!("out {}: {}", output.key, output.kind)));
+            rows.push((
+                4,
+                format!("out {}: {}", source_key(&output.key), output.kind),
+            ));
         }
     }
     target(id, TargetKind::Descriptor, Some(tag.contract), rows)
 }
 
-fn template_target(id: &str, template: &BlueprintNode) -> Target {
+fn component_target(id: &str, component: &ast::Component) -> Target {
     let mut rows = Vec::new();
-    for child in &template.children {
-        let Some(name) = child.arg(0).and_then(BlueprintEntry::as_str) else {
-            continue;
-        };
-        let kind = child.prop("@type").and_then(BlueprintEntry::as_str);
-        match child.tag.as_str() {
-            "param" => {
-                let mode = if flag(child, "inout-required") {
-                    "inout! "
-                } else if flag(child, "inout") {
-                    "inout "
-                } else {
-                    ""
-                };
-                let default = if flag(child, "required") {
-                    ""
-                } else {
-                    " default"
-                };
-                if let Some(kind) = kind {
-                    rows.push((0, format!("param {mode}{name}: {kind}{default}")));
-                }
-            }
-            "event" => rows.push((1, format!("event {name}({})", kind.unwrap_or_default()))),
-            "out" if kind.is_some() => {
-                rows.push((4, format!("out {name}: {}", kind.unwrap_or_default())));
-            }
-            _ => {}
-        }
-    }
-    if let Some(groups) = template
-        .prop("@props-pack")
-        .and_then(BlueprintEntry::as_str)
+    for param in component
+        .parameters()
+        .iter()
+        .flat_map(|params| params.parameters())
     {
-        rows.push((2, format!("forward root: Props<{groups}>")));
-    }
-    let mut pending: Vec<_> = template.children.iter().collect();
-    while let Some(node) = pending.pop() {
-        if node.tag == "slot"
-            && let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str)
-        {
-            rows.push((3, format!("slot {name}")));
+        if param.mode() == ast::ParamMode::RootProps {
+            rows.push((2, param.syntax().text().trim().to_owned()));
+            continue;
         }
-        for part in node
-            .entries
-            .iter()
-            .filter_map(|entry| entry.name.as_deref()?.strip_prefix("@export-part:"))
-        {
-            rows.push((3, format!("::part({part})")));
+        if let (Some(key), Some(ty)) = (param.name(), param.type_expr()) {
+            let mode = match param.mode() {
+                ast::ParamMode::Inout => "inout ",
+                ast::ParamMode::RequiredInout => "inout! ",
+                _ => "",
+            };
+            let default = if param.default_value().is_some() {
+                " (default)"
+            } else {
+                ""
+            };
+            rows.push((
+                0,
+                format!(
+                    "{mode}{}: {}{default}",
+                    name(key),
+                    ty.syntax().text().trim()
+                ),
+            ));
         }
-        pending.extend(
-            node.children
-                .iter()
-                .filter(|child| node.tag != "use" || child.tag != "slot"),
-        );
     }
-    target(id, TargetKind::Template, None, rows)
+    for item in component.items() {
+        let syntax = item.syntax();
+        if let Some(event) = ast::Event::cast(syntax.clone()) {
+            if let Some(key) = event.name() {
+                rows.push((
+                    1,
+                    format!(
+                        "event {}({})",
+                        name(key),
+                        payload_signature(event.payload())
+                    ),
+                ));
+            }
+        } else if let Some(out) = ast::Out::cast(syntax.clone())
+            && let (Some(key), Some(ty)) = (out.name(), out.type_expr())
+        {
+            rows.push((
+                4,
+                format!("out {}: {}", name(key), ty.syntax().text().trim()),
+            ));
+        }
+    }
+    for slot in component_slots(component.syntax()) {
+        rows.push((3, format!("slot {slot}").trim_end().to_owned()));
+    }
+    for node in component.syntax().descendants() {
+        if ast::PartSpec::cast(node.clone()).is_some_and(|part| part.is_exported())
+            || ast::ExportPart::cast(node.clone()).is_some()
+        {
+            rows.push((3, node.text().trim().to_owned()));
+        }
+    }
+    target(id, TargetKind::Component, None, rows)
 }
 
 fn target(
@@ -473,31 +490,4 @@ fn target(
         contract,
         members: rows.into_iter().map(|(_, row)| row).collect(),
     }
-}
-
-fn flag(node: &BlueprintNode, name: &str) -> bool {
-    node.prop(name)
-        .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))))
-}
-
-fn authored_tokens(blueprints: &[&UiBlueprint]) -> BTreeSet<String> {
-    let mut tokens = BTreeSet::new();
-    for blueprint in blueprints {
-        let mut pending: Vec<_> = blueprint.declarations.iter().collect();
-        while let Some(node) = pending.pop() {
-            if node.tag == "tokens" {
-                for token in &node.children {
-                    let raw = format!("${}", token.tag.trim_start_matches('$'));
-                    let canonical = blueprint.canonical_token(token.span.file_id, &raw);
-                    let path = canonical.trim_start_matches('$');
-                    if !SEMANTIC_TOKENS.contains(&path) {
-                        tokens.insert(path.to_owned());
-                    }
-                }
-            } else {
-                pending.extend(&node.children);
-            }
-        }
-    }
-    tokens
 }

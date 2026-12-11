@@ -6,17 +6,18 @@ use std::{
 };
 
 use crate::{
-    CliResult, next, set_once,
+    CliResult,
+    files::PinnedDirectory,
+    next, set_once,
     transaction::{Write, publish},
 };
 
 pub(super) const USAGE: &str = "Usage: fret init --template <app|studio|hud> [dir]
-Create a standalone Cargo project and ui/main.fret in dir (the current directory by default).
-The Rust starter loads and mounts the UI with the headless runtime.
-Validate the UI with fret check ui/main.fret --builtin.";
+Create a standalone Cargo project with fret.toml and src/main.fret in dir (the current directory by default).
+Build the UI with fret build src/main.fret --builtin -o ui.fretb, then mount it with cargo run.";
 
 const REPOSITORY: &str = "https://github.com/fret-ui/fret";
-const REVISION: &str = "ee7d0f22fc060e2164d7f625a5f67d949966dabd";
+const REVISION: &str = "5347724e25df07e4ec712cb97049de11090f9931";
 const MAIN_RS: &str = include_str!("init/main.rs");
 
 enum Template {
@@ -41,6 +42,19 @@ impl Template {
             Self::Studio => ("fret-studio", include_str!("init/studio.fret")),
             Self::Hud => ("fret-hud", include_str!("init/hud.fret")),
         }
+    }
+
+    fn fret_manifest(&self) -> String {
+        let name = self.project().0.replace('-', "_");
+        let mut manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nrole = \"app\"\nfret = \">=1.0\"\nentry = \"src/main.fret\"\n"
+        );
+        manifest.push_str(match self {
+            Self::App => "\n[dependencies]\n\"@fret_ui/app\" = \"1.0.0\"\n",
+            Self::Studio => "\n[dependencies]\n\"@fret_ui/studio\" = \"1.0.0\"\n",
+            Self::Hud => "",
+        });
+        manifest
     }
 }
 
@@ -77,6 +91,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
 
 fn scaffold(template: &Template, destination: &Path) -> CliResult<()> {
     let destination = std::path::absolute(destination)?;
+    for dir in destination
+        .ancestors()
+        .filter(|dir| dir.join(".fret-transaction.json").is_file())
+    {
+        crate::transaction::recover(&PinnedDirectory::new(dir)?)?;
+    }
     let ancestor = destination
         .ancestors()
         .find(|path| path.is_dir())
@@ -86,9 +106,10 @@ fn scaffold(template: &Template, destination: &Path) -> CliResult<()> {
     let (name, source) = template.project();
     let mut writes = Vec::new();
     for (name, after) in [
-        ("Cargo.toml", manifest(name)?.into_bytes()),
+        ("Cargo.toml", cargo_manifest(name)?.into_bytes()),
+        ("fret.toml", template.fret_manifest().into_bytes()),
         ("src/main.rs", MAIN_RS.replace("\r\n", "\n").into_bytes()),
-        ("ui/main.fret", source.replace("\r\n", "\n").into_bytes()),
+        ("src/main.fret", source.replace("\r\n", "\n").into_bytes()),
     ] {
         let path = project.join(name);
         match path.symlink_metadata() {
@@ -105,17 +126,16 @@ fn scaffold(template: &Template, destination: &Path) -> CliResult<()> {
     publish(&root, writes)
 }
 
-fn manifest(name: &str) -> Result<String, std::fmt::Error> {
+fn cargo_manifest(name: &str) -> Result<String, std::fmt::Error> {
     let rust_version = env!("CARGO_PKG_RUST_VERSION");
     let mut manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
          rust-version = \"{rust_version}\"\npublish = false\n\n[workspace]\n\n[dependencies]\n"
     );
-    for name in ["fret-base", "fret-core", "fret-data", "fret-ui-assets"] {
-        writeln!(
-            manifest,
-            "{name} = {{ git = \"{REPOSITORY}\", rev = \"{REVISION}\" }}"
-        )?;
-    }
+    writeln!(
+        manifest,
+        "fret-core = {{ git = \"{REPOSITORY}\", rev = \"{REVISION}\" }}\n\
+         fret-data = {{ git = \"{REPOSITORY}\", rev = \"{REVISION}\", default-features = false }}"
+    )?;
     Ok(manifest)
 }

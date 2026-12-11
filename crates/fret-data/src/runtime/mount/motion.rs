@@ -119,7 +119,7 @@ impl Projection {
         index: usize,
         input: &Inputs<'_>,
         node: &Retained,
-        tree: &mut UiTree,
+        tree: &mut vm::Scratch<'_>,
     ) -> Result<(), BundleError> {
         let Some(track) = owner.motion.get(&index) else {
             return Ok(());
@@ -163,7 +163,13 @@ impl Projection {
         }
 
         let restart = if track.restart_dag != NO_REF {
-            let Some(value) = style::owned_dag(bundle, track.restart_dag, input, tree) else {
+            let Some(value) =
+                vm::evaluate_in_with(bundle, track.restart_dag, input, tree, |result, tree| {
+                    result.value().to_owned_value(tree, true).ok()
+                })
+                .ok()
+                .flatten()
+            else {
                 return Ok(());
             };
             Some(Some(value))
@@ -285,6 +291,7 @@ pub(super) fn choreography_animation(
     tree: &mut UiTree,
 ) -> Result<(Animation, &'static [MotionProperty]), BundleError> {
     let (bundle, rom) = input.image();
+    let tree = &mut vm::Scratch::Live(tree);
     let (timing, fault) = timing(bundle, track, input, tree, None).ok_or(rom::INVALID)?;
     if fault.is_some() {
         return Err(rom::INVALID.into());
@@ -323,19 +330,20 @@ fn timing(
     bundle: &FretBundle,
     track: &MotionTrack,
     input: &Inputs<'_>,
-    tree: &mut UiTree,
+    tree: &mut vm::Scratch<'_>,
     prior: Option<&Cached>,
 ) -> Option<(Timing, Option<DelayFault>)> {
-    let number = |dag, fallback, tree: &mut UiTree| {
+    let number = |dag, fallback, tree: &mut vm::Scratch<'_>| {
         if dag == NO_REF || bundle.header().role == BundleRole::Mod {
             return Ok(f64::from(fallback));
         }
-        let result = vm::evaluate(bundle, dag, input, tree)?;
-        let value = result.value();
-        value
-            .as_f64()
-            .or_else(|| value.as_i64().map(|n| n as f64))
-            .ok_or(vm::VmFault::Type)
+        vm::evaluate_in_with(bundle, dag, input, tree, |result, _| {
+            let value = result.value();
+            value
+                .as_f64()
+                .or_else(|| value.as_i64().map(|n| n as f64))
+                .ok_or(vm::VmFault::Type)
+        })?
     };
     let duration_ms = number(track.duration_dag, track.duration_ms, tree).ok()?;
     let count = if track.flags & rom::MOTION_INFINITE != 0 {
@@ -374,8 +382,11 @@ fn timing(
     let curve = if track.curve_dag == NO_REF {
         EASE_OUT
     } else {
-        let value = vm::evaluate(bundle, track.curve_dag, input, tree).ok()?;
-        curve(value.value(), bundle.header().role == BundleRole::Mod)?
+        vm::evaluate_in_with(bundle, track.curve_dag, input, tree, |value, _| {
+            curve(value.value(), bundle.header().role == BundleRole::Mod)
+        })
+        .ok()
+        .flatten()?
     };
     let iterations = if infinite {
         AnimationIterations::Infinite
@@ -461,7 +472,7 @@ fn animation(
     track: &MotionTrack,
     key: &CacheKey,
     input: &Inputs<'_>,
-    tree: &mut UiTree,
+    tree: &mut vm::Scratch<'_>,
 ) -> Result<Animation, BundleError> {
     let mut lanes = BTreeMap::<MotionProperty, Vec<(f32, UiValue)>>::new();
     let mut markers = Vec::new();
@@ -488,21 +499,23 @@ fn animation(
                     continue;
                 };
                 verify_frame_value(bundle, binding)?;
-                let value =
-                    vm::evaluate(bundle, binding.dag, input, tree).map_err(|_| rom::INVALID)?;
-                let value = value.value();
-                for &lane in slot.lanes {
-                    let Some(value) = sample(lane, value, key.density, key.font, is_mod) else {
-                        continue;
-                    };
-                    let stops = lanes.entry(lane).or_default();
-                    if let Some((_, old)) = stops.last_mut().filter(|(at, _)| *at == point.position)
-                    {
-                        *old = value;
-                    } else {
-                        stops.push((point.position, value));
+                vm::evaluate_in_with(bundle, binding.dag, input, tree, |value, _| {
+                    let value = value.value();
+                    for &lane in slot.lanes {
+                        let Some(value) = sample(lane, value, key.density, key.font, is_mod) else {
+                            continue;
+                        };
+                        let stops = lanes.entry(lane).or_default();
+                        if let Some((_, old)) =
+                            stops.last_mut().filter(|(at, _)| *at == point.position)
+                        {
+                            *old = value;
+                        } else {
+                            stops.push((point.position, value));
+                        }
                     }
-                }
+                })
+                .map_err(|_| rom::INVALID)?;
             }
         }
     }

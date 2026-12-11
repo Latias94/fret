@@ -1,13 +1,6 @@
 @fret(1)
 
-template Card {
-    param label: String = ""
-    text {
-        value: label
-    }
-}
-template Main {
-    if (false) {
-        Card(lable: "typo")
-    }
+component Card(label: String = "") { text(label) }
+export component Main() {
+    if false { Card(lable: "typo") }
 }

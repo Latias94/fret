@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt::Write};
 
-use fret_data::parse_blueprint;
+use fret_data::runtime::FretBundle;
 use serde_json::Value;
 
 use super::{
@@ -128,13 +128,13 @@ fn derived(accent: Oklch, neutral: Oklch, dark: bool) -> CliResult<Palette> {
     let focus = contrast::toward(solid, end, |ink| on_surfaces(ink, Rule::Boundary))
         .ok_or("cannot derive a contrasting border.focus")?;
     palette.insert("border.focus", hex(focus.srgb()));
-    palette.insert("text.on-accent", hex(on_accent.srgb()));
+    palette.insert("text.on_accent", hex(on_accent.srgb()));
     for (role, target) in [
         ("text.placeholder", "text.muted"),
         ("text.caret", "text.primary"),
         ("accent.brand", "accent.primary"),
     ] {
-        palette.insert(role, format!("$({target})"));
+        palette.insert(role, format!("$AppPalette.{target}"));
     }
     Ok(palette)
 }
@@ -149,16 +149,16 @@ const SHADCN_ROLES: &[(&str, &[&str])] = &[
     ("muted", &["surface.pressed"]),
     ("muted-foreground", &["text.muted", "text.placeholder"]),
     ("primary", &["accent.primary", "accent.brand"]),
-    ("primary-foreground", &["text.on-accent"]),
+    ("primary-foreground", &["text.on_accent"]),
     ("accent", &["accent.subtle", "surface.hover"]),
     ("border", &["border.default"]),
     ("input", &["border.strong"]),
     ("ring", &["border.focus"]),
     (
         "destructive",
-        &["status.danger", "status.danger-ink", "status.danger-solid"],
+        &["status.danger", "status.danger_ink", "status.danger_solid"],
     ),
-    ("destructive-foreground", &["status.danger-on-solid"]),
+    ("destructive-foreground", &["status.danger_on_solid"]),
 ];
 
 pub(super) fn import_shadcn(source: &str) -> CliResult<String> {
@@ -200,18 +200,33 @@ pub(super) fn import_shadcn(source: &str) -> CliResult<String> {
 }
 
 fn write(light: &Palette, dark: &Palette) -> CliResult<String> {
-    let mut output = String::from("@fret(1)\n\n@tokens {\n");
-    for (role, value) in light {
-        writeln!(output, "    export {role}: Color = {value}")?;
-    }
-    output.push_str("}\n");
+    let mut output = String::from("@fret(1)\n\nexport tokens AppPalette {\n");
+    write_fields(&mut output, light, ": Color")?;
+    output.push_str("}\n\nexport theme app_palette_light for AppPalette {}\n");
     if !dark.is_empty() {
-        output.push_str("\nexport theme dark @theme(palette: \"dark\") {\n    @tokens {\n");
-        for (role, value) in dark {
-            writeln!(output, "        {role}: {value}")?;
-        }
-        output.push_str("    }\n}\n");
+        output.push_str("\nexport theme app_palette_dark for AppPalette {\n");
+        write_fields(&mut output, dark, "")?;
+        output.push_str("}\n");
     }
-    parse_blueprint(&output)?.compile(&[])?;
+    FretBundle::compile_single_module(&output)?;
     Ok(output)
+}
+
+fn write_fields(output: &mut String, palette: &Palette, annotation: &str) -> std::fmt::Result {
+    let mut current = "";
+    for (role, value) in palette {
+        let (group, field) = role.split_once('.').expect("a grouped palette role");
+        if current != group {
+            if !current.is_empty() {
+                output.push_str("    }\n");
+            }
+            writeln!(output, "    {group} {{")?;
+            current = group;
+        }
+        writeln!(output, "        {field}{annotation} = {value}")?;
+    }
+    if !current.is_empty() {
+        output.push_str("    }\n");
+    }
+    Ok(())
 }

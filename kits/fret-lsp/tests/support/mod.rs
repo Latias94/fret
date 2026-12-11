@@ -47,9 +47,18 @@ impl Session {
     }
 
     pub async fn with_options(root: &std::path::Path, capabilities: Value, options: Value) -> Self {
+        Self::with_catalog(root, capabilities, options, None).await
+    }
+
+    pub async fn with_catalog(
+        root: &std::path::Path,
+        capabilities: Value,
+        options: Value,
+        catalog: Option<std::path::PathBuf>,
+    ) -> Self {
         let (client, server) = tokio::io::duplex(32 * 1024);
         let (input, output) = tokio::io::split(server);
-        tokio::spawn(fret_lsp::serve(input, output));
+        tokio::spawn(fret_lsp::serve_with_catalog(input, output, catalog));
         let mut session = Self {
             io: BufReader::new(client),
             id: 0,
@@ -155,6 +164,15 @@ impl Session {
     }
 
     pub async fn diagnostics(&mut self, uri: &Uri, version: Option<i32>) -> Vec<Value> {
+        self.diagnostics_matching(uri, version, |_| true).await
+    }
+
+    pub async fn diagnostics_matching(
+        &mut self,
+        uri: &Uri,
+        version: Option<i32>,
+        accept: impl Fn(&[Value]) -> bool,
+    ) -> Vec<Value> {
         let matches = |message: &Value| {
             let params = &message["params"];
             message["method"] == "textDocument/publishDiagnostics"
@@ -163,10 +181,14 @@ impl Session {
         };
         loop {
             if let Some(index) = self.pending.iter().position(matches) {
-                return self.pending.remove(index)["params"]["diagnostics"]
+                let diagnostics = self.pending.remove(index)["params"]["diagnostics"]
                     .as_array()
                     .unwrap()
                     .clone();
+                if accept(&diagnostics) {
+                    return diagnostics;
+                }
+                continue;
             }
             let message = self.read().await;
             self.pending.push(message);

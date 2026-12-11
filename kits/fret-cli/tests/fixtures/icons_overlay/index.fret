@@ -1,9 +1,0 @@
-@fret(1)
-
-action overlay_activate() = "overlay.activate"
-export template Icon {
-    button {
-        value: "Override"
-        on click => emit overlay_activate()
-    }
-}

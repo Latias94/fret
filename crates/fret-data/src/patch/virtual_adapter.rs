@@ -127,6 +127,18 @@ struct EagerSnapshot {
 }
 
 impl VirtualAdapterSnapshot {
+    pub(crate) fn same_admitted_snapshot(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.revision == other.revision
+            && match (&self.data, &other.data) {
+                (SnapshotData::Eager(old), SnapshotData::Eager(next)) => Arc::ptr_eq(old, next),
+                (SnapshotData::Window(old), SnapshotData::Window(next)) => {
+                    old.same_admitted_window(next)
+                }
+                _ => false,
+            }
+    }
+
     /// Creates a snapshot over a complete one-dimensional row sequence.
     pub fn new(
         generation: u64,

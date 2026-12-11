@@ -1,11 +1,13 @@
 @fret(1)
 
-@tokens {
-    export surface.base: Color = #fff
-    export text.primary: Color = oklch(0.7, 0.08, 245)
-    export text.muted: Color = #ffffff00
+export tokens Palette {
+    surface { base: Color = #fff }
+    text {
+        primary: Color = oklch(0.7, 0.08, 245deg)
+        muted: Color = #ffffff00
+    }
 }
 
-theme high_contrast @theme(contrast: true) {
-    @tokens { text.primary: oklch(0.7, 0.08, 245) }
+theme high_contrast for Palette {
+    text { primary = oklch(0.7, 0.08, 245deg) }
 }

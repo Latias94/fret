@@ -29,11 +29,12 @@ pub mod value;
 
 pub use behaviors::wake::{WakeLease, WakeLeaseId, WakeLeaseSnapshot, WakeReason, WakeRegistry};
 pub use behaviors::{
-    CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession,
+    CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession, FloatingSpec,
     FocusScopeBranch, InputRoutePolicy, ItemEligibility, NavContinuation, NavDelegate,
-    PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId, ScopeKind, ScopePolicy, ScopeTree,
-    SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionSink, TransactionTargetStatus,
-    WriterAuthority,
+    OpenPresentation, OpeningId, PlacementStatus, PopupHopCredential, PresentationDestination,
+    PresentationSeat, PresentationSource, PresentationUpdate, RoutingVerdict, ScopeExtent, ScopeId,
+    ScopeKind, ScopePolicy, ScopeTree, SeatSelectionCursor, SelectionCore, SelectionDelta,
+    TransactionSink, TransactionTargetStatus, WriterAuthority,
 };
 pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;

@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.surfaces", "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "SparkBar", "CapacityMeter", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "SparkBar", "CapacityMeter", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
 @fret(1)
 @story("app.surfaces")
 

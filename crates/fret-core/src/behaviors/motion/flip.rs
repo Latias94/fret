@@ -354,6 +354,7 @@ impl UiTree {
     }
 
     fn invalidate_flip(&mut self, id: NodeId) {
+        self.request_placement_refresh(id);
         self.invalidate_affines();
         self.invalidate_pointer_geometry();
         self.mark_semantic_geometry(id);

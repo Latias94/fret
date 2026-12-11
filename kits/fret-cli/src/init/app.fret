@@ -1,21 +1,15 @@
 @fret(1)
 
-import { Button } from "@fret-ui/app/components/button.fret"
-import "@fret-ui/app/themes/dark.fret"
+import { Button } from "@fret_ui/app/components/button.fret"
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+import { dark } from "@fret_ui/app/themes/dark.fret"
 
-export template Main {
+export component Main() {
     state selected: Bool = false
 
-    col {
-        width: 100vw
-        height: 100vh
-        align-items: "start"
-        padding: 24px
-        gap: 12px
-        bg: $(surface.base)
-        text(selected ? "Ready" : "Welcome to Fret") {
-            color: $(text.primary)
-        }
+    col(w: 100vw, h: 100vh, align_x: .start, pad: 24dp, gap: 12dp,
+        bg: $AppTokens.surface.base, color: $AppTokens.text.primary) @theme(apply: dark) {
+        text(selected ? "Ready" : "Welcome to Fret", selectable: false)
         Button(label: "Toggle ready") {
             on activate => set selected = !selected
         }

@@ -1,0 +1,6 @@
+@fret(1)
+export component Main() wraps headless::Knob {
+    row &knob(w: 120dp, h: 48dp, bg: #27344f, a11y_label: "Studio knob") {
+        box &dial(w: 24dp, h: 24dp, bg: #ffffff) as export part dial: Skin<Paint>
+    }
+}

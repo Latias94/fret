@@ -1,0 +1,15 @@
+@fret(1)
+
+action activate() = "activate"
+
+export component Main() {
+    col(w: 100px, h: 50px, cross_stretch: false) {
+        frame(w: 20px, h: 10px, overflow: .clip) {
+            frame(key: "overflow", w: 30px, h: 10px, bg: #000) {}
+        }
+        button(key: "unnamed", w: 40px, h: 10px) {
+            on click => emit activate()
+        }
+        text(t("ready"), w: 100px, h: 30px)
+    }
+}

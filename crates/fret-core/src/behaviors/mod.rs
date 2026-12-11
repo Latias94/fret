@@ -10,6 +10,7 @@ pub mod selection;
 pub mod tooltip;
 pub mod wake;
 
+pub use crate::layout::{AnchorPlacement, AnchorPlacementSpec};
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
     TransactionTargetStatus, WriterAuthority,
@@ -20,21 +21,23 @@ pub use focus::{
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
-    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, Layer, LayerKind, LayerStack,
-    MountTimer, OutsidePressPolicy, PortalClip, PortalHost, PortalModal,
+    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec, Layer,
+    LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy, PortalClip,
+    PortalHost, PortalModal, PresentationDestination, PresentationSeat, PresentationSource,
+    PresentationUpdate,
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
     FlipState, KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty,
     SpringState, TransitionSpec,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use placement::LayerFit;
-pub(crate) use placement::PlacementConstraints;
 pub use placement::{
-    PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide, PlacementSize,
-    PlacementTarget, compute_placement,
+    FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacedLayer, Placement,
+    PlacementAdjustments, PlacementAlign, PlacementConfigError, PlacementConstraints,
+    PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
+    PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
 };
+pub(crate) use placement::{LayerGeometry, PlacementMeasure, PlacementMeasurement};
 pub use scope::{
     FocusScopeBranch, InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId,
     ScopeKind, ScopePolicy, ScopeTree,

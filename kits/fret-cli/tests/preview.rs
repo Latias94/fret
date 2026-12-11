@@ -1,5 +1,6 @@
 use std::{fs, io::Cursor, path::Path, process::Command};
 
+use fret_data::{patch::CustomTagSpec, schema::PartSpec};
 use serde_json::{Value, json};
 
 fn preview(args: &[&str], success: bool) -> Value {
@@ -10,8 +11,8 @@ fn preview(args: &[&str], success: bool) -> Value {
         .output()
         .unwrap();
     assert_eq!(
-        output.status.success(),
-        success,
+        output.status.code(),
+        Some(i32::from(!success)),
         "{args:?}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -24,6 +25,61 @@ fn phase<'a>(report: &'a Value, name: &str) -> &'a str {
 }
 
 #[test]
+fn standalone_catalog_admits_a_control_without_claiming_to_run_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("knob.fret");
+    let catalog = temp.path().join("controls.fret-controls.json");
+    fs::write(
+        &source,
+        r#"@fret(1)
+
+export component Sample() wraps headless::Knob {
+    row &knob(w: 80px, h: 32px) {
+        frame(w: 24px, h: 24px, bg: #445566) as part dial {}
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let args = ["--check", source.to_str().unwrap(), "--size=100x64"];
+    let rejected = preview(&args, false);
+    assert_eq!(phase(&rejected, "static"), "failed", "{rejected}");
+    assert!(
+        rejected["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["uri"] == "knob.fret"
+                    && item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("Knob"))
+            }),
+        "{rejected}"
+    );
+
+    const TAG: CustomTagSpec =
+        CustomTagSpec::new("knob", &[]).with_parts(&[PartSpec::required("dial")]);
+    let descriptor = TAG.descriptor("preview-host", 1, "preview-host.knob");
+    fs::write(&catalog, descriptor.canonical_json()).unwrap();
+    let admitted = preview(
+        &[args.as_slice(), &["--catalog", catalog.to_str().unwrap()]].concat(),
+        true,
+    );
+    assert_eq!(phase(&admitted, "static"), "passed", "{admitted}");
+    assert_eq!(phase(&admitted, "mount"), "passed", "{admitted}");
+    assert!(
+        admitted["coverage"].as_array().unwrap().iter().any(|item| {
+            item["kind"] == "controller"
+                && item["resource"] == "knob"
+                && item["node"]["rect"]["width"] == 80.0
+        }),
+        "{admitted}"
+    );
+}
+
+#[test]
 fn official_app_form_renders_reproducibly_at_the_requested_dpi() {
     let temp = tempfile::tempdir().unwrap();
     let mock = temp.path().join("mock.json");
@@ -31,8 +87,7 @@ fn official_app_form_renders_reproducibly_at_the_requested_dpi() {
     let png = temp.path().join("settings.png");
     let args = [
         "--check",
-        "settings.fret",
-        "--builtin",
+        "app/src/settings.fret",
         "--theme",
         "light",
         "--size",
@@ -82,32 +137,37 @@ fn official_app_form_renders_reproducibly_at_the_requested_dpi() {
 fn exported_password_pixels_do_not_disclose_presence_or_length() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("password.fret");
+    let mock = temp.path().join("password.json");
     let png = temp.path().join("public.png");
-    let template = r##"@fret(1)
-template Main {
-    text_input &password_input {
-        width: 240px
-        height: 44px
-        bg: #fff
-        color: #000
-        secret: true
-        placeholder: "Password"
-        aria-label: "Password"
-        value: REPLACE_DRAFT
-    }
+    fs::write(
+        &source,
+        r##"@fret(1)
+extern draft: Secret<String> = "draft"
+
+export component Main() {
+    text_input(
+        w: 240px,
+        h: 44px,
+        bg: #fff,
+        color: #000,
+        secret: true,
+        placeholder: "Password",
+        a11y_label: "Password",
+        value <=> draft,
+    )
 }
-"##;
+"##,
+    )
+    .unwrap();
     let mut images = Vec::new();
     for value in ["", "a", "a substantially longer password with e\u{301}"] {
-        fs::write(
-            &source,
-            template.replace("REPLACE_DRAFT", &json!(value).to_string()),
-        )
-        .unwrap();
+        fs::write(&mock, json!({"draft": value}).to_string()).unwrap();
         let report = preview(
             &[
                 source.to_str().unwrap(),
                 "--size=300x100",
+                "--data",
+                mock.to_str().unwrap(),
                 "-o",
                 png.to_str().unwrap(),
             ],
@@ -176,7 +236,6 @@ fn cpu_annotation_matches_numbered_oracle_findings_and_pixels() {
 }
 
 #[test]
-#[ignore = "measure in a release build on the CPU host"]
 fn cpu_annotation_latency() {
     use std::time::{Duration, Instant};
 
@@ -232,7 +291,9 @@ fn cpu_annotation_latency() {
     samples.sort_unstable();
     let median = samples[50];
     eprintln!("CPU annotation-only pass median {median:?}");
-    assert!(median < Duration::from_millis(1));
+    if !cfg!(debug_assertions) {
+        assert!(median < Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -244,33 +305,30 @@ fn public_preview_redacts_password_paint_and_text_scale_evidence() {
     fs::write(
         &source,
         r#"@fret(1)
-extern draft: String
-extern caption: String
-style (text_input:focus-visible) { ring-width: 2; ring-color: #fff }
-template Main {
-    col {
-        bg: #091625
-        text_input {
-            key: "private_editor"
-            test-id: "private_test_id"
-            secret: true
-            value: draft
-            placeholder: "Password"
-            select-all-on-focus: true
-            caret-blink-ms: 16
-            width: 120px
-            height: 28px
-            color: #fff
-            bg: #246
+extern draft: Secret<String> = "draft"
+extern readonly caption: String = "caption"
+
+export component Main() {
+    col(bg: #091625) {
+        text_input(
+            key: "private_editor",
+            test_id: "private_test_id",
+            secret: true,
+            value <=> draft,
+            placeholder: "Password",
+            select_all_on_focus: true,
+            caret_blink_ms: 16,
+            w: 120px,
+            h: 28px,
+            color: #fff,
+            bg: #246,
+            border_width: 2px,
+            border_color: #246,
+        ) {
+            when .focus_visible { border_color: #fff }
         }
-        text(draft) { secret: true; align-self: "start"; height: 12px }
-        text(caption) {
-            key: "caption"
-            width: 150px
-            height: 50px
-            font-size: 0.75rem
-            color: #fff
-        }
+        text(draft, w: 120px, h: 12px)
+        text(caption, key: "caption", w: 150px, h: 50px, font_size: 0.75rem, color: #fff)
     }
 }
 "#,
@@ -322,6 +380,7 @@ template Main {
             .iter()
             .any(|finding| finding["rule_id"] == rule && finding["verdict"] == verdict)
     };
+    assert!(oracle_has(&baseline, "FRT-RT-008", "pass"));
     assert!(oracle_has(&baseline, "focus_indicator", "pass"));
     assert!(oracle_has(&baseline, "text-scale-2x", "needs_review"));
     for draft in ["x", "A long private draft with e\u{301} and 🦊"] {
@@ -342,12 +401,17 @@ fn studio_panel_renders_all_three_palettes() {
     let temp = tempfile::tempdir().unwrap();
     let png = temp.path().join("studio.png");
     let mut images = Vec::new();
-    for theme in ["light", "dark", "high-contrast"] {
+    for (theme, entry) in [
+        ("light", "Light"),
+        ("dark", "Dark"),
+        ("high-contrast", "Dark"),
+    ] {
         let report = preview(
             &[
                 "--check",
-                "studio.fret",
-                "--builtin",
+                "studio/src/studio.fret",
+                "--entry",
+                entry,
                 "--size=240x96",
                 "--theme",
                 theme,
@@ -372,15 +436,11 @@ fn studio_panel_renders_all_three_palettes() {
 
 #[test]
 fn studio_outliner_guide_slots_can_have_zero_width() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let story = root.join("registries/stories/studio/editors.fret");
     let report = preview(
         &[
             "--check",
-            story.to_str().unwrap(),
-            "--root",
-            root.to_str().unwrap(),
-            "--builtin",
+            "studio/src/studio.fret",
+            "--entry=Outliner",
             "--size=720x820",
         ],
         true,
@@ -396,7 +456,10 @@ fn studio_outliner_guide_slots_can_have_zero_width() {
 
 #[test]
 fn coverage_names_host_dependencies_and_counts_skipped_cpu_draws() {
-    let report = preview(&["--check", "coverage.fret", "--size=128x100"], true);
+    let report = preview(
+        &["--check", "coverage/src/main.fret", "--size=128x100"],
+        true,
+    );
     assert_eq!(phase(&report, "static"), "passed", "{report}");
     assert_eq!(phase(&report, "mount"), "passed", "{report}");
     assert_eq!(phase(&report, "layout"), "limited", "{report}");
@@ -405,8 +468,8 @@ fn coverage_names_host_dependencies_and_counts_skipped_cpu_draws() {
     let coverage = report["coverage"].as_array().unwrap();
     for (kind, resource) in [
         ("render_slot", "8"),
-        ("material", "43"),
-        ("texture", "poster.png"),
+        ("material", "glass"),
+        ("texture", "assets/poster.svg"),
         ("controller", "data_table"),
         ("host_slot", "extension"),
     ] {
@@ -419,62 +482,17 @@ fn coverage_names_host_dependencies_and_counts_skipped_cpu_draws() {
             "{kind}: {report}"
         );
     }
-    for field in [
-        "unsupported_slots",
-        "unsupported_materials",
-        "unsupported_transforms",
-    ] {
-        assert_eq!(report["cpu"][field], 1, "{field}: {report}");
-    }
+    assert_eq!(report["cpu"]["unsupported_slots"], 1, "{report}");
+    assert_eq!(report["cpu"]["unsupported_materials"], 0, "{report}");
+    assert_eq!(report["cpu"]["unsupported_transforms"], 0, "{report}");
 }
 
 #[test]
 fn reports_exact_geometry_and_accessibility_failures_with_rtl_and_pseudo_text() {
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("anomalies.fret");
-    fs::write(
-        &source,
-        r#"@fret(1)
-
-action activate() = "activate"
-template Main {
-    box &panel {
-        width: 100px
-        height: 50px
-        flex-direction: "column"
-        align-items: "start"
-        box {
-            width: 20px
-            height: 10px
-            clip-children: true
-            box &overflow {
-                key: "overflow"
-                width: 30px
-                height: 10px
-                flex-shrink: 0
-                bg: #000000
-            }
-        }
-        button &unnamed {
-            key: "unnamed"
-            width: 40px
-            height: 10px
-            on click => emit activate()
-        }
-        text &translated {
-            value: t("Ready")
-            width: 100px
-            height: 30px
-        }
-    }
-}
-"#,
-    )
-    .unwrap();
     let report = preview(
         &[
             "--check",
-            source.to_str().unwrap(),
+            "localized/src/main.fret",
             "--size",
             "100x50",
             "--rtl",
@@ -516,25 +534,13 @@ fn missing_data_limits_only_the_accessible_names_that_use_it() {
     let authored = r#"@fret(1)
 
 extern host_caption: String = "host.caption"
-computed caption: Value = host_caption
-template Main {
-    box {
-        flex-direction: "column"
-        button &bound_label {
-            key: "bound_label"
-            width: 100px
-            height: 24px
-            aria-label: host_caption
-        }
-        button &bound_text {
-            key: "bound_text"
-            width: 100px
-            height: 24px
-            text {
-                width: 100px
-                height: 24px
-                value: caption
-            }
+
+export component Main() {
+    let caption = host_caption
+    col {
+        button(key: "bound_label", w: 100px, h: 24px, a11y_label: host_caption)
+        button(key: "bound_text", w: 100px, h: 24px) {
+            text(caption, w: 100px, h: 24px)
         }
     }
 }
@@ -556,8 +562,8 @@ template Main {
     }
 
     let independent = authored.replace(
-        "        button &bound_label",
-        "        button { key: \"static\"; width: 100px; height: 24px; }\n        button &bound_label",
+        "        button(key: \"bound_label\"",
+        "        button(key: \"static\", w: 100px, h: 24px)\n        button(key: \"bound_label\"",
     );
     fs::write(&source, independent).unwrap();
     let report = preview(&args, false);
@@ -597,7 +603,7 @@ fn static_errors_block_mount_and_leave_pixel_coverage_unverified() {
     let source = temp.path().join("bad.fret");
     fs::write(
         &source,
-        "@fret(1)\ntemplate Main { box { width: 16bogus; } }\n",
+        "@fret(1)\nexport component Main() { frame(w: 16bogus) {} }\n",
     )
     .unwrap();
     let png = temp.path().join("bad.png");
@@ -620,13 +626,13 @@ fn static_errors_block_mount_and_leave_pixel_coverage_unverified() {
 
 #[test]
 fn human_format_reports_coverage_and_cpu_skip_counts() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview/coverage.fret");
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview");
     let output = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(sources)
         .args([
             "preview", "--check", "--format", "human", "--size", "128x100",
         ])
-        .arg(fixture)
+        .arg("coverage/src/main.fret")
         .output()
         .unwrap();
     assert!(
@@ -638,10 +644,10 @@ fn human_format_reports_coverage_and_cpu_skip_counts() {
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("pixels limited"), "{report}");
     assert!(
-        report.contains("coverage render_slot \"8\" key=\"arena\""),
+        report.contains("coverage render_slot \"8\" key=\"arena\" path=\"/index/0/key/arena/0\" rect=[0, 0, 80, 12]"),
         "{report}"
     );
-    assert!(report.contains("cpu unsupported_transforms=1"), "{report}");
+    assert!(report.contains("cpu unsupported_slots=1"), "{report}");
 }
 
 #[cfg(not(feature = "gpu"))]
@@ -650,7 +656,7 @@ fn default_build_reports_that_gpu_preview_is_unavailable() {
     let report = preview(
         &[
             "--check",
-            "coverage.fret",
+            "coverage/src/main.fret",
             "--size=128x100",
             "--backend=gpu",
         ],
@@ -674,14 +680,13 @@ fn unprovided_bool_extern_mounts_as_false_while_reporting_host_data_limit() {
         r#"@fret(1)
 
 extern readonly show_banner: Bool = "hud.show_banner"
-template Main {
-    computed label: String = show_banner ? "Shown" : "Hidden"
-    box {
-        width: 120px
-        height: 40px
-        text { value: label }
-        if (show_banner) {
-            text { value: "Banner" }
+
+export component Main() {
+    let label = show_banner ? "Shown" : "Hidden"
+    col(w: 120px, h: 40px) {
+        text(label)
+        if show_banner {
+            text("Banner")
         }
     }
 }
@@ -695,6 +700,14 @@ template Main {
     assert_eq!(phase(&report, "static"), "passed", "{report}");
     assert_eq!(phase(&report, "mount"), "passed", "{report}");
     assert!(
+        report["semantics"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|node| node["name"] == "Hidden"),
+        "{report}"
+    );
+    assert!(
         report["coverage"]
             .as_array()
             .unwrap()
@@ -706,7 +719,6 @@ template Main {
 
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "requires a GPU adapter"]
 fn phantom_renders_offscreen_around_the_unavailable_host_render_slot() {
     let phantom = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/phantom_hud.fret");
     let temp = tempfile::tempdir().unwrap();
@@ -715,6 +727,7 @@ fn phantom_renders_offscreen_around_the_unavailable_host_render_slot() {
     let report = preview(
         &[
             phantom.to_str().unwrap(),
+            "--entry=PhantomHud",
             "--backend",
             "gpu",
             "--size",
@@ -748,32 +761,20 @@ fn oracle_reports_square_flush_corners_and_ellipsized_alerts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("oracle.fret");
     let source = r#"@fret(1)
-template Main {
-    box {
-        flex-direction: "column"
-        box {
-            width: 110px
-            height: 30px
-            radius: 8
-            clip-children: true
-            box {
-                key: "flush"
-                width: 110px
-                height: 24px
-                background: #fff
-            }
+export component Main() {
+    col {
+        frame(w: 110px, h: 30px, radius: 8px, overflow: .clip) {
+            frame(key: "flush", w: 110px, h: 24px, bg: #fff) {}
         }
-        col {
-            role: "alert"
-            text {
-                key: "error"
-                value: "The provided account could not be verified"
-                width: 55px
-                height: 26px
-                font-size: 14px
-                wrap: false
-                text-overflow: "ellipsis"
-            }
+        col(role: .alert) {
+            text(
+                "The provided account could not be verified",
+                key: "error",
+                w: 55px,
+                h: 26px,
+                font_size: 14px,
+                truncate: true,
+            )
         }
     }
 }
@@ -806,14 +807,11 @@ template Main {
     );
 
     let ordinary = source
-        .replace("role: \"alert\"", "")
-        .replace("font-size: 14px", "font-size: 0.875rem")
+        .replace("(role: .alert)", "")
+        .replace("font_size: 14px", "font_size: 0.875rem")
         .replace("The provided account could not be verified", "OK")
-        .replace("height: 26px", "height: 38px")
-        .replace(
-            "background: #fff",
-            "background: #fff\n                radius: 8",
-        );
+        .replace("h: 26px", "h: 38px")
+        .replace("bg: #fff", "bg: #fff, radius: 8px");
     fs::write(&path, ordinary).unwrap();
     let report = preview(&args, true);
     let findings = report["oracle"]["findings"].as_array().unwrap();
@@ -839,10 +837,10 @@ fn double_text_scale_rejects_flat_fonts_and_new_overlapping_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scaling.fret");
     let source = r#"@fret(1)
-template Main {
+export component Main() {
     row {
-        text("AA") { width: 26px; height: 40px; wrap: false; font-size: 0.75rem }
-        text("BB") { width: 80px; height: 40px; wrap: false; font-size: 0.75rem }
+        text("AA", w: 26px, h: 40px, font_size: 0.75rem)
+        text("BB", w: 80px, h: 40px, font_size: 0.75rem)
     }
 }
 "#;
@@ -885,7 +883,7 @@ fn active_audit_waivers_keep_evidence_but_expired_waivers_do_not_change_exit_sta
     let path = dir.path().join("audit.fret");
     fs::write(
         &path,
-        "@fret(1)\ntemplate Main { button { width: 60px; height: 24px } }",
+        "@fret(1)\nexport component Main() { button(w: 60px, h: 24px) }\n",
     )
     .unwrap();
     let args = ["--check", path.to_str().unwrap(), "--size=128x100"];
@@ -925,15 +923,12 @@ fn check_distinguishes_bounded_animation_from_a_continuous_wake() {
     let path = dir.path().join("wake.fret");
     let source = r#"@fret(1)
 keyframes pulse {
-    0% { opacity: 0.4 }
-    100% { opacity: 1 }
+    from { opacity: 0.4 }
+    to { opacity: 1.0 }
 }
-template Main {
-    box @animation(track: "pulse", frames: pulse, duration: 400ms, curve: "linear", iterations: 1) {
-        width: 40px
-        height: 24px
-        bg: #212121
-    }
+export component Main() {
+    frame(w: 40px, h: 24px, bg: #212121)
+        @animation(track: "pulse", frames: pulse, duration: 400ms, curve: .linear, iterations: 1) {}
 }
 "#;
     let args = ["--check", path.to_str().unwrap(), "--size=128x100"];
@@ -946,7 +941,7 @@ template Main {
     assert_eq!(wake["measurements"]["idle"]["motion_busy"], false);
     fs::write(
         &path,
-        source.replace("iterations: 1", r#"iterations: "infinite""#),
+        source.replace("iterations: 1", "iterations: .infinite"),
     )
     .unwrap();
     let persistent = preview(&args, false);
@@ -961,7 +956,7 @@ fn an_unreachable_focus_target_exits_with_constraint_failure() {
     let path = dir.path().join("focus.fret");
     fs::write(
         &path,
-        "@fret(1)\ntemplate Main { box { width: 40px; height: 40px } }\n",
+        "@fret(1)\nexport component Main() { frame(w: 40px, h: 40px, bg: #123) {} }\n",
     )
     .unwrap();
     let report = preview(
@@ -985,17 +980,10 @@ fn preview_check_reports_drawlist_focus_mixed_scrub_long_overlay_and_preference_
     // 1. FRT-RT-009 (drawlist-focus-indicator): missing focus indicator fails, visible ring passes.
     let focus_path = dir.path().join("focus_ring.fret");
     let no_ring = r#"@fret(1)
-template Main {
-    box {
-        width: 160px
-        height: 80px
-        bg: #121212
-        button("Save") {
-            key: "target"
-            width: 80px
-            height: 28px
-            bg: #262626
-            color: #ffffff
+export component Main() {
+    col(w: 160px, h: 80px, bg: #121212) {
+        button(key: "target", w: 80px, h: 28px, bg: #262626, border_width: 2px, border_color: #262626) {
+            text("Save", color: #fff)
         }
     }
 }
@@ -1019,8 +1007,8 @@ template Main {
         "{failed_focus}"
     );
     let with_ring = no_ring.replace(
-        "template Main {",
-        "style (button:focus-visible) { ring-width: 2; ring-offset: 1; ring-color: #ffffff }\ntemplate Main {",
+        "            text(\"Save\"",
+        "            when .focus_visible { border_color: #fff }\n            text(\"Save\"",
     );
     fs::write(&focus_path, with_ring).unwrap();
     let passed_focus = preview(
@@ -1045,27 +1033,19 @@ template Main {
     // collapsing channels onto a shared absolute target fails.
     let scrub_path = dir.path().join("scrub.fret");
     let relative_scrub = r#"@fret(1)
-state x: Number = 10
-state y: Number = 25
-template Main {
-    col {
-        width: 200px
-        height: 120px
-        align-items: "start"
-        drag_number {
-            value <=> x
-            scrub-group: "pos"
-            flex-direction: "row"
-            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
-            text_input @part(input) { width: 48px; height: 28px; aria-label: "X" }
-        }
-        drag_number {
-            value <=> y
-            scrub-group: "pos"
-            flex-direction: "row"
-            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
-            text_input @part(input) { width: 48px; height: 28px; aria-label: "Y" }
-        }
+component Scrub(inout! value: Number, label: String) wraps headless::DragNumber {
+    row(value <=> value, scrub_group: "pos") {
+        frame(w: 96px, h: 28px, bg: #262626) as part handle {}
+        text_input(w: 48px, h: 28px, a11y_label: label) as part input
+    }
+}
+
+export component Main() {
+    state x: Number = 10.0
+    state y: Number = 25.0
+    col(w: 200px, h: 120px, align_x: .start) {
+        Scrub(value <=> x, label: "X")
+        Scrub(value <=> y, label: "Y")
     }
 }
 "#;
@@ -1083,29 +1063,20 @@ template Main {
         "{scrub_pass}"
     );
     let collapsed_scrub = r#"@fret(1)
-state x: Number = 10
-state y: Number = 25
-template Main {
-    col {
-        width: 200px
-        height: 120px
-        align-items: "start"
-        drag_number {
-            value: x
-            scrub-group: "pos"
-            on change(next) => { set x = next; set y = next }
-            flex-direction: "row"
-            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
-            text_input @part(input) { width: 48px; height: 28px; aria-label: "X" }
-        }
-        drag_number {
-            value: y
-            scrub-group: "pos"
-            on change(next) => { set x = next; set y = next }
-            flex-direction: "row"
-            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
-            text_input @part(input) { width: 48px; height: 28px; aria-label: "Y" }
-        }
+component Scrub(value: Number, inout! x: Number, inout! y: Number, label: String) wraps headless::DragNumber {
+    row(value: value, scrub_group: "pos") {
+        on change(next) => { set x = next; set y = next }
+        frame(w: 96px, h: 28px, bg: #262626) as part handle {}
+        text_input(w: 48px, h: 28px, a11y_label: label) as part input
+    }
+}
+
+export component Main() {
+    state x: Number = 10.0
+    state y: Number = 25.0
+    col(w: 200px, h: 120px, align_x: .start) {
+        Scrub(value: x, x <=> x, y <=> y, label: "X")
+        Scrub(value: y, x <=> x, y <=> y, label: "Y")
     }
 }
 "#;
@@ -1128,18 +1099,18 @@ template Main {
     // interactive-preference-replay (HighContrast + ReducedMotion + RTL).
     let overlay_path = dir.path().join("overlay.fret");
     let unscrollable = r#"@fret(1)
-template Main {
-    select {
-        open: true
-        button("Choose") @part(trigger) { width: 120px; height: 24px }
-        col @part(content) {
-            width: 140px
-            height: 240px
-            box @part(option) { item-key: "1"; width: 140px; height: 48px; flex-shrink: 0; text("One") }
-            box @part(option) { item-key: "2"; width: 140px; height: 48px; flex-shrink: 0; text("Two") }
-            box @part(option) { item-key: "3"; width: 140px; height: 48px; flex-shrink: 0; text("Three") }
-            box @part(option) { item-key: "4"; width: 140px; height: 48px; flex-shrink: 0; text("Four") }
-            box @part(option) { item-key: "5"; width: 140px; height: 48px; flex-shrink: 0; text("Five") }
+export component Main() wraps headless::Select {
+    col &picker(open: true, a11y_label: "Choose") @portal_host(space: .local, clip: .surface) {
+        row &trigger(w: 120px, h: 24px, a11y_label: "Choose") as part trigger {
+            text("Choose")
+        }
+        col(w: 140px, h: 240px) as part content @portal(to: &picker)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            text("One", item_key: "1", w: 140px, h: 48px) as part option
+            text("Two", item_key: "2", w: 140px, h: 48px) as part option
+            text("Three", item_key: "3", w: 140px, h: 48px) as part option
+            text("Four", item_key: "4", w: 140px, h: 48px) as part option
+            text("Five", item_key: "5", w: 140px, h: 48px) as part option
         }
     }
 }
@@ -1159,26 +1130,24 @@ template Main {
     );
 
     let interactive_select = r#"@fret(1)
-state open: Bool = false
-state choice: String = "1"
-template Main {
-    col {
-        width: 240px
-        height: 180px
-        select {
-            open <=> open
-            value <=> choice
-            button("Choose") @part(trigger) { width: 120px; height: 28px }
-            col @part(content) {
-                width: 140px
-                height: 84px
-                scroll-axis: "vertical"
-                clip-children: true
-                box @part(option) { item-key: "1"; width: 140px; height: 28px; flex-shrink: 0; text("One") }
-                box @part(option) { item-key: "2"; width: 140px; height: 28px; flex-shrink: 0; text("Two") }
-                box @part(option) { item-key: "3"; width: 140px; height: 28px; flex-shrink: 0; text("Three") }
-                box @part(option) { item-key: "4"; width: 140px; height: 28px; flex-shrink: 0; text("Four") }
-                box @part(option) { item-key: "5"; width: 140px; height: 28px; flex-shrink: 0; text("Five") }
+export component Main() wraps headless::Select {
+    state open: Bool = false
+    state choice: String = "1"
+    col &picker(open <=> open, value <=> choice, a11y_label: "Choose")
+        @portal_host(space: .local, clip: .surface) {
+        row &trigger(w: 120px, h: 28px, a11y_label: "Choose") as part trigger {
+            text("Choose")
+        }
+        col(w: 140px, h: 84px) as part content @portal(to: &picker)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            scroll_view(w: 140px, h: 100%, axis: .y, a11y_label: "Choices") {
+                col(w: 140px) {
+                    text("One", item_key: "1", w: 140px, h: 28px) as part option
+                    text("Two", item_key: "2", w: 140px, h: 28px) as part option
+                    text("Three", item_key: "3", w: 140px, h: 28px) as part option
+                    text("Four", item_key: "4", w: 140px, h: 28px) as part option
+                    text("Five", item_key: "5", w: 140px, h: 28px) as part option
+                }
             }
         }
     }
@@ -1204,31 +1173,7 @@ template Main {
     );
 
     // 4. FRT-RT-012 negative case: overlay collapses out of viewport when RTL flips live.
-    let broken_rtl_overlay = r#"@fret(1)
-state open: Bool = false
-state choice: String = "1"
-style (.rtl-break) { height: 84px }
-style (.rtl-break:rtl) { height: 0px }
-template Main {
-    col {
-        width: 240px
-        height: 180px
-        select {
-            open <=> open
-            value <=> choice
-            button("Choose") @part(trigger) { width: 120px; height: 28px }
-            col @part(content) {
-                class: "rtl-break"
-                width: 140px
-                scroll-axis: "vertical"
-                clip-children: true
-                box @part(option) { item-key: "1"; width: 140px; height: 28px; flex-shrink: 0; text("One") }
-                box @part(option) { item-key: "2"; width: 140px; height: 28px; flex-shrink: 0; text("Two") }
-            }
-        }
-    }
-}
-"#;
+    let broken_rtl_overlay = interactive_select.replace("h: 84px", "h: $view.is_rtl ? 0px : 84px");
     fs::write(&overlay_path, broken_rtl_overlay).unwrap();
     let rtl_fail = preview(
         &["--check", overlay_path.to_str().unwrap(), "--size=240x180"],

@@ -40,6 +40,7 @@ fret-ui-assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml = "1.2"
 
 [dev-dependencies]
 accesskit_consumer = "0.39.2"

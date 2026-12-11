@@ -1,50 +1,12 @@
 @fret(1)
 
-@tokens {
-    ink: #22446688
+tokens Typography as typeface { ink: Color = #22446688 }
+export skin Label {
+    font_style: .italic
+    font_numeric: .tabular
+    font_size: 0.875rem
+    line_height: 1.3x
+    text_shadow: { offset_x: -1dp, offset_y: 2dp, blur: 1dp, color: $typeface.ink }
+    text_outline: { width: 1dp, color: #aa5533 }
 }
-style (.label) {
-    text-box-trim: "cap-alphabetic"
-    text-shadow-offset-x: -1px
-    text-shadow-offset-y: 2
-    text-shadow-color: $(ink)
-    text-stroke-width: 1.5
-    text-stroke-color: #aa5533
-    text-decoration: "underline line-through overline"
-    text-decoration-color: $(ink)
-    text-decoration-thickness: 1
-    text-underline-offset: -2
-}
-template Main {
-    text {
-        value: "Styled"
-        class: "label"
-        font-style: "oblique 12deg"
-        font-features: "liga, kern, liga=0"
-        font-variations: "wght 400, wdth 95, wght 520.5"
-        font-variant-numeric: "tabular"
-    }
-    text {
-        value: "Default"
-        text-box-trim: "auto"
-        font-style: "normal"
-        text-decoration: "none"
-        font-variant-numeric: "normal"
-    }
-    text {
-        value: "Italic"
-        text-box-trim: "none"
-        font-style: "italic"
-        text-decoration: "underline"
-    }
-    text {
-        value: "Oblique"
-        text-box-trim: "cap-baseline"
-        font-style: "oblique"
-        text-decoration: "line-through"
-    }
-    text {
-        value: "Overline"
-        text-decoration: "overline"
-    }
-}
+export component Main() { text("Styled", skin: Label(), max_lines: 2, selectable: false) }

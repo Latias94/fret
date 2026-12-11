@@ -1041,7 +1041,11 @@ fn probe_overlays(
         let navigated =
             opened && after_navigation.is_some() && after_navigation != before_navigation;
 
-        let orig_env = report.fixture.environment(probe.input.viewport);
+        let orig_env = report
+            .fixture
+            .environment(fret_core::layout::ViewportMetrics::new(
+                probe.input.viewport.size,
+            ));
         let orig_reduced = probe.runtime.tree.reduced_motion();
         let orig_rtl = report.fixture.rtl();
         let mut preference_checks = Vec::with_capacity(3);

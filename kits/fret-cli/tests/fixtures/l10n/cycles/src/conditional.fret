@@ -1,0 +1,5 @@
+@fret(1)
+
+export component Main() {
+    text(t("a", args: { form: "short" }))
+}

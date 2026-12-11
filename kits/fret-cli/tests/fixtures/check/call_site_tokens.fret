@@ -1,23 +1,6 @@
 @fret(1)
 
-style (.child) {
-    border-color: $(accent)
-}
-template Child {
-    box {
-        class: "child"
-        bg: $(accent)
-    }
-}
-template Wrapper {
-    Child()
-}
-template WithAccent {
-    @tokens {
-        accent: #123456
-    }
-    Wrapper()
-}
-template WithoutAccent {
-    Wrapper()
-}
+tokens PanelTokens as ui { surface: Color = #123456 }
+skin ChildSkin { bg: $ui.accent }
+component Child() { box(skin: ChildSkin()) }
+export component Main() { Child() }

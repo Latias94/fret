@@ -1,0 +1,8 @@
+[package]
+name = "preview_coverage"
+version = "0.1.0"
+role = "app"
+entry = "src/main.fret"
+
+[assets]
+include = ["assets/poster.svg"]

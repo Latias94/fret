@@ -1,0 +1,911 @@
+#![cfg(feature = "source")]
+#![forbid(unsafe_code)]
+
+use std::{
+    fmt::Write,
+    time::{Duration, Instant},
+};
+
+use allocation_counter::measure;
+use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
+use fret_core::{
+    InputEvent, NodeId, NodeKind, PseudoState, UiTree,
+    layout::{AxisSizing, EdgeInsets, LayoutPass, Length, ViewportMetrics},
+};
+use fret_data::{
+    DataStore, MountId, SandboxPolicy, SurfaceEnvironment, UiValue, ValueKey, parse_blueprint,
+    patch::{
+        MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize, patch_blueprint,
+    },
+    runtime::{BundleError, BundleMaterialBinding, BundleMountOptions, FretBundle, ModArchive},
+};
+use fret_loader::{DOMAIN_CONTENT, LoadError, MountProfile, SectionKind, blake3_128_domain};
+use fret_render::{Color, MaterialId};
+
+fn text(tree: &UiTree, node: NodeId) -> &str {
+    tree.text_content(node).unwrap().as_str()
+}
+
+fn hud(filler_count: usize, content: &str) -> String {
+    let mut source = format!("@fret(1)\n{content}\n");
+    for chunk in (0..filler_count).step_by(100) {
+        let cells = (filler_count - chunk).min(100);
+        writeln!(source, "row {{").unwrap();
+        for _ in 1..cells {
+            source.push_str("frame(w: 8px, h: 8px, bg: #23324b)\n");
+        }
+        source.push_str("}\n");
+    }
+    source.push_str("}}\n");
+    source
+}
+
+fn compile_bytes(source: &str) -> Vec<u8> {
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    );
+    fs.insert_text("src/main.fret", source);
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    output
+        .fretb
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics))
+}
+
+fn seal_content(bytes: &mut [u8]) {
+    let digest = blake3_128_domain(DOMAIN_CONTENT, &bytes[..48], &bytes[64..]);
+    bytes[48..64].copy_from_slice(&digest);
+}
+
+#[test]
+fn two_readers_on_a_ten_thousand_node_hud() {
+    let source = hud(
+        9_996,
+        r##"
+extern readonly hot: Bool = "hot"
+export component Main() { col {
+    frame &signal(bg: hot ? #ffffff : #000000)
+    text &status(hot ? "hot" : "idle")
+"##,
+    );
+    let bundle = FretBundle::compile_single_module(&source).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let hot = store.path("hot");
+    assert!(store.set(hot, false.into()));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[hot],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let signal = mount.named_node("signal").unwrap();
+    let status = mount.named_node("status").unwrap();
+    assert_eq!(tree.len(), 10_000);
+    for toggle in [true, false] {
+        assert!(store.set(hot, toggle.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        tree.clear_dirty();
+    }
+    let mut elapsed = Duration::ZERO;
+    for toggle in (0..64).map(|index| index % 2 == 0) {
+        assert!(store.set(hot, toggle.into()));
+        let info = measure(|| {
+            let start = Instant::now();
+            mount.flush(&mut tree, &mut store).unwrap();
+            elapsed += start.elapsed();
+        });
+        assert_eq!(info.bytes_total, 0, "{info:?}");
+        assert_eq!(mount.last_flush_node_count(), 2);
+        assert_eq!(
+            tree.style(signal).unwrap().background,
+            if toggle { Color::WHITE } else { Color::BLACK }
+        );
+        assert_eq!(text(&tree, status), if toggle { "hot" } else { "idle" });
+        tree.clear_dirty();
+    }
+    println!(
+        "10,000-node flush mean {:?}, 2 evaluations, 0 B",
+        elapsed / 64
+    );
+}
+
+#[test]
+fn flush_follows_component_values_local_state_pseudo_and_surface_inputs() {
+    let source = r##"@fret(1)
+export enum Mode { Quiet, Loud }
+extern readonly level: Int = "level"
+computed doubled: Int = level * 2
+computed mode: Mode = level > 2 ? .Loud : .Quiet
+tokens Palette { ink: Color = #000000 }
+theme contrast for Palette { ink = #ffffff }
+skin Indicator {
+    opacity: 0.1
+    when .hover { opacity: 0.2 }
+    when .pressed { opacity: 0.3 }
+    when .focus_visible { opacity: 0.4 }
+    when .disabled { opacity: 0.5 }
+    when .checked { opacity: 0.6 }
+    when .invalid { opacity: 0.7 }
+}
+component Gauge(amount: Int) { text(f"{amount}") }
+export component Main() {
+    state count: Int = 1
+    col &panel @theme(apply: $env.prefers_high_contrast ? contrast : Palette) {
+        Gauge &gauge(amount: doubled)
+        text &local(f"{count}")
+        frame &indicator(skin: Indicator, bg: $Palette.ink, w: $view.w, h: 4dp, pad: 10px * $view.text_a11y_scale)
+        frame &mirror(opacity: 0.1) @visual_from(&indicator, .hover) {
+            when .hover { opacity: 0.8 }
+        }
+        text &direction($view.is_rtl ? "rtl" : "ltr")
+        if doubled > 2 { text &large("large") }
+        match mode {
+            .Loud => { text &loud("loud") }
+            .Quiet => { text &quiet("quiet") }
+        }
+    }
+}
+"##;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let level = store.path("level");
+    assert!(store.set(level, 1_i64.into()));
+    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let mut mount = module
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let root = mount.root();
+    let indicator = mount.named_node("indicator").unwrap();
+    let mirror = mount.named_node("mirror").unwrap();
+    let gauge = mount.named_node("gauge").unwrap();
+    let local = mount.named_node("local").unwrap();
+    assert_eq!(text(&tree, gauge), "2");
+    assert!(mount.set_local(&mut store, mount.root_instance(), "count", UiValue::I64(9)));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, local), "9");
+    for (pseudo, opacity) in [
+        (PseudoState::HOVERED, 0.2),
+        (PseudoState::ACTIVE, 0.3),
+        (PseudoState::FOCUS_VISIBLE, 0.4),
+        (PseudoState::DISABLED, 0.5),
+        (PseudoState::CHECKED, 0.6),
+        (PseudoState::INVALID, 0.7),
+    ] {
+        tree.set_pseudo_state(indicator, pseudo, true);
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(
+            tree.style(indicator).unwrap().opacity,
+            opacity,
+            "{pseudo:?}"
+        );
+        assert_eq!(
+            tree.style(mirror).unwrap().opacity,
+            if pseudo == PseudoState::HOVERED {
+                0.8
+            } else {
+                0.1
+            }
+        );
+        tree.set_pseudo_state(indicator, pseudo, false);
+    }
+    let environment = SurfaceEnvironment {
+        high_contrast: true,
+        font_scale: 1.5,
+        ..SurfaceEnvironment::new(ViewportMetrics::new([900.0, 600.0]), 1.5, 2.0)
+    };
+    store.set_surface_environment(&tree, root, environment);
+    store.set_system_locale(Some("ar"), fret_core::Direction::Rtl);
+    mount.flush(&mut tree, &mut store).unwrap();
+    let style = tree.style(indicator).unwrap();
+    assert_eq!(style.background, Color::WHITE);
+    assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(900.0))));
+    assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(8.0))));
+    assert_eq!(style.padding, EdgeInsets::all(Length::Px(15.0)));
+    assert_eq!(text(&tree, mount.named_node("direction").unwrap()), "rtl");
+    assert!(store.set(level, 3_i64.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, gauge), "6");
+    assert!(mount.named_node("large").is_some());
+    assert!(mount.named_node("loud").is_some());
+    assert!(mount.named_node("quiet").is_none());
+}
+
+#[test]
+fn a_switched_theme_is_rechecked_by_a_structural_reader() {
+    let source = r##"@fret(1)
+extern readonly bright: Bool = "bright"
+tokens Palette { show_label: Bool = false }
+theme light for Palette { show_label = true }
+export component Main() {
+    col &panel @theme(apply: bright ? light : Palette) {
+        text &status($Palette.show_label ? "Light" : "Dark")
+        if $Palette.show_label { text &label("Light") }
+    }
+}
+"##;
+    let bundle = FretBundle::compile_single_module(source).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let bright = store.path("bright");
+    assert!(store.set(bright, false.into()));
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[bright],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(mount.named_node("label").is_none());
+    assert!(store.set(bright, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, mount.named_node("status").unwrap()), "Light");
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(text(&tree, mount.named_node("label").unwrap()), "Light");
+}
+
+#[test]
+fn five_thousand_node_reload_keeps_occupants_and_drafts() {
+    let source = hud(
+        4_993,
+        r##"
+export component Main() {
+    state note: String = "saved"
+    col &page {
+        frame &accent(bg: #123456, pad: 2px)
+        text &caption("Original caption")
+        text_input &editor(value <=> note using .enter)
+        scroll_view &scroll(axis: .y, w: 100px, h: 20px) { frame(w: 10px, h: 120px) }
+"##,
+    );
+    let revised = source
+        .replace("#123456", "#ffffff")
+        .replace("2px", "3px")
+        .replace("Original caption", "Revised caption");
+    let [old, new] =
+        [&source, &revised].map(|source| FretBundle::compile_single_module(source).unwrap());
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = old.mount("Main", &mut tree, &mut store, options).unwrap();
+    let editor = mount.named_node("editor").unwrap();
+    let scroll = mount.named_node("scroll").unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([1_000.0, 900.0])));
+    assert!(tree.set_scroll_offset(scroll, [0.0, 12.0]));
+    let state = mount.node_write_binding(editor, "value").unwrap().path;
+    assert!(store.set(state, "retained".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.set_focus_in(mount.root(), editor));
+    assert!(
+        tree.dispatch(
+            mount.root(),
+            InputEvent::TextCommit(" draft".into()),
+            Default::default()
+        )
+        .consumed
+    );
+    let draft = tree.text_edit(editor).unwrap().draft().to_owned();
+    let occupants = mount
+        .live_nodes()
+        .map(|node| tree.occupant_id(node).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(tree.len(), 5_000);
+    mount.take_delta();
+    let mut times = Vec::with_capacity(101);
+    let mut max_bytes = 0;
+    for target in [&new, &old].into_iter().cycle().take(101) {
+        let info = measure(|| {
+            let start = Instant::now();
+            mount
+                .reload(target, "Main", &mut tree, &mut store, options)
+                .unwrap();
+            times.push(start.elapsed());
+        });
+        max_bytes = max_bytes.max(info.bytes_total);
+        assert_eq!(mount.last_flush_node_count(), 2);
+    }
+    times.sort_unstable();
+    println!(
+        "5,000-node verified binary reload median {:?}, p99 {:?}, max {:?}, max {} B",
+        times[50], times[99], times[100], max_bytes
+    );
+    if !cfg!(debug_assertions) {
+        assert!(times[99] < Duration::from_micros(500), "{times:?}");
+    }
+    let accent = mount.named_node("accent").unwrap();
+    let caption = mount.named_node("caption").unwrap();
+    assert_eq!(tree.style(accent).unwrap().background, Color::WHITE);
+    assert_eq!(
+        tree.style(accent).unwrap().padding,
+        EdgeInsets::all(Length::Px(3.0))
+    );
+    assert_eq!(text(&tree, caption), "Revised caption");
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), draft);
+    assert_eq!(tree.scroll_offset(scroll), [0.0, 12.0]);
+    assert_eq!(store.get(state), Some(&"retained".into()));
+    assert!(occupants.iter().all(|id| id.is_live_in(&tree)));
+    let delta = mount.take_delta();
+    assert!(
+        delta.spawned.is_empty() && delta.removed.is_empty() && delta.sessions_reset.is_empty()
+    );
+
+    let structural =
+        FretBundle::compile_single_module(&revised.replace("}}\n", "frame &added\n}}\n")).unwrap();
+    let start = Instant::now();
+    mount
+        .reload(&structural, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    println!("5,000-node structural reload {:?}", start.elapsed());
+    assert_eq!(
+        mount.take_delta().spawned,
+        [mount.named_node("added").unwrap()]
+    );
+    let namespace = MountId("wave-r2".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.limits.max_nodes = 2;
+    let before = tree.style(accent);
+    assert!(
+        mount
+            .reload(
+                &old,
+                "Main",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    namespace: Some(&namespace),
+                    sandbox: Some(&policy),
+                    ..options
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(tree.len(), 5_001);
+    assert_eq!(tree.style(accent), before);
+    assert!(occupants.iter().all(|id| id.is_live_in(&tree)));
+    assert!(mount.take_delta().removed.is_empty());
+
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut source_mount = parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let caption = source_mount.named_node("caption").unwrap();
+    let occupant = tree.occupant_id(caption).unwrap();
+    let start = Instant::now();
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut source_mount,
+        parse_blueprint(&revised).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "5,000-node source reload with parsing and compilation {:?}",
+        start.elapsed()
+    );
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(text(&tree, caption), "Revised caption");
+    #[cfg(feature = "hot-reload")]
+    {
+        let impact = source_mount.reload_impact().unwrap();
+        assert!(impact.entering.is_empty());
+        assert_eq!(impact.survivors.len(), 4_999);
+        assert!(impact.survivors.iter().all(|entry| {
+            entry.current == Some(entry.previous)
+                && entry.decision == fret_data::patch::ReloadDecision::Preserve
+        }));
+    }
+}
+
+#[test]
+fn reload_relinks_visual_inputs_and_updates_skin_tokens_and_motion() {
+    let source = r##"@fret(1)
+extern readonly first: Number = "first"
+extern readonly second: Number = "second"
+fn fade(value: Number) -> Number = value
+tokens Palette { ink: Color = #123456 }
+theme night for Palette { ink = #000000 }
+skin Readout {
+    bg: $Palette.ink
+    opacity: 0.25
+    when .hover { opacity: 0.75 }
+}
+export component Main() {
+    col @theme(apply: night) {
+        frame &sample(skin: Readout) @transition(prop: .opacity, duration: 200ms, curve: .linear)
+        frame &signal(opacity: fade(first))
+        frame(opacity: first + second)
+    }
+}
+"##;
+    let revised = source
+        .replace("#000000", "#ffffff")
+        .replace(".hover", ".checked")
+        .replace("200ms", "400ms")
+        .replace(" = value", " = value * 0.5 + 0.1")
+        .replace("fade(first)", "fade(second)");
+    let [old, next] =
+        [source, revised.as_str()].map(|source| FretBundle::compile_single_module(source).unwrap());
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let first = store.path("first");
+    let second = store.path("second");
+    assert!(store.set(first, 0.1.into()));
+    assert!(store.set(second, 0.2.into()));
+    let options = BundleMountOptions {
+        extern_paths: &[first, second],
+        ..Default::default()
+    };
+    let mut mount = old.mount("Main", &mut tree, &mut store, options).unwrap();
+    let sample = mount.named_node("sample").unwrap();
+    let signal = mount.named_node("signal").unwrap();
+    let occupant = tree.occupant_id(sample).unwrap();
+    assert_eq!(tree.style(sample).unwrap().background, Color::BLACK);
+    mount
+        .reload(&next, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 2);
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(tree.style(sample).unwrap().background, Color::WHITE);
+    assert_eq!(tree.style(signal).unwrap().opacity, 0.2);
+
+    assert!(store.set(second, 0.3.into()));
+    tree.set_pseudo_state(sample, PseudoState::CHECKED, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(signal).unwrap().opacity, 0.25);
+    assert!(tree.tick_animations(0.2));
+    assert!((tree.style(sample).unwrap().opacity - 0.5).abs() < 0.001);
+}
+
+#[test]
+fn keyframe_value_reload_refreshes_its_live_animation() {
+    let source = r#"@fret(1)
+keyframes pulse { from { opacity: 0.25 } to { opacity: 1.0 } }
+export component Main() {
+    col {
+        frame &signal @animation(track: "pulse", frames: pulse, duration: 1s, curve: .linear, fill: .both)
+        frame &idle
+    }
+}
+"#;
+    let revised = source.replace("opacity: 0.25", "opacity: 0.75");
+    let [old, next] =
+        [source, revised.as_str()].map(|source| FretBundle::compile_single_module(source).unwrap());
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = old.mount("Main", &mut tree, &mut store, options).unwrap();
+    let signal = mount.named_node("signal").unwrap();
+    let occupant = tree.occupant_id(signal).unwrap();
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(tree.style(signal).unwrap().opacity, 0.4375);
+
+    mount
+        .reload(&next, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert_eq!(tree.style(signal).unwrap().opacity, 0.75);
+    assert!(tree.tick_animations(0.25));
+    assert_eq!(tree.style(signal).unwrap().opacity, 0.8125);
+}
+
+#[test]
+fn reload_readmits_a_virtual_snapshot_from_a_different_registry() {
+    let source = r#"@fret(1)
+extern readonly rows: VirtualAdapter<Int>
+export component Main() {
+    scroll_view &list(w: 120px, h: 80px) {
+        for item in @virtual(rows, extent: 20px, capacity: 2, overscan: 0) { text(f"{item}") }
+    }
+}
+"#;
+    let bundle = FretBundle::compile_single_module(source).unwrap();
+    let adapters = |value: i64| {
+        let mut adapters = VirtualAdapters::default();
+        let snapshot = VirtualAdapterSnapshot::new(
+            1,
+            1,
+            vec![(ValueKey::U64(1), value.into())],
+            0..1,
+            VirtualRowSize::Fixed(20.0),
+        )
+        .unwrap();
+        adapters.insert("rows", snapshot).unwrap();
+        adapters
+    };
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let original = adapters(10);
+    let updated = adapters(20);
+    let options = BundleMountOptions {
+        virtual_adapters: Some(&original),
+        ..Default::default()
+    };
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let list = mount.named_node("list").unwrap();
+    let row = tree.children(list)[0];
+    let occupant = tree.occupant_id(row).unwrap();
+    assert_eq!(text(&tree, row), "10");
+    mount
+        .reload(&bundle, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 0);
+    mount
+        .reload(
+            &bundle,
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                virtual_adapters: Some(&updated),
+                ..options
+            },
+        )
+        .unwrap();
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(text(&tree, row), "20");
+}
+
+#[test]
+fn a_material_source_and_its_registration_dirty_its_reader() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+export component Main() { frame &surface @material("effect") }
+"#,
+    )
+    .unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let effect = store.path("host.effect");
+    let material = BundleMaterialBinding::new("effect", effect, &[]).unwrap();
+    let layout = material.layout().clone();
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                materials: &[material],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let surface = mount.named_node("surface").unwrap();
+    let id = MaterialId(7);
+    let generation = store.material_registry_mut().register(id, layout).unwrap();
+    assert!(
+        store
+            .set_registered_material(effect, id, generation)
+            .unwrap()
+    );
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(surface), Some(&NodeKind::custom(id)));
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert!(store.material_registry_mut().retire(id, generation));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(surface), Some(&NodeKind::Box));
+    assert_eq!(mount.last_flush_node_count(), 1);
+}
+
+#[test]
+fn rejected_token_schema_keeps_the_current_projection_and_subscriptions() {
+    let source = r##"@fret(1)
+extern readonly level: Number = "level"
+tokens Palette { ink: Color = #123456 }
+theme night for Palette { ink = #ffffff }
+export component Main() { frame &sample(bg: $Palette.ink, opacity: level) @theme(apply: night) }
+"##;
+    let mut bytes = compile_bytes(source);
+    let profile = MountProfile::default();
+    let good = FretBundle::from_fretb(&bytes, &profile).unwrap();
+    let tokens = good.section_entry(SectionKind::RawTokenTables).unwrap();
+    // The first base slot follows the 16-byte table and 8-byte schema headers.
+    bytes[tokens.byte_offset as usize + 16 + 8 + 2] = 3;
+    seal_content(&mut bytes);
+    let bad = FretBundle::from_fretb(&bytes, &profile).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let level = store.path("level");
+    assert!(store.set(level, 0.5.into()));
+    let options = BundleMountOptions {
+        extern_paths: &[level],
+        ..Default::default()
+    };
+    let mut mount = good.mount("Main", &mut tree, &mut store, options).unwrap();
+    let sample = mount.named_node("sample").unwrap();
+    let occupant = tree.occupant_id(sample).unwrap();
+    let style = tree.style(sample).unwrap();
+    let watermark = mount.pool_watermark();
+    mount.take_delta();
+    tree.clear_dirty();
+    let error = mount
+        .reload(&bad, "Main", &mut tree, &mut store, options)
+        .unwrap_err();
+    assert_eq!(error.diagnostic_code(), "E612");
+    assert!(occupant.is_live_in(&tree));
+    assert_eq!(tree.style(sample).unwrap(), style);
+    assert_eq!(mount.pool_watermark(), watermark);
+    assert!(tree.dirty_nodes().is_empty());
+    assert_eq!(mount.take_delta(), Default::default());
+    assert!(store.set(level, 0.7.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(sample).unwrap().opacity, 0.7);
+}
+
+#[test]
+fn malformed_headers_and_hashes_allocate_nothing() {
+    let source = "@fret(1)\nexport component Main() { frame(bg: #123456) }";
+    let bytes = compile_bytes(source);
+    let profile = MountProfile::default();
+    let good = FretBundle::from_fretb(&bytes, &profile).unwrap();
+    for offset in [0, 6, 48, 16] {
+        let mut malformed = bytes.clone();
+        malformed[offset] ^= 1;
+        let expected = if offset == 16 {
+            seal_content(&mut malformed);
+            LoadError::BindingOrVersionMismatch
+        } else {
+            LoadError::InvalidHeaderOrDigest
+        };
+        let start = Instant::now();
+        let info = measure(|| {
+            assert!(
+                matches!(FretBundle::from_fretb(&malformed, &profile), Err(BundleError::Load(error)) if error == expected)
+            );
+        });
+        println!(
+            "rejected header byte {offset}, {:?}, {} B",
+            start.elapsed(),
+            info.bytes_total
+        );
+        assert_eq!(info.bytes_total, 0);
+    }
+    let start = Instant::now();
+    let info = measure(|| {
+        assert!(matches!(
+            FretBundle::from_fretb_with_binding_hash(&bytes, &profile, [0; 16]),
+            Err(BundleError::Load(LoadError::BindingOrVersionMismatch))
+        ));
+    });
+    println!(
+        "rejected pinned binding hash, {:?}, {} B",
+        start.elapsed(),
+        info.bytes_total
+    );
+    assert_eq!(info.bytes_total, 0);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = good
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let before = tree.len();
+    let start = Instant::now();
+    let info = measure(|| {
+        assert!(matches!(
+            mount.reload(
+                &good,
+                "Main",
+                &mut tree,
+                &mut store,
+                BundleMountOptions {
+                    host_schema_hash: Some([0; 16]),
+                    ..Default::default()
+                }
+            ),
+            Err(BundleError::Load(LoadError::BindingOrVersionMismatch))
+        ));
+    });
+    println!(
+        "rejected reload binding hash, {:?}, {} B",
+        start.elapsed(),
+        info.bytes_total
+    );
+    assert_eq!(info.bytes_total, 0);
+    assert_eq!(tree.len(), before);
+}
+
+#[test]
+fn mod_overlay_tracks_the_app_and_its_pseudo_state() {
+    let source = r##"@fret(1)
+extern readonly alpha: Number = "alpha"
+export component Main() {
+    row &card(opacity: alpha) as export part card: Skin<Paint>
+}
+"##;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fret.toml", "[workspace]\nmembers = ['host', 'patch']\n");
+    fs.insert_text("host/fret.toml", "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[exports]\n'.' = 'src/main.fret'\n");
+    fs.insert_text("host/src/main.fret", source);
+    fs.insert_text("patch/fret.toml", "[package]\nname = 'patch'\nversion = '1.0.0'\nrole = 'mod'\nentry = 'src/main.fret'\n[mod]\ntarget = 'app'\ntarget_version = '>=1.0, <2.0'\n");
+    fs.insert_text(
+        "patch/src/main.fret",
+        "@fret(1)\n@mod override Main { part card { when .hover { opacity: 0.5 } } }",
+    );
+    let output = compile_package(
+        &fs,
+        "patch",
+        None,
+        &CompileOptions {
+            pack_mod: true,
+            ..Default::default()
+        },
+    );
+    let archive = ModArchive::from_fretpak(
+        &output
+            .fretpak
+            .unwrap_or_else(|| panic!("{:?}", output.diagnostics)),
+        &MountProfile::default(),
+    )
+    .unwrap();
+    let app = FretBundle::compile_package(&fs, "host", None, &CompileOptions::default()).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let alpha = store.path("alpha");
+    assert!(store.set(alpha, 0.8.into()));
+    let mut mount = app
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                package: Some("app"),
+                extern_paths: &[alpha],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let card = mount.named_node("card").unwrap();
+    let layer = mount
+        .mount_mod(&archive, &mut tree, &mut store)
+        .unwrap()
+        .id
+        .unwrap();
+    tree.set_pseudo_state(card, PseudoState::HOVERED, true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(card).unwrap().opacity, 0.5);
+    assert!(store.set(alpha, 0.3.into()));
+    tree.set_pseudo_state(card, PseudoState::HOVERED, false);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(card).unwrap().opacity, 0.3);
+    tree.set_pseudo_state(card, PseudoState::HOVERED, true);
+    assert!(mount.unmount_mod(layer, &mut tree).unwrap());
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(card).unwrap().opacity, 0.3);
+}
+
+#[test]
+fn presentation_reload_updates_static_gradient_stops_without_stale_paint() {
+    let before = FretBundle::compile_single_module(
+        r##"@fret(1)
+export component Main() {
+    frame &hero(w: 120px, h: 40px, bg: linear_gradient(90deg, [(#ff0000, 0%), (#0000ff, 100%)]))
+}
+"##,
+    )
+    .unwrap();
+    let after = FretBundle::compile_single_module(
+        r##"@fret(1)
+export component Main() {
+    frame &hero(w: 120px, h: 40px, bg: linear_gradient(90deg, [(#00ff00, 0%), (#0000ff, 100%)]))
+}
+"##,
+    )
+    .unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = before
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let hero = mount.named_node("hero").unwrap();
+    let initial = tree
+        .style(hero)
+        .unwrap()
+        .decoration
+        .and_then(|d| d.gradient);
+    assert!(initial.is_some());
+
+    mount
+        .reload(
+            &after,
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions::default(),
+        )
+        .unwrap();
+    let updated = tree
+        .style(hero)
+        .unwrap()
+        .decoration
+        .and_then(|d| d.gradient);
+    assert!(updated.is_some());
+    assert_ne!(
+        initial, updated,
+        "editing a static gradient stop color must never leave stale gradient paint"
+    );
+}
+
+#[test]
+fn package_blueprint_snapshots_retain_source_uris() {
+    let blueprint = fret_data::UiBlueprint::from_package_files(
+        "",
+        [
+            (
+                "fret.toml".to_owned(),
+                b"[package]\nname = 'uri_app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n"
+                    .to_vec(),
+            ),
+            (
+                "src/main.fret".to_owned(),
+                b"@fret(1)\nimport { Badge } from \"./badge.fret\"\nexport component Main() { Badge() }\n"
+                    .to_vec(),
+            ),
+            (
+                "src/badge.fret".to_owned(),
+                b"@fret(1)\nexport component Badge() { text(\"ok\") }\n".to_vec(),
+            ),
+        ],
+    )
+    .unwrap();
+    let uris: Vec<_> = (0..4)
+        .filter_map(|id| blueprint.source_snapshot(id))
+        .filter_map(|snapshot| snapshot.uri().map(|uri| uri.as_str().to_owned()))
+        .collect();
+    assert!(
+        uris.iter().any(|uri| uri.ends_with("src/main.fret"))
+            && uris.iter().any(|uri| uri.ends_with("src/badge.fret")),
+        "expected package snapshots to retain URIs, got {uris:?}"
+    );
+}
+
+#[test]
+fn deep_component_mount_fits_within_half_mib_debug_stack() {
+    // 10 nested component wrappers with slots + a keyed loop + primitive containers produce
+    // >80 `Build::walk` steps (just under MAX_EXPANSION_DEPTH = 96) and must mount cleanly on a
+    // 512 KiB debug thread stack with O(1) Rust call stack depth.
+    let mut source = String::from("@fret(1)\n");
+    for level in 0..9 {
+        let next = level + 1;
+        source.push_str(&format!(
+            "component Layer{level}(label: String) {{\n    col(pad: 1px) {{\n        Layer{next}(label: label) {{\n            slot\n        }}\n    }}\n}}\n"
+        ));
+    }
+    source.push_str(
+        "component Layer9(label: String) {\n\
+             row(gap: 2px) {\n\
+                 text(label, key: \"leaf\")\n\
+                 slot\n\
+             }\n\
+         }\n\
+         export component Main() {\n\
+             let items: List<String> = [\"deep-ok\"]\n\
+             col &root {\n\
+                 for item in items key item {\n\
+                     Layer0(label: item) {\n\
+                         frame(key: \"tail\", w: 4px, h: 4px)\n\
+                     }\n\
+                 }\n\
+             }\n\
+         }\n",
+    );
+    let bundle = FretBundle::compile_single_module(&source).unwrap();
+    let handle = std::thread::Builder::new()
+        .name("deep-mount-512kib".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+            let mut mount = bundle
+                .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+                .unwrap();
+            mount.flush(&mut tree, &mut store).unwrap();
+            let leaf = tree.find_by_key(mount.root(), "leaf").unwrap();
+            assert_eq!(text(&tree, leaf), "deep-ok");
+            assert!(tree.find_by_key(mount.root(), "tail").is_some());
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

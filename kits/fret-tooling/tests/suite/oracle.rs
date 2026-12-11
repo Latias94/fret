@@ -215,6 +215,71 @@ fn sized(width: f32, height: f32) -> NodeStyle {
 }
 
 #[test]
+fn layout_oracle_checks_resolved_theme_typography() {
+    let blueprint = fret_data::parse_blueprint(
+        r#"@fret(1)
+tokens Metrics {
+    body: TextStyle = { font_size: 0.5rem, line_height: 1.0x }
+}
+
+theme large for Metrics {
+    body = { font_size: 1rem, line_height: 1.4x }
+}
+
+component Caption() {
+    col(text_style: $Metrics.body) {
+        text("16 ms", w: 30dp, h: 12dp, selectable: false)
+    }
+}
+
+export component Normal() { Caption() }
+export component Large() { frame @theme(apply: large) { Caption() } }
+"#,
+    )
+    .unwrap();
+    let compiled = blueprint.compile(&[]).unwrap();
+    let viewport = ViewportMetrics::new([100.0, 60.0]);
+    for (entry, truncated) in [("Normal", false), ("Large", true)] {
+        let mut tree = UiTree::new();
+        let mut store = fret_data::DataStore::new();
+        let mount = compiled
+            .mount(&mut tree, &mut store, entry, Default::default())
+            .unwrap();
+        let root = mount.root();
+        let mut text = TextLayoutCache::new();
+        assert!(
+            text.register_font_bytes(include_bytes!(
+                "../../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+            )) > 0
+        );
+        tree.layout(
+            LayoutPass::new(viewport)
+                .for_root(root, RootSizing::Surface)
+                .with_text(&mut text, 1.0),
+        );
+        let inspection = inspect_layout(LayoutInput {
+            tree: &tree,
+            root,
+            source: None,
+            text: &mut text,
+            root_font_size: viewport.root_font_size,
+            scale_factor: 1.0,
+            text_scale: 1.0,
+            policy: LayoutPolicy::Preview,
+        });
+        assert_eq!(
+            inspection.issues.iter().any(|issue| {
+                matches!(issue.kind, LayoutIssueKind::TextTruncation)
+                    && issue.finding.verdict == OracleVerdict::Fail
+            }),
+            truncated,
+            "{entry}: {:?}",
+            inspection.issues,
+        );
+    }
+}
+
+#[test]
 fn persistent_motion_and_layout_feedback_block_idle_without_explicit_requests() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, sized(100.0, 100.0));

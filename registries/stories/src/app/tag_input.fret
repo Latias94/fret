@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.tag-input", "title": "Project tags", "symbols": ["TagInput"], "viewport": [560, 420]}
+// fret-story {"schema": 1, "title": "Project tags", "symbols": ["TagInput"], "viewport": [560, 420]}
 @fret(1)
 @story("app.tag-input")
 

@@ -10,6 +10,11 @@ use tempfile::{Builder, NamedTempFile, PersistError};
 use crate::{CliResult, files::PinnedDirectory};
 
 const BACKUP_PREFIX: &str = ".fret-rollback-backup-";
+const STAGE_PREFIX: &str = ".fret-stage-";
+const JOURNAL_FILE: &str = ".fret-transaction.json";
+const LOCK_FILE: &str = ".fret-transaction.lock";
+
+mod journal;
 
 pub(super) struct Write {
     pub path: PathBuf,
@@ -82,6 +87,56 @@ pub(super) fn publish(root: &Path, writes: Vec<Write>) -> CliResult<()> {
     publish_checked(&PinnedDirectory::new(root)?, writes, || Ok(()), || Ok(()))
 }
 
+pub(super) fn recover(root: &PinnedDirectory) -> CliResult<()> {
+    root.verify()?;
+    if metadata(&root.path().join(JOURNAL_FILE))?.is_some() {
+        let _lock = WorkspaceLock::new(root)?;
+    }
+    Ok(())
+}
+
+pub(super) fn replace(path: &Path, after: Vec<u8>) -> CliResult<()> {
+    let path = std::path::absolute(path)?;
+    let parent = path
+        .parent()
+        .ok_or("expected an output file")?
+        .canonicalize()?;
+    let path = parent.join(path.file_name().ok_or("expected an output file")?);
+    let root = output_root(&parent)?;
+    recover(&root)?;
+    let before = match crate::files::read_source(&parent, &path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if before.as_deref() == Some(&after) {
+        return Ok(());
+    }
+    publish_checked(
+        &root,
+        vec![Write {
+            path,
+            before,
+            after,
+        }],
+        || Ok(()),
+        || Ok(()),
+    )
+}
+
+pub(super) fn output_root(parent: &Path) -> CliResult<PinnedDirectory> {
+    let root = parent
+        .ancestors()
+        .find(|dir| {
+            dir.join("fret.toml").is_file()
+                || dir
+                    .join(fret_tooling::registry_lock::FRET_LOCK_FILE)
+                    .is_file()
+        })
+        .unwrap_or(parent);
+    PinnedDirectory::new(root)
+}
+
 /// Stages new files and rollback bytes on the destination filesystems before publishing.
 pub(super) fn publish_checked(
     root: &PinnedDirectory,
@@ -94,6 +149,10 @@ pub(super) fn publish_checked(
     let mut paths = BTreeSet::new();
     for write in &writes {
         verify_target(root, &write.path)?;
+        if write.path == root.path().join(JOURNAL_FILE) || write.path == root.path().join(LOCK_FILE)
+        {
+            return Err("reserved transaction path".into());
+        }
         if !paths.insert(&write.path) {
             return Err(format!("duplicate output path {}", write.path.display()).into());
         }
@@ -110,46 +169,45 @@ pub(super) fn publish_checked(
     result
 }
 
-struct WorkspaceLock {
+pub(super) struct WorkspaceLock {
     _file: File,
-    #[cfg(not(unix))]
-    root: PinnedDirectory,
 }
 
 impl WorkspaceLock {
-    fn new(root: &PinnedDirectory) -> CliResult<Self> {
+    pub(super) fn new(root: &PinnedDirectory) -> CliResult<Self> {
         root.verify()?;
         #[cfg(unix)]
-        {
+        let file = {
             let file = File::open(root.path())?;
             if !root.matches(&file.metadata()?) {
                 return Err("workspace root changed while opening the lock".into());
             }
-            file.lock()?;
-            root.verify()?;
-            Ok(Self { _file: file })
-        }
+            file
+        };
         #[cfg(not(unix))]
-        {
-            let path = root.path().join(".fret-transaction.lock");
-            let file = File::options().write(true).create_new(true).open(&path)?;
-            let lock = Self {
-                _file: file,
-                root: root.clone(),
-            };
-            root.verify()?;
-            Ok(lock)
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for WorkspaceLock {
-    fn drop(&mut self) {
-        // The default Windows share mode allows removing the file while the handle is open.
-        if self.root.verify().is_ok() {
-            let _ = fs::remove_file(self.root.path().join(".fret-transaction.lock"));
-        }
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = root.path().join(LOCK_FILE);
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0x1 | 0x2)
+                .custom_flags(0x0020_0000)
+                .open(&path)?;
+            let metadata = path.symlink_metadata()?;
+            if is_path_alias(&metadata)
+                || !crate::files::same_file_version(&metadata, &file.metadata()?)
+            {
+                return Err("workspace lock path changed".into());
+            }
+            file
+        };
+        file.lock()?;
+        root.verify()?;
+        journal::recover(root)?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -158,6 +216,7 @@ struct Staged {
     parent: PinnedDirectory,
     replacement: NamedTempFile,
     original: Option<NamedTempFile>,
+    version: Option<fs::Metadata>,
 }
 
 fn publish_staged(
@@ -171,13 +230,13 @@ fn publish_staged(
     for write in writes {
         let path = &write.path;
         verify_target(root, path)?;
-        verify_baseline(root.path(), path, write.before.as_deref())?;
+        let version = verify_baseline(root.path(), path, write.before.as_deref())?;
         let parent = path.parent().ok_or("expected a file path")?;
         create_dirs(root, parent, dirs)?;
         let directory = pin_parent(root, parent)?;
-        let permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+        let permissions = version.as_ref().map(fs::Metadata::permissions);
         verify_parent(root, &directory)?;
-        let replacement = stage(parent, ".fret-stage-", &write.after, permissions.clone())?;
+        let replacement = stage(parent, STAGE_PREFIX, &write.after, permissions.clone())?;
         let original = write
             .before
             .as_deref()
@@ -191,27 +250,45 @@ fn publish_staged(
             parent: directory,
             replacement,
             original,
+            version,
         });
     }
     root.verify()?;
     before_publish()?;
+    for item in &staged {
+        verify_write(
+            root,
+            &item.parent,
+            &item.write.path,
+            item.write.before.as_deref(),
+        )
+        .and_then(|actual| verify_version(&item.write.path, item.version.as_ref(), actual.as_ref()))
+        .map_err(|error| format!("{error}; transaction rolled back before installation"))?;
+    }
+    if staged.is_empty() {
+        return after_publish();
+    }
+    journal::prepare(root, &staged, dirs)?;
     let mut installed = Vec::new();
     for Staged {
         write,
         parent,
         replacement,
         original,
+        version,
     } in staged
     {
         let path = &write.path;
-        let result = verify_write(root, &parent, path, write.before.as_deref()).and_then(|()| {
-            if write.before.is_some() {
-                replacement.persist(path)?;
-            } else {
-                replacement.persist_noclobber(path)?;
-            }
-            Ok(())
-        });
+        let result =
+            verify_write(root, &parent, path, write.before.as_deref()).and_then(|actual| {
+                verify_version(path, version.as_ref(), actual.as_ref())?;
+                if version.is_some() {
+                    replacement.persist(path)?;
+                } else {
+                    replacement.persist_noclobber(path)?;
+                }
+                Ok(())
+            });
         if let Err(error) = result {
             return Err(publication_failed(
                 root,
@@ -220,6 +297,10 @@ fn publish_staged(
             ));
         }
         installed.push((write, parent, original));
+        let (_, parent, _) = installed.last().expect("just installed a file");
+        if let Err(error) = sync_dir(parent.path()) {
+            return Err(publication_failed(root, installed, &error.to_string()));
+        }
     }
     if let Err(error) = root
         .verify()
@@ -228,6 +309,16 @@ fn publish_staged(
         .and_then(|()| root.verify().map_err(Into::into))
     {
         return Err(publication_failed(root, installed, &error.to_string()));
+    }
+    if let Err(error) = journal::clear(root) {
+        // If unlink reached disk but its directory sync failed, recovery can
+        // still see the journal after a restart. Retain its rollback files.
+        for (_, _, backup) in &mut installed {
+            if let Some(backup) = backup {
+                backup.disable_cleanup(true);
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -240,6 +331,7 @@ fn publication_failed(
     error: &str,
 ) -> Box<dyn std::error::Error> {
     rollback(root, installed)
+        .and_then(|()| journal::clear(root))
         .map_or_else(
             |rollback| format!("{error}; rollback failed: {rollback}"),
             |()| format!("{error}; transaction rolled back"),
@@ -255,16 +347,18 @@ fn rollback(root: &PinnedDirectory, installed: Vec<Installed>) -> CliResult<()> 
         let preserve =
             |error: &str, original| recover_backup(root, &parent, &write, error, original);
         let result = match (verified, backup) {
-            (Ok(()), Some(original)) => original
+            (Ok(_), Some(original)) => original
                 .persist(path)
                 .map(|_| ())
                 .map_err(|error| preserve(&error.error.to_string(), error.file)),
-            (Ok(()), None) => fs::remove_file(path).map_err(|error| error.to_string()),
+            (Ok(_), None) => fs::remove_file(path).map_err(|error| error.to_string()),
             (Err(error), Some(original)) => Err(preserve(&error.to_string(), original)),
             (Err(error), None) => Err(error.to_string()),
         };
         if let Err(error) = result {
             errors.push(format!("{}: {error}", path.display()));
+        } else if let Err(error) = sync_dir(parent.path()) {
+            errors.push(format!("{}: {error}", parent.path().display()));
         }
     }
     if errors.is_empty() {
@@ -323,12 +417,14 @@ fn verify_write(
     parent: &PinnedDirectory,
     path: &Path,
     before: Option<&[u8]>,
-) -> CliResult<()> {
+) -> CliResult<Option<fs::Metadata>> {
     verify_target(root, path)?;
-    verify_baseline(root.path(), path, before)?;
+    let version = verify_baseline(root.path(), path, before)?;
     // The baseline read can span several syscalls. Recheck immediately before the write.
     verify_target(root, path)?;
-    verify_parent(root, parent)
+    verify_parent(root, parent)?;
+    verify_version(path, version.as_ref(), metadata(path)?.as_ref())?;
+    Ok(version)
 }
 
 fn verify_target(root: &PinnedDirectory, path: &Path) -> CliResult<()> {
@@ -358,7 +454,44 @@ fn verify_parent(root: &PinnedDirectory, parent: &PinnedDirectory) -> CliResult<
     Ok(())
 }
 
-fn verify_baseline(root: &Path, path: &Path, bytes: Option<&[u8]>) -> CliResult<()> {
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && !is_path_alias(&metadata) => Ok(Some(metadata)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_version(
+    path: &Path,
+    expected: Option<&fs::Metadata>,
+    actual: Option<&fs::Metadata>,
+) -> CliResult<()> {
+    if match (expected, actual) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => crate::files::same_file_version(expected, actual),
+        _ => false,
+    } {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: file metadata changed before publication",
+            path.display()
+        )
+        .into())
+    }
+}
+
+fn verify_baseline(
+    root: &Path,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> CliResult<Option<fs::Metadata>> {
+    let version = metadata(path)?;
     let current = match crate::files::read_source(root, path) {
         Ok(current) => Some(current),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -367,6 +500,15 @@ fn verify_baseline(root: &Path, path: &Path, bytes: Option<&[u8]>) -> CliResult<
     if current.as_deref() != bytes {
         return Err(format!("{}: file changed before publication", path.display()).into());
     }
+    verify_version(path, version.as_ref(), metadata(path)?.as_ref())?;
+    Ok(version)
+}
+
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -387,6 +529,7 @@ fn create_dirs(
         create_dirs(root, ancestor, created)?;
         pin_parent(root, ancestor)?;
         fs::create_dir(parent)?;
+        sync_dir(ancestor)?;
         created.push(pin_parent(root, parent)?);
     }
     Ok(())
@@ -470,6 +613,41 @@ mod tests {
             assert!(workspace_path(&root, Path::new(name)).is_err(), "{name:?}");
         }
         assert!(workspace_path(&root, &root.with_extension("other").join("entry.fret")).is_err());
+    }
+
+    #[test]
+    fn precommit_detects_a_same_bytes_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PinnedDirectory::new(temp.path()).unwrap();
+        let target = root.path().join("target");
+        let original = root.path().join("original");
+        fs::write(&target, b"baseline").unwrap();
+        let error = publish_checked(
+            &root,
+            vec![Write {
+                path: target.clone(),
+                before: Some(b"baseline".to_vec()),
+                after: b"candidate".to_vec(),
+            }],
+            || {
+                fs::rename(&target, &original)?;
+                fs::write(&target, b"baseline")?;
+                // Use a distinct inode and modification time across filesystems.
+                File::options()
+                    .write(true)
+                    .open(&target)?
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+                Ok(())
+            },
+            || panic!("a stale precondition must block publication"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("file metadata changed"),
+            "{error}"
+        );
+        assert_eq!(fs::read(target).unwrap(), b"baseline");
+        assert_eq!(fs::read(original).unwrap(), b"baseline");
     }
 
     #[cfg(unix)]

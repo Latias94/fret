@@ -22,7 +22,7 @@ use crate::{
 };
 
 pub(super) const USAGE: &str = "Usage: fret icons import <svg-dir> --select <names...> [-o <out>]
-Select lowercase SVG file names (optional .svg suffix). Writes @tokens to stdout by default.
+Select lowercase SVG file names (optional .svg suffix). Writes a typed Icons schema to stdout by default.
 Uses the 0 0 24 24 grid and the centerlines of path, line, circle, rect, polyline, and polygon.
 Stroke style and color come from the consuming icon. SVG transforms and stylesheets are unsupported.
 Each icon must contain a visible centerline on the grid.";
@@ -105,7 +105,7 @@ fn icon_name(arg: &str) -> CliResult<&str> {
 }
 
 fn import(directory: &PinnedDirectory, names: &BTreeSet<String>) -> CliResult<String> {
-    let mut module = String::from("@fret(1)\n\n@tokens {\n");
+    let mut module = String::from("@fret(1)\n\nexport tokens Icons {\n");
     for name in names {
         directory.verify()?;
         let path = directory.path().join(format!("{name}.svg"));
@@ -117,10 +117,10 @@ fn import(directory: &PinnedDirectory, names: &BTreeSet<String>) -> CliResult<St
             Ok(svg::centerline(&text)?)
         };
         let path = load().map_err(|error| format!("{}: {error}", path.display()))?;
-        if name.as_bytes()[0].is_ascii_digit() {
-            writeln!(module, "    export icon[\"{name}\"]: String = \"{path}\"")?;
+        if fret_tooling::syntax::is_value_name(name) {
+            writeln!(module, "    {name}: String = \"{path}\"")?;
         } else {
-            writeln!(module, "    export icon.{name}: String = \"{path}\"")?;
+            writeln!(module, "    \"{name}\": String = \"{path}\"")?;
         }
     }
     directory.verify()?;

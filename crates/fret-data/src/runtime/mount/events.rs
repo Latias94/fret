@@ -35,6 +35,7 @@ const MAX_OPERATIONS: usize = 1024;
 const MAX_DEPTH: usize = 96;
 
 pub(super) struct Scope {
+    has_handlers: bool,
     registration: EventRegistration,
     _lifetime: Arc<()>,
     image: Arc<Image>,
@@ -196,7 +197,7 @@ impl MountedBundle {
     #[cfg(feature = "source")]
     pub(crate) fn state_path(&self, node: Option<NodeId>, name: &str) -> Option<PathId> {
         let index = match node {
-            Some(node) => self.nodes.iter().find(|entry| entry.node == node)?.instance,
+            Some(node) => self.nodes[self.node_index(node)?].instance,
             None => 0,
         };
         let owner = self.rom.owners.get(&self.instances.get(index)?.owner)?;
@@ -229,7 +230,7 @@ impl MountedBundle {
 
     #[cfg(feature = "source")]
     pub(crate) fn public_binding_path(&self, node: NodeId, name: &str) -> Option<PathId> {
-        let retained = self.nodes.iter().find(|entry| entry.node == node)?;
+        let retained = &self.nodes[self.node_index(node)?];
         let property = crate::schema::canonical_property(&retained.tag, name);
         let declaration = retained.props.iter().rev().find(|prop| {
             self.bundle
@@ -622,6 +623,7 @@ impl MountedBundle {
             store.install_bundle_events(tree, node.node, token, &lifetime, routes);
         }
         self.event_scope = Some(Scope {
+            has_handlers,
             registration,
             _lifetime: lifetime,
             image,
@@ -754,15 +756,12 @@ impl MountedBundle {
     }
 
     pub(super) fn refresh_event_inputs(&self) {
-        if let Some(scope) = &self.event_scope {
+        if let Some(scope) = self.event_scope.as_ref().filter(|scope| scope.has_handlers) {
             let mut frames = scope
                 .image
                 .frames
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if frames.is_empty() {
-                return;
-            }
             for (frame, instance) in frames.iter_mut().zip(&self.instances) {
                 frame.refresh(instance);
             }
@@ -774,6 +773,40 @@ impl MountedBundle {
                     .unwrap_or_else(PoisonError::into_inner),
                 &self.globals,
             );
+        }
+    }
+
+    pub(super) fn refresh_event_value(&self, frame: Option<usize>, opcode: u8, slot: u16) {
+        let Some(scope) = self.event_scope.as_ref().filter(|scope| scope.has_handlers) else {
+            return;
+        };
+        if let Some(index) = frame {
+            let mut frames = scope
+                .image
+                .frames
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(frame) = frames.get_mut(index) else {
+                return;
+            };
+            let instance = &self.instances[index];
+            let (snapshot, current) = match opcode {
+                OP_LOAD_PARAM => (&mut frame.parameters, &instance.parameters),
+                OP_LOAD_CONTEXT => (&mut frame.contexts, &instance.contexts),
+                _ => (&mut frame.values, &instance.values),
+            };
+            if let Some(value) = current.get(&slot) {
+                snapshot.entry(slot).or_default().clone_from(value);
+            }
+        } else if let Some(value) = self.globals.get(&slot) {
+            scope
+                .image
+                .globals
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(slot)
+                .or_default()
+                .clone_from(value);
         }
     }
 }
@@ -1281,16 +1314,23 @@ impl<'a> Script<'a> {
             locals: &self.locals,
             cache,
         };
-        let result = vm::evaluate(&self.image.bundle, id, &input, &mut self.scratch).ok()?;
-        match projection {
-            Projection::Local => result.value().to_owned_value(&self.scratch, false).ok(),
-            Projection::Host => host_value(result.value(), &self.image.fields, &self.scratch, 0),
-            Projection::Index(register) => result
-                .register_value(register)?
-                .as_u64()
-                .map(UiValue::U64)
-                .or_else(|| result.register_value(register)?.as_i64().map(UiValue::I64)),
-        }
+        vm::evaluate_with(
+            &self.image.bundle,
+            id,
+            &input,
+            &mut self.scratch,
+            |result, scratch| match projection {
+                Projection::Local => result.value().to_owned_value(scratch, false).ok(),
+                Projection::Host => host_value(result.value(), &self.image.fields, scratch, 0),
+                Projection::Index(register) => result
+                    .register_value(register)?
+                    .as_u64()
+                    .map(UiValue::U64)
+                    .or_else(|| result.register_value(register)?.as_i64().map(UiValue::I64)),
+            },
+        )
+        .ok()
+        .flatten()
     }
 }
 
@@ -1316,7 +1356,7 @@ impl vm::VmInputs for RecordFields<'_> {
 pub(super) fn host_value(
     value: vm::ValueRef<'_>,
     fields: &BTreeMap<u16, Vec<SmolStr>>,
-    tree: &UiTree,
+    tree: &impl vm::ResolveText,
     depth: usize,
 ) -> Option<UiValue> {
     host_value_reusing(value, fields, tree, depth, None)
@@ -1325,7 +1365,7 @@ pub(super) fn host_value(
 pub(super) fn host_value_reusing(
     value: vm::ValueRef<'_>,
     fields: &BTreeMap<u16, Vec<SmolStr>>,
-    tree: &UiTree,
+    tree: &impl vm::ResolveText,
     depth: usize,
     previous: Option<&UiValue>,
 ) -> Option<UiValue> {

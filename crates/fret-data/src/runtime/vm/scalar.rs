@@ -1,9 +1,6 @@
 use core::cmp::Ordering;
 
-use fret_core::{
-    UiTree,
-    layout::{Length, ViewportMetrics},
-};
+use fret_core::layout::{Length, ViewportMetrics};
 use fret_loader::*;
 use fret_render::{Color, GradientStop, oklab_to_linear_srgb};
 
@@ -567,7 +564,10 @@ fn typed<'a>(x: Operands<'_, 'a>, ty: u16, value: Payload<'a>) -> VmResult<Paylo
     Ok(value)
 }
 
-pub(super) fn arithmetic<'a>(x: Operands<'_, 'a>, tree: &mut UiTree) -> VmResult<Payload<'a>> {
+pub(super) fn arithmetic<'a>(
+    x: Operands<'_, 'a>,
+    tree: &mut super::Scratch<'_>,
+) -> VmResult<Payload<'a>> {
     x.scalar_flow()?;
     let [_, _, mode] = x.op.operands;
     let a = x.arg(0)?;

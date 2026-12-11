@@ -15,16 +15,18 @@ use crate::{
 
 pub(super) struct ControlChanges {
     instance: InstanceId,
-    live: FxHashMap<NodeId, usize>,
+    nodes: FxHashMap<NodeId, u32>,
     spawned: BTreeSet<NodeId>,
     removed: BTreeSet<NodeId>,
 }
+
+const LIVE: u32 = 1 << 31;
 
 impl Default for ControlChanges {
     fn default() -> Self {
         Self {
             instance: InstanceId(next_id()),
-            live: FxHashMap::default(),
+            nodes: FxHashMap::default(),
             spawned: BTreeSet::new(),
             removed: BTreeSet::new(),
         }
@@ -44,33 +46,35 @@ impl MountedBundle {
 
     /// Enumerates authored nodes available for controller attachment, excluding exit snapshots.
     pub fn live_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.control_changes.live.keys().copied()
+        self.control_changes
+            .nodes
+            .iter()
+            .filter_map(|(&node, &index)| (index & LIVE != 0).then_some(node))
     }
 
     /// Reports whether the mount currently owns an authored node for interaction.
     pub fn is_live_node(&self, node: NodeId) -> bool {
-        self.control_changes.live.contains_key(&node)
+        self.live_node_index(node).is_some()
     }
 
-    #[cfg(feature = "source")]
+    pub(super) fn node_index(&self, node: NodeId) -> Option<usize> {
+        Some((*self.control_changes.nodes.get(&node)? & !LIVE) as usize)
+    }
+
     pub(super) fn live_node_index(&self, node: NodeId) -> Option<usize> {
-        self.control_changes.live.get(&node).copied()
+        let index = *self.control_changes.nodes.get(&node)?;
+        (index & LIVE != 0).then_some((index & !LIVE) as usize)
     }
 
     /// Returns the tag of a node available for controller attachment.
     pub fn live_tag(&self, node: NodeId) -> Option<&str> {
-        Some(
-            self.nodes
-                .get(*self.control_changes.live.get(&node)?)?
-                .tag
-                .as_str(),
-        )
+        Some(self.nodes.get(self.live_node_index(node)?)?.tag.as_str())
     }
 
     /// Returns the authored part name of a node available for controller attachment.
     pub fn live_part(&self, node: NodeId) -> Option<&str> {
         self.nodes
-            .get(*self.control_changes.live.get(&node)?)?
+            .get(self.live_node_index(node)?)?
             .part_name
             .as_deref()
     }
@@ -78,29 +82,47 @@ impl MountedBundle {
     /// Returns the part role a live `wraps headless::*` control root declares for itself.
     pub fn live_self_part(&self, node: NodeId) -> Option<&str> {
         self.nodes
-            .get(*self.control_changes.live.get(&node)?)?
+            .get(self.live_node_index(node)?)?
             .self_part
             .as_deref()
     }
 
     pub(super) fn record_control_node(&mut self, node: NodeId, index: usize, live: bool) {
         let changes = &mut self.control_changes;
+        let entry = index as u32 | if live { LIVE } else { 0 };
+        let was_live = changes
+            .nodes
+            .insert(node, entry)
+            .is_some_and(|old| old & LIVE != 0);
+        if live == was_live {
+            return;
+        }
         if live {
-            if let Some(existing) = changes.live.get_mut(&node) {
-                *existing = index;
-                return;
-            }
-            changes.live.insert(node, index);
             if changes.removed.remove(&node) {
                 self.changed_parts.insert(node);
                 self.reset_sessions.insert(node);
             } else {
                 changes.spawned.insert(node);
             }
-        } else if changes.live.remove(&node).is_some() {
+        } else {
             changes.spawned.remove(&node);
             changes.removed.insert(node);
         }
+    }
+
+    pub(super) fn reindex_nodes(&mut self) {
+        let nodes = &mut self.control_changes.nodes;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let entry = nodes.entry(node.node).or_default();
+            *entry = (*entry & LIVE) | index as u32;
+        }
+    }
+
+    #[cfg(feature = "source")]
+    pub(super) fn clear_control_nodes(&mut self) {
+        self.control_changes.nodes.clear();
+        self.control_changes.spawned.clear();
+        self.control_changes.removed.clear();
     }
 
     pub(super) fn inherit_control_changes(
@@ -110,14 +132,17 @@ impl MountedBundle {
     ) {
         std::mem::swap(&mut self.control_changes, &mut previous.control_changes);
         let changes = &mut self.control_changes;
-        changes.live.retain(|node, _| {
+        changes.nodes.retain(|node, index| {
             if managed.contains(node) {
                 return true;
             }
             changes.spawned.remove(node);
-            changes.removed.insert(*node);
+            if *index & LIVE != 0 {
+                changes.removed.insert(*node);
+            }
             false
         });
+        self.reindex_nodes();
         self.changed_properties
             .append(&mut previous.changed_properties);
         self.changed_parts.append(&mut previous.changed_parts);
@@ -128,7 +153,13 @@ impl MountedBundle {
     pub fn take_delta(&mut self) -> MountDelta {
         let changes = &mut self.control_changes;
         let spawned = std::mem::take(&mut changes.spawned);
-        let surviving = |node: &NodeId| changes.live.contains_key(node) && !spawned.contains(node);
+        let surviving = |node: &NodeId| {
+            changes
+                .nodes
+                .get(node)
+                .is_some_and(|index| index & LIVE != 0)
+                && !spawned.contains(node)
+        };
         let props_changed = std::mem::take(&mut self.changed_properties)
             .into_iter()
             .filter(surviving)

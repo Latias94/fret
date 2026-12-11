@@ -72,7 +72,7 @@ impl VmInputs for Inputs<'_> {
     fn localize(
         &self,
         request: LocaleRequest<'_>,
-        writer: &mut TextScratch<'_>,
+        writer: &mut TextScratch<'_, '_>,
     ) -> Option<Localized> {
         self.localization_calls
             .set(self.localization_calls.get() + 1);
@@ -300,19 +300,20 @@ fn runtime_rejects_secret_control_flow_and_a_public_format_result() {
         read,
     };
     let mut tree = UiTree::new();
+    let mut scratch = Scratch::Live(&mut tree);
     assert!(matches!(
-        format_part(operands, &mut tree),
+        format_part(operands, &mut scratch),
         Err(VmFault::Type)
     ));
     operands.out = scope.ty(dag.result_ty).expect("secret string type");
     assert!(matches!(
-        format_part(operands, &mut tree),
+        format_part(operands, &mut scratch),
         Ok(Payload::Text(_))
     ));
     for spec in [1, FMT_PRECISION_FLAG | 19, FMT_PRECISION_FLAG | 0x200] {
         operands.op.operands[2] = spec;
         assert!(matches!(
-            format_part(operands, &mut tree),
+            format_part(operands, &mut scratch),
             Err(VmFault::Type)
         ));
     }
@@ -334,7 +335,7 @@ fn runtime_rejects_secret_control_flow_and_a_public_format_result() {
         ty: TY_BOOL_ID,
     };
     assert!(matches!(
-        execute(operands, source, 0, &mut tree),
+        execute(operands, source, 0, &mut scratch),
         Err(VmFault::Type)
     ));
 
@@ -344,7 +345,7 @@ fn runtime_rejects_secret_control_flow_and_a_public_format_result() {
     source.opcode = OP_LOAD_I18N;
     source.ty = TY_STRING_ID;
     assert!(matches!(
-        localize(operands, source, &mut tree, &mut [], &mut 0),
+        localize(operands, source, &mut scratch, &mut [], &mut 0),
         Err(VmFault::Type)
     ));
     assert_eq!(inputs.localization_calls.get(), 0);
@@ -437,7 +438,8 @@ fn select_preserves_the_exact_nullable_join() {
                 Some((2, ValSlot::new(bool_ty, Payload::Bool(present)))),
             ],
         };
-        let payload = execute(operands, source, 0, &mut tree).expect("select result");
+        let payload =
+            execute(operands, source, 0, &mut Scratch::Live(&mut tree)).expect("select result");
         let value = ValueRef::new(read, ValSlot::new(out, payload));
         assert_eq!(value.ty(), out.id);
         assert_eq!(value.is_null(), Ok(!present));

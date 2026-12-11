@@ -63,13 +63,6 @@ impl DocumentIndex {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct SlotBinding {
-    pub span: ByteSpan,
-    pub owner: Option<String>,
-    pub explicit_alias: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProjectedTag<'a> {
     Descriptor(&'a TagDescriptor),
@@ -195,10 +188,10 @@ pub(crate) fn resolve_projected_tag<'a>(
         let message = match tag {
             Err(error) => error.to_string(),
             Ok(Some(tag)) => format!(
-                "template `{name}` conflicts with tag `{}::{}`",
+                "component `{name}` conflicts with tag `{}::{}`",
                 tag.package, tag.key
             ),
-            Ok(None) => format!("ambiguous template `{name}`"),
+            Ok(None) => format!("ambiguous component `{name}`"),
         };
         return Err(AmbiguousTag { message, related });
     }

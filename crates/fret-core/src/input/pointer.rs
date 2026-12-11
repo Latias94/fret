@@ -47,7 +47,7 @@ enum PointerPressKind {
 #[derive(Clone, Copy, Debug)]
 struct DismissPress {
     root: NodeId,
-    generation: u64,
+    revision: u64,
     issued: bool,
     blocked: bool,
     through: Option<(OccupantId, Press)>,
@@ -217,7 +217,7 @@ impl UiTree {
         }) {
             return false;
         }
-        self.outside_dismissal_layer(root, hit, point, true)
+        self.outside_dismissal_layer(root, hit, shield, point, true)
             .is_some()
     }
 
@@ -227,7 +227,7 @@ impl UiTree {
             let PointerPressKind::Dismiss(dismiss) = press.kind else {
                 return false;
             };
-            if self.layer_open_generation(dismiss.root) != Some(dismiss.generation) {
+            if self.layer_dismissal_revision(dismiss.root) != Some(dismiss.revision) {
                 return false;
             }
             if dismiss.root == root
@@ -315,6 +315,12 @@ impl UiTree {
             (press.surface, press.device, press.pointer, press.button)
                 != (surface, InputDeviceId::DEFAULT, pointer, button)
                 || !matches!(press.kind, PointerPressKind::Dismiss(_))
+        });
+    }
+
+    pub(crate) fn clear_layer_outside_presses(&mut self, root: NodeId) {
+        self.input.outside_presses.retain(|press| {
+            !matches!(press.kind, PointerPressKind::Dismiss(dismiss) if dismiss.root == root)
         });
     }
 
@@ -1259,6 +1265,7 @@ impl UiTree {
 
     accessors! {
         pub(crate) fn cancel_unavailable_input(&mut self) -> () = {
+            self.reconcile_unprojectable_focus();
             self.cancel_transfers_where(|tree, transfer| !tree.is_available(transfer.root)
                 || transfer.session.handoff().source.is_live_in(tree)
                     && !tree.can_interact_in(transfer.root, transfer.session.source(), Interaction::Pointer));
@@ -1285,6 +1292,7 @@ impl UiTree {
         };
     }
     pub(crate) fn cancel_target_input(&mut self, root: NodeId, subtree: bool) {
+        self.prune_retired_command_opener(root);
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
         self.clear_space_press_where(|tree, _, _, target| matches(tree, target));
         self.cancel_transfers_where(|tree, transfer| {
@@ -1787,8 +1795,9 @@ impl UiTree {
         {
             if !press.issued
                 && surface == root
-                && self.layer_open_generation(press.root) == Some(press.generation)
-                && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+                && self.layer_dismissal_revision(press.root) == Some(press.revision)
+                && let Some(layer) =
+                    self.outside_dismissal_layer(root, dismissal_hit, shield, point, false)
                 && layer.root == press.root
                 && self.dismiss_layer(
                     layer,
@@ -1812,7 +1821,8 @@ impl UiTree {
             }
         } else if let Down(button) = phase
             && capture.is_none()
-            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
+            && let Some(layer) =
+                self.outside_dismissal_layer(root, dismissal_hit, shield, point, false)
             && (button == PointerButton::Primary
                 || layer.kind != crate::behaviors::LayerKind::Modal
                     && !layer.needs_dismiss_receipt())
@@ -1828,7 +1838,7 @@ impl UiTree {
             self.break_pointer_clicks(root, device, id, Some(button));
             if intentional {
                 let blocked = Self::blocks_outside_press(root, layer, dismissal_hit, shield);
-                if let Some(generation) = self.layer_open_generation(layer.root) {
+                if let Some(revision) = self.layer_dismissal_revision(layer.root) {
                     let through = underlay
                         .filter(|_| !blocked && button == PointerButton::Primary)
                         .and_then(|target| {
@@ -1847,7 +1857,7 @@ impl UiTree {
                         surface: root,
                         kind: PointerPressKind::Dismiss(DismissPress {
                             root: layer.root,
-                            generation,
+                            revision,
                             issued: false,
                             blocked,
                             through,
@@ -1865,14 +1875,14 @@ impl UiTree {
                     return InputResponse::routed(None, true);
                 }
             } else {
-                if let Some(generation) = self.layer_open_generation(layer.root)
+                if let Some(revision) = self.layer_dismissal_revision(layer.root)
                     && self.dismiss_layer(
                         layer,
                         layer.outside_dismiss_reason(),
                         source,
                         self.event_seat(),
                     )
-                    && self.layer_open_generation(layer.root) == Some(generation)
+                    && self.layer_dismissal_revision(layer.root) == Some(revision)
                 {
                     self.input.outside_presses.push(PointerPress {
                         device,
@@ -1881,7 +1891,7 @@ impl UiTree {
                         surface: root,
                         kind: PointerPressKind::Dismiss(DismissPress {
                             root: layer.root,
-                            generation,
+                            revision,
                             issued: true,
                             blocked: false,
                             through: None,
@@ -1901,7 +1911,8 @@ impl UiTree {
             && !control_wheel(phase)
             && capture.is_none()
             && !self.wheel_hits_modal_scrim(hit, shield)
-            && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
+            && let Some(layer) =
+                self.outside_dismissal_layer(root, dismissal_hit, shield, point, true)
         {
             wheel_requested_dismissal =
                 self.dismiss_layer(layer, DismissReason::Wheel, source, self.event_seat());

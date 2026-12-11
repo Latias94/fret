@@ -1,60 +1,39 @@
 @fret(1)
 
-import "cabinet.fret" as skin
-template BandSelector {
-    consume inout! skin::cabinet_band as band
-    select &band_picker {
-        key: "band_picker"
-        value <=> band
-        width: 164px
-        flex-direction: "column"
-        box &frequency_dial @part(trigger) {
-            key: "frequency_dial"
-            height: 32px
-            aria-label: "Receiver band"
-            slot dial @key("dial-slot") {
-                text("Band")
+import { RecordCabinet, cabinet_band } from "./cabinet.fret"
+
+component BandSelector() wraps headless::Select {
+    consume inout cabinet_band as band
+    col &picker(key: "band_picker", value <=>? band, w: 164px, a11y_label: "Receiver band")
+        @portal_host(space: .local, clip: .surface, modal: .none) {
+        row &trigger(key: "frequency_dial", h: 32px, a11y_label: "Receiver band") as part trigger {
+            slot dial {
+                text("Band", selectable: false)
             }
         }
-        box &band_options @part(content) {
-            key: "band_options"
-            width: 164px
-            flex-direction: "column"
-            text &longwave @part(option) {
-                key: "longwave"
-                value: "Longwave"
-                item-key: "longwave"
-                height: 26px
-            }
-            text &shortwave @part(option) {
-                key: "shortwave"
-                value: "Shortwave"
-                item-key: "shortwave"
-                height: 26px
-            }
+        col(key: "band_options", w: 164px) as part content @portal(to: &picker)
+            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            text("Longwave", key: "longwave", item_key: "longwave", h: 26px) as part option
+            text("Shortwave", key: "shortwave", item_key: "shortwave", h: 26px) as part option
         }
     }
 }
-template Main {
-    skin::RecordCabinet(caption: "Recorded signals") {
-        slot instruments(label_ref, hint_ref) {
+
+component Ledger(...root: Props<A11y>) wraps headless::DataTable {
+    col(key: "ledger", row_height: 26px, w: 220px, h: 72px, ...root) {}
+}
+
+export component Main() {
+    RecordCabinet(caption: "Recorded signals") {
+        fill instruments(title, hint) {
+            text &ledger_title(title, key: "ledger_title", h: 24px)
+            text &ledger_hint(hint, key: "ledger_hint", h: 20px)
             BandSelector() {
-                slot dial {
-                    text &tuning_label {
-                        key: "tuning_label"
-                        value: "Tune"
-                        aria-label: "Receiver band"
-                    }
+                fill dial {
+                    text("Tune", key: "tuning_label", a11y_label: "Receiver band")
                 }
             }
-            data_table &ledger {
-                key: "ledger"
-                row-height: 26
-                width: 220px
-                height: 72px
-                labelled-by: label_ref
-                described-by: hint_ref
-            }
+            Ledger(aria_labelled_by: &ledger_title, aria_described_by: &ledger_hint)
         }
     }
 }

@@ -63,15 +63,15 @@ fn imports_only_selected_centerlines_into_a_checkable_token_module() {
     let stdout = fret(dir.path(), &args);
     assert_success(&stdout);
     let module = std::str::from_utf8(&stdout.stdout).unwrap();
-    assert!(module.starts_with("@fret(1)\n"));
+    assert!(module.starts_with("@fret(1)\n\nexport tokens Icons {\n"));
     let tokens: Vec<_> = module
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("export icon"))
+        .filter_map(|line| line.strip_prefix("    "))
         .collect();
     assert_eq!(tokens.len(), 2, "{module}");
-    assert!(tokens[0].starts_with("[\"2fa\"]: String = \""), "{module}");
+    assert!(tokens[0].starts_with("\"2fa\": String = \""), "{module}");
     assert!(
-        tokens[1].starts_with(".all-shapes: String = \""),
+        tokens[1].starts_with("\"all-shapes\": String = \""),
         "{module}"
     );
     assert!(!module.contains("M0 0h24v24H0z"));
@@ -93,30 +93,30 @@ fn imports_only_selected_centerlines_into_a_checkable_token_module() {
         );
     }
 
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("fret.toml"),
+        "[package]\nname = 'imported_icons'\nversion = '0.1.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    )
+    .unwrap();
     let mut args = args.to_vec();
-    args.extend(["-o", "icons.fret"]);
+    args.extend(["-o", "src/icons.fret"]);
     let file = fret(dir.path(), &args);
     assert_success(&file);
     assert!(file.stdout.is_empty());
     assert_eq!(
-        fs::read(dir.path().join("icons.fret")).unwrap(),
+        fs::read(dir.path().join("src/icons.fret")).unwrap(),
         stdout.stdout
     );
     fs::write(
-        dir.path().join("main.fret"),
+        dir.path().join("src/main.fret"),
         r#"@fret(1)
-import "icons.fret" as icons
+import { Icons } from "./icons.fret"
 
-export template Main {
-    row {
-        icon {
-            path: $(icons::icon.all-shapes)
-            stroke-width: 1px
-        }
-        icon {
-            path: $(icons::icon["2fa"])
-            stroke-width: 1px
-        }
+export component Main() {
+    row() {
+        icon(path: $Icons["all-shapes"], stroke_width: 1px, size: 24px, a11y: .decorative)
+        icon(path: $Icons["2fa"], stroke_width: 1px, size: 24px, a11y: .decorative)
     }
 }
 "#,
@@ -124,7 +124,7 @@ export template Main {
     .unwrap();
     assert_success(&fret(
         dir.path(),
-        &["check", "main.fret", "--deny-warnings"],
+        &["check", "src/main.fret", "--deny-warnings"],
     ));
 }
 

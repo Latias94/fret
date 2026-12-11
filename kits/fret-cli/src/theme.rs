@@ -6,27 +6,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_data::{
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-    parse_blueprint,
+use fret_data::asset::AssetUri;
+use fret_tooling::{
+    Severity,
+    catalog::ProjectCatalog,
+    format_source,
+    project::{ProjectFiles, compile_project},
 };
-use fret_tooling::standard_tags;
-use fret_ui_assets::BuiltinAssetProvider;
 use serde_json::json;
 
 use crate::{
     CliResult,
-    files::read_source,
-    next, set_once,
+    files::{Sources, builtin, read_source},
+    next, set_once, source_option,
     transaction::{Write, publish},
     utf8,
 };
 
 pub(super) const USAGE: &str = "Usage: fret theme init [--out <theme.fret>] [--name <brand>] \
-[--base app|studio] [--with-skin] [--force] [--json]";
+[--base app|studio] [--with-skin] [--catalog <path>] [--force] [--json]";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
@@ -46,6 +44,7 @@ fn init(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut with_skin = false;
     let mut force = false;
     let mut json = false;
+    let mut sources = Sources::default();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -57,6 +56,7 @@ fn init(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             }
             Some("--name") => set_once(&mut name, utf8(next(&mut args, &arg)?)?, "--name")?,
             Some("--base") => set_once(&mut base, utf8(next(&mut args, &arg)?)?, "--base")?,
+            Some("--catalog") => source_option(&mut sources, &arg, &mut args)?,
             Some("--with-skin") => with_skin = true,
             Some("--force") => force = true,
             Some("--json") => json = true,
@@ -85,7 +85,24 @@ fn init(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
         .ok_or("expected --out to end in .fret")?;
     let theme_uri = AssetUri::new(file)?;
     let skin = with_skin.then(|| out.with_file_name(format!("{stem}.skin.fret")));
-    let result = scaffold(&out, &theme_uri, skin.as_deref(), name, base, force);
+    let result = (|| {
+        let absolute = std::path::absolute(&out)?;
+        let directory = absolute
+            .ancestors()
+            .skip(1)
+            .find(|path| path.is_dir())
+            .ok_or("no existing parent directory for --out")?;
+        let (files, _) = sources.resolve(directory)?;
+        scaffold(
+            &out,
+            &theme_uri,
+            skin.as_deref(),
+            name,
+            base,
+            force,
+            files.catalog(),
+        )
+    })();
     if json {
         let report = json!({
             "status": if result.is_ok() { "passed" } else { "failed" },
@@ -111,86 +128,84 @@ fn scaffold(
     name: &str,
     base: &str,
     force: bool,
+    catalog: &ProjectCatalog,
 ) -> CliResult<()> {
-    let mut theme = format!("@fret(1)\n\n// {name:?} palette based on @fret-ui/{base}.\n");
-    let mut builtin = BuiltinAssetProvider::new();
-    for (mode, selected, colors) in PALETTES {
-        let uri = format!("@fret-ui/{base}/themes/{mode}.fret");
-        let AssetStatus::Ready { bytes, .. } = builtin.fetch(&uri) else {
-            return Err(format!("missing built-in palette {uri}").into());
-        };
-        let source = std::str::from_utf8(bytes.as_ref())?;
-        let blueprint = parse_blueprint(source)?;
-        let block = blueprint
-            .declarations("tokens")
-            .next()
-            .ok_or("expected built-in @tokens")?;
-        let indent = if let Some(header) = selected {
-            writeln!(theme, "\n{header} {{\n    @tokens {{")?;
-            "        "
+    let studio = base == "studio";
+    let schema = if studio {
+        "StudioTokens"
+    } else {
+        "BrandTokens"
+    };
+    let mut theme = format!("@fret(1)\n\n// {name:?} palette for the {base} kit.\n\n");
+    if studio {
+        theme.push_str(STUDIO_THEME_IMPORTS);
+    }
+    for (index, (mode, colors)) in PALETTES.iter().enumerate() {
+        let defines_schema = index == 0 && !studio;
+        if defines_schema {
+            writeln!(theme, "export tokens {schema} {{")?;
+        } else if studio {
+            writeln!(
+                theme,
+                "\nexport theme {mode} for {schema} extends studio_{mode} {{"
+            )?;
         } else {
-            theme.push_str("\n@tokens {\n");
-            "    "
-        };
-        for token in &block.children {
-            let span = token.span;
-            let key = token.tag.trim_start_matches('$');
-            let color = colors
-                .iter()
-                .find_map(|&(name, value)| (name == key).then_some(value));
-            let value_span = token.arg(0).ok_or("expected a built-in token value")?.span;
-            let value_text =
-                color.unwrap_or(&source[value_span.start..value_span.start + value_span.len]);
-            if selected.is_some() {
-                let prefix = source[span.start..value_span.start].trim_start();
-                let key_src = prefix
-                    .strip_prefix("export ")
-                    .unwrap_or(prefix)
-                    .split(':')
-                    .next()
-                    .unwrap_or(key)
-                    .trim();
-                writeln!(theme, "{indent}{key_src}: {value_text}")?;
-            } else {
-                writeln!(
-                    theme,
-                    "{indent}{}{value_text}",
-                    &source[span.start..value_span.start]
-                )?;
-            }
+            writeln!(theme, "\nexport theme {mode} for {schema} {{")?;
         }
-        if selected.is_some() {
+        for &(group, entries) in *colors {
+            writeln!(theme, "    {group} {{")?;
+            for &(key, value) in entries {
+                let assignment = if defines_schema { ": Color =" } else { " =" };
+                writeln!(theme, "        {key}{assignment} {value}")?;
+                if studio && group == "border" && key == "default" {
+                    writeln!(theme, "        control = {value}")?;
+                }
+            }
             theme.push_str("    }\n");
         }
         theme.push_str("}\n");
+        if defines_schema {
+            writeln!(theme, "\nexport theme {mode} for {schema} {{}}")?;
+        }
     }
-    let companion = if let Some(skin) = skin {
-        let filename = theme_uri.as_str();
+    let theme = format_source(&theme)?;
+    let (entry, companion) = if let Some(skin) = skin {
         let label = format!("{name:?}");
-        let source = format!(
-            "@fret(1)\n\nimport {filename:?}\n{STARTER_STYLES}\n{}",
-            STARTER_CONTROLS.replace("__BRAND_LABEL__", &label)
-        );
+        let reference = format!("./{theme_uri}");
+        let mut source = STARTER_SKIN.replace("__BRAND_LABEL__", &label);
+        let imports = if studio {
+            source = source
+                .replace("$BrandTokens", "$StudioTokens")
+                .replace(
+                    "$StudioTokens.surface.base) {",
+                    "$StudioTokens.surface.base) @theme(apply: light) {",
+                )
+                .replace(
+                    "col(w: .fit, value <=>? checked) {",
+                    "col(w: .fit, value <=>? checked) @theme(apply: light) {",
+                );
+            format!("{STUDIO_TOKENS}import {{ light }} from {reference:?}")
+        } else {
+            format!("import {{ BrandTokens }} from {reference:?}")
+        };
+        let source = format_source(&format!("@fret(1)\n\n{imports}\n{source}"))?;
         let skin_uri = AssetUri::new(
             skin.file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("expected a skin filename")?,
         )?;
-        let mut assets = MemoryAssetProvider::default();
-        assets.insert(filename, AssetBytes::Shared(theme.as_bytes().into()))?;
-        assets.insert(
-            skin_uri.as_str(),
-            AssetBytes::Shared(source.as_bytes().into()),
-        )?;
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &skin_uri)? else {
-            return Err("generated skin imports are not ready".into());
-        };
-        blueprint.compile(&standard_tags())?;
-        Some(source)
+        (skin_uri, Some(source))
     } else {
-        parse_blueprint(&theme)?.compile(&[])?;
-        None
+        (theme_uri.clone(), None)
     };
+    validate_scaffold(
+        &entry,
+        theme_uri,
+        &theme,
+        companion.as_deref(),
+        studio,
+        catalog,
+    )?;
 
     let out = env::current_dir()?.join(out);
     let ancestor = out
@@ -231,145 +246,198 @@ fn scaffold(
     publish(&root, writes)
 }
 
-type Palette = (
-    &'static str,
-    Option<&'static str>,
-    &'static [(&'static str, &'static str)],
-);
+fn validate_scaffold(
+    entry: &AssetUri,
+    theme_uri: &AssetUri,
+    theme: &str,
+    companion: Option<&str>,
+    studio: bool,
+    catalog: &ProjectCatalog,
+) -> CliResult<()> {
+    let parent = Path::new("registry");
+    let embedded = studio.then(|| builtin::packages(parent)).transpose()?;
+    let root = parent.join("theme-preview");
+    let manifest = root.join("fret.toml");
+    let sources = root.join("src");
+    let theme_path = sources.join(theme_uri.rel_path());
+    let entry_path = sources.join(entry.rel_path());
+    let mut manifest_source = format!(
+        "[package]\nname = 'theme-preview'\nversion = '0.0.0'\nrole = 'app'\nentry = {}\n",
+        serde_json::to_string(&format!("src/{}", entry.rel_path()))?,
+    );
+    if studio {
+        manifest_source
+            .push_str("[dependencies]\n\"@fret_ui/studio\" = { path = '../@fret_ui/studio' }\n");
+    }
+    let fs = ProjectFiles::new(
+        |path: &Path| {
+            if path == manifest {
+                Some(manifest_source.as_bytes().to_vec())
+            } else if path == theme_path {
+                Some(theme.as_bytes().to_vec())
+            } else if path == entry_path {
+                companion.map(|source| source.as_bytes().to_vec())
+            } else {
+                embedded.as_ref()?.read(path)
+            }
+        },
+        |path: &Path| Some(embedded.as_ref()?.list(path).cloned().collect()),
+        |_| false,
+    );
+    let compiled = compile_project(&fs, &root, |path| {
+        embedded
+            .as_ref()
+            .and_then(|assets| assets.uri(path))
+            .map_or_else(
+                || {
+                    path.strip_prefix(&sources)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                },
+                ToString::to_string,
+            )
+    })
+    .ok_or("could not compile the generated theme")?;
+    if let Some(error) = compiled
+        .diagnostics
+        .iter()
+        .find(|item| item.severity == Severity::Error)
+    {
+        return Err(error.to_string().into());
+    }
+    compiled
+        .blueprint()?
+        .ok_or("could not build the generated theme")?
+        .compile(catalog.tags())?;
+    Ok(())
+}
+
+type Colors = &'static [(&'static str, &'static str)];
+type Palette = (&'static str, &'static [(&'static str, Colors)]);
 
 const PALETTES: &[Palette] = &[
     (
         "light",
-        None,
         &[
-            ("text.secondary", "#3E3E55"),
-            ("text.muted", "#4A4A60"),
-            ("text.disabled", "#6B6B6B"),
-            ("accent.primary", "#3730A3"),
-            ("accent.hover", "#4338CA"),
-            ("accent.active", "#312E81"),
-            ("accent.text", "#3730A3"),
-            ("border.default", "#56557D"),
-            ("border.control", "#56557D"),
-            ("border.strong", "#56557D"),
-            ("border.focus", "#3730A3"),
+            ("surface", &[("base", "#FFFFFF"), ("raised", "#F5F5FA")]),
+            (
+                "text",
+                &[
+                    ("primary", "#12122A"),
+                    ("secondary", "#3E3E55"),
+                    ("muted", "#4A4A60"),
+                    ("disabled", "#6B6B6B"),
+                    ("on_accent", "#FFFFFF"),
+                ],
+            ),
+            (
+                "accent",
+                &[
+                    ("primary", "#3730A3"),
+                    ("hover", "#4338CA"),
+                    ("active", "#312E81"),
+                    ("text", "#3730A3"),
+                ],
+            ),
+            ("border", &[("default", "#56557D"), ("focus", "#3730A3")]),
         ],
     ),
     (
         "dark",
-        Some(r#"export theme dark @theme(palette: "dark")"#),
         &[
-            ("text.secondary", "#D2D2DF"),
-            ("text.muted", "#C4C4D7"),
-            ("text.disabled", "#9999AA"),
-            ("text.on-accent", "#12122A"),
-            ("accent.primary", "#B4BDFF"),
-            ("accent.hover", "#C6CDFF"),
-            ("accent.active", "#A7B1FD"),
-            ("accent.text", "#B4BDFF"),
-            ("border.default", "#9E9EC0"),
-            ("border.control", "#9E9EC0"),
-            ("border.strong", "#9E9EC0"),
-            ("border.focus", "#C6CDFF"),
+            ("surface", &[("base", "#12122A"), ("raised", "#21213A")]),
+            (
+                "text",
+                &[
+                    ("primary", "#F7F7FF"),
+                    ("secondary", "#D2D2DF"),
+                    ("muted", "#C4C4D7"),
+                    ("disabled", "#AFAFBE"),
+                    ("on_accent", "#12122A"),
+                ],
+            ),
+            (
+                "accent",
+                &[
+                    ("primary", "#B4BDFF"),
+                    ("hover", "#C6CDFF"),
+                    ("active", "#A7B1FD"),
+                    ("text", "#B4BDFF"),
+                ],
+            ),
+            ("border", &[("default", "#9E9EC0"), ("focus", "#C6CDFF")]),
         ],
     ),
     (
         "high_contrast",
-        Some("export theme high_contrast @theme(contrast: true)"),
         &[
-            ("text.muted", "#D4D4E8"),
-            ("accent.primary", "#DBDFFF"),
-            ("accent.hover", "#EBEDFF"),
-            ("accent.active", "#C9D0FF"),
-            ("accent.text", "#C9D0FF"),
-            ("border.default", "#B3B3C3"),
+            ("surface", &[("base", "#000000"), ("raised", "#12122A")]),
+            (
+                "text",
+                &[
+                    ("primary", "#FFFFFF"),
+                    ("secondary", "#EBEBFF"),
+                    ("muted", "#D4D4E8"),
+                    ("disabled", "#C8C8D8"),
+                    ("on_accent", "#12122A"),
+                ],
+            ),
+            (
+                "accent",
+                &[
+                    ("primary", "#DBDFFF"),
+                    ("hover", "#EBEDFF"),
+                    ("active", "#C9D0FF"),
+                    ("text", "#DBDFFF"),
+                ],
+            ),
+            ("border", &[("default", "#B3B3C3"), ("focus", "#FFFFFF")]),
         ],
     ),
 ];
 
-const STARTER_STYLES: &str = r#"
-style (.brand-surface) {
-    padding: $(space.lg)
-    gap: $(space.sm)
-    bg: $(surface.base)
-    align-items: "start"
+const STARTER_SKIN: &str = r#"
+export skin BrandControl {
+    w: clamp(96dp, .fit, .fill)
+    h: clamp(32dp, .fit, .fill)
+    pad_x: 16dp
+    radius: 6dp
+    bg: $BrandTokens.accent.primary
+    color: $BrandTokens.text.on_accent
+    when .hover && !.disabled { bg: $BrandTokens.accent.hover }
+    when (.pressed || .checked) && !.disabled { bg: $BrandTokens.accent.active }
+    when .focus_visible && !.disabled {
+        outline: { width: 2dp, offset: 2dp, color: $BrandTokens.border.focus }
+    }
+    when .disabled { bg: $BrandTokens.surface.raised; color: $BrandTokens.text.disabled }
 }
 
-style (.brand-control) {
-    min-width: 96px
-    min-height: $(control.height)
-    padding-inline: $(space.lg)
-    radius: $(radius.md)
-    bg: $(accent.primary)
-    align-items: "center"
-    justify-content: "center"
-    cursor: "pointer"
-}
-
-style (.brand-control:hover:not(:disabled)) {
-    bg: $(accent.hover)
-}
-
-style (.brand-control:active:not(:disabled)) {
-    bg: $(accent.active)
-}
-
-style (.brand-control:checked:not(:disabled)) {
-    bg: $(accent.active)
-}
-
-style (.brand-control:focus-visible:not(:disabled)) {
-    ring-width: 2px
-    ring-offset: 2px
-    ring-color: $(border.focus)
-}
-
-style (.brand-control:disabled) {
-    bg: $(surface.raised)
-    cursor: "auto"
-}
-"#;
-
-const STARTER_CONTROLS: &str = r#"export template BrandButton {
-    col {
-        class: "brand-surface"
-        base_button {
-            key: "primary"
-            class: "brand-control"
-            aria-label: __BRAND_LABEL__
-            text(__BRAND_LABEL__) {
-                color: $(text.on-accent)
-                pointer-filter: "ignore-tree"
-            }
-        }
-        base_button {
-            key: "disabled"
-            class: "brand-control"
-            aria-label: "Unavailable"
-            disabled: true
-            text("Unavailable") {
-                color: $(text.disabled)
-                pointer-filter: "ignore-tree"
-            }
-        }
+component BrandTrigger(label: String, disabled: Bool = false) wraps headless::Button {
+    row(skin: BrandControl, disabled: disabled, a11y_label: label, align_y: .center) as export part trigger: Skin<Paint, Typography> {
+        text(label, hit: .none)
     }
 }
 
-export template BrandToggle {
-    col {
-        class: "brand-surface"
-        toggle {
-            default-value: false
-            box @part(trigger) {
-                key: "toggle"
-                class: "brand-control"
-                aria-label: "Keep enabled"
-                text("Keep enabled") {
-                    color: $(text.on-accent)
-                    pointer-filter: "ignore-tree"
-                }
-            }
+export component BrandButton() {
+    col(pad: 16dp, gap: 8dp, bg: $BrandTokens.surface.base) {
+        BrandTrigger(label: __BRAND_LABEL__)
+        BrandTrigger(label: "Unavailable", disabled: true)
+    }
+}
+
+export component BrandToggle(inout checked: Bool = false) wraps headless::Toggle {
+    col(w: .fit, value <=>? checked) {
+        row(skin: BrandControl, a11y_label: "Keep enabled", align_y: .center) as export part trigger: Skin<Paint, Typography> {
+            text("Keep enabled", hit: .none)
         }
     }
 }
 "#;
+
+const STUDIO_TOKENS: &str = "import { StudioTokens } from \"@fret_ui/studio/themes/dark.fret\"\n";
+
+const STUDIO_THEME_IMPORTS: &str = "\
+import { StudioTokens, studio_dark } from \"@fret_ui/studio/themes/dark.fret\"\n\
+import { studio_light } from \"@fret_ui/studio/themes/light.fret\"\n\
+import { studio_high_contrast } from \"@fret_ui/studio/themes/high_contrast.fret\"\n";
