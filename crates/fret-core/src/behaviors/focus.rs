@@ -1509,7 +1509,7 @@ impl UiTree {
                 && self.is_available(root) && self.interaction_mount_live(id) && self.ancestors(id).all(|node| {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
                 self.eligibility(node).allows(intent)
-                    && (!self.layers.is_layer_root(node) || self.layer_presentation_is_live(node))
+                    && (!self.layers.is_layer_root(node) || self.layer_interaction_is_live(node))
             }) && reachable && scope.is_none_or(|scope| self.scope_contains(scope, id))
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
@@ -1526,6 +1526,7 @@ impl UiTree {
             let scope = self.focused().filter(|&id| {
                 (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                     && self.is_available(id) && blocking.is_none_or(|layer| self.layer_contains_hit(layer, id))
+                    && !self.layers.is_unprojectable_non_modal(self.routed_root(id))
                     && self.mount_scope(id).is_none()
                     && self.portal_modal_panel(self.routed_root(id)).is_none()
             }).and_then(|id| self.scopes(id).find(|&(scope, _)| self.scope_traps_pointer(scope)
@@ -1551,6 +1552,7 @@ impl UiTree {
             if !self.is_available(root) { return None; }
             focused.filter(|&id| self.anchor_presents_on(root, id))
                 .filter(|&id| layer.is_none_or(|scope| self.scope_contains(scope, id)))
+                .filter(|&id| !self.layers.is_unprojectable_non_modal(self.routed_root(id)))
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|&(scope, _)| self.focus_scope_policy(scope).traps_tab
                     && self.layers.layer(self.routed_root(scope)).is_none_or(|owner| {
@@ -1578,6 +1580,7 @@ impl UiTree {
 
     /// Advances one seat's sequential focus within its live tab boundary.
     pub fn tab_focus_for_seat(&mut self, root: NodeId, seat: SeatId, backwards: bool) -> bool {
+        self.reconcile_unprojectable_focus();
         let focused = self.focused_for_seat(seat);
         let step = LogicalFocusStep::Tab(if backwards {
             FocusDirection::Backward

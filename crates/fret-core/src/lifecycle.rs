@@ -238,6 +238,7 @@ impl UiTree {
         } else if retires_sessions {
             self.close_layers_in(root, None);
         }
+        let mount_changed = self.close_layers_changing_mount(root, new_parent);
         let focused: SmallVec<[_; 1]> = self
             .focused_seats()
             .filter(|&(_, id)| self.is_within(id, root))
@@ -276,6 +277,9 @@ impl UiTree {
                     self.focus_layer(surface, scope, seat, |_, _| true);
                 }
             }
+        }
+        if mount_changed {
+            self.reconcile_reparented_mount_layer_links(root);
         }
         if previous != next {
             self.retire_detached_layers(Some(root));
