@@ -1,4 +1,5 @@
 use crate::runtime::presenting_root;
+use fret_core::text::TextContent;
 
 use super::*;
 
@@ -171,19 +172,10 @@ impl BaseRuntime {
         if tree.semantic_flags(editor).contains(SemanticsFlags::SECRET) {
             return false;
         }
-        let config = tree
-            .text_edit(editor)
-            .and_then(|edit| edit.config())
-            .unwrap_or_default()
-            .with(|config| {
-                config.multiline = false;
-                config.clear_on_escape = false;
-                config.select_all_on_focus = true;
-            });
-        tree.set_text_input(editor, Some(config));
-        activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let baseline = entry.row.label.clone();
         let name_revision = entry.name_revision;
+        self.cancel_tree_rename(tree, id, false);
+        activation(tree, editor, FocusMode::All, ControlKeys::empty());
         let _ = tree
             .node_mut(editor)
             .and_then(|mut node| node.set_text(baseline.as_str()));
@@ -202,12 +194,20 @@ impl BaseRuntime {
             });
         }
         self.project(tree, id);
-        if !tree.set_focus_for_seat(surface, seat, editor) {
-            self.cancel_tree_rename(tree, id, false);
-            self.project(tree, id);
-            return false;
+        if tree.set_focus_for_seat(surface, seat, editor) {
+            // Open a draft without changing the row's authored editor contract.
+            tree.set_text_editing(editor, true);
+            if tree.is_text_editing(editor)
+                && let Some(edit) = tree.text_edit(editor)
+            {
+                let end = edit.draft().encode_utf16().count();
+                let _ = tree.set_text_selection_utf16(editor, [0, end]);
+                return true;
+            }
         }
-        true
+        self.cancel_tree_rename(tree, id, true);
+        self.project(tree, id);
+        false
     }
 
     pub(in crate::runtime) fn cancel_tree_rename(
@@ -267,14 +267,15 @@ impl BaseRuntime {
                 .model
                 .get(&rename.key)
                 .is_some_and(|entry| entry.name_revision == rename.name_revision)
-            && let Some(edit) = tree.text_edit(rename.editor)
-            && edit.draft() != rename.baseline.as_str()
+            // Core may already have settled the draft on Enter or blur.
+            && let Some(TextContent::Plain(label)) = tree.text_content(rename.editor)
+            && label != rename.baseline.as_str()
             && let Some(&route) = control.actions.get(&("rename", control.root))
         {
             let payload = UiValue::Object(Arc::new(
                 [
                     ("key".into(), rename.key.to_value()),
-                    ("label".into(), UiValue::from(edit.draft())),
+                    ("label".into(), UiValue::from(label)),
                 ]
                 .into_iter()
                 .collect(),

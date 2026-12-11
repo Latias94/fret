@@ -8,9 +8,9 @@ use fret_core::{
 use fret_data::{
     DataStore, UiValue, ValueKey, parse_blueprint,
     patch::{
-        MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
-        VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle, VirtualRevision,
-        VirtualWindowItem, VirtualWindowSnapshot,
+        MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters, VirtualAxis,
+        VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle, VirtualRevision, VirtualWindowItem,
+        VirtualWindowSnapshot,
     },
 };
 
@@ -76,7 +76,10 @@ pub(super) fn window(
 }
 
 pub(super) fn mount_virtual(source: &str) -> (BaseRuntime, UiTree, DataStore, MountedBlueprint) {
-    let program = parse_blueprint(source).unwrap().compile(CONTROL_TAGS).unwrap();
+    let program = parse_blueprint(source)
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut adapters = VirtualAdapters::default();

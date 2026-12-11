@@ -332,13 +332,7 @@ fn virtual_portal_combobox_keeps_highlight_and_commits_the_key_during_remote_sea
     let first = active(&ui.tree).unwrap();
     assert!(
         ui.base
-            .stage_collection_window(
-                &ui.tree,
-                &mut ui.mount,
-                id,
-                "rows",
-                window(2, 1..2, 0..2)
-            )
+            .stage_collection_window(&ui.tree, &mut ui.mount, id, "rows", window(2, 1..2, 0..2))
             .unwrap()
     );
     ui.base
@@ -442,13 +436,7 @@ fn virtual_combobox_blocks_enter_until_pending_reveal_mounts() {
     assert_eq!(ui.base.state(id).unwrap().accepted_value(), &UiValue::Null);
     assert!(
         ui.base
-            .stage_collection_window(
-                &ui.tree,
-                &mut ui.mount,
-                id,
-                "rows",
-                window(2, 2..3, 0..3)
-            )
+            .stage_collection_window(&ui.tree, &mut ui.mount, id, "rows", window(2, 2..3, 0..3))
             .unwrap()
     );
     ui.base

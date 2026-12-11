@@ -15,12 +15,53 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, UiValue,
+    BlueprintDraft, DataStore, MountId, SandboxPolicy, UiValue,
     frame::{AuthoredEdit, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate},
 };
 use fret_render::DrawList;
+
+fn mount_with_node_budget(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    controls: &mut BaseRuntime,
+    source: &str,
+    readable_paths: &[&str],
+    writable_paths: &[&str],
+) -> MountedBlueprint {
+    let namespace = MountId("mod.limited".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.limits.max_nodes = 8;
+    for &path in readable_paths {
+        policy.allow_read(path);
+    }
+    for &path in writable_paths {
+        policy.allow_write(path);
+    }
+    let mut mount = BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_tags(
+            tree,
+            store,
+            "Root",
+            MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+                ..Default::default()
+            },
+            &policy,
+            CONTROL_TAGS,
+        )
+        .unwrap();
+    controls.attach(tree, store, &mount).unwrap();
+    let _ = mount.take_delta(store);
+    controls.flush(tree, store, &mut mount).unwrap();
+    mount
+}
+
+fn overflowing_rows() -> UiValue {
+    UiValue::from((1..=9).map(UiValue::I64).collect::<Vec<_>>())
+}
 
 #[test]
 fn pooled_nodes_keep_keys_and_rotate_semantic_identity_on_rebind() {
@@ -280,24 +321,25 @@ export component Root() {
     let projector = fret_base::ControlProjector::new(&mut tree);
     controls.take_delta();
 
-    store.reload_mount_with(
-        &mut tree,
-        &mut parent,
-        parse_blueprint(
-            &parent_source
-                .replace(
-                    "row &wrapper(key: \"wrapper\") as export part trigger",
-                    "row &wrapper(key: \"wrapper\")",
-                )
-                .replace(
-                    "row &alternate(key: \"alternate\")",
-                    "row &alternate(key: \"alternate\") as export part trigger",
-                ),
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut parent,
+            parse_blueprint(
+                &parent_source
+                    .replace(
+                        "row &wrapper(key: \"wrapper\") as export part trigger",
+                        "row &wrapper(key: \"wrapper\")",
+                    )
+                    .replace(
+                        "row &alternate(key: \"alternate\")",
+                        "row &alternate(key: \"alternate\") as export part trigger",
+                    ),
+            )
+            .unwrap(),
+            &mut (),
         )
-        .unwrap(),
-        &mut (),
-    )
-    .unwrap();
+        .unwrap();
     let delta = parent.take_delta(&mut store);
     assert!(delta.parts_changed.contains(&wrapper));
     assert!(parts.sync(&mut tree, &parent, &delta, &projector));
@@ -347,9 +389,9 @@ fn surface_publication_rolls_back_earlier_mounts_and_releases_deltas_together() 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
-    let divisor = store.key::<i64>("divisor");
+    let rows = store.path("rows");
     let host = store.key::<i64>("host");
-    assert!(store.set_typed(divisor, 1));
+    assert!(store.set(rows, UiValue::from(vec![UiValue::I64(1)])));
     assert!(store.set_typed(host, 0));
     let mut first = controls
         .mount(
@@ -369,22 +411,18 @@ export component Root() {
             Default::default(),
         )
         .unwrap();
-    let mut second = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
-extern readonly divisor: Int
+    let mut second = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
+extern readonly rows: List<Int>
 export component Root() {
-    if 1 / divisor > 0 { text("Second", key: "second") }
+    for row in rows key row { text("Second", key: f"{row}") }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["rows"],
+        &[],
+    );
     let [a, b] = [first.root(), second.root()];
     let show = find_by_key(&tree, &store, &first, a, "show").unwrap();
     let visible = first.module_local_path(&store, show, "visible").unwrap();
@@ -393,9 +431,9 @@ export component Root() {
     let mut paint_cache = PaintCache::default();
     let mut draw_list = DrawList::default();
 
-    for value in [0, -1] {
-        assert!(store.set_typed(divisor, value));
-        if value == 0 {
+    for (rejected, next) in [(true, overflowing_rows()), (false, Vec::new().into())] {
+        assert!(store.set(rows, next));
+        if rejected {
             assert!(tree.trigger(show, &EventKind::Click, ChangeSource::Mouse));
         }
         let revision = store.value_revision();
@@ -422,12 +460,16 @@ export component Root() {
             }));
             delivered.push(mount.root());
         });
-        if value == 0 {
-            assert!(batch.unwrap_err().to_string().contains("zero"));
+        if rejected {
+            let error = batch.unwrap_err();
+            assert!(
+                error.message.contains("Nodes limit of 8 exceeded"),
+                "{error}"
+            );
             assert!(delivered.is_empty());
             assert_eq!(tree.len(), initial_nodes);
             assert!(find_by_key(&tree, &store, &first, a, "first").is_none());
-            assert!(find_by_key(&tree, &store, &second, b, "second").is_some());
+            assert!(find_by_key(&tree, &store, &second, b, "1").is_some());
             assert_eq!(store.value_revision(), revision);
             assert_eq!(
                 store.get(visible).and_then(|value| value.as_bool()),
@@ -448,29 +490,25 @@ fn local_proposals_and_open_host_edits_survive_rejected_admission() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let host = store.path("host_value");
     assert!(store.set(host, 10.0.into()));
-    let mut mount = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
+    let mut mount = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
 extern host_value: Number
-extern rows: List<Int>
+extern readonly rows: List<Int>
 state show: Bool = false
 export component Root() {
     toggle(key: "toggle", value <=> show) { row(key: "trigger") as export part trigger }
     row(key: "host")
     if show { for row in rows key row { text(f"{row}") } }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["host_value", "rows"],
+        &["host_value"],
+    );
     let surface = mount.root();
     let trigger = find_by_key(&tree, &store, &mount, surface, "trigger").unwrap();
     let toggle = find_by_key(&tree, &store, &mount, surface, "toggle").unwrap();
@@ -540,11 +578,10 @@ export component Root() {
         .unwrap();
     queue(&mut tree, EditPhase::Commit, 3.0);
     let revision = store.value_revision();
+    let error = publish(&mut tree, &mut store, &mut controls, &mut mount).unwrap_err();
     assert!(
-        publish(&mut tree, &mut store, &mut controls, &mut mount)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate row key")
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
     );
     assert_eq!(store.value_revision(), revision);
     assert_eq!(store.get(show), Some(&UiValue::Bool(false)));
@@ -574,22 +611,21 @@ fn reload_rolls_back_when_a_pending_controller_output_fails_admission() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let original = r#"@fret(1)
 extern readonly rows: List<Int>
 export component Root() {
     toggle &toggle(key: "toggle") { row(key: "trigger") as export part trigger }
-    text(f"{&toggle.value ?? false}", key: "sample")
+    text &sample(f"{&toggle.value ?? false}", key: "sample")
 }"#;
-    let mut mount = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(original).unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+    let mut mount = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        original,
+        &["rows"],
+        &[],
+    );
     let surface = mount.root();
     let toggle = find_by_key(&tree, &store, &mount, surface, "toggle").unwrap();
     let trigger = find_by_key(&tree, &store, &mount, surface, "trigger").unwrap();
@@ -620,11 +656,11 @@ export component Root() {
     );
     let revision = store.value_revision();
     let replacement = original.replacen(
-        r#"text(f"{&toggle.value ?? false}","#,
+        r#"text &sample(f"{&toggle.value ?? false}","#,
         r#"if (&toggle.value ?? false) {
         for row in rows key row { frame(key: row) }
     }
-    text(f"{&toggle.value ?? false}","#,
+    text &sample(f"{&toggle.value ?? false}","#,
         1,
     );
     let error = controls
@@ -635,7 +671,10 @@ export component Root() {
             parse_blueprint(&replacement).unwrap(),
         )
         .unwrap_err();
-    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert!(
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
+    );
     assert!(std::sync::Arc::ptr_eq(mount.module(), &old_module));
     assert_eq!(store.value_revision(), revision);
     assert_eq!(
@@ -719,7 +758,12 @@ export component Root() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let initial = store.path("initial_rows");
-    let rows = UiValue::List([UiValue::List([UiValue::U64(2), UiValue::Bool(false)].into())].into());
+    let rows = UiValue::List(
+        [UiValue::List(
+            [UiValue::U64(2), UiValue::Bool(false)].into(),
+        )]
+        .into(),
+    );
     assert!(store.set(initial, rows.clone()));
     let mut fixtures = [(); 2].map(|_| {
         let mount = controls
@@ -1032,7 +1076,7 @@ fn single_mount_reload_cannot_publish_unadmitted_peer_structure() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let first = |text| parse_blueprint(text).unwrap();
     let mut first_mount = controls
         .mount(
@@ -1043,24 +1087,20 @@ fn single_mount_reload_cannot_publish_unadmitted_peer_structure() {
             Default::default(),
         )
         .unwrap();
-    let mut peer = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
-extern rows: List<Int>
+    let mut peer = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
+extern readonly rows: List<Int>
 state show: Bool = false
 export component Root() {
     toggle(key: "toggle", value <=> show) { row(key: "change") as export part trigger }
     if show { for row in rows key row { text(f"{row}") } }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["rows"],
+        &[],
+    );
     let peer_root = peer.root();
     let change = find_by_key(&tree, &store, &peer, peer_root, "change").unwrap();
     let toggle = find_by_key(&tree, &store, &peer, peer_root, "toggle").unwrap();
@@ -1094,12 +1134,12 @@ export component Root() {
             .map(|text| text.as_str()),
         Some("original")
     );
+    let error = controls
+        .flush(&mut tree, &mut store, &mut peer)
+        .unwrap_err();
     assert!(
-        controls
-            .flush(&mut tree, &mut store, &mut peer)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate row key")
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
     );
 
     struct NoKit;

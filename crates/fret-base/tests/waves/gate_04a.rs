@@ -112,19 +112,31 @@ fn proposed() -> [UiValue; 3] {
 
 fn skin(ports: [&str; 3]) -> String {
     [
-        ("TOGGLE", "on change(value: checked) => emit choose_reed(checked ?? false)"),
-        ("TABS", "on change(key: selected) => emit choose_folio(selected)"),
-        ("NUMBER", "on change(value: reading) => emit choose_etch(reading ?? 0.0)"),
+        (
+            "TOGGLE",
+            "on change(value: checked) => emit choose_reed(checked ?? false)",
+        ),
+        (
+            "TABS",
+            "on change(key: selected) => emit choose_folio(selected)",
+        ),
+        (
+            "NUMBER",
+            "on change(value: reading) => emit choose_etch(reading ?? 0.0)",
+        ),
     ]
     .into_iter()
     .zip(ports)
     .zip(CONTROLLED)
-    .fold(SKIN.to_owned(), |source, (((name, event), port), controlled)| {
-        source.replace(&format!("@{name}@"), port).replace(
-            &format!("@{name}_EVENT@"),
-            if port == controlled { event } else { "" },
-        )
-    })
+    .fold(
+        SKIN.to_owned(),
+        |source, (((name, event), port), controlled)| {
+            source.replace(&format!("@{name}@"), port).replace(
+                &format!("@{name}_EVENT@"),
+                if port == controlled { event } else { "" },
+            )
+        },
+    )
 }
 
 struct Harness {
@@ -295,9 +307,18 @@ fn invalid_candidates_preserve_the_previous_mount_focus_and_part_index() {
     let initial = ROOTS.map(|root| ui.control(root));
     let _ = ui.runtime.take_delta();
     for (part, candidate) in [
-        ("trigger", source.replace("as export part trigger", "as export part trim")),
-        ("tab", source.replace("as export part tab {", "as export part trim {")),
-        ("input", source.replace("as export part input", "as export part trim")),
+        (
+            "trigger",
+            source.replace("as export part trigger", "as export part trim"),
+        ),
+        (
+            "tab",
+            source.replace("as export part tab {", "as export part trim {"),
+        ),
+        (
+            "input",
+            source.replace("as export part input", "as export part trim"),
+        ),
     ] {
         let error = ui
             .reload(&candidate)
@@ -1587,7 +1608,10 @@ fn part_deltas_use_the_reverse_index_and_ignore_unrelated_properties() {
             r#"a11y_label: "Relay") as export part trigger"#,
             r#"a11y_label: "Relay") as export part trim"#,
         )
-        .replace(r#"key: "cradle", h: 28px) {"#, r#"key: "cradle", h: 28px) as export part trigger {"#)
+        .replace(
+            r#"key: "cradle", h: 28px) {"#,
+            r#"key: "cradle", h: 28px) as export part trigger {"#,
+        )
         .replace(
             r#"key: "rail", w: 40px, h: 30px) as export part handle"#,
             r#"key: "rail", w: 40px, h: 30px) as export part trim"#,

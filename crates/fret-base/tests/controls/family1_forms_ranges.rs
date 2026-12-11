@@ -198,7 +198,8 @@ impl Ui {
     fn layout(&mut self) {
         for _ in 0..2 {
             self.tree.layout(
-                LayoutPass::new(ViewportMetrics::new([320.0, 260.0])).with_text(&mut self.text, 1.0),
+                LayoutPass::new(ViewportMetrics::new([320.0, 260.0]))
+                    .with_text(&mut self.text, 1.0),
             );
             self.base.sync_range_layout(&mut self.tree);
         }

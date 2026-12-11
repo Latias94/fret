@@ -450,7 +450,7 @@ export component Main() {
         col(key: "scope") {
             button(key: "anchor", h: 24px)
         }
-        base_button(key: "choice", h: 24px) {
+        base_button(key: "choice", w: 100px, h: 24px) {
             on press => emit pressed()
         }
         form {
@@ -462,8 +462,10 @@ export component Main() {
         }
         typewriter(text: "Continue") {
             on complete => emit revealed()
-            text("Continue") as export part text
-            button(key: "advance", w: 100px, h: 24px) as export part advance
+            row {
+                text("Continue", selectable: false) as export part text
+                button(key: "advance", w: 100px, h: 24px) as export part advance
+            }
         }
     }
 }

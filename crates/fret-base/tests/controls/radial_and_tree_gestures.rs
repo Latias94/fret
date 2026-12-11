@@ -28,18 +28,13 @@ export component Main() {
 
 const OUTLINE: &str = r#"
 @fret(1)
-action toggled(key: String, checked: Bool)
-component ToggleTree() wraps headless::TreeView {
-    event toggle(key: String, checked: Bool)
+action toggled()
+export component Main() {
     tree_view(key: "control", row_template: "Row", row_height: 24, row_overscan: 0, w: 200px, h: 144px) {
+        on toggle => emit toggled()
         scroll_view(w: 100%, h: 100%, axis: .y) {
             host_slot(key: "content") as export part content
         }
-    }
-}
-export component Main() {
-    ToggleTree {
-        on toggle(key: row, checked: checked) => emit toggled(key: row, checked: checked)
     }
 }
 export component Row() {
@@ -230,25 +225,35 @@ impl Ui {
     }
 
     fn toggle_intents(&mut self) -> Vec<(RowKey, bool)> {
-        self.actions()
-            .into_iter()
-            .map(|action| {
-                let UiAction::Trigger {
-                    action: name,
-                    payload: Some(UiValue::Object(request)),
-                    source_kind: ChangeSource::Mouse,
-                    ..
-                } = action
-                else {
-                    panic!("unexpected action: {action:?}");
-                };
-                assert_eq!(self.store.action_interner().resolve(name), Some("toggled"));
+        let control = self.control_node();
+        let handler = self
+            .tree
+            .authored_handler(control, &fret_core::EventKind::named("toggle"))
+            .unwrap();
+        let intents: Vec<_> = self
+            .tree
+            .queued_authored_input()
+            .0
+            .iter()
+            .map(|(_, event)| {
+                assert_eq!(event.handler, handler);
+                assert_eq!(event.source_kind, ChangeSource::Mouse);
+                let request = event.payload.as_ref().and_then(UiValue::as_object).unwrap();
                 (
                     RowKey::from_value(&request["key"]).unwrap(),
                     request["checked"].as_bool().unwrap(),
                 )
             })
-            .collect()
+            .collect();
+        let actions = self.actions();
+        assert_eq!(actions.len(), intents.len());
+        for action in actions {
+            assert!(
+                matches!(action, UiAction::Trigger { action, source_kind: ChangeSource::Mouse, .. }
+                if self.store.action_interner().resolve(action) == Some("toggled"))
+            );
+        }
+        intents
     }
 
     fn captured_by(&self, node: NodeId) {

@@ -848,10 +848,24 @@ export component Editor() {
 fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline() {
     let mut ui = Harness::with_source(&FORM.replace(FIELD_VALUE, "").replace(
         "key: \"editor\",",
-        "key: \"editor\", value: secret(\"abc\"), w: 200px,",
+        "key: \"editor\", value: secret(\"\"), w: 200px,",
     ));
-    ui.layout();
     let editor = ui.mount.named_node("editor").unwrap();
+    let secret_path = ui.store.path("secret.title");
+    assert!(ui.store.set(secret_path, "abc".into()));
+    assert!(
+        ui.store
+            .set_privacy(secret_path, fret_data::PathPrivacy::Secret)
+    );
+    assert!(
+        ui.tree
+            .semantic_flags(editor)
+            .contains(SemanticsFlags::SECRET)
+    );
+    ui.tree
+        .set_text_authoritative(editor, ui.store.get(secret_path).unwrap().as_str().unwrap())
+        .unwrap();
+    ui.layout();
     let root = ui.node("title");
     let field = ui.field();
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
@@ -859,12 +873,6 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
         .runtime
         .begin_field_validation(&mut ui.tree, field)
         .unwrap();
-    let secret_path = ui.store.path("secret.title");
-    assert!(ui.store.set(secret_path, "abc".into()));
-    assert!(
-        ui.store
-            .set_privacy(secret_path, fret_data::PathPrivacy::Secret)
-    );
     let dirty_grant = ui
         .mount
         .authorize_secret_field_attr(
@@ -878,6 +886,7 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
     for (text, dirty) in [("xyz", Some("true")), ("abc", None)] {
         assert!(ui.tree.set_text_selection_utf16(editor, [0, 3]));
         assert!(ui.dispatch(InputEvent::TextCommit(text.into())).consumed);
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), text);
         assert_eq!(ui.tree.state_attr(root, "data-dirty"), None);
         assert!(ui.runtime.publish_secret_field_attr(
             &mut ui.tree,
@@ -905,6 +914,63 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
                 .actions
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn secret_edits_revoke_prior_disclosures_even_when_status_is_unchanged() {
+    let mut ui = Harness::with_source(&FORM.replace(FIELD_VALUE, "").replace(
+        "key: \"editor\",",
+        "key: \"editor\", value: secret(\"\"), w: 200px,",
+    ));
+    ui.layout();
+    let editor = ui.node("editor");
+    let root = ui.node("title");
+    let field = ui.field();
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let secret_path = ui.store.path("secret.title");
+    assert!(ui.store.set(secret_path, "".into()));
+    assert!(
+        ui.store
+            .set_privacy(secret_path, fret_data::PathPrivacy::Secret)
+    );
+    let grants = ["data-filled", "data-dirty"].map(|attribute| {
+        let grant = ui
+            .mount
+            .authorize_secret_field_attr(
+                &ui.tree,
+                &ui.store,
+                (editor, secret_path),
+                root,
+                attribute,
+            )
+            .unwrap();
+        (attribute, grant)
+    });
+
+    for text in ["xyz", "def"] {
+        let end = ui
+            .tree
+            .text_edit(editor)
+            .unwrap()
+            .draft()
+            .encode_utf16()
+            .count();
+        assert!(ui.tree.set_text_selection_utf16(editor, [0, end]));
+        assert!(ui.dispatch(InputEvent::TextCommit(text.into())).consumed);
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), text);
+        for (attribute, grant) in &grants {
+            assert_eq!(ui.tree.state_attr(root, attribute), None);
+            assert!(ui.runtime.publish_secret_field_attr(
+                &mut ui.tree,
+                &ui.store,
+                field,
+                (editor, secret_path),
+                attribute,
+                Some(grant),
+            ));
+            assert_eq!(ui.tree.state_attr(root, attribute), Some("true"));
+        }
     }
 }
 

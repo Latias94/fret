@@ -332,8 +332,8 @@ export component Row() {
     let root = mount.root();
     let tv_node = tree.find_by_key(root, "tv").unwrap();
     let tv_id = runtime.control(tv_node).unwrap();
-    let skin = TreeViewSkin::new(mount.module().clone(), "Row", 5)
-        .with_external_drop_kind(ASSET_KIND);
+    let skin =
+        TreeViewSkin::new(mount.module().clone(), "Row", 5).with_external_drop_kind(ASSET_KIND);
     runtime
         .set_tree_view_skin(&mut tree, &mut store, &mount, tv_id, skin)
         .unwrap();

@@ -1474,6 +1474,13 @@ button &after(key: "after", value: "After", h: 24px)
         fixture.mount.root(),
         SeatId::PRIMARY,
     );
+    assert_eq!(fixture.collection().filter_query(), "Ced");
+    assert!(
+        fixture
+            .tree
+            .pseudo_state(popup)
+            .contains(PseudoState::EXITING)
+    );
     assert!(fixture.store.set(items, UiValue::List([].into())));
     fixture
         .runtime

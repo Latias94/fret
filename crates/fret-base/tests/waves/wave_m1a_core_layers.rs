@@ -297,8 +297,9 @@ fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() 
         "a11y: blocked ? .decorative : .auto",
         "disabled: blocked",
     ] {
-        let mut scene = Scene::with_externs(&format!(
-            r#"
+        let mut scene = Scene::with_externs(
+            &format!(
+                r#"
         @fret(1)
         extern shown: Bool = "shown"
         extern blocked: Bool = "blocked"
@@ -318,7 +319,9 @@ fn read_only_dialog_releases_focus_when_its_close_wrapper_becomes_unavailable() 
             }}
         }}
         "#
-        ), &["shown", "blocked"]);
+            ),
+            &["shown", "blocked"],
+        );
         let panel = scene.node("panel");
         scene.focus("background");
         scene.set("blocked", false);

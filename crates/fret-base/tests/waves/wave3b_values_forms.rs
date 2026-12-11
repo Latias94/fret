@@ -6,6 +6,7 @@ use fret_core::{
     SeatId, UiAction, UiTree, Utf16Range,
     input::{GestureSlop, PointerPhase},
     layout::{LayoutPass, ViewportMetrics},
+    semantics::SemanticsFlags,
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, PathPrivacy, UiValue, patch::MountedBlueprint};
@@ -431,11 +432,17 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     let path = store.path("host.password");
     assert!(store.set(path, "abc".into()));
     assert!(store.set_privacy(path, PathPrivacy::Secret));
-    let source = FORM
-        .replace("@fret(1)", "@fret(1)\nextern readonly password: Secret<String> = \"host.password\"")
-        .replace("value: secret(\"\")", "value: password");
-    let mut ui = Harness::new(&source, store);
+    // The host owns this path's privacy so it can revoke the grant independently of the editor.
+    let mut ui = Harness::new(FORM, store);
     let [field, editor, form] = ["field", "editor", "form"].map(|key| ui.node(key));
+    assert!(
+        ui.tree
+            .semantic_flags(editor)
+            .contains(SemanticsFlags::SECRET)
+    );
+    ui.tree
+        .set_text_authoritative(editor, ui.store.get(path).unwrap().as_str().unwrap())
+        .unwrap();
     let id = ui.base.control(field).unwrap();
     let grant = |ui: &Harness, name| {
         ui.mount
@@ -464,6 +471,7 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
         assert_eq!(ui.tree.state_attr(node, "data-validating"), None);
     }
     ui.replace_text(editor, "xyz");
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "xyz");
     assert_eq!(ui.tree.state_attr(field, "data-validating"), None);
     assert!(
         !ui.base
@@ -479,6 +487,7 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     assert_eq!(ui.tree.state_attr(field, "data-dirty"), Some("true"));
 
     ui.replace_text(editor, "abc");
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "abc");
     assert!(publish(&mut ui, "data-dirty", &dirty));
     assert_eq!(ui.tree.state_attr(field, "data-dirty"), None);
     let pending = ui.base.begin_field_validation(&mut ui.tree, id).unwrap();

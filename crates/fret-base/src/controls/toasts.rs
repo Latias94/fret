@@ -19,6 +19,7 @@ use fret_data::{
     DataStore, SandboxTags, UiValue,
     schema::{PropSpec, PropType},
 };
+use fret_render::Rect;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -259,9 +260,15 @@ struct Slot {
 struct RetainedSlot {
     owner: OccupantId,
     exiting: bool,
-    deferred_by: Option<PointerContact>,
+    deferred: Option<DeferredSlot>,
     authored_opacity: Option<f32>,
     translation: Option<MotionSampleLease>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeferredSlot {
+    contact: PointerContact,
+    exit_bounds: Option<Rect>,
 }
 
 impl RetainedSlot {
@@ -304,16 +311,16 @@ impl RetainedSlot {
     fn sync(&mut self, tree: &mut UiTree, deferred: bool) -> bool {
         let node = self.owner.node;
         if !deferred {
-            self.deferred_by = None;
+            self.deferred = None;
         }
         if self.exiting && !tree.animation_running(node) {
             tree.clear_completed_exit(node);
             self.exiting = false;
         }
-        if self.deferred_by.is_some() && !self.exiting {
+        if self.deferred.is_some() && !self.exiting {
             self.conceal(tree);
         }
-        self.exiting || self.deferred_by.is_some()
+        self.exiting || self.deferred.is_some()
     }
 }
 
@@ -480,9 +487,9 @@ impl Deck {
     fn should_pause(&self, tree: &UiTree, root: NodeId) -> bool {
         tree.pseudo_state(root).contains(P::HOVERED)
             || self.hover.iter().any(|entry| {
-                entry
-                    .live_position(tree)
-                    .is_some_and(|point| Self::hover_contains(tree, root, entry, point))
+                entry.live_position(tree).is_some_and(|point| {
+                    Self::hover_contains(tree, root, entry, point, &self.retained)
+                })
             })
             || self.swipe.is_some_and(|swipe| swipe.has_capture(tree))
             || tree
@@ -524,11 +531,20 @@ impl Deck {
         root: NodeId,
         entry: &HoverEntry<Option<OccupantId>>,
         point: [f32; 2],
+        retained: &[RetainedSlot],
     ) -> bool {
         entry
             .metadata
             .is_some_and(|owner| owner.node == root && owner.is_live_in(tree))
-            && Self::in_viewport(tree, root, entry.surface.node, entry.seat.seat, point)
+            && Self::in_viewport(
+                tree,
+                root,
+                entry.surface.node,
+                entry.seat.seat,
+                entry.contact,
+                point,
+                retained,
+            )
     }
 
     fn in_viewport(
@@ -536,18 +552,39 @@ impl Deck {
         root: NodeId,
         surface: NodeId,
         seat: SeatId,
+        contact: PointerContact,
         point: [f32; 2],
+        retained: &[RetainedSlot],
     ) -> bool {
+        let contains = |bounds: Rect| bounds.contains(point[0], point[1]);
         tree.interaction_root(root) == surface
             && tree.can_interact_for_seat(surface, seat, root, Interaction::Pointer)
-            && tree
+            && (tree
                 .overlay_anchor_bounds(surface, root)
-                .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+                .is_some_and(contains)
+                || retained.iter().any(|slot| {
+                    let Some(held) = slot.deferred.filter(|held| held.contact == contact) else {
+                        return false;
+                    };
+                    if !slot.owner.is_live_in(tree) {
+                        return false;
+                    }
+                    // Exit paint is outside layout and cannot be used as an interactive anchor.
+                    let bounds = if slot.exiting {
+                        held.exit_bounds
+                            .zip(tree.placement_viewport(surface))
+                            .and_then(|(bounds, viewport)| bounds.intersection(viewport))
+                    } else {
+                        tree.overlay_anchor_bounds(surface, slot.owner.node)
+                    };
+                    bounds.is_some_and(contains)
+                }))
     }
 
     fn retain_hover(&mut self, tree: &UiTree, root: NodeId) -> bool {
+        let retained = &self.retained;
         self.hover.retain_live(tree, |entry, point| {
-            Self::hover_contains(tree, root, entry, point)
+            Self::hover_contains(tree, root, entry, point, retained)
         })
     }
 
@@ -563,7 +600,15 @@ impl Deck {
                 if tree
                     .pointer_position_in_for_device(input.surface, contact.0, id)
                     .is_some_and(|point| {
-                        Self::in_viewport(tree, root, input.surface, input.seat, point)
+                        Self::in_viewport(
+                            tree,
+                            root,
+                            input.surface,
+                            input.seat,
+                            contact,
+                            point,
+                            &self.retained,
+                        )
                     })
                 {
                     self.hover
@@ -587,9 +632,9 @@ impl Deck {
         self.timer_projection_dirty
             || self.pause_state_changed(tree, root)
             || self.hover.iter().any(|entry| {
-                entry
-                    .live_position(tree)
-                    .is_none_or(|point| !Self::hover_contains(tree, root, entry, point))
+                entry.live_position(tree).is_none_or(|point| {
+                    !Self::hover_contains(tree, root, entry, point, &self.retained)
+                })
             })
             || self.swipe.is_some_and(|swipe| !swipe.has_capture(tree))
             || self.retained.iter().any(|slot| {
@@ -643,7 +688,7 @@ impl Deck {
                 return false;
             }
             let node = slot.owner.node;
-            let deferred = slot.deferred_by.is_some_and(holds_slot);
+            let deferred = slot.deferred.is_some_and(|held| holds_slot(held.contact));
             if nodes.contains(&node) && slot.sync(tree, deferred) {
                 return true;
             }
@@ -661,13 +706,16 @@ impl Deck {
                 && let Some(owner) = tree.occupant_id(node)
             {
                 tree.set_pseudo_state(node, P::ACTIVE, false);
-                let exiting = tree.start_exit(node);
-                let deferred_by = pointer_dismissed
+                let deferred = pointer_dismissed
                     .filter(|&(dismissed, contact)| {
                         dismissed == toast && self.expanded && holds_slot(contact)
                     })
-                    .map(|(_, contact)| contact);
-                if exiting || deferred_by.is_some() {
+                    .map(|(_, contact)| DeferredSlot {
+                        contact,
+                        exit_bounds: tree.overlay_anchor_bounds(tree.interaction_root(root), node),
+                    });
+                let exiting = tree.start_exit(node);
+                if exiting || deferred.is_some() {
                     let translation = self
                         .swipe_translation
                         .take_if(|translation| {
@@ -677,11 +725,11 @@ impl Deck {
                     let mut slot = RetainedSlot {
                         owner,
                         exiting,
-                        deferred_by,
+                        deferred,
                         authored_opacity: None,
                         translation,
                     };
-                    if deferred_by.is_some() {
+                    if deferred.is_some() {
                         // Inert slots retain layout while ending paint and interaction independently.
                         tree.set_control_semantics(
                             node,
@@ -704,7 +752,7 @@ impl Deck {
         let visible = self.visible_count.min(nodes.len()).saturating_sub(
             self.retained
                 .iter()
-                .filter(|slot| slot.deferred_by.is_some())
+                .filter(|slot| slot.deferred.is_some())
                 .count(),
         );
         let assigned = |node| {

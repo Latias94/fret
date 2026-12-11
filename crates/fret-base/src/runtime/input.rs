@@ -1863,6 +1863,11 @@ impl BaseRuntime {
                         target,
                         gesture,
                         candidate,
+                        capture_token: if touch {
+                            None
+                        } else {
+                            tree.controller_capture_token_for_device(device, pointer)
+                        },
                     }),
                 );
                 self.scrubs.insert(identity, id);
@@ -2272,7 +2277,11 @@ impl BaseRuntime {
             crossed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         }
         for (_, id, target) in crossed {
-            let member = drag_number::Pressed { target, ..press };
+            let member = drag_number::Pressed {
+                target,
+                capture_token: None,
+                ..press
+            };
             if self.start_scrub(tree, store, surface, id, member, Some((tx, leader))) {
                 self.scrub_groups
                     .get_mut(&identity)
@@ -2403,10 +2412,13 @@ impl BaseRuntime {
         } else {
             PointerLockCursor::Visible
         };
-        if join.is_none()
-            && !tree.capture_gesture_edit_pointer(press.gesture, press.candidate, *capture, cursor)
-        {
-            return false;
+        if join.is_none() {
+            if !tree.capture_gesture_edit_pointer(press.gesture, press.candidate, *capture, cursor)
+            {
+                return false;
+            }
+            scrub.press.capture_token =
+                tree.controller_capture_token_for_device(press.device, press.pointer);
         }
         if self.can_replace_rejected_draft(id, seat) {
             self.cancel_edit(tree, id, false, ChangeReason::Drag);
@@ -2427,11 +2439,7 @@ impl BaseRuntime {
             .is_none()
         {
             if join.is_none() {
-                let _ = tree.release_pointer_capture_for_device(
-                    press.device,
-                    press.pointer,
-                    press.target,
-                );
+                scrub.press.cancel(tree);
             }
             return false;
         }
@@ -2727,7 +2735,7 @@ impl BaseRuntime {
         if let Behavior::DragNumber(number) = &mut self.controls[id].behavior
             && let Some(press) = number.pressed.take()
         {
-            tree.cancel_gesture_candidate(press.gesture, press.candidate);
+            press.cancel(tree);
             if submit
                 && tree.pointer_device_seat(press.device) == SeatId::PRIMARY
                 && let Some(input) = self.controls[id].part(INPUT)
@@ -2746,7 +2754,7 @@ impl BaseRuntime {
         if let Some(draft) = self.controls[id].draft.as_mut()
             && let Some(scrub) = draft.scrub.take()
         {
-            tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
+            scrub.press.cancel(tree);
         }
         let submitted = submit && self.submit(tree, store, id).is_some();
         if !submitted {
@@ -2775,7 +2783,7 @@ impl BaseRuntime {
                 if id == group.members[0]
                     && let Some(scrub) = draft.scrub
                 {
-                    tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
+                    scrub.press.cancel(tree);
                 }
                 draft.scrub = None;
             }
@@ -2860,7 +2868,7 @@ impl BaseRuntime {
                 self.scrubs.remove(&pointer);
                 if let Some(press) = press.filter(|press| (press.device, press.pointer) == pointer)
                 {
-                    tree.cancel_gesture_candidate(press.gesture, press.candidate);
+                    press.cancel(tree);
                 }
                 if let Behavior::DragNumber(number) = &mut self.controls[id].behavior {
                     number.pressed = None;

@@ -1983,10 +1983,7 @@ fn number_wheel_focus_gate_preserves_outer_scroll_until_editor_focus() {
 #[test]
 fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
     let mut ui = Surface::new(
-        &number_source(
-            "default_value: 10",
-            "min: 1, max: 100, log_scale: true",
-        ),
+        &number_source("default_value: 10", "min: 1, max: 100, log_scale: true"),
         &[],
     );
     let start = ui.center("knurl");

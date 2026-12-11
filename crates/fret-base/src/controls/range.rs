@@ -581,7 +581,10 @@ impl<T: Copy + PartialEq> LayoutOverride<T> {
         next: T,
     ) {
         let occupant = target.and_then(|node| tree.occupant_id(node));
-        if active.as_ref().is_some_and(|old| Some(old.occupant) != occupant) {
+        if active
+            .as_ref()
+            .is_some_and(|old| Some(old.occupant) != occupant)
+        {
             Self::clear(active, tree, &field);
         }
         let Some(occupant) = occupant else {
@@ -596,11 +599,15 @@ impl<T: Copy + PartialEq> LayoutOverride<T> {
             .filter(|old| old.applied == current)
             .map_or(current, |old| old.authored);
         if current != next {
-            let _ = tree.node_mut(occupant.node).and_then(|mut node| {
-                node.edit_style(|style| *field(style) = next)
-            });
+            let _ = tree
+                .node_mut(occupant.node)
+                .and_then(|mut node| node.edit_style(|style| *field(style) = next));
         }
-        *active = (authored != next).then_some(Self { occupant, authored, applied: next });
+        *active = (authored != next).then_some(Self {
+            occupant,
+            authored,
+            applied: next,
+        });
     }
 
     fn clear(
@@ -610,11 +617,13 @@ impl<T: Copy + PartialEq> LayoutOverride<T> {
     ) {
         if let Some(old) = active.take()
             && old.occupant.is_live_in(tree)
-            && tree.style(old.occupant.node).is_some_and(|mut style| *field(&mut style) == old.applied)
+            && tree
+                .style(old.occupant.node)
+                .is_some_and(|mut style| *field(&mut style) == old.applied)
         {
-            let _ = tree.node_mut(old.occupant.node).and_then(|mut node| {
-                node.edit_style(|style| *field(style) = old.authored)
-            });
+            let _ = tree
+                .node_mut(old.occupant.node)
+                .and_then(|mut node| node.edit_style(|style| *field(style) = old.authored));
         }
     }
 }
@@ -1128,12 +1137,14 @@ impl Range {
                 let minima = split
                     .scaled_minima()
                     .map_or(split.minimum, |(_, minima)| minima);
-                let layout = split.layout.get_or_insert_with(|| Box::new(SplitLayout {
-                    axis: self.axis,
-                    topology: None,
-                    handle: None,
-                    panes: [None, None],
-                }));
+                let layout = split.layout.get_or_insert_with(|| {
+                    Box::new(SplitLayout {
+                        axis: self.axis,
+                        topology: None,
+                        handle: None,
+                        panes: [None, None],
+                    })
+                });
                 if layout.axis != self.axis {
                     layout.clear_panes(tree);
                     layout.axis = self.axis;

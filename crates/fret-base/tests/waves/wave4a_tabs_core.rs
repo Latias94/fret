@@ -111,11 +111,10 @@ const TYPED: &str = r#"
 @fret(1)
 state signed: Int = 1
 state unsigned: u64 = 1u64
-action close(RowKey) = "close"
-component MixedTabs(inout selected: RowKey?) wraps headless::Tabs {
-    event close(key: RowKey)
-    event change(key: RowKey)
-    col(key: "tabs", value <=>? selected) {
+action close(CloseKey) = "close"
+component MixedTabs() wraps headless::Tabs {
+    event close(key: CloseKey)
+    col(key: "tabs") {
         row(key: "signed", item_key: signed) as export part tab
         row(key: "unsigned", item_key: unsigned) as export part tab
         row(key: "string", item_key: "1") as export part tab
@@ -153,96 +152,105 @@ fn row_keys_keep_type_and_full_width_through_value_and_focus_addresses() {
 
 #[test]
 fn typed_tabs_keep_selection_panel_and_close_distinct() {
-    let mut ui = TestUi::new(TYPED);
-    ui.focus("signed");
-    for (header, panel, value) in [
-        ("signed", "signed-panel", UiValue::I64(1)),
-        ("unsigned", "unsigned-panel", UiValue::U64(1)),
-        ("string", "string-panel", UiValue::from("1")),
-    ] {
-        ui.assert_focus(header);
-        assert_eq!(ui.value(), &value);
-        ui.assert_selected(header, panel);
-        ui.focus(header);
-        ui.key(KeyCode::Delete, false);
-        assert!(
-            matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(payload), .. }] if payload == &value)
-        );
+    for close_type in ["Int", "u64", "String"] {
+        let mut ui = TestUi::new(&TYPED.replace("CloseKey", close_type));
+        ui.focus("signed");
+        for (header, panel, value, kind) in [
+            ("signed", "signed-panel", UiValue::I64(1), "Int"),
+            ("unsigned", "unsigned-panel", UiValue::U64(1), "u64"),
+            ("string", "string-panel", UiValue::from("1"), "String"),
+        ] {
+            ui.assert_focus(header);
+            assert_eq!(ui.value(), &value);
+            ui.assert_selected(header, panel);
+            if kind == close_type {
+                ui.key(KeyCode::Delete, false);
+                assert!(
+                    matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(payload), .. }] if payload == &value)
+                );
+            }
+            ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        }
+        assert_eq!(ui.value(), &UiValue::from("fallback"));
+        ui.set("signed", i64::MIN);
         ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        assert_eq!(ui.value(), &UiValue::I64(i64::MIN));
+        ui.assert_selected("signed", "signed-panel");
+        let target = ui.node("unsigned");
+        assert!(
+            ui.base
+                .handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.mount.root(),
+                    ControlInput {
+                        target,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                        event: ControlEvent::Activate,
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(ui.value(), &UiValue::U64(1));
     }
-    assert_eq!(ui.value(), &UiValue::from("fallback"));
-    ui.set("signed", i64::MIN);
-    ui.key(KeyCode::Arrow(NavDirection::Right), false);
-    assert_eq!(ui.value(), &UiValue::I64(i64::MIN));
-    ui.assert_selected("signed", "signed-panel");
-    let target = ui.node("unsigned");
-    assert!(
-        ui.base
-            .handle(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.mount.root(),
-                ControlInput {
-                    target,
-                    seat: SeatId::PRIMARY,
-                    source: ChangeSource::Programmatic,
-                    event: ControlEvent::Activate,
-                },
-            )
-            .is_some()
-    );
-    assert_eq!(ui.value(), &UiValue::U64(1));
 }
 
 #[test]
 fn controlled_tabs_accept_the_emitted_numeric_key_without_coercion() {
-    let source = TYPED
-        .replace(
-            "action close(RowKey)",
-            "state active: RowKey = 1\naction select(RowKey) = \"select\"\naction close(RowKey)",
-        )
-        .replace(
-            "MixedTabs {",
-            "MixedTabs(selected: active) {\n        on change(key) => emit select(key)",
-        );
-    let mut ui = TestUi::new(&source);
-    ui.focus("signed");
+    let source = r#"@fret(1)
+state active: u64 = 7u64
+action select(u64)
+export component Main() {
+    tabs(key: "tabs", value: active) {
+        on change(key) => emit select(key)
+        row(key: "first", item_key: 7u64) as part tab
+        row(key: "last", item_key: 18446744073709551615u64) as part tab
+        row(key: "first-panel", item_key: 7u64) as part panel
+        row(key: "last-panel", item_key: 18446744073709551615u64) as part panel
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    ui.assert_selected("first", "first-panel");
+    ui.focus("first");
     ui.key(KeyCode::Arrow(NavDirection::Right), false);
     let actions = ui.actions();
     assert!(matches!(
         actions.as_slice(),
         [UiAction::Trigger {
-            payload: Some(UiValue::U64(1)),
+            payload: Some(UiValue::U64(u64::MAX)),
             ..
         }]
     ));
+    assert_eq!(ui.value(), &UiValue::U64(7));
     let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
     assert!(ui.base.acknowledge_write(
         &mut ui.tree,
         &mut ui.store,
         key,
         WriteOutcome::Accepted {
-            canonical: UiValue::U64(1),
+            canonical: UiValue::U64(u64::MAX),
             revision: 10,
         }
     ));
-    assert_eq!(ui.value(), &UiValue::U64(1));
-    ui.assert_selected("unsigned", "unsigned-panel");
+    assert_eq!(ui.value(), &UiValue::U64(u64::MAX));
+    ui.assert_selected("last", "last-panel");
 }
 
 #[test]
 fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key() {
-    let source = TYPED
-        .replace("state signed: Int = 1", "state signed: Int = 7")
-        .replace("item_key: \"1\"", "item_key: \"a\"")
-        .replace(
-            "action close(RowKey)",
-            "action select(RowKey) = \"select\"\naction close(RowKey)",
-        )
-        .replace(
-            "MixedTabs {",
-            "MixedTabs(selected: \"a\") {\n        on change(key) => emit select(key)",
-        );
+    let source = r#"@fret(1)
+action select()
+export component Main() {
+    tabs(key: "tabs", value: "a") {
+        on change => emit select()
+        row(key: "signed", item_key: 7) as part tab
+        row(key: "unsigned", item_key: 1u64) as part tab
+        row(key: "string", item_key: "a") as part tab
+    }
+}
+"#;
     let handle = |ui: &mut TestUi, header, event| {
         let target = ui.node(header);
         ui.base.handle(
@@ -261,7 +269,7 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         ("string", UiValue::from("a")),
         ("unsigned", UiValue::U64(1)),
     ] {
-        let mut ui = TestUi::new(&source);
+        let mut ui = TestUi::new(source);
         let key = handle(&mut ui, header, ControlEvent::Preview(preview.clone())).unwrap();
         assert_eq!(
             ui.base.state(key.control).unwrap().draft_value(),
@@ -280,6 +288,11 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         assert_eq!(begin.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(live.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
+        let (queued, _) = ui.tree.queued_authored_input();
+        let [(_, event)] = queued else {
+            panic!("expected one queued tab activation, got {queued:?}");
+        };
+        assert_eq!(event.payload, Some(UiValue::I64(7)));
         let actions = ui
             .store
             .publish_frame(&mut ui.tree, [&mut ui.mount])
@@ -290,13 +303,10 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         };
         assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
         assert_eq!(commit.edit.as_ref().unwrap().tx.0, key.tx);
-        assert!(matches!(
-            commit.action,
-            UiAction::Trigger {
-                payload: Some(UiValue::I64(7)),
-                ..
-            }
-        ));
+        assert_eq!(
+            commit.edit.as_ref().unwrap().mode,
+            EditMode::Absolute(7_i64.into())
+        );
     }
 }
 
@@ -495,33 +505,35 @@ fn retagging_a_wrapper_releases_its_descendants_panel_dormancy() {
 }
 
 #[test]
-fn retagging_tabs_publishes_the_replacement_controllers_default() {
+fn retagging_publishes_the_replacement_controllers_default() {
     let source = r#"
 @fret(1)
 export component Main() {
-    tabs &picker(key: "tabs", default_value: "a") {
-        row(key: "a") as export part tab
-        row(key: "b") as export part tab
+    toggle &picker(key: "picker", default_value: false) {
+        row(key: "trigger") as export part trigger
     }
-    if (&picker.value == "b") {
-        text("B", key: "selected-b")
+    if &picker.value {
+        text("Active", key: "selected")
     }
 }
 "#;
     let mut ui = TestUi::new(source);
     let root = ui.mount.root();
-    let picker = ui.node("tabs");
-    ui.focus("a");
-    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let picker = ui.node("picker");
+    let former = ui.base.control(picker).unwrap();
+    let occupant = ui.tree.occupant_id(picker).unwrap();
+    ui.focus("trigger");
+    ui.key(KeyCode::Space, false);
     ui.base
         .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
         .unwrap();
-    assert_eq!(ui.value().as_str(), Some("b"));
-    assert!(ui.tree.find_by_key(root, "selected-b").is_some());
+    assert_eq!(
+        ui.base.state(former).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert!(ui.tree.find_by_key(root, "selected").is_some());
 
-    let replacement = source
-        .replace("tabs &picker", "radio_group &picker")
-        .replace("as export part tab", "as export part item");
+    let replacement = source.replace("toggle &picker", "switch &picker");
     ui.base
         .reload(
             &mut ui.tree,
@@ -530,9 +542,14 @@ export component Main() {
             parse_blueprint(&replacement).unwrap(),
         )
         .unwrap();
-    assert_eq!(ui.node("tabs"), picker);
-    assert_eq!(ui.value().as_str(), Some("a"));
-    assert!(ui.tree.find_by_key(root, "selected-b").is_none());
+    let current = ui.base.control(ui.node("picker")).unwrap();
+    assert!(!occupant.is_live_in(&ui.tree));
+    assert!(ui.base.state(former).is_none());
+    assert_eq!(
+        ui.base.state(current).unwrap().accepted_value(),
+        &UiValue::Bool(false)
+    );
+    assert!(ui.tree.find_by_key(root, "selected").is_none());
 }
 
 #[test]
@@ -1106,7 +1123,11 @@ export component Main() {
 
 #[test]
 fn manual_tab_rejection_releases_the_removed_selection_fallback_once() {
-    let source = CONTROLLED.replace("state selected: String = \"a\"", "state selected: String = \"a\"\nstate has_a: Bool = true")
+    let source = CONTROLLED
+        .replace(
+            "state selected: String = \"a\"",
+            "state selected: String = \"a\"\nstate has_a: Bool = true",
+        )
         .replace("key: \"tabs\"", "key: \"tabs\", activation: \"manual\"")
         .replace(
             "row(key: \"a\") as export part tab",

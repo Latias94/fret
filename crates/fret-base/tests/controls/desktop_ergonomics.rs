@@ -578,6 +578,10 @@ fn toast_grid_retains_its_row_after_exit_motion_parks() {
         .replace(
             "export component Main() {",
             r#"
+extern readonly first_card_depth: Int
+extern readonly second_card_depth: Int
+extern readonly third_card_depth: Int
+fn grid_row_for_depth(depth: Int) -> Int = match depth { 0 => 3, 1 => 2, _ => 1 }
 keyframes dismiss_card {
     from { opacity: 0.8 }
     to { opacity: 0 }
@@ -591,25 +595,44 @@ export component Main() {"#,
             "col(w: 140px, gap: 16px, hit: .passthrough)",
             "grid(w: 140px, cols: [1fr], gap_y: 16px, hit: .passthrough)",
         )
-        .replace(r#"key: "a", h: 30px"#, r#"key: "a", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: 3"#)
-        .replace(r#"key: "b", h: 40px"#, r#"key: "b", skin: DismissCard, w: 100%, h: 40px, opacity: 0.8, grid_row: 2"#)
-        .replace(r#"key: "c", h: 30px"#, r#"key: "c", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: 1"#);
-    let mut scene = Scene::new(&source, &[]);
+        .replace(r#"key: "a", h: 30px"#, r#"key: "a", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: grid_row_for_depth(first_card_depth)"#)
+        .replace(r#"key: "b", h: 40px"#, r#"key: "b", skin: DismissCard, w: 100%, h: 40px, opacity: 0.8, grid_row: grid_row_for_depth(second_card_depth)"#)
+        .replace(r#"key: "c", h: 30px"#, r#"key: "c", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: grid_row_for_depth(third_card_depth)"#);
+    let depths = ["first_card_depth", "second_card_depth", "third_card_depth"];
+    let values = std::array::from_fn::<_, 3, _>(|index| (depths[index], (index as i64).into()));
+    let mut scene = Scene::new(&source, &values);
     let (deck, [_, _, _, queued]) = toasts(&mut scene, None);
-    scene.frame(0);
+    let slots = ["a", "b", "c"].map(|key| scene.node(key));
+    let depth_paths = depths.map(|name| scene.store.path(name));
+    let frame = |scene: &mut Scene, millis| {
+        for (slot, depth_path) in slots.into_iter().zip(depth_paths) {
+            let depth = scene
+                .tree
+                .state_attr(slot, "data-stack-depth")
+                .unwrap()
+                .parse::<i64>()
+                .unwrap();
+            let depth = UiValue::from(depth);
+            if scene.store.get(depth_path) != Some(&depth) {
+                assert!(scene.store.set(depth_path, depth));
+            }
+        }
+        scene.frame(millis)
+    };
+    frame(&mut scene, 0);
     let b = scene.node("b");
     let old_b = scene.bounds("b");
     let old_a = scene.bounds("a");
     let a = scene.node("a");
     assert!(scene.click(scene.point("dismiss-a")));
     assert!(scene.tree.pseudo_state(a).contains(PseudoState::EXITING));
-    scene.frame(50);
+    frame(&mut scene, 50);
     assert_eq!(scene.bounds("b"), old_b);
-    scene.frame(60);
-    scene.frame(1);
+    frame(&mut scene, 60);
+    frame(&mut scene, 1);
     assert!(!scene.tree.pseudo_state(a).contains(PseudoState::EXITING));
-    let frame = scene.frame(50);
-    assert!(!frame.motion_busy);
+    let parked = frame(&mut scene, 50);
+    assert!(!parked.motion_busy);
     assert_eq!(scene.bounds("a"), old_a);
     assert_eq!(scene.bounds("b"), old_b);
     assert_eq!(scene.tree.style(a).unwrap().opacity, 0.0);
@@ -629,7 +652,7 @@ export component Main() {"#,
     );
 
     scene.leave();
-    scene.frame(0);
+    frame(&mut scene, 0);
     assert_eq!(scene.tree.state_attr(b, "data-stack-depth"), Some("0"));
     assert!(scene.bounds("b").y > old_b.y);
     assert_eq!(scene.tree.style(a).unwrap().opacity, 0.8);

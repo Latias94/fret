@@ -745,14 +745,12 @@ impl BaseRuntime {
         store: &mut DataStore,
         mount: &mut MountedBlueprint,
         blueprint: UiBlueprint,
-        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
         let mut publication = value_outputs::BasePublication::new(self);
         store.reload_mount_with(tree, mount, blueprint, &mut publication)?;
-        if let Some(delta) = publication.take_delta(mount) {
-            receive(tree, store, mount, &delta);
-        }
+        publication.finish_flush(tree, store, std::iter::once(&*mount), receive);
         Ok(())
     }
 
@@ -773,16 +771,12 @@ impl BaseRuntime {
         tree: &mut UiTree,
         store: &mut DataStore,
         mount: &mut MountedBlueprint,
-        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
         let mut publication = value_outputs::BasePublication::new(self);
         store.publish_mounts_with(tree, [&mut *mount], None, false, &mut publication)?;
-        if let Some(delta) = publication.take_delta(mount)
-            && delta != MountDelta::default()
-        {
-            receive(tree, store, mount, &delta);
-        }
+        publication.finish_flush(tree, store, std::iter::once(&*mount), receive);
         Ok(())
     }
 
@@ -810,7 +804,7 @@ impl BaseRuntime {
             }
             match control.behavior {
                 Behavior::Layers(_) | Behavior::Menus(_) => {
-                    self.sync_port(tree, store, mount, id, false);
+                    self.sync_port(tree, store, mount, id, false, false);
                     self.project(tree, id);
                 }
                 Behavior::Collection(_) => self.begin_controlled_collection_exit(tree, id),
@@ -969,10 +963,12 @@ impl BaseRuntime {
             self.retire_mounted_controls(tree, store, instance, &mut removed);
         }
         let module = source.map(MountedBlueprint::module);
+        let mut module_changed = false;
         if let Some(module) = module
             && let Some(controls) = self.mount_controls.get_mut(&instance)
             && controls.module.as_ref().map(Weak::as_ptr) != Some(Arc::as_ptr(module))
         {
+            module_changed = true;
             controls.module = Some(Arc::downgrade(module));
             // Reload can rebind a contract while leaving its evaluated properties equal.
             affected.extend(controls.ids.iter().copied());
@@ -999,7 +995,12 @@ impl BaseRuntime {
                     .map(|part| part.id());
                 if previous == Some(id) && self.controls[id].self_part != self_part {
                     if !delta.sessions_reset.contains(&node) {
-                        self.retire_control_lifecycle(tree, store, id, LifecycleRetire::SessionReset);
+                        self.retire_control_lifecycle(
+                            tree,
+                            store,
+                            id,
+                            LifecycleRetire::SessionReset,
+                        );
                         tree.reset_interactive_state(node);
                     }
                     if let Some(projector) = &self.projector {
@@ -1021,12 +1022,15 @@ impl BaseRuntime {
             }
         }
         for node in delta.removed.iter().copied().chain(candidates) {
-            self.delta.part_nodes_visited += 1;
             let previous = self.part_owner(node);
             if previous.is_some_and(|owner| !self.control_owned_by(owner.control, instance)) {
                 continue;
             }
             let part = mount.part(node);
+            if part.is_none() && previous.is_none() {
+                continue;
+            }
+            self.delta.part_nodes_visited += 1;
             let next = part.and_then(|name| {
                 let control = self.mount_control(instance, mount.boundary(tree, node)?)?;
                 let part = self.controls[control]
@@ -1391,7 +1395,7 @@ impl BaseRuntime {
                         Behavior::TreeView(_) => self.reconcile_tree_view(tree, store, source, id),
                         _ => {}
                     }
-                    self.sync_port(tree, store, source, id, session_reset);
+                    self.sync_port(tree, store, source, id, session_reset, !module_changed);
                 }
                 ControlMount::Bundle(bundle) => {
                     self.sync_bundle_port(tree, store, bundle, id, session_reset)
@@ -1410,6 +1414,7 @@ impl BaseRuntime {
         }
         self.sync_changed_tab_panels(tree, delta);
         self.resume_delegated_menu_closes(tree, store);
+        self.sync_open_menus(tree, Some(instance));
     }
 
     pub(crate) fn check_owner(
@@ -1552,7 +1557,7 @@ impl BaseRuntime {
                     if self.scrubs.get(&contact) == Some(&id) {
                         self.scrubs.remove(&contact);
                     }
-                    tree.cancel_gesture_candidate(press.gesture, press.candidate);
+                    press.cancel(tree);
                 }
                 true
             }
@@ -1585,12 +1590,12 @@ impl BaseRuntime {
                 spec.metadata.reset.is_some()
             }
             Behavior::Menus(_) => {
-                self.retire_menus(tree, id);
+                self.retire_menus(tree, id, mode);
                 if spec.kind == crate::ControlKind::RadialMenu {
                     self.radials.retain(|_, owner| *owner != id);
                 }
                 self.reconcile_menu_pointer_focus(tree);
-                true
+                false
             }
             Behavior::Layers(_) => {
                 self.retire_layers(tree, id);

@@ -420,16 +420,18 @@ action b_request(Bool)
 export component Main() {
     col(w: 480px, h: 320px) {
         menu_bar(h: 32px) {
-            menu as export part entry {
-                row(key: "a-trigger", w: 80px, h: 32px) as export part trigger
-                row(key: "a-panel", w: 160px, h: 60px) as export part content {
-                    row(w: 100px, h: 30px) as export part item
+            row {
+                menu as export part entry {
+                    row(key: "a-trigger", w: 80px, h: 32px) as export part trigger
+                    row(key: "a-panel", w: 160px, h: 60px) as export part content {
+                        row(w: 100px, h: 30px) as export part item
+                    }
                 }
-            }
-            menu(key: "b") as export part entry {
-                row(key: "b-trigger", w: 80px, h: 32px) as export part trigger
-                row(key: "b-panel", w: 100px, h: 60px) as export part content {
-                    row(key: "b-item", w: 100px, h: 30px) as export part item
+                menu(key: "b") as export part entry {
+                    row(key: "b-trigger", w: 80px, h: 32px) as export part trigger
+                    row(key: "b-panel", w: 100px, h: 60px) as export part content {
+                        row(key: "b-item", w: 100px, h: 30px) as export part item
+                    }
                 }
             }
         }

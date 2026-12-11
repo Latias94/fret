@@ -166,10 +166,21 @@ export component Main() {
     Editor
 }
 "#;
-    for (call, expected, mode) in [
-        ("Editor", false, PortMode::TwoWay),
-        ("Editor(value: true)", true, PortMode::Controlled),
-        ("Editor(value: null)", false, PortMode::Controlled),
+    for (call, expected, mode, next) in [
+        ("Editor", UiValue::Bool(false), PortMode::TwoWay, true),
+        (
+            "Editor(value: true)",
+            UiValue::Bool(true),
+            PortMode::Controlled,
+            false,
+        ),
+        // An explicit null supplies a read-only channel and prevents the fallback.
+        (
+            "Editor(value: null)",
+            UiValue::Null,
+            PortMode::Controlled,
+            true,
+        ),
     ] {
         let source = source.replace("\n    Editor\n", &format!("\n    {call}\n"));
         let mut tree = UiTree::new();
@@ -189,7 +200,7 @@ export component Main() {
         let alternate = mount.state_path(None, "alternate").unwrap();
         let id = runtime.control(editor).unwrap();
         let state = runtime.state(id).unwrap();
-        assert_eq!(state.accepted_value(), &UiValue::Bool(expected));
+        assert_eq!(state.accepted_value(), &expected);
         assert_eq!(state.port().mode(), mode);
         assert!(
             runtime
@@ -212,12 +223,12 @@ export component Main() {
             .into_actions()
             .collect::<Vec<_>>();
         if mode == PortMode::TwoWay {
-            assert_eq!(store.get(alternate), Some(&UiValue::Bool(true)));
+            assert_eq!(store.get(alternate), Some(&UiValue::Bool(next)));
             assert!(requests.is_empty());
         } else {
             assert_eq!(store.get(alternate), Some(&UiValue::Bool(false)));
             assert!(
-                matches!(requests.as_slice(), [UiAction::Trigger { payload: Some(UiValue::Bool(value)), .. }] if *value != expected)
+                matches!(requests.as_slice(), [UiAction::Trigger { payload: Some(UiValue::Bool(value)), .. }] if *value == next)
             );
         }
     }
@@ -230,7 +241,7 @@ action request(Bool)
 export component Main() {
     toggle(key: "toggle", value: false) {
         @HANDLER@
-        row(key: "trigger", w: 40px, h: 24px) as export part trigger
+        row &trigger(key: "trigger", w: 40px, h: 24px) as export part trigger
     }
 }
 "#;
@@ -266,7 +277,11 @@ export component Main() {
             &mut tree,
             &mut store,
             &mut mount,
-            parse_blueprint(&source.replace("@HANDLER@", &handler.replace("request(value)", "request(!value)"))).unwrap(),
+            parse_blueprint(&source.replace(
+                "@HANDLER@",
+                &handler.replace("request(value)", "request(!value)"),
+            ))
+            .unwrap(),
         )
         .unwrap();
     assert_eq!(tree.find_by_key(surface, "toggle"), Some(root));

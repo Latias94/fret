@@ -268,6 +268,10 @@ impl PendingSkin {
             view.row_revision,
         )
     }
+
+    fn is_untried(&self) -> bool {
+        self.last_attempt.is_none()
+    }
 }
 
 impl TreeView {
@@ -1027,6 +1031,36 @@ impl BaseRuntime {
             // Keep the last usable rows while the candidate waits for new geometry or capacity.
             candidate.last_attempt = Some(candidate.attempt_key(tree, view));
             view.pending_skin = candidate.pool.is_some().then_some(candidate);
+        }
+    }
+
+    pub(in crate::runtime) fn settle_published_tree_skins(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+    ) {
+        let instance = mount.root_instance();
+        let mut pending: SmallVec<[_; 4]> = self
+            .tree_views
+            .iter()
+            .copied()
+            .filter(|&id| self.control_owned_by(id, instance))
+            .filter(|&id| {
+                self.tree_view(id)
+                    .and_then(|view| view.pending_skin.as_deref())
+                    .is_some_and(PendingSkin::is_untried)
+            })
+            .collect();
+        pending.sort_unstable();
+        for id in pending {
+            if let Some(skin) = self
+                .tree_view_mut(id)
+                .and_then(|view| view.pending_skin.take())
+            {
+                self.try_pending_tree_skin(tree, store, id, skin, Some(mount));
+                let _ = self.refresh_tree_view(tree, store, id);
+            }
         }
     }
 

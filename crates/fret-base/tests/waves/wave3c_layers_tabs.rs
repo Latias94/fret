@@ -18,7 +18,7 @@ use fret_core::{
     ScrollSample, ScrollSourceId, SeatId, Transform2d, TreeId, UiAction, UiTree,
     behaviors::{Animation, AnimationIterations, KeyframeTrack, MotionProperty},
     input::PointerPhase,
-    layout::{Direction, Display, LayoutPass, Length, Overflow, ViewportMetrics},
+    layout::{Direction, Display, LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
     paint::PaintCache,
     text::TextLayoutCache,
@@ -777,29 +777,19 @@ fn transformed_tab_indicator_tracks_an_animated_header_without_layout() {
 
 #[test]
 fn transformed_tab_indicator_shares_the_headers_scroll_overshoot() {
-    let mut scene = Scene::new(INDICATOR);
+    let source = INDICATOR.replace(
+        r#"row(key: "strip", w: 260px, h: 210px, pad: 4px, border: 2px) as export part strip {"#,
+        r#"scroll_view(key: "strip", w: 155px, h: 210px, axis: .x) as export part strip {
+            row(w: 260px, h: 210px, pad: 4px, border: 2px) {"#,
+    ).replace(
+        "as export part indicator\n        }",
+        "as export part indicator\n            }\n        }",
+    );
+    let mut scene = Scene::new(&source);
     let root = scene.root();
     let strip = scene.node("strip");
     let header = scene.node("a");
     let marker = scene.node("marker");
-    scene
-        .tree
-        .node_mut(strip)
-        .unwrap()
-        .edit_style(|style| {
-            style.width = Length::Px(155.0);
-            style.overflow_x = Overflow::Scroll;
-        })
-        .unwrap();
-    for key in ["a", "b", "c"] {
-        let node = scene.node(key);
-        scene
-            .tree
-            .node_mut(node)
-            .unwrap()
-            .edit_style(|style| style.flex_shrink = 0.0)
-            .unwrap();
-    }
     scene.layout();
     assert!(scene.tree.scroll_limit(strip)[0] > 0.0);
     let anchor = scene.tree.bounds(marker);
@@ -852,7 +842,7 @@ fn tab_indicator_keeps_both_edge_velocities_and_animates_without_layout() {
         let source = if vertical {
             INDICATOR
                 .replace("\"horizontal\"", "\"vertical\"")
-                .replace("\"row\"", "\"column\"")
+                .replace("row(key: \"strip\"", "col(key: \"strip\"")
         } else {
             INDICATOR.to_owned()
         };
@@ -1038,9 +1028,11 @@ export component Main() {
     tabs(key: "tabs", value: selected) {
         on change(value) => emit select(value)
         on close(key) => emit close(key)
-        row(key: "a", w: 48px, h: 24px) as export part tab
-        row(key: "b", w: 48px, h: 24px) as export part tab
-        row(key: "c", w: 48px, h: 24px) as export part tab
+        row as export part strip {
+            row(key: "a", w: 48px, h: 24px) as export part tab
+            row(key: "b", w: 48px, h: 24px) as export part tab
+            row(key: "c", w: 48px, h: 24px) as export part tab
+        }
     }
 }
 "#;
@@ -1086,13 +1078,18 @@ fn two_way_tabs_commit_selection_and_drop_a_retired_middle_press() {
     assert_eq!(scene.store.get(path).and_then(UiValue::as_str), Some("b"));
     scene.layout();
     let point = scene.point("b");
+    assert_eq!(
+        scene.tree.hit_test(scene.root(), point),
+        Some(scene.node("b"))
+    );
     let pointer = PointerId::Mouse;
     let down = PointerPhase::Down(PointerButton::Middle).at(pointer, point);
     let up = PointerPhase::Up(PointerButton::Middle).at(pointer, point);
     scene.input(down.clone());
     scene.tree.retire_occupant(scene.node("b")).unwrap();
     scene.input(up.clone());
-    assert!(scene.actions().is_empty());
+    let actions = scene.actions();
+    assert!(actions.is_empty(), "retired middle press: {actions:?}");
     scene.input(down);
     scene.input(up);
     assert!(

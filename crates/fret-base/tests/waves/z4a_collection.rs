@@ -20,7 +20,10 @@ impl Fixture {
         let source = format!(
             "@fret(1)\nextern shown: Bool\nextern disabled: Bool\nexport component Main() {{ col {{ {body} }} }}"
         );
-        Self::with_values(&source, &[("shown", false.into()), ("disabled", false.into())])
+        Self::with_values(
+            &source,
+            &[("shown", false.into()), ("disabled", false.into())],
+        )
     }
 
     fn with_values(source: &str, initial: &[(&str, UiValue)]) -> Self {

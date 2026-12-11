@@ -44,7 +44,8 @@ fn hover(kind: &str, options: &str, controlled: bool) -> Scene {
         ""
     };
     let mut scene = Scene::new(
-        &HOVER.replace("@KIND@", kind)
+        &HOVER
+            .replace("@KIND@", kind)
             .replace("@SETTINGS@", options)
             .replace("@REQUEST@", request),
         &[

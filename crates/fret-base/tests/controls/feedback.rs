@@ -1481,10 +1481,7 @@ fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
         if authored_role {
             source = source
                 .replace("alert_dialog &warning", "dialog &warning")
-                .replace(
-                    "w: 120px, h: 72px",
-                    "role: .alert_dialog, w: 120px, h: 72px",
-                );
+                .replace("w: 120px, h: 72px", "role: .alertdialog, w: 120px, h: 72px");
         }
         let mut ui = Harness::from_source(&source, "Quarry");
         let alert = ui.control("warning");

@@ -542,13 +542,14 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     let rebound = SOURCE
         .replace("playback", "alternate")
         .replace("&handle", "&new_handle");
-    store.reload_mount_with(
-        &mut tree,
-        &mut mount,
-        parse_blueprint(&rebound).unwrap(),
-        &mut (),
-    )
-    .unwrap();
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mount,
+            parse_blueprint(&rebound).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     scrubber.sync(&mut tree, &mut store, &mut mount);
     let actions = edits(&mut tree, path, key);
     assert_eq!(
@@ -561,13 +562,14 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     assert_ne!(scrubber.parts.part(HANDLE), Some(handle));
 
     let local = rebound.replace("value <=> alternate", "default_value: 5.0");
-    store.reload_mount_with(
-        &mut tree,
-        &mut mount,
-        parse_blueprint(&local).unwrap(),
-        &mut (),
-    )
-    .unwrap();
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mount,
+            parse_blueprint(&local).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     scrubber.sync(&mut tree, &mut store, &mut mount);
     assert_eq!(scrubber.port.port().mode(), PortMode::Local);
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 24.0])));
@@ -965,13 +967,14 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
     ));
     assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::KeepPrior);
     let rebound = source.replace("row &wrapper", "nested &wrapper");
-    store.reload_mount_with(
-        &mut tree,
-        &mut mount,
-        parse_blueprint(&rebound).unwrap(),
-        &mut (),
-    )
-    .unwrap();
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mount,
+            parse_blueprint(&rebound).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     let wrapper = find_by_key(&tree, &store, &mount, root, "wrapper").unwrap();
     assert_eq!(
         find_by_key(&tree, &store, &mount, wrapper, "handle"),
@@ -1005,13 +1008,14 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         Projection::default(),
     ));
 
-    store.reload_mount_with(
-        &mut tree,
-        &mut mount,
-        parse_blueprint(&source).unwrap(),
-        &mut (),
-    )
-    .unwrap();
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut mount,
+            parse_blueprint(&source).unwrap(),
+            &mut (),
+        )
+        .unwrap();
     let delta = mount.take_delta(&mut store);
     assert!(outer.sync(&mut tree, &mount, &delta, &projector));
     assert_eq!(outer.part(HANDLE), Some(handle));

@@ -264,7 +264,11 @@ export component Main() {
     for update in project(&mut tree, &mut bridge) {
         consumer.update_and_process_changes(update, &mut IgnoreChanges);
     }
-    assert!(run_ids.into_iter().all(|id| lookup(&consumer, id).is_none()));
+    assert!(
+        run_ids
+            .into_iter()
+            .all(|id| lookup(&consumer, id).is_none())
+    );
     let label = lookup(&consumer, readout).unwrap();
     assert!(label.children().next().is_none());
     assert_eq!(label.data().value(), None);
@@ -590,14 +594,21 @@ export component Main() {
     ClosableTabs { on close(key: closed) => emit close_tab(closed) }
 }
 "#;
-    let wrapped = ["first", "second"].into_iter().fold(source.to_owned(), |source, tab| {
-        let key = if tab == "first" { r#"key: "close-first", "# } else { "" };
-        let props = format!(r#"{key}w: 30px, h: 30px, hit: .opaque, a11y_label: "Close {tab}""#);
-        source.replace(
-            &format!("row({props}) as export part close"),
-            &format!(r#"row {{ text("×", {props}) as export part close }}"#),
-        )
-    });
+    let wrapped = ["first", "second"]
+        .into_iter()
+        .fold(source.to_owned(), |source, tab| {
+            let key = if tab == "first" {
+                r#"key: "close-first", "#
+            } else {
+                ""
+            };
+            let props =
+                format!(r#"{key}w: 30px, h: 30px, hit: .opaque, a11y_label: "Close {tab}""#);
+            source.replace(
+                &format!("row({props}) as export part close"),
+                &format!(r#"row {{ text("×", {props}) as export part close }}"#),
+            )
+        });
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::with_values(source, &[("first", true.into())]);
         let mut consumer = ui.consumer();
@@ -775,13 +786,15 @@ export component Main() {
     }
 }
 "#;
-    let labels = source.replace(
-        "row(key: \"east\", item_key:",
-        "text(\"Direction\", key: \"east\", item_key:",
-    ).replace(
-        "row(item_key: \"west\",",
-        "text(\"Direction\", item_key: \"west\",",
-    );
+    let labels = source
+        .replace(
+            "row(key: \"east\", item_key:",
+            "text(\"Direction\", key: \"east\", item_key:",
+        )
+        .replace(
+            "row(item_key: \"west\",",
+            "text(\"Direction\", item_key: \"west\",",
+        );
     for source in [source, labels.as_str()] {
         let mut ui = Ui::new(source);
         let mut consumer = ui.consumer();
@@ -884,7 +897,10 @@ export component Row() {
         ui.pointer(PointerPhase::Down(PointerButton::Primary), from);
         ui.pointer(PointerPhase::Move([0.0, to[1] - from[1]]), to);
         ui.pointer(PointerPhase::Up(PointerButton::Primary), to);
-        let batch = ui.store.publish_frame(&mut ui.tree, [&mut ui.mount]).unwrap();
+        let batch = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
         assert_eq!(batch.actions.len(), 2);
         ui.refresh(&mut consumer);
         assert_eq!(checked(&ui, &consumer), [Toggled::False; 2]);

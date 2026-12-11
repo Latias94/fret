@@ -10,9 +10,10 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    ActionPermission, BlueprintDraft, DataStore, MountId, NodeAddress, PatchOp, SandboxLimit,
-    SandboxPolicy, ValidationKind, parse_blueprint,
+    ActionPermission, BlueprintDraft, DataStore, MountId, SandboxLimit, SandboxPolicy,
+    ValidationKind, parse_blueprint,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
+    runtime::{BundleError, BundleMountOptions, FretBundle},
 };
 
 const SOURCE: &str = r#"
@@ -166,8 +167,37 @@ impl Scene {
 #[test]
 fn restricted_mounts_share_a_surface_without_sharing_modal_input_or_overlay_slots() {
     let mut ui = Scene::new();
-    let [mut a, b] = ["mod.a", "mod.b"].map(|id| ui.mount(id));
-    let [a_first, b_first] = [&a, &b].map(|mount| ui.node(mount, "first"));
+    let bundle = FretBundle::compile_single_module(SOURCE).unwrap();
+    let namespaces = ["mod.a", "mod.b"].map(|id| MountId(id.into()));
+    let policies = namespaces.each_ref().map(|namespace| {
+        let mut policy = SandboxPolicy::for_mount(namespace.clone());
+        policy.limits.max_overlays = 1;
+        policy.limits.max_timers = 1;
+        policy.allow_action(namespace.qualify("held"), ActionPermission::default());
+        policy
+    });
+    let surface = ui.surface;
+    let options = |index| BundleMountOptions {
+        parent: Some(surface),
+        tags: CONTROL_TAGS,
+        actions: &["held"],
+        sandbox: Some(&policies[index]),
+        namespace: Some(&namespaces[index]),
+        capture_properties: true,
+        ..Default::default()
+    };
+    let mount = |ui: &mut Scene, index| {
+        let mount = bundle
+            .mount("Main", &mut ui.tree, &mut ui.store, options(index))
+            .unwrap();
+        ui.base
+            .attach_bundle(&mut ui.tree, &mut ui.store, &mount)
+            .unwrap();
+        mount
+    };
+    let [mut a, b] = [0, 1].map(|index| mount(&mut ui, index));
+    let [a_first, b_first] =
+        [&a, &b].map(|mount| ui.tree.find_by_key(mount.root(), "first").unwrap());
     let [a_modal, a_extra, b_modal] = [a.root(), a.root(), b.root()].map(|root| ui.modal(root));
     ui.layout();
     assert!(ui.tree.set_focus_in(ui.surface, b_first));
@@ -176,25 +206,24 @@ fn restricted_mounts_share_a_surface_without_sharing_modal_input_or_overlay_slot
         ui.tree.open_layer(ui.surface, a_extra),
         Err(TreeError::MountOverlayLimit(1))
     );
-    let mut draft = BlueprintDraft::from_mounted(&a);
-    let mut tighter = a.sandbox_policy().unwrap().clone();
+    let mut tighter = policies[0].clone();
     tighter.limits.max_overlays = 0;
-    let issues = draft
-        .apply(
+    let error = a
+        .reload(
+            &bundle,
+            "Main",
             &mut ui.tree,
             &mut ui.store,
-            &mut a,
-            &tighter,
-            [PatchOp::UpdateProps {
-                target: NodeAddress::Key("first".into()),
-                props: Vec::new(),
-            }],
+            BundleMountOptions {
+                sandbox: Some(&tighter),
+                ..options(0)
+            },
         )
         .unwrap_err();
-    assert_eq!(
-        issues[0].kind,
-        ValidationKind::Limit(SandboxLimit::Overlays)
-    );
+    let BundleError::Sandbox(issue) = error else {
+        panic!("expected a sandbox admission failure, got {error}");
+    };
+    assert_eq!(issue.kind, ValidationKind::Limit(SandboxLimit::Overlays));
     assert!(ui.tree.layers().contains(a_modal.root));
     assert_eq!(ui.tree.focused(), Some(b_first));
     assert!(
@@ -252,11 +281,12 @@ fn restricted_mounts_share_a_surface_without_sharing_modal_input_or_overlay_slot
     );
     assert!(ui.tree.close_layer(global.root));
 
-    let delta = a.unmount(&mut ui.tree, &mut ui.store);
-    ui.base.reconcile(&mut ui.tree, &mut ui.store, &a, &delta);
+    ui.base
+        .unmount_bundle(&mut ui.tree, &mut ui.store, a)
+        .unwrap();
     assert!(!ui.tree.layers().contains(a_extra.root));
     assert!(ui.tree.layers().contains(b_modal.root));
-    let remount = ui.mount("mod.a");
+    let remount = mount(&mut ui, 0);
     let fresh = ui.modal(remount.root());
     ui.tree.open_layer(ui.surface, fresh).unwrap();
 }

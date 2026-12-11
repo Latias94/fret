@@ -111,16 +111,33 @@ impl<'a> BasePublication<'a> {
         }
     }
 
-    pub(crate) fn into_deltas(self) -> impl Iterator<Item = (InstanceId, MountDelta)> {
-        self.deltas.into_iter()
-    }
-
     pub(crate) fn take_delta(&mut self, mount: &MountedBlueprint) -> Option<MountDelta> {
         let index = self
             .deltas
             .iter()
             .position(|(instance, _)| *instance == mount.root_instance())?;
         Some(self.deltas.remove(index).1)
+    }
+
+    pub(crate) fn finish_flush<'mount>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounts: impl Iterator<Item = &'mount MountedBlueprint> + Clone,
+        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) {
+        for (instance, delta) in std::mem::take(&mut self.deltas) {
+            if let Some(mount) = mounts
+                .clone()
+                .find(|mount| mount.root_instance() == instance)
+            {
+                // A bound row skin can become available while the parent is publishing.
+                // Its pool needs its own admission once the parent transaction has finished.
+                self.controls_for_mut(mount)
+                    .settle_published_tree_skins(tree, store, mount);
+                receive(tree, store, mount, &delta);
+            }
+        }
     }
 }
 

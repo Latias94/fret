@@ -293,8 +293,14 @@ fn reset_retires_pending_presses_and_preserves_mounted_tabs() {
     let number = scene.control("number");
     let tabs = scene.control("tabs");
     let grip = scene.center("grip");
-    scene.send(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, grip));
-    assert!(scene.tree.pointer_capture(PointerId::Mouse).is_some());
+    assert!(scene.send(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, grip)));
+    assert_eq!(
+        scene
+            .tree
+            .pointer_capture(PointerId::Mouse)
+            .map(|capture| capture.target),
+        Some(scene.node("grip"))
+    );
     assert!(scene.base.state(number).unwrap().edit_key().is_none());
     scene.reset(&["number"]);
     assert!(scene.tree.pointer_capture(PointerId::Mouse).is_none());
@@ -317,6 +323,10 @@ fn reset_retires_pending_presses_and_preserves_mounted_tabs() {
     scene.send(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, grip));
 
     let header = scene.center("tab");
+    assert_eq!(
+        scene.tree.hit_test(scene.mount.root(), header),
+        Some(scene.node("tab"))
+    );
     scene.send(PointerPhase::Down(PointerButton::Middle).at(PointerId::Mouse, header));
     scene.reset(&["tabs"]);
     assert_eq!(scene.control("tabs"), tabs);
@@ -384,16 +394,20 @@ export component Root() {
         }
         tabs(key: "tabs") {
             on close(key) => emit close_tab(key)
-            row as export part strip {
-                row(key: "tab", item_key: "a", w: 100px, h: 24px) as export part tab {
-                    row(w: 20px, h: 24px) as export part close
+            col {
+                row as export part strip {
+                    row(key: "tab", item_key: "a", w: 100px, h: 24px) as export part tab {
+                        row(w: 20px, h: 24px) as export part close
+                    }
                 }
+                row(item_key: "a", w: 100px, h: 24px) as export part panel
             }
-            row(item_key: "a", w: 100px, h: 24px) as export part panel
         }
         drag_number(key: "number") {
-            row(key: "grip", w: 100px, h: 24px) as export part handle
-            text_input(w: 100px, h: 24px) as export part input
+            row {
+                row(key: "grip", w: 100px, h: 24px) as export part handle
+                text_input(w: 100px, h: 24px) as export part input
+            }
         }
     }
 }"#;

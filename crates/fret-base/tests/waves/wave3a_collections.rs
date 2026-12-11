@@ -1,6 +1,6 @@
 use fret_base::{
-    BaseRuntime, ControlEvent, ControlId, ControlInput, EditKey, TreeRow,
-    WriteOutcome, WriteRejection,
+    BaseRuntime, ControlEvent, ControlId, ControlInput, EditKey, TreeRow, WriteOutcome,
+    WriteRejection,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,

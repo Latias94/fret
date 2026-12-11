@@ -1219,7 +1219,10 @@ export component Main() {
     runtime
         .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
         .unwrap();
-    assert_eq!(tree.text_content(tw_text).map(|text| text.as_str()), Some(""));
+    assert_eq!(
+        tree.text_content(tw_text).map(|text| text.as_str()),
+        Some("")
+    );
 
     // Setting new line while paused does not schedule; unpausing auto-schedules.
     let _ = store.set(paused_path, true.into());
@@ -1388,37 +1391,22 @@ export component Main() {
 
     // 3. Read-only (one-way `page: ro_page`) carousel must not advertise roving keys or trap arrows.
     let ro_id = control_id(&tree, &runtime, root, "car_readonly");
-    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
-    let _ = send(
-        &mut runtime,
-        &mut tree,
-        &mut store,
-        root,
-        InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), Modifiers::default()),
-            repeat: false,
-        },
-    );
-    assert!(
-        tree.input_control_key().is_none(),
-        "read-only carousel must not claim control keys"
-    );
-    assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
-    let _ = send(
-        &mut runtime,
-        &mut tree,
-        &mut store,
-        root,
-        InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Right), Modifiers::default()),
-            repeat: false,
-        },
-    );
-    assert!(
-        tree.input_control_key().is_none(),
-        "read-only carousel must not claim ArrowRight"
-    );
-    assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
+    for direction in [NavDirection::Left, NavDirection::Right] {
+        // Spatial navigation may move focus out of the carousel on either arrow.
+        assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, car_readonly));
+        let _ = send(
+            &mut runtime,
+            &mut tree,
+            &mut store,
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Arrow(direction), Modifiers::default()),
+                repeat: false,
+            },
+        );
+        assert!(tree.input_control_key().is_none(), "{direction:?}");
+        assert_eq!(runtime.state(ro_id).unwrap().accepted_value(), &1i64.into());
+    }
 }
 
 #[test]
@@ -1817,7 +1805,10 @@ export component Main() {
             runtime.typewriter_visible_chars(runtime.control(writer).unwrap()),
             Some(5)
         );
-        assert_eq!(tree.text_style(text).and_then(|style| style.visible_chars), None);
+        assert_eq!(
+            tree.text_style(text).and_then(|style| style.visible_chars),
+            None
+        );
         let actions = store
             .publish_frame(&mut tree, [&mut mounted])
             .unwrap()

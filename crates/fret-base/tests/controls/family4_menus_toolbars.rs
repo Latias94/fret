@@ -3105,7 +3105,7 @@ fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
             source.replace(
                 &format!("menu &{name}(key: \"{name}\") as export part entry {{"),
                 &format!(
-                    "RequestedMenu &{name}(key: \"{name}\", open: {name}_open) as export part entry = entry {{\n                    on open_change(open) => emit open_changed(open)"
+                    "RequestedMenu &{name}(key: \"{name}\", open: {name}_open) as part entry = entry {{\n                    on open_change(open) => emit open_changed(open)"
                 ),
             )
         },
