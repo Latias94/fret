@@ -41,7 +41,7 @@ use fret_loader::{
     ExternSlotDesc, LoadError, MaterialParamLayout, MountProfile, PoolRelocationBase,
     StaticAdmissionSummary, blake3_64, blake3_128_domain, check_mod_admission_and_semver,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -58,9 +58,10 @@ use crate::{MountId, PathOrigin, SourceSpan};
 use super::{BundleError, FretBundle, ModArchive, vm};
 pub use material::BundleMaterialBinding;
 use pools::Pools;
-#[cfg(feature = "source")]
-pub(crate) use reload::PreparedBundleUpdate;
+pub(crate) use reload::BundleReconcile;
 pub(crate) use reload::PreparedReload;
+#[cfg(feature = "source")]
+pub(crate) use reload::{BundleCandidate, PreparedBundleUpdate};
 use rom::{Binding, INVALID, QUOTA, Templates};
 
 /// Host inputs to an App mount. All paths must belong to the supplied `DataStore`.
@@ -838,8 +839,12 @@ pub struct MountedBundle {
     nodes: Vec<Retained>,
     drag: BTreeMap<NodeId, crate::patch::configuration::DragConfig>,
     row_exits: Vec<reload::RowExit>,
+    exit_removals: Vec<NodeId>,
+    closing_layers: SmallVec<[NodeId; 4]>,
+    frozen_bindings: FxHashSet<NodeId>,
     capture_properties: bool,
     properties: FxHashMap<NodeId, Vec<inspection::PropertySample>>,
+    property_scratch: Vec<inspection::PropertySample>,
     computed_styles: style::ComputedStyles,
     control_properties: FxHashMap<NodeId, Vec<inspection::ControlProperty>>,
     preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
@@ -852,17 +857,20 @@ pub struct MountedBundle {
     focus_sites: Vec<u32>,
     last_flush_nodes: usize,
     motion_faults: [usize; 2],
-    pub(crate) changed_properties: BTreeSet<NodeId>,
+    pub(crate) changed_properties: FxHashSet<NodeId>,
     pub(crate) reset_sessions: BTreeSet<NodeId>,
     pub(crate) changed_parts: BTreeSet<NodeId>,
     instances: Vec<Instance>,
     port_schedule: ports::Schedule,
     event_sites: Vec<events::Site>,
     event_scope: Option<events::Scope>,
+    #[cfg(feature = "source")]
+    binding_mount: Option<MountToken>,
     structural_reads: BTreeSet<WriteTarget>,
     structural_paths: BTreeSet<PathId>,
     has_structure: bool,
     branches: Vec<build::Branch>,
+    dormant_children: FxHashSet<u64>,
     branch_probe: ports::BranchProbe,
     loop_reads: BTreeSet<WriteTarget>,
     loop_revisions: BTreeMap<PathId, Option<u64>>,
@@ -1031,7 +1039,7 @@ impl FretBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
-        previous: Option<(&MountedBundle, bool)>,
+        previous: Option<(&MountedBundle, BundleReconcile<'_>)>,
     ) -> Result<MountedBundle, BundleError> {
         self.mount_candidate_with_state(
             entry,
@@ -1048,7 +1056,7 @@ impl FretBundle {
         entry: &str,
         (tree, store): (&mut UiTree, &mut DataStore),
         options: BundleMountOptions<'_>,
-        prior: Option<(&MountedBundle, bool)>,
+        prior: Option<(&MountedBundle, BundleReconcile<'_>)>,
         #[cfg(feature = "source")] row_seed: Option<&mut row_pool::RowSeed<'_>>,
     ) -> Result<MountedBundle, BundleError> {
         self.check_app_header(options)?;
@@ -1154,8 +1162,12 @@ impl FretBundle {
             nodes: Vec::new(),
             drag: BTreeMap::new(),
             row_exits: Vec::new(),
+            exit_removals: Vec::new(),
+            closing_layers: SmallVec::new(),
+            frozen_bindings: FxHashSet::default(),
             capture_properties: options.capture_properties,
             properties: FxHashMap::default(),
+            property_scratch: Vec::new(),
             computed_styles: Default::default(),
             control_properties: FxHashMap::default(),
             preview_properties: BTreeMap::new(),
@@ -1168,17 +1180,28 @@ impl FretBundle {
             focus_sites: Vec::new(),
             last_flush_nodes: 0,
             motion_faults: [0; 2],
-            changed_properties: BTreeSet::new(),
+            changed_properties: FxHashSet::default(),
             reset_sessions: BTreeSet::new(),
             changed_parts: BTreeSet::new(),
             instances: Vec::new(),
             port_schedule: ports::Schedule::default(),
             event_sites: Vec::new(),
             event_scope: None,
+            #[cfg(feature = "source")]
+            binding_mount: None,
             structural_reads: BTreeSet::new(),
             structural_paths: BTreeSet::new(),
             has_structure: false,
             branches: Vec::new(),
+            dormant_children: prior.map_or_else(FxHashSet::default, |(mount, options)| {
+                options.dormant_children.cloned().unwrap_or_else(|| {
+                    if options.replacement || options.reset {
+                        FxHashSet::default()
+                    } else {
+                        mount.dormant_children.clone()
+                    }
+                })
+            }),
             branch_probe: ports::BranchProbe::default(),
             loop_reads: BTreeSet::new(),
             loop_revisions: BTreeMap::new(),
@@ -1267,21 +1290,25 @@ impl FretBundle {
                 id,
                 options.parameters,
                 options.input_roles,
-                prior.and_then(|(mount, reset)| (!reset).then_some(mount)),
+                prior.and_then(|(mount, options)| {
+                    (!options.reset).then_some((mount, options.retained_output))
+                }),
                 #[cfg(feature = "source")]
                 row_seed,
             )?;
-            mounted.check_sandbox_expansion()?;
-            mounted.sandbox_gpu = mounted.preflight_sandbox_gpu()?;
-            mounted.check_sandbox_surface(tree, options.parent, options.environment)?;
+            if previous.is_none() {
+                mounted.check_sandbox_expansion()?;
+                mounted.sandbox_gpu = mounted.preflight_sandbox_gpu()?;
+                mounted.check_sandbox_surface(tree, options.parent, options.environment)?;
+                mounted.install_sandbox_scope(tree)?;
+            }
             if let Some(parent) = options.parent.filter(|_| mounted.sandbox.is_some()) {
                 tree.append_child(parent, root).map_err(tree_error)?;
             }
-            mounted.install_sandbox_scope(tree)?;
             mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
             mounted.link_choreography(tree, store)?;
-            mounted.install_layout_scopes(tree, store)?;
+            mounted.install_layout_scopes(tree, store, previous)?;
             Ok::<_, BundleError>(())
         })();
         if let Err(error) = result {
@@ -1830,13 +1857,71 @@ impl MountedBundle {
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         let surface = self.sandbox_presentation_surface(tree);
-        let prepared = self.prepare_structure(tree, store, None, self.environment, false)?;
+        let prepared = self.prepare_structure(
+            tree,
+            store,
+            None,
+            self.environment,
+            BundleReconcile::default(),
+        )?;
         if prepared.is_none() {
             self.admit_sandbox_surface(tree, store, surface, self.environment)?;
         }
         self.flush_admitted(tree, store, prepared.map(|prepared| *prepared))?;
         self.publish_sandbox_surface(store, tree, surface);
         Ok(())
+    }
+
+    /// Admits controller-owned child subtrees before publishing refreshed bindings.
+    #[cfg(feature = "source")]
+    #[doc(hidden)]
+    pub fn flush_with_controllers(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        force: bool,
+        retained_output: &reload::RetainedOutput<'_>,
+        mut prepare: impl FnMut(
+            &mut DataStore,
+            crate::patch::ControllerCandidate<'_>,
+            &mut crate::patch::ControllerProjections<'_>,
+        ),
+    ) -> Result<(), BundleError> {
+        self.check_owner(tree, store)?;
+        let surface = self.sandbox_presentation_surface(tree);
+        let mut dormant = None;
+        for _ in 0..96 {
+            let prepared = self.prepare_structure(
+                tree,
+                store,
+                None,
+                self.environment,
+                BundleReconcile {
+                    force: force || dormant.is_some(),
+                    dormant_children: dormant.as_ref(),
+                    retained_output: Some(retained_output),
+                    defer_admission: true,
+                    ..Default::default()
+                },
+            )?;
+            let prepared = if let Some(mut prepared) = prepared {
+                if let Some(next) = prepared.prepare_controllers(self, None, |candidate, edits| {
+                    prepare(store, candidate, edits);
+                }) {
+                    dormant = Some(next);
+                    continue;
+                }
+                self.admit_reconciliation(tree, store, &mut prepared)?;
+                Some(*prepared)
+            } else {
+                self.admit_sandbox_surface(tree, store, surface, self.environment)?;
+                None
+            };
+            self.flush_admitted(tree, store, prepared)?;
+            self.publish_sandbox_surface(store, tree, surface);
+            return Ok(());
+        }
+        Err(mount_error("E205", "controller panel mounts do not settle"))
     }
 
     /// Authored nodes visited by the most recent binding publication.
@@ -1850,7 +1935,11 @@ impl MountedBundle {
         tree: &UiTree,
         surface: NodeId,
     ) {
-        if self.row_exits.is_empty() && self.retired_portals.is_empty() {
+        if self.row_exits.is_empty()
+            && self.exit_removals.is_empty()
+            && self.retired_portals.is_empty()
+            && self.frozen_bindings.is_empty()
+        {
             self.sandbox_retained_gpu = GpuAdmissionBudget::default();
         }
         self.publish_sandbox_gpu(None, store, tree.interaction_root(surface));
@@ -1882,11 +1971,74 @@ impl MountedBundle {
             return Ok(());
         }
         self.reap_row_exits(tree, store);
+        self.flush_projection(tree, store)
+    }
+
+    pub(crate) fn flush_projection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), BundleError> {
+        self.reap_exit_removals(tree, store);
         self.refresh_dirty(tree, store)?;
         self.refresh_portals(tree, store)?;
         self.observe_focus_requests(tree, store);
         self.publish_motion_faults(store);
         Ok(())
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn has_resumed_exit_bindings(&self, tree: &UiTree) -> bool {
+        self.frozen_bindings
+            .iter()
+            .any(|&node| !tree.is_exiting_snapshot(node))
+            || self
+                .exit_removals
+                .iter()
+                .any(|&node| !tree.is_exiting_snapshot(node))
+    }
+
+    #[cfg(feature = "source")]
+    fn binding_owner(&self) -> Option<MountToken> {
+        self.binding_mount
+            .or_else(|| self.event_scope.as_ref().map(events::Scope::token))
+    }
+
+    /// Overrides visibility-based binding delivery for a live bundle subtree.
+    #[cfg(feature = "source")]
+    pub fn set_subtree_bindings(
+        &self,
+        store: &mut DataStore,
+        node: NodeId,
+        policy: crate::patch::SubtreeBindings,
+    ) -> bool {
+        self.store == store.id()
+            && self.is_live_node(node)
+            && self.binding_owner().is_some_and(|owner| {
+                store
+                    .mount_changes_mut(owner)
+                    .set_subtree_bindings(node, policy, true)
+            })
+    }
+
+    /// Projects bindings resumed by a controller after its panel became active.
+    #[cfg(feature = "source")]
+    pub fn publish_resumed_bindings(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<bool, BundleError> {
+        self.check_owner(tree, store)?;
+        if !self.has_resumed_exit_bindings(tree)
+            && !self
+                .binding_owner()
+                .and_then(|owner| store.mount_changes(owner))
+                .is_some_and(|changes| !changes.resumed_bindings.is_empty())
+        {
+            return Ok(false);
+        }
+        self.flush_projection(tree, store)?;
+        Ok(true)
     }
 
     fn publish_motion_faults(&mut self, store: &mut DataStore) {

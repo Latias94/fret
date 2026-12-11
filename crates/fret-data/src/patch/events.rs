@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use fret_core::{
     ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, TransactionId, TreeId,
     UiAction, UiTree, UiValue,
-    input::{AuthoredActionStamp, AuthoredEventInput, EditReceiptDependency},
+    input::{AuthoredActionStamp, AuthoredEventInput, AuthoredInputRoute, EditReceiptDependency},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -485,6 +485,27 @@ pub(crate) struct RegisteredEvents {
     submit_permits: Vec<Weak<SubmitPermit>>,
 }
 
+fn publish_bundle_event_handlers(
+    tree: &mut UiTree,
+    node: NodeId,
+    lifetime: &Arc<()>,
+    routes: &[(u64, Arc<BundleEventRoute>)],
+    input: Option<AuthoredInputRoute>,
+) {
+    let ids: SmallVec<[_; 1]> = routes
+        .iter()
+        .map(|(generation, route)| (route.kind().clone(), *generation))
+        .collect();
+    let input = input
+        .into_iter()
+        .flat_map(|route| {
+            ids.iter()
+                .map(move |(_, generation)| (*generation, route.clone()))
+        })
+        .collect();
+    tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RouteInstall {
     Update,
@@ -959,16 +980,7 @@ impl DataStore {
         routes: impl Iterator<Item = BundleEventRoute>,
     ) {
         let bundle_routes: Vec<_> = routes.map(|route| (next_id(), Arc::new(route))).collect();
-        let ids: SmallVec<[_; 1]> = bundle_routes
-            .iter()
-            .map(|(id, route)| (route.kind().clone(), *id))
-            .collect();
-        tree.set_scoped_authored_event_handlers(
-            node,
-            &ids,
-            Arc::downgrade(lifetime),
-            SmallVec::new(),
-        );
+        publish_bundle_event_handlers(tree, node, lifetime, &bundle_routes, None);
         self.events.insert(
             (tree.id(), node),
             RegisteredEvents {
@@ -980,6 +992,24 @@ impl DataStore {
                 submit_permits: Vec::new(),
             },
         );
+    }
+
+    pub(crate) fn renew_bundle_events(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        lifetime: &Arc<()>,
+        input: Option<AuthoredInputRoute>,
+    ) {
+        let Some(events) = self.events.get_mut(&(tree.id(), node)) else {
+            return;
+        };
+        events.retired_epoch = None;
+        events.submit_permits.clear();
+        for (generation, _) in &mut events.bundle_routes {
+            *generation = next_id();
+        }
+        publish_bundle_event_handlers(tree, node, lifetime, &events.bundle_routes, input);
     }
 
     pub(crate) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) -> bool {
@@ -1005,13 +1035,7 @@ impl DataStore {
         let Some(route) = self.bundle_input_route(input_mount, role) else {
             return;
         };
-        let ids: SmallVec<[_; 1]> = events
-            .bundle_routes
-            .iter()
-            .map(|(id, handler)| (handler.kind().clone(), *id))
-            .collect();
-        let input = ids.iter().map(|(_, id)| (*id, route.clone())).collect();
-        tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
+        publish_bundle_event_handlers(tree, node, lifetime, &events.bundle_routes, Some(route));
     }
 
     pub(super) fn retain_exit_handlers(
@@ -1054,7 +1078,10 @@ impl DataStore {
         tree.authored_handler(node, event)
             .is_some_and(|generation| {
                 self.events.get(&(tree.id(), node)).is_some_and(|routes| {
-                    routes.bundle_routes.iter().any(|(id, _)| *id == generation)
+                    routes
+                        .bundle_routes
+                        .iter()
+                        .any(|(id, route)| *id == generation && route.delivers())
                         || routes.handlers.iter().any(|(id, handler)| {
                             *id == generation
                                 && handler.blocks.iter().flatten().any(Operation::delivers)

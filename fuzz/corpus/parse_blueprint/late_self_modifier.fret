@@ -1,8 +1,8 @@
 @fret(1)
-template Main {
-    box {
-        Card()
-        export @part(caption)
-        box { width: 10px }
+export component Main() {
+    frame {
+        text("Head")
+        as export part caption
+        frame(w: 10px)
     }
 }

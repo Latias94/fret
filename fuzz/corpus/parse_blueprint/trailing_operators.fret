@@ -1,15 +1,13 @@
 @fret(1)
 
 enum Status { Idle, Ready, Busy }
-extern status: Status
-template Main {
-    box {
-        width: 24px + /* keep the line
-            break inside the comment */ 8px
-        match (status) {
-            Ready |
-            Busy =>
-            { text("Working") }
+extern readonly status: Status = "status"
+export component Main() {
+    frame(w: 24px + /* keep the line
+        break inside the comment */ 8px) {
+        match status {
+            .Ready => { text("Working") }
+            .Busy => { text("Busy") }
             _ => { text("Idle") }
         }
     }

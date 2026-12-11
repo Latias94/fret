@@ -40,16 +40,11 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     let module = parse_blueprint(
         r#"
         @fret(1)
-
         action choose() = "choose"
-        template Row {
+        export component Row() {
             state title: String = ""
-            box {
-                role: "row"
-                height: 20px
-                flex-shrink: 0
-                text_input {
-                    value <=> title using blur
+            row(role: .row, h: 20px) {
+                text_input(value <=> title using .blur) {
                     on click => emit choose()
                 }
             }
@@ -216,14 +211,8 @@ fn recycling_either_endpoint_cancels_the_drag_and_rejects_a_deferred_drop() {
     let module = parse_blueprint(
         r#"
 @fret(1)
-
-template Row {
-    box {
-        height: 32px
-        width: 100px
-        flex-shrink: 0
-        pointer-filter: "stop"
-    }
+export component Row() {
+    row(h: 32px, w: 100px, hit: .block)
 }
 "#,
     )
@@ -320,7 +309,9 @@ template Row {
 fn a_receiving_pool_cannot_stamp_a_delivered_drag_end_for_a_recycled_row() {
     let module = parse_blueprint(
         r#"@fret(1)
-        template Row { box }"#,
+export component Row() {
+    row
+}"#,
     )
     .unwrap()
     .compile(&[])

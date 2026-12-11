@@ -1,6 +1,9 @@
 use super::*;
 use crate::blueprint::{SourceSnapshot, source_compile};
-use crate::runtime::{BundleError, BundleMountOptions, FretBundle, mount::PreparedBundleUpdate};
+use crate::runtime::{
+    BundleError, BundleMountOptions, FretBundle,
+    mount::{BundleReconcile, PreparedBundleUpdate},
+};
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_loader::{EntryPortDesc, EntryPortKind, NominalTypeKind, blake3_64};
 use std::collections::BTreeMap;
@@ -248,7 +251,18 @@ impl MountedBlueprint {
         let mut publication = store.begin_publication();
         let prepared = publication.prepare_mount(self.token, |store| {
             let derived = store.settle_on(None, Some(tree))?;
-            let bundle = self.prepare_bundle_update(tree, store, replacement.as_deref(), reset)?;
+            let bundle = self.prepare_bundle_update(
+                tree,
+                store,
+                replacement.as_deref(),
+                BundleReconcile {
+                    reset,
+                    force: store
+                        .mount_changes(self.token)
+                        .is_some_and(|changes| changes.structural_dirty),
+                    ..Default::default()
+                },
+            )?;
             Ok((bundle, derived))
         });
         let prepared = prepared.and_then(|plan| {
@@ -355,7 +369,7 @@ impl MountedBlueprint {
         tree: &mut UiTree,
         store: &mut DataStore,
         replacement: Option<&CompiledModule>,
-        reset: bool,
+        reconcile: BundleReconcile<'_>,
     ) -> Checked<Option<PreparedBundleUpdate>> {
         let surface = store
             .mount_presentation_surface(self.token)
@@ -397,7 +411,14 @@ impl MountedBlueprint {
                     ..Default::default()
                 },
                 |store, options| {
-                    mount.prepare_replacement(bundle, &self.template, tree, store, options)
+                    mount.prepare_replacement(
+                        bundle,
+                        &self.template,
+                        tree,
+                        store,
+                        options,
+                        reconcile,
+                    )
                 },
             )
             .map(Some)
@@ -409,7 +430,7 @@ impl MountedBlueprint {
                     store,
                     self.virtual_dirty.then_some(&self.virtual_adapters),
                     environment,
-                    reset,
+                    reconcile,
                 )
                 .map_err(|error| self.bundle_runtime_issue(self.source(), &error))?;
             if prepared.is_none() {
@@ -455,7 +476,7 @@ impl MountedBlueprint {
     pub(super) fn record_bundle_updates(&mut self, store: &mut DataStore) {
         let mount = self.mounted_bundle.as_mut().expect("mounted bundle");
         let changes = store.mount_changes_mut(self.token);
-        for id in std::mem::take(&mut mount.changed_properties) {
+        for id in mount.changed_properties.drain() {
             changes.changed(id);
         }
         for id in std::mem::take(&mut mount.changed_parts) {
@@ -468,6 +489,24 @@ impl MountedBlueprint {
                 changes.sessions_reset.insert(id);
             }
         }
+    }
+
+    /// Publishes bindings resumed when a controller reactivates a panel or reverses an exit.
+    #[doc(hidden)]
+    pub fn publish_resumed_bindings(&mut self, tree: &mut UiTree, store: &mut DataStore) -> bool {
+        let Some(mount) = &mut self.mounted_bundle else {
+            return false;
+        };
+        if !mount.has_resumed_exit_bindings(tree)
+            && !store
+                .mount_changes(self.token)
+                .is_some_and(|changes| !changes.resumed_bindings.is_empty())
+        {
+            return false;
+        }
+        self.bundle_projection_error = mount.flush_projection(tree, store).err();
+        self.record_bundle_updates(store);
+        true
     }
 
     /// Returns the most recent bundle projection failure, if any.
@@ -581,6 +620,7 @@ impl MountedBlueprint {
             return Err(self.bundle_runtime_issue(source, error));
         }
         self.virtual_dirty = false;
+        store.mount_changes_mut(self.token).structural_dirty = false;
         mount.publish_sandbox_surface(store, tree, surface);
         if let Some(program) = replacement {
             self.program = program;
@@ -662,7 +702,11 @@ impl MountedBlueprint {
         self.bundle_source_error(source, error)
     }
 
-    fn bundle_runtime_issue(&self, source: &UiBlueprint, error: &BundleError) -> ValidationIssue {
+    pub(super) fn bundle_runtime_issue(
+        &self,
+        source: &UiBlueprint,
+        error: &BundleError,
+    ) -> ValidationIssue {
         match error {
             BundleError::Sandbox(issue) => issue.clone(),
             _ => self.bundle_runtime_error(source, error).into(),

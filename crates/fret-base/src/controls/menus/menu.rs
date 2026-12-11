@@ -3,8 +3,10 @@ use fret_core::{
     behaviors::{Layer, Placement, PlacementSide, PlacementSize, PlacementTarget},
     layout::LayoutDirection,
 };
+use fret_data::patch::InstanceId;
 
 use super::*;
+use crate::runtime::LifecycleRetire;
 
 #[derive(Debug)]
 pub(super) struct MenuOpening {
@@ -103,7 +105,7 @@ mod tests {
                     if close {
                         base.project(&mut tree, parent);
                     } else {
-                        base.retire_menus(&mut tree, parent);
+                        base.retire_menus(&mut tree, parent, LifecycleRetire::Unmount);
                     }
                     let settled: Vec<_> = base
                         .take_delta()
@@ -258,11 +260,18 @@ impl BaseRuntime {
         self.sync_menu(tree, id, true);
     }
 
-    pub(super) fn sync_open_menus(&mut self, tree: &mut UiTree) {
+    pub(in crate::runtime) fn sync_open_menus(
+        &mut self,
+        tree: &mut UiTree,
+        published_mount: Option<InstanceId>,
+    ) {
         let menus: SmallVec<[_; 4]> = self
             .anchored_overlays
             .iter()
             .filter_map(|&id| {
+                if published_mount.is_some_and(|instance| !self.control_owned_by(id, instance)) {
+                    return None;
+                }
                 let panel = self.open_menu_content(tree, id)?;
                 let surface = tree.layer_surface(panel)?;
                 let layer = tree
@@ -276,12 +285,10 @@ impl BaseRuntime {
             let direction = invoker_direction(tree, control.root, layer.anchor);
             if matches!(&control.behavior, Behavior::Menus(menu)
                 if menu.direction != direction)
-                || tree
-                    .style(layer.root)
-                    .is_some_and(|style| style.direction != direction)
+                || tree.authored_layout_direction(layer.root) != Some(direction)
             {
                 self.project(tree, id);
-            } else if layer.parent_layer.is_some() {
+            } else if published_mount.is_none() && layer.parent_layer.is_some() {
                 self.sync_submenu_hover(tree, id, surface, layer.root);
             }
         }
@@ -806,14 +813,29 @@ impl BaseRuntime {
         }
     }
 
-    pub(in crate::runtime) fn retire_menus(&mut self, tree: &mut UiTree, id: ControlId) {
+    pub(in crate::runtime) fn retire_menus(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        mode: LifecycleRetire,
+    ) {
         self.anchored_overlays.remove(&id);
         self.unregister_menu_radio(tree, id);
-        let Behavior::Menus(menu) = &self.controls[id].behavior else {
+        let control = &self.controls[id];
+        let Behavior::Menus(menu) = &control.behavior else {
             return;
         };
         let parent = menu.parent;
         let trigger = menu.trigger;
+        let reset = mode == LifecycleRetire::SessionReset;
+        // An exit can outlive its invoking menu's interactive session. Keep tracking
+        // its content so a later replacement or unmount can still terminate it.
+        let retained_exit = menu.layer.filter(|&layer| {
+            reset
+                && control.part(CONTENT) == Some(layer)
+                && tree.layers().contains(layer)
+                && tree.pseudo_state(layer).contains(P::EXITING)
+        });
         if menu.popup() {
             self.retire_menu_children(tree, id, false);
         }
@@ -825,7 +847,7 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
             return;
         };
-        if let Some(layer) = menu.layer.take() {
+        if let Some(layer) = menu.layer.filter(|&layer| Some(layer) != retained_exit) {
             tree.unregister_layer(layer);
         }
         if let Some(session) = menu.pointer.take() {
@@ -850,6 +872,12 @@ impl BaseRuntime {
             !active.is_empty()
         });
         menu.typeahead.clear();
+        if reset {
+            let mut next = Menus::new(menu.kind);
+            next.layer = retained_exit;
+            next.children = std::mem::take(&mut menu.children);
+            **menu = next;
+        }
     }
 
     fn take_menu_open_delta(&mut self, id: ControlId) -> Option<PortDelta> {

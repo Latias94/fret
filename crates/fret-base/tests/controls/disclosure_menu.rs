@@ -1077,7 +1077,9 @@ fn radial_capture_cannot_outlive_a_reloaded_control() {
             point: center,
         });
         assert_eq!(ui.tree.pointer_capture(id).unwrap().target, ui.node("dial"));
-        let removed = SOURCE.replace("radial_menu &dial", "row &dial");
+        let removed = SOURCE
+            .replace("radial_menu &dial", "row &dial")
+            .replace(", deadzone: 20", "");
         for source in [&removed, SOURCE] {
             ui.runtime
                 .reload(

@@ -1,26 +1,26 @@
-use fret_base::{TreeRow, TreeViewSkin};
+use fret_base::TreeRow;
 use fret_core::{InputEvent, KeyCode, NavDirection, PseudoState};
 
 use super::Scene;
 
 const TREE: &str = r#"@fret(1)
-template Main {
+export component Main() {
     col {
-        tree_view { key: "outline"; row-height: 24; default-value: "a"; flex-direction: "column"
-            scroll_view { scroll-axis: "vertical"; width: 160px; height: 80px
-                host_slot @part(content) { key: "rows" }
+        tree_view(key: "outline", row_height: 24, row_template: "Entry", row_capacity: 4, default_value: "a") {
+            scroll_view(w: 160px, h: 80px, axis: .y) {
+                host_slot(key: "rows") as export part content
             }
-            button { key: "inside"; width: 120px; height: 24px }
+            button(key: "inside", w: 120px, h: 24px)
         }
-        button { key: "outside"; width: 120px; height: 24px }
+        button(key: "outside", w: 120px, h: 24px)
     }
 }
-template Entry {
+export component Entry() {
     state row_key: String = ""
     state label: String = ""
-    box @part(item) { width: 160px; height: 24px
-        text { text: label }
-        button { key: "extra"; width: 40px; height: 24px }
+    row(w: 160px, h: 24px) as export part item {
+        text(label)
+        button(key: "extra", w: 40px, h: 24px)
     }
 }
 "#;
@@ -29,11 +29,6 @@ template Entry {
 fn tree_view_rows_project_tree_focus_for_root_and_live_descendants() {
     let mut scene = Scene::new(TREE, &[]);
     let id = scene.control("outline");
-    let skin = TreeViewSkin::new(scene.mount.module().clone(), "Entry", 4);
-    scene
-        .base
-        .set_tree_view_skin(&mut scene.tree, &mut scene.store, &scene.mount, id, skin)
-        .unwrap();
     scene
         .base
         .set_tree_view_rows(

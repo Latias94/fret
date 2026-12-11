@@ -1551,7 +1551,7 @@ impl Accessibility {
         if semantic.flags.contains(F::SECRET) {
             return None;
         }
-        let value = match tree.kind(id)?.text_content()? {
+        let value = match tree.text_content(id)? {
             TextContent::Plain(text) => text,
             TextContent::Rich(rich) => rich.text.as_str(),
         };
@@ -1889,8 +1889,7 @@ fn content_transform(tree: &UiTree, id: NodeId) -> Affine {
 }
 
 fn text_bounds_changed(tree: &UiTree, id: NodeId, old: &PublishedNode) -> bool {
-    tree.kind(id).and_then(|kind| kind.text_content()).is_some()
-        && old.shell.bounds() != Some(bounds(local_rect(tree, id)))
+    tree.text_content(id).is_some() && old.shell.bounds() != Some(bounds(local_rect(tree, id)))
 }
 
 fn project_scroll(tree: &UiTree, id: NodeId, node: &mut Node) -> bool {

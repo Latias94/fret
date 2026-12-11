@@ -32,7 +32,9 @@ impl Scene {
         let mut store = DataStore::new();
         for (name, value) in values {
             let path = store.path(name);
-            assert!(store.set(path, value.clone()));
+            if *value != UiValue::Null {
+                assert!(store.set(path, value.clone()));
+            }
         }
         let (base, tree, store, mount) = crate::common::mount(source, "Main", store);
         let mut scene = Self {

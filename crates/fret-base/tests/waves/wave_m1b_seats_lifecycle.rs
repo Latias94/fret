@@ -168,22 +168,17 @@ fn cancel(seat: SeatId) -> InputEvent {
 #[test]
 fn slider_drag_keeps_the_physical_pointer_seat_through_commit() {
     let source = r#"@fret(1)
-    extern position: Number
-    template Main {
-        col {
-            button { key: "primary"; width: 70px; height: 24px }
-            slider {
-                key: "slider"
-                value <=> position
-                min: 0; max: 100; step: 1
-                width: 200px; height: 32px
-                box @part(track) {
-                    width: 200px; height: 32px
-                    box @part(thumb) { key: "thumb"; width: 16px; height: 24px }
-                }
+extern position: Number
+export component Main() {
+    col {
+        button(key: "primary", w: 70px, h: 24px)
+        slider(key: "slider", value <=> position, min: 0, max: 100, step: 1, w: 200px, h: 32px) {
+            row(w: 200px, h: 32px) as export part track {
+                row(key: "thumb", w: 16px, h: 24px) as export part thumb
             }
         }
     }
+}
     "#;
     for pointer in [PointerId::Mouse, PointerId::Touch(1)] {
         let mut ui = Ui::mount(source, &[("position", UiValue::F64(25.0))]);
@@ -215,15 +210,13 @@ fn slider_drag_keeps_the_physical_pointer_seat_through_commit() {
 #[test]
 fn hold_button_ignores_other_mouse_events_from_the_same_seat() {
     let source = r#"@fret(1)
-    action held()
-    template Main {
-        hold_button {
-            hold-ms: 80
-            decay-rate: 1
-            on press => emit held()
-            box @part(trigger) { key: "trigger"; width: 100px; height: 40px }
-        }
+action held()
+export component Main() {
+    hold_button(hold_ms: 80, decay_rate: 1) {
+        on press => emit held()
+        row(key: "trigger", w: 100px, h: 40px) as export part trigger
     }
+}
     "#;
     let mouse = PointerId::Mouse;
     for foreign_event in ["release", "cancel", "leave", "move outside"] {
@@ -254,32 +247,38 @@ fn hold_button_ignores_other_mouse_events_from_the_same_seat() {
 
 fn swipe_tree() -> (Ui, [NodeId; 3]) {
     let source = r#"@fret(1)
-    action toggled(Object)
-    template Main {
-        col {
-            button { key: "primary"; width: 70px; height: 24px }
-            tree_view {
-                key: "tree"
-                row-template: "Row"; row-height: 24; row-overscan: 0
-                swipe-toggle: true
-                width: 200px; height: 144px
-                on toggle(request) => emit toggled(request)
-                scroll_view {
-                    width: 100%; height: 100%
-                    scroll-axis: "vertical"
-                    host_slot @part(content) { key: "content" }
-                }
-            }
+action toggled(key: String, checked: Bool)
+component SwipeTree() wraps headless::TreeView {
+    event toggle(key: String, checked: Bool)
+    col(
+        key: "tree",
+        row_template: "Row",
+        row_height: 24,
+        row_overscan: 0,
+        swipe_toggle: true,
+        w: 200px,
+        h: 144px,
+    ) {
+        scroll_view(w: 100%, h: 100%, axis: .y) {
+            host_slot(key: "content", w: .fill, h: .fit) as part content
         }
     }
-    template Row {
-        state row_key: RowKey = ""
-        state label: String = ""
-        box @part(item) {
-            width: 200px; height: 24px
-            box @part(toggle) { key: "toggle"; width: 28px; height: 24px }
+}
+export component Main() {
+    col {
+        button(key: "primary", w: 70px, h: 24px)
+        SwipeTree {
+            on toggle(key: row, checked: next) => emit toggled(key: row, checked: next)
         }
     }
+}
+export component Row() {
+    state row_key: String = ""
+    state label: String = ""
+    row(w: 200px, h: 24px) as export part item {
+        row(key: "toggle", w: 28px, h: 24px) as export part toggle
+    }
+}
     "#;
     let mut ui = Ui::mount(source, &[]);
     let id = ui.control("tree");
@@ -374,16 +373,14 @@ fn tree_swipe_retires_on_owner_cancel_or_surface_blur() {
 fn input_capture() -> Ui {
     Ui::mount(
         r#"@fret(1)
-        extern binding: String
-        action capture_cancelled()
-        template Main {
-            input_capture {
-                key: "capture"
-                value <=> binding
-                on cancel => emit capture_cancelled()
-                button @part(trigger) { key: "trigger"; width: 100px; height: 32px }
-            }
-        }
+extern binding: String
+action capture_cancelled()
+export component Main() {
+    input_capture(key: "capture", value <=> binding) {
+        on cancel => emit capture_cancelled()
+        button(key: "trigger", w: 100px, h: 32px) as export part trigger
+    }
+}
         "#,
         &[("binding", "Key(E)".into())],
     )
@@ -470,18 +467,16 @@ fn input_capture_ignores_the_index_key_from_a_reset_session() {
 fn slot_transfer_disabling_cancels_the_pickup_once() {
     let mut ui = Ui::mount(
         r#"@fret(1)
-        extern enabled: Bool
-        action picked(RowKey)
-        action transfer_cancelled(RowKey)
-        template Main {
-            slot_transfer {
-                key: "inventory"
-                enabled: enabled
-                on pickup(key) => emit picked(key)
-                on cancel(key) => emit transfer_cancelled(key)
-                box @part(slot) { key: "slot"; item-key: "sword"; width: 50px; height: 50px }
-            }
-        }
+extern enabled: Bool
+action picked(String)
+action transfer_cancelled(String)
+export component Main() {
+    slot_transfer(key: "inventory", enabled: enabled) {
+        on pickup(key) => emit picked(key)
+        on cancel(key) => emit transfer_cancelled(key)
+        row(key: "slot", item_key: "sword", w: 50px, h: 50px) as export part slot
+    }
+}
         "#,
         &[("enabled", UiValue::Bool(true))],
     );
@@ -529,14 +524,10 @@ fn slot_transfer_disabling_cancels_the_pickup_once() {
 const TYPEWRITER: &str = r#"@fret(1)
 extern reduced: Bool
 action completed()
-template Main {
-    typewriter {
-        key: "typewriter"
-        text: "Hello"
-        speed: 10
-        reduced-motion: reduced
+export component Main() {
+    typewriter(key: "typewriter", text: "Hello", speed: 10, reduced_motion: reduced) {
         on complete => emit completed()
-        text("Hello") @part(text) { key: "text" }
+        text("Hello", key: "text") as export part text
     }
 }
 "#;

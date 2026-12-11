@@ -405,7 +405,29 @@ impl DataStore {
             store.settle_on(None, single_tree(groups))
         })?;
 
-        let mount_count = groups.iter().map(|group| group.mounts.len()).sum();
+        let mount_count: usize = groups.iter().map(|group| group.mounts.len()).sum();
+        for _ in 0..mount_count.saturating_add(32) {
+            let revision = self.staged_revision();
+            let result = self.prepare_mount_admissions(groups, batch, controllers, mount_count);
+            if revision == self.staged_revision() {
+                return result.and_then(|()| self.validate_gpu_reservations());
+            }
+            self.restart_mount_admission();
+        }
+        Err(invalid(
+            Span::default(),
+            "resident mount admission inputs do not settle",
+        )
+        .into())
+    }
+
+    fn prepare_mount_admissions(
+        &mut self,
+        groups: &mut [TreeMounts<'_, '_>],
+        batch: &MountBatch,
+        controllers: &mut impl MountPublication,
+        mount_count: usize,
+    ) -> Checked<()> {
         let mut candidates = SmallVec::<[_; 4]>::with_capacity(mount_count);
         for TreeMounts {
             tree,
@@ -455,30 +477,15 @@ impl DataStore {
             tree.defer_observer_invalidations(|tree| {
                 for (mount, plan) in mounts.iter().zip(plans.iter_mut()) {
                     if let Some(plan) = plan {
+                        #[cfg(feature = "source")]
+                        if mount.mounted_bundle.is_some() {
+                            self.prepare_bundle_frame(tree, mount, plan, controllers)?;
+                        }
                         self.admit_frame_mount(tree, mount, plan, controllers)?;
                     }
                 }
                 Ok::<_, crate::sandbox::ValidationIssue>(())
             })?;
-        }
-        // Resident admission can stage additional inputs for another mount.
-        #[cfg(feature = "source")]
-        for TreeMounts {
-            tree,
-            mounts,
-            plans,
-            ..
-        } in &mut *groups
-        {
-            for (mount, plan) in mounts.iter().zip(plans.iter_mut()) {
-                if let Some(plan) = plan
-                    && mount.mounted_bundle.is_some()
-                {
-                    (plan.bundle, _) = self.prepare_mount(mount.token, |store| {
-                        mount.prepare_bundle_update(tree, store, plan.replacement.as_deref(), false)
-                    })?;
-                }
-            }
         }
         self.check_affected_mounts(
             |id| {
@@ -492,8 +499,7 @@ impl DataStore {
                     .iter()
                     .any(|group| group.mounts.iter().any(|mount| mount.token == owner))
             },
-        )?;
-        self.validate_gpu_reservations()
+        )
     }
 
     fn settle_mount_candidates(
@@ -574,6 +580,13 @@ impl DataStore {
                 let roots = desired.nodes.0.as_slice();
                 (roots, retained_candidate_paths(tree, mount, program, roots))
             }),
+            #[cfg(feature = "source")]
+            bundle: mount.mounted_bundle.as_ref().and_then(|current| {
+                plan.bundle
+                    .as_ref()
+                    .and_then(|bundle| bundle.structure())
+                    .map(|structure| structure.controller_view(current))
+            }),
         };
         if let Some(admission) = admission {
             self.prepare_mount(MountToken::default(), |store| {
@@ -583,10 +596,77 @@ impl DataStore {
             })?;
         }
         if resident {
-            let closing = controllers.prepare_resident_mounts(tree, self, mount, &candidate)?;
+            let (closing, _) = self.prepare_mount(MountToken::default(), |store| {
+                controllers
+                    .prepare_resident_mounts(tree, store, mount, &candidate)
+                    .map_err(Into::into)
+            })?;
             plan.closing_layers.extend(closing);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "source")]
+    fn prepare_bundle_frame(
+        &mut self,
+        tree: &mut UiTree,
+        mount: &MountedBlueprint,
+        plan: &mut PreparedApply,
+        controllers: &mut impl MountPublication,
+    ) -> Checked<()> {
+        use crate::runtime::mount::BundleReconcile;
+        let current = mount.mounted_bundle.as_ref().expect("bundle mount");
+        let program = plan.replacement.as_ref().unwrap_or(&mount.program);
+        let force = controllers.pending(tree, self, mount)
+            || self
+                .mount_changes(mount.token)
+                .is_some_and(|changes| changes.structural_dirty)
+            || plan.replacement.is_some()
+                && (controllers.has_resident_mounts(mount, true)
+                    || controllers.admission(mount).is_some());
+        let mut dormant = None;
+        for _ in 0..96 {
+            let (mut prepared, _) = self.prepare_mount(mount.token, |store| {
+                let retained_output =
+                    |node, name: &str| controllers.retained_output(mount, node, name);
+                mount.prepare_bundle_update(
+                    tree,
+                    store,
+                    plan.replacement.as_deref(),
+                    BundleReconcile {
+                        force: force || dormant.is_some(),
+                        dormant_children: dormant.as_ref(),
+                        retained_output: Some(&retained_output),
+                        defer_admission: true,
+                        ..Default::default()
+                    },
+                )
+            })?;
+            if let Some(crate::runtime::mount::PreparedBundleUpdate::Structure(structure)) =
+                &mut prepared
+            {
+                let next =
+                    structure.prepare_controllers(current, Some(program), |candidate, edits| {
+                        controllers.prepare(tree, self, mount, candidate, edits);
+                    });
+                if let Some(next) = next {
+                    dormant = Some(next);
+                    continue;
+                }
+                self.prepare_mount(mount.token, |store| {
+                    current
+                        .admit_reconciliation(tree, store, structure)
+                        .map_err(|error| mount.bundle_runtime_issue(&program.source, &error))
+                })?;
+                plan.closing_layers
+                    .extend_from_slice(structure.closing_layers());
+            } else {
+                current.collect_closing_layers(tree, self, &mut plan.closing_layers);
+            }
+            plan.bundle = prepared;
+            return Ok(());
+        }
+        Err(invalid(Span::default(), "controller panel mounts do not settle").into())
     }
 
     fn prepare_frame_mount(
@@ -655,6 +735,8 @@ impl DataStore {
         {
             let mut outputs = SmallVec::new();
             let mut overrides = FxHashMap::default();
+            #[cfg(feature = "source")]
+            let mut bundle_overrides = FxHashMap::default();
             let mut pending: SmallVec<[_; 16]> = ControllerCandidate::siblings(
                 tree,
                 mount,
@@ -667,13 +749,17 @@ impl DataStore {
             .collect();
             while let Some(candidate) = pending.pop() {
                 pending.extend(candidate.children(tree, mount).rev());
-                if !candidate.node.node.controller_outputs.is_empty()
+                let node = candidate.desired().expect("expanded candidate");
+                if !node.node.controller_outputs.is_empty()
                     || force_reconcile
                     || program.is_some()
-                    || candidate.program.custom_tag(candidate.tag()).is_some()
+                    || candidate
+                        .source_program()
+                        .custom_tag(candidate.tag())
+                        .is_some()
                 {
                     let path = candidate.path.clone();
-                    let node = candidate.node;
+                    let site = candidate.site;
                     controller_inputs.extend(
                         node.node
                             .properties()
@@ -692,10 +778,12 @@ impl DataStore {
                         mount,
                         candidate,
                         &mut ControllerProjections {
-                            node,
+                            site,
                             path: &path,
                             outputs: &mut outputs,
                             overrides: &mut overrides,
+                            #[cfg(feature = "source")]
+                            bundle_overrides: &mut bundle_overrides,
                         },
                     );
                 }
@@ -757,7 +845,8 @@ fn retained_candidate_paths(
         if let Some(node) = candidate.previous() {
             retained.insert(node, candidate.path.clone());
             if candidate
-                .node
+                .desired()
+                .expect("expanded candidate")
                 .controller_children_mounted
                 .unwrap_or_else(|| !mount.dormant_children.contains(&node))
             {

@@ -1,15 +1,15 @@
 # Fret fuzz targets
 
 The standalone workspace exercises headless `fret-data`, `fret-core`, `fret-cpu`,
-`fret-a11y`, `fret-syntax`, `fret-tooling`, and `fret-test` entry points with
+`fret-a11y`, `fret-syntax`, `fret-compiler`, `fret-loader`, `fret-tooling`, and `fret-test` entry points with
 bounded inputs (`MAX_INPUT_BYTES = 4096`, `MAX_FRETB_BYTES = 16384`):
 
 - `parse_blueprint` — `.fret` parser and recovery diagnostics.
-- `parse_expr` — reactive expression parser and path interning.
+- `parse_expr` — reactive `@fret(1)` expression parser and lossless roundtrip checks.
 - `patch_ops` — JSON `PatchOp` sandbox admission and atomic rollback.
 - `asset_uri` — canonical `AssetUri` parsing and roundtrip checks.
 - `stateful_ui` — bounded stateful UI operation sequences shared with `fret-test` property shrinking.
-- `decode_fretb` — `.fretb` v1/v2 container framing, digest, proof, manifest pin, TOC, template record, sandbox admission, and `.fretsym` debug map decoding.
+- `decode_fretb` — ABI v1 `.fretb` and `.fretpak` container framing, BLAKE3-128 digests, 14-section directory/pool verification, static admission, and runtime sandbox mounting.
 - `layout_bidi` — adversarial layout constraints (`NaN`/`Inf`/negative/deep nesting), RTL toggles, and BiDi/CJK/ZWJ IME editing invariants.
 - `cpu_raster` — adversarial `DrawList` commands (including unbalanced clips/layers/transforms, blurs, masks, textures, and invalid targets) plus post-error `CpuUiRenderer` reuse recovery.
 - `a11y_actions` — incremental `fret-a11y` tree updates, modal occlusion, relations, virtual viewports, deleted/synthetic targets, and AccessKit `ActionRequest` reachability.

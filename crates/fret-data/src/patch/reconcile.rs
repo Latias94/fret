@@ -263,11 +263,29 @@ data_records! { [Default] pub(crate) struct MountChanges {
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
     live_binding_parts: Box<[&'static str]>,
     subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
+    pub(crate) resumed_bindings: SmallVec<[NodeId; 4]>,
     presence_changed: SmallVec<[NodeId; 4]>, presence: FxHashMap<NodeId, super::PresenceProperties>,
     material_layouts: FxHashMap<NodeId, crate::asset::material::MaterialLayoutDigest>,
     pub(crate) proved_containers: FxHashSet<NodeId>,
 } }
 impl MountChanges {
+    pub(crate) fn set_subtree_bindings(
+        &mut self,
+        node: NodeId,
+        policy: SubtreeBindings,
+        resume_bundle: bool,
+    ) -> bool {
+        let previous = match policy {
+            SubtreeBindings::FollowVisibility => self.subtree_bindings.remove(&node),
+            _ => self.subtree_bindings.insert(node, policy),
+        }
+        .unwrap_or(SubtreeBindings::FollowVisibility);
+        if resume_bundle && previous == SubtreeBindings::Suspend && policy != previous {
+            self.resumed_bindings.push(node);
+        }
+        previous != policy
+    }
+
     pub(super) fn set_material_layout(
         &mut self,
         id: NodeId,
@@ -310,6 +328,8 @@ impl MountChanges {
                 .is_some_and(|name| self.live_binding_parts.contains(&name));
         pub(crate) fn suspends_bindings(&self, id: NodeId) -> bool =
             self.subtree_bindings.get(&id) == Some(&SubtreeBindings::Suspend);
+        #[cfg(feature = "source")]
+        pub(crate) fn has_subtree_bindings(&self) -> bool = !self.subtree_bindings.is_empty();
         pub(crate) fn changed(&mut self, id: NodeId) -> () = { self.record(id, Change::Properties); };
         fn part_changed(&mut self, id: NodeId) -> () = {
             if self.track_changes && self.pending.get(&id) != Some(&Change::Spawned) {
@@ -438,6 +458,7 @@ impl MountChanges {
             self.semantics.remove(&id);
             self.configuration.remove(&id);
             self.subtree_bindings.remove(&id);
+            self.resumed_bindings.retain(|&mut node| node != id);
             if self.track_changes {
                 self.sessions_reset.remove(&id);
                 if self.pending.remove(&id) != Some(Change::Spawned) || host_container {
@@ -950,18 +971,16 @@ impl MountedBlueprint {
         node: NodeId,
         policy: SubtreeBindings,
     ) -> bool {
-        #[cfg(feature = "source")]
-        if self.mounted_bundle.is_some() {
-            return false;
-        }
         if !self.is_live_node(node) || self.ensure_mounted(store).is_err() {
             return false;
         }
-        let policies = &mut store.mount_changes_mut(self.token).subtree_bindings;
-        match policy {
-            SubtreeBindings::FollowVisibility => policies.remove(&node).is_some(),
-            _ => policies.insert(node, policy) != Some(policy),
-        }
+        #[cfg(feature = "source")]
+        let resume_bundle = self.mounted_bundle.is_some();
+        #[cfg(not(feature = "source"))]
+        let resume_bundle = false;
+        store
+            .mount_changes_mut(self.token)
+            .set_subtree_bindings(node, policy, resume_bundle)
     }
 
     /// Schedules authored children to unmount or remount at the next flush. The owning part
@@ -972,12 +991,14 @@ impl MountedBlueprint {
         node: NodeId,
         mounted: bool,
     ) -> bool {
-        #[cfg(feature = "source")]
-        if self.mounted_bundle.is_some() {
-            return false;
-        }
         if !self.is_live_node(node) || self.ensure_mounted(store).is_err() {
             return false;
+        }
+        #[cfg(feature = "source")]
+        if let Some(bundle) = &mut self.mounted_bundle {
+            let changed = bundle.set_children_mounted(node, mounted);
+            store.mount_changes_mut(self.token).structural_dirty |= changed;
+            return changed;
         }
         let changed = if mounted {
             self.dormant_children.remove(&node)
@@ -992,6 +1013,10 @@ impl MountedBlueprint {
 
     /// Resolves a row template in the declaring file's namespace. Qualified names resolve directly.
     pub fn resolve_entry_template(&self, id: NodeId, name: &str) -> Option<&str> {
+        #[cfg(feature = "source")]
+        if let Some(bundle) = &self.mounted_bundle {
+            return controller::resolve_bundle_row_template(&self.program, bundle, id, name);
+        }
         resolve_row_template(&self.program, self.nodes.get(id)?, name)
     }
 
@@ -1359,13 +1384,21 @@ impl MountedBlueprint {
     }
 
     #[doc(hidden)]
-    pub fn pending_binding_nodes(
+    pub fn visit_pending_binding_nodes(
         &self,
         tree: &UiTree,
         store: &DataStore,
         include: impl FnMut(NodeId, &str) -> bool,
-    ) -> SmallVec<[NodeId; 16]> {
-        store.pending_binding_nodes(tree, self.token, include)
+        visit: impl FnMut(NodeId),
+    ) {
+        #[cfg(feature = "source")]
+        if let Some(bundle) = &self.mounted_bundle {
+            return bundle.visit_pending_control_bindings(store, include, visit);
+        }
+        store
+            .pending_binding_nodes(tree, self.token, include)
+            .into_iter()
+            .for_each(visit);
     }
 
     #[doc(hidden)]
@@ -2008,7 +2041,8 @@ accessors! {
             environment,
             input: (options.presentation_seat != SeatId::PRIMARY || !options.input_roles.is_empty())
                 .then_some((options.presentation_seat, options.input_roles)),
-            ..Default::default()
+            #[cfg(feature = "source")]
+            materials: Vec::new(),
         };
         let mut mounted = empty_mount(tree.id(), store.id(), program, token, namespace);
         mounted.surface = surface;

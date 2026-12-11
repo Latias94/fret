@@ -18,7 +18,7 @@ use fret_core::{
     ScrollSample, ScrollSourceId, SeatId, Transform2d, TreeId, UiAction, UiTree,
     behaviors::{Animation, AnimationIterations, KeyframeTrack, MotionProperty},
     input::PointerPhase,
-    layout::{Direction, Display, LayoutPass, Length, Overflow, ViewportMetrics},
+    layout::{Direction, Display, LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
     paint::PaintCache,
     text::TextLayoutCache,
@@ -47,6 +47,9 @@ impl Scene {
         let mut tree = UiTree::new();
         tree.set_root_language(direction, None);
         let mut store = DataStore::new();
+        for extern_path in ["shown", "expanded"] {
+            store.path(extern_path);
+        }
         let mut base = BaseRuntime::default();
         let mount = base
             .mount(
@@ -101,7 +104,7 @@ impl Scene {
     }
 
     fn external(&mut self, path: &str, value: bool) {
-        let path = self.store.path(path);
+        let path = self.store.find_path(path).unwrap();
         assert!(self.store.set(path, UiValue::Bool(value)));
         self.flush();
         self.layout();
@@ -216,14 +219,16 @@ state checked: Bool = false
 action dismiss() = "dismiss"
 action request(Bool) = "request"
 action background() = "background"
-template Main {
-    box { width: 480px; height: 360px
-        button { key: "background"; width: 80px; height: 24px; on click => emit background() }
-        dialog { key: "dialog"; open: shown; dismiss-on-backdrop: true
-            box @part(content) { key: "panel"; width: 160px; height: 100px
+export component Main() {
+    row(w: 480px, h: 360px) {
+        button(key: "background", w: 80px, h: 24px) {
+            on click => emit background()
+        }
+        dialog(key: "dialog", open: shown, dismiss_on_backdrop: true) {
+            row(key: "panel", w: 160px, h: 100px) as export part content {
                 on dismiss => emit dismiss()
-                toggle { key: "option"; value <=> checked
-                    box @part(trigger) { key: "inside"; width: 40px; height: 24px }
+                toggle(key: "option", value <=> checked) {
+                    row(key: "inside", w: 40px, h: 24px) as export part trigger
                 }
             }
         }
@@ -316,8 +321,8 @@ fn delegated_dismiss_consumes_only_the_current_opening_and_blocks_the_backdrop_c
 #[test]
 fn rejected_bool_port_close_leaves_the_focus_and_opening_intact() {
     let source = DIALOG.replace(
-        "open: shown",
-        "open: shown; on open_change(value) => emit request(value)",
+        "dismiss_on_backdrop: true) {",
+        "dismiss_on_backdrop: true) {\n            on open_change(value) => emit request(value)",
     );
     let mut scene = Scene::new(&source);
     scene.external("shown", true);
@@ -357,11 +362,11 @@ fn rejected_bool_port_close_leaves_the_focus_and_opening_intact() {
 
 const TOAST: &str = r#"
 @fret(1)
-template Main {
-    box { width: 480px; height: 360px
-        toast_viewport { key: "deck"; width: 150px; height: 40px
-            box @part(item) { key: "card"; width: 150px; height: 40px
-                box { key: "grab"; width: 40px; height: 40px }
+export component Main() {
+    row(w: 480px, h: 360px) {
+        toast_viewport(key: "deck", w: 150px, h: 40px) {
+            row(key: "card", w: 150px, h: 40px) as export part item {
+                row(key: "grab", w: 40px, h: 40px)
             }
         }
     }
@@ -591,11 +596,11 @@ fn tooltip_wakes_at_its_absolute_dwell_and_warm_deadlines() {
     let mut scene = Scene::new(
         r#"
         @fret(1)
-        template Main {
-            box { width: 480px; height: 360px
-                tooltip { key: "tip"; delay: 500
-                    box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
-                    box @part(content) { key: "content"; width: 60px; height: 24px }
+        export component Main() {
+            row(w: 480px, h: 360px) {
+                tooltip(key: "tip", delay: 500ms) {
+                    row(key: "trigger", w: 100px, h: 30px) as export part trigger
+                    row(key: "content", w: 60px, h: 24px) as export part content
                 }
             }
         }
@@ -639,15 +644,19 @@ fn tooltip_wakes_at_its_absolute_dwell_and_warm_deadlines() {
 
 const INDICATOR: &str = r#"
 @fret(1)
-template Main {
-    tabs { key: "tabs"; orientation: "horizontal"; indicator-space: "transformed"
-        indicator-duration: 160; default-value: "a"
-        box @part(strip) { key: "strip"; flex-direction: "row"; width: 260px; height: 210px
-            padding: 4px; border: 2px
-            box @part(tab) { key: "c"; item-key: "c"; width: 54px; height: 30px }
-            box @part(tab) { key: "a"; item-key: "a"; width: 66px; height: 42px }
-            box @part(tab) { key: "b"; item-key: "b"; width: 82px; height: 52px }
-            box @part(indicator) { key: "marker"; position: "absolute"; width: 3px; height: 3px; background: #ffffff }
+export component Main() {
+    tabs(
+        key: "tabs",
+        orientation: "horizontal",
+        indicator_space: "transformed",
+        indicator_duration: 160,
+        default_value: "a",
+    ) {
+        row(key: "strip", w: 260px, h: 210px, pad: 4px, border: 2px) as export part strip {
+            row(key: "c", item_key: "c", w: 54px, h: 30px) as export part tab
+            row(key: "a", item_key: "a", w: 66px, h: 42px) as export part tab
+            row(key: "b", item_key: "b", w: 82px, h: 52px) as export part tab
+            row(key: "marker", w: 3px, h: 3px, bg: #ffffff) as export part indicator
         }
     }
 }
@@ -768,29 +777,19 @@ fn transformed_tab_indicator_tracks_an_animated_header_without_layout() {
 
 #[test]
 fn transformed_tab_indicator_shares_the_headers_scroll_overshoot() {
-    let mut scene = Scene::new(INDICATOR);
+    let source = INDICATOR.replace(
+        r#"row(key: "strip", w: 260px, h: 210px, pad: 4px, border: 2px) as export part strip {"#,
+        r#"scroll_view(key: "strip", w: 155px, h: 210px, axis: .x) as export part strip {
+            row(w: 260px, h: 210px, pad: 4px, border: 2px) {"#,
+    ).replace(
+        "as export part indicator\n        }",
+        "as export part indicator\n            }\n        }",
+    );
+    let mut scene = Scene::new(&source);
     let root = scene.root();
     let strip = scene.node("strip");
     let header = scene.node("a");
     let marker = scene.node("marker");
-    scene
-        .tree
-        .node_mut(strip)
-        .unwrap()
-        .edit_style(|style| {
-            style.width = Length::Px(155.0);
-            style.overflow_x = Overflow::Scroll;
-        })
-        .unwrap();
-    for key in ["a", "b", "c"] {
-        let node = scene.node(key);
-        scene
-            .tree
-            .node_mut(node)
-            .unwrap()
-            .edit_style(|style| style.flex_shrink = 0.0)
-            .unwrap();
-    }
     scene.layout();
     assert!(scene.tree.scroll_limit(strip)[0] > 0.0);
     let anchor = scene.tree.bounds(marker);
@@ -843,7 +842,7 @@ fn tab_indicator_keeps_both_edge_velocities_and_animates_without_layout() {
         let source = if vertical {
             INDICATOR
                 .replace("\"horizontal\"", "\"vertical\"")
-                .replace("\"row\"", "\"column\"")
+                .replace("row(key: \"strip\"", "col(key: \"strip\"")
         } else {
             INDICATOR.to_owned()
         };
@@ -1022,16 +1021,18 @@ fn toast_swipe_cannot_dismiss_after_the_pressed_occupant_retires() {
 
 const TABS: &str = r#"
 @fret(1)
-state selected: RowKey = "a"
-action select(RowKey) = "select"
-action close(RowKey) = "close"
-template Main {
-    tabs { key: "tabs"; value: selected
+state selected: String = "a"
+action select(String) = "select"
+action close(String) = "close"
+export component Main() {
+    tabs(key: "tabs", value: selected) {
         on change(value) => emit select(value)
-        on close(tab) => emit close(tab.key)
-        box @part(tab) { key: "a"; width: 48px; height: 24px }
-        box @part(tab) { key: "b"; width: 48px; height: 24px }
-        box @part(tab) { key: "c"; width: 48px; height: 24px }
+        on close(key) => emit close(key)
+        row as export part strip {
+            row(key: "a", w: 48px, h: 24px) as export part tab
+            row(key: "b", w: 48px, h: 24px) as export part tab
+            row(key: "c", w: 48px, h: 24px) as export part tab
+        }
     }
 }
 "#;
@@ -1073,20 +1074,22 @@ fn two_way_tabs_commit_selection_and_drop_a_retired_middle_press() {
     scene.activate("b");
     scene.flush();
     assert_eq!(scene.value(tabs).as_str(), Some("b"));
-    let path = scene
-        .store
-        .find_path(&scene.mount.namespace().qualify("selected"))
-        .unwrap();
+    let path = scene.mount.state_path(None, "selected").unwrap();
     assert_eq!(scene.store.get(path).and_then(UiValue::as_str), Some("b"));
     scene.layout();
     let point = scene.point("b");
+    assert_eq!(
+        scene.tree.hit_test(scene.root(), point),
+        Some(scene.node("b"))
+    );
     let pointer = PointerId::Mouse;
     let down = PointerPhase::Down(PointerButton::Middle).at(pointer, point);
     let up = PointerPhase::Up(PointerButton::Middle).at(pointer, point);
     scene.input(down.clone());
     scene.tree.retire_occupant(scene.node("b")).unwrap();
     scene.input(up.clone());
-    assert!(scene.actions().is_empty());
+    let actions = scene.actions();
+    assert!(actions.is_empty(), "retired middle press: {actions:?}");
     scene.input(down);
     scene.input(up);
     assert!(
@@ -1098,11 +1101,11 @@ const DISCLOSURE: &str = r#"
 @fret(1)
 extern expanded: Bool = "expanded"
 action request(Bool) = "request"
-template Main {
-    collapsible { key: "fold"; open: expanded; reveal-duration: 0
+export component Main() {
+    collapsible(key: "fold", open: expanded, reveal_duration: 0) {
         on open_change(value) => emit request(value)
-        box @part(trigger) { key: "trigger" }
-        box @part(content) { key: "content" }
+        row(key: "trigger") as export part trigger
+        row(key: "content") as export part content
     }
 }
 "#;
@@ -1134,7 +1137,7 @@ fn disclosure_requests_open_and_atomic_two_way_writes_validate_the_trigger_occup
     );
 
     let mut two_way =
-        Scene::new(&DISCLOSURE.replace("open: expanded", "open <=> expanded; atomic-change: true"));
+        Scene::new(&DISCLOSURE.replace("open: expanded", "open <=> expanded, atomic_change: true"));
     two_way.external("expanded", false);
     let fold = two_way.control("fold");
     let trigger = two_way.node("trigger");

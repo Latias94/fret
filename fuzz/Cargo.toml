@@ -24,9 +24,11 @@ fuzzing = ["dep:libfuzzer-sys"]
 
 [dependencies]
 fret-a11y = { path = "../crates/fret-a11y" }
+fret-compiler = { path = "../crates/fret-compiler" }
 fret-core = { path = "../crates/fret-core" }
 fret-cpu = { path = "../crates/fret-cpu" }
 fret-data = { path = "../crates/fret-data" }
+fret-loader = { path = "../crates/fret-loader" }
 fret-render = { path = "../crates/fret-render" }
 fret-syntax = { path = "../crates/fret-syntax" }
 fret-test = { path = "../kits/fret-test", default-features = false, features = ["stateful"] }

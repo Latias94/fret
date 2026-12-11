@@ -9,28 +9,37 @@ use fret_core::{
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
-    DataStore, SandboxPolicy,
-    patch::{CompiledIr, MountOptions},
-    schema::EngineSchemaManifest,
+    DataStore,
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_render::DrawList;
 
 fn main() {
     let bytes = include_bytes!("../page.fretb");
-    let pins = EngineSchemaManifest::from_json(include_str!("../schema.json")).unwrap();
-    let module =
-        CompiledIr::load_fretb(bytes, &pins, &[], &SandboxPolicy::trusted(), None).unwrap();
+    let options = BundleMountOptions::default();
+    let bundle = FretBundle::from_fretb(bytes, &options.profile).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    for card in 0..64 {
-        let label = store.path(&format!("label_{card}"));
-        assert!(store.set(
-            label,
-            format!("Channel {card:02} ready for monitoring").into()
-        ));
-    }
-    let mount = module
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    let extern_paths: Vec<_> = (0..64)
+        .map(|card| {
+            let label = store.path(&format!("label_{card}"));
+            assert!(store.set(
+                label,
+                format!("Channel {card:02} ready for monitoring").into()
+            ));
+            label
+        })
+        .collect();
+    let mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                ..Default::default()
+            },
+        )
         .unwrap();
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();

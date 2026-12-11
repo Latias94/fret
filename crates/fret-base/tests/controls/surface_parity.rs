@@ -15,15 +15,53 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, UiValue,
+    BlueprintDraft, DataStore, MountId, SandboxPolicy, UiValue,
     frame::{AuthoredEdit, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::{
-        MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate,
-        patch_blueprint,
-    },
+    patch::{MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate},
 };
 use fret_render::DrawList;
+
+fn mount_with_node_budget(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    controls: &mut BaseRuntime,
+    source: &str,
+    readable_paths: &[&str],
+    writable_paths: &[&str],
+) -> MountedBlueprint {
+    let namespace = MountId("mod.limited".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.limits.max_nodes = 8;
+    for &path in readable_paths {
+        policy.allow_read(path);
+    }
+    for &path in writable_paths {
+        policy.allow_write(path);
+    }
+    let mut mount = BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_tags(
+            tree,
+            store,
+            "Root",
+            MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+                ..Default::default()
+            },
+            &policy,
+            CONTROL_TAGS,
+        )
+        .unwrap();
+    controls.attach(tree, store, &mount).unwrap();
+    let _ = mount.take_delta(store);
+    controls.flush(tree, store, &mut mount).unwrap();
+    mount
+}
+
+fn overflowing_rows() -> UiValue {
+    UiValue::from((1..=9).map(UiValue::I64).collect::<Vec<_>>())
+}
 
 #[test]
 fn pooled_nodes_keep_keys_and_rotate_semantic_identity_on_rebind() {
@@ -283,24 +321,25 @@ export component Root() {
     let projector = fret_base::ControlProjector::new(&mut tree);
     controls.take_delta();
 
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut parent,
-        parse_blueprint(
-            &parent_source
-                .replace(
-                    "row &wrapper(key: \"wrapper\")",
-                    "row &wrapper(key: \"wrapper\") as export part trigger",
-                )
-                .replace(
-                    "row &alternate(key: \"alternate\")",
-                    "row &alternate(key: \"alternate\") as export part trigger",
-                ),
+    store
+        .reload_mount_with(
+            &mut tree,
+            &mut parent,
+            parse_blueprint(
+                &parent_source
+                    .replace(
+                        "row &wrapper(key: \"wrapper\") as export part trigger",
+                        "row &wrapper(key: \"wrapper\")",
+                    )
+                    .replace(
+                        "row &alternate(key: \"alternate\")",
+                        "row &alternate(key: \"alternate\") as export part trigger",
+                    ),
+            )
+            .unwrap(),
+            &mut (),
         )
-        .unwrap(),
-    )
-    .unwrap();
+        .unwrap();
     let delta = parent.take_delta(&mut store);
     assert!(delta.parts_changed.contains(&wrapper));
     assert!(parts.sync(&mut tree, &parent, &delta, &projector));
@@ -350,9 +389,9 @@ fn surface_publication_rolls_back_earlier_mounts_and_releases_deltas_together() 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
-    let divisor = store.key::<i64>("divisor");
+    let rows = store.path("rows");
     let host = store.key::<i64>("host");
-    assert!(store.set_typed(divisor, 1));
+    assert!(store.set(rows, UiValue::from(vec![UiValue::I64(1)])));
     assert!(store.set_typed(host, 0));
     let mut first = controls
         .mount(
@@ -372,22 +411,18 @@ export component Root() {
             Default::default(),
         )
         .unwrap();
-    let mut second = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
-extern readonly divisor: Int
+    let mut second = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
+extern readonly rows: List<Int>
 export component Root() {
-    if 1 / divisor > 0 { text("Second", key: "second") }
+    for row in rows key row { text("Second", key: f"{row}") }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["rows"],
+        &[],
+    );
     let [a, b] = [first.root(), second.root()];
     let show = find_by_key(&tree, &store, &first, a, "show").unwrap();
     let visible = first.module_local_path(&store, show, "visible").unwrap();
@@ -396,9 +431,9 @@ export component Root() {
     let mut paint_cache = PaintCache::default();
     let mut draw_list = DrawList::default();
 
-    for value in [0, -1] {
-        assert!(store.set_typed(divisor, value));
-        if value == 0 {
+    for (rejected, next) in [(true, overflowing_rows()), (false, Vec::new().into())] {
+        assert!(store.set(rows, next));
+        if rejected {
             assert!(tree.trigger(show, &EventKind::Click, ChangeSource::Mouse));
         }
         let revision = store.value_revision();
@@ -425,12 +460,16 @@ export component Root() {
             }));
             delivered.push(mount.root());
         });
-        if value == 0 {
-            assert!(batch.unwrap_err().to_string().contains("zero"));
+        if rejected {
+            let error = batch.unwrap_err();
+            assert!(
+                error.message.contains("Nodes limit of 8 exceeded"),
+                "{error}"
+            );
             assert!(delivered.is_empty());
             assert_eq!(tree.len(), initial_nodes);
             assert!(find_by_key(&tree, &store, &first, a, "first").is_none());
-            assert!(find_by_key(&tree, &store, &second, b, "second").is_some());
+            assert!(find_by_key(&tree, &store, &second, b, "1").is_some());
             assert_eq!(store.value_revision(), revision);
             assert_eq!(
                 store.get(visible).and_then(|value| value.as_bool()),
@@ -451,29 +490,25 @@ fn local_proposals_and_open_host_edits_survive_rejected_admission() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let host = store.path("host_value");
     assert!(store.set(host, 10.0.into()));
-    let mut mount = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
+    let mut mount = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
 extern host_value: Number
-extern rows: List<Int>
+extern readonly rows: List<Int>
 state show: Bool = false
 export component Root() {
     toggle(key: "toggle", value <=> show) { row(key: "trigger") as export part trigger }
     row(key: "host")
     if show { for row in rows key row { text(f"{row}") } }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["host_value", "rows"],
+        &["host_value"],
+    );
     let surface = mount.root();
     let trigger = find_by_key(&tree, &store, &mount, surface, "trigger").unwrap();
     let toggle = find_by_key(&tree, &store, &mount, surface, "toggle").unwrap();
@@ -543,11 +578,10 @@ export component Root() {
         .unwrap();
     queue(&mut tree, EditPhase::Commit, 3.0);
     let revision = store.value_revision();
+    let error = publish(&mut tree, &mut store, &mut controls, &mut mount).unwrap_err();
     assert!(
-        publish(&mut tree, &mut store, &mut controls, &mut mount)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate row key")
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
     );
     assert_eq!(store.value_revision(), revision);
     assert_eq!(store.get(show), Some(&UiValue::Bool(false)));
@@ -577,21 +611,21 @@ fn reload_rolls_back_when_a_pending_controller_output_fails_admission() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let original = r#"@fret(1)
+extern readonly rows: List<Int>
 export component Root() {
     toggle &toggle(key: "toggle") { row(key: "trigger") as export part trigger }
-    text(&toggle.value, key: "sample")
+    text &sample(f"{&toggle.value ?? false}", key: "sample")
 }"#;
-    let mut mount = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(original).unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+    let mut mount = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        original,
+        &["rows"],
+        &[],
+    );
     let surface = mount.root();
     let toggle = find_by_key(&tree, &store, &mount, surface, "toggle").unwrap();
     let trigger = find_by_key(&tree, &store, &mount, surface, "trigger").unwrap();
@@ -622,11 +656,11 @@ export component Root() {
     );
     let revision = store.value_revision();
     let replacement = original.replacen(
-        "text(&toggle.value,",
-        r#"if &toggle.value {
+        r#"text &sample(f"{&toggle.value ?? false}","#,
+        r#"if (&toggle.value ?? false) {
         for row in rows key row { frame(key: row) }
     }
-    text(&toggle.value,"#,
+    text &sample(f"{&toggle.value ?? false}","#,
         1,
     );
     let error = controls
@@ -637,7 +671,10 @@ export component Root() {
             parse_blueprint(&replacement).unwrap(),
         )
         .unwrap_err();
-    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert!(
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
+    );
     assert!(std::sync::Arc::ptr_eq(mount.module(), &old_module));
     assert_eq!(store.value_revision(), revision);
     assert_eq!(
@@ -703,6 +740,63 @@ export component Root() {
 }
 
 #[test]
+fn reload_subscribes_to_an_already_edited_local_controller() {
+    let source = r#"@fret(1)
+export component Root() {
+    toggle &flag(key: "flag", default_value: false) {
+        row(key: "trigger") as export part trigger
+    }
+}
+"#;
+    let (mut controls, mut tree, mut store, mut mount) =
+        crate::common::mount(source, "Root", DataStore::new());
+    let toggle = mount.named_node("flag").unwrap();
+    let control = controls.control(toggle).unwrap();
+    let trigger = tree.find_by_key(mount.root(), "trigger").unwrap();
+    let occupant = tree.occupant_id(toggle).unwrap();
+    assert!(
+        controls
+            .handle(
+                &mut tree,
+                &mut store,
+                mount.root(),
+                ControlInput {
+                    target: trigger,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                    event: ControlEvent::Activate,
+                }
+            )
+            .is_some()
+    );
+    controls.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert!(!mount.has_controller_output(toggle, "value"));
+    let next = source.replace(
+        "\n}\n",
+        "\n    if &flag.value { text(\"Active\", key: \"active\") }\n}\n",
+    );
+    controls
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&next).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(tree.occupant_id(toggle), Some(occupant));
+    assert_eq!(controls.control(toggle), Some(control));
+    assert!(tree.find_by_key(mount.root(), "active").is_some());
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+}
+
+#[test]
 fn independent_mount_registrations_keep_projected_writes_on_the_host() {
     let source = r#"@fret(1)
 struct Row {
@@ -721,10 +815,12 @@ export component Root() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let initial = store.path("initial_rows");
-    let rows = UiValue::from(vec![UiValue::from(std::collections::BTreeMap::from([
-        ("id".into(), UiValue::U64(2)),
-        ("enabled".into(), UiValue::Bool(false)),
-    ]))]);
+    let rows = UiValue::List(
+        [UiValue::List(
+            [UiValue::U64(2), UiValue::Bool(false)].into(),
+        )]
+        .into(),
+    );
     assert!(store.set(initial, rows.clone()));
     let mut fixtures = [(); 2].map(|_| {
         let mount = controls
@@ -1037,7 +1133,7 @@ fn single_mount_reload_cannot_publish_unadmitted_peer_structure() {
     let mut store = DataStore::new();
     let mut controls = BaseRuntime::default();
     let rows = store.path("rows");
-    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(rows, overflowing_rows()));
     let first = |text| parse_blueprint(text).unwrap();
     let mut first_mount = controls
         .mount(
@@ -1048,24 +1144,20 @@ fn single_mount_reload_cannot_publish_unadmitted_peer_structure() {
             Default::default(),
         )
         .unwrap();
-    let mut peer = controls
-        .mount(
-            &mut tree,
-            &mut store,
-            parse_blueprint(
-                r#"@fret(1)
-extern rows: List<Int>
+    let mut peer = mount_with_node_budget(
+        &mut tree,
+        &mut store,
+        &mut controls,
+        r#"@fret(1)
+extern readonly rows: List<Int>
 state show: Bool = false
 export component Root() {
     toggle(key: "toggle", value <=> show) { row(key: "change") as export part trigger }
     if show { for row in rows key row { text(f"{row}") } }
 }"#,
-            )
-            .unwrap(),
-            "Root",
-            Default::default(),
-        )
-        .unwrap();
+        &["rows"],
+        &[],
+    );
     let peer_root = peer.root();
     let change = find_by_key(&tree, &store, &peer, peer_root, "change").unwrap();
     let toggle = find_by_key(&tree, &store, &peer, peer_root, "toggle").unwrap();
@@ -1099,12 +1191,12 @@ export component Root() {
             .map(|text| text.as_str()),
         Some("original")
     );
+    let error = controls
+        .flush(&mut tree, &mut store, &mut peer)
+        .unwrap_err();
     assert!(
-        controls
-            .flush(&mut tree, &mut store, &mut peer)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate row key")
+        error.message.contains("Nodes limit of 8 exceeded"),
+        "{error}"
     );
 
     struct NoKit;
@@ -1235,6 +1327,251 @@ export component Root() {{
         .unwrap();
     assert_eq!(kit.commits, 1);
     assert_eq!(kit.slot, Some(slot));
+
+    let bound = parse_blueprint(
+        r#"@fret(1)
+extern readonly slot_key: String
+export component Root() {
+    toggle(key: "owner") { row(key: "slot", item_key: slot_key) as export part trigger }
+}
+"#,
+    )
+    .unwrap();
+    let path = store.path("slot_key");
+    assert!(store.set(path, "2".into()));
+    let mut peer = controls
+        .mount(&mut tree, &mut store, bound, "Root", Default::default())
+        .unwrap();
+    let peer_slot = tree.find_by_key(peer.root(), "slot").unwrap();
+    let live_module = std::sync::Arc::clone(mount.module());
+    let live_revision = store.value_revision();
+    store.enable_ingress().submit(path, "bad".into());
+    let error = controls
+        .reload_with_mount_admission(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            blueprint("3"),
+            [&mut peer],
+            &mut kit,
+        )
+        .unwrap_err();
+    assert!(error.message.contains("unique numeric slot key"), "{error}");
+    assert_eq!(kit.commits, 1);
+    assert!(std::sync::Arc::ptr_eq(mount.module(), &live_module));
+    assert_eq!(store.value_revision(), live_revision);
+    assert_eq!(store.get(path), Some(&UiValue::from("2")));
+    assert_eq!(
+        peer.active_prop(&store, peer_slot, "item-key"),
+        Some("2".into())
+    );
+    assert!(store.has_pending_ingress());
+}
+
+#[test]
+fn late_resident_write_rechecks_an_earlier_mount_before_publication() {
+    use fret_data::{PathId, patch::MountPublication};
+
+    struct Resident {
+        earlier: NodeId,
+        path: PathId,
+        observations: Vec<UiValue>,
+    }
+
+    impl MountPublication for Resident {
+        fn has_resident_mounts(&self, _: &MountedBlueprint, _: bool) -> bool {
+            true
+        }
+
+        fn prepare_resident_mounts(
+            &mut self,
+            tree: &mut UiTree,
+            store: &mut DataStore,
+            mount: &MountedBlueprint,
+            candidate: &ResidentMountCandidate<'_>,
+        ) -> Result<smallvec::SmallVec<[NodeId; 4]>, fret_data::BlueprintError> {
+            if mount.root() != self.earlier {
+                let _ = store.set(self.path, "invalid".into());
+                return Ok(Default::default());
+            }
+            let control = candidate.controllers(tree, "toggle").next().unwrap();
+            let trigger = control
+                .owned_parts(tree, mount)
+                .find(|part| part.is_part("trigger"))
+                .unwrap();
+            let key = trigger.property(store, "item-key").unwrap();
+            self.observations.push(key.clone());
+            if key
+                .as_str()
+                .and_then(|key| key.parse::<u64>().ok())
+                .is_none()
+            {
+                return Err(fret_data::BlueprintError::new(
+                    trigger.span(),
+                    "resident requires a numeric slot key",
+                ));
+            }
+            Ok(Default::default())
+        }
+    }
+
+    let source = r#"@fret(1)
+extern readonly slot_key: String
+export component Root() {
+    toggle(key: "owner") { row(key: "slot", item_key: slot_key) as export part trigger }
+    host_slot(key: "child")
+}
+"#;
+    let mut store = DataStore::new();
+    let path = store.path("slot_key");
+    assert!(store.set(path, "1".into()));
+    let (mut base, mut tree, mut store, mut earlier) = crate::common::mount(source, "Root", store);
+    let mut later = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint("@fret(1)\nexport component Root() { row }").unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    tree.append_child(earlier.host_slot("child").unwrap(), later.root())
+        .unwrap();
+    let revision = store.value_revision();
+    let original = std::sync::Arc::clone(earlier.module());
+    let mut resident = Resident {
+        earlier: earlier.root(),
+        path,
+        observations: Vec::new(),
+    };
+    let error = store
+        .reload_mount_group_with(
+            &mut tree,
+            &mut earlier,
+            parse_blueprint(source).unwrap(),
+            [&mut later],
+            &mut resident,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("resident requires a numeric slot key"),
+        "{error}"
+    );
+    assert_eq!(
+        resident.observations,
+        [UiValue::from("1"), UiValue::from("invalid")]
+    );
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(store.get(path), Some(&UiValue::from("1")));
+    assert!(std::sync::Arc::ptr_eq(earlier.module(), &original));
+}
+
+#[test]
+fn closing_layer_freezes_a_child_mount_before_its_first_exit_sample() {
+    let parent_source = r#"@fret(1)
+extern open: Bool
+keyframes exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+skin Closing { @animation(frames: exit, track: "exit", duration: 100ms, curve: .linear, phase: .exit) }
+export component Root() {
+    popover(key: "popup", open: open) {
+        row(w: 60px, h: 30px) as export part trigger
+        row &content(w: 120px, h: 40px, skin: Closing) as export part content {
+            host_slot(key: "nested")
+        }
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let open = store.path("open");
+    let title = store.path("title");
+    assert!(store.set(open, true.into()));
+    assert!(store.set(title, "Open".into()));
+    let (mut base, mut tree, mut store, mut parent) =
+        crate::common::mount(parent_source, "Root", store);
+    let child_source =
+        "@fret(1)\nextern readonly title: String\nexport component Root() { text &title(title) }";
+    let mut child = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(child_source).unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let content = parent.named_node("content").unwrap();
+    let label = child.named_node("title").unwrap();
+    tree.append_child(parent.host_slot("nested").unwrap(), child.root())
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::default();
+    let mut draws = DrawList::default();
+    let root = parent.root();
+    let frame_input =
+        || SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 160.0]), 1.0, 0.0);
+    let flush = |base: &mut BaseRuntime,
+                 tree: &mut UiTree,
+                 store: &mut DataStore,
+                 parent: &mut MountedBlueprint,
+                 child: &mut MountedBlueprint,
+                 text: &mut TextLayoutCache,
+                 paint: &mut PaintCache,
+                 draws: &mut DrawList| {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree,
+                store,
+                text,
+                paint_cache: paint,
+                draw_list: draws,
+            },
+            base,
+        )
+        .step(frame_input(), [child, parent])
+        .unwrap();
+    };
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(tree.layer_open_generation(content).is_some());
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Open");
+    let ingress = store.enable_ingress();
+    ingress.submit(open, false.into());
+    ingress.submit(title, "Must wait".into());
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(tree.is_exiting_snapshot(content));
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Open");
+    ingress.submit(open, true.into());
+    flush(
+        &mut base,
+        &mut tree,
+        &mut store,
+        &mut parent,
+        &mut child,
+        &mut text,
+        &mut paint,
+        &mut draws,
+    );
+    assert!(!tree.is_exiting_snapshot(content));
+    assert_eq!(tree.text_content(label).unwrap().as_str(), "Must wait");
 }
 
 #[test]

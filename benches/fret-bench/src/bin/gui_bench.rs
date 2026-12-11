@@ -18,7 +18,7 @@ use fret_bench::{
     },
     measure, print_reports, sample, sample_with, samples, wanted,
 };
-use fret_core::{NodeId, NodeKind, PointerButton, PointerId, UiTree, input::PointerPhase};
+use fret_core::{NodeId, PointerButton, PointerId, UiTree, input::PointerPhase};
 use fret_data::{
     DataStore, UiValue,
     patch::{MountOptions, MountedBlueprint},
@@ -36,30 +36,24 @@ use {
 const SIZE: [u32; 2] = [1280, 800];
 const HZ: u32 = 144;
 const APP: &str = r#"@fret(1)
-extern readonly messages: List<String>
-extern readonly metric: String
+extern readonly messages: List<String> = "messages"
+extern readonly metric: String = "metric"
 action sort() = "bench.sort"
-style (.message:hover) { bg: #45668b }
-template Main {
-    col {
-        width: 100vw; height: 100vh
-        row {
-            height: 32px; flex-shrink: 0; bg: #23324b
-            box {
-                width: 120px; height: 32px; bg: #45668b
+skin MessageSkin {
+    when .hover { bg: #45668b }
+}
+export component Main() {
+    col(w: 100vw, h: 100vh) {
+        row(h: 32px, bg: #23324b) {
+            frame(w: 120px, h: 32px, bg: #45668b) {
                 on click => emit sort()
-                text { value: "Sort messages"; font-size: 12px; color: #ffffff }
+                text("Sort messages", font_size: 12px, color: #ffffff)
             }
-            text { value: metric; width: 160px; font-size: 12px; color: #ffffff }
+            text(metric, w: 160px, font_size: 12px, color: #ffffff)
         }
-        col {
-            key: "messages"; width: 100%; flex-grow: 1; min-height: 0px
-            scroll-axis: "vertical"
-            for message in (messages) key (message.self) {
-                text {
-                    class: "message"
-                    value: message; height: 24px; flex-shrink: 0; font-size: 12px; color: #ffffff
-                }
+        scroll_view(key: "messages", axis: .y, w: 100%, h: 1fr) {
+            for message in messages key message {
+                text(message, skin: MessageSkin, h: 24px, font_size: 12px, color: #ffffff)
             }
         }
     }
@@ -263,7 +257,7 @@ impl App {
 
     fn check_order(&self) {
         let first = self.tree.children(self.messages)[0];
-        let Some(NodeKind::Text(label)) = self.tree.kind(first) else {
+        let Some(label) = self.tree.text_content(first) else {
             panic!("missing real first row")
         };
         assert_eq!(

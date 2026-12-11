@@ -1,7 +1,9 @@
 use std::{fs::File, io::BufWriter, path::Path, sync::mpsc, time::Duration};
 
 use fret_render::{DrawList, UiSurface};
-use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer};
+use fret_wgpu::{
+    FrameStats, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer, renderer::InstanceUpload,
+};
 
 use super::FrameOutput;
 use crate::Gpu;
@@ -59,6 +61,7 @@ pub struct Offscreen {
     depth: Option<(wgpu::TextureView, wgpu::RenderPipeline)>,
     renderer: WgpuUiRenderer,
     state: UiPassState,
+    belt: wgpu::util::StagingBelt,
     size: [u32; 2],
 }
 
@@ -68,6 +71,7 @@ impl Offscreen {
         let renderer = WgpuUiRenderer::new(&device, &adapter)
             .map_err(|error| format!("unsupported Fret renderer device ({error:?})"))?;
         let state = renderer.create_pass_state();
+        let belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
         let view = target(&device, size, FORMAT);
         let depth = caller_scene.then(|| (target(&device, size, DEPTH), scene_pipeline(&device)));
         Ok(Self {
@@ -78,6 +82,7 @@ impl Offscreen {
             depth,
             renderer,
             state,
+            belt,
             size,
         })
     }
@@ -113,18 +118,28 @@ impl Offscreen {
             if self.depth.is_some() {
                 pass_target = pass_target.with_depth_format(DEPTH);
             }
-            totals(
-                self.renderer
-                    .prepare_with_resolver(
-                        &mut self.state,
-                        &self.queue,
-                        &frame.list,
-                        pass_target,
-                        surface,
-                        &frame.text,
-                    )
-                    .expect("prepare offscreen UI"),
-            )
+            let mut upload_encoder = self.device.create_command_encoder(&Default::default());
+            let staged = self
+                .renderer
+                .prepare_with_staging(
+                    &mut self.state,
+                    &frame.list,
+                    pass_target,
+                    surface,
+                    &frame.text,
+                    InstanceUpload {
+                        queue: &self.queue,
+                        encoder: &mut upload_encoder,
+                        belt: &mut self.belt,
+                    },
+                )
+                .expect("prepare offscreen UI");
+            let stats = staged.stats();
+            self.belt.finish();
+            let upload_submission = self.queue.submit([upload_encoder.finish()]);
+            staged.submitted(&upload_submission);
+            self.belt.recall();
+            totals(stats)
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -243,7 +258,11 @@ pub fn write_capture(
     linear: bool,
 ) {
     assert!(
-        pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]),
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] != [0, 0, 0]),
         "rendered offscreen frame has no content"
     );
     let output = BufWriter::new(File::create(directory.join(format!("{case}.png"))).unwrap());

@@ -132,6 +132,20 @@ pub(crate) struct Pressed {
     pub target: NodeId,
     pub gesture: GestureId,
     pub candidate: ArenaCandidateId,
+    pub capture_token: Option<fret_core::TransactionId>,
+}
+
+impl Pressed {
+    pub fn cancel(self, tree: &mut UiTree) {
+        if self.capture_token.is_some()
+            && tree.controller_capture_token_for_device(self.device, self.pointer)
+                == self.capture_token
+            && tree.release_pointer_capture_for_device(self.device, self.pointer, self.target)
+        {
+            return;
+        }
+        tree.cancel_gesture_candidate(self.gesture, self.candidate);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
