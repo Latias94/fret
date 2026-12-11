@@ -1663,6 +1663,17 @@ impl LayoutState {
         pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> = self.nodes.get(id)?.parent;
         pub(crate) fn root_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.roots.iter().copied();
         pub(crate) fn direction(&self, node: NodeId) -> Direction = self.nodes[node].direction.unwrap_or(self.root_direction);
+        pub(crate) fn set_root_direction(&mut self, direction: Direction) -> () = {
+            let previous = self.root_direction;
+            self.root_direction = direction;
+            if previous != direction {
+                for (_, entry) in self.nodes.iter_mut() {
+                    if entry.direction == Some(previous) {
+                        entry.direction = None;
+                    }
+                }
+            }
+        };
         pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags) -> () = {
             if flags.contains(DirtyFlags::LAYOUT) && !self.is_exiting(id) {
                 let pending = self.pending.entry(id).or_default();

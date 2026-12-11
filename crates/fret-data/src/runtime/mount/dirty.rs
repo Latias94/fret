@@ -404,6 +404,7 @@ impl DirectionSource {
 
 #[derive(Default)]
 struct Directions {
+    root: Direction,
     sources: FxHashMap<NodeId, (DirectionSource, SmallVec<[NodeId; 2]>)>,
     surfaces: FxHashMap<NodeId, (Direction, SmallVec<[NodeId; 2]>)>,
     resolved: FxHashMap<NodeId, Direction>,
@@ -411,7 +412,10 @@ struct Directions {
 
 impl Directions {
     fn new(tree: &UiTree, nodes: impl Iterator<Item = NodeId>) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            root: tree.root_direction(),
+            ..Self::default()
+        };
         for node in nodes {
             result
                 .resolved
@@ -459,7 +463,11 @@ impl Directions {
                 }
             }
         }
-        if surface_changed {
+        let root_changed = self.root != tree.root_direction();
+        if root_changed {
+            self.root = tree.root_direction();
+        }
+        if surface_changed || root_changed {
             for (&surface, (prior, sites)) in &mut self.surfaces {
                 let next = style::layout_direction(tree, surface);
                 if *prior != next {
@@ -467,6 +475,30 @@ impl Directions {
                     for &site in sites.iter() {
                         visit(site);
                     }
+                }
+            }
+        }
+        if reparented {
+            *self = Self::new(tree, self.resolved.keys().copied());
+        }
+    }
+
+    fn note_node_changed(&mut self, tree: &UiTree, node: NodeId, mut changed: impl FnMut(NodeId)) {
+        let Some((prior, sites)) = self.sources.get_mut(&node) else {
+            return;
+        };
+        let next = DirectionSource::sample(tree, node);
+        if *prior == next {
+            return;
+        }
+        let reparented = prior.parent != next.parent;
+        *prior = next;
+        for &site in sites.iter() {
+            if let Some(previous) = self.resolved.get_mut(&site) {
+                let next_dir = style::layout_direction(tree, site);
+                if *previous != next_dir {
+                    *previous = next_dir;
+                    changed(site);
                 }
             }
         }
@@ -1373,6 +1405,16 @@ impl Invalidation {
         if let Some(readers) = self.readers.parameters.get(&(frame, slot)) {
             self.work.extend(readers);
         }
+    }
+
+    pub(super) fn direction_changed(&mut self, tree: &UiTree, node: NodeId) {
+        let work = &mut self.work;
+        let readers = &self.readers.direction;
+        self.direction.note_node_changed(tree, node, |site| {
+            if let Some(targets) = readers.get(&site) {
+                work.extend(targets);
+            }
+        });
     }
 
     pub(super) fn theme_changed(&mut self, index: usize) {

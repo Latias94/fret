@@ -1241,6 +1241,7 @@ impl MountedBundle {
             self.last_flush_nodes += 1;
             let previous = &self.nodes[index];
             let (visible, context) = (previous.visible, previous.theme_context);
+            let previous_direction = tree.authored_layout_direction(previous.node);
             self.refresh_one_node(index, tree, store, usage, computed, &mut reads)?;
             if let Some(dirty) = &mut dirty {
                 let node = &self.nodes[index];
@@ -1261,6 +1262,9 @@ impl MountedBundle {
                 }
                 if node.theme_context != context {
                     dirty.theme_changed(index);
+                }
+                if tree.authored_layout_direction(node.node) != previous_direction {
+                    dirty.direction_changed(tree, node.node);
                 }
                 dirty.collect_pseudo(self, tree);
                 dirty.update_values(self, store, tree);

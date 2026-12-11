@@ -1573,6 +1573,7 @@ impl UiTree {
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
         if update(&mut self.root_direction, direction) {
+            self.layout.set_root_direction(direction);
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles.layout[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))

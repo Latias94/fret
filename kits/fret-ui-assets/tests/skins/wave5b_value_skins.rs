@@ -25,7 +25,7 @@ export component Fixture() {{
     col(w: 500px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base)
         @theme(apply: {palette_module}) {{
         {body}
-        stack(display: .none) {{
+        stack(w: 0px, h: 0px, overflow: .clip, hit: .none, a11y: .decorative) {{
             frame(key: "surface.base", bg: $AppTokens.surface.base)
             frame(key: "surface.raised", bg: $AppTokens.surface.raised)
             frame(key: "surface.elevated", bg: $AppTokens.surface.elevated)
