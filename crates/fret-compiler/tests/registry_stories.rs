@@ -634,7 +634,7 @@ impl HeaderJson<'_> {
             self.expect(':')?;
             let value = match name.as_str() {
                 "schema" => HeaderValue::Number(self.number()?),
-                "id" | "title" | "fixture" => HeaderValue::Text(self.string()?),
+                "title" | "fixture" => HeaderValue::Text(self.string()?),
                 "symbols" => HeaderValue::Symbols(self.symbols()?),
                 "viewport" => HeaderValue::Viewport(self.viewport()?),
                 _ => return Err(format!("unexpected story metadata field {name:?}")),
@@ -659,7 +659,6 @@ fn assert_story_metadata(json: &str, story: &Story, module: &str) {
 
     let mut expected = BTreeMap::from([
         ("schema".into(), Number(1)),
-        ("id".into(), Text(story.id.into())),
         ("title".into(), Text(story.title.into())),
         (
             "symbols".into(),
