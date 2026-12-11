@@ -3683,10 +3683,12 @@ dependencies = [
  "fret-a11y",
  "fret-base",
  "fret-canvas",
+ "fret-compiler",
  "fret-core",
  "fret-cpu",
  "fret-data",
  "fret-game",
+ "fret-loader",
  "fret-render",
  "fret-wgpu",
  "gpui",
@@ -3708,6 +3710,17 @@ version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-render",
+]
+
+[[package]]
+name = "fret-compiler"
+version = "0.2.0"
+dependencies = [
+ "fret-loader",
+ "fret-syntax",
+ "rustc-hash 2.1.4",
+ "serde",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -3742,7 +3755,9 @@ dependencies = [
 name = "fret-data"
 version = "0.2.0"
 dependencies = [
+ "fret-compiler",
  "fret-core",
+ "fret-loader",
  "fret-render",
  "fret-syntax",
  "rustc-hash 2.1.4",
@@ -3767,6 +3782,10 @@ dependencies = [
  "smol_str 0.3.7",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "fret-loader"
+version = "0.2.0"
 
 [[package]]
 name = "fret-render"

@@ -19,7 +19,7 @@ all = "warn"
 strip = "symbols"
 
 [features]
-fret = ["dep:fret-a11y", "dep:fret-base", "dep:fret-canvas", "dep:fret-core", "dep:fret-data", "dep:fret-game", "dep:fret-render", "dep:fret-wgpu", "dep:accesskit", "dep:accesskit_consumer", "dep:cpu-time", "dep:font-test-data", "dep:png", "dep:pollster", "dep:smol_str", "dep:ttf-noto-sans", "dep:wgpu"]
+fret = ["dep:fret-a11y", "dep:fret-base", "dep:fret-canvas", "dep:fret-compiler", "dep:fret-core", "dep:fret-data", "dep:fret-game", "dep:fret-loader", "dep:fret-render", "dep:fret-wgpu", "dep:accesskit", "dep:accesskit_consumer", "dep:cpu-time", "dep:font-test-data", "dep:png", "dep:pollster", "dep:smol_str", "dep:ttf-noto-sans", "dep:wgpu"]
 gui_cpu = ["fret", "dep:fret-cpu"]
 egui = ["dep:egui", "dep:accesskit", "dep:accesskit_consumer", "dep:ttf-noto-sans"]
 bevy_ui = ["dep:bevy", "dep:ttf-noto-sans"]
@@ -40,10 +40,12 @@ cpu-time = { version = "1.0", optional = true }
 fret-a11y = { version = "0.2.0", path = "../../crates/fret-a11y", optional = true }
 fret-base = { version = "0.2.0", path = "../../crates/fret-base", optional = true }
 fret-canvas = { version = "0.2.0", path = "../../crates/fret-canvas", optional = true }
+fret-compiler = { version = "0.2.0", path = "../../crates/fret-compiler", optional = true }
 fret-core = { version = "0.2.0", path = "../../crates/fret-core", optional = true }
 fret-cpu = { version = "0.2.0", path = "../../crates/fret-cpu", optional = true }
 fret-data = { version = "0.2.0", path = "../../crates/fret-data", optional = true }
 fret-game = { version = "0.2.0", path = "../../kits/fret-game", optional = true }
+fret-loader = { version = "0.2.0", path = "../../crates/fret-loader", optional = true }
 fret-render = { version = "0.2.0", path = "../../crates/fret-render", optional = true }
 fret-wgpu = { version = "0.2.0", path = "../../crates/fret-wgpu", optional = true }
 png = { version = "0.18", optional = true }

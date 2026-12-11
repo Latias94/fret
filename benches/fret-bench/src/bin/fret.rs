@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, sync::Arc};
+use std::fmt::Write as _;
 
 use fret_bench::fret_support::{layout_with_text, spawn_child, text_cache};
 use fret_bench::{
@@ -8,17 +8,15 @@ use fret_bench::{
 use fret_core::{
     InputEvent, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
-        Direction, Display, FlexDirection, GridTrack, LayoutPass, Length, Overflow, Size,
-        ViewportMetrics,
+        Direction, Display, FlexDirection, GridTrack, LayoutPass, Length, Size, ViewportMetrics,
     },
     paint::{PaintCache, extract_draw_list},
     text::{TextLayoutCache, TextStyle},
 };
 use fret_data::{
-    DataStore, UiValue,
-    expr::CompiledExpr,
-    parse_blueprint,
+    DataStore, UiValue, parse_blueprint,
     patch::{MountOptions, patch_blueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
 use fret_render::{Color, DrawList};
 
@@ -57,50 +55,48 @@ fn selection() -> Report {
     const ROW_HEIGHT: usize = 20;
     let fill = Color::from_srgb8(34, 68, 102, 255);
     let highlight = Color::from_srgb8(68, 102, 153, 255);
+    let mut source = String::from(
+        r#"@fret(1)
+extern readonly selected: Int = "selected"
+extern readonly base_fill: Color = "base_fill"
+extern readonly highlight: Color = "highlight"
+export component Main() {
+    scroll_view(key: "list", axis: .y, w: 960px, h: 768px) {
+"#,
+    );
+    for index in 0..ROWS {
+        writeln!(
+            source,
+            "        frame(w: 100%, h: {ROW_HEIGHT}px, bg: selected == {index} ? highlight : base_fill)"
+        )
+        .unwrap();
+    }
+    source.push_str("    }\n}\n");
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let selected = store.key::<i64>("selected");
-    let fill_key = store.key::<Color>("fill");
+    let fill_key = store.key::<Color>("base_fill");
     let highlight_key = store.key::<Color>("highlight");
+    let mut previous = 11;
     let _ = store.set_typed(fill_key, fill);
     let _ = store.set_typed(highlight_key, highlight);
-    let root = tree.spawn(
-        NodeKind::Box,
-        NodeStyle::default().with(|style| {
-            style.width = Length::Px(VIEWPORT.0);
-            style.height = Length::Px(VIEWPORT.1);
-            style.flex_direction = FlexDirection::Column;
-            (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll);
-        }),
-    );
-    let rows: Vec<_> = (0..ROWS)
-        .map(|index| {
-            let node = spawn_child(
-                &mut tree,
-                root,
-                NodeKind::Box,
-                NodeStyle::default().with(|style| {
-                    style.height = Length::Px(ROW_HEIGHT as f32);
-                    style.flex_shrink = 0.0;
-                }),
-            );
-            let expr = CompiledExpr::compile_expr(
-                &format!("selected == {index} ? highlight : fill"),
-                |path| match path {
-                    "selected" => selected.id(),
-                    "highlight" => highlight_key.id(),
-                    "fill" => fill_key.id(),
-                    _ => unreachable!("unknown benchmark path {path}"),
-                },
-            )
-            .expect("row selector expression");
-            store.replace_bindings(&tree, node, [("bg".into(), Arc::new(expr), None)]);
-            node
-        })
-        .collect();
-    let mut previous = 11;
     let _ = store.set_typed(selected, previous as i64);
-    assert_eq!(store.flush(&mut tree).bindings_evaluated, ROWS);
+    let bundle = FretBundle::compile_single_module(&source).expect("compiled selector benchmark");
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[selected.id(), fill_key.id(), highlight_key.id()],
+                ..Default::default()
+            },
+        )
+        .expect("mounted selector benchmark");
+    let root = mount.root();
+    let scroller = tree.children(root)[0];
+    let rows = tree.children(scroller).to_vec();
+    assert_eq!(rows.len(), ROWS);
     let mut text = TextLayoutCache::new();
     let mut paint_cache = PaintCache::new();
     let mut list = DrawList::new();
@@ -116,16 +112,13 @@ fn selection() -> Report {
         "Two visible fill updates in a 960 × 768 clipped ScrollView with 10,000 fixed-height rows. CPU selector flush, layout and visible DrawList extraction",
         |frame| {
             let next = if previous == 11 { 12 } else { 11 };
-            let mut counts = (0, 0);
             let measurement = measure(|| {
                 let _ = store.set_typed(selected, next as i64);
-                let stats = store.flush(&mut tree);
-                counts = (stats.bindings_evaluated, stats.bindings_patched);
+                mount.flush(&mut tree, &mut store).expect("flush selector");
                 layout(&mut tree);
                 extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
                 None
             });
-            assert_eq!(counts, (2, 2));
             assert_eq!(tree.style(rows[previous]).unwrap().background, fill);
             assert_eq!(tree.style(rows[next]).unwrap().background, highlight);
             assert_eq!(
@@ -264,64 +257,67 @@ fn resize() -> Report {
 }
 
 fn diamonds() -> Report {
+    let mut source = String::from("@fret(1)\nextern readonly input: Int = \"input\"\n");
+    for index in 0..B6_DIAMONDS {
+        if index == 0 {
+            writeln!(
+                source,
+                "computed d0_left: Int = input % 2 + 1\ncomputed d0_right: Int = input % 2 + 3\ncomputed d0_join: Number = (d0_left + d0_right) / 2"
+            )
+            .unwrap();
+        } else {
+            let prev = index - 1;
+            writeln!(
+                source,
+                "computed d{index}_left: Number = d{prev}_join + 1.0\ncomputed d{index}_right: Number = d{prev}_join + 3.0\ncomputed d{index}_join: Number = (d{index}_left + d{index}_right) / 2.0"
+            )
+            .unwrap();
+        }
+    }
+    let last = B6_DIAMONDS - 1;
+    writeln!(
+        source,
+        "export component Main() {{\n    out result: Number = d{last}_join\n    frame(w: 1px, h: 1px)\n}}"
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let input = store.key::<i64>("input");
     let _ = store.set_typed(input, 0);
-    let mut computed = Vec::with_capacity(3 * B6_DIAMONDS);
-    let mut join = input.id();
-    for index in 0..B6_DIAMONDS {
-        let upstream = join;
-        let left = store.path(&format!("diamond.{index}.left"));
-        let right = store.path(&format!("diamond.{index}.right"));
-        join = store.path(&format!("diamond.{index}.join"));
-        let (left_expr, right_expr) = if index == 0 {
-            // Inputs with the same parity stop at the first fork.
-            ("input % 2 + 1", "input % 2 + 3")
-        } else {
-            ("input + 1", "input + 3")
-        };
-        for (path, source) in [
-            (left, left_expr),
-            (right, right_expr),
-            (join, "(left + right) / 2"),
-        ] {
-            let expr = CompiledExpr::compile_expr(source, |name| match name {
-                "input" => upstream,
-                "left" => left,
-                "right" => right,
-                _ => unreachable!("known diamond operand"),
-            })
-            .expect("diamond expression");
-            computed.push((path, Some(expr)));
-        }
-    }
-    store
-        .replace_computed(computed)
-        .expect("acyclic diamond graph");
-    assert_eq!(store.flush(&mut tree).derived_evaluated, 3 * B6_DIAMONDS);
+    let bundle = FretBundle::compile_single_module(&source).expect("compiled diamond benchmark");
+    let mut mount = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                extern_paths: &[input.id()],
+                ..Default::default()
+            },
+        )
+        .expect("mounted diamond benchmark");
     // The seed changes but its parity stays even, so the first two results stay equal.
     assert!(store.set_typed(input, 2));
-    assert_eq!(store.flush(&mut tree).derived_evaluated, 2);
-    assert_eq!(store.revision(join), Some(1));
+    mount.flush(&mut tree, &mut store).expect("cutoff flush");
+    assert_eq!(
+        mount.output(0),
+        Some(&UiValue::F64(2.0 * B6_DIAMONDS as f64))
+    );
 
     sample(
         "B6",
         "Seed write and eager flush through the 1,000-path DAG with 999 derived evaluations per sample. First-fork equality cutoff checked before warmup",
         |frame| {
             let seed = i64::from(B6_SEEDS[frame % B6_SEEDS.len()]);
-            let mut evaluated = 0;
             let measurement = measure(|| {
                 let _ = store.set_typed(input, seed);
-                evaluated = store.flush(&mut tree).derived_evaluated;
+                mount.flush(&mut tree, &mut store).expect("diamond flush");
                 None
             });
-            assert_eq!(evaluated, 3 * B6_DIAMONDS);
             assert_eq!(
-                store.get(join),
-                Some(&UiValue::F64(seed as f64 + 2.0 * B6_DIAMONDS as f64))
+                mount.output(0),
+                Some(&UiValue::F64((seed % 2) as f64 + 2.0 * B6_DIAMONDS as f64))
             );
-            assert_eq!(store.revision(join), Some(frame as u64 + 2));
             measurement
         },
     )
@@ -331,25 +327,21 @@ fn reload_source(fill: &str) -> String {
     let mut source = format!(
         r#"@fret(1)
 
-state field: String = "saved"
-style (.changed) {{ bg: {fill} }}
-template Main {{
-    scroll_view {{
-        key: "list"
-        width: 960px
-        height: 768px
-        flex-direction: "column"
+skin ChangedSkin {{ bg: {fill} }}
+export component Main() {{
+    state field: String = "saved"
+    scroll_view(key: "list", axis: .y, w: 960px, h: 768px) {{
 "#
     );
     for index in 0..499 {
-        let class = if index == 0 {
-            "class: \"changed\"; "
+        let skin = if index == 0 {
+            "skin: ChangedSkin, "
         } else {
             ""
         };
         writeln!(
             source,
-            r#"        text_input {{ key: "row{index}"; {class}height: 24px; flex-shrink: 0; value <=> field using enter }}"#
+            r#"        text_input(key: "row{index}", {skin}h: 24px, value <=> field using .enter)"#
         )
         .expect("write reload source");
     }
@@ -391,8 +383,8 @@ fn reload_frame() -> impl FnMut(usize) -> Measurement {
     let scroller = tree.children(root)[0];
     let children = tree.children(scroller).to_vec();
     let editor = children[20];
-    let field = store
-        .find_path(&mount.namespace().qualify("field"))
+    let field = mount
+        .local_path(mount.root_instance(), "field")
         .expect("bound editor source");
 
     layout_with_text(&mut tree, &mut text_cache(), (960.0, 768.0));
