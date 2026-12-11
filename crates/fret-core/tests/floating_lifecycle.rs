@@ -669,6 +669,56 @@ fn moving_only_an_anchor_or_opener_to_a_sibling_mount_releases_the_overlay_slot(
 }
 
 #[test]
+fn reparenting_an_anchor_between_tooltips_inheriting_different_mounts_retires_the_popup() {
+    let mut tree = UiTree::new();
+    let root = surface(&mut tree);
+    let left = child(&mut tree, root, [0.0, 0.0, 100.0, 120.0]);
+    let right = child(&mut tree, root, [110.0, 0.0, 100.0, 120.0]);
+    let left_host = child(&mut tree, left, [5.0, 5.0, 20.0, 10.0]);
+    let right_host = child(&mut tree, right, [5.0, 5.0, 20.0, 10.0]);
+    let opener = child(&mut tree, left, [10.0, 20.0, 20.0, 10.0]);
+    let popup = child(&mut tree, left, [0.0, 0.0, 17.0, 12.0]);
+    // Both tooltips sit outside lexical mounts and inherit mount A / B via their anchors.
+    let tip_a = child(&mut tree, root, [0.0, 0.0, 40.0, 20.0]);
+    let tip_b = child(&mut tree, root, [0.0, 0.0, 40.0, 20.0]);
+    let anchor = child(&mut tree, tip_a, [4.0, 4.0, 12.0, 8.0]);
+    let lifetime = Arc::new(());
+    for mount in [left, right] {
+        tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 2, 0)
+            .unwrap();
+    }
+    tree.open_layer(
+        root,
+        Layer::new(tip_a, LayerKind::Tooltip).with(|layer| layer.anchor = Some(left_host)),
+    )
+    .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(tip_b, LayerKind::Tooltip).with(|layer| layer.anchor = Some(right_host)),
+    )
+    .unwrap();
+    let mut request = floating_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover),
+        floating(anchor),
+    );
+    request.source = PresentationSource::Anchor(opener);
+    let opening = tree.open_presentation(request).unwrap();
+    tree.layout(pass(root));
+    assert_eq!(tree.opening_id(popup), Some(opening));
+    assert_eq!(
+        tree.check_mount_interaction_limits(left, 1, 0),
+        Err(TreeError::MountOverlayLimit(1))
+    );
+
+    tree.append_child(tip_b, anchor).unwrap();
+    assert_eq!(tree.parent(anchor), Some(tip_b));
+    assert_eq!(tree.opening_id(popup), None);
+    assert!(!tree.layers().contains(popup));
+    assert_eq!(tree.check_mount_interaction_limits(left, 1, 0), Ok(()));
+}
+
+#[test]
 fn installing_a_mount_that_closes_a_placement_cycle_is_atomic() {
     let mut tree = UiTree::new();
     let root = surface(&mut tree);

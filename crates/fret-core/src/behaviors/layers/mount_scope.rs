@@ -231,29 +231,35 @@ impl UiTree {
         if self.layers.mounts.is_empty() || self.layers.open.is_empty() {
             return false;
         }
-        let outer_mount =
-            |parent: Option<NodeId>| parent.and_then(|node| self.lexical_mount_scope(node, None));
+        let outer_mount = |parent: Option<NodeId>| parent.and_then(|node| self.mount_scope(node));
         if self.layers.mounts.contains_key(&root)
             || outer_mount(self.parent(root)) == outer_mount(parent)
         {
             return false;
         }
-        let next_mount = |node| {
-            std::iter::successors(Some(node), |&node| {
-                if node == root {
-                    parent
-                } else {
-                    self.parent(node)
+        let next_mount = |node, skip_layer: NodeId| {
+            let mut cursor = Some(node);
+            while let Some(id) = cursor {
+                if self.layers.mounts.contains_key(&id) {
+                    return Some(id);
                 }
-            })
-            .find(|node| self.layers.mounts.contains_key(node))
+                if id == root {
+                    return outer_mount(parent);
+                }
+                if id != skip_layer && self.layers.is_layer_root(id) {
+                    return self.layer_mount(id);
+                }
+                cursor = self.parent(id);
+            }
+            None
         };
         let changed: SmallVec<[_; 4]> = self
             .layers
             .paint_order()
             .filter_map(|layer| {
-                (self.layer_mount(layer.root) != self.layer_lexical_mount(layer, next_mount))
-                    .then_some(layer.root)
+                (self.layer_mount(layer.root)
+                    != self.layer_lexical_mount(layer, |node| next_mount(node, layer.root)))
+                .then_some(layer.root)
             })
             .collect();
         if !changed.is_empty() {

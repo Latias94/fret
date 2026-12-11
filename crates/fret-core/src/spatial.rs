@@ -142,6 +142,126 @@ fn clip_overlap(subject: Rect, clip: Rect, closed: bool) -> Option<Rect> {
     (width >= 0.0 && height >= 0.0).then_some(Rect::new(left, top, width, height))
 }
 
+fn convex_region_overlaps_rounded(
+    region: &ConvexRegion<ANCHOR_CLIP_VERTICES>,
+    relative: Homography2d,
+    contour: ClipContour<'_>,
+    closed: bool,
+) -> bool {
+    let points = region.points();
+    if points.is_empty() {
+        return false;
+    }
+    let mut local = [[0.0_f64; 2]; ANCHOR_CLIP_VERTICES];
+    let mut len = 0;
+    let [c0, c1, c2] = relative.0;
+    for &[x, y] in points {
+        let px = f64::from(c0[0]) * x + f64::from(c1[0]) * y + f64::from(c2[0]);
+        let py = f64::from(c0[1]) * x + f64::from(c1[1]) * y + f64::from(c2[1]);
+        let pw = f64::from(c0[2]) * x + f64::from(c1[2]) * y + f64::from(c2[2]);
+        if !pw.is_finite() || pw.abs() <= 1e-18 {
+            return false;
+        }
+        let mapped = [px / pw, py / pw];
+        if !mapped.into_iter().all(f64::is_finite) {
+            return false;
+        }
+        local[len] = mapped;
+        len += 1;
+    }
+    let mapped = &local[..len];
+    rounded_boundary_overlaps(mapped, contour, closed)
+        && contour
+            .outer_boundary()
+            .is_none_or(|outer| rounded_boundary_overlaps(mapped, outer, closed))
+}
+
+fn rounded_boundary_overlaps(points: &[[f64; 2]], contour: ClipContour<'_>, closed: bool) -> bool {
+    if contour.radii == [0.0; 4] {
+        return true;
+    }
+    let decode_inset = |bits: u32| {
+        let bits = bits & 0xffff;
+        let value = if bits == 0 {
+            0
+        } else if bits < 0x0400 {
+            let shift = bits.leading_zeros() - 21;
+            ((113 - shift) << 23) | (((bits << shift) & 0x03ff) << 13)
+        } else {
+            (bits << 13) + (112 << 23)
+        };
+        f32::from_bits(value)
+    };
+    let [lr, tb] = contour.insets;
+    let [left_in, right_in, top_in, bottom_in] = [lr, lr >> 16, tb, tb >> 16].map(decode_inset);
+    let horiz = [left_in, right_in, right_in, left_in];
+    let vert = [top_in, top_in, bottom_in, bottom_in];
+    let rx_raw: [f32; 4] = std::array::from_fn(|i| (contour.radii[i] - horiz[i]).max(0.0));
+    let ry_raw: [f32; 4] = std::array::from_fn(|i| (contour.radii[i] - vert[i]).max(0.0));
+    let scale = (contour.bounds.width
+        / (rx_raw[0] + rx_raw[1])
+            .max(rx_raw[2] + rx_raw[3])
+            .max(1e-20))
+    .min(
+        contour.bounds.height
+            / (ry_raw[0] + ry_raw[3])
+                .max(ry_raw[1] + ry_raw[2])
+                .max(1e-20),
+    )
+    .min(1.0);
+    let x0 = f64::from(contour.bounds.x);
+    let y0 = f64::from(contour.bounds.y);
+    let x1 = x0 + f64::from(contour.bounds.width);
+    let y1 = y0 + f64::from(contour.bounds.height);
+    for corner in 0..4 {
+        let rx = f64::from(rx_raw[corner] * scale);
+        let ry = f64::from(ry_raw[corner] * scale);
+        if rx <= 0.0 || ry <= 0.0 {
+            continue;
+        }
+        let (cx, cy, sign_x, sign_y) = match corner {
+            0 => (x0 + rx, y0 + ry, -1.0, -1.0),
+            1 => (x1 - rx, y0 + ry, 1.0, -1.0),
+            2 => (x1 - rx, y1 - ry, 1.0, 1.0),
+            _ => (x0 + rx, y1 - ry, -1.0, 1.0),
+        };
+        let in_quadrant =
+            |&[px, py]: &[f64; 2]| (px - cx) * sign_x >= 0.0 && (py - cy) * sign_y >= 0.0;
+        if !points.iter().all(in_quadrant) {
+            continue;
+        }
+        // Inside one corner quadrant, the convex polygon avoids the rounded corner iff
+        // its minimum squared normalized distance to the corner center exceeds 1.
+        let mut min_dist_sq = f64::INFINITY;
+        for index in 0..points.len() {
+            let a = points[index];
+            let b = points[(index + 1) % points.len()];
+            let qa = [(a[0] - cx) / rx, (a[1] - cy) / ry];
+            let qb = [(b[0] - cx) / rx, (b[1] - cy) / ry];
+            let dx = qb[0] - qa[0];
+            let dy = qb[1] - qa[1];
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq > 0.0 {
+                ((-qa[0] * dx - qa[1] * dy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = qa[0] + t * dx;
+            let py = qa[1] + t * dy;
+            min_dist_sq = min_dist_sq.min(px * px + py * py);
+        }
+        let disjoint = if closed {
+            min_dist_sq > 1.0 + 1e-12
+        } else {
+            min_dist_sq >= 1.0 - 1e-12
+        };
+        if disjoint {
+            return false;
+        }
+    }
+    true
+}
+
 fn contour_overlaps(contour: ClipContour<'_>, part: Rect, closed: bool) -> bool {
     if !closed || part.width > 0.0 && part.height > 0.0 {
         return contour.intersects_rect(part);
@@ -1026,14 +1146,9 @@ impl UiTree {
             for plane in std::iter::once(near).chain(rect_planes(projection, clipped, [true; 2])) {
                 region.clip(plane).ok()?;
             }
-            if !region.inside_depths(&[near])
-                || !self.polygonal_anchor_overlap(id, projection, region, 0, closed)
-            {
-                return None;
-            }
-            if !has_rounding {
-                return Some(clipped);
-            }
+            return (region.inside_depths(&[near])
+                && self.polygonal_anchor_overlap(id, projection, region, 0, closed, has_rounding))
+            .then_some(clipped);
         }
         self.clip_surface_rect(
             id,
@@ -1075,6 +1190,7 @@ impl UiTree {
         mut region: ConvexRegion<ANCHOR_CLIP_VERTICES>,
         skip: usize,
         closed: bool,
+        has_rounding: bool,
     ) -> bool {
         let mut index = 0;
         let mut overflow = None;
@@ -1102,7 +1218,24 @@ impl UiTree {
             },
         );
         if visible.is_some() {
-            return true;
+            if !has_rounding {
+                return true;
+            }
+            return self
+                .visit_clip_contours(
+                    id,
+                    true,
+                    |_| false,
+                    |contour, world| {
+                        if contour.polygon().is_some() || contour.radii == [0.0; 4] {
+                            return Some(());
+                        }
+                        let relative = world.homography().inverse()?.compose(projection);
+                        convex_region_overlaps_rounded(&region, relative, contour, closed)
+                            .then_some(())
+                    },
+                )
+                .is_some();
         }
         let Some(skip) = overflow else {
             return false;
@@ -1113,7 +1246,14 @@ impl UiTree {
             .into_iter()
             .any(|section| {
                 region.fan_section(section).is_some_and(|region| {
-                    self.polygonal_anchor_overlap(id, projection, region, skip, closed)
+                    self.polygonal_anchor_overlap(
+                        id,
+                        projection,
+                        region,
+                        skip,
+                        closed,
+                        has_rounding,
+                    )
                 })
             })
     }

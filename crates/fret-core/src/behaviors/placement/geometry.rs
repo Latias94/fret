@@ -120,6 +120,7 @@ pub struct FitPlan {
     constraints: PlacementConstraints,
     fit_status: FitStatus,
     clipping: ReferenceClipping,
+    computed_viewport: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -216,6 +217,7 @@ impl FloatingEngine {
         input.local_to_collision = input
             .local_to_collision
             .filter(|&transform| transform != Homography2d::IDENTITY);
+        let computed_viewport = is_viewport_target(input.target) && input.reference.is_none();
         let computed_center =
             matches!(input.target, PlacementTarget::ViewportCenter) && input.reference.is_none();
         let raw = reference_rect(&input);
@@ -282,8 +284,9 @@ impl FloatingEngine {
         {
             attachment = flip(attachment, input.rtl, reference, sample, view, pipeline);
         }
-        let computed_center = computed_center
-            && (unclipped || input.visible_reference.is_none() || visible.is_none());
+        let unclipped_or_full = unclipped || input.visible_reference.is_none() || visible.is_none();
+        let computed_viewport = computed_viewport && unclipped_or_full;
+        let computed_center = computed_center && unclipped_or_full;
         let available_size = reference.map_or([0.0; 2], |reference| {
             available_space(
                 reference,
@@ -313,6 +316,7 @@ impl FloatingEngine {
             constraints,
             fit_status,
             clipping,
+            computed_viewport,
         }
     }
 
@@ -390,7 +394,7 @@ impl FitPlan {
         let (side, physical_align) = placement.resolve_side_align(input.rtl);
         let attachment = if is_viewport_target(input.target) {
             Attachment {
-                origin: viewport_position(input, reference, size, pipeline),
+                origin: viewport_position(input, reference, size, pipeline, self.computed_viewport),
                 contacts: [None; 2],
             }
         } else {
@@ -725,16 +729,47 @@ fn viewport_position(
     reference: Rect,
     size: [f32; 2],
     pipeline: &PlacementPipeline,
+    computed_viewport: bool,
 ) -> [f32; 2] {
-    let bias = if matches!(input.target, PlacementTarget::ViewportCenter) {
-        0.5
-    } else {
-        0.0
-    };
     let [cross, main] = viewport_offset(input.rtl, pipeline);
+    let [base_x, base_y] = if computed_viewport {
+        let [inline, block] = pipeline.reference_offset;
+        let ref_dx = f64::from(if input.rtl { -inline } else { inline });
+        let ref_dy = f64::from(block);
+        let [vx, vy, vw, vh] = [
+            f64::from(input.viewport.x),
+            f64::from(input.viewport.y),
+            f64::from(input.viewport.width),
+            f64::from(input.viewport.height),
+        ];
+        match input.target {
+            PlacementTarget::ViewportCenter => [
+                vx + vw * 0.5 + ref_dx - f64::from(size[0]) * 0.5,
+                vy + vh * 0.5 + ref_dy - f64::from(size[1]) * 0.5,
+            ],
+            PlacementTarget::ViewportTop(top) => [
+                vx + vw * 0.5 + ref_dx - f64::from(size[0]) * 0.5,
+                vy + f64::from(top) + ref_dy,
+            ],
+            _ => [
+                f64::from(reference.x) - f64::from(size[0]) * 0.5,
+                f64::from(reference.y),
+            ],
+        }
+    } else {
+        let bias = if matches!(input.target, PlacementTarget::ViewportCenter) {
+            0.5
+        } else {
+            0.0
+        };
+        [
+            f64::from(reference.x) - f64::from(size[0]) * 0.5,
+            f64::from(reference.y) - f64::from(size[1]) * bias,
+        ]
+    };
     [
-        saturated(reference.x - size[0] * 0.5 + cross),
-        saturated(reference.y - size[1] * bias + main),
+        saturated((base_x + f64::from(cross)) as f32),
+        saturated((base_y + f64::from(main)) as f32),
     ]
 }
 
@@ -902,7 +937,7 @@ fn available_space(
         rect_axes(shift_view(view, pipeline))
     };
     if matches!(input.target, PlacementTarget::ViewportCenter) {
-        let center = viewport_position(input, reference, [0.0; 2], pipeline);
+        let center = viewport_position(input, reference, [0.0; 2], pipeline, false);
         let [inline, block] = pipeline.reference_offset;
         let offset = [if input.rtl { -inline } else { inline }, block];
         let placement_offset = viewport_offset(input.rtl, pipeline);
@@ -1467,39 +1502,10 @@ impl ProjectionSample {
         size: Point,
         main: [f64; 3],
     ) -> Option<Point> {
-        let line = ParametricLine::new(main)?;
         let seed = self.seed.map(f64::from);
-        let base = line.point(seed[line.axis]);
-        let numerator = coordinate_plane(rows, axis, contact);
-        let depth = rows[2];
-        let dn = line.rate(numerator);
-        let dw = line.rate(depth);
-        let corners = |point: Point| quad_corners(point, [point[0] + size[0], point[1] + size[1]]);
-        let terms = corners(base).map(|point| [evaluate(numerator, point), evaluate(depth, point)]);
-        // On the main contact line each corner is a ratio of two linear functions.
-        // Setting the midpoint of the extreme corners gives a quadratic for their pair.
-        terms
-            .iter()
-            .enumerate()
-            .flat_map(|(index, &[n0, w0])| {
-                terms[index + 1..].iter().flat_map(move |&[n1, w1]| {
-                    quadratic_roots(
-                        2.0 * dn * dw,
-                        dn * (w0 + w1) + dw * (n0 + n1),
-                        n0 * w1 + n1 * w0,
-                    )
-                    .into_iter()
-                    .flatten()
-                })
-            })
-            .map(|delta| line.point(base[line.axis] + delta))
-            .filter(|&point| {
-                ProjectedBox::project(self.transform, corners(point)).is_some_and(|quad| {
-                    let [start, end] = range(quad.corners.iter().map(|point| point[axis]));
-                    let error = (start.midpoint(end) - contact).abs();
-                    error <= start.abs().max(end.abs()).max(1.0) * (64.0 * f64::EPSILON)
-                })
-            })
+        centered_origins_on_line(self.transform, rows, axis, contact, size, main, seed)
+            .into_iter()
+            .flatten()
             .min_by(|&left, &right| {
                 distance_squared(left, seed).total_cmp(&distance_squared(right, seed))
             })
@@ -1510,39 +1516,32 @@ impl ProjectionSample {
         project_at(self.transform, origin, size)
     }
 
-    fn collision_lock(
-        self,
-        attachment: Attachment,
-        size: [f32; 2],
-        axis: usize,
-        origin: Option<Point>,
-    ) -> Option<CollisionLock> {
+    fn collision_lock(self, attachment: Attachment, size: [f32; 2], axis: usize) -> CollisionLock {
         let rows = homography_rows(self.transform);
-        let coordinate = if let Some(contact) = attachment.contacts[axis] {
+        if let Some(contact) = attachment.contacts[axis] {
             let size = size.map(f64::from);
-            if contact.align != PlacementAlign::Center || !varies_in_depth(rows[2], size) {
-                return Some(CollisionLock {
+            if contact.align == PlacementAlign::Center && varies_in_depth(rows[2], size) {
+                return CollisionLock {
                     axis,
                     coordinate: contact.coordinate,
-                    align: Some(contact.align),
-                    line: contact.plane(rows, axis, size),
-                });
+                    align: Some(PlacementAlign::Center),
+                    kind: CollisionLockKind::PerspectiveCenter,
+                };
             }
-            // For a perspective midpoint, shift parallel to the attached origin in collision space.
-            let depth =
-                |point| front_depth(rows[2], point).map(|w| evaluate(rows[axis], point) / w);
-            origin
-                .and_then(depth)
-                .or_else(|| depth(self.seed.map(f64::from)))?
-        } else {
-            self.sampled_coordinate(attachment, axis)
-        };
-        Some(CollisionLock {
+            return CollisionLock {
+                axis,
+                coordinate: contact.coordinate,
+                align: Some(contact.align),
+                kind: CollisionLockKind::Line(contact.plane(rows, axis, size)),
+            };
+        }
+        let coordinate = self.sampled_coordinate(attachment, axis);
+        CollisionLock {
             axis,
             coordinate,
             align: None,
-            line: coordinate_plane(rows, axis, coordinate),
-        })
+            kind: CollisionLockKind::Line(coordinate_plane(rows, axis, coordinate)),
+        }
     }
 
     fn place(
@@ -1557,11 +1556,7 @@ impl ProjectionSample {
             return self.project(attachment, size);
         }
         let origin = self.attached_origin(attachment, size);
-        let lock = if let Some(axis) = locked_axis(limits.axes) {
-            Some(self.collision_lock(attachment, size, axis, origin)?)
-        } else {
-            None
-        };
+        let lock = locked_axis(limits.axes).map(|axis| self.collision_lock(attachment, size, axis));
         let unshifted = origin.and_then(finite_origin);
         let shifted_origin = (shifted != attachment.origin)
             .then(|| self.attached_origin(attachment.moved_to(shifted), size))
@@ -1638,11 +1633,64 @@ fn quadratic_roots(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
 }
 
 #[derive(Clone, Copy)]
+enum CollisionLockKind {
+    Line([f64; 3]),
+    PerspectiveCenter,
+}
+
+#[derive(Clone, Copy)]
 struct CollisionLock {
     axis: usize,
     coordinate: f64,
     align: Option<PlacementAlign>,
-    line: [f64; 3],
+    kind: CollisionLockKind,
+}
+
+fn centered_origins_on_line(
+    transform: Homography2d,
+    rows: [[f64; 3]; 3],
+    axis: usize,
+    contact: f64,
+    size: Point,
+    main: [f64; 3],
+    seed: Point,
+) -> [Option<Point>; 12] {
+    let mut results = [None; 12];
+    let Some(line) = ParametricLine::new(main) else {
+        return results;
+    };
+    let base = line.point(seed[line.axis]);
+    let numerator = coordinate_plane(rows, axis, contact);
+    let depth = rows[2];
+    let dn = line.rate(numerator);
+    let dw = line.rate(depth);
+    let corners = |point: Point| quad_corners(point, [point[0] + size[0], point[1] + size[1]]);
+    let terms = corners(base).map(|point| [evaluate(numerator, point), evaluate(depth, point)]);
+    let mut count = 0;
+    for (index, &[n0, w0]) in terms.iter().enumerate() {
+        for &[n1, w1] in &terms[index + 1..] {
+            for delta in quadratic_roots(
+                2.0 * dn * dw,
+                dn * (w0 + w1) + dw * (n0 + n1),
+                n0 * w1 + n1 * w0,
+            )
+            .into_iter()
+            .flatten()
+            {
+                let point = line.point(base[line.axis] + delta);
+                if ProjectedBox::project(transform, corners(point)).is_some_and(|quad| {
+                    let [start, end] = range(quad.corners.iter().map(|point| point[axis]));
+                    let error = (start.midpoint(end) - contact).abs();
+                    error <= start.abs().max(end.abs()).max(1.0) * (64.0 * f64::EPSILON)
+                }) && count < results.len()
+                {
+                    results[count] = Some(point);
+                    count += 1;
+                }
+            }
+        }
+    }
+    results
 }
 
 impl CollisionLock {
@@ -1936,10 +1984,123 @@ impl ProjectiveFit {
 
     fn search(&self, wanted: [f32; 2]) -> Option<(Rect, ProjectedBox)> {
         match self.lock {
-            Some(lock) => self.on_line(lock.line, wanted),
-            None => self.on_plane(wanted),
+            Some(lock) => match lock.kind {
+                CollisionLockKind::Line(line) => self
+                    .on_line(line, wanted)
+                    .or_else(|| self.on_lattice(wanted)),
+                CollisionLockKind::PerspectiveCenter => self.on_perspective_center(lock, wanted),
+            },
+            None => self.on_plane(wanted).or_else(|| self.on_lattice(wanted)),
         }
-        .or_else(|| self.on_lattice(wanted))
+    }
+
+    /// Solve perspective midpoint constraints along bounding half-planes and local slices.
+    fn on_perspective_center(
+        &self,
+        lock: CollisionLock,
+        wanted: [f32; 2],
+    ) -> Option<(Rect, ProjectedBox)> {
+        let rows = homography_rows(self.transform);
+        let size = self.size.map(f64::from);
+        let desired = wanted.map(f64::from);
+        let mut best: Option<(Rect, ProjectedBox)> = None;
+        let mut consider = |origin: [f32; 2]| {
+            if let Some(candidate) = self.verify(origin) {
+                best = match best {
+                    Some(current) if nearest_rect(&current.0, &candidate.0, desired).is_le() => {
+                        Some(current)
+                    }
+                    _ => Some(candidate),
+                };
+            }
+        };
+        let mut probe_neighbors = |point: Point| {
+            let Some(base) = finite_origin(point) else {
+                return;
+            };
+            consider(base);
+            for dx in [base[0].next_down(), base[0], base[0].next_up()] {
+                for dy in [base[1].next_down(), base[1], base[1].next_up()] {
+                    consider([dx, dy]);
+                }
+            }
+            for fixed_axis in 0..2 {
+                let value = base[fixed_axis];
+                for slice in [value.next_down(), value, value.next_up()] {
+                    let mut line = [0.0, 0.0, -f64::from(slice)];
+                    line[fixed_axis] = 1.0;
+                    for root in centered_origins_on_line(
+                        self.transform,
+                        rows,
+                        lock.axis,
+                        lock.coordinate,
+                        size,
+                        line,
+                        point,
+                    )
+                    .into_iter()
+                    .flatten()
+                    {
+                        let Some(snapped) = finite_origin(root) else {
+                            continue;
+                        };
+                        let free = 1 - fixed_axis;
+                        for other in [
+                            snapped[free].next_down(),
+                            snapped[free],
+                            snapped[free].next_up(),
+                        ] {
+                            let mut candidate = [0.0; 2];
+                            candidate[fixed_axis] = slice;
+                            candidate[free] = other;
+                            consider(candidate);
+                        }
+                    }
+                }
+            }
+        };
+        let mut feasible_points = [[0.0; 2]; 16];
+        let mut feasible_len = 0;
+        let is_feasible = |point: Point| {
+            point.into_iter().all(|v| v.abs() <= f64::from(f32::MAX))
+                && self.planes.iter().all(|&plane @ [x, y, offset]| {
+                    let error =
+                        (x.abs() * point[0].abs() + y.abs() * point[1].abs() + offset.abs())
+                            * (8.0 * f64::EPSILON);
+                    evaluate(plane, point) >= -error
+                })
+        };
+        for plane in self.planes {
+            for point in centered_origins_on_line(
+                self.transform,
+                rows,
+                lock.axis,
+                lock.coordinate,
+                size,
+                plane,
+                desired,
+            )
+            .into_iter()
+            .flatten()
+            {
+                probe_neighbors(point);
+                if is_feasible(point) && feasible_len < feasible_points.len() {
+                    feasible_points[feasible_len] = point;
+                    feasible_len += 1;
+                }
+            }
+        }
+        probe_neighbors(desired);
+        for i in 0..feasible_len {
+            for j in i + 1..feasible_len {
+                let midpoint = [
+                    feasible_points[i][0].midpoint(feasible_points[j][0]),
+                    feasible_points[i][1].midpoint(feasible_points[j][1]),
+                ];
+                probe_neighbors(midpoint);
+            }
+        }
+        best
     }
 
     fn rounded_corners_fit(&self, local: Rect) -> bool {
@@ -2110,8 +2271,12 @@ impl ProjectiveFit {
         let mut planes = [[0.0; 3]; 13];
         planes[..self.planes.len()].copy_from_slice(&self.planes);
         if let Some(lock) = self.lock {
-            planes[9] = lock.line;
-            planes[10] = lock.line.map(|value| -value);
+            if let CollisionLockKind::Line(line) = lock.kind {
+                planes[9] = line;
+                planes[10] = line.map(|value| -value);
+            } else {
+                return None;
+            }
         }
         let x_range = slice_interval(&planes, 0)?;
         for x in float_bins(x_range) {
@@ -2140,11 +2305,10 @@ impl ProjectiveFit {
         let [x, y] = bins;
         let [low, high] = y.indices();
         let mut lattice = [[0; 3]; 13];
-        for (entry, &[a, b, c]) in lattice.iter_mut().zip(planes) {
-            *entry = integer_plane([a * x.step, b * y.step, c])?;
+        for (index, (entry, &[a, b, c])) in lattice.iter_mut().zip(planes).enumerate() {
+            // Only the front-plane inequality (index 0) is strict.
+            *entry = integer_plane([a * x.step, b * y.step, c], index == 0)?;
         }
-        // The front-plane inequality is strict. Its integer value must be at least one.
-        lattice[0][2] = lattice[0][2].checked_sub(1)?;
         lattice[11] = [0, 1, -low];
         lattice[12] = [0, -1, high];
         let mut interval = x.indices();
@@ -2216,9 +2380,10 @@ fn float_bins([low, high]: Point) -> impl Iterator<Item = FloatBin> {
 
 type LatticePlane = [i128; 3];
 
-/// Convert dyadic coefficients to integers by factoring out a common power of two.
-fn integer_plane(row: [f64; 3]) -> Option<LatticePlane> {
-    let parts = row.map(|value| {
+/// Normalize the two lattice-variable coefficients to coprime integers, then round the constant
+/// according to strictness so tiny constants never overflow the variable coefficients.
+fn integer_plane(row: [f64; 3], strict: bool) -> Option<LatticePlane> {
+    let decompose = |value: f64| -> (i128, i32) {
         let bits = value.to_bits();
         let exponent = ((bits >> 52) & 0x7ff) as i32;
         let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(exponent != 0) << 52);
@@ -2233,24 +2398,75 @@ fn integer_plane(row: [f64; 3]) -> Option<LatticePlane> {
             significand
         };
         (significand, exponent.max(1) - 1075 + zeros as i32)
-    });
-    let Some(common) = parts
-        .iter()
+    };
+    let [pa, pb, pc] = row.map(decompose);
+    let Some(common) = [pa, pb]
+        .into_iter()
         .filter(|part| part.0 != 0)
         .map(|part| part.1)
         .min()
     else {
-        return Some([0; 3]);
+        let satisfied = if strict { row[2] > 0.0 } else { row[2] >= 0.0 };
+        return Some([0, 0, if satisfied { 0 } else { -1 }]);
     };
-    let integer = |(significand, exponent): (i128, i32)| {
+    let scale_var = |(significand, exponent): (i128, i32)| -> Option<i128> {
         if significand == 0 {
             Some(0)
         } else {
-            significand.checked_mul(2_i128.checked_pow((exponent - common) as u32)?)
+            let shift = u32::try_from(exponent - common).ok()?;
+            significand.checked_mul(2_i128.checked_pow(shift)?)
         }
     };
-    let [a, b, c] = parts.map(integer);
-    Some([a?, b?, c?])
+    let (a, b) = (scale_var(pa)?, scale_var(pb)?);
+    let gcd = integer_gcd(a, b);
+    let (a, b) = (a / gcd, b / gcd);
+    let c = if pc.0 == 0 {
+        if strict { -1 } else { 0 }
+    } else {
+        let shift = pc.1 - common;
+        if shift >= 0 {
+            if let Some(num) = u32::try_from(shift)
+                .ok()
+                .and_then(|s| 2_i128.checked_pow(s))
+                .and_then(|pow| pc.0.checked_mul(pow))
+            {
+                let adjusted = if strict { num.checked_sub(1)? } else { num };
+                adjusted.div_euclid(gcd)
+            } else {
+                // Constant dominates any f32 bin index (|k|, |m| <= 2^24).
+                let scaled = row[2] * 2.0_f64.powi(-common) / (gcd as f64);
+                let bound = (a.abs() as f64 + b.abs() as f64) * 33_554_432.0;
+                if scaled.abs() > bound {
+                    return Some([0, 0, if scaled > 0.0 { 0 } else { -1 }]);
+                }
+                return None;
+            }
+        } else {
+            let neg_shift = u32::try_from(-shift).ok()?;
+            if let Some(denom) = 2_i128
+                .checked_pow(neg_shift)
+                .and_then(|pow| gcd.checked_mul(pow))
+            {
+                let adjusted = if strict { pc.0.checked_sub(1)? } else { pc.0 };
+                adjusted.div_euclid(denom)
+            } else {
+                // |pc.0| < 2^53 < denom, so 0 < |pc.0 / denom| < 1.
+                if pc.0 > 0 { 0 } else { -1 }
+            }
+        }
+    };
+    Some([a, b, c])
+}
+
+fn integer_gcd(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
 }
 
 fn clip_lattice(interval: &mut [i128; 2], normal: i128, offset: i128) -> Option<()> {

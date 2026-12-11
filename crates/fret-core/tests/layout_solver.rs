@@ -2840,3 +2840,52 @@ fn a_twenty_level_transformed_clip_chain_projects_exactly_without_allocating() {
     assert_eq!(allocs.bytes_total, 0);
     assert_eq!(allocs.count_total, 0);
 }
+
+#[test]
+fn mixed_polygon_and_rounded_ancestor_clips_hide_and_retire_disjoint_anchor() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, topology(Stack, Fill, Fill));
+    let circle = child(
+        &mut tree,
+        surface,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            style.clip_children = true;
+            style.corners = fret_render::Corners::all(50.0);
+        }),
+    );
+    let triangle = child(
+        &mut tree,
+        circle,
+        topology(Stack, Fixed(Px(100.)), Fixed(Px(100.))).with(|style| {
+            assert!(style.apply_property(
+                "clip-path",
+                &UiValue::Str("polygon(0% 0%, 24% 0%, 0% 24%)".into())
+            ));
+        }),
+    );
+    let anchor = child(&mut tree, triangle, fixed(100., 100.));
+    let popup = child(&mut tree, surface, fixed(20., 12.));
+    let auto_close = child(&mut tree, surface, fixed(20., 12.));
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(popup, LayerKind::Persistent),
+        anchor,
+    );
+    open_reference_visibility_popup(
+        &mut tree,
+        surface,
+        None,
+        Layer::new(auto_close, LayerKind::Popover).with(|layer| layer.hide_when_detached = true),
+        anchor,
+    );
+    tree.layout(pass(100., 100.));
+    assert!(
+        tree.layer_placement(popup)
+            .unwrap()
+            .visibility()
+            .reference_hidden
+    );
+    assert_eq!(tree.opening_id(auto_close), None);
+}

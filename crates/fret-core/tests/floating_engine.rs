@@ -443,6 +443,9 @@ fn viewport_center_fit_keeps_the_span_when_the_exact_center_is_between_floats() 
     let plan = FloatingEngine::resolve(input, &stages);
     assert_eq!(plan.available_size(), [2.0, 10.0]);
     assert_eq!(plan.constraints().max, [Some(2.0), None]);
+    let placed = FloatingEngine::finish(&plan, [2.0, 4.0]).placed().unwrap();
+    assert_eq!(placed.bounds.x, 16_777_216.0);
+    assert!(!placed.overflowed_viewport());
 
     let stages = pipeline(&[
         Offset {
@@ -1210,6 +1213,11 @@ fn widening_a_thin_fit_retains_an_exact_representable_origin_without_allocating(
             Rect::new(-403_969.38, 394_753.34, 1.0, 1.0),
             Rect::new(1.0 / 32.0, 41.5, 520.0, 16.0),
         ),
+        (
+            Rect::new(-f32::MIN_POSITIVE, 0.0, 520.0_f32.next_up(), 2200.0),
+            Rect::new(-403_968.0, 394_752.0, 1.0, 1.0),
+            Rect::new(0.0, 20.0, 520.0, 16.0),
+        ),
     ] {
         assert_eq!(LARGE_SHEAR.bounds(witness), Some(projection));
         let mut input = point_input([0.0, 80.0], viewport, [1.0; 2]);
@@ -1225,6 +1233,20 @@ fn widening_a_thin_fit_retains_an_exact_representable_origin_without_allocating(
         });
         assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
     }
+}
+
+#[test]
+fn perspective_single_axis_shift_preserves_centered_projection_across_depth() {
+    let viewport = Rect::new(20.0, 8.0, 12.0, 4.0);
+    let mut input = point_input([26.0, 0.0], viewport, [4.0, 16.0]);
+    input.placement = A::Bottom;
+    input.local_to_collision = Some(RECEDING_Y);
+    let stages = pipeline(&[shift(false, true)]);
+    let placed = place(input, &stages);
+    assert!(!placed.overflowed_viewport(), "{placed:?}");
+    let projected = RECEDING_Y.bounds(placed.local_bounds()).unwrap();
+    close(projected.x + projected.width * 0.5, 26.0);
+    assert_projected_inside(RECEDING_Y, placed.local_bounds(), viewport);
 }
 
 #[test]
