@@ -441,17 +441,12 @@ fn recycling_a_b_a_retires_actions_and_run_ids_from_both_prior_occupants() {
 #[test]
 fn native_set_value_validates_the_logarithmic_number_domain() {
     let source = r#"
-        @fret(1)
-        template Main {
-            drag_number &number {
-                key: "number"
-                default-value: 20.0
-                log-scale: true
-                min: 1
-                max: 100
-                text_input @part(input) { key: "editor"; width: 100px; height: 24px; }
-            }
+    @fret(1)
+    export component Main() {
+        drag_number &number(key: "number", default_value: 20.0, log_scale: true, min: 1, max: 100) {
+            text_input(key: "editor", w: 100px, h: 24px) as export part input
         }
+    }
     "#;
     let mut base = BaseRuntime::default();
     let mut tree = UiTree::new();

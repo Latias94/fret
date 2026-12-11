@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
-    PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ChangeSource, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     input::PointerCapture,
     layout::{AxisSizing, LayoutPass, Length, ViewportMetrics},
     text::TextLayoutCache,
@@ -433,10 +433,12 @@ fn indicator_preserves_authored_thickness_and_insets_in_both_orientations() {
 extern axis: String
 export component Main() {
     tabs &tabs(key: "tabs", orientation: axis, default_value: "b") {
-        flow(dir: axis == "vertical" ? .col : .row, w: 180px, h: 96px, pad: 5px) as export part strip {
-            row(item_key: "a", w: 52px, h: 28px) as export part tab
-            row(item_key: "b", w: 52px, h: 28px) as export part tab
-            row &marker(
+        stack(w: 180px, h: 96px, pad: 5px) as export part strip {
+            flow(dir: axis == "vertical" ? .col : .row) {
+                row(item_key: "a", w: 52px, h: 28px) as export part tab
+                row &selected(item_key: "b", w: 52px, h: 28px) as export part tab
+            }
+            row(
                 key: "marker",
                 w: axis == "vertical" ? 2px : 0px,
                 h: axis == "horizontal" ? 2px : 0px,
@@ -450,19 +452,29 @@ export component Main() {
 "#,
     );
     let marker = ui.node("marker");
+    let selected = ui.mount.named_node("selected").unwrap();
     for axis in ["horizontal", "vertical", "horizontal"] {
         ui.set("axis", axis.into());
         let style = ui.tree.style(marker).unwrap();
+        let bounds = ui.tree.bounds(marker).unwrap();
+        let header = ui.tree.bounds(selected).unwrap();
+        let strip = ui.tree.bounds(ui.tree.parent(marker).unwrap()).unwrap();
         if axis == "horizontal" {
-            assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(52.0))));
+            assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(0.0))));
             assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(2.0))));
             assert_eq!(style.offset_y, Some(Length::Px(4.0)));
-            assert!(matches!(style.inset.left, Some(Length::Px(px)) if px > 0.0));
+            assert_eq!(bounds.x, header.x);
+            assert!(bounds.x > strip.x);
+            assert_eq!(bounds.y, strip.y + 5.0 + 4.0);
+            assert_eq!([bounds.width, bounds.height], [52.0, 2.0]);
         } else {
             assert_eq!(style.w, Some(AxisSizing::Fixed(Length::Px(2.0))));
-            assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(28.0))));
+            assert_eq!(style.h, Some(AxisSizing::Fixed(Length::Px(0.0))));
             assert_eq!(style.offset_x, Some(Length::Px(3.0)));
-            assert!(matches!(style.inset.top, Length::Px(px) if px > 0.0));
+            assert_eq!(bounds.x, strip.x + 5.0 + 3.0);
+            assert_eq!(bounds.y, header.y);
+            assert!(bounds.y > strip.y);
+            assert_eq!([bounds.width, bounds.height], [2.0, 28.0]);
         }
     }
 }
@@ -834,35 +846,34 @@ export component Main() {
 fn accordion_pairs_and_toggles_numeric_and_string_keys_independently() {
     let source = r#"
 @fret(1)
-state opened: RowKey = 7u64
-action change(RowKey?) = "change"
-component Fold(checked: RowKey?) wraps headless::Accordion {
-    event change(RowKey?)
-    accordion(key: "fold", value: checked, multiple: false, reveal_duration: 0) { slot }
-}
-export component Main() {
-    Fold(checked: opened) {
-        on change(value) => emit change(value)
+action change(ChangePayload)
+component Fold() wraps headless::Accordion {
+    event change(ChangePayload)
+    accordion(key: "fold", value: Opened, multiple: Multiple, reveal_duration: 0) {
         row(key: "numeric-trigger", item_key: 7u64) as export part trigger
         row(key: "string-trigger", item_key: "7") as export part trigger
         row(key: "numeric-content", item_key: 7u64) as export part content
         row(key: "string-content", item_key: "7") as export part content
     }
 }
+export component Main() {
+    Fold { on change(value) => emit change(value) }
+}
 "#;
     let numeric = UiValue::U64(7);
     let string = UiValue::from("7");
-    for (source, last_trigger, changes) in [
+    for (multiple, opened, types, last_trigger, changes) in [
         (
-            source.to_owned(),
+            "false",
+            ["7u64", "\"7\"", "7u64"],
+            ["String", "u64?", "u64?"],
             "numeric-trigger",
             [string.clone(), numeric.clone(), UiValue::Null],
         ),
         (
-            source
-                .replace("opened: RowKey = 7u64", "opened: List<RowKey> = [7u64]")
-                .replace("RowKey?", "List<RowKey>")
-                .replace("multiple: false", "multiple: true"),
+            "true",
+            ["[7u64]", "(7u64, \"7\")", "[\"7\"]"],
+            ["(u64, String)", "List<String>", "List<String>"],
             "string-trigger",
             [
                 vec![numeric.clone(), string.clone()].into(),
@@ -871,7 +882,14 @@ export component Main() {
             ],
         ),
     ] {
-        let mut ui = Ui::new(&source);
+        let stage = |index: usize| {
+            source
+                .replace("Multiple", multiple)
+                .replace("Opened", opened[index])
+                .replace("ChangePayload", types[index])
+        };
+        let mut ui = Ui::new(&stage(0));
+        let id = ui.runtime.control(ui.node("fold")).unwrap();
         for (trigger, content, open) in [
             ("numeric-trigger", "numeric-content", true),
             ("string-trigger", "string-content", false),
@@ -896,6 +914,19 @@ export component Main() {
             .zip(changes)
             .enumerate()
         {
+            if index > 0 {
+                let accepted = ui.runtime.state(id).unwrap().accepted_value().clone();
+                ui.runtime
+                    .reload(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut ui.mount,
+                        parse_blueprint(&stage(index)).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(ui.runtime.control(ui.node("fold")), Some(id));
+                assert_eq!(ui.runtime.state(id).unwrap().accepted_value(), &accepted);
+            }
             let target = ui.node(trigger);
             let key = ui
                 .runtime
@@ -911,7 +942,16 @@ export component Main() {
                     },
                 )
                 .unwrap();
-            assert_eq!(ui.payloads(), std::slice::from_ref(&expected));
+            let batch = ui.store.publish_frame(&mut ui.tree, []).unwrap();
+            let [request] = batch.actions.as_slice() else {
+                panic!("expected one accordion request, got {:?}", batch.actions);
+            };
+            assert_eq!(request.edit_phase(), Some(EditPhase::Commit));
+            assert!(
+                matches!(&request.action, UiAction::Trigger { source, action, payload: Some(payload), .. }
+                if *source == ui.node("fold") && ui.store.action_interner().resolve(*action) == Some("change") && *payload == expected),
+                "{request:?}"
+            );
             assert!(ui.runtime.acknowledge_write(
                 &mut ui.tree,
                 &mut ui.store,

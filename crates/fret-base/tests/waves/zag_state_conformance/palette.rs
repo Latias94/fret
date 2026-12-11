@@ -9,16 +9,16 @@ use super::Scene;
 const RUN: ActionId = ActionId(710);
 const PALETTE: &str = r#"@fret(1)
 extern shown: Bool
-template Main {
+export component Main() {
     col {
-        button { key: "editor"; width: 130px; height: 24px }
-        button { key: "outside"; width: 130px; height: 24px }
-        command_palette { key: "palette"; open <=> shown
-            button @part(trigger) { key: "launcher"; width: 130px; height: 24px }
-            col @part(content) { key: "panel"; width: 160px; height: 70px
-                text_input @part(input) { key: "search"; width: 160px; height: 24px }
-                col @part(results) {
-                    text @part(option) { key: "result"; width: 160px; height: 24px }
+        button(key: "editor", w: 130px, h: 24px)
+        button(key: "outside", w: 130px, h: 24px)
+        command_palette(key: "palette", open <=> shown) {
+            button(key: "launcher", w: 130px, h: 24px) as export part trigger
+            col(key: "panel", w: 160px, h: 70px) as export part content {
+                text_input(key: "search", w: 160px, h: 24px) as export part input
+                col as export part results {
+                    text(key: "result", w: 160px, h: 24px) as export part option
                 }
             }
         }

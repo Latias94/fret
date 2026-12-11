@@ -582,19 +582,18 @@ keyframes dismiss_card {
     from { opacity: 0.8 }
     to { opacity: 0 }
 }
+skin DismissCard {
+    @animation(frames: dismiss_card, track: "dismiss", duration: 100ms, curve: .linear, phase: .exit)
+}
 export component Main() {"#,
-        )
-        .replace(
-            "as export part item {",
-            "as export part item @animation(frames: dismiss_card, track: \"dismiss\", duration: 100ms, curve: .linear, phase: .exit) {",
         )
         .replace(
             "col(w: 140px, gap: 16px, hit: .passthrough)",
             "grid(w: 140px, cols: [1fr], gap_y: 16px, hit: .passthrough)",
         )
-        .replace(r#"key: "a", h: 30px"#, r#"key: "a", w: 100%, h: 30px, opacity: 0.8, grid_row: 3"#)
-        .replace(r#"key: "b", h: 40px"#, r#"key: "b", w: 100%, h: 40px, opacity: 0.8, grid_row: 2"#)
-        .replace(r#"key: "c", h: 30px"#, r#"key: "c", w: 100%, h: 30px, opacity: 0.8, grid_row: 1"#);
+        .replace(r#"key: "a", h: 30px"#, r#"key: "a", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: 3"#)
+        .replace(r#"key: "b", h: 40px"#, r#"key: "b", skin: DismissCard, w: 100%, h: 40px, opacity: 0.8, grid_row: 2"#)
+        .replace(r#"key: "c", h: 30px"#, r#"key: "c", skin: DismissCard, w: 100%, h: 30px, opacity: 0.8, grid_row: 1"#);
     let mut scene = Scene::new(&source, &[]);
     let (deck, [_, _, _, queued]) = toasts(&mut scene, None);
     scene.frame(0);
@@ -609,8 +608,8 @@ export component Main() {"#,
     scene.frame(60);
     scene.frame(1);
     assert!(!scene.tree.pseudo_state(a).contains(PseudoState::EXITING));
-    let frame = scene.frame(50);
-    assert!(!frame.motion_busy);
+    let parked = scene.frame(50);
+    assert!(!parked.motion_busy);
     assert_eq!(scene.bounds("a"), old_a);
     assert_eq!(scene.bounds("b"), old_b);
     assert_eq!(scene.tree.style(a).unwrap().opacity, 0.0);
@@ -833,6 +832,9 @@ fn tooltip_keeps_its_opening_across_geometry_only_placement_sync() {
     layer.placement.as_mut().unwrap().gap += 2.0;
     let root = scene.root();
     assert!(scene.tree.update_open_layer(root, layer).unwrap());
+    scene.tree.layout(
+        LayoutPass::new(ViewportMetrics::new([480.0, 320.0])).with_text(&mut scene.text, 1.0),
+    );
     assert_ne!(scene.tree.settled_layout_revision(), previous);
 
     scene.base.sync_layout(&mut scene.tree);

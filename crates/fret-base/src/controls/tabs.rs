@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, NodeStyle,
-    OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
+    OccupantId, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
-    layout::{AxisSizing, Display, Length, Position},
+    layout::{AxisSizing, Display, Length},
     semantics::{Orientation, SemanticsFlags, SemanticsRole as Role},
 };
 use fret_data::{
@@ -798,6 +798,7 @@ impl Tabs {
             }
             if let Some(close) = tab.close {
                 activation(tree, close, FocusMode::Accessibility, ControlKeys::DELETE);
+                tree.set_control_pointer_focus(close, Some(tab.header));
                 let mut projection = Projection::default();
                 projection.attr("data-closable", if tab.closable { "true" } else { "false" });
                 projection.attr("data-dirty", if tab.dirty { "true" } else { "false" });
@@ -994,6 +995,9 @@ pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::Par
     if matches!(part, TAB | PANEL | CLOSE) {
         tree.clear_logical_focus_item(node);
     }
+    if part == CLOSE {
+        tree.set_control_pointer_focus(node, None);
+    }
 }
 
 pub(crate) fn sync_panel_focus(tree: &mut UiTree, panel: NodeId) {
@@ -1029,7 +1033,7 @@ pub(crate) struct Indicator {
     transformed: bool,
     axis: usize,
     forward: bool,
-    applied: Option<IndicatorStyle>,
+    marker: Option<OccupantId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1039,108 +1043,19 @@ struct IndicatorAnchor {
     projected: [f32; 2],
 }
 
-#[derive(Debug)]
-struct IndicatorStyle {
-    owner: OccupantId,
-    axis: usize,
-    authored: IndicatorFields,
-    written: IndicatorFields,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct IndicatorFields {
-    insets: [Option<Length>; 4],
-    size: IndicatorSize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum IndicatorSize {
-    Slot(AxisSizing),
-    Length(Length),
-}
-
-fn indicator_fields(style: &NodeStyle, axis: usize) -> IndicatorFields {
-    let (insets, slot, length) = if axis == 0 {
-        (
-            [
-                style.inset.left,
-                style.inset.right,
-                Some(style.inset.start),
-                Some(style.inset.end),
-            ],
-            style.w,
-            style.width,
-        )
-    } else {
-        (
-            [Some(style.inset.top), Some(style.inset.bottom), None, None],
-            style.h,
-            style.height,
-        )
-    };
-    IndicatorFields {
-        insets,
-        size: slot.map_or(IndicatorSize::Length(length), IndicatorSize::Slot),
-    }
-}
-
-fn set_indicator_fields(style: &mut NodeStyle, axis: usize, fields: IndicatorFields) {
-    let [first, second, inline_start, inline_end] = fields.insets;
-    let (slot, length) = if axis == 0 {
-        (&mut style.w, &mut style.width)
-    } else {
-        (&mut style.h, &mut style.height)
-    };
-    match fields.size {
-        IndicatorSize::Slot(size) => *slot = Some(size),
-        IndicatorSize::Length(size) => {
-            *slot = None;
-            *length = size;
-        }
-    }
-    if axis == 0 {
-        style.inset.left = first;
-        style.inset.right = second;
-        style.inset.start = inline_start.unwrap_or(Length::Auto);
-        style.inset.end = inline_end.unwrap_or(Length::Auto);
-    } else {
-        style.inset.top = first.unwrap_or(Length::Auto);
-        style.inset.bottom = second.unwrap_or(Length::Auto);
-    }
-}
-
-fn authored_fields(style: &NodeStyle, previous: &IndicatorStyle) -> IndicatorFields {
-    let current = indicator_fields(style, previous.axis);
-    IndicatorFields {
-        insets: std::array::from_fn(|index| {
-            if current.insets[index] == previous.written.insets[index] {
-                previous.authored.insets[index]
-            } else {
-                current.insets[index]
-            }
-        }),
-        size: if current.size == previous.written.size {
-            previous.authored.size
-        } else {
-            current.size
-        },
-    }
-}
-
 impl Indicator {
     pub fn valid(&self, tree: &UiTree, node: NodeId) -> bool {
         self.edges.is_some()
             && self
-                .applied
-                .as_ref()
-                .is_some_and(|style| style.owner.node == node && style.owner.is_live_in(tree))
+                .marker
+                .is_some_and(|marker| marker.node == node && marker.is_live_in(tree))
     }
 
     pub fn clear(&mut self, tree: &mut UiTree) {
-        if let Some(style) = &self.applied
-            && style.owner.is_live_in(tree)
+        if let Some(marker) = self.marker.take()
+            && marker.is_live_in(tree)
         {
-            tree.set_paint_transform(style.owner.node, None);
+            tree.set_paint_transform(marker.node, None);
         }
         self.edges = None;
         self.anchor = None;
@@ -1154,14 +1069,10 @@ impl Indicator {
         orientation: Orientation,
     ) -> Option<()> {
         let owner = tree.occupant_id(node)?;
-        if self
-            .applied
-            .as_ref()
-            .is_some_and(|style| style.owner != owner)
-        {
+        if self.marker != Some(owner) {
             self.clear(tree);
-            self.applied = None;
         }
+        self.marker = Some(owner);
         let axis = usize::from(orientation == Orientation::Vertical);
         let header_id = tree.occupant_id(header)?;
         let (layout, target) = self.target_edges(tree, node, header, axis)?;
@@ -1205,7 +1116,7 @@ impl Indicator {
         if self.duration.is_zero() || tree.reduced_motion() {
             self.settle();
         }
-        self.apply_layout(tree, owner, self.anchor?.projected);
+        self.position_marker(tree, node)?;
         Some(())
     }
 
@@ -1254,64 +1165,20 @@ impl Indicator {
         ))
     }
 
-    fn apply_layout(&mut self, tree: &mut UiTree, owner: OccupantId, [start, end]: [f32; 2]) {
-        let node = owner.node;
-        let axis = self.axis;
-        let horizontal = (axis == 0).then_some(Length::Auto);
-        let Some(style) = tree.style(node) else {
-            return;
-        };
-        let current = indicator_fields(&style, axis);
-        let size = Length::Px(end - start);
-        let written = IndicatorFields {
-            insets: [
-                Some(Length::Px(start)),
-                Some(Length::Auto),
-                horizontal,
-                horizontal,
-            ],
-            size: match current.size {
-                IndicatorSize::Slot(_) => IndicatorSize::Slot(AxisSizing::Fixed(size)),
-                IndicatorSize::Length(_) => IndicatorSize::Length(size),
-            },
-        };
-        if self
-            .applied
-            .as_ref()
-            .is_some_and(|old| old.axis == axis && old.written == written)
-            && current == written
-            && style.position == Position::Absolute
-            && style.pointer_filter == PointerFilter::IgnoreTree
-            && tree.focus_mode(node) == FocusMode::None
-        {
-            return;
+    fn position_marker(&self, tree: &mut UiTree, node: NodeId) -> Option<()> {
+        let parent = tree.layout_box_model(tree.parent(node)?)?;
+        let [start, end] = self.anchor?.projected;
+        let mut rect = tree.bounds(node)?;
+        // The marker uses caller-managed geometry. Its anchor changes with the selection
+        // and layout, while the springs below change only the paint transform.
+        if self.axis == 0 {
+            rect.x = parent.padding.x + start;
+            rect.width = end - start;
+        } else {
+            rect.y = parent.padding.y + start;
+            rect.height = end - start;
         }
-        let previous = self.applied.take();
-        let authored = previous
-            .as_ref()
-            .filter(|old| old.axis == axis)
-            .map_or_else(
-                || indicator_fields(&style, axis),
-                |old| authored_fields(&style, old),
-            );
-        if let Ok(mut marker) = tree.node_mut(node) {
-            let _ = marker.edit_style(|style| {
-                style.position = Position::Absolute;
-                style.pointer_filter = PointerFilter::IgnoreTree;
-                style.focus_mode = FocusMode::None;
-                if let Some(old) = previous.as_ref().filter(|old| old.axis != axis) {
-                    let restored = authored_fields(style, old);
-                    set_indicator_fields(style, old.axis, restored);
-                }
-                set_indicator_fields(style, axis, written);
-            });
-        }
-        self.applied = Some(IndicatorStyle {
-            owner,
-            axis,
-            authored,
-            written,
-        });
+        tree.node_mut(node).ok()?.set_bounds(rect).ok()
     }
 
     pub fn advance(&mut self, elapsed: Duration) {

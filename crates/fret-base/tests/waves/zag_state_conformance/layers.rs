@@ -14,29 +14,40 @@ extern disabled_trigger: Bool
 extern replace_trigger: Bool
 extern shown: Bool
 action change_open(Bool) = "change_open"
-template Main {
-    box { width: 320px; height: 240px
-        @KIND@ { key: "overlay"; delay-ms: 20; placement-gap: 28
-            width: 96px; height: 28px; position: "absolute"; inset-left: 55px; inset-top: 130px
+export component Main() {
+    stack(w: 320px, h: 240px) {
+        @KIND@(
+            key: "overlay", delay: 20ms, placement_gap: 28,
+            w: 96px, h: 28px, anchor: .top_start, offset_x: 55px, offset_y: 130px,
             @SETTINGS@
+        ) {
+            @REQUEST@
             if (!replace_trigger) {
-                button @part(trigger) { key: "trigger"; width: 96px; height: 28px; disabled: disabled_trigger }
+                button(key: "trigger", w: 96px, h: 28px, disabled: disabled_trigger) as export part trigger
             }
             if (replace_trigger) {
-                button @part(trigger) { key: "replacement"; width: 96px; height: 28px }
+                button(key: "replacement", w: 96px, h: 28px) as export part trigger
             }
-            box @part(content) { key: "panel"; width: 120px; height: 78px
-                button @part(close) { key: "close"; width: 70px; height: 24px }
+            row(key: "panel", w: 120px, h: 78px) as export part content {
+                button(key: "close", w: 70px, h: 24px) as export part close
             }
         }
-        button { key: "outside"; position: "absolute"; inset-left: 230px; inset-top: 8px; width: 60px; height: 32px }
+        button(key: "outside", anchor: .top_start, offset_x: 230px, offset_y: 8px, w: 60px, h: 32px)
     }
 }
 "#;
 
-fn hover(kind: &str, options: &str) -> Scene {
+fn hover(kind: &str, options: &str, controlled: bool) -> Scene {
+    let request = if controlled {
+        "on open_change(value) => emit change_open(value)"
+    } else {
+        ""
+    };
     let mut scene = Scene::new(
-        &HOVER.replace("@KIND@", kind).replace("@SETTINGS@", options),
+        &HOVER
+            .replace("@KIND@", kind)
+            .replace("@SETTINGS@", options)
+            .replace("@REQUEST@", request),
         &[
             ("disabled_trigger", false.into()),
             ("replace_trigger", false.into()),
@@ -71,7 +82,7 @@ fn bridge(scene: &Scene) -> [f32; 2] {
 #[test]
 fn hover_leave_grace_cancels_on_reentry_and_closes_at_the_new_deadline() {
     for kind in ["tooltip", "hover_card"] {
-        let mut scene = hover(kind, "close-delay: 120");
+        let mut scene = hover(kind, "close_delay: 120", false);
         motion(&mut scene, 0, "trigger");
         assert_eq!(opening(&scene), None);
         assert_eq!(scene.wake(0).deadline_ns(), Some(20_000_000));
@@ -110,7 +121,7 @@ fn hover_leave_grace_cancels_on_reentry_and_closes_at_the_new_deadline() {
             .tree
             .node_mut(overlay)
             .unwrap()
-            .edit_style(|style| style.inset.top = Length::Px(32.0))
+            .edit_style(|style| style.offset_y = Some(Length::Px(32.0)))
             .unwrap();
         scene.layout();
         assert_eq!(
@@ -151,7 +162,7 @@ fn hover_leave_grace_cancels_on_reentry_and_closes_at_the_new_deadline() {
 fn hover_grace_releases_deadlines_on_disable_trigger_replacement_and_explicit_close() {
     for kind in ["tooltip", "hover_card"] {
         for end in ["disabled_trigger", "replace_trigger", "escape"] {
-            let mut scene = hover(kind, "close-delay: 120");
+            let mut scene = hover(kind, "close_delay: 120", false);
             motion(&mut scene, 0, "trigger");
             scene.advance_to(20);
             assert!(opening(&scene).is_some());
@@ -209,10 +220,7 @@ fn accept_hover(scene: &mut Scene, key: EditKey, shown: bool) {
 #[test]
 fn explicit_hover_close_releases_the_corridor_while_awaiting_the_host() {
     for kind in ["tooltip", "hover_card"] {
-        let mut scene = hover(
-            kind,
-            r#"close-delay: 100; open: shown; on open_change(value) => emit change_open(value)"#,
-        );
+        let mut scene = hover(kind, "close_delay: 100, open: shown", true);
         motion(&mut scene, 0, "trigger");
         scene.advance_to(20);
         let open = hover_receipt(&mut scene, true);
@@ -247,10 +255,7 @@ fn explicit_hover_close_releases_the_corridor_while_awaiting_the_host() {
 #[test]
 fn hover_grace_queues_one_close_per_leave_after_focus_release_and_host_veto() {
     for kind in ["tooltip", "hover_card"] {
-        let mut scene = hover(
-            kind,
-            r#"close-delay: 100; open: shown; on open_change(value) => emit change_open(value)"#,
-        );
+        let mut scene = hover(kind, "close_delay: 100, open: shown", true);
         motion(&mut scene, 0, "trigger");
         scene.advance_to(20);
         let open = hover_receipt(&mut scene, true);
@@ -303,17 +308,17 @@ fn hover_grace_queues_one_close_per_leave_after_focus_release_and_host_veto() {
 
 const DIALOG: &str = r#"@fret(1)
 action outside_click() = "outside_click"
-template Main {
-    box { width: 320px; height: 240px
-        dialog { modal: false
-            button @part(trigger) { key: "opener"; width: 92px; height: 26px }
-            col @part(content) { key: "panel"; width: 140px; height: 84px
-                button @part(safe-action) { key: "inside"; width: 90px; height: 28px }
-                button @part(close) { key: "close"; width: 90px; height: 28px }
+export component Main() {
+    stack(w: 320px, h: 240px) {
+        dialog(modal: false, anchor: .top_start) {
+            button(key: "opener", w: 92px, h: 26px) as export part trigger
+            col(key: "panel", w: 140px, h: 84px) as export part content {
+                button(key: "inside", w: 90px, h: 28px) as export part safe_action
+                button(key: "close", w: 90px, h: 28px) as export part close
             }
         }
-        button { key: "outside"; position: "absolute"; inset-right: 8px; inset-top: 8px;
-            width: 60px; height: 30px; on click => emit outside_click()
+        button(key: "outside", w: 60px, h: 30px, anchor: .top_end, offset_x: -8px, offset_y: 8px) {
+            on click => emit outside_click()
         }
     }
 }
@@ -365,21 +370,28 @@ fn nonmodal_dialog_allows_outside_press_and_restores_focus_on_escape() {
 fn nonmodal_dialog_click_through_activates_outside_toggle_once() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        extern checked: Bool
-        template Main {
-            box { width: 320px; height: 240px
-                dialog { modal: false
-                    button @part(trigger) { key: "opener"; width: 92px; height: 26px }
-                    col @part(content) { key: "panel"; width: 140px; height: 84px
-                        button @part(close) { key: "close"; width: 90px; height: 28px }
-                    }
-                }
-                toggle { key: "toggle"; value <=> checked; position: "absolute";
-                    inset-right: 8px; inset-top: 8px; width: 60px; height: 30px
-                    box @part(trigger) { key: "outside"; width: 60px; height: 30px }
-                }
+extern checked: Bool
+export component Main() {
+    stack(w: 320px, h: 240px) {
+        dialog(modal: false, anchor: .top_start) {
+            button(key: "opener", w: 92px, h: 26px) as export part trigger
+            col(key: "panel", w: 140px, h: 84px) as export part content {
+                button(key: "close", w: 90px, h: 28px) as export part close
             }
         }
+        toggle(
+            key: "toggle",
+            value <=> checked,
+            w: 60px,
+            h: 30px,
+            anchor: .top_end,
+            offset_x: -8px,
+            offset_y: 8px,
+        ) {
+            row(key: "outside", w: 60px, h: 30px) as export part trigger
+        }
+    }
+}
         "#,
         &[("checked", false.into())],
     );
@@ -409,16 +421,16 @@ fn nonmodal_dialog_click_through_activates_outside_toggle_once() {
 const POPOVER: &str = r#"@fret(1)
 extern shown: Bool
 extern auto_focus_enabled: Bool
-template Main {
-    col { width: 320px; height: 240px
-        popover { open <=> shown; auto-focus: auto_focus_enabled
-            button @part(trigger) { key: "opener"; width: 112px; height: 26px }
-            col @part(content) { key: "panel"; width: 140px; height: 84px
-                text_input { key: "inside"; autofocus: true; width: 100px; height: 28px }
-                button @part(close) { key: "close"; width: 90px; height: 28px }
+export component Main() {
+    col(w: 320px, h: 240px) {
+        popover(open <=> shown, auto_focus: auto_focus_enabled) {
+            button(key: "opener", w: 112px, h: 26px) as export part trigger
+            col(key: "panel", w: 140px, h: 84px) as export part content {
+                text_input(key: "inside", autofocus: true, w: 100px, h: 28px)
+                button(key: "close", w: 90px, h: 28px) as export part close
             }
         }
-        button { key: "outside"; width: 80px; height: 26px }
+        button(key: "outside", w: 80px, h: 26px)
     }
 }
 "#;
@@ -467,18 +479,18 @@ fn popover_auto_focus_opt_out_preserves_the_opening_focus_until_interaction() {
 fn delayed_tooltip_handoff_closes_peer_immediately_and_keeps_warm_grace() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        template Main {
-            col {
-                tooltip { delay-ms: 300; close-delay: 120; warm-group: "group"
-                    button @part(trigger) { key: "a"; width: 80px; height: 25px }
-                    text("A") @part(content) { key: "tip-a"; width: 30px; height: 18px }
-                }
-                tooltip { delay-ms: 300; close-delay: 120; warm-group: "group"
-                    button @part(trigger) { key: "b"; width: 80px; height: 25px }
-                    text("B") @part(content) { key: "tip-b"; width: 30px; height: 18px }
-                }
-            }
+export component Main() {
+    col {
+        tooltip(delay_ms: 300, close_delay: 120, warm_group: "group") {
+            button(key: "a", w: 80px, h: 25px) as export part trigger
+            text("A", key: "tip-a", w: 30px, h: 18px) as export part content
         }
+        tooltip(delay_ms: 300, close_delay: 120, warm_group: "group") {
+            button(key: "b", w: 80px, h: 25px) as export part trigger
+            text("B", key: "tip-b", w: 30px, h: 18px) as export part content
+        }
+    }
+}
     "#,
         &[],
     );
@@ -498,7 +510,7 @@ fn delayed_tooltip_handoff_closes_peer_immediately_and_keeps_warm_grace() {
 #[test]
 fn disabling_an_automatic_hover_overlay_settles_open_before_reenable() {
     for kind in ["tooltip", "hover_card"] {
-        let mut scene = hover(kind, "close-delay: 120");
+        let mut scene = hover(kind, "close_delay: 120", false);
         motion(&mut scene, 0, "trigger");
         scene.advance_to(20);
         assert!(opening(&scene).is_some(), "{kind}");
@@ -522,10 +534,7 @@ fn disabling_an_automatic_hover_overlay_settles_open_before_reenable() {
 #[test]
 fn rejected_unavailable_close_recovers_when_the_original_trigger_reenables() {
     for kind in ["tooltip", "hover_card"] {
-        let mut scene = hover(
-            kind,
-            r#"open: shown; on open_change(value) => emit change_open(value)"#,
-        );
+        let mut scene = hover(kind, "open: shown", true);
         motion(&mut scene, 0, "trigger");
         scene.advance_to(20);
         let open = hover_receipt(&mut scene, true);
@@ -563,21 +572,21 @@ fn rejected_unavailable_close_recovers_when_the_original_trigger_reenables() {
 fn warm_group_waits_for_controlled_close_and_exit_after_dwell() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        extern shown: Bool
-        action change_open(Bool) = "change_open"
-        template Main {
-            col {
-                tooltip { delay-ms: 20; close-delay: 100; warm-group: "help"
-                    open: shown; on open_change(value) => emit change_open(value)
-                    button @part(trigger) { key: "a"; width: 80px; height: 25px }
-                    text("A") @part(content) { key: "tip-a"; width: 30px; height: 18px }
-                }
-                tooltip { delay-ms: 20; warm-group: "help"
-                    button @part(trigger) { key: "b"; width: 80px; height: 25px }
-                    text("B") @part(content) { key: "tip-b"; width: 30px; height: 18px }
-                }
-            }
-        }"#,
+extern shown: Bool
+action change_open(Bool) = "change_open"
+export component Main() {
+    col {
+        tooltip(delay_ms: 20, close_delay: 100, warm_group: "help", open: shown) {
+            on open_change(value) => emit change_open(value)
+            button(key: "a", w: 80px, h: 25px) as export part trigger
+            text("A", key: "tip-a", w: 30px, h: 18px) as export part content
+        }
+        tooltip(delay_ms: 20, warm_group: "help") {
+            button(key: "b", w: 80px, h: 25px) as export part trigger
+            text("B", key: "tip-b", w: 30px, h: 18px) as export part content
+        }
+    }
+}"#,
         &[("shown", false.into())],
     );
     let first = scene.node("tip-a");
@@ -621,16 +630,16 @@ fn custom_trigger_relations_follow_the_focusable_slot_child_and_retire() {
         let source = r#"@fret(1)
         extern replacement: Bool
         extern mounted: Bool
-        template Main {
+        export component Main() {
             col { if (mounted) {
-                @KIND@ { trigger-wrapper: true; default-open: true
-                    box @part(trigger) { key: "wrapper"; width: 80px; height: 30px
-                        button { key: "first"; width: 80px; height: 30px; disabled: replacement }
+                @KIND@(trigger_wrapper: true, default_open: true) {
+                    row(key: "wrapper", w: 80px, h: 30px) as export part trigger {
+                        button(key: "first", w: 80px, h: 30px, disabled: replacement)
                         if (replacement) {
-                            button { key: "second"; width: 80px; height: 30px }
+                            button(key: "second", w: 80px, h: 30px)
                         }
                     }
-                    box @part(content) { key: "panel"; width: 100px; height: 50px }
+                    row(key: "panel", w: 100px, h: 50px) as export part content
                 }
             } }
         }"#;
@@ -677,23 +686,24 @@ fn escape_inside_dialog_with_focused_toast_queues_only_the_dialog_close() {
 
     let mut scene = Scene::new(
         r#"@fret(1)
-        extern shown: Bool
-        action change_open(Bool) = "change_open"
-        template Main {
-            col {
-                dialog { open: shown; on open_change(value) => emit change_open(value)
-                    button @part(trigger) { width: 80px; height: 30px }
-                    col @part(content) { key: "dialog"; width: 220px; height: 120px
-                        button @part(close) { width: 80px; height: 30px }
-                        toast_viewport { key: "deck"; width: 160px; height: 40px
-                            box @part(item) { width: 160px; height: 40px
-                                button @part(dismiss) { key: "dismiss"; width: 60px; height: 30px }
-                            }
-                        }
+extern shown: Bool
+action change_open(Bool) = "change_open"
+export component Main() {
+    col {
+        dialog(open: shown) {
+            on open_change(value) => emit change_open(value)
+            button(w: 80px, h: 30px) as export part trigger
+            col(key: "dialog", w: 220px, h: 120px) as export part content {
+                button(w: 80px, h: 30px) as export part close
+                toast_viewport(key: "deck", w: 160px, h: 40px) {
+                    row(w: 160px, h: 40px) as export part item {
+                        button(key: "dismiss", w: 60px, h: 30px) as export part dismiss
                     }
                 }
             }
-        }"#,
+        }
+    }
+}"#,
         &[("shown", true.into())],
     );
     let deck = scene.control("deck");
@@ -716,7 +726,7 @@ fn escape_inside_dialog_with_focused_toast_queues_only_the_dialog_close() {
 
 #[test]
 fn negative_hover_close_delay_behaves_like_zero() {
-    let mut scene = hover("tooltip", "close-delay: -10");
+    let mut scene = hover("tooltip", "close_delay: -10", false);
     motion(&mut scene, 0, "trigger");
     scene.advance_to(20);
     assert!(opening(&scene).is_some());
@@ -727,7 +737,7 @@ fn negative_hover_close_delay_behaves_like_zero() {
 #[test]
 fn popover_without_open_focus_can_tab_in_back_out_and_escape_to_opener() {
     let mut scene = Scene::new(
-        &POPOVER.replace("open <=> shown", "default-open: false"),
+        &POPOVER.replace("open <=> shown", "default_open: false"),
         &[
             ("shown", false.into()),
             ("auto_focus_enabled", false.into()),
@@ -768,21 +778,25 @@ fn menubar_bare_alt_and_f10_enter_navigate_and_restore_focus() {
     for entry in [KeyCode::Modifier, KeyCode::Function(10)] {
         let mut scene = Scene::new(
             r#"@fret(1)
-            template Main {
-                col {
-                    button { key: "opener"; width: 80px; height: 25px }
-                    menu_bar {
-                        menu @part(entry) {
-                            button @part(trigger) { key: "file"; width: 80px; height: 25px }
-                            box @part(content) { button @part(item) { width: 80px; height: 25px } }
-                        }
-                        menu @part(entry) {
-                            button @part(trigger) { key: "edit"; width: 80px; height: 25px }
-                            box @part(content) { button @part(item) { width: 80px; height: 25px } }
-                        }
-                    }
+export component Main() {
+    col {
+        button(key: "opener", w: 80px, h: 25px)
+        menu_bar {
+            menu as export part entry {
+                button(key: "file", w: 80px, h: 25px) as export part trigger
+                row as export part content {
+                    button(w: 80px, h: 25px) as export part item
                 }
             }
+            menu as export part entry {
+                button(key: "edit", w: 80px, h: 25px) as export part trigger
+                row as export part content {
+                    button(w: 80px, h: 25px) as export part item
+                }
+            }
+        }
+    }
+}
         "#,
             &[],
         );
@@ -814,18 +828,17 @@ fn menubar_bare_alt_and_f10_enter_navigate_and_restore_focus() {
 }
 
 const FOLDS: &str = r#"@fret(1)
-extern expanded: List<RowKey>
+extern expanded: List<String>
 extern remove_a: Bool
 extern disable_a: Bool
-template Main {
-    accordion { key: "folds"; multiple: true; collapsible: false; value <=> expanded
-        flex-direction: "column"
+export component Main() {
+    accordion(key: "folds", multiple: true, collapsible: false, value <=> expanded) {
         if (!remove_a) {
-            button @part(trigger) { key: "a"; item-key: "a"; disabled: disable_a; width: 80px; height: 24px }
-            box @part(content) { item-key: "a"; width: 80px; height: 24px }
+            button(key: "a", item_key: "a", disabled: disable_a, w: 80px, h: 24px) as export part trigger
+            row(item_key: "a", w: 80px, h: 24px) as export part content
         }
-        button @part(trigger) { key: "b"; item-key: "b"; width: 80px; height: 24px }
-        box @part(content) { item-key: "b"; width: 80px; height: 24px }
+        button(key: "b", item_key: "b", w: 80px, h: 24px) as export part trigger
+        row(item_key: "b", w: 80px, h: 24px) as export part content
     }
 }
 "#;

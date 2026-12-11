@@ -313,6 +313,16 @@ pub(super) struct Invalidation {
     removals: Mutex<Removals>,
     part_nodes: FxHashMap<(u64, u64), SmallVec<[u32; 1]>>,
     frame_mods: Vec<u32>,
+    #[cfg(feature = "source")]
+    control_readers: FxHashMap<PathId, Vec<(NodeId, smol_str::SmolStr)>>,
+    #[cfg(feature = "source")]
+    control_work: Mutex<ControlWork>,
+}
+
+#[cfg(feature = "source")]
+struct ControlWork {
+    seen: FxHashSet<NodeId>,
+    nodes: Vec<NodeId>,
 }
 
 impl Invalidation {
@@ -338,7 +348,9 @@ impl Invalidation {
             if let Some(slot) = step.output_slot(mount) {
                 link.slot(slot, target);
             }
-            link.path(step.native_path(mount), target);
+            for path in step.native_paths(mount) {
+                link.path(Some(path), target);
+            }
         }
         let mut part_nodes: FxHashMap<_, SmallVec<[u32; 1]>> = FxHashMap::default();
         let skin_materials: SmallVec<[_; 4]> = mount
@@ -461,7 +473,21 @@ impl Invalidation {
             removals,
             part_nodes,
             frame_mods: Vec::new(),
+            #[cfg(feature = "source")]
+            control_readers: mount.control_binding_readers(),
+            #[cfg(feature = "source")]
+            control_work: Mutex::new(ControlWork {
+                seen: FxHashSet::with_capacity_and_hasher(mount.nodes.len(), Default::default()),
+                nodes: Vec::with_capacity(mount.nodes.len()),
+            }),
         };
+        #[cfg(feature = "source")]
+        drop(
+            invalidation
+                .control_work
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         invalidation.link_mod_parts(&mount.mods);
         invalidation
     }
@@ -489,6 +515,51 @@ impl Invalidation {
         self.subscription
             .as_ref()
             .is_some_and(|subscription| subscription.any_pending(|_| true))
+    }
+
+    #[cfg(feature = "source")]
+    pub(super) fn pending_controls(
+        &self,
+        store: &DataStore,
+        mut include: impl FnMut(NodeId, &str) -> bool,
+        mut visit: impl FnMut(NodeId),
+    ) {
+        let mut work = self
+            .control_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ControlWork { seen, nodes } = &mut *work;
+        let mut collect = |path| {
+            for (node, property) in self.control_readers.get(&path).into_iter().flatten() {
+                if !seen.contains(node) && include(*node, property) {
+                    seen.insert(*node);
+                    nodes.push(*node);
+                }
+            }
+        };
+        for path in store.staged_paths_since(0) {
+            collect(path);
+        }
+        if let Some(subscription) = &self.subscription {
+            subscription.any_pending(|path| {
+                collect(path);
+                false
+            });
+        }
+        for node in nodes.drain(..) {
+            seen.remove(&node);
+            visit(node);
+        }
+    }
+
+    #[cfg(feature = "source")]
+    pub(super) fn has_pending_values(&self, store: &DataStore) -> bool {
+        self.paths_changed()
+            || self.subscription.as_ref().is_some_and(|subscription| {
+                store
+                    .staged_paths_since(0)
+                    .any(|path| subscription.reads(path))
+            })
     }
 
     pub(super) fn inherit_pending(&mut self, previous: Self) {

@@ -578,7 +578,16 @@ pub(super) fn owned_dag(
     inputs: &Inputs<'_>,
     tree: &mut UiTree,
 ) -> Option<UiValue> {
-    vm::evaluate_with(bundle, dag, inputs, tree, |result, tree| {
+    owned_in(bundle, dag, inputs, &mut vm::Scratch::Live(tree))
+}
+
+pub(super) fn owned_in(
+    bundle: &FretBundle,
+    dag: u32,
+    inputs: &Inputs<'_>,
+    tree: &mut vm::Scratch<'_>,
+) -> Option<UiValue> {
+    vm::evaluate_in_with(bundle, dag, inputs, tree, |result, tree| {
         result.value().to_owned_value(tree, true).ok()
     })
     .ok()
@@ -828,7 +837,15 @@ impl MountedBundle {
             || self
                 .inspected_node
                 .is_some_and(|id| id.node == node.node && id.is_live_in(tree));
-        let mut projection = Projection::new(node, self, tree, capture, None, &mut reads, false);
+        let mut projection = Projection::new(
+            node,
+            self,
+            tree,
+            capture.then(Vec::new),
+            None,
+            &mut reads,
+            false,
+        );
         projection.staged_text = Some(None);
         scratch.reset_frame();
         let mut staging = vm::Scratch::Detached(tree, scratch);
@@ -954,6 +971,31 @@ impl MountedBundle {
         }
     }
 
+    pub(super) fn recycled_editor_text(
+        &self,
+        index: usize,
+        tree: &UiTree,
+        store: &DataStore,
+        scratch: &mut fret_core::runtime::FrameScratchBytes,
+    ) -> Result<smol_str::SmolStr, BundleError> {
+        let node = &self.nodes[index];
+        let mut reads = PropertyReads::new();
+        let mut projection = Projection::new(node, self, tree, None, None, &mut reads, false);
+        projection.staged_text = Some(None);
+        scratch.reset_frame();
+        self.project_node(
+            index,
+            store,
+            &mut vm::Scratch::Detached(tree, scratch),
+            &mut [],
+            &mut projection,
+            node.visible,
+            false,
+            self.style_image(),
+        )?;
+        Ok(projection.staged_text.flatten().unwrap_or_default())
+    }
+
     pub(super) fn bind_invalidation(&mut self, tree: &UiTree, store: &mut DataStore) {
         self.invalidation = Some(Invalidation::build(self, tree, store));
         self.presentation_sites = super::presentation_reload::Sites::build(self);
@@ -969,6 +1011,39 @@ impl MountedBundle {
             self.update_choreography(tree, store, None)?;
             return self.publish_nodes(tree, store);
         };
+        let nodes = &self.control_changes;
+        self.frozen_bindings.retain(|&node| {
+            if tree.is_exiting_snapshot(node) {
+                true
+            } else {
+                if let Some(index) = nodes.node_index(node) {
+                    dirty.mark_node(index);
+                }
+                false
+            }
+        });
+        #[cfg(feature = "source")]
+        if let Some(owner) = self.binding_owner()
+            && store
+                .mount_changes(owner)
+                .is_some_and(|changes| !changes.resumed_bindings.is_empty())
+        {
+            for node in std::mem::take(&mut store.mount_changes_mut(owner).resumed_bindings) {
+                let Some(index) = self.node_index(node) else {
+                    continue;
+                };
+                dirty.mark_node(index);
+                for (child, _) in self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .take_while(|(_, child)| child.parent.is_some_and(|parent| parent >= index))
+                {
+                    dirty.mark_node(child);
+                }
+            }
+        }
         dirty.collect(self, store, tree);
         dirty.update_values(self, store, tree);
         let result = self.update_choreography(tree, store, None).and_then(|()| {
@@ -988,6 +1063,7 @@ impl MountedBundle {
         let mut usage = std::mem::take(&mut self.mod_frame_usage);
         let mut computed = std::mem::take(&mut self.computed_styles);
         let result = self.refresh_nodes(tree, store, &mut usage, &mut computed, dirty);
+        self.closing_layers.clear();
         self.mod_frame_usage = usage;
         self.computed_styles = computed;
         result?;
@@ -1062,9 +1138,33 @@ impl MountedBundle {
         reads: &mut PropertyReads,
     ) -> Result<(), BundleError> {
         let node = self.nodes.get(index).ok_or(rom::INVALID)?.node;
-        if tree.kind(node).is_none() || !self.nodes[index].exiting && tree.is_exiting_snapshot(node)
+        #[cfg(feature = "source")]
+        if let Some(changes) = self
+            .binding_owner()
+            .and_then(|owner| store.mount_changes(owner))
+            && changes.has_subtree_bindings()
+            && std::iter::successors(Some(index), |&index| self.nodes[index].parent)
+                .any(|index| changes.suspends_bindings(self.nodes[index].node))
         {
+            return Ok(());
+        }
+        if tree.kind(node).is_none() {
             self.record_control_node(node, index, false);
+            return Ok(());
+        }
+        if !self.nodes[index].exiting && tree.is_exiting_snapshot(node)
+            || crate::store::in_closing_layer(tree, node, &self.closing_layers)
+            || (self.tree == tree.id()
+                && crate::store::in_closing_layer(tree, node, store.closing_layers()))
+        {
+            self.frozen_bindings.insert(node);
+            if std::iter::successors(self.nodes[index].parent, |&parent| {
+                self.nodes[parent].parent
+            })
+            .any(|parent| self.nodes[parent].exiting)
+            {
+                self.record_control_node(node, index, false);
+            }
             return Ok(());
         }
         if self.nodes[index]
@@ -1108,11 +1208,25 @@ impl MountedBundle {
         }
         self.record_control_node(node, index, true);
         self.refresh_theme(index, store, tree)?;
+        let open = if tree.layers().paint_order().next().is_some() {
+            self.presence_property(index).filter(|&property| {
+                self.active_property(store, node, property)
+                    .and_then(UiValue::as_bool)
+                    == Some(true)
+            })
+        } else {
+            None
+        };
         let retained = &self.nodes[index];
         let control = (retained.host_container && retained.host_slot.is_none())
             || retained.part_name.is_some();
         let mut controller_properties =
             control.then(|| std::mem::take(self.control_properties.entry(node).or_default()));
+        let capture = self.capture_properties
+            || self
+                .inspected_node
+                .is_some_and(|id| id.node == node && id.is_live_in(tree));
+        let samples = capture.then(|| std::mem::take(&mut self.property_scratch));
         let result = self.refresh_node(
             index,
             store,
@@ -1120,6 +1234,7 @@ impl MountedBundle {
             usage,
             present,
             controller_properties.as_mut(),
+            samples,
             reads,
             computed,
         );
@@ -1143,14 +1258,24 @@ impl MountedBundle {
             drag,
             properties,
         } = result?;
-        if !properties.is_empty() || self.properties.contains_key(&node) {
-            let previous = self.properties.remove(&node).unwrap_or_default();
-            if self.capture_properties && previous != properties {
+        if capture {
+            let mut previous = self.properties.insert(node, properties).unwrap_or_default();
+            if self.capture_properties && previous != self.properties[&node] {
                 self.changed_properties.insert(node);
             }
-            if !properties.is_empty() {
-                self.properties.insert(node, properties);
+            previous.clear();
+            if previous.capacity() > self.property_scratch.capacity() {
+                self.property_scratch = previous;
             }
+        }
+        if open.is_some_and(|property| {
+            self.active_property(store, node, property)
+                .and_then(UiValue::as_bool)
+                == Some(false)
+        }) {
+            // The controller owns the close and its focus recovery. Its payload
+            // stays frozen until that close has settled.
+            self.freeze_closing_layers(tree, index);
         }
         if drag != DragConfig::default() || self.drag.contains_key(&node) {
             let previous = self.drag.remove(&node).unwrap_or_default();
@@ -1303,6 +1428,7 @@ impl MountedBundle {
         usage: &mut [ModFrameUsage],
         present: bool,
         control: Option<&mut Vec<ControlProperty>>,
+        samples: Option<Vec<PropertySample>>,
         reads: &mut PropertyReads,
         computed: &mut ComputedStyles,
     ) -> Result<Published, BundleError> {
@@ -1351,11 +1477,7 @@ impl MountedBundle {
                     .map_err(tree_error)?;
             }
         }
-        let capture = self.capture_properties
-            || self
-                .inspected_node
-                .is_some_and(|id| id.node == node.node && id.is_live_in(tree));
-        let mut projection = Projection::new(node, self, tree, capture, control, reads, false);
+        let mut projection = Projection::new(node, self, tree, samples, control, reads, false);
         let visible = self.project_node(
             index,
             store,
@@ -1366,7 +1488,12 @@ impl MountedBundle {
             false,
             self.style_image(),
         )?;
-        if node.secret && matches!(tree.kind(node.node), Some(NodeKind::Text(_))) {
+        // Core masks secret editors at presentation time. Writing the mask into
+        // their document would replace the draft and retire its IME and undo state.
+        if node.secret
+            && node.defaults.editor.is_none()
+            && matches!(tree.kind(node.node), Some(NodeKind::Text(_)))
+        {
             tree.node_mut(node.node)
                 .map_err(tree_error)?
                 .set_text("••••")
@@ -1393,6 +1520,7 @@ impl MountedBundle {
         let mut scope = Inputs::app(self, store, None, Some(index), Some(tree.tree()))
             .with_preview(tree.tree(), preview);
         scope.image = image;
+        scope.probe = projection.probe;
         let bundle = image.bundle;
         projection.property_origin = StyleOrigin::Skin;
         if node.features.has(Features::SKIN) {
@@ -1463,6 +1591,7 @@ impl MountedBundle {
                 Some(tree.tree()),
             );
             input.image = image;
+            input.probe = projection.probe;
             input.pseudo = pseudo_bits(self, tree.tree(), node.node, preview);
             projection.apply_body(owner, caller.record, &input, node, tree, 0)?;
         }
@@ -1509,6 +1638,94 @@ impl MountedBundle {
             self.properties.insert(node, samples);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "source")]
+    pub(crate) fn projected_property(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        node: NodeId,
+        name: &str,
+    ) -> Option<UiValue> {
+        let index = self.live_node_index(node)?;
+        if !self
+            .invalidation
+            .as_ref()
+            .is_some_and(|dirty| dirty.has_pending_values(store))
+        {
+            return self.active_property(store, node, name).cloned();
+        }
+        let retained = &self.nodes[index];
+        let mut dags = Vec::new();
+        for property in &retained.props {
+            dags.push((property.instance, property.binding.dag));
+            dags.extend(
+                property
+                    .guards
+                    .iter()
+                    .map(|guard| (guard.instance, guard.dag)),
+            );
+        }
+        dags.extend(
+            retained
+                .gates
+                .iter()
+                .map(|guard| (guard.instance, guard.dag)),
+        );
+        for caller in self.caller_styles.get(&index).into_iter().flatten() {
+            let owner = &self.rom.owners[&self.instances[caller.instance].owner];
+            for record in &owner.records[caller.record..owner.records[caller.record].end] {
+                dags.extend(
+                    owner
+                        .refs(record)
+                        .map(|binding| (caller.instance, binding.dag)),
+                );
+                if record.tag == rom::WHEN
+                    && let Some(&dag) = owner.payload(record).first()
+                {
+                    dags.push((caller.instance, dag));
+                }
+            }
+        }
+        let probe = super::ports::BranchProbe::new(self, &dags).ok()?;
+        let mut bytes = fret_core::runtime::FrameScratchBytes::default();
+        probe.with_values(
+            self,
+            store,
+            &mut vm::Scratch::Detached(tree, &mut bytes),
+            self.environment,
+            |scratch, values| {
+                let mut reads = PropertyReads::new();
+                let mut projection = Projection::new(
+                    retained,
+                    self,
+                    tree,
+                    Some(Vec::new()),
+                    None,
+                    &mut reads,
+                    true,
+                );
+                projection.staged_text = Some(None);
+                projection.probe = values;
+                self.project_node(
+                    index,
+                    store,
+                    scratch,
+                    &mut [],
+                    &mut projection,
+                    retained.visible,
+                    false,
+                    self.style_image(),
+                )
+                .ok()?;
+                let samples = projection.properties?;
+                let sample = samples
+                    .iter()
+                    .find(|sample| property_matches(&retained.tag, name, &sample.key))?;
+                self.public_property_sample(store, sample).cloned()
+            },
+        )
     }
 
     pub(super) fn refresh_pseudo_preview(
@@ -1591,7 +1808,8 @@ impl MountedBundle {
     ) -> Result<Vec<PropertySample>, BundleError> {
         let node = &self.nodes[index];
         let mut reads = PropertyReads::new();
-        let mut projection = Projection::new(node, self, tree, true, None, &mut reads, true);
+        let mut projection =
+            Projection::new(node, self, tree, Some(Vec::new()), None, &mut reads, true);
         self.project_node(
             index,
             store,
@@ -1669,6 +1887,7 @@ struct Projection<'a> {
     inspect_only: bool,
     property_origin: StyleOrigin,
     property_reads: &'a mut PropertyReads,
+    probe: Option<&'a super::ports::ProbeValues>,
     motion: motion::Projection,
     mod_usage: ModFrameUsage,
     origin: (fret_core::ChangeSource, fret_core::SeatId),
@@ -1701,8 +1920,23 @@ struct Published {
 }
 
 pub(super) fn property_key(tag: &str, name: &str) -> smol_str::SmolStr {
-    let normalized = name.replace('_', "-");
-    crate::schema::canonical_property(tag, &normalized).into()
+    if !name.contains('_') {
+        return crate::schema::canonical_property(tag, name).into();
+    }
+    let mut normalized = smol_str::SmolStrBuilder::new();
+    for (index, segment) in name.split('_').enumerate() {
+        if index != 0 {
+            normalized.push('-');
+        }
+        normalized.push_str(segment);
+    }
+    let normalized = normalized.finish();
+    let canonical = crate::schema::canonical_property(tag, &normalized);
+    if canonical == normalized.as_str() {
+        normalized
+    } else {
+        canonical.into()
+    }
 }
 
 pub(super) fn property_matches(tag: &str, name: &str, key: &str) -> bool {
@@ -1722,7 +1956,7 @@ impl<'a> Projection<'a> {
         node: &Retained,
         mount: &MountedBundle,
         tree: &UiTree,
-        capture: bool,
+        properties: Option<Vec<PropertySample>>,
         mut control: Option<&'a mut Vec<ControlProperty>>,
         reads: &'a mut PropertyReads,
         inspect_only: bool,
@@ -1817,11 +2051,12 @@ impl<'a> Projection<'a> {
             semantic_invalid: None,
             drag_properties: Default::default(),
             drag_preview: None,
-            properties: capture.then(Vec::new),
+            properties,
             control_properties: control,
             inspect_only,
             property_origin: StyleOrigin::Inline,
             property_reads: reads,
+            probe: None,
             motion: motion::Projection::default(),
             mod_usage: ModFrameUsage::default(),
             origin,
@@ -1840,6 +2075,26 @@ impl<'a> Projection<'a> {
         if binding.taint != TAINT_PUBLIC {
             if node.secret {
                 self.sample_property(name, binding, input, node, None);
+                if !self.inspect_only
+                    && self.staged_text.is_none()
+                    && node.defaults.editor.is_some()
+                    && matches!(name, "text" | "value")
+                {
+                    vm::evaluate_in_with(bundle, binding.dag, input, tree, |result, tree| {
+                        let Some(text) = result
+                            .value()
+                            .as_secret_text()
+                            .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                            .and_then(|text| {
+                                paint::changed_editor_text(tree.tree(), node.node, text)
+                            })
+                        else {
+                            return Ok(());
+                        };
+                        paint::set_editor_text(tree.live().ok_or(rom::INVALID)?, node.node, text)
+                    })
+                    .unwrap_or(Ok(()))?;
+                }
             }
             return Ok(());
         }

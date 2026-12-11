@@ -243,7 +243,7 @@ impl Ui {
             let path = store.path(key);
             assert!(store.set(path, value.into()));
         }
-        for key in ["replace_trigger", "edit_open"] {
+        for key in ["replace_trigger", "edit_open", "rtl"] {
             store.path(key);
         }
         let (base, tree, store, mount) = crate::common::mount(source, "Main", store);
@@ -1270,7 +1270,7 @@ fn delegated_submenu_tab_is_stale_if_the_submenu_reopens_before_the_parent_recei
 fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
     let source = SOURCE
         .replace("menu_item_radio &two(", "menu_item_checkbox &two(")
-        .replace("value: two", "default_value: false");
+        .replace("group: \"mode\",\n                                a11y_label: \"Two\",\n                                value: two,", "a11y_label: \"Two\",\n                                default_value: false,");
     let mut ui = Ui::new(&source);
     let id = PointerId::Mouse;
     let button = PointerButton::Primary;
@@ -1314,7 +1314,7 @@ fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
 fn menubar_transfers_capture_to_the_panel_for_the_mouse_that_pressed() {
     let source = SOURCE
         .replace("menu_item_radio &two(", "menu_item_checkbox &two(")
-        .replace("value: two", "default_value: false");
+        .replace("group: \"mode\",\n                                a11y_label: \"Two\",\n                                value: two,", "a11y_label: \"Two\",\n                                default_value: false,");
     let mut ui = Ui::new(&source);
     let root = ui.root();
     let owner = InputDeviceId(1);
@@ -3058,6 +3058,8 @@ fn replay(ops: &[UiOp]) -> Result<(), &'static str> {
 
 #[test]
 fn generated_radial_and_radio_sequences_shrink_on_invariant_failure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     let alternate = SeatId(1);
     let alphabet = [
         UiOp::Aim(SeatId::PRIMARY, false),
@@ -3070,18 +3072,34 @@ fn generated_radial_and_radio_sequences_shrink_on_invariant_failure() {
         UiOp::RadioWrites,
         UiOp::RemoveWinner,
     ];
-    for seed in 0..24_u64 {
-        let mut random = seed;
-        let mut ops = alphabet.to_vec();
-        ops.extend((0..24).map(|_| {
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-            alphabet[(random >> 32) as usize % alphabet.len()]
-        }));
-        if let Err(issue) = replay(&ops) {
-            let minimal = shrink_ops(ops, |candidate| replay(candidate) == Err(issue));
-            panic!("{issue}: {minimal:?}");
+    let next = AtomicU64::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(24);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let alphabet = &alphabet;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= 24 {
+                        break;
+                    }
+                    let mut random = seed;
+                    let mut ops = alphabet.to_vec();
+                    ops.extend((0..24).map(|_| {
+                        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        alphabet[(random >> 32) as usize % alphabet.len()]
+                    }));
+                    if let Err(issue) = replay(&ops) {
+                        let minimal = shrink_ops(ops, |candidate| replay(candidate) == Err(issue));
+                        panic!("{issue}: {minimal:?}");
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3105,7 +3123,7 @@ fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
             source.replace(
                 &format!("menu &{name}(key: \"{name}\") as export part entry {{"),
                 &format!(
-                    "RequestedMenu &{name}(key: \"{name}\", open: {name}_open) as export part entry = entry {{\n                    on open_change(open) => emit open_changed(open)"
+                    "RequestedMenu &{name}(key: \"{name}\", open: {name}_open) as part entry = entry {{\n                    on open_change(open) => emit open_changed(open)"
                 ),
             )
         },

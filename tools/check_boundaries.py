@@ -1007,9 +1007,11 @@ def main() -> int:
             {
                 "fret-fuzz": {
                     "fret-a11y",
+                    "fret-compiler",
                     "fret-core",
                     "fret-cpu",
                     "fret-data",
+                    "fret-loader",
                     "fret-render",
                     "fret-syntax",
                     "fret-test",

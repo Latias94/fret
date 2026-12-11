@@ -555,27 +555,59 @@ export component Feedback() {
 
 #[test]
 fn every_embedded_blueprint_compiles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut assets = BuiltinAssetProvider::new();
-    let mut failures = Vec::new();
-    for package in &assets.manifest().packages {
-        for entry in &package.assets {
-            if entry.kind != AssetKind::Blueprint {
-                continue;
-            }
-            let (bytes, _) = embedded(&mut assets, &entry.uri);
-            let parsed = fret_syntax::parse_bytes(bytes).unwrap();
-            assert!(
-                parsed.diagnostics().is_empty(),
-                "{}: {:?}",
-                entry.uri,
-                parsed.diagnostics()
-            );
-            let compilation = project(&entry.uri, |_| None);
-            if compilation.bundle.is_none() {
-                failures.push(format!("{}: {:?}", entry.uri, compilation.diagnostics));
-            }
-        }
-    }
+    let entries: Vec<(String, &'static [u8])> = assets
+        .manifest()
+        .packages
+        .iter()
+        .flat_map(|package| package.assets.iter())
+        .filter(|entry| entry.kind == AssetKind::Blueprint)
+        .map(|entry| entry.uri.clone())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|uri| {
+            let (bytes, _) = embedded(&mut assets, &uri);
+            (uri, bytes)
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |count| count.get().min(8))
+        .min(entries.len().max(1));
+    let mut failures: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let entries = &entries;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    while let Some((idx, (uri, bytes))) = {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        entries.get(idx).map(|entry| (idx, entry))
+                    } {
+                        let parsed = fret_syntax::parse_bytes(bytes).unwrap();
+                        if !parsed.diagnostics().is_empty() {
+                            local.push((idx, format!("{uri}: {:?}", parsed.diagnostics())));
+                            continue;
+                        }
+                        let compilation = project(uri, |_| None);
+                        if compilation.bundle.is_none() {
+                            local.push((idx, format!("{uri}: {:?}", compilation.diagnostics)));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    failures.sort_by_key(|(idx, _)| *idx);
+    let failures: Vec<_> = failures.into_iter().map(|(_, msg)| msg).collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

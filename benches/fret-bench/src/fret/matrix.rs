@@ -2,7 +2,6 @@ use std::{
     fmt::Write as _,
     hint::black_box,
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,16 +15,19 @@ use fret_bench::{
         CARD_SIZE, PAGE_CARDS, PAGE_SIZE, ROW_HEIGHT, SCROLL_STEP, WIRE_COUNT, page_label,
         wire_points,
     },
-    fret_support::{FrameOutput, WindowedList, archive, compile, retained_grid, set_path},
+    fret_support::{FrameOutput, WindowedList, compile, compile_fretb, retained_grid},
     measure, sample, scroll_offset, wanted, warmup,
 };
 use fret_canvas::{PathBuilder, StrokeMesh, StrokeOptions};
+use fret_compiler::{CompileOptions, MemoryPackageFs};
 use fret_core::{NodeKind, RichTokenVisual, UiTree, layout::Direction};
 use fret_data::{
-    DataStore, SandboxPolicy, UiValue,
+    DataStore, UiValue,
     i18n::{InputPrompt, L10nRequest, LocalizedPart, Localizer},
-    patch::{CompiledIr, CompiledModule, MountOptions, MountedBlueprint},
+    patch::{MountOptions, MountedBlueprint},
+    runtime::{BundleMountOptions, FretBundle},
 };
+use fret_loader::MountProfile;
 use fret_render::Color;
 use serde_json::json;
 
@@ -59,21 +61,29 @@ pub(super) fn run(reports: &mut Vec<Report>) {
     }
 }
 
-fn page_program(folded: bool) -> Arc<CompiledModule> {
+fn page_source(folded: bool) -> String {
     let mut source = String::from("@fret(1)\n");
     if !folded {
-        source
-            .push_str("extern readonly chrome_width: Number\nextern readonly chrome_fill: Color\n");
+        source.push_str(
+            "extern readonly chrome_width: Number = \"chrome_width\"\nextern readonly chrome_fill: Color = \"chrome_fill\"\n",
+        );
     }
     for index in 0..PAGE_CARDS {
-        writeln!(source, "extern readonly label_{index}: String").unwrap();
+        writeln!(
+            source,
+            "extern readonly label_{index}: String = \"label_{index}\""
+        )
+        .unwrap();
     }
     source.push_str(
-        r#"template Main {
-    grid {
-        width: 960px; height: 768px; gap: 4px
-        grid-template-columns: "232px 232px 232px 232px"
-        grid-auto-rows: "44px"
+        r#"export component Main() {
+    grid(
+        w: 960px,
+        h: 768px,
+        gap: 4px,
+        cols: [232px, 232px, 232px, 232px],
+        rows: [44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px, 44px],
+    ) {
 "#,
     );
     let width = if folded {
@@ -85,55 +95,65 @@ fn page_program(folded: bool) -> Arc<CompiledModule> {
     for index in 0..PAGE_CARDS {
         writeln!(
             source,
-            r#"
-        col {{
-            key: "card-{index}"; width: {width}; height: 44px; bg: {fill}
-            text {{ value: label_{index}; font-size: 12px; color: #ffffff }}
-            box {{ width: 44px; height: 3px; bg: #e77c95 }}
+            r#"        col(key: "card-{index}", w: {width}, h: 44px, bg: {fill}) {{
+            text(label_{index}, font_size: 12px, color: #ffffff)
+            frame(w: 44px, h: 3px, bg: #e77c95)
         }}"#
         )
         .unwrap();
     }
     source.push_str("    }\n}\n");
-    compile(&source, &[])
+    source
 }
 
 pub(super) fn emit_fretb(directory: &Path) {
-    let (bytes, manifest) = archive(&page_program(true));
+    let bytes = compile_fretb(&page_source(true));
     std::fs::write(directory.join("page.fretb"), bytes).expect("write benchmark shipping asset");
-    std::fs::write(directory.join("schema.json"), manifest.canonical_json())
-        .expect("write benchmark engine pins");
     std::fs::write(directory.join("font.ttf"), ttf_noto_sans::REGULAR)
         .expect("write benchmark font asset");
 }
 
 fn page_switch(id: &'static str) -> Report {
     let folded = id == "FixedFoldCold";
-    let (bytes, manifest) = archive(&page_program(folded));
-    let program =
-        CompiledIr::load_fretb(&bytes, &manifest, &[], &SandboxPolicy::trusted(), None).unwrap();
+    let bytes = compile_fretb(&page_source(folded));
+    let bundle = FretBundle::from_fretb(&bytes, &MountProfile::default()).unwrap();
     let mut retained = 0;
     let mut drawn = 0;
     let scope = if folded {
-        "FRETB2 page with literal-folded card width/fill. Fresh tree, mount, DataStore path linking, first Taffy layout, Parley shaping and DrawList"
+        "ABI v1 .fretb page with literal-folded card width/fill. Fresh tree, mount, DataStore path linking, first Taffy layout, Parley shaping and DrawList"
     } else {
-        "FRETB2 page with read-only card width/fill and 64 host-bound labels. Fresh tree, mount, DataStore path linking, first Taffy layout, Parley shaping and DrawList"
+        "ABI v1 .fretb page with read-only card width/fill and 64 host-bound labels. Fresh tree, mount, DataStore path linking, first Taffy layout, Parley shaping and DrawList"
     };
     let report = sample(id, scope, |_| {
         let mut store = DataStore::new();
         let mut output = FrameOutput::default();
         let mut tree = UiTree::new();
-        for index in 0..PAGE_CARDS {
-            set_path(&mut store, &format!("label_{index}"), page_label(index));
-        }
+        let mut extern_paths = Vec::with_capacity(PAGE_CARDS + 2);
         if !folded {
-            set_path(&mut store, "chrome_width", f64::from(CARD_SIZE[0]));
-            set_path(&mut store, "chrome_fill", fill());
+            let width_path = store.path("chrome_width");
+            assert!(store.set(width_path, f64::from(CARD_SIZE[0]).into()));
+            extern_paths.push(width_path);
+            let fill_path = store.path("chrome_fill");
+            assert!(store.set(fill_path, fill().into()));
+            extern_paths.push(fill_path);
+        }
+        for index in 0..PAGE_CARDS {
+            let path = store.path(&format!("label_{index}"));
+            assert!(store.set(path, page_label(index).into()));
+            extern_paths.push(path);
         }
         let mut root = None;
         let measurement = measure(|| {
-            let mount = program
-                .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            let mount = bundle
+                .mount(
+                    "Main",
+                    &mut tree,
+                    &mut store,
+                    BundleMountOptions {
+                        extern_paths: &extern_paths,
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
             let page = mount.root();
             output.extract(&mut tree, page, VIEWPORT);
@@ -167,13 +187,17 @@ fn scalar(id: &'static str) -> Report {
     const CHANNELS: usize = 32;
     let mut source = String::from("@fret(1)\n");
     for channel in 0..CHANNELS {
-        writeln!(source, "extern readonly channel_{channel}: Number").unwrap();
+        writeln!(
+            source,
+            "extern readonly channel_{channel}: Number = \"channel_{channel}\""
+        )
+        .unwrap();
     }
-    source.push_str("template Main {\n    col {\n");
+    source.push_str("export component Main() {\n    col {\n");
     for channel in 0..CHANNELS {
         writeln!(
             source,
-            "        box {{ width: channel_{channel} * 1px; height: 12px; bg: #23324b }}"
+            "        frame(w: channel_{channel} * 1px, h: 12px, bg: #23324b)"
         )
         .unwrap();
     }
@@ -251,7 +275,7 @@ impl Localizer for Prompts {
         names: &[smol_str::SmolStr],
         out: &mut Vec<LocalizedPart>,
     ) -> bool {
-        assert_eq!(request.key, "hud.use");
+        assert_eq!(request.key, "hud-use");
         assert_eq!(names, ["key"]);
         out.extend([
             LocalizedPart::Text("Hold ".into()),
@@ -272,22 +296,33 @@ impl Localizer for Prompts {
 
 fn a11y_idle(id: &'static str) -> Report {
     let enabled = id.ends_with("On");
-    let program = compile(
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'a11y_idle'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[i18n]\ncanonical = 'locales/en-US.ftl'\n",
+    );
+    fs.insert_text(
+        "locales/en-US.ftl",
+        "hud-use = Hold <span data-l10n-name=\"key\"/> to cast\n",
+    );
+    fs.insert_text(
+        "src/main.fret",
         r#"@fret(1)
 action cast() = "hud.cast"
-template Main {
+export component Main() {
     col {
-        box { key: "indicator"; width: 32px; height: 16px; bg: #23324b }
-        rich_text(t("hud.use", inline: { key: input_prompt(cast) })) { key: "prompt"; color: #fff }
+        frame(key: "indicator", w: 32px, h: 16px, bg: #23324b)
+        rich_text(t("hud-use", inline: { key: input_prompt(cast) }), key: "prompt", color: #fff)
     }
-}"#,
-        &[],
+}
+"#,
     );
+    let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     store.set_localizer(Some(Box::new(Prompts)));
-    let mount = program
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    let mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
         .unwrap();
     let root = mount.root();
     let indicator = tree.find_by_key(root, "indicator").unwrap();

@@ -64,7 +64,7 @@ egui rebuilds widgets each frame. Bevy's retained-byte delta includes ECS entiti
 
 | `--workload` in `--suite matrix` | Measured operation |
 | --- | --- |
-| `PageSwitchCold` | Fresh 64-card page. Fret mounts an already verified FRETB2 archive into a new tree and `DataStore`, links 64 label paths, lays out with Taffy, shapes with Parley and extracts a `DrawList`. Verification and font loading are setup. Each sample has fresh page state and text caches. |
+| `PageSwitchCold` | Fresh 64-card page. Fret mounts an already verified ABI v1 `.fretb` archive into a new tree and `DataStore`, links 64 label paths, lays out with Taffy, shapes with Parley and extracts a `DrawList`. Verification and font loading are setup. Each sample has fresh page state and text caches. |
 | `FixedFoldCold` | Fret-only A/B companion with width and fill pre-folded to literals in the archive. Label bindings and first layout remain. This estimates the savings from eliminating the selected fixed bindings. |
 | `ScalarDirect`, `Scalar2PC` | Fret-only 240 Hz A/B with 32 identical changing `f64` width bindings. The two arms use `publish_frame` and `publish_mounts_with` with a unit controller. Samples cover writes and publication. Layout, extraction and width checks run for both arms after the timing frame. |
 | `Retained10k` | Root, 99 row groups and 9,900 filled cells. Change one fill each frame. Fret and Bevy record net retained heap before and after the first layout. |
@@ -111,8 +111,8 @@ measured phase. Driver, native and other threads' allocations are outside its co
 | --- | --- |
 | `HudTelemetry` | Update 16 numeric labels plus 128 `fret-game` damage slots, stepping motion and recycling one slot at 240 Hz. Time includes projection, layout's dirty gate and CPU extraction including text. The target is 14,400 samples and 0 B allocated per warmed sample. |
 | `HudScene10k` | Fret changes one fill in a 10,000-node HUD and records it in the same wgpu color/depth pass as the caller's triangle. Measure scene-only and scene + UI submissions in alternating order and compute signed per-pair differences. The receipt records the tree heap against 8.60 MB. The pair's deadline count covers both submissions. |
-| `HudReload5000` | Reconcile one changed fill in the live 5,000-node keyed page every 24 frames. The timing includes compile and main-thread publication plus layout and draw extraction. Parsing is measured outside the frame timer and can affect the wall-clock schedule. Report publication p99 and maximum against 0.5 ms. |
-| `HudRejectFretb` | Attempt to admit an isolated-layer FRETB2 module under a zero-layer budget. Assert the intended GPU admission error and that the existing HUD remains drawable with the same tree and data revision. This exercises rejected mount admission. |
+| `HudReload5000` | Reconcile one changed fill in the live 5,000-node keyed page every 24 frames using pre-compiled, verified ABI v1 `.fretb` bundles. Compilation and verification run off-thread before the frame timer; the timed phase covers main-thread binary reload publication plus layout and draw extraction. Report publication p99 and maximum against 0.5 ms. |
+| `HudRejectFretb` | Attempt to admit an isolated-layer ABI v1 `.fretb` module under a zero-layer budget. Assert the intended GPU admission error and that the existing HUD remains drawable with the same tree and data revision. This exercises rejected mount admission. |
 
 Set `FRET_BENCH_CAPTURE_DIR` to an existing scratch directory to save offscreen PNGs for the GUI
 cases, `HudTelemetry`, and `HudScene10k`. Capture runs after sampling and after the idle probe.
@@ -123,7 +123,7 @@ the large eager list image with the selected backend.
 ### FRETB Build and Dependency Width
 
 `--fretb-only` creates a standalone consumer with three direct dependencies and default features
-off. The prebuilt `fret` executable exports the verified page asset, schema and font into scratch.
+off. The prebuilt `fret` executable exports the verified page `.fretb` asset and font into scratch.
 The consumer embeds those assets, validates the archive, mounts it, and checks layout/DrawList
 output. Cargo metadata counts unique host-resolved dependency packages by ID, including build
 dependencies and excluding dev dependencies and the consumer itself. Cargo builds into a fresh

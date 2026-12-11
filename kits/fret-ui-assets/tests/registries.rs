@@ -1008,16 +1008,35 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
                 "{uri} is missing from the catalog"
             );
         }
-        for file in pack
+        let uris: Vec<String> = pack
             .assets
             .keys()
             .filter(|file| !file.starts_with("stories/"))
-        {
-            let uri = format!("@fret_ui/{kind}/src/{file}");
-            pack.load(&uri)
-                .compile(&tags())
-                .unwrap_or_else(|error| panic!("{uri}: {error}"));
-        }
+            .map(|file| format!("@fret_ui/{kind}/src/{file}"))
+            .collect();
+        let all_tags = tags();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |count| count.get().min(8))
+            .min(uris.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let pack = &pack;
+                let uris = &uris;
+                let all_tags = &all_tags;
+                let next = &next;
+                scope.spawn(move || {
+                    while let Some(uri) = {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        uris.get(idx)
+                    } {
+                        pack.load(uri)
+                            .compile(all_tags)
+                            .unwrap_or_else(|error| panic!("{uri}: {error}"));
+                    }
+                });
+            }
+        });
     }
 }
 

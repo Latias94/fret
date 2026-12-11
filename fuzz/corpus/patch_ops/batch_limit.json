@@ -1,5 +1,23 @@
 [
-  {"SetLocalState": {"path": "count", "value": {"I64": 2}}},
-  {"SetLocalState": {"path": "step", "value": {"I64": 1}}},
-  {"SetLocalState": {"path": "page", "value": {"I64": 3}}}
+  {
+    "op": "UpdateState",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "count",
+    "expect": {"presence": "present", "declaration": "state count: Int = 1"},
+    "replacement": "state count: Int = 2"
+  },
+  {
+    "op": "UpdateComputed",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "total",
+    "expect": {"presence": "present", "declaration": "computed total: Int = count"},
+    "replacement": "computed total: Int = count + 1"
+  },
+  {
+    "op": "UpdateState",
+    "target": {"document": "entry.fret", "owner": "Main", "kind": "component"},
+    "name": "count",
+    "expect": {"presence": "present", "declaration": "state count: Int = 2"},
+    "replacement": "state count: Int = 3"
+  }
 ]

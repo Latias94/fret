@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, PoisonError, RwLock, Weak},
+    sync::{Arc, OnceLock, PoisonError, RwLock, Weak},
 };
 
 #[cfg(feature = "source")]
@@ -11,8 +11,9 @@ use fret_core::{ActionId, AuthoredEvent, EventKind, UiAction, WriteBinding};
 use fret_loader::{
     ActionDesc, DagOwnerKind, OP_FIELD_OR_TUPLE_GET, OP_INDEX_LIST, OP_IS_PROVIDED,
     OP_LOAD_CONTEXT, OP_LOAD_EXTERN, OP_LOAD_PARAM, OP_LOAD_STATE, OP_SELECT, TAINT_PUBLIC,
-    blake3_64, type_assignable_to_slot,
+    TY_BOOL_ID, blake3_64, type_assignable_to_slot,
 };
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -99,6 +100,24 @@ struct Image {
 }
 
 impl Image {
+    fn forwarded_handler(
+        &self,
+        frames: &[Frame],
+        frame: usize,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        let (caller, call) = frames.get(frame)?.caller?;
+        let owner = self.rom.owners.get(&frames.get(caller)?.owner)?;
+        let (handler, _) = owner
+            .children(call)
+            .filter(|(_, record)| record.tag == rom::NODE_BODY)
+            .flat_map(|(body, _)| owner.children(body))
+            .find(|(_, record)| {
+                record.tag == rom::ON && self.bundle.string(record.symbol) == Some(name)
+            })?;
+        Some((caller, handler))
+    }
+
     fn path(&self, target: WriteTarget) -> Option<PathId> {
         match target {
             WriteTarget::Extern(path) => Some(path),
@@ -109,6 +128,92 @@ impl Image {
                 .copied(),
             WriteTarget::Backing { instance, slot } => self.backing.get(&(instance, slot)).copied(),
         }
+    }
+}
+
+struct Reachability<'a> {
+    image: &'a Image,
+    frames: &'a [Frame],
+    visited: FxHashSet<(usize, usize, usize)>,
+    remaining: usize,
+}
+
+impl Reachability<'_> {
+    fn visit(&mut self) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(())
+    }
+
+    fn constant_condition(&self, dag: u32) -> Option<bool> {
+        use crate::runtime::bundle::ConstantValue;
+        let constant = rom::literal(&self.image.bundle, dag)?;
+        match (constant.ty, constant.value) {
+            (TY_BOOL_ID, ConstantValue::Bits(bits)) => Some(bits != 0),
+            _ => None,
+        }
+    }
+
+    fn block(&mut self, frame: usize, block: usize, depth: usize) -> Option<bool> {
+        if depth >= MAX_DEPTH || !self.visited.insert((frame, block, MAX_DEPTH - depth)) {
+            return Some(false);
+        }
+        let owner = &self.image.rom.owners[&self.frames[frame].owner];
+        for (child, record) in owner.children(block) {
+            self.visit()?;
+            let reachable = match record.tag {
+                rom::SET => true,
+                rom::EMIT if record.flags == 1 => true,
+                rom::EMIT => {
+                    let name = self.image.bundle.string(record.symbol)?;
+                    if let Some(name) = name.strip_prefix("self::") {
+                        if let Some((caller, handler)) =
+                            self.image.forwarded_handler(self.frames, frame, name)
+                        {
+                            self.block(caller, handler, depth + 1)?
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.image.actions.contains_key(&blake3_64(name.as_bytes()))
+                    }
+                }
+                rom::HANDLER | rom::ELSE_HANDLER => self.block(frame, child, depth + 1)?,
+                rom::IF_HANDLER => {
+                    let &[dag, yes, no] = owner.payload(record) else {
+                        return None;
+                    };
+                    let condition = self.constant_condition(dag);
+                    (condition != Some(false)
+                        && yes != rom::NO_REF
+                        && self.block(frame, yes as usize, depth + 1)?)
+                        || (condition != Some(true)
+                            && no != rom::NO_REF
+                            && self.block(frame, no as usize, depth + 1)?)
+                }
+                rom::MATCH_HANDLER => {
+                    let mut reachable = false;
+                    for (arm, record) in owner.children(child) {
+                        self.visit()?;
+                        if record.tag != rom::HANDLER_ARM {
+                            continue;
+                        }
+                        let condition = self.constant_condition(*owner.payload(record).first()?);
+                        if condition != Some(false) {
+                            reachable = self.block(frame, arm, depth + 1)?;
+                            if reachable || condition == Some(true) {
+                                break;
+                            }
+                        }
+                    }
+                    reachable
+                }
+                _ => false,
+            };
+            if reachable {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 }
 
@@ -184,6 +289,7 @@ pub(crate) struct BundleEventRoute {
     handler: usize,
     signature: Option<Signature>,
     readbacks: Arc<BTreeMap<SmolStr, (usize, u32)>>,
+    reachable: OnceLock<bool>,
 }
 
 pub(super) struct Site {
@@ -295,11 +401,12 @@ impl MountedBundle {
 
     #[cfg(feature = "source")]
     pub(crate) fn bind_event_input(
-        &self,
+        &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         input_mount: MountToken,
     ) {
+        self.binding_mount = Some(input_mount);
         if let Some(scope) = &self.event_scope {
             store.link_bundle_mount(scope.token(), input_mount);
             for site in &self.event_sites {
@@ -312,6 +419,23 @@ impl MountedBundle {
                     &scope._lifetime,
                 );
             }
+        }
+    }
+
+    pub(super) fn renew_row_events(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: &super::Retained,
+    ) {
+        if let Some(scope) = &self.event_scope {
+            #[cfg(feature = "source")]
+            let input = self
+                .binding_mount
+                .and_then(|owner| store.bundle_input_route(owner, node.input_role.as_deref()));
+            #[cfg(not(feature = "source"))]
+            let input = None;
+            store.renew_bundle_events(tree, node.node, &scope._lifetime, input);
         }
     }
 
@@ -619,6 +743,7 @@ impl MountedBundle {
                 handler: handler.body,
                 signature: handler.signature,
                 readbacks: readbacks.clone(),
+                reachable: OnceLock::new(),
             });
             store.install_bundle_events(tree, node.node, token, &lifetime, routes);
         }
@@ -814,6 +939,24 @@ impl MountedBundle {
 impl BundleEventRoute {
     pub(crate) fn kind(&self) -> &EventKind {
         &self.kind
+    }
+
+    pub(crate) fn delivers(&self) -> bool {
+        *self.reachable.get_or_init(|| {
+            let frames = self
+                .image
+                .frames
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            Reachability {
+                image: &self.image,
+                frames: &frames,
+                visited: FxHashSet::default(),
+                remaining: MAX_OPERATIONS,
+            }
+            .block(self.frame, self.handler, 0)
+            .unwrap_or(false)
+        })
     }
 
     pub(crate) fn prepare(
@@ -1095,16 +1238,7 @@ impl<'a> Script<'a> {
         }
         let values: SmallVec<[_; 4]> = values.into_iter().collect::<Option<_>>()?;
         if let Some(name) = name.strip_prefix("self::") {
-            let Some((caller, call)) = self.frames.get(frame)?.caller else {
-                return Some(());
-            };
-            let owner = self.owner(caller)?;
-            if let Some(handler) = owner
-                .children(call)
-                .filter(|(_, r)| r.tag == rom::NODE_BODY)
-                .flat_map(|(body, _)| owner.children(body))
-                .find(|(_, r)| r.tag == rom::ON && self.image.bundle.string(r.symbol) == Some(name))
-                .map(|(handler, _)| handler)
+            if let Some((caller, handler)) = self.image.forwarded_handler(self.frames, frame, name)
             {
                 let values: SmallVec<[_; 4]> = values.into_iter().map(|(_, value)| value).collect();
                 self.handler(caller, handler, Payload::Forwarded(&values), depth)?;

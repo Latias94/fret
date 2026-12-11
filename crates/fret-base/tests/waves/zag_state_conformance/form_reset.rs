@@ -9,62 +9,65 @@ use super::Scene;
 const FORM: &str = r#"@fret(1)
 extern native_value: String
 extern amount: Number
-template Main {
+component ResettableForm(disabled: Bool = false) wraps headless::Form {
+    col(key: "form", disabled: disabled) { slot }
+}
+export component Main() {
     col {
-        form { key: "form"; flex-direction: "column"
-            field { key: "checkbox-field"
-                box @part(input) {
-                    checkbox { key: "checkbox"; default-value: false
-                        button @part(trigger) { key: "check"; width: 60px; height: 20px }
+        ResettableForm {
+            field(key: "checkbox-field") {
+                row as export part input {
+                    checkbox(key: "checkbox", default_value: false) {
+                        button(key: "check", w: 60px, h: 20px) as export part trigger
                     }
                 }
             }
             field {
-                box @part(input) {
-                    switch { key: "switch"; default-value: true
-                        button @part(trigger) { key: "switch-button"; width: 60px; height: 20px }
+                row as export part input {
+                    switch(key: "switch", default_value: true) {
+                        button(key: "switch-button", w: 60px, h: 20px) as export part trigger
                     }
                 }
             }
             field {
-                box @part(input) {
-                    radio_group { key: "radio"; default-value: "first"
-                        button @part(item) { key: "first"; item-key: "first"; width: 60px; height: 20px }
-                        button @part(item) { key: "second"; item-key: "second"; width: 60px; height: 20px }
+                row as export part input {
+                    radio_group(key: "radio", default_value: "first") {
+                        button(key: "first", item_key: "first", w: 60px, h: 20px) as export part item
+                        button(key: "second", item_key: "second", w: 60px, h: 20px) as export part item
                     }
                 }
             }
-            field { key: "managed"; default-value: "Title"
-                text_input @part(input) { key: "title"; width: 100px; height: 20px }
+            field(key: "managed", default_value: "Title") {
+                text_input(key: "title", w: 100px, h: 20px) as export part input
             }
-            field { key: "native-field"
-                text_input @part(input) { key: "native"; value <=> native_value using blur; width: 100px; height: 20px }
+            field(key: "native-field") {
+                text_input(key: "native", value <=> native_value using .blur, w: 100px, h: 20px) as export part input
             }
             field {
-                box @part(input) {
-                    pin_input { key: "pin"; default-value: "12"; length: 4
-                        text_input @part(input) { key: "digits"; width: 100px; height: 20px }
+                row as export part input {
+                    pin_input(key: "pin", default_value: "12", length: 4) {
+                        text_input(key: "digits", w: 100px, h: 20px) as export part input
                     }
                 }
             }
             field {
-                box @part(input) {
-                    slider { key: "slider"; default-value: 2.0; min: 0; max: 10
-                        box @part(track) { width: 100px; height: 20px
-                            box @part(thumb) { key: "thumb"; width: 12px; height: 20px }
+                row as export part input {
+                    slider(key: "slider", default_value: 2.0, min: 0, max: 10) {
+                        row(w: 100px, h: 20px) as export part track {
+                            row(key: "thumb", w: 12px, h: 20px) as export part thumb
                         }
                     }
                 }
             }
-            field { key: "amount-field"
-                box @part(input) {
-                    drag_number { key: "amount"; value <=> amount
-                        text_input @part(input) { key: "number"; width: 100px; height: 20px }
+            field(key: "amount-field") {
+                row as export part input {
+                    drag_number(key: "amount", value <=> amount) {
+                        text_input(key: "number", w: 100px, h: 20px) as export part input
                     }
                 }
             }
         }
-        button { key: "outside"; width: 100px; height: 24px }
+        button(key: "outside", w: 100px, h: 24px)
     }
 }
 "#;
@@ -334,12 +337,12 @@ fn initial_reset_works_while_form_is_disabled_and_does_not_complete_pin() {
             "extern native_value: String\nextern disabled_form: Bool\naction completed(String)",
         )
         .replace(
-            "form { key: \"form\"",
-            "form { disabled: disabled_form; key: \"form\"",
+            "ResettableForm {",
+            "ResettableForm(disabled: disabled_form) {",
         )
         .replace(
-            "default-value: \"12\"; length: 4",
-            "default-value: \"1234\"; length: 4; on complete(value) => emit completed(value)",
+            "default_value: \"12\", length: 4) {",
+            "default_value: \"1234\", length: 4) {\n                        on complete(value) => emit completed(value)",
         );
     let mut scene = Scene::new(
         &source,
@@ -392,35 +395,38 @@ fn initial_reset_works_while_form_is_disabled_and_does_not_complete_pin() {
 fn initial_reset_tracks_added_removed_and_replaced_field_members() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        extern swap: Bool
-        extern added: Bool
-        template Main {
-            form { key: "form"; flex-direction: "column"
-                field { key: "member"
-                    box @part(input) {
-                        if (!swap) {
-                            toggle { key: "old"; default-value: false
-                                button @part(trigger) { key: "old-button"; width: 80px; height: 24px }
-                            }
-                        }
-                        if (swap) {
-                            toggle { key: "replacement"; default-value: true
-                                button @part(trigger) { key: "replacement-button"; width: 80px; height: 24px }
-                            }
-                        }
+extern swap: Bool
+extern added: Bool
+component ResettableForm() wraps headless::Form {
+    col(key: "form") { slot }
+}
+export component Main() {
+    ResettableForm {
+        field(key: "member") {
+            row as export part input {
+                if (!swap) {
+                    toggle(key: "old", default_value: false) {
+                        button(key: "old-button", w: 80px, h: 24px) as export part trigger
                     }
                 }
-                if (added) {
-                    field {
-                        box @part(input) {
-                            toggle { key: "added"; default-value: false
-                                button @part(trigger) { key: "added-button"; width: 80px; height: 24px }
-                            }
-                        }
+                if (swap) {
+                    toggle(key: "replacement", default_value: true) {
+                        button(key: "replacement-button", w: 80px, h: 24px) as export part trigger
                     }
                 }
             }
         }
+        if (added) {
+            field {
+                row as export part input {
+                    toggle(key: "added", default_value: false) {
+                        button(key: "added-button", w: 80px, h: 24px) as export part trigger
+                    }
+                }
+            }
+        }
+    }
+}
     "#,
         &[("swap", false.into()), ("added", false.into())],
     );
