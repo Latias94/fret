@@ -1276,7 +1276,12 @@ impl BlueprintDraft {
                     None => Sandbox::new(policy, Some(mounted.namespace()))?,
                 };
                 let mut ops = ops.into_iter().enumerate().peekable();
-                if ops.peek().is_none() { return Ok(()); }
+                if ops.peek().is_none() {
+                    if sandbox.as_ref() != mounted.sandbox() {
+                        patch_draft(tree, store, mounted, self.source.clone(), sandbox, &FxHashSet::default())?;
+                    }
+                    return Ok(());
+                }
                 let mut candidate = self.source.as_ref().clone();
                 let mut writes = FxHashSet::default();
                 let parse_limits = sandbox.as_ref().map_or_else(

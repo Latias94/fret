@@ -2177,12 +2177,12 @@ impl BaseRuntime {
             field.pending_submit.clear();
         }
         field.pending_submit.prune_stale(tree);
+        let value_changed = value
+            .as_ref()
+            .zip(field.previous.as_ref())
+            .is_some_and(|(value, before)| value != before);
         if let Some(value) = value {
-            let changed = field
-                .previous
-                .as_ref()
-                .is_some_and(|before| *before != value);
-            if changed
+            if value_changed
                 && edited
                 && field
                     .pending_submit
@@ -2198,8 +2198,8 @@ impl BaseRuntime {
             {
                 field.invalidate_validation();
             }
-            field.edited |= changed && (edited || nested_edit);
-            if field.baseline.is_none() || changed && !field.edited {
+            field.edited |= value_changed && (edited || nested_edit);
+            if field.baseline.is_none() || value_changed && !field.edited {
                 if matches!(value, FieldValue::Secret { .. }) {
                     tree.mark_secret_baseline(editor);
                 }
@@ -2284,6 +2284,14 @@ impl BaseRuntime {
             let control = &self.controls[id];
             if let Behavior::Form(behavior) = &control.behavior {
                 behavior.project_with_input(projector, tree, control, input_projection);
+            }
+        } else if private
+            && value_changed
+            && let Some(projector) = &self.projector
+        {
+            // A disclosure describes one revision, even when the next draft has the same status.
+            for attribute in ["data-filled", "data-dirty"] {
+                tree.set_state_attr(root, projector.channel(), attribute, None);
             }
         }
         if let Some(previous) = previous_target

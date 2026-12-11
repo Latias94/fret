@@ -752,6 +752,7 @@ fn gallery_data() -> DataStore {
     store
 }
 
+#[derive(Clone)]
 struct Pack {
     assets: BTreeMap<String, (Arc<[u8]>, u64)>,
     support: BTreeMap<String, (Arc<[u8]>, u64)>,
@@ -1414,18 +1415,43 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         }
         let catalog = pack.load(&format!("@fret-ui/{kind}/index.fret"));
         assert_eq!(catalog.dependencies.len(), files.len() + 3);
-        for file in files {
-            let uri = format!("@fret-ui/{kind}/components/{file}.fret");
-            assert!(
-                catalog
-                    .dependencies
-                    .iter()
-                    .any(|asset| asset.uri.as_str() == uri)
-            );
-            pack.load(&uri)
-                .compile(&tags())
-                .unwrap_or_else(|error| panic!("{uri}: {error}"));
-        }
+        let component_uris: Vec<String> = files
+            .iter()
+            .map(|file| {
+                let uri = format!("@fret-ui/{kind}/components/{file}.fret");
+                assert!(
+                    catalog
+                        .dependencies
+                        .iter()
+                        .any(|asset| asset.uri.as_str() == uri)
+                );
+                uri
+            })
+            .collect();
+        let all_tags = tags();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |count| count.get().min(8))
+            .min(component_uris.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let mut local_pack = pack.clone();
+                let uris = &component_uris;
+                let all_tags = &all_tags;
+                let next = &next;
+                scope.spawn(move || {
+                    while let Some(uri) = {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        uris.get(idx)
+                    } {
+                        local_pack
+                            .load(uri)
+                            .compile(all_tags)
+                            .unwrap_or_else(|error| panic!("{uri}: {error}"));
+                    }
+                });
+            }
+        });
         for entry in catalog
             .extract_manifest_with_tags(&tags())
             .unwrap()

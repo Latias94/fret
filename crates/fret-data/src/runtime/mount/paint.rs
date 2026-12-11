@@ -18,18 +18,11 @@ pub(super) fn set_text(
 ) -> Result<(), BundleError> {
     if let Some(text) = value.as_text() {
         if tree.text_edit(node).is_some() {
-            if let Some(text) = text.resolve(tree, bundle.text_bytes())
-                && tree
-                    .text_content(node)
-                    .is_none_or(|current| current.as_str() != text)
+            if let Some(text) = text
+                .resolve(tree, bundle.text_bytes())
+                .and_then(|text| changed_editor_text(tree, node, text))
             {
-                let value = fret_core::UiValue::from(text);
-                // The editor owns its draft, including deferred commits and IME
-                // composition. Use the same binding update entry point as core edits.
-                let _ = tree
-                    .node_mut(node)
-                    .map_err(tree_error)?
-                    .apply_property("value", &value);
+                return set_editor_text(tree, node, text);
             }
             return Ok(());
         }
@@ -124,6 +117,32 @@ pub(super) fn set_text(
             .map_err(tree_error)?;
     }
     target.set_inline_text_alt(alternate).map_err(tree_error)?;
+    Ok(())
+}
+
+pub(super) fn changed_editor_text(
+    tree: &UiTree,
+    node: NodeId,
+    text: &str,
+) -> Option<smol_str::SmolStr> {
+    tree.text_content(node)
+        .is_none_or(|current| current.as_str() != text)
+        .then(|| text.into())
+}
+
+pub(super) fn set_editor_text(
+    tree: &mut UiTree,
+    node: NodeId,
+    text: smol_str::SmolStr,
+) -> Result<(), BundleError> {
+    if tree.text_edit(node).is_none() {
+        return tree.set_text_authoritative(node, text).map_err(tree_error);
+    }
+    // The editor owns its draft, including deferred commits and IME composition.
+    let _ = tree
+        .node_mut(node)
+        .map_err(tree_error)?
+        .apply_property("value", &fret_core::UiValue::from(text.as_str()));
     Ok(())
 }
 

@@ -4,7 +4,7 @@ use accesskit::{
 };
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
-use fret_base::{BaseRuntime, ControlEvent, ControlInput, TreeRow, TreeViewSkin};
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, TreeRow};
 use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, SeatId, UiTree,
     layout::{LayoutPass, ViewportMetrics},
@@ -23,56 +23,26 @@ impl TreeChangeHandler for IgnoreChanges {
 
 const PAPER_MACHINE: &str = r#"
 @fret(1)
-
-template PaperMachine {
-    box {
-        flex-direction: "column"
-        toggle {
-            default-value: false
-            box {
-                text &reed @part(trigger) {
-                    key: "reed"
-                    value: "Relay"
-                    checked: true
-                }
+export component PaperMachine() {
+    col {
+        toggle(default_value: false) {
+            row {
+                text &reed("Relay", key: "reed", checked: true) as export part trigger
             }
         }
-        tabs {
-            default-value: "ink"
-            box @part(strip) {
-                text &amber @part(tab) {
-                    value: "Ink"
-                    item-key: "ink"
-                }
-                text &alder @part(tab) {
-                    key: "alder"
-                    value: "Wax"
-                    item-key: "wax"
-                }
+        tabs(default_value: "ink") {
+            row as export part strip {
+                text &amber("Ink", item_key: "ink") as export part tab
+                text &alder("Wax", key: "alder", item_key: "wax") as export part tab
             }
-            box {
-                text &inkwell @part(panel) {
-                    key: "inkwell"
-                    value: "Inkwell"
-                    item-key: "ink"
-                }
-                text &seal @part(panel) {
-                    key: "seal"
-                    value: "Seal"
-                    item-key: "wax"
-                }
+            row {
+                text &inkwell("Inkwell", key: "inkwell", item_key: "ink") as export part panel
+                text &seal("Seal", key: "seal", item_key: "wax") as export part panel
             }
         }
-        drag_number {
-            default-value: 10
-            min: 0
-            max: 100
-            step: 2
-            box {
-                text_input &etch @part(input) {
-                    key: "etch"
-                    aria-label: "Gauge"
-                }
+        drag_number(default_value: 10, min: 0, max: 100, step: 2) {
+            row {
+                text_input &etch(key: "etch", a11y_label: "Gauge") as export part input
             }
         }
     }
@@ -81,212 +51,97 @@ template PaperMachine {
 
 const CABINET: &str = r#"
 @fret(1)
-
-style (.carved) {
+extern packed: List<String>
+skin Carved {
     opacity: 0.9
 }
-template FieldCabinet {
-    box {
-        width: 480px
-        height: 600px
-        flex-direction: "column"
-        radio_group &specimens {
-            key: "specimens"
-            default-value: "copper"
-            box {
-                height: 28px
-                flex-direction: "row"
-                text &shard @part(item) {
-                    key: "shard"
-                    value: "Copper"
-                    item-key: "copper"
-                    width: 80px
-                }
-                text &foil @part(item) {
-                    key: "foil"
-                    value: "Tin"
-                    item-key: "tin"
-                    width: 80px
-                }
+component Humidity() wraps headless::Meter {
+    frame(key: "humidity", default_value: 65, min: 10, max: 90,
+          low: 20, high: 78, optimum: 63, w: 150px, h: 14px)
+}
+export component FieldCabinet() {
+    col(w: 480px, h: 600px) {
+        radio_group &specimens(key: "specimens", default_value: "copper") {
+            row(h: 28px) {
+                text &shard("Copper", key: "shard", item_key: "copper", w: 80px) as export part item
+                text &foil("Tin", key: "foil", item_key: "tin", w: 80px) as export part item
             }
         }
-        switch {
-            default-value: true
-            box {
-                text &lamp @part(trigger) {
-                    key: "lamp"
-                    value: "Light"
-                    class: "carved"
-                    height: 28px
-                }
+        switch(default_value: true) {
+            row {
+                text &lamp("Light", key: "lamp", skin: Carved, h: 28px) as export part trigger
             }
         }
-        checkbox_group &crates {
-            key: "crates"
-            default-value: packed
-            flex-direction: "column"
-            box {
-                text &manifest @part(trigger) {
-                    key: "manifest"
-                    value: "All crates"
-                    height: 26px
-                }
-            }
-            text @part(item) {
-                value: "Large"
-                item-key: "large"
-                height: 26px
-            }
-            text @part(item) {
-                value: "Small"
-                item-key: "small"
-                height: 26px
+        checkbox_group &crates(key: "crates", default_value: packed) {
+            col {
+                text &manifest("All crates", key: "manifest", h: 26px) as export part trigger
+                text("Large", item_key: "large", h: 26px) as export part item
+                text("Small", item_key: "small", h: 26px) as export part item
             }
         }
-        combobox &mineral {
-            key: "mineral"
-            box {
-                text_input &entry @part(input) {
-                    key: "entry"
-                    aria-label: "Find a mineral"
-                    width: 210px
-                    height: 30px
-                }
+        combobox &mineral(key: "mineral") {
+            row {
+                text_input &entry(key: "entry", a11y_label: "Find a mineral", w: 210px, h: 30px) as export part input
             }
-            box &suggestions @part(content) {
-                width: 210px
-                height: 56px
-                flex-direction: "column"
-                text &quartz @part(option) {
-                    key: "quartz"
-                    value: "Quartz"
-                    item-key: "quartz"
-                    height: 28px
-                }
-                text &flint @part(option) {
-                    value: "Flint"
-                    item-key: "flint"
-                    height: 28px
-                }
+            col &suggestions(w: 210px, h: 56px) as export part content {
+                text &quartz("Quartz", key: "quartz", item_key: "quartz", h: 28px) as export part option
+                text &flint("Flint", item_key: "flint", h: 28px) as export part option
             }
         }
         menu &inventory {
-            text &inventory_trigger @part(trigger) {
-                key: "inventory_trigger"
-                value: "Inventory"
-                height: 28px
-                width: 120px
-            }
-            box &inventory_contents @part(content) {
-                key: "inventory_contents"
-                height: 56px
-                width: 120px
-                flex-direction: "column"
-                menu_item &archived @part(entry) {
-                    key: "archived"
-                    disabled: true
-                    aria-label: "Archived"
-                    height: 28px
-                }
-                menu_item_checkbox &flagged @part(entry) {
-                    key: "flagged"
-                    default-value: true
-                    aria-label: "Flagged"
-                    height: 28px
-                }
+            text &inventory_trigger("Inventory", key: "inventory_trigger", h: 28px, w: 120px) as export part trigger
+            col &inventory_contents(key: "inventory_contents", h: 56px, w: 120px) as export part content {
+                menu_item &archived(key: "archived", disabled: true, a11y_label: "Archived", h: 28px) as export part entry
+                menu_item_checkbox &flagged(
+                    key: "flagged",
+                    default_value: true,
+                    a11y_label: "Flagged",
+                    h: 28px,
+                ) as export part entry
             }
         }
         dialog &invoice {
-            text &invoice_trigger @part(trigger) {
-                key: "invoice_trigger"
-                value: "Invoice"
-                width: 110px
-                height: 28px
-            }
-            box &invoice_body @part(content) {
-                key: "invoice_body"
-                width: 150px
-                height: 60px
-                aria-label: "Invoice approval"
-                text &invoice_close @part(close) {
-                    key: "invoice_close"
-                    value: "Close"
-                    width: 70px
-                    height: 26px
-                }
+            text &invoice_trigger("Invoice", key: "invoice_trigger", w: 110px, h: 28px) as export part trigger
+            row &invoice_body(key: "invoice_body", w: 150px, h: 60px, a11y_label: "Invoice approval") as export part content {
+                text &invoice_close("Close", key: "invoice_close", w: 70px, h: 26px) as export part close
             }
         }
         alert_dialog &removal {
-            text &removal_trigger @part(trigger) {
-                key: "removal_trigger"
-                value: "Remove"
-                width: 110px
-                height: 28px
-            }
-            box &warning @part(content) {
-                key: "warning"
-                width: 150px
-                height: 72px
-                aria-label: "Discard invoice?"
-                button {
-                    value: "Delete"
-                    width: 58px
-                    height: 26px
-                }
-                text &keep_invoice @part(safe-action) {
-                    key: "keep_invoice"
-                    value: "Keep"
-                    width: 58px
-                    height: 26px
-                }
+            text &removal_trigger("Remove", key: "removal_trigger", w: 110px, h: 28px) as export part trigger
+            row &warning(key: "warning", w: 150px, h: 72px, a11y_label: "Discard invoice?") as export part content {
+                button(value: "Delete", w: 58px, h: 26px)
+                text &keep_invoice("Keep", key: "keep_invoice", w: 58px, h: 26px) as export part safe_action
             }
         }
-        box {
-            meter &humidity {
-                key: "humidity"
-                default-value: 65
-                min: 10
-                max: 90
-                low: 20
-                high: 78
-                optimum: 63
-                width: 150px
-                height: 14px
+        row {
+            Humidity
+        }
+        slider(default_value: 40, min: 10, max: 90, step: 5, w: 190px, h: 36px) {
+            row(w: 180px, h: 14px) as export part track
+            row {
+                row &handle(key: "handle", a11y_label: "Ceiling", w: 18px, h: 20px) as export part thumb
             }
         }
-        slider {
-            default-value: 40
-            min: 10
-            max: 90
-            step: 5
-            width: 190px
-            height: 36px
-            box @part(track) {
-                width: 180px
-                height: 14px
-            }
-            box {
-                box &handle @part(thumb) {
-                    key: "handle"
-                    aria-label: "Ceiling"
-                    width: 18px
-                    height: 20px
-                }
+        tree_view &archives(
+            key: "archives",
+            default_value: "ledger",
+            row_template: "Dovetail",
+            row_capacity: 8,
+            row_height: 18,
+            w: 200px,
+            h: 70px,
+        ) {
+            scroll_view(w: 200px, h: 66px, axis: .y) {
+                host_slot &shelves(key: "shelves") as export part content
             }
         }
-        tree_view &archives {
-            key: "archives"
-            default-value: "ledger"
-            row-height: 18
-            width: 200px
-            height: 70px
-            host_slot &shelves @part(content) {
-                key: "shelves"
-                width: 200px
-                height: 66px
-                scroll-axis: "vertical"
-            }
-        }
+    }
+}
+export component Dovetail() {
+    state row_key: String = ""
+    state label: String = ""
+    row(a11y_label: label, w: 180px, h: 18px) as export part item {
+        text(label)
     }
 }
 "#;
@@ -457,28 +312,22 @@ fn select_publishes_the_selected_label_and_field_validation_on_the_trigger() {
     let mut ui = Cabinet::with_source(
         r##"
         @fret(1)
-        template FieldCabinet {
-            field &field { key: "field";
-                required: true
-                described-by: "#hint"
-                flex-direction: "column"
-                text &hint { key: "hint"; value: "Choose a mineral" }
-                box @part(input) {
-                    select &picker {
-                        value: selection
-                        box &trigger @part(trigger) {
-                            key: "trigger"
-                            aria-label: "Mineral"
-                            width: 160px
-                            height: 30px
-                        }
-                        box @part(content) {
-                            text @part(option) { item-key: "flint"; value: "Blue flint" }
-                            text @part(option) { item-key: "quartz"; value: "Rose quartz" }
+        extern selection: String
+        export component FieldCabinet() {
+            field &field(key: "field", required: true, described_by: &hint) {
+                col {
+                    text &hint("Choose a mineral", key: "hint")
+                    row as export part input {
+                        select &picker(value: selection) {
+                            row &trigger(key: "trigger", a11y_label: "Mineral", w: 160px, h: 30px) as export part trigger
+                            col as export part content {
+                                text("Blue flint", item_key: "flint") as export part option
+                                text("Rose quartz", item_key: "quartz") as export part option
+                            }
                         }
                     }
+                    text &error("", key: "error", h: 24px) as export part error
                 }
-                text &error @part(error) { key: "error"; value: ""; height: 24px }
             }
         }
         "##,
@@ -556,30 +405,18 @@ fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons()
             &mut store,
             parse_blueprint(
                 r#"
-            @fret(1)
-
-            template Main {
-                box {
-                    flex-direction: "column"
-                    toggle {
-                        button &toggle @part(trigger) {
-                            key: "toggle"
-                            value: "Toggle"
-                        }
-                    }
-                    toggle_group {
-                        button &group @part(item) {
-                            key: "group"
-                            value: "Group item"
-                            item-key: "one"
-                        }
-                    }
-                    button &plain {
-                        key: "plain"
-                        value: "Plain"
-                    }
+        @fret(1)
+        export component Main() {
+            col {
+                toggle {
+                    button &toggle(key: "toggle", value: "Toggle") as export part trigger
                 }
+                toggle_group {
+                    button &group(key: "group", value: "Group item", item_key: "one") as export part item
+                }
+                button &plain(key: "plain", value: "Plain")
             }
+        }
         "#,
             )
             .unwrap(),
@@ -735,30 +572,6 @@ fn roving_focus_publishes_a_disabled_menu_item_without_activation() {
 #[test]
 fn virtual_tree_view_projects_hierarchy_selection_and_active_descendant() {
     let mut ui = Cabinet::new();
-    let module = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Dovetail {
-            state row_key: String = ""
-            state label: String = ""
-            box {
-                box @part(item) {
-                    class: "joinery"
-                    aria-label: label
-                    width: 180px
-                    height: 18px
-                    text {
-                        text: label
-                    }
-                }
-            }
-        }
-    "#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
     let id = ui.runtime.control(ui.node("archives")).unwrap();
     let mut parent = TreeRow::new("shelf", "Shelf");
     parent.expanded = true;
@@ -767,14 +580,9 @@ fn virtual_tree_view_projects_hierarchy_selection_and_active_descendant() {
     ui.runtime
         .set_tree_view_rows(&mut ui.tree, &mut ui.store, id, [parent, child])
         .unwrap();
+    ui.layout();
     ui.runtime
-        .set_tree_view_skin(
-            &mut ui.tree,
-            &mut ui.store,
-            &ui.mount,
-            id,
-            TreeViewSkin::new(module, "Dovetail", 8),
-        )
+        .refresh_tree_view(&mut ui.tree, &mut ui.store, id)
         .unwrap();
     let view = ui.runtime.tree_view(id).unwrap();
     let parent = view.row_node("shelf").unwrap();

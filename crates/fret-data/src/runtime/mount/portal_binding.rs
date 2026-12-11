@@ -35,6 +35,8 @@ pub(super) struct PortalPolicy {
     floating: Option<FloatingSpec>,
     kind: LayerKind,
     initial_focus: Option<NodeId>,
+    dismiss_on_escape: bool,
+    dismiss_on_backdrop: bool,
     command: Option<Arc<CommandContext>>,
 }
 
@@ -42,7 +44,8 @@ impl PortalPolicy {
     fn request(&self, node: NodeId) -> OpenPresentation<'_> {
         let layer = Layer::new(node, self.kind).with(|layer| {
             layer.initial_focus = self.initial_focus;
-            layer.dismiss_on_escape = self.kind == LayerKind::Modal;
+            layer.dismiss_on_escape = self.dismiss_on_escape;
+            layer.dismiss_on_backdrop = self.dismiss_on_backdrop;
         });
         let mut request = OpenPresentation::portal_overlay(self.host, layer, self.seat);
         request.floating = self.floating;
@@ -117,11 +120,17 @@ impl MountedBundle {
             if tree.kind(id).is_none() || tree.is_exiting_snapshot(id) || node.exiting {
                 continue;
             }
-            // A controller can take over the same root, even with the same destination.
-            if self.foreign_portal_opening(id, tree) {
+            // Presence controllers own these parts before their first opening, too.
+            if self
+                .layer_part_owner(index)
+                .and_then(|owner| self.presence_property(owner))
+                .is_some()
+                || self.foreign_portal_opening(id, tree)
+            {
                 continue;
             }
-            if !node.visible {
+            let authored_open = self.portal_bool(index, "open", tree, store).unwrap_or(true);
+            if !node.visible || !authored_open {
                 tree.park_layer(id).map_err(tree_error)?;
                 self.portal_bindings.insert(id, PortalBinding::Parked);
                 continue;
@@ -161,6 +170,12 @@ impl MountedBundle {
                                 .then_some(policy.floating),
                             initial_focus: (policy.initial_focus != prior.initial_focus)
                                 .then_some(policy.initial_focus),
+                            dismiss_on_escape: (policy.dismiss_on_escape
+                                != prior.dismiss_on_escape)
+                                .then_some(policy.dismiss_on_escape),
+                            dismiss_on_backdrop: (policy.dismiss_on_backdrop
+                                != prior.dismiss_on_backdrop)
+                                .then_some(policy.dismiss_on_backdrop),
                             ..Default::default()
                         },
                     )
@@ -397,8 +412,25 @@ impl MountedBundle {
             floating,
             kind,
             initial_focus,
+            dismiss_on_escape: self
+                .portal_bool(index, "dismiss_on_escape", tree, store)
+                .unwrap_or(kind == LayerKind::Modal),
+            dismiss_on_backdrop: self
+                .portal_bool(index, "dismiss_on_backdrop", tree, store)
+                .unwrap_or(false),
             command,
         }))
+    }
+
+    fn portal_bool(
+        &self,
+        index: usize,
+        name: &str,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Option<bool> {
+        let property = self.directive_property(&self.nodes[index], name)?;
+        self.evaluate_directive(property, index, tree, store, |value| value.as_bool())
     }
 
     fn portal_layer(
@@ -411,40 +443,45 @@ impl MountedBundle {
         use super::anatomy::ModalPart;
 
         let node = &self.nodes[index];
+        let explicit = self
+            .directive(node, index, "@portal:layer", tree, store)
+            .or_else(|| self.directive(node, index, "layer", tree, store))
+            .map(|(_, hash)| layer_kind(hash));
+        if let Some(kind) = explicit
+            && kind != LayerKind::Modal
+        {
+            return (kind, None);
+        }
         let owner_frame = self.instances[owner_frame].state_scope;
         let owner = &self.rom.owners[&self.instances[owner_frame].owner];
-        let Some(ModalPart {
-            always_modal,
-            focus_part,
-        }) = super::anatomy::modal_portal_part(
+        let inferred = super::anatomy::modal_portal_part(
             &self.bundle,
             owner,
             &self.tags,
             node.part_name.as_deref(),
-        )
-        else {
-            return (LayerKind::Persistent, None);
-        };
+        );
         let in_owner =
             |index: usize| self.instances[self.nodes[index].instance].state_scope == owner_frame;
-        let root = std::iter::successors(node.parent, |&index| self.nodes[index].parent)
-            .skip_while(|&index| !in_owner(index))
-            .take_while(|&index| in_owner(index))
-            .last();
-        if !always_modal
-            && root.is_some_and(|root| {
-                self.directive_property(&self.nodes[root], "modal")
-                    .and_then(|prop| {
-                        self.evaluate_directive(prop, root, tree, store, |value| value.as_bool())
-                    })
-                    == Some(false)
-            })
-        {
-            return (LayerKind::Popover, None);
+        if explicit.is_none() {
+            let Some(ModalPart { always_modal, .. }) = inferred else {
+                return (LayerKind::Persistent, None);
+            };
+            if !always_modal
+                && std::iter::successors(node.parent, |&index| self.nodes[index].parent)
+                    .skip_while(|&index| !in_owner(index))
+                    .take_while(|&index| in_owner(index))
+                    .last()
+                    .is_some_and(|root| self.portal_bool(root, "modal", tree, store) == Some(false))
+            {
+                return (LayerKind::Popover, None);
+            }
         }
+        let focus_part = inferred
+            .and_then(|part| part.focus_part)
+            .or(explicit.map(|_| "safe_action"));
         let focus = focus_part.and_then(|focus_part| {
             self.nodes.iter().enumerate().find_map(|(index, part)| {
-                (in_owner(index)
+                ((in_owner(index) || explicit.is_some() && part.instance == node.instance)
                     && part.visible
                     && part.part_name.as_deref() == Some(focus_part)
                     && std::iter::successors(tree.parent(part.node), |&node| tree.parent(node))
@@ -481,6 +518,17 @@ impl PortalBinding {
 
 fn portal_error() -> BundleError {
     mount_error("E310", "invalid lexical portal host or anchor")
+}
+
+fn layer_kind(hash: u64) -> LayerKind {
+    match hash {
+        hash if hash == blake3_64(b"modal") => LayerKind::Modal,
+        hash if hash == blake3_64(b"popover") => LayerKind::Popover,
+        hash if hash == blake3_64(b"tooltip") => LayerKind::Tooltip,
+        hash if hash == blake3_64(b"hover_card") => LayerKind::HoverCard,
+        hash if hash == blake3_64(b"menu") => LayerKind::Menu,
+        _ => LayerKind::Persistent,
+    }
 }
 
 fn anchor_placement(hash: Option<u64>) -> AnchorPlacement {

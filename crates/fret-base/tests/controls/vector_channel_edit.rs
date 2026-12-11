@@ -125,7 +125,7 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
 struct Vec3 { x: Number; y: Number; z: Number }
 extern model_position: Vec3 = "model.position"
 export component Main() {
-    slider &y(key: "y", value <=> model_position.y, minimum: 0, maximum: 100, step: 1, w: 116px, h: 24px) {
+    slider &y(key: "y", value <=> model_position.y, min: 0, max: 100, step: 1, w: 116px, h: 24px) {
         row(w: 116px, h: 24px) as export part track {
             row(w: 16px, h: 20px) as export part thumb
         }
@@ -302,7 +302,7 @@ extern model_position: Vec3 = "model.position"
 extern visible: Bool
 export component Main() {
     if visible {
-        slider &y(key: "y", value <=> model_position.y, minimum: 0, maximum: 100, step: 1, w: 116px, h: 24px) {
+        slider &y(key: "y", value <=> model_position.y, min: 0, max: 100, step: 1, w: 116px, h: 24px) {
             row(w: 116px, h: 24px) as export part track {
                 row(w: 16px, h: 20px) as export part thumb
             }

@@ -11,17 +11,22 @@ use fret_data::UiValue;
 use super::Scene;
 
 const TOASTS: &str = r#"@fret(1)
-template Main {
-    col { width: 320px; height: 240px; direction: "@DIRECTION@"
-        button { key: "opener"; width: 120px; height: 30px }
-        toast_viewport { key: "deck"; width: 200px; visible-count: @VISIBLE@; default-expanded: true
-            flex-direction: "column"; swipe-motion: true
+export component Main() {
+    col(w: 320px, h: 240px, direction: .@DIRECTION@) {
+        button(key: "opener", w: 120px, h: 30px)
+        toast_viewport(
+            key: "deck",
+            w: 200px,
+            visible_count: @VISIBLE@,
+            default_expanded: true,
+            swipe_motion: true,
             @SWIPE_DIRECTION@
-            row @part(item) { key: "first"; width: 200px; height: 40px
-                box { key: "body"; width: 160px; height: 40px }
-                box @part(toast-dismiss) { key: "dismiss-first"; width: 40px; height: 40px }
+        ) {
+            row(key: "first", w: 200px, h: 40px) as export part item {
+                row(key: "body", w: 160px, h: 40px)
+                row(key: "dismiss-first", w: 40px, h: 40px) as export part toast_dismiss
             }
-            row @part(item) { key: "second"; width: 200px; height: 40px }
+            row(key: "second", w: 200px, h: 40px) as export part item
         }
     }
 }
@@ -184,8 +189,8 @@ fn toast_swipe_defaults_to_logical_end_and_keeps_explicit_directions_physical() 
     for (direction, swipe_override, end) in [
         ("ltr", "", 1.0),
         ("rtl", "", -1.0),
-        ("rtl", r#"swipe-direction: "right""#, 1.0),
-        ("ltr", r#"swipe-direction: "left""#, -1.0),
+        ("rtl", r#"swipe_direction: "right""#, 1.0),
+        ("ltr", r#"swipe_direction: "left""#, -1.0),
     ] {
         let mut scene = toast_scene(direction, 1, swipe_override);
         let toast = push_toast(&mut scene, "Still here", None);
@@ -233,29 +238,29 @@ const PIN_FORM: &str = r#"@fret(1)
 @EXTERN@
 action complete(String) = "pin.complete"
 action submit() = "form.submit"
-template Main {
-    form { key: "form"; width: 300px; height: 200px; flex-direction: "column"
-        direction: "@DIRECTION@"
+export component Main() {
+    form(key: "form", w: 300px, h: 200px, direction: .@DIRECTION@) {
         on submit => emit submit()
-        field { key: "field"; required: @REQUIRED@; flex-direction: "column"
-            col @part(input) {
-                pin_input { key: "pin"; length: 6; pattern: "alphanumeric"
-                    @PIN_PROPERTIES@
-                    on complete(code) => emit complete(code)
-                    text_input @part(input) { key: "editor"; width: 180px; height: 32px; caret-blink-ms: 0 }
-                    text("") @part(slot) { key: "slot"; height: 24px }
+        col {
+            field(key: "field", required: @REQUIRED@) {
+                col as export part input {
+                    pin_input(key: "pin", length: 6, pattern: "alphanumeric", @PIN_PROPERTIES@) {
+                        on complete(code) => emit complete(code)
+                        text_input(key: "editor", w: 180px, h: 32px) as export part input
+                        text("", key: "slot", h: 24px) as export part slot
+                    }
                 }
+                text("", key: "error", h: 24px) as export part error
             }
-            text("") @part(error) { key: "error"; height: 24px }
+            row(key: "submit", w: 120px, h: 32px) as export part trigger
         }
-        box @part(trigger) { key: "submit"; width: 120px; height: 32px }
     }
 }
 "#;
 
 fn pin_form(required: bool, controlled_masked: bool) -> Scene {
     let properties = if controlled_masked {
-        "mask: true; value <=> code using change"
+        "mask: true, value <=> code using .change"
     } else {
         ""
     };

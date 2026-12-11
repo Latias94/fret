@@ -99,20 +99,17 @@ impl Scene {
 }
 
 const SCROLLING_MENU: &str = r#"@fret(1)
-template Main {
-    box {
+export component Main() {
+    row {
         menu {
-            box @part(trigger) { key: "trigger"; width: 120px; height: 32px }
-            box @part(content) {
-                width: 120px; height: 65px
-                scroll_view {
-                    key: "scroll"; width: 120px; height: 65px; scroll-axis: "vertical"
-                    col {
-                        width: 120px; height: 128px; flex-shrink: 0
-                        menu_item @part(entry) { key: "one"; height: 32px; flex-shrink: 0 }
-                        menu_item @part(entry) { key: "two"; height: 32px; flex-shrink: 0 }
-                        menu_item @part(entry) { key: "three"; height: 32px; flex-shrink: 0 }
-                        menu_item @part(entry) { height: 32px; flex-shrink: 0 }
+            row(key: "trigger", w: 120px, h: 32px) as export part trigger
+            row(w: 120px, h: 65px) as export part content {
+                scroll_view(key: "scroll", w: 120px, h: 65px, axis: .y) {
+                    col(w: 120px, h: 128px) {
+                        menu_item(key: "one", w: 120px, h: 32px) as export part entry
+                        menu_item(key: "two", w: 120px, h: 32px) as export part entry
+                        menu_item(key: "three", w: 120px, h: 32px) as export part entry
+                        menu_item(w: 120px, h: 32px) as export part entry
                     }
                 }
             }
@@ -184,15 +181,13 @@ fn stationary_menu_pointer_focus_is_independent_for_two_seats_and_surfaces() {
 }
 
 const MENU_BAR: &str = r#"@fret(1)
-template Main {
-    box {
+export component Main() {
+    row {
         menu_bar {
-            menu @part(entry) {
-                key: "control"
-                box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
-                box @part(content) {
-                    key: "panel"; width: 100px; height: 30px
-                    menu_item @part(entry) { width: 100px; height: 30px }
+            menu(key: "control") as export part entry {
+                row(key: "trigger", w: 100px, h: 30px) as export part trigger
+                row(key: "panel", w: 100px, h: 30px) as export part content {
+                    menu_item(w: 100px, h: 30px) as export part entry
                 }
             }
         }
@@ -200,27 +195,24 @@ template Main {
 }"#;
 
 const SELECT: &str = r#"@fret(1)
-template Main {
-    box {
-        select {
-            key: "control"
-            box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
-            box @part(content) {
-                key: "panel"; width: 100px; height: 30px
-                box @part(option) { key: "first"; width: 100px; height: 30px }
+export component Main() {
+    row {
+        select(key: "control") {
+            row(key: "trigger", w: 100px, h: 30px) as export part trigger
+            row(key: "panel", w: 100px, h: 30px) as export part content {
+                row(key: "first", w: 100px, h: 30px) as export part option
             }
         }
     }
 }"#;
 
 const CONTEXT_MENU: &str = r#"@fret(1)
-template Main {
-    box {
+export component Main() {
+    row {
         context_menu {
-            box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
-            box @part(content) {
-                key: "panel"; width: 100px; height: 30px
-                menu_item @part(entry) { width: 100px; height: 30px }
+            row(key: "trigger", w: 100px, h: 30px) as export part trigger
+            row(key: "panel", w: 100px, h: 30px) as export part content {
+                menu_item(w: 100px, h: 30px) as export part entry
             }
         }
     }
@@ -353,12 +345,12 @@ fn a_retired_seat_cannot_deliver_a_controlled_menu_open_receipt() {
     assert!(scene.store.set(shown, false.into()));
     let source = MENU_BAR
         .replace(
-            "template Main",
-            "extern shown: Bool = \"shown\"\naction change(Bool) = \"change\"\ntemplate Main",
+            "@fret(1)",
+            "@fret(1)\nextern readonly shown: Bool\naction change(Bool)",
         )
         .replace(
-            "key: \"control\"",
-            "key: \"control\"; open: shown; on open_change(open) => emit change(open)",
+            "menu(key: \"control\") as export part entry {",
+            "menu(key: \"control\", open: shown) as export part entry {\n                on open_change(open) => emit change(open)",
         );
     let mount = scene.mount(&source);
     let surface = mount.root();
@@ -394,16 +386,17 @@ fn virtual_collection_keeps_a_secondary_seat_editor_outside_the_primary_modal() 
     let surface = scene
         .mount(
             r#"@fret(1)
-        template Main {
-            row {
-                col {
-                    key: "left"; width: 150px; height: 160px
-                    button { key: "opener"; width: 80px; height: 24px }
-                    button { key: "modal"; width: 100px; height: 60px }
-                }
-                listbox { key: "list"; box @part(content) { width: 160px; height: 100px } }
-            }
-        }"#,
+export component Main() {
+    row {
+        col(key: "left", w: 150px, h: 160px) {
+            button(key: "opener", w: 80px, h: 24px)
+            button(key: "modal", w: 100px, h: 60px)
+        }
+        listbox(key: "list") {
+            row(w: 160px, h: 100px) as export part content
+        }
+    }
+}"#,
         )
         .root();
     let list = scene.base.control(scene.node(surface, "list")).unwrap();
@@ -417,7 +410,11 @@ fn virtual_collection_keeps_a_secondary_seat_editor_outside_the_primary_modal() 
     ));
     let row = parse_blueprint(
         r#"@fret(1)
-        template Row { box { text { key: "editor"; value: "Edit"; height: 24px; focusable: true } } }"#,
+export component Row() {
+    row {
+        text("Edit", key: "editor", h: 24px, focus_mode: .all)
+    }
+}"#,
     )
     .unwrap()
     .compile(&[])

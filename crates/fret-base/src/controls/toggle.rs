@@ -75,8 +75,11 @@ pub(crate) fn step(_state: (), event: Event, view: ControlReadView<'_>) -> StepO
 pub(crate) fn project(projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
     let pressed = *control.controlled_value().accepted == UiValue::Bool(true);
     let state = if pressed { "checked" } else { "unchecked" };
-    for (node, part) in std::iter::once((control.root, None))
-        .chain(control.part(TRIGGER).map(|node| (node, Some(TRIGGER))))
+    let trigger = control.part(TRIGGER);
+    for (node, part) in (trigger != Some(control.root))
+        .then_some((control.root, None))
+        .into_iter()
+        .chain(trigger.map(|node| (node, Some(TRIGGER))))
     {
         let mut projection = Projection {
             pseudo: control.projected_state(),

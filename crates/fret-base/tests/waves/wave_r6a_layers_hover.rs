@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-use fret_base::{BaseRuntime, ControlId, EditKey, TreeRow, TreeViewSkin, WriteOutcome};
+use fret_base::{BaseRuntime, ControlId, EditKey, TreeRow, WriteOutcome};
 use fret_core::{
     FrameClockSample, InputDeviceId, InputEvent, InputResponse, KeyCode, KeyStroke, NavDirection,
     NodeId, PointerButton, PointerId, SeatId, UiTree,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{DataStore, UiValue, patch::MountedBlueprint};
 
 const PRIMARY_MOUSE: InputDeviceId = InputDeviceId(41);
 const SECONDARY_MOUSE: InputDeviceId = InputDeviceId(42);
@@ -17,11 +17,11 @@ const SECONDARY: SeatId = SeatId(2);
 const NS_PER_MS: u64 = 1_000_000;
 
 const HOVER_CARD: &str = r#"@fret(1)
-template Main {
-    col { width: 480px; height: 360px; padding-left: 80px; padding-top: 60px
-        hover_card { delay-ms: 25; placement-gap: 40
-            box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
-            box @part(content) { key: "panel"; width: 120px; height: 70px }
+export component Main() {
+    col(w: 480px, h: 360px, pad_start: 80px, pad_top: 60px) {
+        hover_card(delay_ms: 25, placement_gap: 40) {
+            row(key: "trigger", w: 100px, h: 30px) as export part trigger
+            row(key: "panel", w: 120px, h: 70px) as export part content
         }
     }
 }"#;
@@ -239,18 +239,18 @@ fn retiring_the_secondary_seat_immediately_clears_its_corridor_only() {
 fn retired_dialog_close_receipts_do_not_settle_the_current_opening() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        extern opened: Bool
-        action request_open(Bool) = "request_open"
-        template Main {
-            box { width: 480px; height: 360px
-                dialog { key: "dialog"; open: opened
-                    on open_change(open) => emit request_open(open)
-                    box @part(content) { key: "panel"; width: 180px; height: 120px
-                        box @part(close) { key: "close"; width: 100px; height: 30px }
-                    }
-                }
+extern opened: Bool
+action request_open(Bool) = "request_open"
+export component Main() {
+    row(w: 480px, h: 360px) {
+        dialog(key: "dialog", open: opened) {
+            on open_change(open) => emit request_open(open)
+            row(key: "panel", w: 180px, h: 120px) as export part content {
+                row(key: "close", w: 100px, h: 30px) as export part close
             }
-        }"#,
+        }
+    }
+}"#,
         &[("opened", UiValue::Bool(true))],
     );
     let dialog = scene.control("dialog");
@@ -295,15 +295,15 @@ fn retired_dialog_close_receipts_do_not_settle_the_current_opening() {
 fn rtl_carousel_arrows_and_swipes_move_one_logical_page() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        template Main {
-            col { width: 480px; height: 360px; direction: "rtl"
-                carousel { key: "carousel"; width: 180px; flex-direction: "column"
-                    box @part(slide) { key: "first"; width: 180px; height: 100px }
-                    box @part(slide) { key: "second"; width: 180px; height: 100px }
-                    box @part(dot) { key: "dot"; width: 18px; height: 18px }
-                }
-            }
-        }"#,
+export component Main() {
+    col(w: 480px, h: 360px, direction: .rtl) {
+        carousel(key: "carousel", w: 180px) {
+            row(key: "first", w: 180px, h: 100px) as export part slide
+            row(key: "second", w: 180px, h: 100px) as export part slide
+            row(key: "dot", w: 18px, h: 18px) as export part dot
+        }
+    }
+}"#,
         &[],
     );
     let carousel = scene.control("carousel");
@@ -343,27 +343,21 @@ fn rtl_carousel_arrows_and_swipes_move_one_logical_page() {
 fn rtl_tree_view_expands_left_and_collapses_right() {
     let mut scene = Scene::new(
         r#"@fret(1)
-        template Main {
-            tree_view { key: "tree"; direction: "rtl"; width: 180px; height: 80px; row-height: 20
-                scroll_view { width: 180px; height: 80px; scroll-axis: "vertical"
-                    host_slot @part(content) { key: "rows" }
-                }
-            }
-        }"#,
+export component Main() {
+    tree_view(key: "tree", direction: .rtl, w: 180px, h: 80px, row_height: 20, row_template: "Row", row_capacity: 4) {
+        scroll_view(w: 180px, h: 80px, axis: .y) {
+            host_slot(key: "rows") as export part content
+        }
+    }
+}
+export component Row() {
+    state row_key: String = ""
+    state label: String = ""
+    row(w: 180px, h: 20px) as export part item
+}"#,
         &[],
     );
     let id = scene.control("tree");
-    let module = parse_blueprint(
-        r#"@fret(1)
-        template Row {
-            state row_key: String = ""
-            state label: String = ""
-            box @part(item) { width: 180px; height: 20px }
-        }"#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
     let mut child = TreeRow::new("child", "Child");
     child.parent = Some("branch".into());
     scene
@@ -373,16 +367,6 @@ fn rtl_tree_view_expands_left_and_collapses_right() {
             &mut scene.store,
             id,
             [TreeRow::new("branch", "Branch"), child],
-        )
-        .unwrap();
-    scene
-        .base
-        .set_tree_view_skin(
-            &mut scene.tree,
-            &mut scene.store,
-            &scene.mount,
-            id,
-            TreeViewSkin::new(module, "Row", 4),
         )
         .unwrap();
     scene.layout();

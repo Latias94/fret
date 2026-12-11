@@ -30,8 +30,8 @@ export component Orrery() {
         slider &beam(
             key: "beam",
             value <=> channels,
-            minimum: 0,
-            maximum: 100,
+            min: 0,
+            max: 100,
             step: 5,
             collision: "@COLLISION@",
             min_steps_between_values: 2,
@@ -68,7 +68,7 @@ export component Orrery() {
             row(key: "bay-west") as export part first {
                 row(key: "wheel-set", w: 70px, h: 22px)
             }
-            row &spindle(key: "spindle", w: 10px, a11y_label: "Resize bays") as export part handle
+            row &spindle(key: "spindle", w: 10px, h: .fill, a11y_label: "Resize bays") as export part handle
             row(key: "bay-east") as export part second {
                 row &drive(w: 36px, h: 16px)
             }
@@ -145,7 +145,7 @@ export component Orrery() {
 }
 "#;
 
-const BOUNDS: &str = "minimum: 0, maximum: 300, soft_min: 10, soft_max: 80";
+const BOUNDS: &str = "min: 0, max: 300, soft_min: 10, soft_max: 80";
 
 struct Surface {
     tree: UiTree,
@@ -424,7 +424,7 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
 fn slider_stationary_release_revalidates_a_live_domain_change() {
     let source = SLIDER
         .replace("@COLLISION@", "none")
-        .replace("maximum: 100", "maximum: limit");
+        .replace("max: 100", "max: limit");
     let mut ui = Surface::new(
         &source,
         &[
@@ -668,7 +668,7 @@ fn slider_decimal_steps_propose_the_exact_decimal_lattice_value() {
         let mut ui = Surface::new(
             &SLIDER
                 .replace("@COLLISION@", "none")
-                .replace("minimum: 0", &format!("minimum: {min}"))
+                .replace("min: 0", &format!("min: {min}"))
                 .replace("step: 5", "step: 0.1"),
             &[("channels", values(&[start, 1.0, 2.0]))],
         );
@@ -685,7 +685,7 @@ fn slider_decimal_steps_propose_the_exact_decimal_lattice_value() {
 fn slider_home_and_end_use_off_grid_sibling_limits_without_changing_the_sibling() {
     let source = SLIDER
         .replace("@COLLISION@", "none")
-        .replace("maximum: 100", "maximum: 10")
+        .replace("max: 100", "max: 10")
         .replace("min_steps_between_values: 2", "min_steps_between_values: 0")
         .replace(
             r#"row(key: "peg-c", w: 12px, h: 18px, a11y_label: "Third collar") as export part thumb"#,
@@ -776,7 +776,7 @@ fn slider_large_key_adjustments_advance_at_least_one_step() {
             r#"@fret(1)
 extern level: {value_type}
 export component Orrery() {{
-    slider(key: "level", value <=> level, minimum: 0, maximum: 100, step: 5, large_step: 1) {{
+    slider(key: "level", value <=> level, min: 0, max: 100, step: 5, large_step: 1) {{
         row as export part track {{
             row(key: "lower") as export part thumb
             {upper}
@@ -814,7 +814,7 @@ fn slider_page_step_with_huge_finite_step_still_reaches_the_endpoint() {
     let huge = format!("{:.1}", 1e308_f64);
     let source = SLIDER
         .replace("@COLLISION@", "none")
-        .replace("maximum: 100", &format!("maximum: {huge}"))
+        .replace("max: 100", &format!("max: {huge}"))
         .replace("step: 5", &format!("step: {huge}"))
         .replace("min_steps_between_values: 2", "min_steps_between_values: 0");
     for (key, start, expected) in [
@@ -906,6 +906,134 @@ fn split_pane_scales_infeasible_minima_to_the_space_after_the_handle_and_gaps() 
 }
 
 #[test]
+fn split_pane_layout_settles_after_resizing_and_restores_the_uncontrolled_axis() {
+    let source = r#"@fret(1)
+extern readonly vertical: Bool
+export component Orrery() wraps headless::SplitPane {
+    col(orientation: vertical ? "vertical" : "horizontal", w: 100vw, h: 100vh,
+        default_value: 0.25, min_first: 40, min_second: 50) {
+        row(key: "first", w: 25px, h: 30px) as part first
+        row(w: 10px, h: 10px) as part handle
+        row(key: "second", w: 55px, h: 60px) as part second
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let vertical = store.path("vertical");
+    assert!(store.set(vertical, false.into()));
+    let (mut base, mut tree, mut store, mut mount) = crate::common::mount(source, "Orrery", store);
+    let root = mount.root();
+    let first = tree.find_by_key(root, "first").unwrap();
+    let second = tree.find_by_key(root, "second").unwrap();
+    let viewport = ViewportMetrics::new([330.0, 240.0]);
+    let settle = |base: &mut BaseRuntime, tree: &mut UiTree, viewport| {
+        for _ in 0..2 {
+            tree.layout(LayoutPass::new(viewport));
+            base.sync_layout(tree);
+        }
+        assert!(!tree.needs_layout(&LayoutPass::new(viewport)));
+    };
+
+    settle(&mut base, &mut tree, viewport);
+    near(f64::from(tree.bounds(first).unwrap().width), 80.0);
+    near(f64::from(tree.bounds(second).unwrap().width), 240.0);
+
+    let narrow = ViewportMetrics::new([150.0, 240.0]);
+    settle(&mut base, &mut tree, narrow);
+    near(f64::from(tree.bounds(first).unwrap().width), 40.0);
+    near(f64::from(tree.bounds(second).unwrap().width), 100.0);
+
+    assert!(store.set(vertical, true.into()));
+    base.flush(&mut tree, &mut store, &mut mount).unwrap();
+    settle(&mut base, &mut tree, viewport);
+    near(f64::from(tree.bounds(first).unwrap().width), 25.0);
+    near(f64::from(tree.bounds(second).unwrap().width), 55.0);
+    near(f64::from(tree.bounds(first).unwrap().height), 57.5);
+
+    for _ in 0..3 {
+        tree.clear_dirty();
+        base.flush(&mut tree, &mut store, &mut mount).unwrap();
+        assert!(
+            !tree.needs_layout(&LayoutPass::new(viewport)),
+            "idle publication dirtied {:?}",
+            tree.dirty_nodes()
+        );
+        base.sync_layout(&mut tree);
+        assert!(
+            !tree.needs_layout(&LayoutPass::new(viewport)),
+            "idle controller layout feedback dirtied {:?}",
+            tree.dirty_nodes()
+        );
+    }
+}
+
+#[test]
+fn split_pane_on_flow_never_wraps_panes() {
+    let source = r#"@fret(1)
+extern readonly vertical: Bool
+export component FlowSplit() wraps headless::SplitPane {
+    flow &split(
+        w: 100vw,
+        h: 100vh,
+        dir: vertical ? .col : .row,
+        wrap: false,
+        orientation: vertical ? .vertical : .horizontal,
+        default_value: 0.4,
+        min_first: 40,
+        min_second: 50,
+    ) {
+        col(key: "first", w: 1fr, h: 1fr, overflow: .clip) as part first {}
+        frame(key: "handle", w: vertical ? 1fr : 10px, h: vertical ? 10px : 1fr) as part handle {}
+        col(key: "second", w: 1fr, h: 1fr, overflow: .clip) as part second {}
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let vertical = store.path("vertical");
+    assert!(store.set(vertical, false.into()));
+    let (mut base, mut tree, mut store, mut mount) =
+        crate::common::mount(source, "FlowSplit", store);
+    let root = mount.root();
+    let first = tree.find_by_key(root, "first").unwrap();
+    let handle = tree.find_by_key(root, "handle").unwrap();
+    let second = tree.find_by_key(root, "second").unwrap();
+    let viewport = ViewportMetrics::new([310.0, 240.0]);
+    for _ in 0..2 {
+        tree.layout(LayoutPass::new(viewport));
+        base.sync_layout(&mut tree);
+    }
+    let b1 = tree.bounds(first).unwrap();
+    let bh = tree.bounds(handle).unwrap();
+    let b2 = tree.bounds(second).unwrap();
+    near(f64::from(b1.y), 0.0);
+    near(f64::from(b2.y), 0.0);
+    near(f64::from(b1.height), 240.0);
+    near(f64::from(bh.height), 240.0);
+    near(f64::from(b2.height), 240.0);
+    near(f64::from(b1.width), 120.0);
+    near(f64::from(bh.width), 10.0);
+    near(f64::from(b2.width), 180.0);
+    assert!(b1.x < bh.x && bh.x < b2.x);
+
+    assert!(store.set(vertical, true.into()));
+    base.flush(&mut tree, &mut store, &mut mount).unwrap();
+    for _ in 0..2 {
+        tree.layout(LayoutPass::new(viewport));
+        base.sync_layout(&mut tree);
+    }
+    let b1 = tree.bounds(first).unwrap();
+    let bh = tree.bounds(handle).unwrap();
+    let b2 = tree.bounds(second).unwrap();
+    near(f64::from(b1.width), 310.0);
+    near(f64::from(bh.width), 310.0);
+    near(f64::from(b2.width), 310.0);
+    near(f64::from(b1.height), 92.0);
+    near(f64::from(bh.height), 10.0);
+    near(f64::from(b2.height), 138.0);
+    assert!(b1.y < bh.y && bh.y < b2.y);
+}
+
+#[test]
 fn split_pane_handle_publishes_the_physical_resize_cursor() {
     for (source, cursor) in [
         (SPLIT.to_owned(), CursorIcon::EwResize),
@@ -917,7 +1045,7 @@ fn split_pane_handle_publishes_the_physical_resize_cursor() {
                     "reset_ratio: 0.6",
                     "reset_ratio: 0.6, orientation: \"vertical\"",
                 )
-                .replace("w: 10px", "h: 10px"),
+                .replace("w: 10px, h: .fill", "w: .fill, h: 10px"),
             CursorIcon::NsResize,
         ),
     ] {
@@ -1439,7 +1567,7 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
 fn number_release_cancels_when_the_domain_becomes_invalid() {
     let source = number_source(
         "value <=> calibration",
-        "minimum: lower, maximum: 300, log_scale: true",
+        "min: lower, max: 300, log_scale: true",
     );
     let mut ui = Surface::new(
         &source,
@@ -1921,10 +2049,7 @@ fn number_wheel_focus_gate_preserves_outer_scroll_until_editor_focus() {
 #[test]
 fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
     let mut ui = Surface::new(
-        &number_source(
-            "default_value: 10",
-            "minimum: 1, maximum: 100, log_scale: true",
-        ),
+        &number_source("default_value: 10", "min: 1, max: 100, log_scale: true"),
         &[],
     );
     let start = ui.center("knurl");
@@ -1948,7 +2073,7 @@ fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
         let mut ui = Surface::new(
             &number_source(
                 "default_value: 10",
-                &format!("minimum: {min}, maximum: 100, log_scale: true"),
+                &format!("min: {min}, max: 100, log_scale: true"),
             ),
             &[],
         );
@@ -2068,8 +2193,8 @@ export component Orrery() {
         key: "beam",
         orientation: "vertical",
         default_value: 75,
-        minimum: 0,
-        maximum: 100,
+        min: 0,
+        max: 100,
         step: 5,
         w: 24px,
         h: 100px,
@@ -2108,8 +2233,8 @@ export component Orrery() {{
         row(h: 500px, pad_top: 50px) {{
             slider &beam(
                 key: "beam",
-                minimum: 0,
-                maximum: {maximum},
+                min: 0,
+                max: {maximum},
                 default_value: 50.0,
                 step: 1,
                 w: 280px,

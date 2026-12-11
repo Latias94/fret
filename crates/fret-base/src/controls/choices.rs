@@ -15,7 +15,6 @@ use fret_core::{
 use fret_data::{
     DataStore, SandboxTags, UiValue,
     frame::SettlementOutcome,
-    patch::MountedBlueprint,
     schema::{PartId, PartPlacement, PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -704,13 +703,9 @@ impl Choices {
 
     pub(crate) fn sync_press_binding(
         &mut self,
-        mount: &MountedBlueprint,
-        store: &DataStore,
-        root: NodeId,
-        trigger: Option<NodeId>,
+        root_arg: Option<UiValue>,
+        trigger_arg: Option<UiValue>,
     ) {
-        let root_arg = mount.active_prop(store, root, "arg");
-        let trigger_arg = trigger.and_then(|node| mount.active_prop(store, node, "arg"));
         if self.press_binding.root_arg != root_arg || self.press_binding.trigger_arg != trigger_arg
         {
             self.press_binding.root_arg = root_arg;
@@ -959,11 +954,12 @@ impl Choices {
             };
             root.attr("data-duplicate-item-key", label);
         }
-        let standalone = self.kind == ControlKind::Button && control.part(TRIGGER).is_none();
-        if !standalone && self.kind != ControlKind::Button {
+        let trigger = control.part(TRIGGER);
+        let standalone = self.kind == ControlKind::Button && trigger.is_none();
+        if self.kind != ControlKind::Button && trigger != Some(control.root) {
             projector.project(tree, control.spec, control.root, None, root);
         }
-        if let Some(trigger) = control.part(TRIGGER).or(standalone.then_some(control.root)) {
+        if let Some(trigger) = trigger.or(standalone.then_some(control.root)) {
             activation(tree, trigger, FocusMode::All, self.activation_keys());
             if matches!(
                 self.kind,

@@ -209,11 +209,11 @@ fn cancel(seat: SeatId) -> InputEvent {
 }
 
 const RADIAL: &str = r#"@fret(1)
-template Main {
-    box { width: 480px; height: 320px
-        radial_menu { key: "wheel"; width: 200px; height: 160px
-            box @part(item) { key: "east"; item-key: "east"; width: 30px; height: 20px }
-            box @part(item) { key: "west"; item-key: "west"; width: 30px; height: 20px }
+export component Main() {
+    row(w: 480px, h: 320px) {
+        radial_menu(key: "wheel", w: 200px, h: 160px) {
+            row(key: "east", item_key: "east", w: 30px, h: 20px) as export part item
+            row(key: "west", item_key: "west", w: 30px, h: 20px) as export part item
         }
     }
 }
@@ -362,26 +362,26 @@ fn latest_submenu_dwell_replaces_the_pending_close_continuation() {
         r#"@fret(1)
 extern a_open: Bool
 action a_request(Bool)
-template Main {
-    box { width: 480px; height: 320px
+export component Main() {
+    row(w: 480px, h: 320px) {
         menu {
-            box @part(trigger) { key: "root-trigger"; width: 100px; height: 30px }
-            col @part(content) { key: "root-panel"; width: 120px; height: 120px
-                menu @part(entry) { key: "a"; open: a_open
+            row(key: "root-trigger", w: 100px, h: 30px) as export part trigger
+            col(key: "root-panel", w: 120px, h: 120px) as export part content {
+                menu(key: "a", open: a_open) as export part entry {
                     on open_change(open) => emit a_request(open)
-                    box @part(trigger) { key: "a-trigger"; width: 120px; height: 30px }
-                    box @part(content) { key: "a-panel"; width: 100px; height: 30px
-                        box @part(item) { key: "a-item"; width: 100px; height: 30px }
+                    row(key: "a-trigger", w: 120px, h: 30px) as export part trigger
+                    row(key: "a-panel", w: 100px, h: 30px) as export part content {
+                        row(key: "a-item", w: 100px, h: 30px) as export part item
                     }
                 }
-                menu @part(entry) {
-                    box @part(trigger) { key: "b-trigger"; width: 120px; height: 30px }
-                    box @part(content) { key: "b-panel"; width: 100px; height: 30px }
+                menu as export part entry {
+                    row(key: "b-trigger", w: 120px, h: 30px) as export part trigger
+                    row(key: "b-panel", w: 100px, h: 30px) as export part content
                 }
-                menu @part(entry) {
-                    box @part(trigger) { key: "c-trigger"; width: 120px; height: 30px }
-                    box @part(content) { key: "c-panel"; width: 100px; height: 30px
-                        box @part(item) { key: "c-item"; width: 100px; height: 30px }
+                menu as export part entry {
+                    row(key: "c-trigger", w: 120px, h: 30px) as export part trigger
+                    row(key: "c-panel", w: 100px, h: 30px) as export part content {
+                        row(key: "c-item", w: 100px, h: 30px) as export part item
                     }
                 }
             }
@@ -417,19 +417,21 @@ template Main {
 const MENU_BAR: &str = r#"@fret(1)
 extern b_open: Bool
 action b_request(Bool)
-template Main {
-    col { width: 480px; height: 320px
-        menu_bar { height: 32px
-            menu @part(entry) {
-                box @part(trigger) { key: "a-trigger"; width: 80px; height: 32px }
-                box @part(content) { key: "a-panel"; width: 160px; height: 60px
-                    box @part(item) { width: 100px; height: 30px }
+export component Main() {
+    col(w: 480px, h: 320px) {
+        menu_bar(h: 32px) {
+            row {
+                menu as export part entry {
+                    row(key: "a-trigger", w: 80px, h: 32px) as export part trigger
+                    row(key: "a-panel", w: 160px, h: 60px) as export part content {
+                        row(w: 100px, h: 30px) as export part item
+                    }
                 }
-            }
-            menu @part(entry) { key: "b"
-                box @part(trigger) { key: "b-trigger"; width: 80px; height: 32px }
-                box @part(content) { key: "b-panel"; width: 100px; height: 60px
-                    box @part(item) { key: "b-item"; width: 100px; height: 30px }
+                menu(key: "b") as export part entry {
+                    row(key: "b-trigger", w: 80px, h: 32px) as export part trigger
+                    row(key: "b-panel", w: 100px, h: 60px) as export part content {
+                        row(key: "b-item", w: 100px, h: 30px) as export part item
+                    }
                 }
             }
         }
@@ -440,8 +442,8 @@ template Main {
 #[test]
 fn menubar_hover_open_receipt_is_stale_after_pointer_leave() {
     let source = MENU_BAR.replace(
-        "key: \"b\"",
-        "key: \"b\"; open: b_open; on open_change(open) => emit b_request(open)",
+        "menu(key: \"b\") as export part entry {",
+        "menu(key: \"b\", open: b_open) as export part entry {\n                on open_change(open) => emit b_request(open)",
     );
     let mut ui = Scene::new(&source, &[("b_open", false.into())]);
     ui.activate("a-trigger");
@@ -497,17 +499,17 @@ fn settled_menubar_corridor_switches_using_the_original_hit_filter() {
 
 const CONTEXT: &str = r#"@fret(1)
 action chosen()
-template Main {
-    col { width: 480px; height: 320px
-        text &alpha_caption { key: "alpha-caption"; value: "Alpha" }
-        text &beta_caption { key: "beta-caption"; value: "Beta" }
+export component Main() {
+    col(w: 480px, h: 320px) {
+        text &alpha_caption("Alpha", key: "alpha-caption")
+        text &beta_caption("Beta", key: "beta-caption")
         context_menu {
-            box @part(trigger) { key: "target"; width: 180px; height: 32px }
-            col @part(content) { key: "panel"; width: 100px; height: 60px
-                menu_item @part(entry) { key: "alpha"; aria-label: "Alpha"; height: 30px
+            row(key: "target", w: 180px, h: 32px) as export part trigger
+            col(key: "panel", w: 100px, h: 60px) as export part content {
+                menu_item(key: "alpha", a11y_label: "Alpha", h: 30px) as export part entry {
                     on select => emit chosen()
                 }
-                menu_item @part(entry) { key: "beta"; aria-label: "Beta"; height: 30px }
+                menu_item(key: "beta", a11y_label: "Beta", h: 30px) as export part entry
             }
         }
     }
@@ -556,10 +558,10 @@ fn context_menu_reposition_starts_a_fresh_typeahead_session() {
 #[test]
 fn menu_typeahead_matches_labelled_by_caption_text() {
     let source = CONTEXT
-        .replace("aria-label: \"Alpha\"", "labelled-by: \"#alpha_caption\"")
+        .replace("a11y_label: \"Alpha\"", "labelled_by: &alpha_caption")
         .replace(
-            "aria-label: \"Beta\"",
-            "aria-label: \"Fallback\"; labelled-by: \"#beta_caption\"",
+            "a11y_label: \"Beta\"",
+            "a11y_label: \"Fallback\", labelled_by: &beta_caption",
         );
     let mut ui = Scene::new(&source, &[]);
     let point = ui.center("target");
@@ -574,12 +576,12 @@ fn menu_typeahead_matches_labelled_by_caption_text() {
 }
 
 const TOASTS: &str = r#"@fret(1)
-template Main {
-    col { width: 480px; height: 320px
-        toast_viewport { key: "deck"; width: 140px; visible-count: 1; swipe-motion: true
-            row @part(item) { key: "slot"; width: 140px; height: 40px
-                box { key: "body"; width: 100px; height: 40px }
-                box @part(toast-dismiss) { key: "close"; width: 40px; height: 40px }
+export component Main() {
+    col(w: 480px, h: 320px) {
+        toast_viewport(key: "deck", w: 140px, visible_count: 1, swipe_motion: true) {
+            row(key: "slot", w: 140px, h: 40px) as export part item {
+                row(key: "body", w: 100px, h: 40px)
+                row(key: "close", w: 40px, h: 40px) as export part toast_dismiss
             }
         }
     }
@@ -680,15 +682,15 @@ fn toast_capture_revocation_clears_swipe_projection_and_resumes_timer() {
 
 const CAROUSEL: &str = r#"@fret(1)
 extern page_number: Int
-action requested(Value?)
+action requested(Int)
 action cancelled()
-template Main {
-    col { width: 480px; height: 320px
-        carousel { key: "carousel"; width: 180px; wrap: true; autoplay: 100
-            box @part(slide) { key: "first"; width: 180px; height: 60px }
-            box @part(slide) { width: 180px; height: 60px }
-            box @part(slide) { width: 180px; height: 60px }
-            box @part(next) { key: "next"; width: 40px; height: 20px
+export component Main() {
+    col(w: 480px, h: 320px) {
+        carousel(key: "carousel", w: 180px, wrap: true, autoplay: 100) {
+            row(key: "first", w: 180px, h: 60px) as export part slide
+            row(w: 180px, h: 60px) as export part slide
+            row(w: 180px, h: 60px) as export part slide
+            row(key: "next", w: 40px, h: 20px) as export part next {
                 on cancel => emit cancelled()
             }
         }
@@ -751,8 +753,8 @@ fn carousel_cancel_from_another_seat_leaves_the_swipe_owned() {
 #[test]
 fn controlled_carousel_autoplay_gives_the_accepted_page_a_full_interval() {
     let source = CAROUSEL.replace(
-        "autoplay: 100",
-        "autoplay: 100; page: page_number; on change(value) => emit requested(value)",
+        "autoplay: 100) {",
+        "autoplay: 100, page: page_number) {\n            on change(value) => emit requested(value)",
     );
     let mut ui = Scene::new(&source, &[("page_number", 1_i64.into())]);
     ui.base.sample_timer_time(&ui.tree, 0);

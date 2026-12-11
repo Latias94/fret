@@ -19,7 +19,7 @@ use fret_data::{
 };
 use smallvec::SmallVec;
 
-use super::{BaseRuntime, RoutedInput, within};
+use super::{BaseRuntime, ControlMount, RoutedInput, within};
 use crate::{
     ControlId, ControlState, DraftPhase, EditKey, EditOrigin, EditProposal, ReadPort, RowKey,
     ValuePort,
@@ -243,6 +243,16 @@ impl BaseRuntime {
                 let control = &mut self.controls[owner.control];
                 let strip = control.part(STRIP).unwrap_or(control.root);
                 if let Behavior::Tabs(tabs) = &mut control.behavior {
+                    if let Some(header) = tabs
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.close == Some(target))
+                        .map(|tab| tab.header)
+                    {
+                        let _ = input
+                            .tree
+                            .navigate_focus_for_seat(input.surface, seat, header);
+                    }
                     tabs.lock_remaining_widths(input.tree, strip, target, pointer, point);
                     if tabs.close_widths.is_some() {
                         self.tab_close_width_locks
@@ -948,18 +958,18 @@ impl BaseRuntime {
         self.project(tree, id);
     }
 
-    pub(super) fn stage_tabs_candidate(
+    pub(super) fn stage_tabs_candidate<'candidate>(
         &self,
-        tree: &UiTree,
         store: &mut DataStore,
-        mount: &MountedBlueprint,
+        instance: fret_data::patch::InstanceId,
         candidate: &ControllerCandidate<'_>,
+        parts: impl Iterator<Item = ControllerCandidate<'candidate>>,
         edits: &mut ControllerProjections<'_>,
     ) {
         let previous = candidate.previous();
         if let Some(owner) = previous.and_then(|node| self.part_owner(node))
             && owner.part == PANEL
-            && self.control_owned_by(owner.control, mount.root_instance())
+            && self.control_owned_by(owner.control, instance)
             && matches!(&self.controls[owner.control].behavior, Behavior::Tabs(tabs)
                 if tabs.lifecycle == KeepLifecycle::Destroy)
         {
@@ -969,7 +979,7 @@ impl BaseRuntime {
             return;
         }
         let control = previous
-            .and_then(|node| self.mount_control(mount.root_instance(), node))
+            .and_then(|node| self.mount_control(instance, node))
             .and_then(|id| self.controls.get(id))
             .filter(|control| control.spec.kind == crate::ControlKind::Tabs);
         let tabs = control.and_then(|control| match &control.behavior {
@@ -985,7 +995,7 @@ impl BaseRuntime {
         }
         let mut panels = SmallVec::<[_; 4]>::new();
         let mut headers = SmallVec::<[(RowKey, bool); 4]>::new();
-        for part in candidate.owned_parts(tree, mount) {
+        for part in parts {
             if part.is_part(PANEL.0) {
                 panels.push(part);
             } else if destroy
@@ -1052,19 +1062,27 @@ impl BaseRuntime {
         }
     }
 
-    pub(super) fn sync_tabs_mount(&mut self, mount: &MountedBlueprint, store: &mut DataStore) {
+    pub(super) fn sync_tabs_mount(
+        &mut self,
+        mount: ControlMount<'_>,
+        store: &mut DataStore,
+        structure_published: bool,
+    ) {
         let mut pending = std::mem::take(&mut self.tabs_lifecycle);
         pending.retain(|&id| {
             let Some(control) = self.controls.get_mut(id) else {
                 return false;
             };
-            if !mount.is_live_node(control.root) {
+            if control.mount_instance != Some(mount.root_instance()) {
                 return true;
             }
             let root = control.root;
             let trigger = control.part(TRIGGER);
             if let Behavior::Choices(choices) = &mut control.behavior {
-                choices.sync_press_binding(mount, store, root, trigger);
+                choices.sync_press_binding(
+                    mount.active_prop(store, root, "arg"),
+                    trigger.and_then(|node| mount.active_prop(store, node, "arg")),
+                );
                 return false;
             }
             let Behavior::Tabs(tabs) = &control.behavior else {
@@ -1084,7 +1102,7 @@ impl BaseRuntime {
                 };
                 mount.set_subtree_bindings(store, panel.node, bindings);
             }
-            false
+            !structure_published && tabs.lifecycle == KeepLifecycle::Destroy
         });
         self.tabs_lifecycle = pending;
     }
@@ -1145,6 +1163,7 @@ impl BaseRuntime {
             return;
         }
         self.sync_range_layout(tree);
+        self.sync_toast_grid_layout(tree);
         self.sync_choice_credentials(tree);
         self.reconcile_number_step_holds(tree);
         self.sync_tree_view_focus(tree);

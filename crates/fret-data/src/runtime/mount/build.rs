@@ -299,10 +299,14 @@ impl MountedBundle {
         entry: u16,
         parameters: &[(&str, UiValue)],
         input_roles: &[(SmolStr, fret_core::SeatId)],
-        previous: Option<&MountedBundle>,
+        previous: Option<(&MountedBundle, Option<&super::reload::RetainedOutput<'_>>)>,
         #[cfg(feature = "source")] mut row_seed: Option<&mut super::row_pool::RowSeed<'_>>,
     ) -> Result<(), BundleError> {
-        let prior_state = previous.map(super::reload::PriorState::new);
+        let prior_state = previous.map(|(mount, retained_output)| {
+            let mut prior = super::reload::PriorState::new(mount);
+            prior.retained_output = retained_output;
+            prior
+        });
         if let Some(prior) = &prior_state {
             prior.seed_globals(self, store);
         }
@@ -324,7 +328,7 @@ impl MountedBundle {
             #[cfg(feature = "source")]
             seeded_entry: false,
         };
-        if !previous.is_some_and(|prior| {
+        if !previous.is_some_and(|(prior, _)| {
             Arc::ptr_eq(&prior.rom, &build.mount.rom)
                 && prior.entry.name == build.mount.entry.name
                 && prior.input_roles == input_roles
@@ -1566,6 +1570,8 @@ impl Build<'_> {
             transform: false,
             gradient: false,
             material: false,
+            text_reveal_mask: 0,
+            media_mask: 0,
             motion: None,
         });
         for part in parts {
@@ -1581,9 +1587,7 @@ impl Build<'_> {
                 self.tree,
                 parent,
                 &ports,
-                self.prior_state
-                    .as_ref()
-                    .map(super::reload::PriorState::mount),
+                self.prior_state.as_ref(),
                 &mut self.ports,
             )?;
         }
@@ -1595,20 +1599,22 @@ impl Build<'_> {
                 .handles
                 .insert(handle, node);
         }
-        Ok(body.map(|body| {
-            (
-                body,
-                Site {
-                    parent: Some(parent),
-                    parent_node: node,
-                    gates: site.gates.clone(),
-                    projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
-                    controller: None,
-                    root_directives: SmallVec::new(),
-                    ..site.clone()
-                },
-            )
-        }))
+        Ok(body
+            .filter(|_| !self.mount.dormant_children.contains(&identity))
+            .map(|body| {
+                (
+                    body,
+                    Site {
+                        parent: Some(parent),
+                        parent_node: node,
+                        gates: site.gates.clone(),
+                        projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
+                        controller: None,
+                        root_directives: SmallVec::new(),
+                        ..site.clone()
+                    },
+                )
+            }))
     }
 
     fn link_call_parts(
@@ -2685,7 +2691,8 @@ pub(super) fn site_identity(
         hash.update(handle.as_bytes());
     } else {
         hash.update(&[0]);
-        hash.update(&(record as u64).to_le_bytes());
+        // Property and part records can change without moving a lexical mount site.
+        hash.update(&site.site_ordinal.to_le_bytes());
     }
     let [a, b, c, d, e, f, g, h, ..] = hash.finalize();
     Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]))

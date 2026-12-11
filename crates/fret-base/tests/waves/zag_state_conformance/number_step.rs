@@ -15,23 +15,21 @@ extern locked: Bool
 extern replace_button: Bool
 extern remote_count: Number?
 state local_count: Number = 2.0
-template Main {
+export component Main() {
     col {
-        drag_number { key: "number"; min: 0; max: 5; step: 1
-            read-only: locked; disabled: blocked
-            @VALUE@
+        drag_number(key: "number", min: 0, max: 5, step: 1, read_only: locked, disabled: blocked, @VALUE@) {
             row {
-                button @part(decrease) { key: "decrease"; width: 30px; height: 30px }
-                text_input @part(input) { width: 130px; height: 30px }
+                button(key: "decrease", w: 30px, h: 30px) as export part decrease
+                text_input(w: 130px, h: 30px) as export part input
                 if (!replace_button) {
-                    button @part(increase) { key: "increase"; width: 30px; height: 30px }
+                    button(key: "increase", w: 30px, h: 30px) as export part increase
                 }
                 if (replace_button) {
-                    button @part(increase) { key: "replacement"; width: 30px; height: 30px }
+                    button(key: "replacement", w: 30px, h: 30px) as export part increase
                 }
             }
         }
-        button { key: "outside"; width: 100px; height: 30px }
+        button(key: "outside", w: 100px, h: 30px)
     }
 }
 "#;
@@ -43,6 +41,7 @@ fn number_scene(value: &str) -> Scene {
             ("blocked", false.into()),
             ("locked", false.into()),
             ("replace_button", false.into()),
+            ("remote_count", UiValue::Null),
         ],
     )
 }
@@ -125,7 +124,7 @@ export component Main() wraps headless::DragNumber {
 fn number_buttons_step_on_down_and_quick_release_adds_no_step() {
     for pointer in [PointerId::Mouse, PointerId::Touch(1)] {
         for (button, next) in [("increase", 3.0), ("decrease", 1.0)] {
-            let mut scene = number_scene("default-value: 2.0");
+            let mut scene = number_scene("default_value: 2.0");
             scene.sample_time(100);
             let point = scene.center(button);
             assert!(
@@ -157,7 +156,7 @@ fn held_number_buttons_repeat_until_either_boundary() {
         ("increase", "2.0", [3.0, 4.0, 5.0]),
         ("decrease", "3.0", [2.0, 1.0, 0.0]),
     ] {
-        let mut scene = number_scene(&format!("default-value: {start}"));
+        let mut scene = number_scene(&format!("default_value: {start}"));
         scene.sample_time(0);
         down(&mut scene, button);
         assert_eq!(value(&scene), expected[0]);
@@ -196,7 +195,7 @@ fn number_repeat_cancels_on_exit_cancel_and_availability_changes() {
         "replace_button",
         "blur",
     ] {
-        let mut scene = number_scene("default-value: 2.0");
+        let mut scene = number_scene("default_value: 2.0");
         scene.sample_time(0);
         down(&mut scene, "increase");
         scene.sample_time(30);
@@ -274,7 +273,7 @@ fn number_repeat_survives_local_path_settlement_and_clock_rebase() {
 #[test]
 fn mixed_number_press_submits_one_relative_step_and_host_receipts_leave_no_lease() {
     for (button, delta, accept) in [("increase", 1.0, false), ("decrease", -1.0, true)] {
-        let mut scene = number_scene("value <=> remote_count; allow-empty: true");
+        let mut scene = number_scene("value <=> remote_count, allow_empty: true");
         scene.sample_time(0);
         down(&mut scene, button);
         let edit = scene.state("number").edit_key().unwrap();

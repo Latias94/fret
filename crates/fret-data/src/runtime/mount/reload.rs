@@ -7,6 +7,7 @@ use std::{
 };
 
 use crate::patch::{AdmittedWindow, VirtualAdmission};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -17,17 +18,13 @@ use super::{
     rom, tree_error,
 };
 
-#[derive(Clone, Copy)]
-pub(super) struct Reconcile {
-    pub(super) replacement: bool,
-    pub(super) reset: bool,
-}
-
 struct ReloadPlan {
     // New-node ordinal to previous-node ordinal.
     previous: Vec<Option<usize>>,
     retiring_roots: Vec<NodeId>,
     retiring_scopes: BTreeSet<NodeId>,
+    closing_layers: SmallVec<[NodeId; 4]>,
+    exit_removals: Vec<NodeId>,
     closing: Vec<RowExit>,
     reopening: BTreeMap<usize, NodeId>,
     reopened_roots: BTreeSet<NodeId>,
@@ -35,6 +32,19 @@ struct ReloadPlan {
     replacement: bool,
     reset: bool,
     reset_sessions: BTreeSet<NodeId>,
+    rebind_parts: BTreeSet<NodeId>,
+}
+
+pub(crate) type RetainedOutput<'a> = dyn Fn(NodeId, &str) -> Option<UiValue> + 'a;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BundleReconcile<'a> {
+    pub(crate) replacement: bool,
+    pub(crate) reset: bool,
+    pub(crate) force: bool,
+    pub(crate) dormant_children: Option<&'a FxHashSet<u64>>,
+    pub(crate) retained_output: Option<&'a RetainedOutput<'a>>,
+    pub(crate) defer_admission: bool,
 }
 
 pub(crate) struct PreparedReload {
@@ -42,6 +52,8 @@ pub(crate) struct PreparedReload {
     staging: UiTree,
     plan: ReloadPlan,
     events: Option<super::events::PreparedEvents>,
+    #[cfg(feature = "source")]
+    anchors: std::sync::Mutex<BTreeMap<NodeId, Arc<std::sync::OnceLock<NodeId>>>>,
 }
 
 pub(crate) enum PreparedBundleUpdate {
@@ -69,6 +81,33 @@ pub(crate) struct PreparedVirtualUpdate {
 
 #[cfg(feature = "source")]
 impl PreparedReload {
+    pub(crate) fn next_dormancy(
+        &self,
+        decisions: rustc_hash::FxHashMap<u64, bool>,
+    ) -> Option<FxHashSet<u64>> {
+        let dormant = &self.candidate.dormant_children;
+        if decisions.is_empty() && dormant.is_empty() {
+            return None;
+        }
+        let next: FxHashSet<_> = decisions
+            .into_iter()
+            .filter_map(|(id, dormant)| dormant.then_some(id))
+            .collect();
+        (&next != dormant).then_some(next)
+    }
+
+    pub(crate) fn closing_layers(&self) -> &[NodeId] {
+        &self.plan.closing_layers
+    }
+
+    pub(crate) fn controller_view<'a>(&'a self, current: &'a MountedBundle) -> BundleCandidate<'a> {
+        BundleCandidate {
+            prepared: Some(self),
+            current,
+            tree: &self.staging,
+        }
+    }
+
     pub(super) fn candidate(&self) -> &MountedBundle {
         &self.candidate
     }
@@ -102,6 +141,91 @@ impl PreparedReload {
                         }))
             })
             .count()
+    }
+}
+
+#[cfg(feature = "source")]
+#[derive(Clone, Copy)]
+pub(crate) struct BundleCandidate<'a> {
+    prepared: Option<&'a PreparedReload>,
+    current: &'a MountedBundle,
+    tree: &'a UiTree,
+}
+
+#[cfg(feature = "source")]
+impl<'a> BundleCandidate<'a> {
+    pub(crate) fn retained(current: &'a MountedBundle, tree: &'a UiTree) -> Self {
+        Self {
+            prepared: None,
+            current,
+            tree,
+        }
+    }
+
+    pub(crate) fn is_rebuilt(self) -> bool {
+        self.prepared.is_some()
+    }
+
+    pub(crate) fn mount(self) -> &'a MountedBundle {
+        self.prepared
+            .map_or(self.current, |prepared| &prepared.candidate)
+    }
+
+    pub(crate) fn tree(self) -> &'a UiTree {
+        self.tree
+    }
+
+    pub(crate) fn previous(self, staged: NodeId) -> Option<NodeId> {
+        let Some(prepared) = self.prepared else {
+            return self.current.is_live_node(staged).then_some(staged);
+        };
+        let index = self.mount().node_index(staged)?;
+        prepared.plan.previous[index]
+            .map(|prior| self.current.nodes[prior].node)
+            .or_else(|| prepared.plan.reopening.get(&index).copied())
+    }
+
+    pub(crate) fn staged(self, previous: NodeId) -> Option<NodeId> {
+        let old = self.current.node_index(previous)?;
+        let Some(prepared) = self.prepared else {
+            return self.current.is_live_node(previous).then_some(previous);
+        };
+        prepared
+            .plan
+            .previous
+            .iter()
+            .position(|&prior| prior == Some(old))
+            .map(|index| self.mount().nodes[index].node)
+    }
+
+    pub(crate) fn identity(self, staged: NodeId) -> Option<u64> {
+        let mount = self.mount();
+        Some(mount.nodes[mount.node_index(staged)?].identity)
+    }
+
+    pub(crate) fn anchor(self, staged: NodeId) -> Arc<std::sync::OnceLock<NodeId>> {
+        let Some(prepared) = self.prepared else {
+            return Arc::new(std::sync::OnceLock::from(staged));
+        };
+        Arc::clone(
+            prepared
+                .anchors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(staged)
+                .or_default(),
+        )
+    }
+
+    pub(crate) fn property(self, store: &DataStore, staged: NodeId, name: &str) -> Option<UiValue> {
+        if self.prepared.is_some() {
+            self.mount()
+                .candidate_property(Some(self.current), store, staged, name)
+                .cloned()
+        } else {
+            self.current
+                .projected_property(self.tree, store, staged, name)
+        }
     }
 }
 
@@ -178,6 +302,21 @@ impl PreparedReload {
     }
 }
 
+#[cfg(feature = "source")]
+impl MountedBundle {
+    pub(crate) fn set_children_mounted(&mut self, node: NodeId, mounted: bool) -> bool {
+        let Some(index) = self.live_node_index(node) else {
+            return false;
+        };
+        let identity = self.nodes[index].identity;
+        if mounted {
+            self.dormant_children.remove(&identity)
+        } else {
+            self.dormant_children.insert(identity)
+        }
+    }
+}
+
 #[cfg(feature = "hot-reload")]
 impl MountedBundle {
     pub(crate) fn reload_evidence(
@@ -250,6 +389,43 @@ struct RecycledRow {
 pub(super) struct PriorState<'a> {
     mount: &'a MountedBundle,
     instances: BTreeMap<u64, Option<usize>>,
+    nodes: BTreeMap<u64, Option<usize>>,
+    pub(super) retained_output: Option<&'a RetainedOutput<'a>>,
+}
+
+pub(super) fn prior_diagnostic_path(
+    next: &MountedBundle,
+    old: &MountedBundle,
+    target: WriteTarget,
+) -> Option<crate::PathId> {
+    let previous = match target {
+        WriteTarget::Extern(path) => return Some(path),
+        WriteTarget::State {
+            instance: usize::MAX,
+            slot,
+        } => {
+            let owner = next.rom.globals.iter().copied().find(|&owner| {
+                next.rom
+                    .survivors
+                    .iter()
+                    .any(|(&(id, ..), &value)| id == owner && value == slot)
+            })?;
+            let slot = PriorState::new(old).global_slot(next, owner, slot)?;
+            WriteTarget::State {
+                instance: usize::MAX,
+                slot,
+            }
+        }
+        WriteTarget::State { instance, slot } => {
+            let (instance, slot) = PriorState::new(old).component_slot(next, instance, slot)?;
+            WriteTarget::State { instance, slot }
+        }
+        WriteTarget::Backing { instance, slot } => {
+            let (instance, slot) = PriorState::new(old).backing_slot(next, instance, slot)?;
+            WriteTarget::Backing { instance, slot }
+        }
+    };
+    old.diagnostic_target_path(previous)
 }
 
 impl<'a> PriorState<'a> {
@@ -257,6 +433,8 @@ impl<'a> PriorState<'a> {
         Self {
             mount,
             instances: unique_indices(mount.instances.iter().map(|instance| instance.identity)),
+            nodes: unique_indices(mount.nodes.iter().map(|node| node.identity)),
+            retained_output: None,
         }
     }
 
@@ -363,6 +541,13 @@ impl<'a> PriorState<'a> {
     pub(super) fn mount(&self) -> &MountedBundle {
         self.mount
     }
+
+    pub(super) fn node(&self, next: &super::Retained) -> Option<NodeId> {
+        let index = (*self.nodes.get(&next.identity)?)?;
+        let previous = &self.mount.nodes[index];
+        (previous.tag == next.tag && previous.secret == next.secret && previous.visible)
+            .then_some(previous.node)
+    }
 }
 
 impl MountedBundle {
@@ -397,9 +582,13 @@ impl MountedBundle {
             tree.flush_observer_invalidations();
             return result;
         }
-        if let Some(prepared) =
-            self.prepare_structure(tree, store, Some(&adapters), self.environment, false)?
-        {
+        if let Some(prepared) = self.prepare_structure(
+            tree,
+            store,
+            Some(&adapters),
+            self.environment,
+            BundleReconcile::default(),
+        )? {
             self.publish_reconciliation(*prepared, tree, store)?;
         }
         Ok(())
@@ -412,9 +601,10 @@ impl MountedBundle {
         store: &mut DataStore,
         adapters: Option<&VirtualAdapters>,
         environment: Option<crate::SurfaceEnvironment>,
-        reset: bool,
+        reconcile: BundleReconcile<'_>,
     ) -> Result<Option<PreparedBundleUpdate>, BundleError> {
-        if !reset
+        if !reconcile.reset
+            && !reconcile.force
             && let Some(adapters) = adapters
             && let Some((id, plan)) =
                 self.plan_virtual_update(tree, store, adapters, environment)?
@@ -427,7 +617,7 @@ impl MountedBundle {
                 },
             ))));
         }
-        self.prepare_structure(tree, store, adapters, environment, reset)
+        self.prepare_structure(tree, store, adapters, environment, reconcile)
             .map(|plan| plan.map(PreparedBundleUpdate::Structure))
     }
 
@@ -603,18 +793,14 @@ impl MountedBundle {
         let Some(identity) = virtual_row_identity(window.identity, adapter, generation, key) else {
             return Err(rom::INVALID.into());
         };
-        // A row with linked routes, component lifetimes or shared projection
-        // needs structural admission. Plain row subtrees can rebind their slots.
+        // Component lifetimes and shared projections require structural admission.
+        // A single-frame row can renew its local routes after retiring its occupant.
         let frame = row.frames.start;
         if row.frames.len() != 1
             || row.nodes.is_empty()
             || self.sandbox.is_some()
             || self.structural_virtual_rows.contains(&frame)
             || !self.mods.is_empty()
-            || self
-                .event_sites
-                .iter()
-                .any(|site| row.nodes.contains(&site.node))
             || self.port_schedule.has_native_outputs()
         {
             return Ok(None);
@@ -632,15 +818,17 @@ impl MountedBundle {
             let site = node.record as usize;
             if node.instance != frame
                 || node.host_container
-                || node.part_name.is_some()
-                || !node.parts.is_empty()
+                    && (node.host_slot.is_some()
+                        || !crate::schema::registered_tag(&self.tags, &node.tag)
+                            .is_some_and(crate::patch::TagSpec::is_part_boundary))
                 || !node.writebacks.is_empty()
                 || node.motion.is_some()
                 || node.portal_host
                 || node.theme_scope.is_some()
-                || node.defaults.editor.is_some()
                 || node.secret
-                || node.exiting
+                || tree.text_edit(node.node).is_some()
+                    && !matches!(tree.kind(node.node), Some(fret_core::NodeKind::Text(_)))
+                || tree.is_exiting_subtree(node.node)
                 || node.props.iter().any(|prop| prop.directive.is_some())
                 || tree.parent(node.node)
                     != Some(
@@ -716,7 +904,21 @@ impl MountedBundle {
                 }
             }
         }
-        if let Err(error) = self.flush_admitted(tree, store, None) {
+        let mut editors = Vec::new();
+        let projected = self.flush_admitted(tree, store, None).and_then(|()| {
+            let mut scratch = fret_core::runtime::FrameScratchBytes::default();
+            for &(index, _) in plan.recycled.iter().flat_map(|row| &row.nodes) {
+                let node = self.nodes[index].node;
+                if tree.text_edit(node).is_some() {
+                    editors.push((
+                        node,
+                        self.recycled_editor_text(index, tree, store, &mut scratch)?,
+                    ));
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = projected {
             for (frame, slot, value) in undo.into_iter().rev() {
                 self.instances[frame].parameters.insert(slot, value);
             }
@@ -733,10 +935,6 @@ impl MountedBundle {
         );
         for row in plan.recycled {
             self.instances[row.frame].identity = row.identity;
-            for (index, identity) in row.nodes {
-                self.nodes[index].identity = identity;
-                self.reset_sessions.insert(self.nodes[index].node);
-            }
             for index in row.roots {
                 let root = self.nodes[index].node;
                 tree.retire_occupant(root).ok_or(rom::INVALID)?;
@@ -746,6 +944,15 @@ impl MountedBundle {
                     metadata.key = crate::patch::VirtualItemKey::Row(row.key.clone());
                 }
             }
+            for (index, identity) in row.nodes {
+                self.nodes[index].identity = identity;
+                self.reset_sessions.insert(self.nodes[index].node);
+                self.renew_row_events(tree, store, &self.nodes[index]);
+            }
+        }
+        for (node, text) in editors {
+            tree.set_text_authoritative(node, text)
+                .map_err(tree_error)?;
         }
         for (window, update) in self
             .virtual_windows
@@ -777,16 +984,30 @@ impl MountedBundle {
         });
     }
 
+    pub(super) fn reap_exit_removals(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        self.exit_removals.retain(|&node| {
+            if tree.is_exiting_snapshot(node) {
+                true
+            } else {
+                retire_subtree(tree, store, node);
+                false
+            }
+        });
+    }
+
     pub(crate) fn prepare_structure(
         &self,
         tree: &mut UiTree,
         store: &mut DataStore,
         adapters: Option<&VirtualAdapters>,
         environment: Option<crate::SurfaceEnvironment>,
-        reset: bool,
+        reconcile: BundleReconcile<'_>,
     ) -> Result<Option<Box<PreparedReload>>, BundleError> {
         let adapters = adapters.unwrap_or(&self.virtual_adapters);
-        if !reset && self.structure_is_current(tree, store, adapters, environment) {
+        if !reconcile.reset
+            && !reconcile.force
+            && self.structure_is_current(tree, store, adapters, environment)
+        {
             return Ok(None);
         }
         let fields: Vec<_> = self
@@ -858,13 +1079,9 @@ impl MountedBundle {
         self.prepare_reconciliation(
             &self.bundle,
             &self.entry.name,
-            tree,
-            store,
+            (tree, store),
             options,
-            Reconcile {
-                replacement: false,
-                reset,
-            },
+            reconcile,
         )
         .map(Some)
     }
@@ -912,17 +1129,24 @@ impl MountedBundle {
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
     ) -> Result<(), BundleError> {
-        let prepared = self.prepare_replacement(bundle, entry, tree, store, options)?;
+        let prepared = self.prepare_replacement(
+            bundle,
+            entry,
+            tree,
+            store,
+            options,
+            BundleReconcile::default(),
+        )?;
         match prepared {
             PreparedBundleUpdate::Structure(prepared) => {
                 self.publish_reconciliation(*prepared, tree, store)
             }
             PreparedBundleUpdate::Presentation(prepared) => {
-                tree.defer_observer_invalidations(|tree| {
+                let result = tree.defer_observer_invalidations(|tree| {
                     self.publish_presentation_reload(prepared, tree, store)
                 });
                 tree.flush_observer_invalidations();
-                Ok(())
+                result
             }
             #[cfg(feature = "source")]
             PreparedBundleUpdate::Window(_) => Err(rom::INVALID.into()),
@@ -936,23 +1160,24 @@ impl MountedBundle {
         tree: &mut UiTree,
         store: &mut DataStore,
         options: BundleMountOptions<'_>,
+        reconcile: BundleReconcile<'_>,
     ) -> Result<PreparedBundleUpdate, BundleError> {
         self.check_owner(tree, store)?;
         bundle.check_app_header(options)?;
-        if let Some(prepared) =
-            self.prepare_presentation_reload(bundle, entry, tree, store, options)
+        if !reconcile.force
+            && let Some(prepared) =
+                self.prepare_presentation_reload(bundle, entry, tree, store, options)
         {
             return Ok(PreparedBundleUpdate::Presentation(prepared));
         }
         self.prepare_reconciliation(
             bundle,
             entry,
-            tree,
-            store,
+            (tree, store),
             options,
-            Reconcile {
+            BundleReconcile {
                 replacement: true,
-                reset: false,
+                ..reconcile
             },
         )
         .map(PreparedBundleUpdate::Structure)
@@ -962,57 +1187,80 @@ impl MountedBundle {
         &self,
         bundle: &FretBundle,
         entry: &str,
-        tree: &mut UiTree,
-        store: &mut DataStore,
+        (tree, store): (&mut UiTree, &mut DataStore),
         options: BundleMountOptions<'_>,
-        mode: Reconcile,
+        reconcile: BundleReconcile<'_>,
     ) -> Result<Box<PreparedReload>, BundleError> {
-        let Reconcile {
-            replacement: _,
-            reset,
-        } = mode;
         self.check_owner(tree, store)?;
         bundle.check_app_header(options)?;
         let checkpoint = store.action_interner().checkpoint();
         let prepared = self
-            .prepare_reload(bundle, entry, store, options, tree, reset)
-            .and_then(|(mut candidate, staging)| {
-                let plan = self.plan_reload(&candidate, &staging, tree, store, mode)?;
-                candidate.check_sandbox_scope(tree, self.root)?;
-                let events = candidate.prepare_events(tree, store)?;
-                candidate.sandbox_surface = self.sandbox_surface;
-                if candidate.sandbox.is_some() {
-                    let retained = if !plan.closing.is_empty() {
-                        self.sandbox_gpu_budget()
-                    } else if self.row_exits.iter().any(|exit| {
-                        !plan.reopened_roots.contains(&exit.root)
-                            && !plan.retiring_roots.contains(&exit.root)
-                            && exit.is_running(tree, store, (self.tree, self.root))
-                    }) || self.has_portal_exit(tree)
-                    {
-                        self.sandbox_retained_gpu
-                    } else {
-                        Default::default()
-                    };
-                    candidate.prepare_sandbox_gpu(
-                        Some(self),
-                        tree,
-                        store,
-                        self.sandbox_presentation_surface(tree),
-                        retained,
-                    )?;
-                }
-                Ok(Box::new(PreparedReload {
+            .prepare_reload(bundle, entry, store, options, tree, reconcile)
+            .and_then(|(candidate, staging)| {
+                let plan = self.plan_reload(&candidate, &staging, tree, store, reconcile)?;
+                let mut prepared = Box::new(PreparedReload {
                     candidate,
                     staging,
                     plan,
-                    events,
-                }))
+                    events: None,
+                    #[cfg(feature = "source")]
+                    anchors: Default::default(),
+                });
+                if !reconcile.defer_admission {
+                    self.admit_reconciliation(tree, store, &mut prepared)?;
+                }
+                Ok(prepared)
             });
         if prepared.is_err() {
             store.action_interner_mut().rollback(checkpoint);
         }
         prepared
+    }
+
+    pub(crate) fn admit_reconciliation(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        prepared: &mut PreparedReload,
+    ) -> Result<(), BundleError> {
+        let PreparedReload {
+            candidate,
+            plan,
+            events,
+            ..
+        } = prepared;
+        candidate.check_sandbox_expansion()?;
+        candidate.sandbox_gpu = candidate.preflight_sandbox_gpu()?;
+        candidate.check_sandbox_scope(tree, self.root)?;
+        *events = candidate.prepare_events(tree, store)?;
+        candidate.sandbox_surface = self.sandbox_surface;
+        if candidate.sandbox.is_some() {
+            let retained = if !plan.closing.is_empty()
+                || !plan.closing_layers.is_empty()
+                || !plan.exit_removals.is_empty()
+            {
+                self.sandbox_gpu_budget()
+            } else if self.row_exits.iter().any(|exit| {
+                !plan.reopened_roots.contains(&exit.root)
+                    && !plan.retiring_roots.contains(&exit.root)
+                    && exit.is_running(tree, store, (self.tree, self.root))
+            }) || self.has_portal_exit(tree)
+                || !self.exit_removals.is_empty()
+                || !self.frozen_bindings.is_empty()
+            {
+                self.sandbox_retained_gpu
+            } else {
+                Default::default()
+            };
+            candidate.prepare_sandbox_gpu(
+                Some(self),
+                tree,
+                store,
+                self.sandbox_presentation_surface(tree),
+                retained,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn publish_reconciliation(
@@ -1031,13 +1279,13 @@ impl MountedBundle {
         store: &mut DataStore,
         mut options: BundleMountOptions<'_>,
         tree: &UiTree,
-        reset: bool,
+        reconcile: BundleReconcile<'_>,
     ) -> Result<(Self, UiTree), BundleError> {
         options.parent = None;
         let mut staging = UiTree::new();
         staging.set_root_language(tree.root_direction(), tree.root_locale().map(SmolStr::new));
         let mut candidate =
-            bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reset)))?;
+            bundle.mount_candidate(entry, &mut staging, store, options, Some((self, reconcile)))?;
         for (&seat, &generation) in &self.seat_generations {
             if let Some(next) = candidate.seat_generations.get_mut(&seat) {
                 *next = generation;
@@ -1073,10 +1321,12 @@ impl MountedBundle {
         staging: &UiTree,
         tree: &mut UiTree,
         store: &DataStore,
-        mode: Reconcile,
+        BundleReconcile {
+            replacement, reset, ..
+        }: BundleReconcile<'_>,
     ) -> Result<ReloadPlan, BundleError> {
-        let Reconcile { replacement, reset } = mode;
         let mut reset_sessions = BTreeSet::new();
+        let mut rebind_parts = BTreeSet::new();
         let old_indices = unique_indices(self.nodes.iter().map(|node| node.identity));
         let new_indices = unique_indices(candidate.nodes.iter().map(|node| node.identity));
         let same_schemas = theme_schemas(self) == theme_schemas(candidate);
@@ -1116,9 +1366,7 @@ impl MountedBundle {
                 .filter(|_| new_indices.get(&node.identity).is_some_and(Option::is_some))
                 .filter(|&index| {
                     let old = &self.nodes[index];
-                    (!tree.is_exiting_snapshot(old.node)
-                        || self.holds_choreography_exit(store, old.node))
-                        && old.tag == node.tag
+                    old.tag == node.tag
                         && old.secret == node.secret
                         && (tree.key(old.node).is_none() || staging.key(node.node).is_some())
                         && tree.kind(old.node).is_some_and(|live| {
@@ -1142,6 +1390,14 @@ impl MountedBundle {
                 reopening.remove(&next);
                 let old = &self.nodes[index];
                 retained.insert(old.node);
+                if node.part_name.is_some()
+                    && self.part_owner_index(old.parent).map(Some)
+                        != candidate
+                            .part_owner_index(node.parent)
+                            .map(|owner| previous[owner])
+                {
+                    rebind_parts.insert(old.node);
+                }
                 if let Some(edit) = tree.text_edit(old.node)
                     && (!self.same_writebacks(candidate, old, node)
                         || edit.config()
@@ -1161,8 +1417,43 @@ impl MountedBundle {
             previous.push(prior);
         }
 
+        let mut closing_layers = SmallVec::new();
+        for layer in tree.layers().paint_order() {
+            let root = layer.root;
+            if tree.layer_open_generation(root).is_none() || !tree.can_retain_exit(root) {
+                continue;
+            }
+            let Some(owner) = self
+                .node_index(root)
+                .and_then(|index| self.layer_part_owner(index))
+            else {
+                continue;
+            };
+            let Some(property) = self.presence_property(owner) else {
+                continue;
+            };
+            let old = self.nodes[owner].node;
+            if self
+                .active_property(store, old, property)
+                .and_then(UiValue::as_bool)
+                != Some(true)
+            {
+                continue;
+            }
+            if let Some(index) = previous.iter().position(|&prior| prior == Some(owner))
+                && candidate.presence_property(index) == Some(property)
+                && candidate
+                    .candidate_property(Some(self), store, candidate.nodes[index].node, property)
+                    .and_then(UiValue::as_bool)
+                    == Some(false)
+            {
+                closing_layers.push(root);
+            }
+        }
+
         let mut retiring = BTreeSet::new();
         let mut retiring_roots = Vec::new();
+        let mut exit_removals = Vec::new();
         let mut pending = Vec::new();
         let mut closing = Vec::new();
         let mut frozen = BTreeSet::new();
@@ -1180,6 +1471,26 @@ impl MountedBundle {
                 || frozen.contains(&id)
                 || tree.kind(id).is_none()
             {
+                continue;
+            }
+            // An admitted candidate can remove children while their retained parent
+            // is still painting an exit snapshot. Retire the authored routes now and
+            // leave the physical children until the snapshot settles or reverses.
+            if std::iter::successors(tree.parent(id), |&node| tree.parent(node)).any(|node| {
+                retained.contains(&node)
+                    && (closing_layers.contains(&node)
+                        || tree.is_exiting_snapshot(node)
+                            && tree
+                                .pseudo_state(node)
+                                .contains(fret_core::PseudoState::EXITING))
+            }) {
+                exit_removals.push(id);
+                pending.push(id);
+                while let Some(node) = pending.pop() {
+                    if !retained.contains(&node) && frozen.insert(node) {
+                        pending.extend_from_slice(tree.children(node));
+                    }
+                }
                 continue;
             }
             if !replacement
@@ -1245,6 +1556,8 @@ impl MountedBundle {
             previous,
             retiring_roots,
             retiring_scopes,
+            closing_layers,
+            exit_removals,
             closing,
             reopening,
             reopened_roots,
@@ -1252,6 +1565,7 @@ impl MountedBundle {
             replacement,
             reset,
             reset_sessions,
+            rebind_parts,
         })
     }
 
@@ -1262,6 +1576,8 @@ impl MountedBundle {
             staging,
             plan,
             events,
+            #[cfg(feature = "source")]
+            anchors,
         }: PreparedReload,
         tree: &mut UiTree,
         store: &mut DataStore,
@@ -1269,6 +1585,10 @@ impl MountedBundle {
         let mut ids = BTreeMap::new();
         candidate.root = self.root;
         candidate.tree = self.tree;
+        #[cfg(feature = "source")]
+        {
+            candidate.binding_mount = self.binding_mount;
+        }
         candidate.lifetime = self.lifetime.clone();
         candidate.install_sandbox_scope(tree)?;
         let schema_mask = theme_schemas(&candidate);
@@ -1276,6 +1596,7 @@ impl MountedBundle {
         self.clear_query_scopes(tree)?;
         // Staging registrations belong to the staging tree, even when its IDs match live IDs.
         candidate.queries = Default::default();
+        candidate.closing_layers = plan.closing_layers;
         let reset_sessions = plan.reset_sessions;
         if plan.reset {
             for node in &self.nodes {
@@ -1340,7 +1661,8 @@ impl MountedBundle {
                 {
                     candidate.focus_observations.insert(node.node, observation);
                 }
-                if old.part_name != node.part_name
+                if plan.rebind_parts.contains(&node.node)
+                    || old.part_name != node.part_name
                     || old.self_part != node.self_part
                     || old.parts != node.parts
                 {
@@ -1385,6 +1707,15 @@ impl MountedBundle {
             }
             ids.insert(staged_node, node.node);
         }
+        #[cfg(feature = "source")]
+        for (staged, anchor) in anchors
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            if let Some(&node) = ids.get(&staged) {
+                let _ = anchor.set(node);
+            }
+        }
 
         let mut order: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
         for index in 0..candidate.nodes.len() {
@@ -1402,6 +1733,8 @@ impl MountedBundle {
         for old in plan.retiring_roots {
             retire_subtree(tree, store, old);
         }
+        candidate.exit_removals = std::mem::take(&mut self.exit_removals);
+        candidate.exit_removals.extend(plan.exit_removals);
         let mut reopened_motion = BTreeMap::new();
         for mut exit in std::mem::take(&mut self.row_exits) {
             if plan.reopened_roots.contains(&exit.root) {
@@ -1480,6 +1813,8 @@ impl MountedBundle {
                 old.as_ref().is_some_and(|old| old.visible) || plan.reopening.contains_key(&index);
             node.transform = old.as_ref().is_some_and(|old| old.transform);
             node.gradient = old.as_ref().is_some_and(|old| old.gradient);
+            node.text_reveal_mask = old.as_ref().map_or(0, |old| old.text_reveal_mask);
+            node.media_mask = old.as_ref().map_or(0, |old| old.media_mask);
             // Reopening reuses the snapshot's kind, even when the staged
             // material no longer resolves. Clear that projection during publish.
             node.material = matches!(node.defaults.kind, super::NodeKind::Box)
@@ -1503,11 +1838,18 @@ impl MountedBundle {
             }
         });
         candidate.properties = std::mem::take(&mut self.properties);
+        candidate.property_scratch = std::mem::take(&mut self.property_scratch);
+        candidate.frozen_bindings = std::mem::take(&mut self.frozen_bindings);
+        candidate.frozen_bindings.retain(|id| managed.contains(id));
         candidate.computed_styles.clear();
         candidate.control_properties = std::mem::take(&mut self.control_properties);
         candidate.control_properties.retain(|id, properties| {
-            for property in properties {
-                property.active = false;
+            if !tree.is_exiting_snapshot(*id)
+                && !crate::store::in_closing_layer(tree, *id, &candidate.closing_layers)
+            {
+                for property in properties {
+                    property.active = false;
+                }
             }
             managed.contains(id)
         });
@@ -1566,7 +1908,7 @@ impl MountedBundle {
         }
         self.publish_nodes(tree, store)?;
         self.install_shortcuts(tree, store)?;
-        self.install_layout_scopes(tree, store)?;
+        self.install_layout_scopes(tree, store, Some(&previous))?;
         self.activate_events(tree, store, events, Some(&previous), plan.reset);
         previous.retire_events(store);
         self.bind_structure_reads(store);
@@ -1592,6 +1934,13 @@ impl MountedBundle {
         self.observe_focus_requests(tree, store);
         self.publish_motion_faults(store);
         Ok(())
+    }
+
+    pub(super) fn part_owner_index(&self, parent: Option<usize>) -> Option<usize> {
+        std::iter::successors(parent, |&index| self.nodes[index].parent).find(|&index| {
+            crate::schema::registered_tag(&self.tags, &self.nodes[index].tag)
+                .is_some_and(crate::patch::TagSpec::is_part_boundary)
+        })
     }
 
     pub(crate) fn retire_positional_drags(&self, tree: &mut UiTree) {

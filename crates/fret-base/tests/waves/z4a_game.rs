@@ -14,18 +14,18 @@ const PLAYER: SeatId = SeatId(2);
 const FIRST_MOUSE: InputDeviceId = InputDeviceId(41);
 const SECOND_MOUSE: InputDeviceId = InputDeviceId(42);
 const INVENTORY: &str = r#"@fret(1)
-action picked(RowKey)
-action moved(Object)
-action cancelled(RowKey)
-template Main {
-    slot_transfer {
-        key: "inventory"
+struct Transfer { from: String; to: String }
+action picked(String)
+action moved(Transfer)
+action cancelled(String)
+export component Main() {
+    slot_transfer(key: "inventory") {
         on pickup(key) => emit picked(key)
-        on transfer(payload) => emit moved(payload)
+        on transfer(from: source, to: destination) => emit moved({ from: source, to: destination })
         on cancel(key) => emit cancelled(key)
         row {
-            box @part(slot) { key: "source"; item-key: "sword"; width: 80px; height: 32px }
-            box @part(slot) { key: "destination"; item-key: "shield"; width: 80px; height: 32px }
+            row(key: "source", item_key: "sword", w: 80px, h: 32px) as export part slot
+            row(key: "destination", item_key: "shield", w: 80px, h: 32px) as export part slot
         }
     }
 }
@@ -33,31 +33,27 @@ template Main {
 const BINDING: &str = r#"@fret(1)
 extern binding: String
 action cancelled()
-template Main {
+export component Main() {
     col {
-        input_capture {
-            key: "capture"
-            value <=> binding
+        input_capture(key: "capture", value <=> binding) {
             on cancel => emit cancelled()
-            button @part(trigger) { key: "trigger"; width: 100px; height: 32px }
+            button(key: "trigger", w: 100px, h: 32px) as export part trigger
         }
-        button { key: "other"; width: 100px; height: 32px }
+        button(key: "other", w: 100px, h: 32px)
     }
 }
 "#;
 const WHEEL: &str = r#"@fret(1)
 action chose(String)
-template Main {
-    radial_menu {
-        key: "wheel"
-        width: 200px
-        height: 200px
-        value: ""
+export component Main() {
+    radial_menu(key: "wheel", w: 200px, h: 200px, value: "") {
         on change(value) => {
-            if (value != null) { emit chose(value ?? "") }
+            if (value != null) {
+                emit chose(value ?? "")
+            }
         }
-        box @part(item) { key: "east"; item-key: "east"; width: 30px; height: 30px }
-        box @part(item) { key: "west"; item-key: "west"; width: 30px; height: 30px }
+        row(key: "east", item_key: "east", w: 30px, h: 30px) as export part item
+        row(key: "west", item_key: "west", w: 30px, h: 30px) as export part item
     }
 }
 "#;

@@ -77,6 +77,11 @@ impl BundleChanges {
 }
 
 impl Subscription {
+    #[cfg(feature = "source")]
+    pub(crate) fn reads(&self, path: PathId) -> bool {
+        self.paths.binary_search(&path).is_ok()
+    }
+
     pub(crate) fn inherit_pending(&self, previous: &Self) {
         let mut pending = lock(&self.inbox);
         for &index in &lock(&previous.inbox).queue {

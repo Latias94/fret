@@ -115,7 +115,7 @@ impl BaseRuntime {
             let skin = view.skin_override.clone().or_else(|| {
                 TreeViewSkin::from_properties(
                     candidate.program(),
-                    |name| candidate.property(store, control.root, name),
+                    |name| candidate.property(tree, store, control.root, name),
                     |name| candidate.resolve_entry_template(control.root, name),
                 )
             });
@@ -127,7 +127,7 @@ impl BaseRuntime {
                 && rows.pool.has_theme_overrides(store, &themes);
             let row_height = row_height(
                 candidate
-                    .property(store, control.root, "row-height")
+                    .property(tree, store, control.root, "row-height")
                     .as_ref(),
             );
             if same_source
@@ -245,7 +245,7 @@ impl BaseRuntime {
                         |name| node.resolve_entry_template(name),
                     );
                     let Some(skin) = skin else {
-                        if !candidate.reloading() || node.read_binding("row-template").is_some() {
+                        if !candidate.reloading() || node.property_is_bound("row-template") {
                             continue;
                         }
                         return Err(BlueprintError::new(
@@ -304,17 +304,12 @@ impl BaseRuntime {
                         .unwrap_or_else(|| f64::from(tree.scroll_offset(viewport)[1]));
                     let measured = tree
                         .style(viewport)
-                        .filter(|style| style.height == height)
+                        .filter(|style| style.h == height)
                         .and_then(|_| tree.scroll_viewport_rect(viewport))
                         .map(|rect| rect.height);
                     (offset, measured)
                 });
-                let extent = measured
-                    .filter(|&height| height > 0.0)
-                    .unwrap_or(match height {
-                        Length::Px(height) if height > 0.0 => height,
-                        _ => row_height,
-                    });
+                let extent = RowHost::extent(measured, height, row_height);
                 let plan = match plan_tree_window(&axis, offset, f64::from(extent), &skin, &[]) {
                     Ok(plan) => plan,
                     Err(VirtualRowPoolError::Capacity(_)) if !candidate.reloading() => {
@@ -350,8 +345,8 @@ impl BaseRuntime {
             if seeds.is_empty() {
                 seeds.push((
                     None,
-                    [RowKey::default().to_value(), UiValue::from("")],
-                    None,
+                    [UiValue::U64(0), UiValue::from("")],
+                    Some(UiValue::from("")),
                 ));
             }
             if let Some(rows) = old_rows {
@@ -424,10 +419,8 @@ impl BaseRuntime {
                 indices,
             }) = window
             else {
-                if let Some((_, id, host)) = attached
-                    && let Some(view) = self.tree_view(id)
-                {
-                    let pending = PendingSkin::new(tree, store, mount, host, skin, view)
+                if let Some((_, id, host)) = attached {
+                    let pending = PendingSkin::new(tree, store, mount, host, skin)
                         .ok()
                         .map(Box::new);
                     self.tree_view_mut(id)
@@ -455,11 +448,13 @@ impl BaseRuntime {
             tree.node_mut(rows.canvas)
                 .and_then(|mut canvas| {
                     canvas.edit_style(|style| {
-                        style.height = Length::Px(axis.total_size() as f32);
+                        style.h = Some(fret_core::layout::AxisSizing::Fixed(Length::Px(
+                            axis.total_size() as f32,
+                        )));
                     })
                 })
                 .expect("admitted tree canvas");
-            rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+            rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
                 .expect("admitted tree row parts");
             rows.install_owners(tree, &view.model, &mut self.owners, root, id);
             view.rows = Some(rows);
@@ -505,7 +500,8 @@ impl BaseRuntime {
                             {
                                 let _ = Rows::position_row(
                                     tree,
-                                    row.root(),
+                                    store,
+                                    row,
                                     parts,
                                     axis,
                                     visible.index,
@@ -524,7 +520,7 @@ impl BaseRuntime {
                     let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
                     rows.pool.publish_window(tree, store, *prepared);
                     rows.string_row_key = string_row_key;
-                    rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+                    rows.bind_window(tree, store, &view.model, &axis, view.indentation, indices)
                         .expect("admitted tree row window");
                     for node in previous
                         .into_iter()
@@ -555,7 +551,8 @@ impl BaseRuntime {
             .skin_override
             .clone()
             .or_else(|| TreeViewSkin::authored(mount, store, control.root));
-        let (Some(skin), Ok(host)) = (skin, self.tree_view_host(tree, mount, id)) else {
+        let host = self.tree_view_host(tree, mount, id);
+        let (Some(skin), Ok(host)) = (skin, host) else {
             self.retire_tree_view(tree, store, id);
             return;
         };
@@ -569,8 +566,18 @@ impl BaseRuntime {
             if view.rows.as_ref().is_some_and(|rows| !live_host(rows)) {
                 self.retire_tree_view(tree, store, id);
             }
-            if current_skin && let Some(view) = self.tree_view_mut(id) {
-                view.pending_skin = None;
+            if let Some(view) = self.tree_view_mut(id) {
+                if current_skin {
+                    view.pending_skin = None;
+                } else if view
+                    .pending_skin
+                    .as_ref()
+                    .is_none_or(|pending| pending.host != host || !pending.skin.matches(&skin))
+                {
+                    view.pending_skin = PendingSkin::new(tree, store, mount, host, skin)
+                        .ok()
+                        .map(Box::new);
+                }
             }
             return;
         }

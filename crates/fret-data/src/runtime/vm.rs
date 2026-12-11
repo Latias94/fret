@@ -210,7 +210,7 @@ impl<'a> EvalView<'_, 'a> {
 }
 
 /// Owns the register storage for unit tests that inspect results directly.
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 pub(super) struct Evaluation<'a> {
     scope: Scope<'a>,
     slots: [ValSlot<'a>; MAX_DAG_LEN],
@@ -218,7 +218,7 @@ pub(super) struct Evaluation<'a> {
     root: ValSlot<'a>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 impl<'a> Evaluation<'a> {
     pub(super) fn value(&self) -> ValueRef<'_> {
         ValueRef::new(self.read(), self.root)
@@ -233,7 +233,7 @@ impl<'a> Evaluation<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 impl core::fmt::Debug for Evaluation<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Evaluation")
@@ -363,7 +363,7 @@ struct Branch {
     live: Live,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 pub(super) fn evaluate<'a>(
     bundle: &'a FretBundle,
     dag_id: u32,

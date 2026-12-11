@@ -16,6 +16,7 @@ use fret_loader::{
     TY_NUMBER_ID, TY_U64_ID, resolve_choreography,
 };
 use slotmap::Key;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
@@ -424,11 +425,13 @@ impl MountedBundle {
         if self.choreography.is_empty() && !store.bundle_choreography.0.contains_key(&key) {
             return Ok(());
         }
-        let mut playback = store.bundle_choreography.0.remove(&key).unwrap_or_default();
+        let mut playback = std::mem::take(store.bundle_choreography.0.entry(key).or_default());
         playback.lifetime = Arc::downgrade(&self.lifetime);
         let result = playback.update(self, tree, store, previous);
-        if !playback.players.is_empty() {
-            store.bundle_choreography.0.insert(key, playback);
+        if playback.players.is_empty() {
+            store.bundle_choreography.0.remove(&key);
+        } else if let Some(slot) = store.bundle_choreography.0.get_mut(&key) {
+            *slot = playback;
         }
         result
     }
@@ -486,13 +489,16 @@ impl Playback {
         if let Some(occupant) = tree.occupant_id(mount.root) {
             self.nodes.insert(generation(mount.root), occupant);
         }
-        let mut targets = BTreeSet::new();
+        let mut targets = SmallVec::<[Generation; 8]>::new();
         for declaration in &mount.choreography {
             for &index in declaration.targets.values() {
                 let id = mount.nodes[index].node;
                 if let Some(occupant) = tree.occupant_id(id) {
-                    self.nodes.insert(generation(id), occupant);
-                    targets.insert(generation(id));
+                    let target = generation(id);
+                    self.nodes.insert(target, occupant);
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
                 }
             }
         }
@@ -548,19 +554,25 @@ impl Playback {
             ) else {
                 continue;
             };
-            let observed = UiValue::from(ordinal.to_string());
+            let observed = ordinal_value(ordinal);
+            if !self.players.contains_key(&declaration.site) {
+                self.players.insert(
+                    declaration.site.clone(),
+                    Player {
+                        program: declaration.program.clone(),
+                        expression: declaration.expression,
+                        runtime: Runtime::default(),
+                    },
+                );
+            }
             let player = self
                 .players
-                .entry(declaration.site.clone())
-                .or_insert_with(|| Player {
-                    program: declaration.program.clone(),
-                    expression: declaration.expression,
-                    runtime: Runtime::default(),
-                });
+                .get_mut(&declaration.site)
+                .expect("inserted choreography player");
             let mut candidates = Targets {
                 tree,
                 nodes: &self.nodes,
-                sites: BTreeMap::new(),
+                sites: SmallVec::new(),
             };
             if let Some((previous, false)) = previous
                 && let Some(prior) = previous
@@ -573,9 +585,7 @@ impl Playback {
                     if !declaration.targets.contains_key(name)
                         && candidates.tree.kind(node.node).is_some()
                     {
-                        candidates
-                            .sites
-                            .insert(name, (node.node, false, node.visible));
+                        candidates.insert(name, (node.node, false, node.visible));
                     }
                 }
             }
@@ -597,9 +607,7 @@ impl Playback {
                             )
                         },
                     );
-                candidates
-                    .sites
-                    .insert(name.as_str(), (id, visible, retained.visible));
+                candidates.insert(name.as_str(), (id, visible, retained.visible));
             }
             let next = player
                 .runtime
@@ -646,6 +654,7 @@ impl Playback {
                     }
                 }
             }
+            drop(candidates);
             let mut output = Output {
                 tree,
                 actions: store.action_interner(),
@@ -675,15 +684,43 @@ impl Playback {
     }
 }
 
+fn ordinal_value(mut ordinal: u64) -> UiValue {
+    let mut bytes = [0u8; 20];
+    let mut start = bytes.len();
+    loop {
+        start -= 1;
+        bytes[start] = b'0' + (ordinal % 10) as u8;
+        ordinal /= 10;
+        if ordinal == 0 {
+            break;
+        }
+    }
+    let text = std::str::from_utf8(&bytes[start..]).expect("ascii digits");
+    UiValue::from(text)
+}
+
+type TargetSite<'a> = (&'a str, (NodeId, bool, bool));
+
 struct Targets<'a> {
     tree: &'a mut UiTree,
     nodes: &'a BTreeMap<Generation, OccupantId>,
-    sites: BTreeMap<&'a str, (NodeId, bool, bool)>,
+    sites: SmallVec<[TargetSite<'a>; 8]>,
+}
+
+impl<'a> Targets<'a> {
+    fn insert(&mut self, name: &'a str, state: (NodeId, bool, bool)) {
+        if let Some((_, existing)) = self.sites.iter_mut().find(|(site, _)| *site == name) {
+            *existing = state;
+        } else {
+            self.sites.push((name, state));
+        }
+    }
 }
 
 impl Candidate for Targets<'_> {
     fn generation(&mut self, site: &str, phase: Phase) -> Option<Generation> {
-        let &(node, visible, was_visible) = self.sites.get(site)?;
+        let (_, (node, visible, was_visible)) =
+            *self.sites.iter().find(|(name, _)| *name == site)?;
         match phase {
             Phase::Enter if visible => Some(generation(node)),
             Phase::Exit if !visible && was_visible && self.tree.bounds(node).is_some() => {

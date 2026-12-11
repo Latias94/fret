@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fret_core::{
-    UiTree,
+    NodeId, UiTree,
     behaviors::{FocusScope, NavNeighbors, NavTarget},
 };
 use fret_loader::{OP_LOAD_TOKEN, blake3_64};
@@ -18,6 +18,67 @@ use crate::{
 pub(super) type Dependencies = BTreeMap<usize, SmallVec<[usize; 2]>>;
 
 impl MountedBundle {
+    #[cfg(feature = "source")]
+    pub(crate) fn collect_closing_layers(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        closing: &mut SmallVec<[NodeId; 4]>,
+    ) {
+        for layer in tree.layers().paint_order() {
+            let root = layer.root;
+            if tree.layer_open_generation(root).is_none() || !tree.can_retain_exit(root) {
+                continue;
+            }
+            let Some(owner) = self
+                .node_index(root)
+                .and_then(|index| self.layer_part_owner(index))
+            else {
+                continue;
+            };
+            let Some(property) = self.presence_property(owner) else {
+                continue;
+            };
+            let node = self.nodes[owner].node;
+            if self.active_property(store, node, property) == Some(&crate::UiValue::Bool(true))
+                && self.projected_property(tree, store, node, property)
+                    == Some(crate::UiValue::Bool(false))
+            {
+                closing.push(root);
+            }
+        }
+    }
+
+    pub(super) fn presence_property(&self, index: usize) -> Option<&'static str> {
+        crate::schema::registered_tag(&self.tags, &self.nodes[index].tag)?.presence_property()
+    }
+
+    pub(super) fn layer_part_owner(&self, index: usize) -> Option<usize> {
+        let node = &self.nodes[index];
+        let part = node.part_name.as_deref()?;
+        let owner = self.part_owner_index(node.parent)?;
+        let spec = crate::schema::registered_tag(&self.tags, &self.nodes[owner].tag)?;
+        spec.parts()
+            .iter()
+            .any(|entry| entry.name == part)
+            .then_some(owner)
+    }
+
+    pub(super) fn freeze_closing_layers(&mut self, tree: &UiTree, owner: usize) {
+        let closing: SmallVec<[_; 4]> = tree
+            .layers()
+            .paint_order()
+            .filter_map(|layer| {
+                let index = self.node_index(layer.root)?;
+                (self.layer_part_owner(index) == Some(owner)
+                    && tree.layer_open_generation(layer.root).is_some()
+                    && tree.can_retain_exit(layer.root))
+                .then_some(layer.root)
+            })
+            .collect();
+        self.closing_layers.extend(closing);
+    }
+
     pub(super) fn observe_focus_requests(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         for &index in &self.focus_sites {
             let index = index as usize;
@@ -63,10 +124,11 @@ impl MountedBundle {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
+        previous: Option<&Self>,
     ) -> Result<(), BundleError> {
         self.install_focus_scopes(tree, store);
         self.install_decorators(tree, store)?;
-        self.validate_parts(tree, store)?;
+        self.validate_parts(tree, store, previous)?;
         self.validate_portal_topology(tree, store)?;
         self.refresh_portals(tree, store)?;
         self.install_queries(tree, store)
@@ -96,7 +158,10 @@ impl MountedBundle {
                 .directive(node, index, "@attach_to:", tree, store)
                 .or_else(|| self.directive(node, index, "@attach_to:target", tree, store))
                 .ok_or_else(attachment_error)?;
-            let (primary_index, primary) = self.find_handle(target).ok_or_else(attachment_error)?;
+            // The target is a lexical handle and can be absent from this projection.
+            let Some((primary_index, primary)) = self.find_handle(target) else {
+                continue;
+            };
             let secondary = spec(node).ok_or_else(attachment_error)?;
             let owner = spec(primary).ok_or_else(attachment_error)?;
             if attachment_routes(secondary, PartRole::Decorator)
@@ -124,8 +189,14 @@ impl MountedBundle {
                 .transpose()?;
             let count = counts.entry(primary_index).or_default();
             *count += 1;
-            if *count > 8 || route.is_some_and(|route| !claims.insert((primary_index, route))) {
+            if *count > 8 {
                 return Err(attachment_error());
+            }
+            if route.is_some_and(|route| !claims.insert((primary_index, route))) {
+                return Err(mount_error(
+                    "E205",
+                    "conflicting exclusive attachment route",
+                ));
             }
             graph.entry(index).or_default().push(primary_index);
             edges.push(DecoratorAttachment {

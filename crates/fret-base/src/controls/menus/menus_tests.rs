@@ -16,17 +16,14 @@ fn radio_loser_settles_through_its_writer_authority() {
             extern host_checked: Bool = "host_checked"
             extern next_checked: Bool = "next_checked"
             extern initial_rows: List<Row> = "initial_rows"
+            state rows: List<Row> = initial_rows
             export component Main() {
-                state rows: List<Row> = initial_rows
                 state mounted_checked: Bool = false
-                row &rows_source(value <=> rows)
                 menu {
                     frame &trigger(w: 100px, h: 32px) as export part trigger
                     col as export part content {
                         menu_item_radio &host(value <=> host_checked, h: 24px) as export part entry
-                        for item, index in rows key item.id {
-                            menu_item_radio(key: "projected", value <=> rows[index].checked, h: 24px) as export part entry
-                        }
+                        menu_item_radio &projected(key: "projected", value <=> rows[0].checked, h: 24px) as export part entry
                         menu_item_radio &local(h: 24px) as export part entry
                         menu_item_radio &next(value <=> next_checked, h: 24px) as export part entry
                         menu_item_radio &mounted(value <=> mounted_checked, h: 24px) as export part entry
@@ -38,16 +35,8 @@ fn radio_loser_settles_through_its_writer_authority() {
     .unwrap()
     .compile(CONTROL_TAGS)
     .unwrap();
-    let row_model = |checked| {
-        let row = UiValue::Object(Arc::new(
-            [
-                ("id".into(), UiValue::I64(1)),
-                ("checked".into(), UiValue::Bool(checked)),
-            ]
-            .into_iter()
-            .collect(),
-        ));
-        UiValue::List([row].into())
+    let row_model = |checked: bool| {
+        UiValue::List([UiValue::List([1_i64.into(), checked.into()].into())].into())
     };
 
     for (loser_name, winner_name, transactional, compatible) in [
@@ -80,10 +69,7 @@ fn radio_loser_settles_through_its_writer_authority() {
             )
             .unwrap();
         let surface = mount.root();
-        let rows = mount
-            .write_binding(mount.named_node("rows_source").unwrap(), "value")
-            .unwrap()
-            .path;
+        let rows = mount.state_path(None, "rows").unwrap();
         let mut base = BaseRuntime::default();
         if transactional {
             assert!(store.register_transactional_row_source(&mount, rows));
@@ -166,6 +152,7 @@ fn radio_loser_settles_through_its_writer_authority() {
                     )
             }));
             base.flush(&mut tree, &mut store, &mut mount).unwrap();
+            let rows = mount.state_path(None, "rows").unwrap();
             assert_eq!(store.get(rows), Some(&row_model(false)));
         } else {
             let writer = if projected {
@@ -256,12 +243,17 @@ fn radio_loser_settles_through_its_writer_authority() {
                 assert!(store.set(next, UiValue::Bool(true)));
             }
         }
-        assert!(matches!(base.take_delta().ports.as_slice(), [
+        let ports = base.take_delta().ports;
+        assert!(
+            matches!(ports.as_slice(), [
                 PortDelta::ValueChanged { control: cleared, current: UiValue::Bool(false), .. },
                 PortDelta::ValueChanged { control: selected, current: UiValue::Bool(true), .. },
-            ] if (*cleared, *selected) == (loser_id, winner_id)));
+            ] if (*cleared, *selected) == (loser_id, winner_id)),
+            "{loser_name} → {winner_name} (transactional: {transactional}): {ports:?}"
+        );
 
         base.flush(&mut tree, &mut store, &mut mount).unwrap();
+        let path = mount.write_binding(loser, "value").unwrap().path;
         assert_eq!(store.get(path), Some(&UiValue::Bool(false)));
         assert!(!tree.pseudo_state(loser).contains(P::CHECKED));
         assert!(tree.pseudo_state(winner).contains(P::CHECKED));

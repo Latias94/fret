@@ -1,6 +1,6 @@
 use fret_base::{
-    BaseRuntime, ControlEvent, ControlId, ControlInput, EditKey, TreeRow, TreeViewSkin,
-    WriteOutcome, WriteRejection,
+    BaseRuntime, ControlEvent, ControlId, ControlInput, EditKey, TreeRow, WriteOutcome,
+    WriteRejection,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
@@ -25,6 +25,8 @@ impl Scene {
         let mut store = DataStore::new();
         let show_b = store.path("show_b");
         assert!(store.set(show_b, UiValue::Bool(true)));
+        let selection = store.path("selection");
+        assert!(store.set(selection, UiValue::List([].into())));
         let (runtime, tree, store, mount) = crate::common::mount(source, "Main", store);
         let node = tree.find_by_key(mount.root(), "control").unwrap();
         let control = runtime.control(node).unwrap();
@@ -127,13 +129,11 @@ impl Scene {
 
 const LISTBOX: &str = r#"
 @fret(1)
-template Main {
-    listbox {
-        key: "control"
-        multiple: true
-        text @part(option) { key: "a"; item-key: "a"; value: "A" }
-        text @part(option) { key: "b"; item-key: "b"; value: "B" }
-        text @part(option) { key: "c"; item-key: "c"; value: "C" }
+export component Main() {
+    listbox(key: "control", multiple: true) {
+        text("A", key: "a", item_key: "a") as export part option
+        text("B", key: "b", item_key: "b") as export part option
+        text("C", key: "c", item_key: "c") as export part option
     }
 }
 "#;
@@ -169,10 +169,12 @@ fn listbox_reanchors_a_live_disabled_anchor_in_presentation_order() {
 
 #[test]
 fn listbox_reanchors_a_removed_anchor_in_presentation_order() {
-    let source = LISTBOX.replace(
-        "text @part(option) { key: \"b\"; item-key: \"b\"; value: \"B\" }",
-        "if (show_b) { text @part(option) { key: \"b\"; item-key: \"b\"; value: \"B\" } }",
-    );
+    let source = LISTBOX
+        .replace("@fret(1)", "@fret(1)\nextern readonly show_b: Bool")
+        .replace(
+            r#"text("B", key: "b", item_key: "b") as export part option"#,
+            r#"if (show_b) { text("B", key: "b", item_key: "b") as export part option }"#,
+        );
     let mut scene = Scene::new(&source);
     let show_b = scene.store.path("show_b");
     scene.activate("b", SeatId::PRIMARY, false);
@@ -203,9 +205,11 @@ fn listbox_shift_anchors_are_independent_for_two_seats() {
 
 #[test]
 fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
-    let source = LISTBOX.replace("multiple: true", "multiple: true\nvalue <=> selection");
+    let source = LISTBOX
+        .replace("@fret(1)", "@fret(1)\nextern selection: List<String>")
+        .replace("multiple: true", "multiple: true, value <=> selection");
     let mut scene = Scene::new(&source);
-    let path = scene.store.path("selection");
+    let path = scene.store.find_path("selection").unwrap();
     let accepted = UiValue::List([UiValue::from("a")].into());
     let first = scene.activate("a", SeatId::PRIMARY, false);
     drop(scene.store.publish_frame(&mut scene.tree, []).unwrap());
@@ -251,48 +255,26 @@ fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
 fn tree_scene(rows: impl IntoIterator<Item = TreeRow>) -> Scene {
     let mut scene = Scene::new(
         r#"
-        @fret(1)
-        template Main {
-            tree_view {
-                key: "control"
-                selection-mode: "multiple"
-                row-height: 20
-                width: 180px
-                height: 100px
-                scroll_view {
-                    scroll-axis: "vertical"
-                    width: 180px
-                    height: 100px
-                    host_slot @part(content) { key: "content" }
-                }
+    @fret(1)
+    export component Main() {
+        tree_view(key: "control", selection_mode: "multiple", row_height: 20, row_template: "Row", row_capacity: 4, drag_kind: 7, w: 180px, h: 100px) {
+            scroll_view(w: 180px, h: 100px, axis: .y) {
+                host_slot(key: "content") as export part content
             }
         }
-        template Row {
-            state row_key: RowKey = ""
-            state label: String = ""
-            box @part(item) {
-                width: 180px
-                height: 20px
-                box { width: 180px; height: 20px }
-            }
+    }
+    export component Row() {
+        state row_key: String = ""
+        state label: String = ""
+        row(w: 180px, h: 20px) as export part item {
+            row(w: 180px, h: 20px)
         }
+    }
     "#,
     );
-    let row_template = scene.mount.module().clone();
     scene
         .runtime
         .set_tree_view_rows(&mut scene.tree, &mut scene.store, scene.control, rows)
-        .unwrap();
-    scene.layout();
-    scene
-        .runtime
-        .set_tree_view_skin(
-            &mut scene.tree,
-            &mut scene.store,
-            &scene.mount,
-            scene.control,
-            TreeViewSkin::new(row_template, "Row", 4).with_drag_kind(DragKindId(7)),
-        )
         .unwrap();
     scene.layout();
     scene

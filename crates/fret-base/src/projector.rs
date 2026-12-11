@@ -329,6 +329,10 @@ impl ControlProjector {
     }
 
     pub(crate) fn clear(&self, tree: &mut UiTree, node: NodeId) {
+        self.clear_part(tree, node, false);
+    }
+
+    pub(crate) fn clear_part(&self, tree: &mut UiTree, node: NodeId, exiting: bool) {
         if self.tree != tree.id() {
             return;
         }
@@ -341,7 +345,9 @@ impl ControlProjector {
         tree.set_control_description_anchor(node, None);
         tree.set_control_semantics(node, None);
         tree.set_control_hidden(node, false);
-        tree.clear_state_attr_channel(node, self.channel);
+        if !exiting {
+            tree.clear_state_attr_channel(node, self.channel);
+        }
         tree.set_control_activation(node, false);
         tree.set_control_keys(node, ControlKeys::empty());
         tree.set_control_focus_mode(node, None);

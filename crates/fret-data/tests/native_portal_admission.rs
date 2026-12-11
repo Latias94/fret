@@ -856,3 +856,136 @@ export component Main() {
     assert_eq!(tree.layer_surface(modal1), Some(root));
     assert_eq!(tree.layer_surface(modal2), Some(root));
 }
+
+#[test]
+fn portal_respects_authored_layer_kind_and_defers_presence_controlled_parts() {
+    let standalone = r#"@fret(1)
+export component Main() {
+    stack &pane(w: 200px, h: 160px)
+        @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &modal(
+            w: 120px,
+            h: 80px,
+            layer: .modal,
+            open: true,
+            dismiss_on_escape: false,
+            dismiss_on_backdrop: false,
+        ) @portal(to: &pane)
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = parse_blueprint(standalone)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let modal = mount.named_node("modal").unwrap();
+    let layer = tree
+        .surface_layers(mount.root())
+        .find(|layer| layer.root == modal)
+        .expect("standalone modal portal should open");
+    assert_eq!(layer.kind, LayerKind::Modal);
+    assert!(!layer.dismiss_on_escape);
+    assert!(!layer.dismiss_on_backdrop);
+
+    let controlled = r#"@fret(1)
+export component ControlledAlert() wraps headless::AlertDialog {
+    col &host(w: 200px, h: 160px, open: false)
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        col &panel(w: 120px, h: 80px) as part content @portal(to: &host)
+    }
+}
+"#;
+    static ALERT_PORTS: [fret_data::schema::ControlPortSpec; 1] =
+        [fret_data::schema::ControlPortSpec {
+            phase: fret_data::schema::PortPhase::Presence,
+            name: "open",
+            default_prop: None,
+            request_action: None,
+            kind: fret_data::schema::PortKind::Bool,
+        }];
+    static ALERT_PROPS: [fret_data::schema::PropSpec; 1] = [fret_data::schema::PropSpec::new(
+        "open",
+        fret_data::schema::PropType::Bool,
+    )];
+    static ALERT_PARTS: [fret_data::schema::PartSpec; 1] =
+        [fret_data::schema::PartSpec::optional("content")];
+    let tags = [fret_data::patch::CustomTagSpec::new("alert_dialog", &[])
+        .with_properties(&ALERT_PROPS)
+        .with_parts(&ALERT_PARTS)
+        .with_control_metadata(&ALERT_PORTS, &[])];
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = parse_blueprint(controlled)
+        .unwrap()
+        .compile(&tags)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "ControlledAlert",
+            MountOptions::default(),
+        )
+        .unwrap();
+    let panel = mount.named_node("panel").unwrap();
+    assert_eq!(
+        tree.layer_surface(panel),
+        None,
+        "refresh_portals must not force-open presence-controlled overlay parts"
+    );
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.layer_surface(panel), None);
+}
+
+#[test]
+fn authored_open_and_dismissal_reconcile_on_a_live_portal() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool
+extern readonly escape: Bool
+extern readonly backdrop: Bool
+export component Main() {
+    stack &host(w: 200px, h: 160px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &modal(w: 120px, h: 80px, layer: .modal, open: shown,
+            dismiss_on_escape: escape, dismiss_on_backdrop: backdrop) @portal(to: &host)
+    }
+}
+"#;
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let [shown, escape, backdrop] = ["shown", "escape", "backdrop"].map(|name| store.path(name));
+    for path in [shown, escape, backdrop] {
+        assert!(store.set(path, false.into()));
+    }
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let modal = mount.named_node("modal").unwrap();
+    assert_eq!(tree.opening_id(modal), None);
+    assert!(store.set(shown, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let opening = tree.opening_id(modal).unwrap();
+    let root = mount.root();
+    let policy = |tree: &UiTree| {
+        let layer = tree
+            .surface_layers(root)
+            .find(|layer| layer.root == modal)
+            .unwrap();
+        (layer.dismiss_on_escape, layer.dismiss_on_backdrop)
+    };
+    assert_eq!(policy(&tree), (false, false));
+    assert!(store.set(escape, true.into()));
+    assert!(store.set(backdrop, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.opening_id(modal), Some(opening));
+    assert_eq!(policy(&tree), (true, true));
+    assert!(store.set(shown, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.opening_id(modal), None);
+    assert!(store.set(shown, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_ne!(tree.opening_id(modal).unwrap(), opening);
+    assert_eq!(policy(&tree), (true, true));
+}

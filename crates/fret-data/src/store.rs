@@ -430,13 +430,15 @@ fn field_covers(parent: &str, field: &str) -> bool {
             .is_some_and(|tail| tail.starts_with('.'))
 }
 
+type TouchedPaths = FxHashMap<PathId, (PathState, SavedValue)>;
+
 struct Journal {
     mount: MountToken,
     paths: usize,
     temporary_cursor: u32,
     added: SmallVec<[PathId; 4]>,
     actions: usize,
-    touched: FxHashMap<PathId, (PathState, SavedValue)>,
+    touched: TouchedPaths,
     topology: Option<(Topology, RankedWork)>,
     attributions: AttributionUndo,
     environment: Environment,
@@ -462,6 +464,24 @@ struct PublicationBatch {
     row_overlay_growth: FxHashMap<(TreeId, NodeId), usize>,
     action_projections: FxHashSet<PathId>,
     closing_layers: SmallVec<[NodeId; 4]>,
+}
+
+impl Default for PublicationBatch {
+    fn default() -> Self {
+        Self {
+            id: PublishBatchId(0),
+            stage: PublicationStage::PhaseAStaging,
+            new_mounts: FxHashSet::default(),
+            checkpoints: Vec::new(),
+            notifications: FxHashMap::default(),
+            changed_at: FxHashMap::default(),
+            revision: 0,
+            gpu: FxHashMap::default(),
+            row_overlay_growth: FxHashMap::default(),
+            action_projections: FxHashSet::default(),
+            closing_layers: SmallVec::new(),
+        }
+    }
 }
 
 pub(crate) struct Publication<'a>(&'a mut DataStore);
@@ -1195,8 +1215,10 @@ pub struct DataStore {
     ingress: Option<Ingress>,
     attributions: Option<Attributions>,
     journal: Option<Journal>,
+    touched_path_buffers: Vec<TouchedPaths>,
     publication: Option<MountPublication>,
     batch: Option<PublicationBatch>,
+    batch_buffer: PublicationBatch,
     choreography_wakes: FxHashMap<(TreeId, MountToken), (NodeId, ScopedWakeLease)>,
     retired_deltas: FxHashMap<MountToken, crate::patch::MountDelta>,
     mounts: FxHashMap<MountToken, MountRuntime>,
@@ -1215,6 +1237,7 @@ impl Default for DataStore {
             journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), mount_roots: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(), value_lenses: FxHashMap::default(), nested_vector_readers: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
+            touched_path_buffers: Vec::new(), batch_buffer: PublicationBatch::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
             deferred_frame_actions: FxHashMap::default(),
             local_receipts: FxHashMap::default(),
@@ -1294,19 +1317,10 @@ impl DataStore {
     pub(crate) fn begin_publication(&mut self) -> Publication<'_> {
         assert!(self.batch.is_none(), "nested frame publication");
         self.reap_dropped_mounts();
-        self.batch = Some(PublicationBatch {
-            id: PublishBatchId(next_id()),
-            stage: PublicationStage::PhaseAStaging,
-            new_mounts: FxHashSet::default(),
-            checkpoints: Vec::new(),
-            notifications: FxHashMap::default(),
-            changed_at: FxHashMap::default(),
-            revision: 0,
-            gpu: FxHashMap::default(),
-            row_overlay_growth: FxHashMap::default(),
-            action_projections: FxHashSet::default(),
-            closing_layers: SmallVec::new(),
-        });
+        let mut batch = mem::take(&mut self.batch_buffer);
+        batch.id = PublishBatchId(next_id());
+        batch.stage = PublicationStage::PhaseAStaging;
+        self.batch = Some(batch);
         Publication(self)
     }
 
@@ -1335,14 +1349,17 @@ impl DataStore {
         let batch = self.batch.as_mut().expect("staged frame publication");
         batch.stage = PublicationStage::PhaseBAtomicPublish;
         batch.closing_layers.extend(closing_layers);
-        let checkpoints = mem::take(&mut batch.checkpoints);
-        let notifications = mem::take(&mut batch.notifications);
-        for checkpoint in checkpoints {
+        let mut checkpoints = mem::take(&mut batch.checkpoints);
+        let mut notifications = mem::take(&mut batch.notifications);
+        for checkpoint in checkpoints.drain(..) {
             self.commit_checkpoint(checkpoint);
         }
-        for (path, (old, changed)) in notifications {
+        for (path, (old, changed)) in notifications.drain() {
             self.notify(path, Some(&old), changed);
         }
+        let batch = self.batch.as_mut().expect("publishing batch");
+        batch.checkpoints = checkpoints;
+        batch.notifications = notifications;
     }
 
     pub(crate) fn closing_layers(&self) -> &[NodeId] {
@@ -1369,11 +1386,10 @@ impl DataStore {
         &mut self,
         trees: impl IntoIterator<Item = &'tree mut UiTree>,
     ) -> PublishBatchId {
-        let unused = mem::take(&mut self.batch.as_mut().expect("active publication").new_mounts);
-        for mount in unused {
+        let mut batch = self.batch.take().expect("active frame publication");
+        for mount in batch.new_mounts.drain() {
             self.remove_mount(mount);
         }
-        let batch = self.batch.take().expect("active frame publication");
         if let Some(ingress) = &mut self.ingress {
             ingress.finish(true);
         }
@@ -1384,7 +1400,9 @@ impl DataStore {
                 rejected_mounts: 0,
             });
         }
-        batch.id
+        let id = batch.id;
+        self.recycle_batch(batch);
+        id
     }
 
     pub(crate) fn reject_publication(&mut self, tree: &mut UiTree) {
@@ -1406,21 +1424,34 @@ impl DataStore {
     }
 
     fn discard_publication(&mut self) -> Option<PublishBatchId> {
-        let batch = self.batch.take()?;
+        let mut batch = self.batch.take()?;
         self.publication = None;
         if let Some(journal) = self.journal.take() {
             self.rollback_checkpoint(journal);
         }
-        for checkpoint in batch.checkpoints.into_iter().rev() {
+        for checkpoint in batch.checkpoints.drain(..).rev() {
             self.rollback_checkpoint(checkpoint);
         }
-        for mount in batch.new_mounts {
+        for mount in batch.new_mounts.drain() {
             self.remove_mount(mount);
         }
         if let Some(ingress) = &mut self.ingress {
             ingress.finish(batch.stage == PublicationStage::PhaseBAtomicPublish);
         }
-        Some(batch.id)
+        let id = batch.id;
+        self.recycle_batch(batch);
+        Some(id)
+    }
+
+    fn recycle_batch(&mut self, mut batch: PublicationBatch) {
+        batch.notifications.clear();
+        batch.changed_at.clear();
+        batch.gpu.clear();
+        batch.row_overlay_growth.clear();
+        batch.action_projections.clear();
+        batch.closing_layers.clear();
+        batch.revision = 0;
+        self.batch_buffer = batch;
     }
 
     pub(crate) fn remember_local_receipts(
@@ -1514,6 +1545,12 @@ impl DataStore {
 
     pub(crate) fn staged_revision(&self) -> u64 {
         self.batch.as_ref().expect("staged publication").revision
+    }
+
+    pub(crate) fn restart_mount_admission(&mut self) {
+        let batch = self.batch.as_mut().expect("staged publication");
+        batch.gpu.clear();
+        batch.row_overlay_growth.clear();
     }
 
     pub(crate) fn staged_paths_since(&self, revision: u64) -> impl Iterator<Item = PathId> + '_ {
@@ -3858,45 +3895,24 @@ impl DataStore {
         /// Stages edits without notifying binding or structural readers.
         pub(crate) fn prepare_mount<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<(T, MountNotifications)> = {
             self.reap_dropped_mounts();
-            debug_assert!(self.journal.is_none());
+            let resume = self.journal.take().map(|journal| {
+                assert!(self.batch.as_ref().is_some_and(|batch| batch.stage == PublicationStage::PhaseAStaging));
+                let owner = journal.mount;
+                self.finish_mount_preparation(journal);
+                owner
+            });
             self.journal = Some(self.checkpoint(mount));
             let result = operation(self);
             let journal = self.journal.take().expect("active store transaction");
-            match result {
+            let result = match result {
                 Err(error) => {
                     self.rollback_checkpoint(journal);
                     Err(error)
                 }
-                Ok(value) => {
-                    let notifications = self.checkpoint_notifications(&journal);
-                    if let Some(batch) = &mut self.batch && batch.stage == PublicationStage::PhaseAStaging {
-                        if !notifications.is_empty() {
-                            batch.revision += 1;
-                            for (path, (old, changed)) in notifications {
-                                batch.changed_at.insert(path, batch.revision);
-                                batch.notifications.entry(path)
-                                    .and_modify(|(_, changed_before)| *changed_before |= changed)
-                                    .or_insert((old, changed));
-                            }
-                        }
-                        // An untouched store needs no rollback entry on the ordinary frame path.
-                        if !journal.added.is_empty() || !journal.touched.is_empty() || journal.input_registered
-                            || !journal.projected.is_empty() || !journal.surface_updates.is_empty()
-                            || !journal.local_edits.is_empty() || journal.actions != self.state.actions.checkpoint()
-                            || !journal.attributions.is_empty()
-                            || journal.evaluation_faults != self.evaluation_faults
-                            || journal.environment.locale_revision != self.state.environment.locale_revision
-                            || journal.topology.is_some()
-                        {
-                            batch.checkpoints.push(journal);
-                        }
-                        Ok((value, FxHashMap::default()))
-                    } else {
-                        self.commit_checkpoint(journal);
-                        Ok((value, notifications))
-                    }
-                }
-            }
+                Ok(value) => Ok((value, self.finish_mount_preparation(journal))),
+            };
+            self.journal = resume.map(|owner| self.checkpoint(owner));
+            result
         };
         pub(crate) fn watch(&mut self, token: MountToken, next: FxHashSet<PathId>) -> () = {
             let Some(mount) = self.mounts.get_mut(&token) else { return; };
@@ -4015,7 +4031,7 @@ impl DataStore {
         }
     }
 
-    fn checkpoint(&self, mount: MountToken) -> Journal {
+    fn checkpoint(&mut self, mount: MountToken) -> Journal {
         let state = &self.state;
         Journal {
             mount,
@@ -4024,7 +4040,7 @@ impl DataStore {
             added: SmallVec::new(),
             actions: state.actions.checkpoint(),
             environment: state.environment.clone(),
-            touched: FxHashMap::default(),
+            touched: self.touched_path_buffers.pop().unwrap_or_default(),
             topology: None,
             attributions: FxHashMap::default(),
             projected: FxHashSet::default(),
@@ -4047,11 +4063,12 @@ impl DataStore {
         let parent = self.journal.take();
         self.journal = Some(self.checkpoint(MountToken::default()));
         let result = edit(self);
-        let checkpoint = mem::replace(&mut self.journal, parent).expect("local edit checkpoint");
+        let mut checkpoint =
+            mem::replace(&mut self.journal, parent).expect("local edit checkpoint");
         if result.is_err() {
             self.rollback_checkpoint(checkpoint);
         } else if let Some(parent) = &mut self.journal {
-            for (path, before) in checkpoint.touched {
+            for (path, before) in checkpoint.touched.drain() {
                 if self
                     .state
                     .interner
@@ -4068,10 +4085,12 @@ impl DataStore {
             for (path, before) in checkpoint.attributions {
                 parent.attributions.entry(path).or_insert(before);
             }
+            self.recycle_touched_paths(checkpoint.touched);
         } else {
             for (path, (old, changed)) in self.checkpoint_notifications(&checkpoint) {
                 self.notify(path, Some(&old), changed);
             }
+            self.recycle_touched_paths(checkpoint.touched);
         }
         result
     }
@@ -4081,17 +4100,62 @@ impl DataStore {
             .touched
             .iter()
             .filter_map(|(&path, (before, old))| {
-                let current = self.slot(path);
-                let changed = !self.state.value_equals(path, &old.value)
-                    || current.is_some_and(|slot| slot.fault != before.fault);
-                (changed
-                    || current.is_some_and(|slot| slot.input_generation != before.input_generation))
-                .then(|| (path, (old.value.clone(), changed)))
+                self.state
+                    .checkpoint_notification(path, before, old)
+                    .map(|changed| (path, (old.value.clone(), changed)))
             })
             .collect()
     }
 
+    fn finish_mount_preparation(&mut self, journal: Journal) -> MountNotifications {
+        if let Some(batch) = &mut self.batch
+            && batch.stage == PublicationStage::PhaseAStaging
+        {
+            let revision = batch.revision + 1;
+            for (&path, (before, old)) in &journal.touched {
+                if let Some(changed) = self.state.checkpoint_notification(path, before, old) {
+                    batch.revision = revision;
+                    batch.changed_at.insert(path, revision);
+                    batch
+                        .notifications
+                        .entry(path)
+                        .and_modify(|(_, changed_before)| *changed_before |= changed)
+                        .or_insert_with(|| (old.value.clone(), changed));
+                }
+            }
+            if !journal.added.is_empty()
+                || !journal.touched.is_empty()
+                || journal.input_registered
+                || !journal.projected.is_empty()
+                || !journal.surface_updates.is_empty()
+                || !journal.local_edits.is_empty()
+                || journal.actions != self.state.actions.checkpoint()
+                || !journal.attributions.is_empty()
+                || journal.evaluation_faults != self.evaluation_faults
+                || journal.environment.locale_revision != self.state.environment.locale_revision
+                || journal.topology.is_some()
+            {
+                batch.checkpoints.push(journal);
+            } else {
+                self.recycle_touched_paths(journal.touched);
+            }
+            FxHashMap::default()
+        } else {
+            let notifications = self.checkpoint_notifications(&journal);
+            self.commit_checkpoint(journal);
+            notifications
+        }
+    }
+
+    fn recycle_touched_paths(&mut self, mut touched: TouchedPaths) {
+        if touched.capacity() != 0 {
+            touched.clear();
+            self.touched_path_buffers.push(touched);
+        }
+    }
+
     fn commit_checkpoint(&mut self, journal: Journal) {
+        self.recycle_touched_paths(journal.touched);
         let Some(mount) = self.mounts.get_mut(&journal.mount) else {
             return;
         };
@@ -4138,7 +4202,8 @@ impl DataStore {
         for &path in journal.touched.keys().chain(&journal.added) {
             self.bundle_changes.changed(path);
         }
-        journal.rollback(&mut self.state, self.attributions.as_mut());
+        let touched = journal.rollback(&mut self.state, self.attributions.as_mut());
+        self.recycle_touched_paths(touched);
     }
 
     /// Reads only queued presence and part bindings before publication begins.
@@ -5446,16 +5511,24 @@ impl DataStore {
     }
 
     pub(crate) fn allocate_bundle_state(&mut self, token: MountToken, value: UiValue) -> PathId {
+        self.allocate_bundle_sample_slot(token, Some(value))
+    }
+
+    pub(crate) fn allocate_bundle_sample_slot(
+        &mut self,
+        token: MountToken,
+        value: Option<UiValue>,
+    ) -> PathId {
         let (path, index) = self.state.interner.insert_anonymous();
         self.init_path_slot(
             path,
             index,
             PathState {
                 origin: Local,
-                initialized: true,
+                initialized: value.is_some(),
                 ..Default::default()
             },
-            value,
+            value.unwrap_or_default(),
         );
         self.mounts
             .get_mut(&token)
@@ -5463,6 +5536,25 @@ impl DataStore {
             .owned_paths
             .insert(path);
         path
+    }
+
+    pub(crate) fn set_bundle_sample_slot(&mut self, path: PathId, value: Option<UiValue>) -> bool {
+        let Some(index) = self.state.interner.index(path) else {
+            return false;
+        };
+        let initialized = value.is_some();
+        let presence_changed = self.state.paths[index].initialized != initialized;
+        if presence_changed {
+            self.touch(path);
+            let slot = &mut self.state.paths[index];
+            slot.initialized = initialized;
+            slot.input_generation = slot.input_generation.wrapping_add(1);
+        }
+        let changed = self.write(path, value.unwrap_or_default());
+        if presence_changed && !changed {
+            self.value_changed(path, None, None);
+        }
+        presence_changed || changed
     }
 
     pub(crate) fn transfer_bundle_state(
@@ -6180,7 +6272,11 @@ fn replace_watches(
 }
 
 impl Journal {
-    fn rollback(self, state: &mut StoreState, attributions: Option<&mut Attributions>) {
+    fn rollback(
+        mut self,
+        state: &mut StoreState,
+        attributions: Option<&mut Attributions>,
+    ) -> TouchedPaths {
         for path in self.added.into_iter().rev() {
             let index = state.interner.index(path).expect("new path");
             state.forget_projection(path);
@@ -6199,7 +6295,7 @@ impl Journal {
             state.derived_work = work;
         }
         let mut restore_rows = SmallVec::<[_; 4]>::new();
-        for (path, (slot, value)) in self.touched {
+        for (path, (slot, value)) in self.touched.drain() {
             let index = state.interner.index(path).expect("existing path");
             if slot.computed.is_some() {
                 state
@@ -6223,6 +6319,7 @@ impl Journal {
             attributions.rollback(self.attributions);
         }
         state.environment = self.environment;
+        self.touched
     }
 
     fn save(&mut self, state: &StoreState, path: PathId) {
@@ -6235,6 +6332,22 @@ impl Journal {
     }
 }
 impl StoreState {
+    fn checkpoint_notification(
+        &self,
+        path: PathId,
+        before: &PathState,
+        old: &SavedValue,
+    ) -> Option<bool> {
+        let current = self
+            .interner
+            .index(path)
+            .and_then(|index| self.paths.get(index));
+        let changed = !self.value_equals(path, &old.value)
+            || current.is_some_and(|slot| slot.fault != before.fault);
+        (changed || current.is_some_and(|slot| slot.input_generation != before.input_generation))
+            .then_some(changed)
+    }
+
     fn value_equals(&self, path: PathId, value: &UiValue) -> bool {
         match self.interner.index(path) {
             Some(index) => self.value_equals_at(index, value),

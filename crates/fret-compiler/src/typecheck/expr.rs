@@ -3020,14 +3020,14 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         "color" | "border_color" | "tint" => TY_COLOR_ID,
         "font_weight" | "max_lines" | "iterations_count" | "grid_col" | "grid_row" | "col_span"
         | "row_span" | "max_length" => TY_INT_ID,
-        "caret_blink_ms" => nullable(TY_INT_ID),
-        "aspect_ratio" => nullable(TY_NUMBER_ID),
-        "opacity" | "scale" | "scale_x" | "scale_y" => TY_NUMBER_ID,
+        "caret_blink_ms" | "visible_chars" => nullable(TY_INT_ID),
+        "aspect_ratio" | "visible_ratio" | "radial_fill" => nullable(TY_NUMBER_ID),
+        "opacity" | "scale" | "scale_x" | "scale_y" | "inset_scale" => TY_NUMBER_ID,
         "ratio" => TY_RATIO_ID,
         "line_height" => TY_RATIO_SCALE_ID,
-        "rotate" => TY_ANGLE_ID,
+        "rotate" | "radial_start_angle" => TY_ANGLE_ID,
         "font_family" => TY_STRING_ID,
-        "lang" => nullable(TY_STRING_ID),
+        "lang" | "text_effect" => nullable(TY_STRING_ID),
         "duration" | "delay" => TY_DURATION_ID,
         "src" => TY_ASSET_IMAGE_ID,
         "truncate"
@@ -3039,11 +3039,15 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "deselect_on_focus_loss"
         | "middle_mouse_paste"
         | "primary_enter_submit"
-        | "clear_on_escape" => TY_BOOL_ID,
-        "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "cursor"
-        | "border_style" => TY_U64_ID,
-        "a11y_label" | "aria_label" => nullable(TY_STRING_ID),
-        "aria_hidden" | "aria_invalid" => TY_BOOL_ID,
+        | "clear_on_escape"
+        | "omit_center"
+        | "radial_clockwise" => TY_BOOL_ID,
+        "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "a11y_role"
+        | "a11y_live" | "aria_live" | "cursor" | "border_style" | "nine_slice_x"
+        | "nine_slice_y" => TY_U64_ID,
+        "a11y_label" | "aria_label" | "a11y_description" | "aria_description"
+        | "a11y_keyshortcuts" | "aria_keyshortcuts" => nullable(TY_STRING_ID),
+        "aria_hidden" | "aria_invalid" | "a11y_invalid" | "aria_busy" => TY_BOOL_ID,
         _ => return None,
     })
 }
