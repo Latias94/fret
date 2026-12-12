@@ -21,12 +21,21 @@ mod damage;
 mod focus_ring;
 mod isolation;
 mod sprites;
+mod stats;
+mod subtree_cache;
 mod text_runs;
+mod verify;
 use damage::{PaintDamage, PaintKey};
 use focus_ring::FocusClip;
 use isolation::Footprints;
 pub(crate) use sprites::AtlasSpritePaint;
+pub use stats::{
+    FullDamageReason, PaintDamagePath, PaintExtractionStats, ScrollPaintFallback, ScrollPaintPath,
+    SubtreeMissReason,
+};
+use subtree_cache::{Capture, FrameInputs, Outcome, ProbeContext, RichCache, SubtreeCache};
 pub use text_runs::{TextGlyphRun, inspect_text_runs};
+use verify::Verifier;
 
 type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
 
@@ -35,6 +44,7 @@ struct ExtractionHooks<'a> {
     overlay: Option<&'a mut dyn PaintOverlay>,
     text_spans: Option<&'a mut TextPaintSpans>,
     scroll_paint: Option<&'a mut ScrollPaint>,
+    scroll_anchors: &'a [ScrollGroup],
 }
 
 impl ExtractionHooks<'_> {
@@ -75,12 +85,30 @@ pub struct PaintCache {
     footprints: Footprints,
     damage: Option<Box<PaintDamage>>,
     scroll: Option<Box<ScrollPaint>>,
+    last_stats: PaintExtractionStats,
+    verifier: Option<Box<Verifier>>,
+    bypass_subtrees: bool,
 }
 
 impl PaintCache {
     /// Creates an empty reusable paint cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns attribution for the last extraction (including offset-only scroll frames).
+    pub fn last_stats(&self) -> PaintExtractionStats {
+        self.last_stats
+    }
+
+    /// Checks the emitted stream and damage against an independent, uncached extraction.
+    /// This diagnostic deliberately allocates and does not invoke caller overlays twice.
+    pub fn set_verify_cache(&mut self, enabled: bool) {
+        if enabled {
+            self.verifier.get_or_insert_with(Box::default);
+        } else {
+            self.verifier = None;
+        }
     }
 
     fn prune_removed(&mut self, tree: &UiTree, requested: NodeId) {
@@ -118,6 +146,20 @@ impl PaintCache {
         self.orders.retain(|&key, _| keep(key));
         if let Some(damage) = &mut self.damage {
             damage.retain_surfaces(keep);
+        }
+    }
+
+    fn verify_scroll(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        surface: fret_render::UiSurface,
+        list: &DrawList,
+        scroll: &ScrollPaint,
+    ) {
+        if let Some(verify) = &mut self.verifier {
+            verify.check_scroll(tree, root, text, surface, list, scroll);
         }
     }
 
@@ -172,7 +214,7 @@ struct ScrollPaint {
     groups: Vec<ScrollGroup>,
     offsets: Vec<(usize, [f32; 2])>,
     signature: Option<ScrollPaintSignature>,
-    unsupported: bool,
+    unsupported: Option<ScrollPaintFallback>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,7 +228,7 @@ struct ScrollPaintSignature {
     layout: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ScrollGroup {
     node: NodeId,
     anchor: [f32; 2],
@@ -216,12 +258,51 @@ impl ScrollPaint {
             offsets: &self.offsets,
         }
     }
+
+    fn rebuild_reason(
+        &self,
+        update: ScrollPaintUpdate,
+        signature: ScrollPaintSignature,
+        fonts: fret_render::FontScope,
+    ) -> Option<ScrollPaintFallback> {
+        use ScrollPaintFallback as Reason;
+        if update == ScrollPaintUpdate::Rebuild {
+            return Some(Reason::RebuildRequested);
+        }
+        let Some(previous) = self.signature else {
+            return Some(Reason::FirstExtraction);
+        };
+        if (
+            previous.tree,
+            previous.root,
+            previous.surface,
+            previous.mapping,
+        ) != (
+            signature.tree,
+            signature.root,
+            signature.surface,
+            signature.mapping,
+        ) {
+            Some(Reason::ScaleOrSurfaceChanged)
+        } else if previous.order != signature.order {
+            Some(Reason::DirtyOrder)
+        } else if previous.layout != signature.layout {
+            Some(Reason::DirtyLayout)
+        } else if signature.list.font_scope != fonts {
+            Some(Reason::FontScopeChanged)
+        } else if previous.list != signature.list {
+            Some(Reason::DrawListChanged)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct PaintOrder {
     revision: Option<u64>,
     nodes: Vec<PaintNode>,
+    subtrees: SubtreeCache,
 }
 
 #[derive(Debug, Default)]
@@ -300,6 +381,7 @@ struct PaintNode {
     id: NodeId,
     end: usize,
     has_children: bool,
+    cache_candidate: bool,
 }
 
 impl PaintNode {
@@ -350,6 +432,7 @@ impl PaintOrder {
                 id,
                 end: start + 1,
                 has_children,
+                cache_candidate: false,
             });
             if !has_children {
                 continue;
@@ -370,6 +453,9 @@ impl PaintOrder {
                     Visit::Exit(_) => unreachable!("sorting only siblings"),
                 });
             }
+        }
+        if layers {
+            SubtreeCache::select(&mut self.nodes);
         }
     }
 }
@@ -469,6 +555,8 @@ pub fn extract_scroll_draw_list<'a>(
     out: &'a mut DrawList,
     update: ScrollPaintUpdate,
 ) -> ScrollDrawList<'a> {
+    use ScrollPaintFallback as Reason;
+    paint_cache.last_stats = PaintExtractionStats::default();
     let mut scroll = paint_cache.scroll.take().unwrap_or_default();
     let mapping = tree.surface_mapping(root);
     let scale = mapping.map_or(surface.scale_factor(), SurfaceMapping::scale);
@@ -481,27 +569,33 @@ pub fn extract_scroll_draw_list<'a>(
         order: tree.paint_order_revision(),
         layout: tree.settled_layout_revision(),
     };
-    if update == ScrollPaintUpdate::OffsetsOnly
-        && paint_cache.damage.is_none()
-        && scroll.signature == Some(signature(out))
-        && out.font_scope() == text_cache.font_scope()
-        && scroll.update_offsets(tree, scale)
-    {
+    let rebuild = scroll.rebuild_reason(update, signature(out), text_cache.font_scope());
+    if rebuild.is_none() && paint_cache.damage.is_none() && scroll.update_offsets(tree, scale) {
+        paint_cache.last_stats.scroll = ScrollPaintPath::Hit;
+        paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
         return paint_cache.scroll.insert(scroll).draw_list(out);
     }
     scroll.signature = None;
     scroll.groups.clear();
     scroll.offsets.clear();
     let (width, height) = surface.logical_size();
-    scroll.unsupported = paint_cache.damage.is_some()
-        || matches!(surface, fret_render::UiSurface::WorldSpace3D { .. })
+    scroll.unsupported = if paint_cache.damage.is_some() {
+        Some(Reason::DamageTracking)
+    } else if matches!(surface, fret_render::UiSurface::WorldSpace3D { .. })
         || scale != surface.scale_factor()
         || ![scale, width * scale, height * scale]
             .into_iter()
             .all(|value| value > 0.0 && value.is_finite())
-        || tree.has_sticky_nodes()
-        || tree.surface_layers(root).any(|layer| layer.root != root);
-    if !scroll.unsupported {
+    {
+        Some(Reason::UnsupportedSurface)
+    } else if tree.has_sticky_nodes() {
+        Some(Reason::StickyNodes)
+    } else if tree.surface_layers(root).any(|layer| layer.root != root) {
+        Some(Reason::SurfaceLayers)
+    } else {
+        None
+    };
+    if scroll.unsupported.is_none() {
         // Discover support from the same traversal as paint extraction.
         extract_impl::<false>(
             tree,
@@ -515,16 +609,26 @@ pub fn extract_scroll_draw_list<'a>(
                 ..ExtractionHooks::default()
             },
         );
-        if !scroll.unsupported && scroll.groups.is_empty() {
+        if scroll.unsupported.is_none() && scroll.groups.is_empty() {
+            if let Some(verify) = &mut paint_cache.verifier {
+                verify.begin(tree, root, None, out);
+                verify.check::<false>(tree, root, text_cache, scale, out, DamageRegion::FULL);
+            }
+            paint_cache.last_stats.scroll = ScrollPaintPath::Visible(Reason::NoScrollGroups);
             paint_cache.scroll = Some(scroll);
             return ScrollDrawList::Visible(out);
         }
-        if !scroll.unsupported && scroll.update_offsets(tree, scale) {
+        if scroll.unsupported.is_none() && scroll.update_offsets(tree, scale) {
+            paint_cache.last_stats.scroll =
+                ScrollPaintPath::Rebuilt(rebuild.unwrap_or(Reason::OffsetOutsideOverscan));
+            paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
             scroll.signature = Some(signature(out));
             return paint_cache.scroll.insert(scroll).draw_list(out);
         }
     }
     extract_draw_list_unobserved(tree, root, text_cache, paint_cache, scale, out);
+    paint_cache.last_stats.scroll =
+        ScrollPaintPath::Visible(scroll.unsupported.unwrap_or(Reason::OffsetOutsideOverscan));
     paint_cache.scroll = Some(scroll);
     ScrollDrawList::Visible(out)
 }
@@ -589,6 +693,14 @@ fn extract<const PUBLIC: bool>(
     if let Some(scroll) = &mut paint_cache.scroll {
         scroll.signature = None;
     }
+    let mut verifier = hooks
+        .overlay
+        .is_none()
+        .then(|| paint_cache.verifier.take())
+        .flatten();
+    if let Some(verify) = &mut verifier {
+        verify.begin(tree, root, paint_cache.damage.as_deref(), out);
+    }
     extract_impl::<PUBLIC>(
         tree,
         root,
@@ -598,6 +710,17 @@ fn extract<const PUBLIC: bool>(
         out,
         hooks,
     );
+    if let Some(mut verify) = verifier {
+        verify.check::<PUBLIC>(
+            tree,
+            root,
+            text_cache,
+            scale_factor,
+            out,
+            paint_cache.damage_region(),
+        );
+        paint_cache.verifier = Some(verify);
+    }
 }
 
 fn extract_impl<const PUBLIC: bool>(
@@ -609,6 +732,7 @@ fn extract_impl<const PUBLIC: bool>(
     out: &mut DrawList,
     mut hooks: ExtractionHooks<'_>,
 ) {
+    paint_cache.last_stats = PaintExtractionStats::default();
     let mut scroll_paint = hooks.scroll_paint.take();
     out.recycle_frame();
     let mapping = tree.surface_mapping(root);
@@ -624,24 +748,26 @@ fn extract_impl<const PUBLIC: bool>(
         focus_clips,
         footprints,
         damage,
+        last_stats,
+        bypass_subtrees,
         ..
     } = paint_cache;
     let key = (tree.id(), root);
     if tree.kind(root).is_none() {
         orders.remove(&key);
         if let Some(damage) = damage.as_mut() {
-            damage.remove_surface(key);
+            last_stats.damage = damage.remove_surface(key);
         }
         return;
     }
     let order = orders.entry(key).or_default();
     order.refresh(tree, root, stack, true);
-    let mut order = order.nodes.as_slice();
+    let (mut order, subtrees) = (order.nodes.as_slice(), &mut order.subtrees);
     previews.refresh(tree, root, stack);
     if let Some(scroll) = &mut scroll_paint
         && !previews.active.is_empty()
     {
-        scroll.unsupported = true;
+        scroll.unsupported = Some(ScrollPaintFallback::OverlayOrPreviewActive);
         return;
     }
     let mut remaining_previews = previews.active.iter();
@@ -691,6 +817,40 @@ fn extract_impl<const PUBLIC: bool>(
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
     let scrims = modal_scrims(tree, root);
+    let hooks_active =
+        hooks.overlay.is_some() || hooks.text_spans.is_some() || !previews.active.is_empty();
+    let subtree_block = if hooks_active {
+        Some(SubtreeMissReason::OverlayOrPreviewActive)
+    } else if PUBLIC
+        || scroll_paint.is_some()
+        || track_focus_clips
+        || !scrims.is_empty()
+        || tree.layers().len() != 0
+        || tree.layers().contains(root)
+        || tree.portal_host(root).is_some()
+        || tree.exit_snapshot_portal_space(root).is_some()
+        || tree.has_active_animations()
+        || tree.has_anim_frame_request()
+        || tree.motion.flips.running()
+        || tree.has_translation_motion()
+    {
+        Some(SubtreeMissReason::UnsupportedFeature)
+    } else {
+        None
+    };
+    if !*bypass_subtrees && subtree_block.is_none() {
+        subtrees.begin(FrameInputs::new(
+            tree,
+            root,
+            mapping,
+            grid,
+            scale_factor,
+            out.font_scope(),
+            [plain_geometry, has_quad_details],
+        ));
+    }
+    let plain_subtrees =
+        plain_geometry && !has_quad_details && !has_clip_paths && !has_color_matrices;
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
@@ -703,8 +863,17 @@ fn extract_impl<const PUBLIC: bool>(
     let mut index = 0;
     let mut preview = None;
     let mut preview_includes_root = false;
+    let mut capture: Option<Capture> = None;
     loop {
-        while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
+        loop {
+            if let Some(capture) = capture
+                .take_if(|capture| capture.end == index && capture.scope_depth == scopes.len())
+            {
+                last_stats.miss(subtrees.rich.finish(capture, out, damage.as_deref()));
+            }
+            let Some(scope) = scopes.pop_if(|scope| scope.end == index) else {
+                break;
+            };
             ctx = scope.parent;
             focus_clips.truncate(ctx.focus_clip_count);
             if scope.pops == [false; 6] && scope.overlay.is_none() {
@@ -757,6 +926,74 @@ fn extract_impl<const PUBLIC: bool>(
             break;
         };
         let PaintNode { id, end, .. } = node;
+        if node.cache_candidate && !*bypass_subtrees && preview.is_none() && capture.is_none() {
+            if let Some(reason) = subtree_block {
+                last_stats.miss(reason);
+            } else {
+                if plain_subtrees
+                    && ctx.clip.is_none()
+                    && ctx.opacity == 1.0
+                    && ctx.space.world == TransformSpace::IDENTITY
+                {
+                    match subtrees.emit(
+                        tree,
+                        order,
+                        index..end,
+                        ctx.layout_origin,
+                        out,
+                        damage.as_deref_mut(),
+                    ) {
+                        Outcome::Hit => {
+                            last_stats.subtree_hits += 1;
+                            index = end;
+                            continue;
+                        }
+                        Outcome::Rebuilt(reason) => {
+                            last_stats.miss(reason);
+                            index = end;
+                            continue;
+                        }
+                        Outcome::Unsupported => {}
+                    }
+                }
+                let context = ProbeContext {
+                    parent: ctx,
+                    transforms: has_transforms,
+                    root_font_size,
+                    list: out,
+                };
+                if subtrees
+                    .rich
+                    .probe
+                    .sample(tree, &order[index..end], index, context)
+                    .is_none()
+                {
+                    subtrees.rich.discard(id);
+                    last_stats.miss(SubtreeMissReason::UnsupportedFeature);
+                } else {
+                    let reason = subtrees.initial_reason();
+                    match subtrees
+                        .rich
+                        .try_replay(tree, id, reason, out, damage.as_deref_mut())
+                    {
+                        Ok(()) => {
+                            last_stats.subtree_hits += 1;
+                            index = end;
+                            continue;
+                        }
+                        Err(reason) => {
+                            capture = Some(subtrees.rich.capture(
+                                node,
+                                scopes.len(),
+                                out,
+                                damage.as_deref(),
+                                reason,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
         index += 1;
         if preview.is_none()
             && ctx.layout_origin.is_none()
@@ -792,7 +1029,7 @@ fn extract_impl<const PUBLIC: bool>(
         let frozen_portal = tree.exit_snapshot_portal_space(id);
         if preview.is_none() && (frozen_portal.is_some() || tree.portal_host(id).is_some()) {
             if let Some(scroll) = &mut scroll_paint {
-                scroll.unsupported = true;
+                scroll.unsupported = Some(ScrollPaintFallback::SurfaceLayers);
                 return;
             }
             let Some(((world, panel_clip), viewport)) = frozen_portal.or_else(|| {
@@ -929,7 +1166,7 @@ fn extract_impl<const PUBLIC: bool>(
                         (&style, bounds, bounds, opacity, true, text_allowed),
                         (&mut *text_cache, scale_factor, root_font_size),
                         None,
-                        out,
+                        (out, capture.as_ref().map(|_| &mut subtrees.rich)),
                     );
                 }
             }
@@ -1011,7 +1248,7 @@ fn extract_impl<const PUBLIC: bool>(
             && opacity < 1.0
         {
             // As new descendants enter the clip, overlap can create an isolation layer.
-            state.unsupported = true;
+            state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
             return;
         }
         let isolated = flags.isolation == Isolation::Isolate
@@ -1039,7 +1276,7 @@ fn extract_impl<const PUBLIC: bool>(
                 || !matches!(tree.kinds[id], NodeKind::Box)
                 || (ctx.scroll_group && (local.is_some() || clips || scroll.is_some())))
         {
-            state.unsupported = true;
+            state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
             return;
         }
         let mut group = None;
@@ -1048,22 +1285,29 @@ fn extract_impl<const PUBLIC: bool>(
             && scroll_axes != [false; 2]
         {
             let (Some(shift), Some(real_clip)) = (translation, descendant_clip) else {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             };
             if ctx.scroll_group || child_clip.is_none() {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             }
             let visual = tree.visual_scroll_offset(id);
-            let anchor = std::array::from_fn(|axis| {
-                if scroll_axes[axis] {
-                    (visual[axis] * scale_factor / SCROLL_OVERSCAN).round() * SCROLL_OVERSCAN
-                        / scale_factor
-                } else {
-                    0.0
-                }
-            });
+            let quantized = || {
+                std::array::from_fn(|axis| {
+                    if scroll_axes[axis] {
+                        (visual[axis] * scale_factor / SCROLL_OVERSCAN).round() * SCROLL_OVERSCAN
+                            / scale_factor
+                    } else {
+                        0.0
+                    }
+                })
+            };
+            let anchor = hooks
+                .scroll_anchors
+                .get(state.groups.len())
+                .filter(|group| group.node == id)
+                .map_or_else(quantized, |group| group.anchor);
             let pad = (SCROLL_OVERSCAN + 2.0) / scale_factor;
             let insets = BorderWidths([
                 if scroll_axes[0] { pad } else { 0.0 },
@@ -1078,7 +1322,7 @@ fn extract_impl<const PUBLIC: bool>(
                 .compose(TransformSpace::Affine(anchor_transform));
             descendant_clip = Some(real_clip.outset(insets, 0.0));
             if !shift.into_iter().chain(anchor).all(f32::is_finite) || !pad.is_finite() {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             }
             group = Some(ScrollGroup {
@@ -1150,6 +1394,9 @@ fn extract_impl<const PUBLIC: bool>(
                             .is_some_and(|snap| visible(snap.rect(draw_bounds)))
             });
         let hidden_text = text_allowed && !visible && drawable && tree.text_content(id).is_some();
+        if hidden_text && let Some(capture) = &mut capture {
+            capture.disable();
+        }
         let visible_stroke = if !visible
             && drawable
             && let NodeKind::Icon(icon) = &tree.kinds[id]
@@ -1186,7 +1433,7 @@ fn extract_impl<const PUBLIC: bool>(
                 (&style, draw_bounds, bounds, opacity, visible, text_allowed),
                 text,
                 Some(sample),
-                out,
+                (out, capture.as_ref().map(|_| &mut subtrees.rich)),
             );
         }
         hooks.record_text(id, text_start, out);
@@ -1249,8 +1496,11 @@ fn extract_impl<const PUBLIC: bool>(
     if mapped_clip.is_some() {
         out.extend_commands([PopClip, PopTransform]);
     }
+    if !*bypass_subtrees && subtree_block.is_none() {
+        subtrees.end_frame();
+    }
     if let Some(damage) = damage {
-        damage.finish(key, out, text_cache, scale_factor);
+        last_stats.damage = damage.finish(key, out, text_cache, scale_factor);
     }
 }
 
@@ -1574,12 +1824,17 @@ fn paint_node_background(
     bounds: Rect,
     opacity: f32,
     out: &mut DrawList,
+    cache: Option<&mut RichCache>,
 ) {
     let background = tree.themed_background(id);
     let (gradient, image) = if background == Default::default() {
         (None, None)
     } else {
-        tree.resolve_themed_background(id, background, out)
+        let slots = tree.resolve_themed_background(id, background, out);
+        if let Some(cache) = cache {
+            cache.bind_theme(id, out.commands().len(), slots);
+        }
+        slots
     };
     let view = style.decoration.map(|data| {
         let mut view = data.as_view();
@@ -1695,7 +1950,7 @@ fn paint_node(
     ),
     (text_cache, scale, root_font_size): (&mut TextLayoutCache, f32, f32),
     sample: Option<ProjectedBox>,
-    out: &mut DrawList,
+    (out, cache): (&mut DrawList, Option<&mut RichCache>),
 ) {
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
         out.push(DrawCmd::BackdropBlur {
@@ -1707,7 +1962,7 @@ fn paint_node(
         });
     }
     if visible {
-        paint_node_background(tree, id, style, bounds, opacity, out);
+        paint_node_background(tree, id, style, bounds, opacity, out, cache);
     }
     let tint = || style.visual.tint.modulate_alpha(opacity);
     let paint_fallback = |out: &mut DrawList| {

@@ -487,6 +487,10 @@ impl WgpuUiRenderer {
                     };
                     match source {
                         GlyphSource::Text(glyphs, private) => {
+                            let eviction_limit = pass
+                                .signature
+                                .admission
+                                .glyph_evictions(pass.signature.sandbox);
                             let (public_atlas, private_atlas, restricted) =
                                 if let Some(sandbox) = sandbox {
                                     (&mut sandbox.public, &mut sandbox.private, true)
@@ -494,7 +498,7 @@ impl WgpuUiRenderer {
                                     (&mut self.atlas, &mut self.private_atlas, false)
                                 };
                             let atlas = if private {
-                                private_atlas
+                                let atlas = private_atlas
                                     .get_or_insert_with(|| {
                                         let linear = &self.samplers[&TextureSamplerDesc::LINEAR];
                                         let mut atlas = GlyphAtlas::new(
@@ -511,14 +515,17 @@ impl WgpuUiRenderer {
                                             },
                                         });
                                         if restricted {
-                                            atlas.max_evictions = 0;
                                             atlas.max_new_glyphs = 16;
                                         }
                                         atlas.begin_frame();
                                         Box::new(atlas)
                                     })
-                                    .as_mut()
+                                    .as_mut();
+                                atlas.max_evictions =
+                                    super::prepare::private_eviction_limit(pass.signature);
+                                atlas
                             } else {
+                                public_atlas.max_evictions = eviction_limit;
                                 public_atlas
                             };
                             let modulations = list.glyph_modulations(raw_source);
@@ -561,9 +568,15 @@ impl WgpuUiRenderer {
                             let icon_bounds =
                                 icon_raster_bounds(icon.fit_rect(bounds), snap, raster);
                             let mut clipped = None;
-                            let atlas = sandbox
-                                .as_mut()
-                                .map_or(&mut self.atlas, |sandbox| &mut sandbox.public);
+                            let eviction_limit = pass
+                                .signature
+                                .admission
+                                .glyph_evictions(pass.signature.sandbox);
+                            let atlas = match sandbox {
+                                Some(sandbox) => &mut sandbox.public,
+                                None => &mut self.atlas,
+                            };
+                            atlas.max_evictions = eviction_limit;
                             let tile = atlas.icon_tile(
                                 &self.device,
                                 icon,
@@ -986,6 +999,77 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn whole_prepare_hit_keeps_a_recently_used_page_ahead_of_a_colder_page() {
+        use fret_render::UiSurface;
+
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let target = super::super::PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        renderer.atlas.max_page_extent = 32;
+        renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
+            max_pages: 2,
+            max_bytes: 2 * 32 * 32,
+        });
+        let surface = UiSurface::Offscreen {
+            width: 64.0,
+            height: 64.0,
+            scale_factor: 1.0,
+        };
+        let list = || {
+            let icon = Icon::new([fret_render::IconPath::new(
+                "M0 0H24V24H0Z",
+                fret_render::IconStyle::Fill,
+            )]);
+            let mut list = DrawList::new();
+            list.push_icon(&icon, Rect::new(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+            list
+        };
+        let hot = list();
+        let cold = list();
+        let incoming = list();
+        let mut hot_pass = renderer.create_pass_state();
+        let mut cold_pass = renderer.create_pass_state();
+        let prepare = |renderer: &mut WgpuUiRenderer, state: &mut crate::UiPassState, list| {
+            renderer
+                .prepare(state, &queue, list, target, surface)
+                .unwrap()
+        };
+        assert_eq!(
+            prepare(&mut renderer, &mut hot_pass, &hot).atlas_rasterizations,
+            1
+        );
+        assert_eq!(
+            prepare(&mut renderer, &mut cold_pass, &cold).atlas_rasterizations,
+            1
+        );
+        assert_eq!(
+            prepare(&mut renderer, &mut hot_pass, &hot).instance_upload_bytes,
+            0
+        );
+        assert!(hot_pass.prepared.as_ref().unwrap().whole_prepare_hit);
+        hot_pass.clear_glyph_pins();
+        cold_pass.clear_glyph_pins();
+
+        let mut probe = renderer.create_pass_state();
+        assert_eq!(
+            prepare(&mut renderer, &mut probe, &incoming).glyph_evictions,
+            1
+        );
+        assert_eq!(
+            prepare(&mut renderer, &mut probe, &hot).atlas_rasterizations,
+            0
+        );
+        assert_eq!(
+            prepare(&mut renderer, &mut probe, &cold).atlas_rasterizations,
+            1
+        );
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

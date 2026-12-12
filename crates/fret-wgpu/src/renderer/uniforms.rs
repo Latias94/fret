@@ -58,6 +58,8 @@ pub(super) struct Uniforms {
     buffer: Option<wgpu::Buffer>,
     binding: Option<wgpu::BindGroup>,
     slots: Vec<Slot>,
+    views: Vec<StagedView>,
+    extra_view: Option<StagedView>,
     scratch: Vec<u8>,
     transforms: Vec<Matrix>,
     capacity: CapacityWindow<3>,
@@ -73,11 +75,22 @@ struct Slot {
     pin: Arc<()>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct UniformRange {
     pub binding: wgpu::BindGroup,
     pub pin: Arc<()>,
     start: u32,
     stride: u32,
+    end: u64,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+struct StagedView {
+    globals: Globals,
+    range: UniformRange,
+    selected: bool,
+    pending: bool,
 }
 
 impl UniformRange {
@@ -89,6 +102,8 @@ impl UniformRange {
 impl Uniforms {
     pub fn update_geometry(&mut self, transforms: &[Matrix], storage_resized: bool) {
         if self.transforms != transforms {
+            self.views.clear();
+            self.extra_view = None;
             self.transforms.clear();
             self.transforms.extend_from_slice(transforms);
             for slot in &mut self.slots {
@@ -96,8 +111,92 @@ impl Uniforms {
             }
         }
         if storage_resized {
+            self.views.clear();
+            self.extra_view = None;
             self.binding = None;
         }
+    }
+
+    pub fn begin_views(&mut self) {
+        self.extra_view = None;
+        for view in &mut self.views {
+            view.selected = false;
+        }
+    }
+
+    pub fn finish_views(&mut self) {
+        self.views.retain(|view| view.selected);
+    }
+
+    pub fn submit_views(&mut self) {
+        for view in self.views.iter_mut().chain(self.extra_view.iter_mut()) {
+            view.pending = false;
+        }
+    }
+
+    pub fn discard_pending_views(&mut self) {
+        self.views.retain(|view| !view.pending);
+        self.extra_view.take_if(|view| view.pending);
+    }
+
+    pub fn ready_view(&self, globals: Globals) -> Result<UniformRange, RenderError> {
+        self.views
+            .iter()
+            .chain(self.extra_view.iter())
+            .find(|view| !view.pending && view.globals == globals)
+            .map(|view| view.range.clone())
+            .ok_or(RenderError::RingUploadRequired)
+    }
+
+    pub fn stage_extra_view(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: (&wgpu::BindGroupLayout, &FrameBuffers),
+        globals: Globals,
+        upload: &mut impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError> {
+        if let Some(view) = self
+            .views
+            .iter()
+            .chain(self.extra_view.iter())
+            .find(|view| view.globals == globals)
+        {
+            self.frame_end = self.frame_end.max(view.range.end as usize);
+            self.frame_bytes = self.frame_bytes.max(view.range.bytes as usize);
+            return Ok(());
+        }
+        self.extra_view = None;
+        let range = self.acquire_with(device, bindings, globals, false, upload)?;
+        self.extra_view = Some(StagedView {
+            globals,
+            range,
+            selected: false,
+            pending: true,
+        });
+        Ok(())
+    }
+
+    pub fn stage_view(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: (&wgpu::BindGroupLayout, &FrameBuffers),
+        globals: Globals,
+        upload: &mut impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError> {
+        if let Some(view) = self.views.iter_mut().find(|view| view.globals == globals) {
+            view.selected = true;
+            self.frame_end = self.frame_end.max(view.range.end as usize);
+            self.frame_bytes = self.frame_bytes.max(view.range.bytes as usize);
+        } else {
+            let range = self.acquire_with(device, bindings, globals, false, upload)?;
+            self.views.push(StagedView {
+                globals,
+                range,
+                selected: true,
+                pending: true,
+            });
+        }
+        Ok(())
     }
 
     pub fn observe_prepare(&mut self, device: &wgpu::Device) {
@@ -123,6 +222,8 @@ impl Uniforms {
             // Recorded passes retain their bindings even if this ring starts a new buffer.
             self.buffer = (size != 0).then(|| uniform_buffer(device, size));
             self.binding = None;
+            self.views.clear();
+            self.extra_view = None;
             self.slots.clear();
             self.slots.shrink_to(4);
         }
@@ -133,6 +234,26 @@ impl Uniforms {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (layout, buffers): (&wgpu::BindGroupLayout, &FrameBuffers),
         globals: Globals,
+    ) -> Result<UniformRange, RenderError> {
+        self.acquire_with(
+            device,
+            (layout, buffers),
+            globals,
+            true,
+            |buffer, offset, bytes| {
+                queue.write_buffer(buffer, offset, bytes);
+                Ok(())
+            },
+        )
+    }
+
+    fn acquire_with(
+        &mut self,
+        device: &wgpu::Device,
+        (layout, buffers): (&wgpu::BindGroupLayout, &FrameBuffers),
+        globals: Globals,
+        publish: bool,
+        mut upload: impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
     ) -> Result<UniformRange, RenderError> {
         let limits = device.limits();
         let alignment = u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
@@ -161,7 +282,7 @@ impl Uniforms {
                 start = 0;
             }
             let end = start + bytes;
-            let buffer = self.buffer.as_ref().expect("allocated uniform ring");
+            let buffer = self.buffer.as_ref().ok_or(RenderError::UniformBufferFull)?;
             self.scratch.resize(bytes as usize, 0);
             let mut data = globals;
             for (record, &transform) in self
@@ -172,22 +293,27 @@ impl Uniforms {
                 data.local_transform = transform;
                 record[..size_of::<Globals>()].copy_from_slice(bytemuck::bytes_of(&data));
             }
-            queue.write_buffer(buffer, start, &self.scratch);
-            self.slots
-                .retain(|slot| slot.end <= start || slot.start >= end);
-            let index = self.slots.partition_point(|slot| slot.start < start);
+            upload(buffer, start, &self.scratch)?;
+            let index = self.slots.partition_point(|slot| slot.end <= start);
+            let end_index = self.slots.partition_point(|slot| slot.start < end);
+            let pin = self
+                .slots
+                .drain(index..end_index)
+                .next()
+                .map(|slot| slot.pin)
+                .unwrap_or_default();
             self.slots.insert(
                 index,
                 Slot {
                     start,
                     end,
-                    globals: Some(globals),
-                    pin: Arc::new(()),
+                    globals: publish.then_some(globals),
+                    pin,
                 },
             );
             &self.slots[index]
         };
-        let buffer = self.buffer.as_ref().expect("allocated uniform ring");
+        let buffer = self.buffer.as_ref().ok_or(RenderError::UniformBufferFull)?;
         let binding = self
             .binding
             .get_or_insert_with(|| buffers.bind_group(device, layout, buffer));
@@ -198,6 +324,8 @@ impl Uniforms {
             pin: Arc::clone(&slot.pin),
             start: slot.start as u32,
             stride: stride as u32,
+            end: slot.end,
+            bytes,
         })
     }
 
@@ -227,4 +355,123 @@ fn uniform_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
 
 pub(super) fn binding_size() -> NonZeroU64 {
     NonZeroU64::new(size_of::<Globals>() as u64).expect("nonempty globals")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_thousand_staged_projections_reuse_uniform_buffers_after_their_draws_complete() {
+    use crate::{
+        FrameRingUpload, PassTargetKey, StagingRing, UiRenderPass, WgpuUiRenderer, ortho_projection,
+    };
+    use fret_render::{Color, DrawList, Rect, UiSurface, font_resolver};
+
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut ring = StagingRing::new(&device);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let extent = [16, 16];
+    let viewport = [0.0, 0.0, 16.0, 16.0, 0.0, 1.0];
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut list = DrawList::new();
+    list.push_quad(
+        Rect::new(2.0, 2.0, 8.0, 8.0),
+        Color::WHITE,
+        Default::default(),
+        1.0,
+        Default::default(),
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    ring.begin_frame().unwrap();
+    let token = renderer
+        .prepare_with_ring(
+            &mut state,
+            &list,
+            PassTargetKey::new(format),
+            UiSurface::Offscreen {
+                width: 16.0,
+                height: 16.0,
+                scale_factor: 1.0,
+            },
+            &font_resolver(|_| None),
+            FrameRingUpload {
+                encoder: &mut encoder,
+                ring: &mut ring,
+            },
+        )
+        .unwrap();
+    ring.finish(&mut encoder).unwrap();
+    queue.submit([encoder.finish()]);
+    token.confirm_submitted();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let baseline = device.get_internal_counters().hal.buffers.read();
+    assert!(baseline > 0);
+    for frame in 0..1_001 {
+        let mut projection = ortho_projection(16.0, 16.0);
+        projection[3][0] += (frame + 1) as f32 / 2048.0;
+        let mut upload = device.create_command_encoder(&Default::default());
+        ring.begin_frame().unwrap();
+        let token = renderer
+            .stage_view_with_ring(
+                &mut state,
+                (extent, viewport),
+                Some(projection),
+                FrameRingUpload {
+                    encoder: &mut upload,
+                    ring: &mut ring,
+                },
+            )
+            .unwrap();
+        ring.finish(&mut upload).unwrap();
+        queue.submit([upload.finish()]);
+        token.confirm_submitted();
+        let mut draw = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = draw.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer
+                .render_with_projection(
+                    &state,
+                    &mut UiRenderPass::new(&mut pass, extent),
+                    projection,
+                )
+                .unwrap();
+        }
+        queue.submit([draw.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let uniforms = state.uniforms.get_mut().unwrap();
+        assert_eq!(uniforms.views.len(), 1);
+        assert!(uniforms.extra_view.is_some());
+        assert!(uniforms.slots.len() <= 2);
+        assert!(device.get_internal_counters().hal.buffers.read() <= baseline + 1);
+        assert_eq!(ring.resident_chunks(), 1);
+    }
 }

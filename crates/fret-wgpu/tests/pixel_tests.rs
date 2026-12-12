@@ -30,6 +30,8 @@ mod render_slots;
 mod screen_polish;
 #[path = "support/sprite_sampling.rs"]
 mod sprite_sampling;
+#[path = "support/staging_ring.rs"]
+mod staging_ring;
 #[path = "support/vector_icon.rs"]
 mod vector_icon;
 
@@ -475,7 +477,8 @@ fn assert_no_upload(stats: FrameStats) {
 }
 
 fn headless_gpu() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let instance = wgpu::Instance::default();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("headless GPU adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))

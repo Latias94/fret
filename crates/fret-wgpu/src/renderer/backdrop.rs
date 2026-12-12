@@ -12,11 +12,12 @@ use super::layers::{
     LayerPass, PixelRegion, RecordTarget, attachment_extent, attachment_texture, texture_bytes,
 };
 use super::pipeline::{LayerBlendPipelines, pipeline};
-use super::record::screen_projection;
+use super::record::{CaptureSlots, screen_projection};
 use super::{
     Bounds, Geometry, Material, PassTargetKey, Pipeline, RenderError, ResourceRevisions,
     TextureSamplerDesc, UiPassState, WgpuUiRenderer, bucket_extent,
 };
+use crate::StagingRing;
 
 const FILTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const ROOT_CAPTURE_USAGE: Usage = Usage::RENDER_ATTACHMENT
@@ -38,8 +39,33 @@ pub enum BackdropSource<'a> {
 }
 
 impl PassTargetKey {
-    pub(super) fn backdrop_prefix(self) -> Self {
+    /// The single-sample, depthless target used for root backdrop prefix replay.
+    pub fn backdrop_prefix(self) -> Self {
         Self::new(self.color_format()).with_cull_mode(self.cull_mode())
+    }
+}
+
+pub(super) struct CaptureUploads<'a> {
+    pub(super) queue: Option<wgpu::Queue>,
+    pub(super) ring: Option<&'a mut StagingRing>,
+}
+
+impl CaptureUploads<'_> {
+    fn write(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffer: &wgpu::Buffer,
+        bytes: &[u8],
+    ) -> Result<bool, RenderError> {
+        if let Some(ring) = &mut self.ring {
+            ring.copy_buffer(encoder, buffer, 0, bytes)?;
+            Ok(true)
+        } else if let Some(queue) = &self.queue {
+            queue.write_buffer(buffer, 0, bytes);
+            Ok(false)
+        } else {
+            Err(RenderError::RingUploadRequired)
+        }
     }
 }
 
@@ -227,6 +253,8 @@ pub(super) struct FilterBinding {
     pub(super) pin: Arc<()>,
     uniform: wgpu::Buffer,
     params: FilterParams,
+    valid: bool,
+    pending: bool,
 }
 
 #[derive(Debug)]
@@ -254,10 +282,13 @@ impl FilterBindings {
     fn update(
         &mut self,
         renderer: &WgpuUiRenderer,
-        queue: &wgpu::Queue,
+        (encoder, uploads): (&mut wgpu::CommandEncoder, &mut CaptureUploads<'_>),
         params: FilterParams,
-    ) -> &FilterBinding {
-        self.current = if let Some(index) = self.slots.iter().position(|slot| slot.params == params)
+    ) -> Result<&FilterBinding, RenderError> {
+        self.current = if let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| slot.valid && slot.params == params)
         {
             index
         } else {
@@ -268,17 +299,28 @@ impl FilterBindings {
                 .iter()
                 .position(|slot| Arc::strong_count(&slot.pin) == 1)
             {
-                self.slots[index].params = params;
                 index
             } else {
                 self.slots
                     .push(renderer.filter_binding(&self.source, &self.filtered, params));
                 self.slots.len() - 1
             };
-            queue.write_buffer(&self.slots[index].uniform, 0, bytemuck::bytes_of(&params));
+            let slot = &mut self.slots[index];
+            slot.valid = false;
+            slot.pending = uploads.write(encoder, &slot.uniform, bytemuck::bytes_of(&params))?;
+            slot.params = params;
+            slot.valid = true;
             index
         };
-        self.current()
+        Ok(self.current())
+    }
+
+    fn resolve_uploads(&mut self, submitted: bool) {
+        for slot in &mut self.slots {
+            if std::mem::take(&mut slot.pending) {
+                slot.valid = submitted;
+            }
+        }
     }
 }
 
@@ -335,10 +377,10 @@ impl Capture {
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        (source, queue): (&wgpu::Texture, &wgpu::Queue),
+        (source, uploads): (&wgpu::Texture, &mut CaptureUploads<'_>),
         key: CaptureKey,
         pins: &mut Vec<Arc<()>>,
-    ) {
+    ) -> Result<(), RenderError> {
         let mut copy = source.as_image_copy();
         [copy.origin.x, copy.origin.y] = key.region.origin;
         encoder.copy_texture_to_texture(
@@ -354,7 +396,7 @@ impl Capture {
         for (index, pass) in self.passes.iter_mut().enumerate() {
             let binding = pass.bindings.update(
                 renderer,
-                queue,
+                (encoder, uploads),
                 FilterParams {
                     step: if index == key.reductions as usize + 1 {
                         [0.0, 1.0]
@@ -367,7 +409,7 @@ impl Capture {
                     extent,
                     ..FilterParams::default()
                 },
-            );
+            )?;
             let pipeline = if index < key.reductions as usize {
                 extent = extent.map(|side| side.div_ceil(2));
                 &pipelines.reduce
@@ -378,7 +420,7 @@ impl Capture {
         }
         self.composite.update(
             renderer,
-            queue,
+            (encoder, uploads),
             FilterParams {
                 offset: key.region.origin.map(|value| value as f32),
                 step: [(1 << key.reductions) as f32; 2],
@@ -388,7 +430,8 @@ impl Capture {
                 extent: key.region.size,
                 ..FilterParams::default()
             },
-        );
+        )?;
+        Ok(())
     }
 }
 
@@ -414,6 +457,22 @@ pub(super) struct BackdropState {
 }
 
 impl BackdropState {
+    pub(super) fn reads_root(&self) -> bool {
+        self.reads_root
+    }
+
+    pub(super) fn resolve_uploads(&mut self, submitted: bool) {
+        for capture in self.captures.iter_mut().flatten() {
+            for pass in &mut capture.passes {
+                pass.bindings.resolve_uploads(submitted);
+            }
+            capture.composite.resolve_uploads(submitted);
+        }
+        for seed in self.seeds.values_mut() {
+            seed.bindings.resolve_uploads(submitted);
+        }
+    }
+
     pub(super) fn prepare_prefix(
         &mut self,
         renderer: &mut WgpuUiRenderer,
@@ -441,7 +500,6 @@ impl BackdropState {
         let prefix = batches[..end].iter().enumerate().filter(|(_, batch)| {
             batch.key.scope == 0
                 && match batch.key.pipeline {
-                    Pipeline::RenderSlot(_) => false,
                     Pipeline::Layer(id) => geometry.layers.draws[id as usize].pixels.is_some(),
                     _ => true,
                 }
@@ -590,11 +648,11 @@ impl BackdropState {
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        source: (&wgpu::Texture, &wgpu::Queue),
+        source: (&wgpu::Texture, &mut CaptureUploads<'_>),
         id: usize,
         draw: BackdropDraw,
         (target, scale, max_dimension): (RecordTarget, f32, u32),
-    ) -> ([u32; 2], u32) {
+    ) -> Result<([u32; 2], u32), RenderError> {
         let key = draw.capture(target, scale);
         let bucket = capture_extent(key.region.size, Some(self), id, max_dimension);
         let slot = &mut self.captures[id];
@@ -605,24 +663,20 @@ impl BackdropState {
         }) {
             *slot = Some(Capture::new(renderer, key, bucket));
         }
-        slot.as_mut().expect("allocated capture").record(
-            renderer,
-            encoder,
-            source,
-            key,
-            &mut self.prepass_pins,
-        );
-        (key.region.size, key.reductions + 2)
+        slot.as_mut()
+            .ok_or(RenderError::LayersNotPrepared)?
+            .record(renderer, encoder, source, key, &mut self.prepass_pins)?;
+        Ok((key.region.size, key.reductions + 2))
     }
 
     pub(super) fn seed(
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
-        (id, queue): (usize, &wgpu::Queue),
+        (id, uploads): (usize, &mut CaptureUploads<'_>),
         parent: &LayerPass,
         child: &LayerPass,
-    ) {
+    ) -> Result<(), RenderError> {
         let bindings = || FilterBindings::new(parent.view(), parent.view());
         let seed = self.seeds.entry(id).or_insert_with(|| Seed {
             bindings: bindings(),
@@ -634,7 +688,7 @@ impl BackdropState {
         seed.used = true;
         let binding = seed.bindings.update(
             renderer,
-            queue,
+            (encoder, uploads),
             FilterParams {
                 offset: std::array::from_fn(|i| {
                     (i64::from(child.target.pixels.origin[i])
@@ -645,7 +699,7 @@ impl BackdropState {
                 extent: parent.target.pixels.size,
                 ..FilterParams::default()
             },
-        );
+        )?;
         let pipelines = renderer
             .backdrop_pipelines
             .as_ref()
@@ -658,6 +712,7 @@ impl BackdropState {
             child.target.pixels.size,
             &mut self.prepass_pins,
         );
+        Ok(())
     }
 }
 
@@ -1075,6 +1130,8 @@ impl WgpuUiRenderer {
             pin: Arc::new(()),
             uniform,
             params,
+            valid: false,
+            pending: false,
         }
     }
 
@@ -1082,14 +1139,16 @@ impl WgpuUiRenderer {
         &self,
         state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
-        size: [u32; 2],
-        scissor: [u32; 4],
+        (size, scissor): ([u32; 2], [u32; 4]),
         source: BackdropSource<'_>,
+        uploads: &mut CaptureUploads<'_>,
+        slots: Option<&mut CaptureSlots<'_>>,
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
         let projection = screen_projection(frame.signature.logical_size, frame.signature.target);
         let mut target = RecordTarget::root(state, frame, size, projection);
         target.key = frame.signature.target.backdrop_prefix();
+        target.backdrop_prefix = true;
         target.scissor = scissor;
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
         {
@@ -1118,6 +1177,7 @@ impl WgpuUiRenderer {
             encoder,
             LayerPass::new(target, view, load, 0..state.resources.len()),
             &mut parents,
+            (uploads, slots),
         );
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
         parents.clear();

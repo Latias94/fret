@@ -7,9 +7,11 @@ use fret_render::{
 };
 use wgpu::{Color, LoadOp, TextureUsages as Usage};
 
+use super::backdrop::CaptureUploads;
 use super::instances::{ImageInstance, unit_opacity};
 use super::record::{
-    full_scissor, full_viewport, validate_backdrop_extent, validate_backdrop_viewport,
+    CaptureSlots, RenderSlotCall, full_scissor, full_viewport, validate_backdrop_extent,
+    validate_backdrop_viewport,
 };
 use super::snap::screen_plane;
 use super::{
@@ -17,7 +19,7 @@ use super::{
     PassTargetKey, Pipeline, PreparedPass, RenderError, TextureSamplerDesc, UiPassState,
     WgpuUiRenderer, mul, ortho_projection, texture_binding,
 };
-use crate::{UiRenderPass, batch::Batch};
+use crate::{FrameRingUpload, UiRenderPass, batch::Batch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelRegion {
@@ -77,6 +79,7 @@ pub(super) struct RecordTarget {
     pub(super) is_layer: bool,
     pub(super) coverage_only: bool,
     pub(super) scene_underlay: bool,
+    pub(super) backdrop_prefix: bool,
 }
 
 impl RecordTarget {
@@ -99,10 +102,11 @@ impl RecordTarget {
             is_layer: false,
             coverage_only: false,
             scene_underlay: false,
+            backdrop_prefix: false,
         }
     }
 
-    fn layer(key: PassTargetKey, pixels: PixelRegion, scale: f32) -> Self {
+    pub(super) fn layer(key: PassTargetKey, pixels: PixelRegion, scale: f32) -> Self {
         let rect = pixels.logical(scale);
         let mut translation = IDENTITY;
         translation[3] = [-rect.x, -rect.y, 0.0, 1.0];
@@ -118,6 +122,7 @@ impl RecordTarget {
             is_layer: true,
             coverage_only: false,
             scene_underlay: false,
+            backdrop_prefix: false,
         }
     }
 
@@ -626,14 +631,15 @@ impl LayerState {
     }
 }
 
-/// A recorded layer prepass. Submit its encoder, then confirm the submission.
-/// Dropping an unconfirmed recording makes the next cached prepass encode it again.
+/// A recorded layer prepass. Confirm after checking that its submission was accepted.
+/// Dropping or aborting an unconfirmed prepass makes the next prepass encode it again.
 #[must_use = "submit the prepass encoder and confirm its submission"]
 #[derive(Debug)]
 pub struct LayerPrepass<'state> {
     state: &'state mut UiPassState,
     candidate: Option<[u32; 2]>,
     recorded: bool,
+    staged_backdrop: bool,
 }
 
 impl LayerPrepass<'_> {
@@ -642,15 +648,30 @@ impl LayerPrepass<'_> {
         self.state
     }
 
-    /// Confirms submission of the prepass so its cached attachment can be reused.
-    pub fn submitted(mut self, _submission: &wgpu::SubmissionIndex) {
+    /// Acknowledges an accepted submission. Check errors before calling this method.
+    /// A wgpu submission index alone does not prove acceptance.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        self.confirm_submitted();
+    }
+
+    /// Publishes the prepass after checking acceptance with [`crate::submit_checked`]
+    /// or the caller's submission error scopes.
+    pub fn confirm_submitted(mut self) {
         if let Some(extent) = self.candidate
             && let Some(layers) = &mut self.state.layers
         {
             layers.confirmed = Some(extent);
         }
+        if self.staged_backdrop
+            && let Some(backdrop) = &mut self.state.backdrop
+        {
+            backdrop.resolve_uploads(true);
+        }
         self.recorded = false;
     }
+
+    /// Rejects the prepass. Discard its encoder if it was never submitted.
+    pub fn abort(self) {}
 }
 
 impl Drop for LayerPrepass<'_> {
@@ -658,8 +679,12 @@ impl Drop for LayerPrepass<'_> {
         if self.recorded {
             if let Some(layers) = &mut self.state.layers {
                 layers.ready = false;
+                layers.confirmed = None;
             }
             if let Some(backdrop) = &mut self.state.backdrop {
+                if self.staged_backdrop {
+                    backdrop.resolve_uploads(false);
+                }
                 backdrop.invalidate();
             }
         }
@@ -738,6 +763,7 @@ impl WgpuUiRenderer {
             state,
             candidate,
             recorded: !reused,
+            staged_backdrop: false,
         })
     }
 
@@ -751,7 +777,7 @@ impl WgpuUiRenderer {
     /// clear the destination within that footprint.
     /// `source` supplies the preceding scene when any backdrop is visible. With no visible
     /// isolated scopes or backdrop captures, this returns without encoding or allocating resources.
-    /// The root backdrop capture does not invoke render slots or include their draws.
+    /// To include host draws in the root capture, use [`Self::prepare_layers_with_slots`].
     /// Root custom materials replayed into a backdrop capture also need a pipeline for the
     /// single-sampled, depthless scene color target with the main target's cull mode.
     pub fn prepare_layers(
@@ -786,6 +812,147 @@ impl WgpuUiRenderer {
         scissor: [u32; 4],
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
+        self.prepare_layers_inner(
+            state,
+            encoder,
+            (attachment_size, viewport, scissor),
+            source,
+            None,
+            None,
+        )
+    }
+
+    /// Records layer prepasses and replays visible root slots before a root scene reader.
+    /// The callback may run again in the main pass. Use a replay-safe callback and a pipeline
+    /// built for [`PassTargetKey::backdrop_prefix`], not the main pass's depth or MSAA state.
+    pub fn prepare_layers_with_slots(
+        &self,
+        state: &mut UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        attachment_size: [u32; 2],
+        source: BackdropSource<'_>,
+        slots: impl for<'pass> FnMut(RenderSlotCall, &mut wgpu::RenderPass<'pass>),
+    ) -> Result<(), RenderError> {
+        self.prepare_layers_with_viewport_and_slots(
+            state,
+            encoder,
+            attachment_size,
+            (
+                full_viewport(attachment_size),
+                full_scissor(attachment_size),
+            ),
+            source,
+            slots,
+        )
+    }
+
+    /// Like [`Self::prepare_layers_with_viewport`], but also replays visible root slots using
+    /// the same viewport and effective scissor as the main UI pass.
+    pub fn prepare_layers_with_viewport_and_slots(
+        &self,
+        state: &mut UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        attachment_size: [u32; 2],
+        (viewport, scissor): ([f32; 6], [u32; 4]),
+        source: BackdropSource<'_>,
+        mut slots: impl for<'pass> FnMut(RenderSlotCall, &mut wgpu::RenderPass<'pass>),
+    ) -> Result<(), RenderError> {
+        self.prepare_layers_inner(
+            state,
+            encoder,
+            (attachment_size, viewport, scissor),
+            source,
+            None,
+            Some(&mut slots),
+        )
+    }
+
+    /// Records prepasses for a ring-prepared frame and stages any backdrop parameter changes
+    /// in this encoder. Draw using the token's state in the same encoder, or submit the
+    /// prepass before recording the main pass. Finish the ring before submission.
+    pub fn prepare_layers_with_ring<'state>(
+        &self,
+        state: &'state mut UiPassState,
+        upload: FrameRingUpload<'_>,
+        attachment_size: [u32; 2],
+        source: BackdropSource<'_>,
+    ) -> Result<LayerPrepass<'state>, RenderError> {
+        self.prepare_layers_staged(
+            state,
+            upload,
+            (
+                attachment_size,
+                full_viewport(attachment_size),
+                full_scissor(attachment_size),
+            ),
+            source,
+            None,
+        )
+    }
+
+    /// Like [`Self::prepare_layers_with_ring`], with explicit viewport, scissor and slot replay.
+    pub fn prepare_layers_with_ring_and_slots<'state>(
+        &self,
+        state: &'state mut UiPassState,
+        upload: FrameRingUpload<'_>,
+        attachment_size: [u32; 2],
+        (viewport, scissor): ([f32; 6], [u32; 4]),
+        source: BackdropSource<'_>,
+        mut slots: impl for<'pass> FnMut(RenderSlotCall, &mut wgpu::RenderPass<'pass>),
+    ) -> Result<LayerPrepass<'state>, RenderError> {
+        self.prepare_layers_staged(
+            state,
+            upload,
+            (attachment_size, viewport, scissor),
+            source,
+            Some(&mut slots),
+        )
+    }
+
+    fn prepare_layers_staged<'state>(
+        &self,
+        state: &'state mut UiPassState,
+        upload: FrameRingUpload<'_>,
+        region: ([u32; 2], [f32; 6], [u32; 4]),
+        source: BackdropSource<'_>,
+        slots: Option<&mut CaptureSlots<'_>>,
+    ) -> Result<LayerPrepass<'state>, RenderError> {
+        upload.ring.check_device(&self.device)?;
+        self.prepare_layers_inner(
+            state,
+            upload.encoder,
+            region,
+            source,
+            Some(upload.ring),
+            slots,
+        )
+        .inspect_err(|_| {
+            if let Some(layers) = &mut state.layers {
+                layers.ready = false;
+                layers.confirmed = None;
+            }
+            if let Some(backdrop) = &mut state.backdrop {
+                backdrop.resolve_uploads(false);
+                backdrop.invalidate();
+            }
+        })?;
+        Ok(LayerPrepass {
+            state,
+            candidate: None,
+            recorded: true,
+            staged_backdrop: true,
+        })
+    }
+
+    fn prepare_layers_inner(
+        &self,
+        state: &mut UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        (attachment_size, viewport, scissor): ([u32; 2], [f32; 6], [u32; 4]),
+        source: BackdropSource<'_>,
+        ring: Option<&mut crate::StagingRing>,
+        slots: Option<&mut CaptureSlots<'_>>,
+    ) -> Result<(), RenderError> {
         self.check_recording_state(state)?;
         let Some(frame) = &state.prepared else {
             return Ok(());
@@ -800,6 +967,10 @@ impl WgpuUiRenderer {
             return Ok(());
         }
         self.validate_attachment_size(attachment_size)?;
+        let mut uploads = CaptureUploads {
+            queue: frame.queue.clone(),
+            ring,
+        };
         let resident_before = state.offscreen_attachment_bytes();
         if let Some(backdrop) = &mut state.backdrop {
             validate_backdrop_viewport(attachment_size, viewport, scissor)?;
@@ -825,14 +996,21 @@ impl WgpuUiRenderer {
                 state,
                 encoder,
                 view,
-                target,
-                LoadOp::Clear(Color::TRANSPARENT),
+                (target, LoadOp::Clear(Color::TRANSPARENT)),
                 batches,
+                None,
             )
         })?;
         state.last_stats.layer_pass_count = layer_passes;
         if state.backdrop.is_some() {
-            self.prepare_root_backdrop(state, encoder, attachment_size, scissor, source)?;
+            self.prepare_root_backdrop(
+                state,
+                encoder,
+                (attachment_size, scissor),
+                source,
+                &mut uploads,
+                slots,
+            )?;
         }
         if let Some(layers) = &mut state.layers {
             layers.ready = true;
@@ -987,18 +1165,18 @@ impl WgpuUiRenderer {
         encoder: &mut wgpu::CommandEncoder,
         mut scope: LayerPass,
         parents: &mut Vec<(LayerPass, usize)>,
+        (uploads, mut slots): (&mut CaptureUploads<'_>, Option<&mut CaptureSlots<'_>>),
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared layers");
         let scale = frame.signature.scale;
         let max_dimension = frame.max_texture_dimension;
-        let queue = frame.queue.clone();
         loop {
             if scope.cursor >= scope.end {
                 let Some((parent, id)) = parents.pop() else {
                     break;
                 };
                 let end = scope.end;
-                self.record_scope_prefix(state, encoder, &mut scope, end)?;
+                self.record_scope_prefix(state, encoder, &mut scope, end, &mut slots)?;
                 let texture = &state.layers.as_ref().expect("isolated layers").textures[id];
                 if let Some(mask) = texture
                     .as_ref()
@@ -1010,13 +1188,16 @@ impl WgpuUiRenderer {
                         state,
                         encoder,
                         &mask.view,
-                        RecordTarget {
-                            coverage_only: true,
-                            scene_underlay: false,
-                            ..scope.target
-                        },
-                        LoadOp::Clear(Color::TRANSPARENT),
+                        (
+                            RecordTarget {
+                                coverage_only: true,
+                                scene_underlay: false,
+                                ..scope.target
+                            },
+                            LoadOp::Clear(Color::TRANSPARENT),
+                        ),
                         state.geometry.layers.draws[id].batches.clone(),
+                        None,
                     )?;
                     state.last_stats.layer_pass_count += 1;
                 }
@@ -1027,15 +1208,19 @@ impl WgpuUiRenderer {
             scope.cursor = self.next_batch(state, index);
             match state.resources[index] {
                 BatchResources::Backdrop(id) => {
-                    self.record_scope_prefix(state, encoder, &mut scope, index)?;
-                    let (size, filters) = state.backdrop.as_mut().expect("backdrop state").capture(
-                        self,
-                        encoder,
-                        (scope.view().texture(), &queue),
-                        id,
-                        state.geometry.backdrops[id],
-                        (scope.target, scale, max_dimension),
-                    );
+                    self.record_scope_prefix(state, encoder, &mut scope, index, &mut slots)?;
+                    let (size, filters) = state
+                        .backdrop
+                        .as_mut()
+                        .ok_or(RenderError::LayersNotPrepared)?
+                        .capture(
+                            self,
+                            encoder,
+                            (scope.view().texture(), uploads),
+                            id,
+                            state.geometry.backdrops[id],
+                            (scope.target, scale, max_dimension),
+                        )?;
                     state.last_stats.backdrop_copy(scope.view().texture(), size);
                     state.last_stats.filter_pass_count += filters;
                 }
@@ -1060,7 +1245,7 @@ impl WgpuUiRenderer {
                         layer.batches.clone(),
                     );
                     if texture.coverage.is_some() {
-                        self.record_scope_prefix(state, encoder, &mut scope, index)?;
+                        self.record_scope_prefix(state, encoder, &mut scope, index, &mut slots)?;
                         let mask = state.layers.as_ref().expect("isolated layers").textures[id]
                             .as_ref()
                             .and_then(|texture| texture.coverage.as_ref())
@@ -1068,10 +1253,10 @@ impl WgpuUiRenderer {
                         state.backdrop.as_mut().expect("backdrop state").seed(
                             self,
                             encoder,
-                            (id, &queue),
+                            (id, uploads),
                             &scope,
                             &child,
-                        );
+                        )?;
                         encoder.copy_texture_to_texture(
                             child.view().texture().as_image_copy(),
                             mask.seed.texture().as_image_copy(),
@@ -1099,14 +1284,19 @@ impl WgpuUiRenderer {
         encoder: &mut wgpu::CommandEncoder,
         scope: &mut LayerPass,
         end: usize,
+        slots: &mut Option<&mut CaptureSlots<'_>>,
     ) -> Result<(), RenderError> {
         self.record_capture_pass(
             state,
             encoder,
             scope.view(),
-            scope.target,
-            scope.load,
+            (scope.target, scope.load),
             scope.start..end,
+            if scope.target.is_layer {
+                None
+            } else {
+                slots.as_deref_mut()
+            },
         )?;
         state.last_stats.layer_pass_count += 1;
         scope.start = end;
@@ -1119,9 +1309,9 @@ impl WgpuUiRenderer {
         state: &UiPassState,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
-        target: RecordTarget,
-        load: LoadOp<Color>,
+        (target, load): (RecordTarget, LoadOp<Color>),
         batches: Range<usize>,
+        slots: Option<&mut CaptureSlots<'_>>,
     ) -> Result<(), RenderError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Fret compositing pre-pass"),
@@ -1137,17 +1327,22 @@ impl WgpuUiRenderer {
             ..Default::default()
         });
         let [width, height] = target.pixels.size;
-        if target.is_layer {
-            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
-        }
+        pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
         let [x, y, width, height] = target.scissor;
         pass.set_scissor_rect(x, y, width, height);
-        self.record_batches(
-            state,
-            &mut UiRenderPass::new(&mut pass, target.pixels.size).with_scissor(target.scissor),
-            target,
-            batches,
-        )
+        let mut recording =
+            UiRenderPass::new(&mut pass, target.pixels.size).with_scissor(target.scissor);
+        if let Some(callback) = slots {
+            self.record_batches_with_slots(
+                state,
+                &mut recording,
+                target,
+                batches,
+                Some(&mut |call, pass| callback(call, pass)),
+            )
+        } else {
+            self.record_batches_with_slots(state, &mut recording, target, batches, None)
+        }
     }
 }
 

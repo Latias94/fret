@@ -13,6 +13,42 @@ composite the result into the larger attachment at the pane's offset. With a ful
 a narrower scissor, pass the same physical scissor to `prepare_layers_with_viewport` and
 `UiRenderPass::with_scissor`.
 
+To capture live root slots, pass a replay-safe callback to `prepare_layers_with_slots`
+and `render_screen_with_slots`. Only slots preceding a reader of the root scene are
+replayed. Use `RenderSlotCall::target` to select the pipeline and `backdrop_prefix`
+to suppress presentation side effects. Prefix passes are depthless and single-sampled;
+slots retain the same effective rectangular scissor as in the main pass.
+
+For caller-owned staging, open a `StagingRing` frame, call `prepare_with_ring`, finish
+the ring on the upload encoder, and verify submission with `submit_checked` before calling
+`confirm_submitted` on upload and layer-prepass tokens. A `SubmissionIndex` alone does not
+prove acceptance. On rejection, abort the tokens so the next preparation retries their uploads.
+If preparation is abandoned, discard the encoder before calling `abort_unsubmitted` on the ring.
+Use `stage_view_with_ring` when switching projections or viewports. Its extra view replaces the
+previous one; recorded work retains its uniform range until completion. Use
+`prepare_layers_with_ring` for encoder-ordered backdrop uniforms.
+
+The warm staging and 10k-quad prepare tests run real copies and remaps on the wgpu
+NOOP backend. They compare the same buffers and copy range against raw wgpu and
+measure no extra allocations in `fret-wgpu`. An empty encoder measured 5,712 B
+across 9 allocations, versus 7,968 B across 24 with one copy and remap in the
+Windows wgpu 30.0.2 test build. The latter includes wgpu's boxed map callback;
+these backend totals are measurements, not API guarantees.
+
+For non-blocking readback, enqueue a copy with `AsyncReadbackQueue` and confirm or reject its
+ticket after checking submission. `ready_count` and `try_take` do not drive GPU callbacks.
+`StagingRing::recall` and `AsyncReadbackQueue::poll_ready` drive `Device::poll(Poll)` callbacks
+on the calling thread. With host-managed polling, use `reclaim_completed` on the ring and
+notify both objects with `mark_device_lost` when loss is observed. Device identity checks are
+best-effort within one `wgpu::Instance`; callers must ensure that resources share provenance.
+
+Glyph pages use coldest-first eviction with a four-page maximum per preparation.
+Transient pressure defers misses instead of evicting tiles used by the current frame or
+leased by an in-flight pass. A working set that cannot fit even after those older leases
+expire returns `RenderError::GlyphAtlasFull`. Hosts can tighten the eviction cap through
+`GpuAdmissionLimits` and explicitly release unused glyph pages under memory pressure.
+Private text uses a separate quota; public glyph eviction and deferral counters exclude it.
+
 External texture registration and replacement return a `Result`. Supply a live single-sample,
 filterable 2D view with `TEXTURE_BINDING` usage from the renderer's wgpu device and instance.
 `wgpu` 30.0.2 exposes backing texture metadata through `TextureView::texture()`. The caller

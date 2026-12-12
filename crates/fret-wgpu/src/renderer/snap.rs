@@ -400,7 +400,7 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
             assert!(tile.is_some(), "missing glyph in frame {frame}");
         }
         assert_eq!(atlas.revision(), revision, "frame {frame}");
-        atlas.flush(&queue)
+        atlas.flush(&queue).unwrap()
     };
     assert_ne!(prepare_frame(&mut atlas, 0, Some(source)), 0);
     assert_eq!(atlas.page_count(), 1);

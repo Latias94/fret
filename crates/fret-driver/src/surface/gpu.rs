@@ -1,5 +1,7 @@
 use crate::driver_core::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -17,6 +19,7 @@ type DeviceWake = dyn Fn(Arc<DeviceErrorState>, Arc<str>, bool) + Send + Sync;
 #[derive(Default)]
 struct DeviceStatus {
     latest: Option<Arc<str>>,
+    pending: Option<(Arc<str>, bool)>,
     wake: Option<Arc<DeviceWake>>,
 }
 
@@ -59,9 +62,13 @@ impl DeviceErrorState {
         self.report(error.into(), false);
     }
 
-    /// Forward the terminal device callback. Explicit destruction is a normal shutdown path.
+    /// Forward the terminal device callback. Explicit destruction does not schedule recovery.
     pub fn report_loss(self: &Arc<Self>, reason: wgpu::DeviceLostReason, message: &str) {
-        if reason != wgpu::DeviceLostReason::Destroyed {
+        if reason == wgpu::DeviceLostReason::Destroyed {
+            let mut status = self.lock_status();
+            self.lost.store(true, Ordering::Release);
+            status.pending = None;
+        } else {
             self.report(format!("device lost ({reason:?}): {message}").into(), true);
         }
     }
@@ -76,16 +83,17 @@ impl DeviceErrorState {
         if let Some(wake) = status.wake.clone() {
             drop(status);
             wake(Arc::clone(self), error, lost);
+        } else {
+            status.pending = Some((error, lost));
         }
     }
 
     pub fn attach(self: &Arc<Self>, wake: Arc<DeviceWake>) {
         let mut status = self.lock_status();
         status.wake = Some(wake.clone());
-        let pending = status.latest.clone();
-        let lost = self.is_lost();
+        let pending = status.pending.take();
         drop(status);
-        if let Some(error) = pending {
+        if let Some((error, lost)) = pending {
             wake(Arc::clone(self), error, lost);
         }
     }
@@ -104,6 +112,59 @@ impl DeviceErrorState {
         device
             .set_device_lost_callback(move |reason, message| dropped.report_loss(reason, &message));
     }
+}
+
+pub(super) async fn checked_surface_configuration(
+    device: &wgpu::Device,
+    errors: &Arc<DeviceErrorState>,
+    configure: impl FnOnce(),
+) -> Result<bool, GpuError> {
+    if errors.is_lost() {
+        return Ok(false);
+    }
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    configure();
+    let validation = validation.pop();
+    let memory = memory.pop();
+    let internal = internal.pop();
+    let error = memory.await.or(validation.await).or(internal.await);
+    if let Some(error) = error {
+        let error_message = format!("surface configuration failed: {error}");
+        errors.report_error(error_message.as_str());
+        return Err(GpuError(error_message));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !errors.is_lost() {
+        match catch_unwind(AssertUnwindSafe(|| device.poll(wgpu::PollType::Poll))) {
+            Ok(result) => {
+                result.map_err(gpu_error)?;
+            }
+            Err(_) if errors.is_lost() => return Ok(false),
+            Err(_) => {
+                return Err(gpu_error(
+                    "device polling failed after surface configuration",
+                ));
+            }
+        }
+    }
+    Ok(!errors.is_lost())
+}
+
+#[test]
+fn explicit_destruction_does_not_turn_a_pending_diagnostic_into_recovery() {
+    let errors = Arc::new(DeviceErrorState::default());
+    errors.report_error("validation failure");
+    errors.report_loss(wgpu::DeviceLostReason::Destroyed, "explicit destroy");
+    let delivered = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&delivered);
+    errors.attach(Arc::new(move |_, _, _| {
+        observed.store(true, Ordering::Release)
+    }));
+    assert!(errors.is_lost());
+    assert_eq!(errors.latest().as_deref(), Some("validation failure"));
+    assert!(!delivered.load(Ordering::Acquire));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

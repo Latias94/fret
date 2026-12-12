@@ -39,7 +39,7 @@ ttf-noto-sans = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 allocation-counter = "0.8"
-wgpu = { workspace = true, features = ["noop"] }
+wgpu = { workspace = true, features = ["noop", "counters"] }
 font-test-data = { workspace = true }
 png = { workspace = true }
 pollster = { workspace = true }
