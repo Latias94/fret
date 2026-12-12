@@ -6,7 +6,7 @@
 
 Register the tag with `CustomTagSpec` and keep one `MountedParts` and `ControlledPort` per mounted root. Use `MountedParts::sync` with the mount delta, and `ControlledPort::sync` after mount updates and store flushes. Give each control family its own `ControlProjector` channel and project each named part against its declared `ProjectionSpec`.
 
-Pass `ControlledPort::view` to the control's transition. Apply its `StepOutput` effects and submit its `EditProposal` through the port. Use the `EditKey` returned by `begin` for `live`, `capture`, and `commit`. The port releases its capture on commit, so submit the proposal before dispatching pointer release to the tree. Pass the token returned by `capture` to `capture_lost`. Use `commit_once` for single-shot controls. Hosts can settle edits with `acknowledge_write`. See [`external_timeline_scrubber.rs`](tests/controls/external_timeline_scrubber.rs) for a complete example.
+Pass `ControlledPort::view` to the control's transition. Apply its `StepOutput` effects and submit its `EditProposal` through the port. Use the `EditKey` returned by `begin` for `live`, `capture`, and `commit`. The port releases its capture on commit, so submit the proposal before dispatching pointer release to the tree. Pass the token returned by `capture` to `capture_lost`. Use `commit_once` for single-shot controls. Hosts can settle edits with `acknowledge_write`. [External scrubber example](tests/controls/external_timeline_scrubber.rs) · [Headless controller authoring](../../docs/contracts.md#headless-controller-authoring)
 
 ## Field validation
 

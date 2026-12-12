@@ -1,8 +1,8 @@
 # Fret companion kits
 
-This workspace contains opt-in companion kits for Fret. The root workspace contains 15 crates.
+This workspace contains 15 opt-in companion crates for Fret.
 Table and grid are hostless and expose their data and layout results to `.fret` skins or
-caller-owned views. [Root workspace manifest](../Cargo.toml)
+caller-owned views. [Companion workspace manifest](Cargo.toml) · [Root workspace manifest](../Cargo.toml)
 
 | Crate | Purpose |
 | --- | --- |

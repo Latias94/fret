@@ -270,6 +270,7 @@ dependencies = [
 name = "fret-bevy"
 version = "0.1.0"
 dependencies = [
+ "fret-compiler",
  "fret-core",
  "fret-data",
  "fret-render",

@@ -18,13 +18,15 @@ Place shared capabilities at the layer that owns their state:
   `LayerStack` owns paint order and overlay placement. The input router applies
   device-aware outside-press policies.
 - **Syntax** selects the `@fret(1)` grammar and owns lossless source and recovery.
-- **Data** links the pinned descriptors and typed routes, binds instance-local
-  `@visual-from` endpoints and admits `CompiledIr` for retained mounting.
+- **Compiler** checks the pinned descriptors, links typed routes, and emits
+  `.fretb` bundles.
+- **Data** mounts the verified bundle, binds instance-local `@visual_from`
+  endpoints, and connects compiled routes to the retained tree and store.
 - **Base** owns headless controllers and their `ControlSpec` descriptors, the
   clocked `Typeahead` shared by collections, menus, and `TreeView`, and the
   reusable `NodePool`, `ReadingAnchor`, and `VirtualAxis` primitives.
-- **Skins** in [registries](../../registries/README.md) supply templates, icons,
-  tokens, and local styles that read controller projections.
+- **Registries** supply components, icons, typed tokens, and skins that read
+  controller projections. [Official registries](../../registries/README.md)
 
 [Architecture](../architecture.md) maps these layers to their owning crates.
 
@@ -35,7 +37,7 @@ Game-specific spatial math, cross-frame temporal state machines, and multimodal
 input disambiguation belong in an optional game kit (`kits/fret-game`, gating
 `fret-canvas` behind an optional feature) projecting hostless `InputRoutePolicy`
 and paint-only state, while purely compositional game screens stay in source
-registries (`@fret-ui/game`). Applications and external projects own domain
+registries (`@fret_ui/game`). Applications and external projects own domain
 engines, streaming world maps, scripting VMs, and stylized rendering and
 integrate through registered tags, host slots, or custom materials as appropriate.
 

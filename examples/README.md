@@ -5,7 +5,7 @@ Set `FRET_EXAMPLES_DIR` to run with a different copy of the assets.
 
 The showcase sources declare `export component` entries under `@fret(1)`. Skins use `when`
 for control state, and the HUD palettes use typed `tokens` and `theme` declarations.
-Run the source check for all seven modules with the compiler integration test.
+Run the compiler integration test to check all seven modules. [Example source test](../crates/fret-compiler/tests/examples_v1.rs)
 
 ```sh
 cargo nextest run -p fret-compiler --test examples_v1
@@ -34,12 +34,12 @@ cargo test --release -p fret-host --test phantom_hud warmed_frame_has_no_heap_al
 
 The Persona-inspired RPG menu showcase interleaves an animated WGSL stage shader with `@fret(1)`
 staggered spring menus, character portraits, equipment/skill/item/status sub-menus, and gamepad/keyboard
-navigation.
+navigation. Set `FRET_CAPTURE_DIR` to a scratch directory for the capture command.
 [Example source](../crates/fret-host/examples/three_kingdoms_menu.rs) · [Menu asset](three_kingdoms_menu.fret)
 
 ```bash
 cargo run --release -p fret-host --example three_kingdoms_menu
-cargo run --release -p fret-host --example three_kingdoms_menu -- --capture /tmp/tk-shots
+cargo run --release -p fret-host --example three_kingdoms_menu -- --capture "$FRET_CAPTURE_DIR"
 ```
 
 ## Game HUD and diegetic 3D UI

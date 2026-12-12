@@ -49,7 +49,7 @@ mod native {
             r#"
             @fret(1)
             extern readonly width: Length
-            export component Main {
+            export component Main() {
                 grid(w: width) {}
             }
             "#,

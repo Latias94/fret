@@ -18,6 +18,7 @@ Run these commands from the repository root.
 | Information flow | `cargo nextest run -p fret-compiler --test secret` | Check outer `Secret<T>` and public structure containing secret fields. Assert public branches, writes, and geometry restrictions at their source spans. |
 | `.fretb` and `.fretpak` verification | `cargo nextest run -p fret-loader --test container_and_bus --test adversarial_abi_v1` | Verify v1 headers, section order, digests, typed bindings, resource bounds, and taint. Pin the loader's rejection codes and check that tightening a security or budget limit preserves earlier rejections. |
 | Mod ABI evolution | `cargo nextest run -p fret-compiler --test semver_check` | Diff exported parts, capability masks, token ABIs, and the host schema. Check compatible additions and the diagnostics for removals, narrowing, or retyping. |
+| Shipped source and documentation | `python3 tools/check_boundaries.py` and `python3 tools/check_docs.py` | Check that authored registries and demos use the v1 syntax. Resolve repository-relative Markdown links and anchors, including links inside skill packages. |
 | AI authoring references | `cargo nextest run -p fret-compiler --test ai_eval_references` | Discover all 15 task directories. Format and compile each reference. Verify the `.fretb` envelopes for 11 zero-diagnostic App references. Require `E501` for both Secret cases and `E205` for both action payload cases, with no bundle emitted for any rejection. |
 
 The reference test exercises the compiler and loader. The eval rubric also
@@ -33,7 +34,7 @@ probe. [AI authoring eval](ai-authoring-eval/README.md)
 | Semantic projection | `cargo nextest run -p fret-a11y --test suite` | Exercise a controller through independent skins. Check incremental AccessKit updates for live labels and descriptions, including attached tooltip removal. Verify focus and the active descendant after a row slot changes occupant. |
 | Input diagnostics | `cargo nextest run -p fret-devtools --test why_not` | On the same hit path, exercise scroll containment at an edge and at zero overflow. Inspect the per-axis decision in `RoutingTrace` and the Why-Not Inspector. |
 | Retained heap | `cargo nextest run -p fret-core --test authored_tree_heap` | Check the 10,000-node fixture before and after layout, as well as allocation-free hot style updates and scroll and clip queries. |
-| Themed paint ABI | `cargo nextest run -p fret-render --test paint_payload` | Check the storage-buffer layout, independent payloads for one template under two themes, stable indices, and upload reuse on warmed frames. |
+| Themed paint ABI | `cargo nextest run -p fret-render --test paint_payload` | Check the storage-buffer layout, independent payloads for one component under two themes, stable indices, and upload reuse on warmed frames. |
 | Registry delivery | `cargo nextest run --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity` | Check embedded assets against their physical source packages. Keep story fixtures outside production dependencies. |
 
 Use CPU previews for hostless layout, semantics, and paint checks. For changes

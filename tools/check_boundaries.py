@@ -24,6 +24,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+LEGACY_SOURCE_ROOTS = (
+    "crates", "kits", "ffi", "bridges", "docs", "tools", "registries", "examples",
+    "site", "benches", "editors", "fuzz", ".agents",
+)
+V1_DSL_ROOTS = (
+    "registries",
+    "examples",
+    "site/demos",
+    "kits/fret-ui-assets/assets",
+)
+TAFFY_SCAN_ROOTS = (
+    "crates", "kits", "ffi", "bridges", "benches", "examples", "site/wasm-demos", "fuzz",
+)
+SOURCE_SKIP_DIRS = {".git", "dist", "node_modules", "pkg", "repo-ref", "target"}
+
 # Match Cargo's terminal transport diagnostics, including causes from curl and Git.
 CARGO_NETWORK_ERROR = re.compile(
     r"^[ \t]*(?:(?:fatal: unable to access '[^'\n]*'|error):[ \t]*)?(?:\[\d+\][ \t]*)?"
@@ -1021,12 +1036,36 @@ def check_taffy_encapsulation(
                     f"{rel_path} ({section}.{dep_key}): direct taffy dependency is allowed only inside crates/fret-core"
                 )
 
-    core_src = (ROOT / "crates" / "fret-core" / "src").resolve()
+    core_dir = (ROOT / "crates" / "fret-core").resolve()
     for path in sorted(sources):
-        resolved = path.resolve()
+        source = sources[path]
+        if "taffy" not in source:
+            continue
         report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
-        for line, message in _scan_taffy_production_violations(sources[path], resolved.is_relative_to(core_src)):
+        for line, message in _scan_taffy_production_violations(source, path.resolve().is_relative_to(core_dir)):
             errors.append(f"{report_path}:{line}: {message}")
+
+
+def walk_source_roots(roots: tuple[str, ...]) -> Iterator[Path]:
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(ROOT / root):
+            dirnames[:] = [name for name in dirnames if name not in SOURCE_SKIP_DIRS]
+            for filename in filenames:
+                yield Path(dirpath) / filename
+
+
+def check_taffy_workspace(errors: list[str]) -> None:
+    core_manifest = ROOT / "crates" / "fret-core" / "Cargo.toml"
+    sources, other_manifests = {}, {}
+    for path in walk_source_roots(TAFFY_SCAN_ROOTS):
+        if path.suffix == ".rs":
+            sources[path] = path.read_text(encoding="utf-8")
+        elif path.name == "Cargo.toml" and path != core_manifest:
+            other_manifests[path.relative_to(ROOT).as_posix()] = read_manifest(path)
+    check_taffy_encapsulation(
+        read_manifest(ROOT / "Cargo.toml"), sources, errors,
+        core_manifest=read_manifest(core_manifest), other_manifests=other_manifests,
+    )
 
 
 FORBIDDEN_LEGACY_MARKERS: tuple[tuple[str, str], ...] = (
@@ -1038,7 +1077,15 @@ FORBIDDEN_LEGACY_MARKERS: tuple[tuple[str, str], ...] = (
 )
 
 
-LEGACY_SCAN_SUFFIXES = {".rs", ".py", ".md", ".toml", ".fret"}
+LEGACY_SCAN_SUFFIXES = {
+    ".c", ".cpp", ".fret", ".h", ".hpp", ".html", ".js", ".json", ".md", ".mjs",
+    ".py", ".rs", ".scm", ".sh", ".toml", ".ts",
+}
+LEGACY_DSL_MARKER = re.compile(
+    r"\btemplate[ \t]+|@fret-ui/|\bstyle[ \t]*\(|\blayer[ \t]+base\b|@style-facts\b|\$\("
+)
+RUST_STRING_START = re.compile(r'(?:[bc]?r#*|[bc])?"')
+SCRIPT_STRING = re.compile(r"""`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
 
 
 def collect_legacy_sources() -> dict[Path, str]:
@@ -1046,32 +1093,11 @@ def collect_legacy_sources() -> dict[Path, str]:
         (ROOT / "tools" / "check_boundaries.py").resolve(),
         (ROOT / "tools" / "test_check_boundaries.py").resolve(),
     }
-    sources: dict[Path, str] = {}
-    for base_dir in (
-        ROOT / "crates",
-        ROOT / "kits",
-        ROOT / "ffi",
-        ROOT / "bridges",
-        ROOT / "docs",
-        ROOT / "tools",
-        ROOT / "registries",
-        ROOT / "examples",
-        ROOT / "site",
-        ROOT / "benches",
-        ROOT / "editors",
-        ROOT / "fuzz",
-        ROOT / ".agents",
-    ):
-        if not base_dir.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(base_dir):
-            dirnames[:] = [d for d in dirnames if d not in {"target", ".git", "node_modules"}]
-            for filename in filenames:
-                path = Path(dirpath) / filename
-                if path.suffix not in LEGACY_SCAN_SUFFIXES or path.resolve() in excluded:
-                    continue
-                sources[path] = path.read_text(encoding="utf-8", errors="ignore")
-    return sources
+    return {
+        path: path.read_text(encoding="utf-8", errors="ignore")
+        for path in walk_source_roots(LEGACY_SOURCE_ROOTS)
+        if path.suffix in LEGACY_SCAN_SUFFIXES and path.resolve() not in excluded
+    }
 
 
 def check_no_legacy_artifacts(sources: dict[Path, str], errors: list[str]) -> None:
@@ -1082,6 +1108,33 @@ def check_no_legacy_artifacts(sources: dict[Path, str], errors: list[str]) -> No
             for marker, reason in FORBIDDEN_LEGACY_MARKERS:
                 if marker in line:
                     errors.append(f"{report_path}:{lineno}: forbidden legacy marker {marker!r} ({reason})")
+
+
+def check_no_legacy_dsl(sources: dict[Path, str], errors: list[str]) -> None:
+    """Keep shipped Fret modules, manifests, and embedded sources on the v1 syntax."""
+    roots = tuple(ROOT / directory for directory in V1_DSL_ROOTS)
+    for path, source in sorted(sources.items()):
+        if not any(path.is_relative_to(root) for root in roots):
+            continue
+        if not LEGACY_DSL_MARKER.search(source):
+            continue
+        if path.suffix == ".rs":
+            fragments = (
+                (token, offset + (2 if source.startswith("r#", offset) else 0))
+                for token, offset in rust_tokens(source)
+                if RUST_STRING_START.match(source, offset)
+            )
+        elif path.suffix == ".fret" or path.name == "fret.toml":
+            fragments = ((source, 0),)
+        elif path.suffix in {".js", ".mjs", ".ts"}:
+            fragments = ((match[0], match.start()) for match in SCRIPT_STRING.finditer(source))
+        else:
+            continue
+        for fragment, offset in fragments:
+            for match in LEGACY_DSL_MARKER.finditer(fragment):
+                line = source.count("\n", 0, offset + match.start()) + 1
+                marker = match[0].rstrip()
+                errors.append(f"{path.relative_to(ROOT)}:{line}: forbidden v0 DSL marker {marker!r}. Use @fret(1) syntax.")
 
 
 def main() -> int:
@@ -1121,33 +1174,10 @@ def main() -> int:
     base_sources = {path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}
     check_base_seat_hygiene(base_sources, errors)
     check_base_floating(base_sources, errors)
-    taffy_scan_dirs = [
-        crate_dir
-        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "benches", ROOT / "examples")
-        if base_dir.is_dir()
-        for crate_dir in base_dir.iterdir()
-        if crate_dir.is_dir()
-    ] + [ROOT / "fuzz", ROOT / "site" / "wasm-demos"]
-    taffy_sources = {
-        path: path.read_text(encoding="utf-8")
-        for crate_dir in taffy_scan_dirs
-        if (crate_dir / "src").is_dir()
-        for path in (crate_dir / "src").rglob("*.rs")
-    }
-    other_manifests = {
-        manifest_path.relative_to(ROOT).as_posix(): read_manifest(manifest_path)
-        for crate_dir in taffy_scan_dirs
-        for manifest_path in (crate_dir / "Cargo.toml",)
-        if manifest_path.is_file() and manifest_path.relative_to(ROOT).as_posix() != "crates/fret-core/Cargo.toml"
-    }
-    check_taffy_encapsulation(
-        read_manifest(ROOT / "Cargo.toml"),
-        taffy_sources,
-        errors,
-        core_manifest=read_manifest(ROOT / "crates" / "fret-core" / "Cargo.toml"),
-        other_manifests=other_manifests,
-    )
-    check_no_legacy_artifacts(collect_legacy_sources(), errors)
+    check_taffy_workspace(errors)
+    legacy_sources = collect_legacy_sources()
+    check_no_legacy_artifacts(legacy_sources, errors)
+    check_no_legacy_dsl(legacy_sources, errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"

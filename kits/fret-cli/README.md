@@ -136,8 +136,8 @@ Use a local manifest, a directory with `fret-registry.json`, an HTTPS manifest U
 The version-1 manifest contains a `recipes` array. Each recipe has a scoped package `id`,
 `version`, `license`, `.fret` `entry`, `files`, and optional `dependencies` and `required_kits`.
 Each file record has a package-relative `path`, source-relative `uri`, and lowercase `sha256`.
-Dependencies name a `recipe` in the catalog and its exact `version`. See the integration
-fixtures for a multi-package manifest. [Registry fixtures](tests/suite/add.rs)
+Dependencies name a `recipe` in the catalog and its exact `version`. The integration
+fixtures include a multi-package manifest. [Registry fixtures](tests/suite/add.rs) · [Official registries](../../registries/README.md)
 
 The command verifies files and imports before publishing. Copy mode rewrites package references
 into editable sources under `ui/<org>/<pkg>` by default. Import mode installs packages under

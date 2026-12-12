@@ -13,13 +13,13 @@ editor can both use `check_blueprint` and `check_error` for compiler diagnostics
 `docs::symbol_docs` and `docs::minimal_skin` consume tag descriptors. `ProjectSchema`
 exposes project-wide declarations and manifests.
 
-`project::read_manifest` delegates package validation to `fret-compiler`.
+`project::read_manifest` validates the package manifest through `fret-compiler`.
 `[controls].catalog` names a package-relative descriptor catalog used to check
 custom properties, outputs, events, and control parts. `ProjectCatalog` retains
 the full authoring descriptors for tooling and supplies the selected catalog to
 the compiler through the package input snapshot. An explicit catalog overrides the
 manifest selection in that snapshot. Embedded packages also resolve dependency
-paths and App entries through the virtual filesystem.
+paths and App entries through the virtual filesystem. [Package and binary ABI specification](../../docs/fret-pkg-abi-spec.md)
 
 Diagnostics can include `related_spans` with `uri`, a byte `span`, and a `message`
 for each supporting location. An edit may include `applicability` with one of
@@ -27,16 +27,12 @@ for each supporting location. An edit may include `applicability` with one of
 Empty related spans and absent applicability are omitted from JSON. Lint hints
 without edits are advice, not automatic fixes.
 
-| Code | Static check |
+| Manifest lint | Static check |
 | --- | --- |
-| `W112` | A later rule in the same cascade tier masks interactive paint. |
-| `W113` | A recognizable icon-only button or interactive part has no accessible name. |
-| `W114` | A resize handle lacks a directional cursor. |
-| `W115` | A multiline editor has an unreachable `submit` action or Enter commit. `primary-enter-submit` dispatches `submit` on Primary+Enter and enables Enter commits. |
-| `W116` | A string declaration narrows a `RowKey` port or a legacy keyed control with evidence of numeric keys. |
-| `W117` | A retained item or overlay has a timed motion pose without its opposite baseline. |
-| `W118` | Alert or validation error text uses ellipsis or a single-line restriction. |
-| `W119` | A custom slider or spinbutton lacks numeric range semantics. Use a base range control to supply the range. |
+| `empty_stretch_in_fit` | A stretch child lacks a minimum size or an intrinsic sibling under a `.fit` parent. |
+| `truncate_with_inline_margin` | A truncating text node has inline margins that compete with its available width. |
+| `unbounded_scroll_viewport` | A scroll viewport lacks a bounded extent. |
+| `hot_list_dynamic_gradient` | A repeated gradient needs a dynamic gradient slot per live item. |
 
 `patch::plan_patch` checks physical addresses against a pinned `PatchSnapshot`, then
 returns edited buffers. `plan_patch_checked` validates the candidate with the shared

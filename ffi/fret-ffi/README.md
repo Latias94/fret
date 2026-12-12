@@ -70,8 +70,8 @@ Use the name of an entry component's `&handle` with `fret_session_find_node`,
 or pass a retained host slot key. Register host font bytes before measuring or
 painting text. `fret_session_unload_fretb` retires the mounted nodes and
 suspends input. Call `fret_session_resume` when the host is ready to accept
-input again. Apps with `wraps` controller descriptors attach through
-`fret_base::BaseRuntime` automatically during load.
+input again. The loader attaches authored `wraps` controllers through
+`fret_base::BaseRuntime` and routes their input through the session.
 
 The optional `FretAllocator` vtable owns ABI allocations, including session
 slots, telemetry queues, packet buffers and action storage. The empty vtable
@@ -115,12 +115,11 @@ examples live with the render packet sources. [Render packet and shaders](shader
   the borrow before invoking the provider again. For a retained `.fretb`
   `@virtual` loop over a `VirtualAdapter<String>` extern, call
   `fret_session_set_virtual_window` with the extern name, generation, revision,
-  visible band, overscan, and row height. Stage the window before loading the
-  App. The bridge copies only the bounded labels into Fret's retained snapshot.
+  visible band, overscan, and row height. Before App load, the call stages the
+  initial window. After load, it updates the retained bundle adapter in place.
+  The bridge copies only the bounded labels into Fret's retained snapshot.
   Host key queries can resolve off-window rows without fetching their values.
   Supply both lookup callbacks, or use global row indices as stable keys.
-  Calling `fret_session_set_virtual_window` on a mounted App publishes the
-  updated window directly into the retained bundle adapter.
 - **Channel C · patches and actions.** Intern path names and repeated strings
   once and reuse their `FretSymbolId` values. Use the patch tape to write
   public host paths. Read back typed actions and per-record write results from

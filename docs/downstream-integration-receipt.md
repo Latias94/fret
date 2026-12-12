@@ -16,7 +16,7 @@ semantic request through `BaseRuntime`, drains the resulting `UiAction::SetPath`
 acknowledges the edit after updating the document.
 [Engine integration](engine-integration.md#the-four-stage-frame-loop)
 
-The `.fret` `Adjustment` template supplies the skin and two-way binding for each
+The `.fret` `Adjustment` component supplies the skin and two-way binding for each
 `drag_number`. The application's Rust `proof_compare` tag binds a required trigger through
 `MountedParts` and uses `ControlProjector` to expose a checked switch and drive its style.
 A `.fret` click handler emits `proof.compare`, and the document republishes either the
@@ -62,7 +62,7 @@ edited ramp, the checked source comparison, and the repaired caption with Exposu
 ## Cost of adding an Undo-capable field
 
 The initial document had Exposure. Each subsequent edit added a field to the existing
-host history and numeric template. The same driver scenario ran against each successive
+host history and numeric component. The same driver scenario ran against each successive
 source state and asserted a real edit, one accepted write receipt, Undo, Redo, and a sampled
 ramp pixel. For each field the control value followed `0 → 0.5 → 0 → 0.5`. The sampled gray
 followed `64 → 90 → 64 → 90` for Exposure, `64 → 32 → 64 → 32` for Contrast, and
@@ -80,7 +80,7 @@ addition used two lines of `.fret` binding boilerplate. The initial replay's for
 returned `1` because `rustfmt` 1.11.0 wrapped the Contrast closure. The final count
 includes a Rust registration line, a formula line and closing delimiters. Lift's Rust
 line combines the registration and formula. The common history, model publication,
-control template and predeclared driver assertions were in place before measurement.
+control component and predeclared driver assertions were in place before measurement.
 
 ## Native CST upgrade
 
@@ -89,11 +89,11 @@ upstream releases to a local registry directory. The Import baseline was `@proof
 1.0.0. The local edit changed `&strip.width` from `320px` to `332px` and inserted
 `// Match the width of the proof rail.` Version 2.0.0 changed the caption from `Proof ramp`
 to `Calibrated ramp` and the swatch height from `34px` to `40px`.
-[CLI upgrade guide](../kits/fret-cli/README.md#install-a-registry-recipe) · [Native source contracts](fret-language-spec.md#44-source-and-edit-contracts)
+[CLI upgrade guide](../kits/fret-cli/README.md#install-a-registry-recipe) · [Source and bundle admission](contracts.md#source-and-bundle-admission)
 
 | Command | Exit / JSON status | Verified effect |
 | --- | --- | --- |
-| `fret upgrade @proof/ramp --apply --from registry --format json` with an upstream `312px` width edit | `1 / conflict` | `edit_edit` at `template Ramp → node col → &strip → width`. The snapshots of `vendor/`, `.fret-upgrade/` and `fret-lock.json` matched byte for byte. |
+| `fret upgrade @proof/ramp --apply --from registry --format json` with an upstream `312px` width edit | `1 / conflict` | `edit_edit` at the width of `Ramp`'s `&strip` node. The snapshots of `vendor/`, `.fret-upgrade/` and `fret-lock.json` matched byte for byte. |
 | Same apply with local `width: true` and the compatible upstream | `1 / failed` | Staged candidate failed type validation, `expected Length`. The installation and metadata snapshot matched byte for byte. |
 | `fret diff @proof/ramp --from registry --format json` | `0 / different` | Reported local drift. The installation and metadata snapshot matched. |
 | `fret upgrade @proof/ramp --plan --from registry --format json` | `0 / planned` | Identified 1.0.0 → 2.0.0 and the Native CST addresses for the independent edits. The installation and metadata snapshot matched. |
@@ -114,8 +114,10 @@ and taller swatches. Rollback rendered a PNG byte-identical to the pre-upgrade f
 ## Reproduce
 
 Use a POSIX shell, Python 3.9 or later, a checkout of the recorded commit, and a scratch
-directory outside it. Set `FRET_REPO` to the checkout, `RECEIPT` to this Markdown file
-and `SCRATCH_ROOT` to the scratch directory. With an empty Cargo cache, fetch the kits
+directory outside it. Set `FRET_REPO` to the checkout and `SCRATCH_ROOT` to the scratch
+directory. Set `RECEIPT` to a copy of the archived trial inputs, obtained with
+`git show b73f6aca2e323a29ac0454317c216c340507e5f4:docs/downstream-integration-receipt.md`.
+With an empty Cargo cache, fetch the kits
 dependencies first with `cargo fetch --locked --manifest-path "$FRET_REPO/kits/Cargo.toml"`.
 The commands extract the baseline inputs, seed Cargo from the kits lock and replay the
 trial offline. Each replay has its own Cargo target directory. The application and its
@@ -163,7 +165,7 @@ python3 -u run_trial.py
 ```
 
 <details>
-<summary>Trial sources and assertions</summary>
+<summary>Workbench sources and driver assertions</summary>
 
 
 <!-- trial-file Cargo.toml -->
@@ -229,118 +231,89 @@ opt-level = 1
 opt-level = 1
 ```
 
-<!-- trial-file workbench.fret -->
+The `@fret(1)` workbench imports `Ramp` and `Sample` through the `@proof/ramp`
+library's `[exports]` entry. Its host publishes the swatches in `proof.samples`,
+settles edits to `proof.exposure` and `proof.compare_source`, and handles Undo
+and Redo actions. [Package exports](fret-pkg-abi-spec.md#13-exports-explicit-subpath-facade-and-two-class-import-resolution)
+
 ```fret
 @fret(1)
 
-import { Ramp, Sample } from "@proof/ramp/ramp.fret"
+import { Ramp, Sample } from "@proof/ramp"
 
-extern exposure: Number = "proof.exposure"
+extern exposure: Number? = "proof.exposure"
+extern compare_source: Bool = "proof.compare_source"
 extern readonly samples: List<Sample> = "proof.samples"
-action compare() = "proof.compare"
 action undo() = "proof.undo"
 action redo() = "proof.redo"
 
-style (.tool) {
+skin ToolSkin {
     bg: #293946
     color: #edf3f5
     radius: 5px
-    height: 32px
-    padding: 6px
-    :hover {
+    h: 32px
+    pad: 6px
+    when .hover {
         bg: #354e5b
     }
-    :checked {
+    when .checked {
         bg: #365f59
     }
-    :focus-visible {
-        ring-width: 2px
-        ring-color: #a8e6da
+    when .focus_visible {
+        outline: { width: 2px, color: #a8e6da }
     }
 }
 
-template Adjustment {
-    param label: String
-    param inout ! setting: Number
-    row {
-        align-items: "center"
-        gap: 8px
-        text(label) {
-            width: 100px
-            color: #e1ebef
-        }
-        drag_number &number {
-            value <=> setting
-            min: -1.0
-            max: 1.0
-            step: 0.05
-            drag-speed: 0.01
-            precision: 2
-            relative: true
-            hide-scrub-cursor: false
-            row {
-                gap: 6px
-                text_input &editor @part(input) {
-                    aria-label: label
-                    width: 110px
-                    height: 30px
-                    padding: 5px
-                    bg: #202f3c
-                    color: #eff6f9
-                }
-                box @part(handle) {
-                    width: 40px
-                    height: 30px
-                    bg: #344e5e
-                    justify-content: "center"
-                    align-items: "center"
-                    cursor: "ew-resize"
-                    text("Drag") {
-                        color: #eff6f9
-                        pointer-filter: "ignore-tree"
-                    }
-                }
-            }
+component Adjustment(label: String, inout! setting: Number?) wraps headless::DragNumber {
+    row &number(
+        value <=> setting,
+        minimum: -1.0,
+        maximum: 1.0,
+        step: 0.05,
+        drag_speed: 0.01,
+        precision: 2,
+        relative: true,
+        align_y: .center,
+        gap: 8px,
+    ) {
+        text(label, w: 100px, color: #e1ebef)
+        text_input &editor(
+            a11y_label: label,
+            w: 110px,
+            h: 30px,
+            pad: 5px,
+            bg: #202f3c,
+            color: #eff6f9,
+        ) as part input
+        row(w: 40px, h: 30px, bg: #344e5e, align_x: .center, align_y: .center) as part handle {
+            text("Drag", color: #eff6f9, selectable: false)
         }
     }
 }
 
-export template Workbench {
-    col &workbench {
-        key: "workbench"
-        width: 480px
-        height: 346px
-        padding: 22px
-        gap: 10px
-        bg: #15212b
-        text("Grayscale proof") {
-            color: #f1f5f8
-            font-size: 24px
-        }
+component CompareTool(inout! checked: Bool) wraps headless::Toggle {
+    row &compare_toggle(
+        value <=> checked,
+        w: 144px,
+        skin: ToolSkin,
+        align_y: .center,
+        a11y_label: "Compare source",
+    ) as part trigger {
+        text("Compare source", selectable: false)
+    }
+}
+
+export component Workbench() {
+    col &workbench(w: 480px, h: 346px, pad: 22px, gap: 10px, bg: #15212b) {
+        text("Grayscale proof", color: #f1f5f8, font_size: 24px)
         Ramp(colors: samples)
         Adjustment &exposure(label: "Exposure", setting <=> exposure)
-        row {
-            gap: 8px
-            proof_compare &compare {
-                key: "compare"
-                button &compare_toggle @part(trigger) {
-                    key: "compare-toggle"
-                    class: "tool"
-                    label: "Compare source"
-                    width: 144px
-                    on click => emit compare()
-                }
-            }
-            button {
-                class: "tool"
-                label: "Undo"
-                width: 70px
+        row(gap: 8px) {
+            CompareTool &compare(checked <=> compare_source)
+            button(label: "Undo", w: 70px, skin: ToolSkin) {
                 on click => emit undo()
             }
-            button {
-                class: "tool"
-                label: "Redo"
-                width: 70px
+            button(label: "Redo", w: 70px, skin: ToolSkin) {
                 on click => emit redo()
             }
         }
@@ -348,7 +321,6 @@ export template Workbench {
 }
 ```
 
-<!-- trial-file registry/ramp.fret -->
 ```fret
 @fret(1)
 
@@ -357,29 +329,19 @@ export struct Sample {
     color: Color
 }
 
-export template Ramp {
-    param colors: List<Sample>
-    col {
-        gap: 4px
-        text &ramp_title("Proof ramp") {
-            key: "ramp-title"
-            color: #bbced6
-        }
-        row &strip {
-            key: "strip"
-            width: 320px
-            gap: 2px
-            for shade in (colors) key (shade.id) {
-                box {
-                    width: 38px
-                    height: 34px
-                    bg: shade.color
-                }
+export component Ramp(colors: List<Sample>) {
+    col(gap: 4px) {
+        text &ramp_title("Proof ramp", key: "ramp-title", color: #bbced6)
+        row &strip(key: "strip", w: 320px, gap: 2px) {
+            for shade in colors key shade.id {
+                frame(w: 38px, h: 34px, bg: shade.color) {}
             }
         }
     }
 }
 ```
+
+The Rust harness below records the APIs and assertions from the original trial.
 
 <!-- trial-file src/lib.rs -->
 ```rust
@@ -1123,7 +1085,7 @@ fn drive_workbench() -> Result<()> {
     let original = fs::read_to_string(&file)?;
     let old = bench.ui.get_surface_state()?;
     let old_image = &old.frame.image;
-    fs::write(&file, "@fret(1)\nexport template Ramp {\n")?;
+    fs::write(&file, "@fret(1)\nexport\n")?;
     let bad = bench.reload();
     let rejected = bench.ui.get_surface_state()?;
     assert_eq!(bench.ui.tree.focused(), Some(focused));

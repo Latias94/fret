@@ -20,6 +20,7 @@ fret-wgpu = { version = "0.2.0", path = "../../crates/fret-wgpu" }
 wgpu = { version = "30.0.2", default-features = false }
 
 [dev-dependencies]
+fret-compiler = { version = "0.2.0", path = "../../crates/fret-compiler" }
 fret-core = { version = "0.2.0", path = "../../crates/fret-core" }
 fret-data = { version = "0.2.0", path = "../../crates/fret-data", default-features = false, features = ["hot-reload"] }
 
