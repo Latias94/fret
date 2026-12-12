@@ -32,7 +32,10 @@ use crate::state::{DiagnosticBuffer, OccupantTable};
 pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
     spatial::{SpatialCache, multiply_matrices},
-    text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign, VisibleCharsMode},
+    text::{
+        RichText, TextContent, TextEditState, TextPresentation, TextStyle, TextVerticalAlign,
+        VisibleCharsMode,
+    },
     value::{UiValue, update, update_str},
 };
 
@@ -757,6 +760,9 @@ tree_columns! {
         exit_snapshots: exit::ExitSnapshots,
         dirty: DenseColumn<(Dirty, u32)>,
         dirty_queue: Vec<NodeId>,
+        subtree_paint_rev: DenseColumn<u64>,
+        paint_mutation_rev: u64,
+        global_paint_rev: u64,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
         pub(crate) visual_links: crate::state::VisualLinks,
         paint_order_revision: u64,
@@ -815,10 +821,16 @@ impl UiTree {
         }
         let edit = self.text_edit(id);
         let align = |semantics| self.text_alignment(id, edit, semantics);
-        let presentation = self.text_presentation(id);
-        let changed = align(old) != align(new)
-            || presentation.layout_placeholder(edit, old)
-                != presentation.layout_placeholder(edit, new);
+        let presentation = |own| {
+            TextPresentation::resolve(id, &self.links, &self.semantics, own, edit, || {
+                self.has_layout_children(id)
+            })
+        };
+        let previous = presentation(old);
+        let next = presentation(new);
+        let changed = previous != next
+            || align(old) != align(new)
+            || previous.layout_placeholder(edit, old) != next.layout_placeholder(edit, new);
         if changed {
             TEXT_LAYOUT
         } else {
@@ -1090,6 +1102,7 @@ impl UiTree {
         pub(crate) fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
             let local = self.relative_bounds(id, rect);
             if self.write_local_bounds(id, local) {
+                self.publish_manual_geometry(id);
                 self.request_placement_refresh(id);
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
@@ -1117,6 +1130,7 @@ impl UiTree {
     fn insert_node(&mut self, parent: Option<NodeId>, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks { parent });
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
+        self.subtree_paint_rev.insert(id, 0);
         if !matches!(kind, NodeKind::Box) {
             self.kinds.insert_payload(id, kind);
         }
@@ -1525,14 +1539,20 @@ impl UiTree {
         edit: impl FnOnce(&mut NodeKind) -> Option<bool>,
     ) -> Result<Option<bool>, TreeError> {
         self.links.get(id).ok_or(TreeError::MissingNode)?;
-        let (was_text, was_sprite, was_viewport, mut changed) = self.kinds.edit(id, |kind| {
-            (
-                kind.text_content().is_some(),
-                matches!(kind, NodeKind::Sprite { .. }),
-                matches!(kind, NodeKind::Viewport { .. }),
-                edit(kind),
-            )
-        });
+        let (was_text, was_sprite, was_viewport, mut changed, icon_metadata_changed) =
+            self.kinds.edit(id, |kind| {
+                let was_text = kind.text_content().is_some();
+                let was_sprite = matches!(kind, NodeKind::Sprite { .. });
+                let was_viewport = matches!(kind, NodeKind::Viewport { .. });
+                let previous_icon = match kind {
+                    NodeKind::Icon(icon) => Some(icon.clone()),
+                    _ => None,
+                };
+                let changed = edit(kind);
+                let icon_metadata_changed = changed == Some(false)
+                    && matches!((previous_icon, kind), (Some(previous), NodeKind::Icon(current)) if previous != *current);
+                (was_text, was_sprite, was_viewport, changed, icon_metadata_changed)
+            });
         if changed.is_some() && self.kinds.clear_cached_text(id) {
             changed = Some(true);
         }
@@ -1583,20 +1603,28 @@ impl UiTree {
                 was_viewport || is_viewport || was_sprite || is_sprite,
             );
             self.mark_dirty(id, flags);
+        } else if icon_metadata_changed {
+            // Draw lists retain the complete icon, including paint properties unused by its mask.
+            self.mark_subtree_paint(id);
         }
         Ok(changed)
     }
     /// Sets the shared inherited layout direction and default text locale.
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
-        if update(&mut self.root_direction, direction) {
+        let direction_changed = update(&mut self.root_direction, direction);
+        let locale_changed = update(&mut self.root_locale, locale);
+        if direction_changed || locale_changed {
+            self.invalidate_global_paint();
+        }
+        if direction_changed {
             self.sync_root_direction(direction);
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles.layout[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))
             }));
         }
-        if update(&mut self.root_locale, locale) {
+        if locale_changed {
             dirty.extend(self.kinds.iter().filter_map(|(id, kind)| {
                 let inherits = self
                     .text_style(id)
@@ -1666,6 +1694,9 @@ impl UiTree {
             && !self.animate_property(id, property, &value)
             && let Some(flags) = self.styles.apply_property(id, name, &value)
         {
+            if !flags.is_empty() && property == MotionProperty::TextColor {
+                self.invalidate_projected_foreground(id);
+            }
             self.style_changed(id, flags, false, false);
         }
         Ok(())
@@ -1695,6 +1726,9 @@ impl UiTree {
             return false;
         }
         let new = self.styles.keys(id, self.layout.direction(id));
+        if old.foreground != new.foreground {
+            self.invalidate_projected_foreground(id);
+        }
         if (old.order.1 == 0) != (new.order.1 == 0)
             && let Some(parent) = self.parent(id)
         {
@@ -1925,6 +1959,9 @@ impl UiTree {
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
+            if flags.intersects(Dirty::STYLE | TEXT_LAYOUT) {
+                self.mark_subtree_paint(id);
+            }
             if flags.intersects(TEXT_LAYOUT) {
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
@@ -1942,6 +1979,42 @@ impl UiTree {
                 self.invalidate_pointer_geometry();
             }
             self.observe_invalidation(id, flags, cause);
+        }
+    }
+
+    pub(crate) fn subtree_paint_revision(&self, id: NodeId) -> u64 {
+        self.subtree_paint_rev[id]
+    }
+
+    pub(crate) fn global_paint_revision(&self) -> u64 {
+        self.global_paint_rev
+    }
+
+    /// Shared inputs such as lexical theme tables can affect disjoint paint branches.
+    pub(crate) fn invalidate_global_paint(&mut self) {
+        self.global_paint_rev = next_identity();
+    }
+
+    /// Retained paint stamps advance independently of the transient dirty queue.
+    pub(crate) fn mark_subtree_paint(&mut self, id: NodeId) {
+        if self.paint_mutation_rev == u64::MAX {
+            self.subtree_paint_rev.iter_mut().for_each(|rev| *rev = 0);
+            self.paint_mutation_rev = 0;
+            self.invalidate_global_paint();
+        }
+        self.paint_mutation_rev += 1;
+        let revision = self.paint_mutation_rev;
+        let mut current = Some(id);
+        while let Some(node) = current {
+            let Some(links) = self.links.get(node) else {
+                break;
+            };
+            let stamp = &mut self.subtree_paint_rev[node];
+            if *stamp == revision {
+                break;
+            }
+            *stamp = revision;
+            current = links.parent;
         }
     }
 }

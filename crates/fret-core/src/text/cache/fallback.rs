@@ -162,7 +162,7 @@ impl TextLayoutCache {
     /// For CJK graphemes these names take precedence over the general fallback stack.
     pub fn set_fallback_families(&mut self, locale: CjkLocale, families: &[&str]) {
         if self.shaper.fallbacks.regional[locale as usize].set_preferred(families) {
-            self.shaper.bump_font_revision();
+            self.bump_font_revision();
         }
     }
 
@@ -184,7 +184,7 @@ impl TextLayoutCache {
     /// Names can be set before registration. An empty slice clears the general fallbacks.
     pub fn set_default_fallback_families(&mut self, families: &[&str]) {
         if self.shaper.fallbacks.general.set_preferred(families) {
-            self.shaper.bump_font_revision();
+            self.bump_font_revision();
         }
     }
 

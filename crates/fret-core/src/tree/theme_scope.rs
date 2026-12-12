@@ -396,7 +396,7 @@ impl UiTree {
         theme.anchors.remove(root);
         theme.hosts.remove(&scope);
         theme.release_scope(scope);
-        self.refresh_theme_subtree_if_used(root);
+        self.refresh_theme_subtree(root);
         true
     }
 
@@ -494,23 +494,27 @@ impl UiTree {
             return false;
         }
         self.theme_scopes.tokens.insert(key, value);
+        self.invalidate_global_paint();
         true
     }
 
     /// Installs the family name for a compiled font index. Register families before mounting text.
     pub fn register_theme_font_family(&mut self, id: u32, family: impl Into<smol_str::SmolStr>) {
-        self.theme_scopes
-            .fonts
-            .entry(id)
-            .or_insert_with(|| family.into());
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.theme_scopes.fonts.entry(id)
+        {
+            entry.insert(family.into());
+            self.invalidate_global_paint();
+        }
     }
 
     /// Installs a language tag for a compiled locale index. Register languages before mounting text.
     pub fn register_theme_locale(&mut self, id: u16, locale: impl Into<smol_str::SmolStr>) {
-        self.theme_scopes
-            .locales
-            .entry(id)
-            .or_insert_with(|| locale.into());
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.theme_scopes.locales.entry(id)
+        {
+            entry.insert(locale.into());
+            self.invalidate_global_paint();
+        }
     }
 
     /// Returns a tree-local font family ID, reusing registrations for the same name.
@@ -524,6 +528,7 @@ impl UiTree {
         }
         let id = families.keys().copied().max().unwrap_or(0).checked_add(1)?;
         families.insert(id, name.into());
+        self.invalidate_global_paint();
         Some(id)
     }
 
@@ -538,6 +543,7 @@ impl UiTree {
         }
         let id = locales.keys().copied().max().unwrap_or(0).checked_add(1)?;
         locales.insert(id, name.into());
+        self.invalidate_global_paint();
         Some(id)
     }
 
@@ -658,6 +664,17 @@ impl UiTree {
             },
         );
         let _ = self.project_node_typography(id, metrics, overrides | Flags::OVERRIDE_COLOR);
+    }
+
+    pub(crate) fn invalidate_projected_foreground(&mut self, id: NodeId) {
+        if self
+            .theme_scopes
+            .typography
+            .get(id)
+            .is_some_and(|entry| self.owns_projected_foreground(id, entry.own.color_ink))
+        {
+            self.invalidate_global_paint();
+        }
     }
 
     /// Resets inheritance to the active theme host's typography, before applying this node's overrides.
@@ -824,6 +841,7 @@ impl UiTree {
             return false;
         }
         let _ = self.theme_scopes.scopes.switch_context(scope, next);
+        self.invalidate_global_paint();
         if diff.paint {
             self.dirty_visuals = true;
             self.layout.dirty_all_surfaces();
@@ -943,6 +961,7 @@ impl UiTree {
         });
         self.dirty_visuals = true;
         self.layout.dirty_all_surfaces();
+        self.invalidate_global_paint();
     }
 
     pub(super) fn refresh_typography_node(&mut self, id: NodeId) {

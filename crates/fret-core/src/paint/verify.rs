@@ -212,13 +212,7 @@ impl Verifier {
 /// Compares the exact inputs to DrawList's payload encoder instead of comparing hashes.
 /// This includes float bits, shadow and gradient slices, resolved ink rows, and material bytes.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Transcript(Vec<u8>);
-
-impl Transcript {
-    pub(super) fn clear(&mut self) {
-        self.0.clear();
-    }
-}
+struct Transcript(Vec<u8>);
 
 impl Hasher for Transcript {
     fn write(&mut self, bytes: &[u8]) {
