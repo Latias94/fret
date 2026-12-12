@@ -154,12 +154,12 @@ impl PaintCache {
         tree: &UiTree,
         root: NodeId,
         text: &mut TextLayoutCache,
-        scale: f32,
+        surface: fret_render::UiSurface,
         list: &DrawList,
         scroll: &ScrollPaint,
     ) {
         if let Some(verify) = &mut self.verifier {
-            verify.check_scroll(tree, root, text, scale, list, scroll);
+            verify.check_scroll(tree, root, text, surface, list, scroll);
         }
     }
 
@@ -572,7 +572,7 @@ pub fn extract_scroll_draw_list<'a>(
     let rebuild = scroll.rebuild_reason(update, signature(out), text_cache.font_scope());
     if rebuild.is_none() && paint_cache.damage.is_none() && scroll.update_offsets(tree, scale) {
         paint_cache.last_stats.scroll = ScrollPaintPath::Hit;
-        paint_cache.verify_scroll(tree, root, text_cache, scale, out, &scroll);
+        paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
         return paint_cache.scroll.insert(scroll).draw_list(out);
     }
     scroll.signature = None;
@@ -610,6 +610,10 @@ pub fn extract_scroll_draw_list<'a>(
             },
         );
         if scroll.unsupported.is_none() && scroll.groups.is_empty() {
+            if let Some(verify) = &mut paint_cache.verifier {
+                verify.begin(tree, root, None, out);
+                verify.check::<false>(tree, root, text_cache, scale, out, DamageRegion::FULL);
+            }
             paint_cache.last_stats.scroll = ScrollPaintPath::Visible(Reason::NoScrollGroups);
             paint_cache.scroll = Some(scroll);
             return ScrollDrawList::Visible(out);
@@ -617,7 +621,7 @@ pub fn extract_scroll_draw_list<'a>(
         if scroll.unsupported.is_none() && scroll.update_offsets(tree, scale) {
             paint_cache.last_stats.scroll =
                 ScrollPaintPath::Rebuilt(rebuild.unwrap_or(Reason::OffsetOutsideOverscan));
-            paint_cache.verify_scroll(tree, root, text_cache, scale, out, &scroll);
+            paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
             scroll.signature = Some(signature(out));
             return paint_cache.scroll.insert(scroll).draw_list(out);
         }
@@ -964,13 +968,13 @@ fn extract_impl<const PUBLIC: bool>(
                     .sample(tree, &order[index..end], index, context)
                     .is_none()
                 {
-                    subtrees.rich.discard(index);
+                    subtrees.rich.discard(id);
                     last_stats.miss(SubtreeMissReason::UnsupportedFeature);
                 } else {
                     let reason = subtrees.initial_reason();
                     match subtrees
                         .rich
-                        .try_replay(tree, index, reason, out, damage.as_deref_mut())
+                        .try_replay(tree, id, reason, out, damage.as_deref_mut())
                     {
                         Ok(()) => {
                             last_stats.subtree_hits += 1;
@@ -979,7 +983,7 @@ fn extract_impl<const PUBLIC: bool>(
                         }
                         Err(reason) => {
                             capture = Some(subtrees.rich.capture(
-                                index..end,
+                                node,
                                 scopes.len(),
                                 out,
                                 damage.as_deref(),
@@ -1491,6 +1495,9 @@ fn extract_impl<const PUBLIC: bool>(
     }
     if mapped_clip.is_some() {
         out.extend_commands([PopClip, PopTransform]);
+    }
+    if !*bypass_subtrees && subtree_block.is_none() {
+        subtrees.end_frame();
     }
     if let Some(damage) = damage {
         last_stats.damage = damage.finish(key, out, text_cache, scale_factor);

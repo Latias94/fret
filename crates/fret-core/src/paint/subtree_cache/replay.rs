@@ -6,15 +6,18 @@ use fret_render::{
 };
 use rustc_hash::FxHashMap;
 
-use super::{Probe, SubtreeMissReason};
+use super::{PaintNode, Probe, SubtreeMissReason};
 use crate::{
     NodeId, UiTree,
     paint::{PaintDamage, PaintKey},
 };
 
+const MAX_RECYCLED_ENTRIES: usize = 16;
+
 #[derive(Debug, Default)]
 pub(in crate::paint) struct RichCache {
-    entries: FxHashMap<usize, Entry>,
+    entries: FxHashMap<NodeId, Entry>,
+    recycled: Vec<Entry>,
     pub(in crate::paint) probe: Probe,
     bindings: Vec<ThemeBinding>,
     resolved: Vec<ThemeBinding>,
@@ -30,6 +33,16 @@ struct Entry {
     bindings: Vec<ThemeBinding>,
 }
 
+impl Entry {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.inputs.clear();
+        self.list.clear();
+        self.marks.clear();
+        self.bindings.clear();
+    }
+}
+
 type Slots = (Option<GradientPayloadIndex>, Option<BgImagePayloadIndex>);
 
 #[derive(Debug, Clone, Copy)]
@@ -43,7 +56,7 @@ struct ThemeBinding {
 pub(in crate::paint) struct Capture {
     pub(in crate::paint) end: usize,
     pub(in crate::paint) scope_depth: usize,
-    start: usize,
+    node: NodeId,
     command: usize,
     glyph: usize,
     mark: Option<usize>,
@@ -58,27 +71,30 @@ impl Capture {
 }
 
 impl RichCache {
-    pub(super) fn invalidate(&mut self, order_changed: bool) {
-        if order_changed {
-            self.entries.clear();
-        } else {
-            for entry in self.entries.values_mut() {
-                entry.valid = false;
-            }
+    /// Order changes invalidate content, not the storage associated with surviving roots.
+    pub(super) fn invalidate(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.valid = false;
+        }
+    }
+
+    pub(super) fn recycle_invalid(&mut self) {
+        for (_, entry) in self.entries.extract_if(|_, entry| !entry.valid) {
+            recycle(&mut self.recycled, entry);
         }
     }
 
     pub(in crate::paint) fn try_replay(
         &mut self,
         tree: &UiTree,
-        start: usize,
+        node: NodeId,
         initial: SubtreeMissReason,
         out: &mut DrawList,
         damage: Option<&mut PaintDamage>,
     ) -> Result<(), SubtreeMissReason> {
         let entry = self
             .entries
-            .get(&start)
+            .get(&node)
             .filter(|entry| entry.valid)
             .ok_or(initial)?;
         if entry.tracking_damage != damage.is_some() {
@@ -120,15 +136,15 @@ impl RichCache {
         Ok(())
     }
 
-    pub(in crate::paint) fn discard(&mut self, start: usize) {
-        if let Some(entry) = self.entries.get_mut(&start) {
-            entry.valid = false;
+    pub(in crate::paint) fn discard(&mut self, node: NodeId) {
+        if let Some(entry) = self.entries.remove(&node) {
+            recycle(&mut self.recycled, entry);
         }
     }
 
     pub(in crate::paint) fn capture(
         &mut self,
-        range: Range<usize>,
+        node: PaintNode,
         scope_depth: usize,
         out: &DrawList,
         damage: Option<&PaintDamage>,
@@ -136,8 +152,8 @@ impl RichCache {
     ) -> Capture {
         self.bindings.clear();
         Capture {
-            start: range.start,
-            end: range.end,
+            node: node.id,
+            end: node.end,
             scope_depth,
             command: out.commands().len(),
             glyph: out.glyphs().len(),
@@ -164,13 +180,14 @@ impl RichCache {
         let commands = &out.commands()[capture.command..];
         let glyphs = capture.glyph..out.glyphs().len();
         if !capture.admitted || commands.len() > 4_096 || glyphs.len() > 4_096 {
-            self.discard(capture.start);
+            self.discard(capture.node);
             return SubtreeMissReason::UnsupportedFeature;
         }
-        let entry = self.entries.entry(capture.start).or_default();
-        entry.valid = false;
-        entry.list.clear();
-        entry.bindings.clear();
+        let entry = self
+            .entries
+            .entry(capture.node)
+            .or_insert_with(|| self.recycled.pop().unwrap_or_default());
+        entry.clear();
         for binding in &self.bindings {
             let (gradient, image) = binding.slots;
             let slots = (
@@ -198,7 +215,6 @@ impl RichCache {
             return SubtreeMissReason::UnsupportedFeature;
         }
         std::mem::swap(&mut self.probe, &mut entry.inputs);
-        entry.marks.clear();
         if let Some((damage, mark)) = damage.zip(capture.mark) {
             entry.marks.extend(
                 damage
@@ -210,6 +226,13 @@ impl RichCache {
         entry.tracking_damage = capture.mark.is_some();
         entry.valid = true;
         capture.reason
+    }
+}
+
+fn recycle(pool: &mut Vec<Entry>, mut entry: Entry) {
+    if pool.len() < MAX_RECYCLED_ENTRIES {
+        entry.clear();
+        pool.push(entry);
     }
 }
 

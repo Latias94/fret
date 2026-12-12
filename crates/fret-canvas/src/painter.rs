@@ -217,9 +217,16 @@ impl Painter2D {
         &self.commands
     }
 
-    /// Removes all commands while retaining the recorder's allocation.
+    /// Removes all commands and retains storage for typical strokes. Unusually large
+    /// stroke-union scratch buffers are trimmed.
     pub fn clear(&mut self) {
         self.commands.clear();
+        self.stroke
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .polyline
+            .union
+            .trim_idle();
     }
 
     /// Appends nondegenerate clockwise triangles to caller-owned storage.

@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use fret_render::{
-    BlendMode, ClipShape, Color, Corners, DrawCmd, DrawList, GradientView, Isolation,
+    BlendMode, ClipShape, Color, Corners, DrawCmd, DrawList, GradientView, Icon, Isolation,
     MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, NineSliceInsets, QuadDecorationView, Rect, UvRect,
 };
 use smallvec::SmallVec;
@@ -18,6 +18,7 @@ use crate::{
 pub(in crate::paint) struct Probe {
     pub(super) layout: Transcript,
     paint: Transcript,
+    icons: Vec<Icon>,
 }
 
 pub(in crate::paint) struct ProbeContext<'a> {
@@ -37,8 +38,7 @@ impl Probe {
         start: usize,
         context: ProbeContext<'_>,
     ) -> Option<()> {
-        self.layout.clear();
-        self.paint.clear();
+        self.clear();
         let parent = context.parent;
         if parent.subpixel || parent.opacity != 1.0 {
             return None;
@@ -69,7 +69,13 @@ impl Probe {
     }
 
     pub(super) fn same_paint(&self, other: &Self) -> bool {
-        self.paint == other.paint
+        self.paint == other.paint && self.icons == other.icons
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.layout.clear();
+        self.paint.clear();
+        self.icons.clear();
     }
 
     fn node(
@@ -160,6 +166,9 @@ impl Probe {
             key.decoration(decoration.as_view())
         });
         paint.kind(tree, id, projected.outer, &mut self.layout)?;
+        if let NodeKind::Icon(icon) = &tree.kinds[id] {
+            self.icons.push(icon.clone());
+        }
 
         let content = tree.text_content(id);
         content.is_some().hash(paint);
@@ -302,8 +311,7 @@ impl Transcript {
         match *kind {
             NodeKind::Box | NodeKind::Text(_) => {}
             NodeKind::RichText(_) => return None,
-            NodeKind::Icon(ref icon) => {
-                icon.id().hash(self);
+            NodeKind::Icon(_) => {
                 self.color(tree.node_foreground(id));
                 layout.option(tree.content_bounds(id), Self::rect);
                 mirror_rtl(tree, id).hash(self);
