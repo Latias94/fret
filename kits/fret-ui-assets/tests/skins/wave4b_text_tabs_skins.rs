@@ -720,9 +720,24 @@ Card() {
         ui.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
         ui.pump(Duration::ZERO).unwrap();
         let pressed = ui.tree.style(target).unwrap().background;
-        assert_ne!(pressed, container, "{}: {:?}, bounds={:?}, hit={:?}", ui.tree.key(target).unwrap(), ui.tree.pseudo_state(target), ui.tree.visual_bounds(target), ui.tree.hit_test(ui.root(), point));
-        assert_ne!(pressed, resting, "{}: {:?}", ui.tree.key(target).unwrap(), ui.tree.pseudo_state(target));
+        assert_ne!(
+            pressed,
+            container,
+            "{}: {:?}, bounds={:?}, hit={:?}",
+            ui.tree.key(target).unwrap(),
+            ui.tree.pseudo_state(target),
+            ui.tree.visual_bounds(target),
+            ui.tree.hit_test(ui.root(), point)
+        );
+        assert_ne!(
+            pressed,
+            resting,
+            "{}: {:?}",
+            ui.tree.key(target).unwrap(),
+            ui.tree.pseudo_state(target)
+        );
         assert!(contrast(luminance(Color::WHITE), luminance(pressed)) >= 7.0);
         ui.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+        ui.pump(Duration::from_millis(200)).unwrap();
     }
 }

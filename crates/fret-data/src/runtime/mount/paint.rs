@@ -79,8 +79,7 @@ impl InlineIcon {
             }
             if let Some(NodeKind::Icon(existing)) = tree.kind(id)
                 && (existing == &icon
-                    || (existing.view_box() == icon.view_box()
-                        && existing.paths() == icon.paths()))
+                    || (existing.view_box() == icon.view_box() && existing.paths() == icon.paths()))
             {
                 return Ok(());
             }
@@ -198,7 +197,15 @@ pub(super) fn set_text(
             }
             return Ok(());
         }
-        if let Some(NodeKind::RichText(_)) = tree.kind(node) {
+        let is_rich = matches!(tree.kind(node), Some(NodeKind::RichText(_)));
+        if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
+            let hash = fret_loader::blake3_64(resolved.as_bytes());
+            *projected_hash = Some(hash);
+            if !is_rich && previous_hash == Some(hash) {
+                return Ok(());
+            }
+        }
+        if is_rich {
             tree.node_mut(node)
                 .map_err(tree_error)?
                 .set_kind(NodeKind::Text(Default::default()))
@@ -315,7 +322,8 @@ pub(super) fn set_editor_text(
     text: smol_str::SmolStr,
 ) -> Result<bool, BundleError> {
     if tree.text_edit(node).is_none() {
-        tree.set_text_authoritative(node, text).map_err(tree_error)?;
+        tree.set_text_authoritative(node, text)
+            .map_err(tree_error)?;
         return Ok(true);
     }
     // The editor owns its draft, including deferred commits and IME composition.

@@ -453,7 +453,14 @@ impl<'a> SvgPaintAttrs<'a> {
         let fill_rule = svg_attr(attrs, "fill-rule").or(base.fill_rule);
         let stroke = svg_attr(attrs, "stroke").or(base.stroke);
         let stroke_width = svg_attr(attrs, "stroke-width")
-            .and_then(|value| value.trim().strip_suffix("px").unwrap_or(value.trim()).parse::<f32>().ok())
+            .and_then(|value| {
+                value
+                    .trim()
+                    .strip_suffix("px")
+                    .unwrap_or(value.trim())
+                    .parse::<f32>()
+                    .ok()
+            })
             .filter(|w| w.is_finite() && *w >= 0.0)
             .or(base.stroke_width);
         let line_cap = svg_attr(attrs, "stroke-linecap")
@@ -660,15 +667,17 @@ mod tests {
 
     #[test]
     fn from_svg_bytes_multi_path_uniform_supports_override_and_mixed_preserves_paths() {
-        let uniform = br#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+        let uniform =
+            br#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M4 12 H20"/><path d="M12 4 V20"/>
         </svg>"#;
         let mut icon = Icon::from_svg_bytes(uniform).expect("uniform multi-path icon");
         assert!(icon.set_stroke_width(2.25));
-        assert!(icon
-            .paths()
-            .iter()
-            .all(|path| path.style == IconStyle::Stroke { width: 2.25 }));
+        assert!(
+            icon.paths()
+                .iter()
+                .all(|path| path.style == IconStyle::Stroke { width: 2.25 })
+        );
 
         let mixed = br#"<svg viewBox="0 0 24 24" fill="currentColor">
             <path d="M4 4 H10 V10 H4 Z"/>
@@ -689,7 +698,10 @@ mod tests {
         assert!(Icon::from_svg_bytes(b"\xff\xfe").is_none());
         assert!(Icon::from_svg_bytes(b"<svgx><path d='M0 0'/></svgx>").is_none());
         assert!(Icon::from_svg_bytes(b"<svg><!-- <path d='M0 0'/> --></svg>").is_none());
-        assert!(Icon::from_svg_bytes(b"<svg><path fill='none' stroke='none' d='M0 0'/></svg>").is_none());
+        assert!(
+            Icon::from_svg_bytes(b"<svg><path fill='none' stroke='none' d='M0 0'/></svg>")
+                .is_none()
+        );
         let oversized = vec![b' '; 256 * 1024 + 1];
         assert!(Icon::from_svg_bytes(&oversized).is_none());
     }

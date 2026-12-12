@@ -22,6 +22,7 @@ export skin FieldSkin {
     pad_y: $AppTokens.space.xs
     radius: $AppTokens.radius.md
     bg: $AppTokens.surface.input
+    bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
     border: { width: 1px, color: $AppTokens.border.strong }
     when .hover && !.disabled && !.focused { border_color: $AppTokens.border.focus }
     when .invalid { border_color: $AppTokens.status.danger }
@@ -238,7 +239,7 @@ component NumberEditor(
         precision: precision,
         allow_empty: allow_empty,
         disabled: disabled,
-    ) @visual_from(&editor, .focused, .readonly, .invalid) {
+    ) @visual_from(&editor, .focused, .readonly) {
         slot prefix
         row &decrease(
             key: "number_decrease",
@@ -309,7 +310,13 @@ export component NumberField(
     allow_empty: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    Field(label: label, description: description, error: error, disabled: disabled, ...root) {
+    Field &number_field(
+        label: label,
+        description: description,
+        error: error,
+        disabled: disabled,
+        ...root,
+    ) {
         fill(invalid) {
             NumberEditor(
                 value <=>? value,
@@ -322,7 +329,7 @@ export component NumberField(
                 label: label,
                 invalid: invalid,
                 disabled: disabled,
-            ) {
+            ) @visual_from(&number_field, .invalid) {
                 export part input = input
                 export part decrease = decrease
                 export part increase = increase

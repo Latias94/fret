@@ -11,6 +11,8 @@ export enum ButtonSize { Xs, Sm, Md, Lg, Xl, Icon }
 
 export enum ButtonRole { Auto, Button, Link, MenuItem, Tab }
 
+const click_cue: AssetRef<Cue> = "cues/click.wav"
+
 export(package) skin FocusSkin(invalid: Bool = false) {
     when .focus_visible && !.disabled {
         border_color: $AppTokens.border.focus
@@ -54,6 +56,7 @@ export(package) skin AppControl {
 }
 
 export skin ButtonSizeSkin(size: ButtonSize = .Md) {
+    w: .fit
     h: clamp($AppDensityTokens.control.height, .fit, 80dp)
     pad_y: $AppTokens.space.xs
     gap: $AppTokens.space.xs
@@ -103,16 +106,19 @@ export skin ButtonSkin(variant: ButtonVariant = .Solid) {
     when variant == .Secondary {
         bg: $AppTokens.surface.elevated
         border_color: $AppTokens.border.subtle
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
     }
     when variant == .Outline {
         bg: $AppTokens.surface.input
-        border_color: $AppTokens.border.strong
+        border_color: $AppTokens.border.default
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
     }
     when variant == .Ghost { bg: #00000000; border_color: #00000000 }
     when variant == .Destructive {
         bg: $AppTokens.status.danger_tint
         color: $AppTokens.status.danger_ink
         border_color: $AppTokens.status.danger_border
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
     }
     when variant == .DestructiveSolid {
         bg: $AppTokens.status.danger_solid
@@ -215,7 +221,11 @@ component ButtonContent(label: String, loading: Bool, size: ButtonSize, ink: Col
         aria_hidden: loading,
         color: ink,
     ) {
-        slot prefix
+        slot prefix {
+            if size == .Icon {
+                text(label, key: "caption", color: ink, selectable: false)
+            }
+        }
         if size != .Icon {
             text(label, key: "caption", color: ink, selectable: false)
                 as export part caption: Skin<Paint, Typography>
@@ -252,7 +262,6 @@ export(package) component PressButton(
     event activate()
     stack(
         key: "button",
-        w: .fit,
         skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
         a11y_label: label,
         ...root,
@@ -261,6 +270,8 @@ export(package) component PressButton(
         selected: selected,
         aria_invalid: aria_invalid,
         aria_busy: loading || pending,
+        cue_asset: click_cue,
+        cue_haptic: .light,
         role: match role {
             .Button => .button,
             .Link => .link,
@@ -278,10 +289,10 @@ export(package) component PressButton(
             ink: button_ink(variant, disabled),
         ) {
             export part caption = caption
-            fill prefix {
+            fill prefix(relay: true) {
                 slot prefix
             }
-            fill suffix {
+            fill suffix(relay: true) {
                 slot suffix
             }
         }
@@ -305,7 +316,6 @@ export component HoldButton(
     event activate()
     stack(
         key: "hold_button",
-        w: .fit,
         skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
         a11y_label: label,
         ...root,
@@ -314,6 +324,8 @@ export component HoldButton(
         loading: loading,
         aria_invalid: aria_invalid,
         aria_busy: loading || pending,
+        cue_asset: click_cue,
+        cue_haptic: .light,
         selected: selected,
         role: match role {
             .Button => .button,
@@ -332,10 +344,10 @@ export component HoldButton(
             ink: button_ink(variant, disabled),
         ) {
             export part caption = caption
-            fill prefix {
+            fill prefix(relay: true) {
                 slot prefix
             }
-            fill suffix {
+            fill suffix(relay: true) {
                 slot suffix
             }
         }
@@ -374,10 +386,10 @@ export component Button(
             ) as export part trigger = trigger: Skin<Paint, Typography> {
                 on activate => emit self::activate()
                 export part caption = caption
-                fill prefix {
+                fill prefix(relay: true) {
                     slot prefix
                 }
-                fill suffix {
+                fill suffix(relay: true) {
                     slot suffix
                 }
             }
@@ -397,10 +409,10 @@ export component Button(
             ) as export part trigger = trigger: Skin<Paint, Typography> {
                 on activate => emit self::activate()
                 export part caption = caption
-                fill prefix {
+                fill prefix(relay: true) {
                     slot prefix
                 }
-                fill suffix {
+                fill suffix(relay: true) {
                     slot suffix
                 }
             }

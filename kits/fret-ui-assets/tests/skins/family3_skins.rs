@@ -517,13 +517,19 @@ Dialog(open: shown, request_close: false, request_dismiss: false) {
 fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
         ("Dialog(open <=> shown, attached: true)", "dialog"),
-        ("ConfirmDialog(open <=> shown, attached: true)", "confirm_dialog"),
+        (
+            "ConfirmDialog(open <=> shown, attached: true)",
+            "confirm_dialog",
+        ),
         ("Sheet(open <=> shown, attached: true)", "sheet"),
         ("Drawer(open <=> shown, attached: true)", "drawer"),
         ("Popover(open <=> shown, attached: true)", "popover"),
         (r#"Tooltip(message: "Helpful", attached: true)"#, "tooltip"),
         ("HoverCard(attached: true)", "hover_card"),
-        ("studio::ColorPickerPopover(open <=> shown)", "color-picker"),
+        (
+            "studio::ColorPickerPopover(open <=> shown, attached: true)",
+            "color-picker",
+        ),
     ] {
         let trigger_fill = if controller_key == "tooltip" {
             "fill trigger(tooltip_text: tooltip_text) {"
@@ -535,9 +541,9 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
                 r#"
                 {component} {{
                     {trigger_fill}
-                        button &first(key: "first", label: "First")
+                        button &first(key: "first", a11y_label: "First", w: 80px, h: 28px)
                         if extra {{
-                            button &second(key: "second", label: "Second")
+                            button &second(key: "second", a11y_label: "Second", w: 80px, h: 28px)
                         }}
                     }}
                 }}
@@ -577,7 +583,11 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
         }
         assert!(
             ui.base.overlay_state(&ui.tree, id).unwrap().presented,
-            "{controller_key}"
+            "{controller_key}: {:?}, trigger={:?}, child={:?}, hit={:?}",
+            ui.base.overlay_state(&ui.tree, id),
+            ui.tree.visual_bounds(trigger),
+            ui.tree.visual_bounds(first),
+            ui.tree.hit_test(root, point(&ui, first)),
         );
     }
 }

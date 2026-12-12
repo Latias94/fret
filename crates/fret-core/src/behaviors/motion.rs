@@ -3876,7 +3876,7 @@ mod tests {
         tree.set_exit_animation(popup, Some(exit.into()));
 
         let viewport = ViewportMetrics::new([240.0, 120.0]);
-        tree.open_layer(surface, layer.clone()).unwrap();
+        tree.open_layer(surface, layer).unwrap();
         tree.layout(LayoutPass::new(viewport));
         let _ = tree.tick_animations(0.4);
         assert!((tree.style(popup).unwrap().opacity - 1.0).abs() < 1e-4);

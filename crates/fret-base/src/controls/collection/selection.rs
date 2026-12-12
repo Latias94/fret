@@ -106,7 +106,9 @@ impl Collection {
         let mut retired = SmallVec::<[NodeId; 32]>::new();
         for mut row in previous_rows {
             if !self.live_row(tree, row) {
-                owners.remove(&row.node);
+                if !self.authored_virtual {
+                    owners.remove(&row.node);
+                }
                 continue;
             }
             let key = previous.get(row.index).map(|item| &item.key);
@@ -129,7 +131,9 @@ impl Collection {
         }
         tree.reset_interactive_subtrees(reset);
         for node in retired {
-            owners.remove(&node);
+            if !self.authored_virtual {
+                owners.remove(&node);
+            }
             tree.clear_logical_focus_item(node);
             tree.set_control_pointer_focus(node, None);
             tree.set_control_hidden(node, true);

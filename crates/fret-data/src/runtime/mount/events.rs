@@ -547,6 +547,17 @@ impl MountedBundle {
                 .get(&(self.instances[index].state_scope, binding.slot?))
                 .copied();
         }
+        if let Ok(params) = super::build::parameters(&self.bundle, owner)
+            && let Some(slot) = params
+                .into_iter()
+                .find_map(|(slot, param, _, mode)| (mode != 0 && param == name).then_some(slot))
+            && let Some(path) = self.diagnostic_target_path(super::WriteTarget::Backing {
+                instance: self.instances[index].state_scope,
+                slot,
+            })
+        {
+            return Some(path);
+        }
         self.rom.globals.iter().find_map(|owner| {
             let owner = self.rom.owners.get(owner)?;
             let record = owner
@@ -688,10 +699,21 @@ impl MountedBundle {
                         record.tag == rom::STATE && owner.refs(record).next().is_some()
                     })
                 });
+        let has_backing = self.instances.iter().enumerate().any(|(index, instance)| {
+            instance.channels.iter().any(|(&slot, channel)| {
+                channel.target
+                    == WriteTarget::Backing {
+                        instance: index,
+                        slot,
+                    }
+                    && instance.parameters.contains_key(&slot)
+            })
+        });
         if self.event_sites.is_empty()
             && !needs_scope
             && self.bus.externs.is_empty()
             && !has_state
+            && !has_backing
             && !self.port_schedule.has_native_outputs()
         {
             return Ok(None);

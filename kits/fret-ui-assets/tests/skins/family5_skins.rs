@@ -98,6 +98,8 @@ export component StudioTest() {
             }
         }
         inspector::InspectorSection(label: "Inspector") {
+            override part trigger { pad_start: 9px }
+            override part content { pad_top: 13px }
             text("Content")
         }
     }
@@ -1364,10 +1366,10 @@ fn choices_replay_accepted_state_and_controlled_roving() {
             ("mixed".into(), true),
             (false.into(), false),
         ] {
-            if source == OFFICIAL && !matches!(value, UiValue::Bool(_)) {
-                // The typed template rejects values that the raw switch port ignores.
+            if !matches!(value, UiValue::Bool(_)) {
                 let enabled = ui.store.find_path("enabled").unwrap();
-                assert!(!ui.store.set(enabled, value));
+                assert!(!ui.store.set(enabled, value.clone()), "accepted {value:?}");
+                assert_eq!(ui.store.get(enabled), Some(&UiValue::Bool(checked)));
             } else {
                 set(&mut ui, "enabled", value);
             }

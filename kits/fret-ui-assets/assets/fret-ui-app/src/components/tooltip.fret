@@ -12,6 +12,25 @@ import {
     PopupMotionSkin,
 } from "./overlay_motion.fret"
 
+component HoverTrigger(label: String, attached: Bool) {
+    if attached {
+        row(key: "tooltip_trigger", w: .fit, hit: .passthrough)
+            as export part trigger: Skin<Paint, Typography> {
+            slot
+        }
+    } else {
+        row(key: "tooltip_trigger", w: .fit, skin: AppControl, align_y: .center, a11y_label: label)
+            as export part trigger: Skin<Paint, Typography> {
+            slot
+        }
+    }
+}
+
+component TooltipCaption(label: String) {
+    Icon(glyph: $Icons.info, size: 14px, color: $AppTokens.text.muted, a11y: .decorative)
+    text(label, selectable: false)
+}
+
 export component Tooltip(
     trigger_label: String = "Help",
     message: String = "",
@@ -24,10 +43,12 @@ export component Tooltip(
     col(key: message == "" ? "tooltip" : "tooltip_host", w: .fit, ...root)
         as export part root: Skin<Paint> {
         if message == "" {
-            TooltipTrigger(label: trigger_label, message: message, attached: attached)
+            HoverTrigger(label: trigger_label, attached: attached)
                 as export part trigger = trigger {
-                fill trigger(tooltip_text: tooltip_text, relay: true) {
-                    slot trigger(tooltip_text: tooltip_text)
+                slot trigger(tooltip_text: message) {
+                    if !attached {
+                        TooltipCaption(label: trigger_label)
+                    }
                 }
             }
         } else {
@@ -42,31 +63,12 @@ export component Tooltip(
                 export part trigger = trigger
                 export part content = content
                 fill trigger(tooltip_text: tooltip_text, relay: true) {
-                    slot trigger(tooltip_text: tooltip_text)
+                    slot trigger(tooltip_text: tooltip_text) {
+                        if !attached {
+                            TooltipCaption(label: trigger_label)
+                        }
+                    }
                 }
-            }
-        }
-    }
-}
-
-component TooltipTrigger(label: String, message: String, attached: Bool) {
-    row(
-        key: "tooltip_trigger",
-        w: .fit,
-        skin: AppControl,
-        align_y: .center,
-        display: attached ? .contents : .auto,
-        a11y_label: label,
-    ) as export part trigger: Skin<Paint, Typography> {
-        slot trigger(tooltip_text: message) {
-            if !attached {
-                Icon(
-                    glyph: $Icons.info,
-                    size: 14px,
-                    color: $AppTokens.text.muted,
-                    a11y: .decorative,
-                )
-                text(label, selectable: false)
             }
         }
     }
@@ -83,17 +85,14 @@ component TooltipPopup(
     col(
         key: "tooltip",
         w: .fit,
-        delay_ms: delay / 1ms,
+        delay: delay,
         close_delay: close_delay,
         warm_group: warm_group,
         trigger_wrapper: attached,
         side: "top",
     ) {
-        TooltipTrigger(label: trigger_label, message: message, attached: attached)
-            as export part trigger = trigger {
-            fill trigger(tooltip_text: tooltip_text, relay: true) {
-                slot trigger(tooltip_text: tooltip_text)
-            }
+        HoverTrigger(label: trigger_label, attached: attached) as export part trigger = trigger {
+            slot trigger(tooltip_text: message)
         }
         text(
             message,
@@ -120,20 +119,14 @@ export component HoverCard(
         key: "hover_card",
         w: .fit,
         ...root,
-        delay_ms: delay / 1ms,
+        delay: delay,
         close_delay: close_delay,
         warm_group: warm_group,
         placement_gap: 8,
         placement_margin: 4,
         trigger_wrapper: attached,
     ) as export part root: Skin<Paint> {
-        row(
-            key: "tooltip_trigger",
-            w: .fit,
-            skin: AppControl,
-            display: attached ? .contents : .auto,
-            a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        HoverTrigger(label: trigger_label, attached: attached) as export part trigger = trigger {
             slot trigger {
                 if !attached {
                     text(trigger_label, selectable: false)

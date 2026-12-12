@@ -263,9 +263,14 @@ component DialogPanel(
                 )
             }
         }
-        scroll_view(w: 100%, h: clamp(0dp, .fit, 420dp), axis: .y, overscroll: .contain)
-            as export part body: Skin<Paint> {
-            when 100vh < 420dp + 11rem { h: clamp(0dp, .fit, max(0px, 100vh - 11rem)) }
+        scroll_view(
+            w: 100%,
+            h: clamp(0dp, .fit, 420dp),
+            gap: $AppTokens.space.md,
+            axis: .y,
+            overscroll: .contain,
+        ) as export part body: Skin<Paint> {
+            when 100vh < 420dp + 9.5rem { h: clamp(0dp, .fit, max(0px, 100vh - 9.5rem)) }
             if description != "" && description != title {
                 text &dialog_description(
                     description,

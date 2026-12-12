@@ -3,6 +3,8 @@ import { AppTokens } from "../themes/light.fret"
 
 import { ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
+const click_cue: AssetRef<Cue> = "cues/click.wav"
+
 export component Form(
     label: String = "",
     show_label: Bool = true,
@@ -19,6 +21,8 @@ export component Form(
         gap: $AppTokens.space.md,
         ...root,
         disabled: disabled,
+        cue_asset: click_cue,
+        cue_haptic: .light,
         a11y_label: label,
         labelled_by: labelled_by,
     ) as export part root: Skin<Layout, Paint> {

@@ -760,6 +760,9 @@ impl BaseRuntime {
         for id in affected {
             if self.update_tree_hover(input.tree, id, Some(sample)) {
                 self.project(input.tree, id);
+                if let Some(view) = self.tree_view_mut(id) {
+                    view.sync_row_drop_zones(input.tree, input.store);
+                }
             }
         }
     }
@@ -885,6 +888,9 @@ impl BaseRuntime {
     ) {
         if self.update_tree_hover(tree, id, None) {
             self.project(tree, id);
+            if let Some(view) = self.tree_view_mut(id) {
+                view.sync_row_drop_zones(tree, store);
+            }
         }
         let Some(view) = self.tree_view_mut(id) else {
             return;

@@ -29,10 +29,9 @@ export(package) skin StudioInputSkin {
 
 skin ScrubInputSkin(compact: Bool = false) {
     ...StudioInputSkin
-    when compact {
-        pad_x: $StudioTokens.space.xs
-        font_size: $StudioTokens.font.size_sm
-    }
+    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    font_size: $StudioTokens.font.size_sm
+    when compact { pad_x: $StudioTokens.space.xs }
     when .dragging { bg: $StudioTokens.scrub.fill }
 }
 
@@ -56,32 +55,17 @@ export(package) component ScrubEditor(
 }
 
 skin ScrubHandleSkin(axis: ScrubAxis = .None, compact: Bool = false) {
-    w: compact ? max(16dp, 1rem) : max(24dp, 1.5rem)
-    h: clamp(
-        max($StudioDensityTokens.density.input, $StudioTokens.font.size_md * 1.4 + 2px),
-        .fit,
-        60dp,
-    )
+    w: compact ? 1rem : 1.5rem
+    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
     text_align: .center
-    when compact { font_size: $StudioTokens.font.size_sm }
+    font_size: $StudioTokens.font.size_sm
+    font_weight: 600
     color: $StudioTokens.text.secondary
     bg: $StudioTokens.surface.control
-    when axis == .X {
-        color: $StudioTokens.axis.x.ink
-        bg: $StudioTokens.axis.x.fill
-    }
-    when axis == .Y {
-        color: $StudioTokens.axis.y.ink
-        bg: $StudioTokens.axis.y.fill
-    }
-    when axis == .Z {
-        color: $StudioTokens.axis.z.ink
-        bg: $StudioTokens.axis.z.fill
-    }
-    when axis == .W {
-        color: $StudioTokens.axis.w.ink
-        bg: $StudioTokens.axis.w.fill
-    }
+    when axis == .X { color: $StudioTokens.axis.x.ink }
+    when axis == .Y { color: $StudioTokens.axis.y.ink }
+    when axis == .Z { color: $StudioTokens.axis.z.ink }
+    when axis == .W { color: $StudioTokens.axis.w.ink }
     when .hover && !.disabled { bg: $StudioTokens.surface.hover }
     when (.pressed || .dragging) && !.disabled { bg: $StudioTokens.surface.pressed }
 }

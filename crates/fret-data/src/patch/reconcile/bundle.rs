@@ -498,6 +498,7 @@ impl MountedBlueprint {
             return false;
         };
         if !mount.has_resumed_exit_bindings(tree)
+            && !mount.has_pending_selector_changes(tree)
             && !store
                 .mount_changes(self.token)
                 .is_some_and(|changes| !changes.resumed_bindings.is_empty())
@@ -755,8 +756,7 @@ pub(super) fn with_options<T>(
             continue;
         };
         let is_secret = descriptor.flags
-            & (fret_loader::EXTERN_FLAG_IS_OUTER_SECRET
-                | fret_loader::EXTERN_FLAG_CONTAINS_SECRET)
+            & (fret_loader::EXTERN_FLAG_IS_OUTER_SECRET | fret_loader::EXTERN_FLAG_CONTAINS_SECRET)
             != 0;
         if is_secret {
             continue;

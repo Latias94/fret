@@ -176,6 +176,7 @@ pub(super) struct Rows {
     canvas_resize: Option<u64>,
     binding_layout: FxHashMap<RowKey, (SlotToken, u64)>,
     pub(super) string_row_key: bool,
+    pub(super) had_drop_zone: bool,
     sticky: Option<StickyParent>,
 }
 
@@ -428,6 +429,7 @@ impl Rows {
             canvas_resize: None,
             binding_layout: FxHashMap::default(),
             string_row_key: false,
+            had_drop_zone: false,
             sticky: None,
         })
     }
@@ -1165,6 +1167,9 @@ impl BaseRuntime {
                     });
                     if self.update_tree_hover(tree, id, None) {
                         self.project(tree, id);
+                        if let Some(view) = self.tree_view_mut(id) {
+                            view.sync_row_drop_zones(tree, store);
+                        }
                     }
                 } else {
                     rows.failed_window = None;
@@ -1241,6 +1246,9 @@ impl BaseRuntime {
         }
         self.update_tree_hover(tree, id, None);
         self.project(tree, id);
+        if let Some(view) = self.tree_view_mut(id) {
+            view.sync_row_drop_zones(tree, store);
+        }
         if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
             rows.pool.flush(tree, store)?;
         }
@@ -1315,6 +1323,8 @@ impl BaseRuntime {
                 });
             if admission_changed || self.tree_view_needs_layout(tree, id) {
                 let _ = self.refresh_tree_view(tree, store, id);
+            } else if let Some(view) = self.tree_view_mut(id) {
+                view.sync_row_drop_zones(tree, store);
             }
         }
     }

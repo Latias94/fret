@@ -243,7 +243,7 @@ export component Story() {
         .unwrap()
         .state_path(None, "dark_palette")
         .unwrap();
-    let viewport = ViewportMetrics::new(story.header.viewport.map(|length| length as f32).into());
+    let viewport = ViewportMetrics::new(story.header.viewport.map(|length| length as f32));
     let mut environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
     let mut colors = Vec::new();
     for (theme, dark, high_contrast) in [

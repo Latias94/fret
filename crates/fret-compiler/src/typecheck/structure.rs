@@ -225,8 +225,8 @@ fn capabilities(
 
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
-        "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
-        | "cursor" | "visible" | "border_style" | "stroke_width" => CAP_PAINT,
+        "bg" | "bg_clip" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling"
+        | "pixel_snap" | "cursor" | "visible" | "border_style" | "stroke_width" => CAP_PAINT,
         "backdrop_blur"
         | "backdrop_saturation"
         | "box_shadow"

@@ -334,7 +334,12 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
 
     ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
-    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "", "{:?}", ui.tree.pending_actions());
+    assert_eq!(
+        ui.tree.text_edit(input).unwrap().draft(),
+        "",
+        "{:?}",
+        ui.tree.pending_actions()
+    );
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
     accept_write(
         &mut ui,

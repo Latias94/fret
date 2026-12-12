@@ -323,7 +323,9 @@ impl vm::VmInputs for Inputs<'_> {
                 }
                 match self.store.get(external.path) {
                     Some(value) => vm::Input::Ui(value),
-                    None if ty & fret_loader::NULLABLE_TYPE_BIT != 0 && expected == TAINT_PUBLIC => {
+                    None if ty & fret_loader::NULLABLE_TYPE_BIT != 0
+                        && expected == TAINT_PUBLIC =>
+                    {
                         vm::Input::Ui(&UiValue::Null)
                     }
                     None => return None,
@@ -444,6 +446,15 @@ impl vm::VmInputs for Inputs<'_> {
 pub(super) fn pseudo_bits_for_node(tree: &UiTree, id: NodeId, forced: PseudoState) -> u16 {
     let mut mask = (u16::from(layout_direction(tree, id).is_rtl()) << 6)
         | pseudo_mask(tree.pseudo_state(id) | forced);
+    if tree.state_attr(id, "data-disabled") == Some("true") {
+        mask |= 1 << 4;
+    }
+    if tree.state_attr(id, "data-autoplay") == Some("paused") {
+        mask |= 1 << 8;
+    }
+    if matches!(tree.state_attr(id, "data-state"), Some("visible" | "peek")) {
+        mask |= 1 << 10;
+    }
     if tree.state_attr(id, "data-active") == Some("true") {
         mask |= 1 << 11;
     }
@@ -714,8 +725,8 @@ pub(super) fn owned_in(
 pub(super) fn primitive(symbol: &str, flags: u16) -> (NodeKind, NodeStyle) {
     let mut style = NodeStyle::default();
     style.topology = Some(match symbol {
-        "row" => ContainerTopology::Row,
-        "col" | "scroll" | "scroll_view" => ContainerTopology::Col,
+        "row" | "menu_bar" => ContainerTopology::Row,
+        "col" | "scroll" | "scroll_view" | "toast_viewport" => ContainerTopology::Col,
         "flow" => ContainerTopology::Flow,
         "grid" => ContainerTopology::Grid,
         "stack" | "hud_layer" => ContainerTopology::Stack,
@@ -5044,6 +5055,16 @@ pub(super) fn project_layout_and_paint(
         "border_color" => {
             if let Some(color) = value.as_color() {
                 style.border_color = color;
+            }
+        }
+        "bg_clip" => {
+            let padding_box = variant(value, "padding_box");
+            if padding_box || style.decoration.is_some() {
+                style.decoration.get_or_insert_default().background_clip = if padding_box {
+                    fret_render::BackgroundClip::PaddingBox
+                } else {
+                    fret_render::BackgroundClip::BorderBox
+                };
             }
         }
         "border_style" => {

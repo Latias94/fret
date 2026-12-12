@@ -9,12 +9,15 @@ export skin GridTileSkin {
     radius: $AppTokens.radius.sm
     bg: $AppTokens.surface.raised
     border: { width: 1px, color: $AppTokens.border.subtle }
-    when .hover && !.selected { bg: $AppTokens.surface.hover }
+    when .hover && !.selected {
+        bg: $AppTokens.surface.hover
+        border_color: $AppTokens.border.strong
+    }
     when .selected {
         bg: $AppTokens.accent.selection_subtle;
         border_color: $AppTokens.accent.selection
     }
-    when .drop_target { border_color: $AppTokens.accent.selection }
+    when .drop_target { border_color: $AppTokens.status.info }
     when .active { outline: { width: 1px, offset: -1px, color: $AppTokens.border.strong } }
 }
 
@@ -36,7 +39,7 @@ component GridViewport(
     overscan: Int,
     sticky_headers: Bool,
     anchor_end: Bool,
-    inout selection: RowKey? = null,
+    inout selection: RowKey?,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::DataGrid {
     scroll_view(
@@ -76,7 +79,7 @@ export component DataGrid(
     empty: Bool = false,
     show_header: Bool = true,
     empty_label: String = "No items",
-    inout selection: RowKey? = null,
+    inout selection: RowKey?,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     col(

@@ -5,8 +5,6 @@ import { Icons } from "@fret_ui/icons"
 
 import { AppControl } from "./button.fret"
 
-import { popup_enter, popup_exit } from "./overlay_motion.fret"
-
 export struct AccordionItem {
     id: RowKey,
     label: String,
@@ -16,14 +14,13 @@ export struct AccordionItem {
 
 export component Accordion<T>(
     items: List<AccordionItem>,
-    inout expanded: T? = null,
+    inout expanded: T?,
     reveal_duration: Int = 160,
     multiple: Bool = false,
     collapsible: Bool = true,
     heading_level: Int = 3,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Accordion {
-    // The controller supplies a nullable key or list for change. Forwarding it requires typed native event bindings.
     event toggle(T?)
     col(
         key: "accordion_sections",
@@ -35,6 +32,7 @@ export component Accordion<T>(
         heading_level: heading_level,
         reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
     ) as export part root: Skin<Paint> {
+        on change(value) => emit self::toggle(value)
         slot sections {
             for section in items key section.id {
                 col(
@@ -92,11 +90,12 @@ export component Accordion<T>(
 
 export component Collapsible(
     label: String = "Details",
-    inout open: Bool = false,
+    inout open: Bool,
     reveal_duration: Int = 160,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Collapsible {
     col(
+        key: "collapsible",
         w: 100%,
         gap: $AppTokens.space.xs,
         ...root,

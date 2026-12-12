@@ -245,10 +245,15 @@ fn select_drag_inside_dialog_flips_and_reopens_with_a_fresh_layer_generation() {
         .layer_open_generation(panel)
         .unwrap_or_else(|| panic!("select opens on press: {start:?} {response:?}"));
     assert_eq!(
-        ui.tree.layer_placement(panel).unwrap_or_else(|| panic!(
-            "Select placement {:?}; panel bounds {:?}; trigger bounds {:?}",
-            ui.tree.placement_status(panel), ui.tree.visual_bounds(panel), ui.tree.visual_bounds(trigger)
-        )).side,
+        ui.tree
+            .layer_placement(panel)
+            .unwrap_or_else(|| panic!(
+                "Select placement {:?}; panel bounds {:?}; trigger bounds {:?}",
+                ui.tree.placement_status(panel),
+                ui.tree.visual_bounds(panel),
+                ui.tree.visual_bounds(trigger)
+            ))
+            .side,
         PlacementSide::Above
     );
     assert_eq!(ui.tree.pointer_capture(mouse).unwrap().target, panel);

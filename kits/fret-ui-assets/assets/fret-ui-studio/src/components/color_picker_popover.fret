@@ -206,7 +206,7 @@ component ColorChannelField(
             disabled: disabled,
             read_only: read_only,
         },
-        w: clamp(82dp, 1fr, .unbounded),
+        w: clamp(82px, 1fr, .unbounded),
     ) {
         on change(value) => {
             if let number = value {
@@ -237,21 +237,20 @@ component ColorPickerControls(
     }
 }
 
-component PickerHueSlider(hue: Number, disabled: Bool, shown: Bool) wraps headless::Slider {
+component PickerHueSlider(hue: Number, disabled: Bool) wraps headless::Slider {
     event change(value: Number)
 
     stack(
         w: 1fr,
-        h: 12dp,
+        h: 12px,
         direction: .ltr,
         // The native Slider's default domain is 0–100.
         value: hue / 3.6,
         step: 1.0 / 3.6,
         disabled: disabled,
-        display: shown ? .auto : .none,
     ) {
-        frame(w: 1fr, h: 12dp, bg: hue_ramp(), radius: $StudioTokens.radius.pill) as part track {}
-        frame(w: 12dp, h: 12dp, anchor: .top_start, skin: ColorMarkerSkin, a11y_label: "Hue")
+        frame(w: 1fr, h: 12px, bg: hue_ramp(), radius: $StudioTokens.radius.pill) as part track {}
+        frame(w: 12px, h: 12px, anchor: .top_start, skin: ColorMarkerSkin, a11y_label: "Hue")
             as part thumb {
             when .focus_visible { outline: { width: 2px, color: $StudioTokens.border.focus } }
         }
@@ -273,6 +272,7 @@ export component ColorPickerPopover(
     mixed: Bool = false,
     hdr: Bool = false,
     has_alpha: Bool = true,
+    attached: Bool = false,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Popover {
     event open()
@@ -304,27 +304,34 @@ export component ColorPickerPopover(
         open <=>? open,
         delegate_open: request_open,
         delegate_close: true,
+        trigger_wrapper: attached,
     ) {
-        row(
-            w: 1fr,
-            align_y: .center,
-            skin: StudioButtonSkin,
-            a11y_label: label,
-            a11y_description: reason,
-            disabled: locked && !open,
-        ) as export part trigger: Skin<Paint> {
-            on click => {
-                if !open && !locked {
-                    emit self::open()
-                }
+        if attached {
+            row(w: 1fr, hit: .passthrough) as export part trigger: Skin<Paint> {
+                slot trigger
             }
-            slot trigger {
-                text(label, w: 1fr, truncate: true, selectable: false)
+        } else {
+            row(
+                w: 1fr,
+                align_y: .center,
+                skin: StudioButtonSkin,
+                a11y_label: label,
+                a11y_description: reason,
+                disabled: locked && !open,
+            ) as export part trigger: Skin<Paint> {
+                on click => {
+                    if !open && !locked {
+                        emit self::open()
+                    }
+                }
+                slot trigger {
+                    text(label, w: 1fr, truncate: true, selectable: false)
+                }
             }
         }
         scroll_view(
-            w: clamp(184dp, 94%, 288dp),
-            h: clamp(0dp, .fit, 432dp),
+            w: clamp(184px, 94%, 288px),
+            h: clamp(0px, .fit, 432px),
             axis: .y,
             skin: StudioPopupSkin,
             key: "color-picker-panel",
@@ -352,7 +359,7 @@ export component ColorPickerPopover(
                     slot tools(view: view)
                     stack(
                         w: 1fr,
-                        h: 138dp,
+                        h: 138px,
                         direction: .ltr,
                         radius: $StudioTokens.radius.sm,
                         focusable: !locked,
@@ -388,11 +395,11 @@ export component ColorPickerPopover(
                         ) {}
                         slot plane
                         frame(
-                            w: 12dp,
-                            h: 12dp,
+                            w: 12px,
+                            h: 12px,
                             anchor: .top_start,
-                            offset_x: view.plane_x - 6dp,
-                            offset_y: view.plane_y - 6dp,
+                            offset_x: view.plane_x - 6px,
+                            offset_y: view.plane_y - 6px,
                             skin: ColorMarkerSkin,
                             hit: .none,
                             a11y: .decorative,
@@ -402,38 +409,46 @@ export component ColorPickerPopover(
                         frame(w: 1fr, h: 50%, anchor: .bottom_start, hit: .none)
                             as part plane_tone {}
                     }
-                    PickerHueSlider(hue: view.hue, disabled: locked, shown: !has_projection) {
-                        on change(value) => emit self::channel_change(.Hue, value * 3.6)
-                    }
-                    stack(
-                        w: 1fr,
-                        h: 12dp,
-                        display: has_projection ? .auto : .none,
-                        direction: .ltr,
-                        bg: hue_ramp(),
-                        radius: $StudioTokens.radius.pill,
-                        focusable: !locked,
-                        hit: locked ? .none : .opaque,
-                        a11y_label: "Hue",
-                    ) as export part hue_track: Skin<Paint> {
-                        when .focus_visible {
-                            outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus }
+                    stack(w: 1fr, h: 12px) {
+                        stack(
+                            w: 1fr,
+                            h: 12px,
+                            display: has_projection ? .auto : .none,
+                            direction: .ltr,
+                            bg: hue_ramp(),
+                            radius: $StudioTokens.radius.pill,
+                            focusable: !locked,
+                            hit: locked ? .none : .opaque,
+                            a11y_label: "Hue",
+                        ) as export part hue_track: Skin<Paint> {
+                            when .focus_visible {
+                                outline: {
+                                    width: 2px,
+                                    offset: -2px,
+                                    color: $StudioTokens.border.focus,
+                                }
+                            }
+                            frame(
+                                w: 12px,
+                                h: 12px,
+                                offset_x: view.hue_x - 6px,
+                                anchor: .top_start,
+                                skin: ColorMarkerSkin,
+                                hit: .none,
+                                a11y: .decorative,
+                            ) {}
+                        }
+                        if !has_projection {
+                            PickerHueSlider(hue: view.hue, disabled: locked) {
+                                on change(value) => emit self::channel_change(.Hue, value * 3.6)
+                            }
                         }
                         slot hue_track
-                        frame(
-                            w: 12dp,
-                            h: 12dp,
-                            offset_x: view.hue_x - 6dp,
-                            anchor: .top_start,
-                            skin: ColorMarkerSkin,
-                            hit: .none,
-                            a11y: .decorative,
-                        ) {}
                     }
                     stack(
                         w: 1fr,
-                        h: 12dp,
-                        display: has_alpha ? .auto : .none,
+                        h: 12px,
+                        display: has_projection && has_alpha ? .auto : .none,
                         direction: .ltr,
                         radius: $StudioTokens.radius.pill,
                         bg: linear_gradient(
@@ -452,9 +467,9 @@ export component ColorPickerPopover(
                         }
                         slot alpha_track
                         frame(
-                            w: 12dp,
-                            h: 12dp,
-                            offset_x: view.alpha_x - 6dp,
+                            w: 12px,
+                            h: 12px,
+                            offset_x: view.alpha_x - 6px,
                             anchor: .top_start,
                             skin: ColorMarkerSkin,
                             hit: .none,
@@ -464,7 +479,7 @@ export component ColorPickerPopover(
                     if hdr {
                         stack(
                             w: 1fr,
-                            h: 12dp,
+                            h: 12px,
                             direction: .ltr,
                             radius: $StudioTokens.radius.pill,
                             bg: linear_gradient(
@@ -487,15 +502,66 @@ export component ColorPickerPopover(
                             }
                             slot exposure_track
                             frame(
-                                w: 12dp,
-                                h: 12dp,
-                                offset_x: view.ev_x - 6dp,
+                                w: 12px,
+                                h: 12px,
+                                offset_x: view.ev_x - 6px,
                                 anchor: .top_start,
                                 skin: ColorMarkerSkin,
                                 hit: .none,
                                 a11y: .decorative,
                             ) {}
                         }
+                    }
+                    row(w: 1fr, gap: $StudioTokens.space.sm, align_y: .center) {
+                        text(
+                            view.hex_sdr_preview ? "Hex · SDR" : "Hex",
+                            color: $StudioTokens.text.secondary,
+                            selectable: false,
+                        )
+                        text_input(
+                            w: 1fr,
+                            value <=>? hex ?? controller_hex using .enter,
+                            skin: StudioInputSkin,
+                            direction: .ltr,
+                            font_numeric: .tabular,
+                            font_family: $StudioTokens.font.mono,
+                            a11y_label: "Hex color",
+                            a11y_invalid: view.invalid_part == "hex",
+                            aria_errormessage: view.invalid_part == "hex" ? &hex_feedback : null,
+                            disabled: disabled,
+                            readonly: read_only,
+                            placeholder: mixed ? "Mixed colors" : "#RRGGBB",
+                        ) as export part hex: Skin<Paint, Typography> {
+                            on change(value) => emit self::hex_change(value)
+                        }
+                        button(
+                            skin: StudioIconButtonSkin,
+                            align_x: .center,
+                            align_y: .center,
+                            a11y_label: "Close color picker",
+                        ) as part close {
+                            on click => {
+                                set previewing = false
+                                emit write_intent(open, false)
+                                emit self::dismiss()
+                            }
+                            Icon(
+                                glyph: $Icons.close,
+                                size: 16px,
+                                color: $StudioTokens.text.secondary,
+                                a11y: .decorative,
+                            )
+                        }
+                    }
+                    if view.invalid_part == "hex" {
+                        text &hex_feedback(
+                            hex_error,
+                            w: 1fr,
+                            color: $StudioTokens.status.danger,
+                            selectable: true,
+                            a11y_role: .status,
+                            aria_valuetext: hex_error,
+                        )
                     }
                     flow(
                         w: 1fr,
@@ -619,57 +685,6 @@ export component ColorPickerPopover(
                                 )
                             }
                         }
-                    }
-                    row(w: 1fr, gap: $StudioTokens.space.sm, align_y: .center) {
-                        text(
-                            view.hex_sdr_preview ? "Hex · SDR" : "Hex",
-                            color: $StudioTokens.text.secondary,
-                            selectable: false,
-                        )
-                        text_input(
-                            w: 1fr,
-                            value <=>? hex ?? controller_hex using .enter,
-                            skin: StudioInputSkin,
-                            direction: .ltr,
-                            font_numeric: .tabular,
-                            font_family: $StudioTokens.font.mono,
-                            a11y_label: "Hex color",
-                            a11y_invalid: view.invalid_part == "hex",
-                            aria_errormessage: view.invalid_part == "hex" ? &hex_feedback : null,
-                            disabled: disabled,
-                            readonly: read_only,
-                            placeholder: mixed ? "Mixed colors" : "#RRGGBB",
-                        ) as export part hex: Skin<Paint, Typography> {
-                            on change(value) => emit self::hex_change(value)
-                        }
-                        button(
-                            skin: StudioIconButtonSkin,
-                            align_x: .center,
-                            align_y: .center,
-                            a11y_label: "Close color picker",
-                        ) as part close {
-                            on click => {
-                                set previewing = false
-                                emit write_intent(open, false)
-                                emit self::dismiss()
-                            }
-                            Icon(
-                                glyph: $Icons.close,
-                                size: 16dp,
-                                color: $StudioTokens.text.secondary,
-                                a11y: .decorative,
-                            )
-                        }
-                    }
-                    if view.invalid_part == "hex" {
-                        text &hex_feedback(
-                            hex_error,
-                            w: 1fr,
-                            color: $StudioTokens.status.danger,
-                            selectable: true,
-                            a11y_role: .status,
-                            aria_valuetext: hex_error,
-                        )
                     }
                     ColorPickerPalette(
                         picker_view: view,

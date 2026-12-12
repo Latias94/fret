@@ -26,8 +26,7 @@ export component Carousel(
 ) wraps headless::Carousel {
     let per_page = max(1, slides_per_page)
     let page_count = ceil(len(slides) * 1.0 / per_page)
-    let visible_page = clamp(min(1.0, page_count), page * 1.0, page_count)
-    col(
+    col &carousel(
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -43,8 +42,10 @@ export component Carousel(
             row(
                 skin: AppControl,
                 w: .fit,
+                hit: .opaque,
                 a11y_label: autoplay > 0.0 ? "Pause slide rotation" : "Slide rotation unavailable",
             ) as export part autoplay_toggle: Skin<Paint> {
+                when autoplay > 0.0 && .checked { a11y_label: "Start slide rotation" }
                 icon($Icons.pause, size: 14px, a11y: .decorative)
                 text(autoplay > 0.0 ? "Pause slide rotation" : "Rotation off", selectable: false)
             }
@@ -65,18 +66,20 @@ export component Carousel(
             }
         }
         row(gap: $AppTokens.space.xs, align_y: .center) {
-            row(skin: AppControl, a11y_label: previous_label) as export part previous: Skin<Paint> {
+            row(skin: AppControl, hit: .opaque, a11y_label: previous_label)
+                as export part previous: Skin<Paint> {
                 text(previous_label, selectable: false)
             }
             text(
-                f"{visible_page:.0} / {page_count:.0}",
+                f"{clamp(min(1.0, page_count), (&carousel.page ?? page) * 1.0, page_count):.0} / {page_count:.0}",
                 color: $AppTokens.text.secondary,
                 role: .status,
                 aria_live: .polite,
                 direction: .ltr,
                 selectable: false,
             ) as export part status: Skin<Paint, Typography>
-            row(skin: AppControl, a11y_label: next_label) as export part next: Skin<Paint> {
+            row(skin: AppControl, hit: .opaque, a11y_label: next_label)
+                as export part next: Skin<Paint> {
                 text(next_label, selectable: false)
             }
             for slide, index in slides key slide.id {

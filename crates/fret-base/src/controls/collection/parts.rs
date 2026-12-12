@@ -307,6 +307,9 @@ impl BaseRuntime {
             }
         }
         collection.index_rows();
+        if !collection.exiting {
+            collection.sync_row_visibility(tree);
+        }
         if let Some(previous) = previous {
             collection.items_replaced(tree, &previous);
         }
@@ -514,21 +517,32 @@ impl BaseRuntime {
             let request = collection.open_request.as_ref().filter(|request| {
                 request.open && (request.origin.payload.is_none() || request.focus_is_current(tree))
             });
+            let queued_opener = request
+                .is_none()
+                .then(|| {
+                    content.and_then(|panel| tree.peek_next_layer_command_context(panel).cloned())
+                })
+                .flatten();
             let (surface, seat) = request.map_or_else(
                 || {
+                    let default_seat = queued_opener
+                        .as_ref()
+                        .map_or(SeatId::PRIMARY, |opener| opener.seat());
                     (
                         tree.interaction_root(control.root),
                         self.floating.seat_for_request(
                             tree,
                             content.unwrap_or(control.root),
-                            SeatId::PRIMARY,
+                            default_seat,
                         ),
                     )
                 },
                 |request| (request.origin.surface.node, request.seat),
             );
             let transaction = request.map(|request| request.origin.key);
-            let context = request.and_then(|request| request.command_context.clone());
+            let context = request
+                .and_then(|request| request.command_context.clone())
+                .or(queued_opener);
             if self.present_collection(tree, surface, id, seat, context)
                 && self
                     .collection(id)

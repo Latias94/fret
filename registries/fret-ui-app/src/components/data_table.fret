@@ -88,8 +88,8 @@ component TableRow(
         ...root,
         item_key: row.id,
         role: .row,
-        selected: selected == row.id ? true : null,
     ) as export part row: Skin<Paint, Typography> {
+        when selected == row.id { selected: true }
         slot cell(row: row) {
             TableCells(row: row) {
                 export part cell = cell

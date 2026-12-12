@@ -1360,12 +1360,15 @@ impl Invalidation {
     }
 
     pub(super) fn watch_state_attrs(&self, tree: &mut UiTree) {
-        const ATTRS: [&str; 5] = [
+        const ATTRS: [&str; 8] = [
             "data-active",
             "data-dragging",
             "data-scrubbing",
             "data-drop-target",
             "data-invalid",
+            "data-disabled",
+            "data-state",
+            "data-autoplay",
         ];
         for &node in self.readers.pseudo.keys() {
             tree.watch_state_attrs(node, ATTRS);

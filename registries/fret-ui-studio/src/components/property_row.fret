@@ -5,7 +5,7 @@ import { StudioTokens } from "../themes/dark.fret"
 
 import { StudioDensityTokens } from "../themes/density.fret"
 
-import { IconButton, StudioButtonSkin } from "./icon_button.fret"
+import { IconButton, StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
 
 export enum KeyframeState { None, Keyed, Animated, Driven }
 
@@ -72,6 +72,35 @@ export(package) component PropertyEditor(...root: Props<Layout, Paint, A11y>) wr
         row(display: .contents) as part input {
             slot
         }
+    }
+}
+
+component PropertyActionButton(
+    label: String,
+    icon: AssetRef<Icon>,
+    disabled: Bool = false,
+    icon_color: Color = $StudioTokens.text.secondary,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    row &trigger(
+        w: $StudioDensityTokens.density.row,
+        h: $StudioDensityTokens.density.row,
+        skin: StudioIconButtonSkin,
+        align_x: .center,
+        align_y: .center,
+        ...root,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part trigger: Skin<Paint> {
+        on press => emit self::activate()
+        Icon(
+            glyph: icon,
+            size: 16px,
+            color: disabled ? $StudioTokens.text.disabled : icon_color,
+            a11y: .decorative,
+        )
     }
 }
 
@@ -143,7 +172,7 @@ export component PropertyRow(
                 }
             }
             if overridden && can_reset {
-                IconButton(
+                PropertyActionButton(
                     key: "reset",
                     label: f"Revert {label}",
                     icon: $Icons.reset,
@@ -179,7 +208,7 @@ export component PropertyRow(
                 }
             }
             if can_keyframe {
-                IconButton(
+                PropertyActionButton(
                     key: "keyframe",
                     label: f"Keyframe {label}",
                     icon: $Icons.keyframe,

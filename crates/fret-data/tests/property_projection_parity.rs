@@ -79,6 +79,7 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
     // Paint, compositing & transforms (`style.rs`, `paint.rs`, `motion.rs`)
     "skin",
     "bg",
+    "bg_clip",
     "bg_image",
     "outline",
     "box_shadow",

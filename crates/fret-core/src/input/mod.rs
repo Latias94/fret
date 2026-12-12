@@ -2130,7 +2130,7 @@ impl UiTree {
         }
     }
 
-    fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
+    pub(crate) fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
         let new_tx = TransactionId::allocate;
         let (root, tx) = if let Some((_, surface, tx)) = &mut self.input.action_origin {
             (*surface, *tx.get_or_insert_with(new_tx))

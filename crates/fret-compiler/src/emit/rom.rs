@@ -739,6 +739,11 @@ impl<'a> Tree<'a> {
                 payload.push(self.dag(node, "when"));
                 0
             }
+            K::FillSlot => {
+                let relay = ast::FillSlot::cast(node.clone())
+                    .is_some_and(|fill| fill.arguments().any(|arg| arg.is_relay()));
+                u16::from(relay)
+            }
             K::FillArg => {
                 if let Some(&(field, slot)) = self
                     .checked

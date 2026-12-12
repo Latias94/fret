@@ -60,14 +60,18 @@ component RegisteredCommandRow() {
     row(w: 100%, skin: OptionSkin, align_y: .center, gap: $AppTokens.space.sm)
         as export part option: Skin<Paint, Typography> {
         text("", w: 1fr, truncate: true, selectable: false)
-            as export part option_label: Skin<Paint, Typography>
+            as export part option_label: Skin<Paint, Typography> {
+            when .disabled { color: $AppTokens.text.disabled }
+        }
         text(
             "",
             color: $AppTokens.text.secondary,
             direction: .ltr,
             font_size: $AppTokens.font.size_xs,
             selectable: false,
-        ) as export part shortcut: Skin<Paint, Typography>
+        ) as export part shortcut: Skin<Paint, Typography> {
+            when .disabled { color: $AppTokens.text.disabled }
+        }
     }
 }
 

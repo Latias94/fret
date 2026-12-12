@@ -179,6 +179,7 @@ fn collect_files(
     prefix: &str,
     files: &mut Vec<(String, PathBuf)>,
 ) -> io::Result<()> {
+    println!("cargo:rerun-if-changed={}", directory.display());
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -200,6 +201,7 @@ fn collect_files(
         if kind.is_dir() {
             collect_files(&path, &format!("{relative}/"), files)?;
         } else if kind.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
             files.push((relative, path));
         } else {
             return Err(invalid_asset(&path, "expected a regular file or directory"));

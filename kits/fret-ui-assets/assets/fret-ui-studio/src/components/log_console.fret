@@ -146,26 +146,6 @@ component LogFilter(
     }
 }
 
-component LocalLogSearch(inout query: String = "") wraps headless::Field {
-    event search(query: String)
-
-    col(w: clamp(96dp, 1fr, 280dp), value: query) {
-        on change(value) => {
-            if value != query {
-                emit write_intent(query, value)
-                emit self::search(value)
-            }
-        }
-        text_input(
-            key: "search",
-            w: 100%,
-            skin: StudioInputSkin,
-            a11y_label: "Search log messages",
-            placeholder: "Search logs…",
-        ) as export part input: Skin<Paint, Typography>
-    }
-}
-
 export component LogConsole(
     label: String = "Output",
     count: String? = null,
@@ -194,19 +174,11 @@ export component LogConsole(
     event search(query: String)
     event filters_change()
 
-    state local_info: Bool = info
-    state local_warning: Bool = warning
-    state local_error: Bool = error
-    state local_success: Bool = success
-
-    let show_info = is_provided(info) ? info : local_info
-    let show_warning = is_provided(warning) ? warning : local_warning
-    let show_error = is_provided(error) ? error : local_error
-    let show_success = is_provided(success) ? success : local_success
-    let no_visible_levels = filters && (!show_info || severity_counts.info?.raw == 0) && (
-        !show_warning || severity_counts.warning?.raw == 0
-    ) && (!show_error || severity_counts.error?.raw == 0) && (
-        !show_success || severity_counts.success?.raw == 0
+    let header_action_height = max($StudioDensityTokens.density.input, 1.375rem)
+    let no_visible_levels = filters && (!info || severity_counts.info?.raw == 0) && (
+        !warning || severity_counts.warning?.raw == 0
+    ) && (!error || severity_counts.error?.raw == 0) && (
+        !success || severity_counts.success?.raw == 0
     )
 
     col(
@@ -247,12 +219,12 @@ export component LogConsole(
                 )
             }
             if new_count > 0 {
-                StudioAction(label: f"{new_count} new") {
+                StudioAction(label: f"{new_count} new", h: header_action_height) {
                     on activate => emit self::latest()
                 }
             }
             if can_clear {
-                StudioAction(label: clear_label, icon: $Icons.trash) {
+                StudioAction(label: clear_label, icon: $Icons.trash, h: header_action_height) {
                     on activate => emit self::clear()
                 }
             }
@@ -267,26 +239,19 @@ export component LogConsole(
                 pad: $StudioTokens.space.sm,
                 bg: $StudioTokens.surface.section,
             ) as export part filters: Skin<Paint> {
-                if is_provided(search) {
-                    text_input(
-                        key: "search",
-                        w: clamp(96dp, 1fr, 280dp),
-                        skin: StudioInputSkin,
-                        value <=>? search using .change,
-                        a11y_label: "Search log messages",
-                        placeholder: "Search logs…",
-                    ) as export part search: Skin<Paint, Typography> {
-                        on change(value) => emit self::search(value)
-                    }
-                } else {
-                    LocalLogSearch(query <=>? search)
-                        as export part search = input: Skin<Paint, Typography> {
-                        on search(value) => emit self::search(value)
-                    }
+                text_input(
+                    key: "search",
+                    w: clamp(96dp, 1fr, 280dp),
+                    skin: StudioInputSkin,
+                    value <=>? search using .change,
+                    a11y_label: "Search log messages",
+                    placeholder: "Search logs…",
+                ) as export part search: Skin<Paint, Typography> {
+                    on change(value) => emit self::search(value)
                 }
                 LogFilter(
                     label: "Info",
-                    checked <=>? info ?? local_info,
+                    checked <=>? info,
                     counts: severity_counts.info,
                     collapse: collapse,
                 ) {
@@ -294,7 +259,7 @@ export component LogConsole(
                 }
                 LogFilter(
                     label: "Warnings",
-                    checked <=>? warning ?? local_warning,
+                    checked <=>? warning,
                     counts: severity_counts.warning,
                     collapse: collapse,
                 ) {
@@ -302,7 +267,7 @@ export component LogConsole(
                 }
                 LogFilter(
                     label: "Errors",
-                    checked <=>? error ?? local_error,
+                    checked <=>? error,
                     counts: severity_counts.error,
                     collapse: collapse,
                 ) {
@@ -310,7 +275,7 @@ export component LogConsole(
                 }
                 LogFilter(
                     label: "Success",
-                    checked <=>? success ?? local_success,
+                    checked <=>? success,
                     counts: severity_counts.success,
                     collapse: collapse,
                 ) {
@@ -344,10 +309,10 @@ export component LogConsole(
             col(w: 1fr) {
                 slot rows(
                     query: search,
-                    info: show_info,
-                    warning: show_warning,
-                    error: show_error,
-                    success: show_success,
+                    info: info,
+                    warning: warning,
+                    error: error,
+                    success: success,
                     collapse: collapse,
                 ) {
                     if empty || len(rows) == 0 || no_visible_levels {
@@ -365,10 +330,10 @@ export component LogConsole(
                     } else {
                         for entry, index in rows key entry.id {
                             let show = match entry.level {
-                                .Info => show_info,
-                                .Warning => show_warning,
-                                .Error => show_error,
-                                .Success => show_success,
+                                .Info => info,
+                                .Warning => warning,
+                                .Error => error,
+                                .Success => success,
                             }
                             if (show || !filters) && (
                                 !collapse || index == 0 || !same_log_message(rows[index - 1], entry)

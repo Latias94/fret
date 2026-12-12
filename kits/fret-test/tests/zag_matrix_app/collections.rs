@@ -547,8 +547,15 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
         ui.tree.semantic_flags(trigger),
         collection(&ui, trigger).open_state(&ui.tree)
     );
-    let found = Finder::Role(SemanticsRole::Option).and(Finder::Label("Birch")).find(&ui.snapshot());
-    assert_eq!(found, [birch], "selected option semantics after the change: {:?}", ui.tree.semantic_node(birch));
+    let found = Finder::Role(SemanticsRole::Option)
+        .and(Finder::Label("Birch"))
+        .find(&ui.snapshot());
+    assert_eq!(
+        found,
+        [birch],
+        "selected option semantics after the change: {:?}",
+        ui.tree.semantic_node(birch)
+    );
     assert_eq!(ui.tree.children(birch), contents);
     assert!(
         ui.tree

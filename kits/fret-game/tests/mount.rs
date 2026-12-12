@@ -509,7 +509,10 @@ fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
     assert_eq!(ui.tree.style(shield_ink).unwrap().opacity, 1.0);
     assert!(ui.tree.paint_bounds(waypoint).unwrap().x < initial_waypoint.x);
     assert!(ui.tree.paint_bounds(damage_number).unwrap().y < initial_damage.y);
-    assert_ne!(ui.tree.paint_bounds(bearing_ink).unwrap(), initial_threat_ink);
+    assert_ne!(
+        ui.tree.paint_bounds(bearing_ink).unwrap(),
+        initial_threat_ink
+    );
     assert!(ui.tree.style(damage_number).unwrap().opacity < 0.5);
     assert_eq!(ui.check_layout_anomalies(), []);
 

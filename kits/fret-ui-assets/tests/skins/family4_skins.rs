@@ -924,7 +924,7 @@ export component Main() {
         app_skin::Menu(trigger_label: "App Menu", items: app_items)
         studio_skin::ContextMenu(label: "Studio Menu", items: studio_items) {
             fill target {
-                text("Studio Menu")
+                button(a11y_label: "Studio Menu", w: 100px, h: 32px)
             }
         }
     }
@@ -1045,12 +1045,12 @@ export component Main() {
     let st_pt = center(&ui, studio_trigger);
     ui.dispatch(InputEvent::PointerDown {
         id: PointerId::Mouse,
-        button: PointerButton::Primary,
+        button: PointerButton::Secondary,
         point: st_pt,
     });
     ui.dispatch(InputEvent::PointerUp {
         id: PointerId::Mouse,
-        button: PointerButton::Primary,
+        button: PointerButton::Secondary,
         point: st_pt,
     });
     ui.pump(Duration::from_millis(160)).unwrap();

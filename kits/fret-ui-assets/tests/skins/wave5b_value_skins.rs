@@ -525,8 +525,11 @@ state choices: List<RowKey> = [1u64]
             let painted = style(&ui, node);
             let decoration = painted.decoration.unwrap();
             assert_eq!(
-                painted.border_color, edge, "{palette}/{:?}: {:?}",
-                ui.tree.semantic_node(node).unwrap().label, ui.tree.pseudo_state(node)
+                painted.border_color,
+                edge,
+                "{palette}/{:?}: {:?}",
+                ui.tree.semantic_node(node).unwrap().label,
+                ui.tree.pseudo_state(node)
             );
             assert_eq!(decoration.ring_width, if hc { 2.0 } else { 3.0 });
             assert_eq!(

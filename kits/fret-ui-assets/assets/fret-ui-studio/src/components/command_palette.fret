@@ -30,7 +30,7 @@ keyframes command_palette_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
 keyframes command_palette_enter { from { opacity: 0.0 } to { opacity: 1.0 } }
 
 export component CommandPalette(
-    inout open: Bool = false,
+    inout open: Bool,
     inout query: String = "",
     commands: List<CommandItem>? = null,
     ...root: Props<Layout, Paint, A11y>,
@@ -59,7 +59,7 @@ export component CommandPalette(
             }
         }
         col(
-            key: "command_palette_panel",
+            key: "studio_command_palette_panel",
             w: clamp(176dp, 94%, 356dp),
             h: clamp(0dp, .fit, 288dp),
             skin: StudioPopupSkin,
@@ -82,7 +82,7 @@ export component CommandPalette(
             ) {
             on dismiss => emit self::close()
             text_input(
-                key: "command_palette_search",
+                key: "studio_command_palette_search",
                 w: 1fr,
                 skin: StudioInputSkin,
                 value <=>? query ?? local_query using .change,

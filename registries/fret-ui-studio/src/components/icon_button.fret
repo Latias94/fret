@@ -30,6 +30,7 @@ export(package) skin StudioButtonSkin {
 export(package) skin StudioIconButtonSkin {
     ...StudioButtonSkin
     w: $StudioDensityTokens.density.row
+    h: $StudioDensityTokens.density.row
     pad_start: 0px
     pad_end: 0px
 }
@@ -39,11 +40,13 @@ export component IconButton(
     icon: AssetRef<Icon>,
     disabled: Bool = false,
     icon_color: Color = $StudioTokens.text.secondary,
+    key: String? = null,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Button {
     event activate()
 
     row &trigger(
+        key: key,
         skin: StudioIconButtonSkin,
         align_x: .center,
         align_y: .center,

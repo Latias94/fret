@@ -392,7 +392,7 @@ export component WorkbenchInspector(
                             for field in group.fields key field.id {
                                 PropertyRow(
                                     label: field.label,
-                                    overridden: field.status.overridden,
+                                    overridden: field.status.overridden || field.status.mixed,
                                     mixed: field.status.mixed,
                                     can_reset: field.path != null,
                                     read_only: field.status.read_only || field.status.driven,

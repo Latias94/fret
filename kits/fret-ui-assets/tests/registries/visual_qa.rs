@@ -46,6 +46,17 @@ fn mount_with_declarations(
     body: &str,
     store: DataStore,
 ) -> FretTester {
+    mount_with_materials(registry, theme, declarations, body, store, Vec::new())
+}
+
+fn mount_with_materials(
+    registry: &'static str,
+    theme: &str,
+    declarations: &str,
+    body: &str,
+    store: DataStore,
+    materials: Vec<fret_data::runtime::BundleMaterialBinding>,
+) -> FretTester {
     let [width, height] = SIZE;
     let theme = theme.replace('-', "_");
     let (theme_name, tokens) = match registry {
@@ -81,7 +92,25 @@ fn mount_with_declarations(
             "light"
         },
     );
-    mount_fixture(registry, source, store)
+    if materials.is_empty() {
+        mount_fixture(registry, source, store)
+    } else {
+        let mut pack = RegistryFixture::read(registry);
+        pack.replace("fixture.fret", source);
+        let module = pack.load("fixture.fret").compile(&tags()).unwrap();
+        let mut admission = fret_data::patch::MountAdmissionOptions::default();
+        admission.mount.track_changes = true;
+        admission.materials = materials;
+        let ui = FretTester::mount_compiled_with_admission(
+            module,
+            "Fixture",
+            logical_size(),
+            store,
+            admission,
+        )
+        .unwrap();
+        configure(ui)
+    }
 }
 
 fn mount_fixture(registry: &'static str, source: String, store: DataStore) -> FretTester {
@@ -1626,8 +1655,16 @@ ContextMenu(open: overlay_open, items: [{ id: 1u64, label: "Rename scene" }]) {
             "color-picker-panel",
             "hex_label",
             LayerKind::Popover,
-            r#"ColorPickerPopover(open <=> overlay_open, hex <=> hex) {
+            r#"ColorPickerPopover(open: overlay_open, hex <=> hex, request_open: true) {
     on open => emit open_overlay()
+    fill plane {
+        frame(w: 1fr, h: 1fr, hit: .none, a11y: .decorative)
+            @material("@fret_ui/studio/color-picker-sv", params: { float_0: 0.0, float_4: 0.0 }) {}
+    }
+    fill hue_track {
+        frame(key: "color_picker_hue_material", w: 1fr, h: 1fr, hit: .none)
+            @material("@fret_ui/studio/color-picker-sv", params: { float_0: 0.0, float_4: 1.0 }) {}
+    }
 }"#,
         ),
     ];
@@ -1647,6 +1684,7 @@ ContextMenu(open: overlay_open, items: [{ id: 1u64, label: "Rename scene" }]) {
         let mut store = DataStore::new();
         let open = store.path("open");
         assert!(store.set(open, false.into()));
+        let mut materials = Vec::new();
         let declarations = match panel_key {
             "dialog_panel" | "context_panel" => {
                 r#"
@@ -1655,6 +1693,41 @@ extern overlay_open: Bool = "open"
 "#
             }
             "color-picker-panel" => {
+                let sv_path = store.path("sv_material");
+                let binding = fret_data::runtime::BundleMaterialBinding::new(
+                    "@fret_ui/studio/color-picker-sv",
+                    sv_path,
+                    &[
+                        fret_data::schema::UniformDescriptor {
+                            name: "float_0".into(),
+                            kind: fret_data::schema::UniformType::Float,
+                            offset: 0,
+                            required: true,
+                            semantic: None,
+                            default: None,
+                        },
+                        fret_data::schema::UniformDescriptor {
+                            name: "float_4".into(),
+                            kind: fret_data::schema::UniformType::Float,
+                            offset: 4,
+                            required: true,
+                            semantic: None,
+                            default: None,
+                        },
+                    ],
+                )
+                .unwrap();
+                let material_id = fret_render::MaterialId(material);
+                let generation = store
+                    .material_registry_mut()
+                    .register(material_id, binding.layout().clone())
+                    .unwrap();
+                assert!(
+                    store
+                        .set_registered_material(sv_path, material_id, generation)
+                        .unwrap()
+                );
+                materials.push(binding);
                 r#"
 action open_overlay() = "open.overlay"
 extern overlay_open: Bool = "open"
@@ -1679,7 +1752,7 @@ state hex: String = ""
             }
             _ => "",
         };
-        let mut ui = mount_with_declarations(registry, "dark", declarations, body, store);
+        let mut ui = mount_with_materials(registry, "dark", declarations, body, store, materials);
         settle(&mut ui);
         assert_eq!(ui.tree.surface_layers(ui.root()).count(), 0);
         #[cfg(feature = "registry-goldens")]
@@ -1835,9 +1908,11 @@ state hex: String = ""
                         })
                         .unwrap_or_else(|| panic!("missing Studio color material at {region:?}"))
                 };
-                // The renderer zero-pads the SV payload's first vec4. Hue sets its second lane.
+                // The renderer packs the SV payload's first vec4. Hue sets its second lane.
                 let sv = bounds(&ui, "color-picker-sv");
-                assert_eq!(payload(sv), 0.0_f32.to_le_bytes());
+                let sv_payload = payload(sv);
+                assert_eq!(&sv_payload[0..4], &0.0_f32.to_le_bytes());
+                assert_eq!(&sv_payload[4..8], &0.0_f32.to_le_bytes());
                 let hue = bounds(&ui, "color_picker_hue_material");
                 assert_eq!(payload(hue)[4..8], 1.0_f32.to_le_bytes());
             }

@@ -332,6 +332,7 @@ impl MountedBundle {
             let node = &mut self.nodes[index];
             let staged = node.node;
             node.node = tree.spawn(node.defaults.kind.clone(), node.defaults.style.clone());
+            node.host_slot_style = None;
             tree.append_child(parent, node.node).map_err(tree_error)?;
             if let Some(key) = staging.key(staged) {
                 tree.node_mut(node.node)

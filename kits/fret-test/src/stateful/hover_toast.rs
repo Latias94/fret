@@ -126,10 +126,17 @@ fn hover_card(frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     let content = ui.tree.visual_bounds(panel).unwrap();
     let bridge_y = (trigger.y + trigger.height).midpoint(content.y);
     let [x, y] = point(&ui, anchor);
+    let raw_hit = ui.tree.hit_test(ui.root(), [x, bridge_y]);
+    assert_ne!(raw_hit, Some(anchor));
+    assert_ne!(raw_hit, Some(panel));
     let bridge = PointerPhase::Move([0.0, bridge_y - y]).at(PointerId::Mouse, [x, bridge_y]);
     let hit = dispatch_device(&mut ui, MOUSE_B, bridge).target;
-    assert_ne!(hit, Some(anchor));
-    assert_ne!(hit, Some(panel));
+    assert_eq!(hit, Some(anchor));
+    let opening_id = ui.tree.opening_id(panel).expect("live hover card opening");
+    assert!(
+        ui.tree
+            .floating_hover_held(opening_id, (MOUSE_B, PointerId::Mouse))
+    );
     frames.present(&mut ui, STORM_STEP, "secondary hover card corridor");
     assert_eq!(opening(&ui), Some(generation));
     assert!(
@@ -143,6 +150,10 @@ fn hover_card(frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     ui.tree.retire_input_seat(SECONDARY);
     frames.present(&mut ui, STORM_STEP, "hover card secondary seat retired");
     assert!(!ui.tree.is_seat_stamp_live(retired));
+    assert!(
+        !ui.tree
+            .floating_hover_held(opening_id, (MOUSE_B, PointerId::Mouse))
+    );
     assert!(
         !ui.tree
             .pointer_hovers_for_device(MOUSE_B, PointerId::Mouse, anchor)

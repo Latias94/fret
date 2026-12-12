@@ -74,6 +74,9 @@ role = "library"
 "Inter Variable" = { files = ["fonts/InterVariable.ttf"], fallback = ["Inter", "Noto Sans", "system-ui", "sans-serif"] }
 "JetBrains Mono" = { files = ["fonts/JetBrainsMonoVariable.ttf"], fallback = ["ui-monospace", "monospace"] }
 
+[assets]
+include = ["cues/click.wav"]
+
 [i18n]
 canonical = "locales/en.ftl"
 locales = ["fr", "de"]

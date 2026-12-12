@@ -39,8 +39,10 @@ export component TreeOutlinerRow(
 export(package) component TreeOutlinerPoolRow() {
     state row_key: String = ""
     state label: String = ""
+    state drop_zone: String = ""
 
-    OutlinerPoolRow(row_key: row_key, label: label) as export part item = item: Skin<Paint> {
+    OutlinerPoolRow(row_key: row_key, label: label, drop_zone: drop_zone)
+        as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>
@@ -51,8 +53,9 @@ export(package) component TreeOutlinerPoolRow() {
 export(package) component WorkbenchOutlinerPoolRow() {
     state row_key: String = ""
     state label: String = ""
+    state drop_zone: String = ""
 
-    OutlinerPoolRow(row_key: row_key, label: label, compact: true)
+    OutlinerPoolRow(row_key: row_key, label: label, compact: true, drop_zone: drop_zone)
         as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
@@ -127,7 +130,7 @@ export component TreeOutliner(
     event rename(key: RowKey, label: String)
     event delete(keys: List<RowKey>)
 
-    OutlinerTree(
+    OutlinerTree &outline(
         label: label,
         selection <=>? selection,
         row_template: items == null ? row_template : null,
@@ -149,7 +152,8 @@ export component TreeOutliner(
             bg: $StudioTokens.surface.section,
             border_bottom_width: 1px,
             border_color: $StudioTokens.border.default,
-        ) as export part header: Skin<Paint> {
+        ) as export part header: Skin<Paint> @visual_from(&outline, .focused) {
+            when .focused { border_color: $StudioTokens.border.focus }
             text(
                 label,
                 key: "title",

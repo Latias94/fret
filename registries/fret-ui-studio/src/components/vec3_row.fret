@@ -81,7 +81,6 @@ export component Vec3Row(
         can_copy: can_copy,
         ...root,
     ) as export part vector = property: Skin<Paint> {
-        export part axes = control: Skin<Paint>
         on reset => emit self::reset()
         on keyframe => emit self::keyframe()
         on copy => emit self::copy()
@@ -89,72 +88,79 @@ export component Vec3Row(
             text &vector_reason(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)
         }
         fill control(_, _, _, _) {
-            flow(
-                w: 1fr,
-                h: .fit,
-                dir: .row,
-                wrap: true,
-                gap: $StudioTokens.space.xs,
-                font_numeric: .tabular,
-            ) {
-                VectorAxisField(
-                    axis_label: "X",
-                    axis: .X,
-                    value <=>? x,
-                    coordinate <=>? value.x ?? coordinates.x,
-                    settings: settings,
-                ) {
-                    fill editor {
-                        ScrubEditor(
-                            label: f"{label} X",
-                            reason: reason,
-                            placeholder: settings.placeholder,
-                            described_by: reason != "" ? &vector_reason : null,
-                        )
-                    }
+            frame(w: 1fr)
+                as export part axes: Skin<Paint>
+                @visual_from(&axis_fields, .focus_visible) {
+                when .focus_visible {
+                    outline: { width: 2px, offset: 1px, color: $StudioTokens.border.focus }
                 }
-                VectorAxisField(
-                    axis_label: "Y",
-                    axis: .Y,
-                    value <=>? y,
-                    coordinate <=>? value.y ?? coordinates.y,
-                    settings: settings,
+                flow &axis_fields(
+                    w: 1fr,
+                    h: .fit,
+                    dir: .row,
+                    wrap: true,
+                    gap: $StudioTokens.space.xs,
+                    font_numeric: .tabular,
                 ) {
-                    fill editor {
-                        ScrubEditor(
-                            label: f"{label} Y",
-                            reason: reason,
-                            placeholder: settings.placeholder,
-                            described_by: reason != "" ? &vector_reason : null,
-                        )
-                    }
-                }
-                VectorAxisField(
-                    axis_label: "Z",
-                    axis: .Z,
-                    value <=>? z,
-                    coordinate <=>? value.z ?? coordinates.z,
-                    settings: settings,
-                ) {
-                    fill editor {
-                        ScrubEditor(
-                            label: f"{label} Z",
-                            reason: reason,
-                            placeholder: settings.placeholder,
-                            described_by: reason != "" ? &vector_reason : null,
-                        )
-                    }
-                }
-                if show_link {
-                    ToggleButton(
-                        label: f"Link {label} axes",
-                        icon: $Icons.sliders,
-                        checked <=>? proportional,
-                        disabled: disabled || read_only,
-                        opacity: (disabled || read_only) && !$env.prefers_high_contrast ? 0.5 : 1.0,
-                        border_style: disabled || read_only ? .dashed : .solid,
+                    VectorAxisField(
+                        axis_label: "X",
+                        axis: .X,
+                        value <=>? x,
+                        coordinate <=>? value.x ?? coordinates.x,
+                        settings: settings,
                     ) {
-                        on activate => emit self::toggle_proportional()
+                        fill editor {
+                            ScrubEditor(
+                                label: f"{label} X",
+                                reason: reason,
+                                placeholder: settings.placeholder,
+                                described_by: reason != "" ? &vector_reason : null,
+                            )
+                        }
+                    }
+                    VectorAxisField(
+                        axis_label: "Y",
+                        axis: .Y,
+                        value <=>? y,
+                        coordinate <=>? value.y ?? coordinates.y,
+                        settings: settings,
+                    ) {
+                        fill editor {
+                            ScrubEditor(
+                                label: f"{label} Y",
+                                reason: reason,
+                                placeholder: settings.placeholder,
+                                described_by: reason != "" ? &vector_reason : null,
+                            )
+                        }
+                    }
+                    VectorAxisField(
+                        axis_label: "Z",
+                        axis: .Z,
+                        value <=>? z,
+                        coordinate <=>? value.z ?? coordinates.z,
+                        settings: settings,
+                    ) {
+                        fill editor {
+                            ScrubEditor(
+                                label: f"{label} Z",
+                                reason: reason,
+                                placeholder: settings.placeholder,
+                                described_by: reason != "" ? &vector_reason : null,
+                            )
+                        }
+                    }
+                    if show_link {
+                        ToggleButton(
+                            label: f"Link {label} axes",
+                            icon: $Icons.sliders,
+                            checked <=>? proportional,
+                            disabled: disabled || read_only,
+                            opacity: (disabled || read_only) && !$env.prefers_high_contrast ? 0.5 : 1.0,
+                            border_style: disabled || read_only ? .dashed : .solid,
+                        ) {
+                            on activate => emit self::toggle_proportional()
+                        }
                     }
                 }
             }

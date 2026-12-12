@@ -379,10 +379,10 @@ impl VectorCase<'_> {
     fn start(&self) -> (FretTester, Vec<ControlId>, [f32; 2]) {
         let dimension = self.before.len();
         let declarations = format!("{VECTORS}\nextern position: Vec{dimension}");
-        let position = match self.before {
-            &[x, y] => UiValue::Vec2([x as f32, y as f32]),
-            &[x, y, z] => UiValue::Vec3([x as f32, y as f32, z as f32]),
-            &[x, y, z, w] => UiValue::Vec4([x as f32, y as f32, z as f32, w as f32]),
+        let position = match *self.before {
+            [x, y] => UiValue::Vec2([x as f32, y as f32]),
+            [x, y, z] => UiValue::Vec3([x as f32, y as f32, z as f32]),
+            [x, y, z, w] => UiValue::Vec4([x as f32, y as f32, z as f32, w as f32]),
             _ => unreachable!("unsupported vector dimension {dimension}"),
         };
         let mut ui = mount(&declarations, self.body, &[("position", position)]);

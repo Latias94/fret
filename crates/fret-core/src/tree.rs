@@ -1054,8 +1054,11 @@ impl UiTree {
         /// Updates the fill color with paint-only invalidation.
         pub(crate) fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> =
             self.set_paint_property(id, "background", UiValue::Color(background));
-        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> =
-            self.set_paint_property(id, "color", UiValue::Color(color));
+        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> = {
+            self.set_paint_property(id, "color", UiValue::Color(color))?;
+            self.ensure_projected_foreground_color(id);
+            Ok(())
+        };
         pub(crate) fn set_opacity(&mut self, id: NodeId, opacity: f32) -> Result<(), TreeError> =
             self.set_paint_property(id, "opacity", UiValue::F64(0.0_f32.max(opacity).min(1.0) as f64));
         pub(crate) fn set_border(&mut self, id: NodeId, width: f32, color: Color) -> Result<(), TreeError> = {

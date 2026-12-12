@@ -760,6 +760,17 @@ impl UiTree {
         true
     }
 
+    /// Peeks the queued command opener for this layer root without consuming it.
+    pub fn peek_next_layer_command_context(&self, root: NodeId) -> Option<&Arc<CommandContext>> {
+        let (target, opener) = self.layers.next_command_openers.get(&root)?;
+        (self.occupant_id(root) == Some(*target)
+            && target.is_live_in(self)
+            && opener.surface_origin().tree == self.id()
+            && opener.is_valid_in(self)
+            && !self.is_within(opener.target(), root))
+        .then_some(opener)
+    }
+
     /// Discards the queued command opener for this layer root, if present.
     pub fn clear_next_command_opener(&mut self, root: NodeId) -> bool {
         self.layers.next_command_openers.remove(&root).is_some()

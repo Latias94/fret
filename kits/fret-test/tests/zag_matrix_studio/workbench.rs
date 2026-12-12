@@ -388,11 +388,11 @@ fn command_palette_keeps_the_current_inset_during_press_and_executes_one_registe
     let mut ui = mount(
         r#"
 import "@fret_ui/studio/components/command_palette.fret"
-extern opened: Bool
-extern query: String
+state opened: Bool = false
+state query: String = ""
 "#,
         r#"CommandPalette(open <=> opened, query <=> query)"#,
-        &[("opened", false.into()), ("query", "".into())],
+        &[],
     );
     let action = ui
         .store
@@ -402,9 +402,7 @@ extern query: String
         .commands_mut()
         .register(CommandDescriptor::new(action, "Align selection"));
     let trigger = part(&ui, "trigger");
-    assert!(ui.tree.set_focus_in(ui.root(), trigger));
-    let opened = ui.store.path("opened");
-    assert!(ui.store.set(opened, true.into()));
+    click(&mut ui, trigger);
     ui.pump_until_settled().unwrap();
     let search = part(&ui, "input");
     assert_eq!(ui.tree.focused(), Some(search));
@@ -420,7 +418,10 @@ extern query: String
             .unwrap()
             .decoration
             .unwrap_or_else(|| {
-                panic!("missing result decoration in {:?}", ui.tree.pseudo_state(row))
+                panic!(
+                    "missing result decoration in {:?}",
+                    ui.tree.pseudo_state(row)
+                )
             })
             .shadows
             .into_iter()

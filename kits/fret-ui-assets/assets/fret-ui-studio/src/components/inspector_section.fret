@@ -23,7 +23,7 @@ skin DisclosureSkin {
 export component InspectorSection(
     label: String = "Inspector",
     default_expanded: Bool = true,
-    inout expanded: Bool = default_expanded,
+    inout expanded: Bool,
     reveal_duration: Duration = 0ms,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Collapsible {
@@ -51,7 +51,7 @@ export component InspectorSection(
                 pad_start: $StudioTokens.space.sm,
                 skin: DisclosureSkin,
                 a11y_label: label,
-            ) as export part trigger: Skin<Paint> {
+            ) as export part trigger: Skin<Layout, Paint> {
                 stack(w: 14dp, h: 14dp, hit: .none, a11y: .decorative) {
                     icon($Icons.chevron_right, size: 14dp, a11y: .decorative)
                         @visual_from(&trigger, .open) {
@@ -67,7 +67,7 @@ export component InspectorSection(
             }
             slot tools
         }
-        col(w: 1fr, gap: $StudioTokens.space.xs) as export part content: Skin<Paint> {
+        col(w: 1fr, gap: $StudioTokens.space.xs) as export part content: Skin<Layout, Paint> {
             slot
         }
     }

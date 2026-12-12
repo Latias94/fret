@@ -639,7 +639,8 @@ impl Build<'_> {
             } else if let Some((parent, _)) = caller
                 && let Some(actual) = actuals.iter().find(|actual| {
                     bundle.string(actual.value.name) == Some(name)
-                        && self.has_actual(parent, **actual)
+                        && (self.has_actual(parent, **actual)
+                            || self.write_channel(parent, **actual).is_some())
                 })
             {
                 let channel = self.write_channel(parent, *actual);
@@ -1075,7 +1076,9 @@ impl Build<'_> {
                     (record.tag == rom::FILL && self.mount.bundle.string(record.symbol) == name)
                         .then_some(index)
                 });
-                if let Some(fill) = fill {
+                if let Some(fill) = fill
+                    && self.fill_is_supplied(caller_site.clone(), fill)?
+                {
                     let bindings = caller_owner
                         .children(fill)
                         .filter(|(_, r)| r.tag == rom::FILL_ARG);
@@ -1183,6 +1186,95 @@ impl Build<'_> {
             site: site.clone(),
             handle_provide: true,
         }))
+    }
+
+    fn fill_is_supplied(&self, mut site: Site, mut fill: usize) -> Result<bool, BundleError> {
+        let mut depth = 0usize;
+        loop {
+            let owner = self.owner(&site)?;
+            let record = owner.records.get(fill).ok_or(rom::INVALID)?;
+            if record.flags & rom::FILL_RELAY == 0 {
+                return Ok(true);
+            }
+            let mut children = owner.children(fill).filter(|(_, r)| r.tag != rom::FILL_ARG);
+            let Some((first_index, first_record)) = children.next() else {
+                return Ok(true);
+            };
+            if children.next().is_some() {
+                return Ok(true);
+            }
+            let slot_index = if first_record.tag == rom::BODY {
+                let mut body_children = owner.children(first_index);
+                let Some((slot_index, slot_record)) = body_children.next() else {
+                    return Ok(true);
+                };
+                if slot_record.tag != rom::SLOT || body_children.next().is_some() {
+                    return Ok(true);
+                }
+                slot_index
+            } else if first_record.tag == rom::SLOT {
+                first_index
+            } else {
+                return Ok(true);
+            };
+            let has_fallback = owner.children(slot_index).any(|(i, r)| {
+                if r.tag == rom::SLOT_ARGS {
+                    false
+                } else if r.tag == rom::BODY {
+                    owner.children(i).next().is_some()
+                } else {
+                    true
+                }
+            });
+            if has_fallback {
+                return Ok(true);
+            }
+            let Some((upstream_caller, upstream_call)) = site.caller else {
+                return Ok(false);
+            };
+            depth += 1;
+            if depth > 64 {
+                return Err(QUOTA.into());
+            }
+            let slot_record = owner.records.get(slot_index).ok_or(rom::INVALID)?;
+            let upstream_name = self.mount.bundle.string(slot_record.symbol);
+            site = Site {
+                instance: upstream_caller,
+                caller: self.mount.instances[upstream_caller].caller,
+                ..site
+            };
+            let upstream_owner = self.owner(&site)?;
+            let Some(body) = upstream_owner
+                .children(upstream_call)
+                .find_map(|(i, r)| (r.tag == rom::NODE_BODY).then_some(i))
+            else {
+                return Ok(false);
+            };
+            if let Some(upstream_fill) = upstream_owner.children(body).find_map(|(i, r)| {
+                (r.tag == rom::FILL && self.mount.bundle.string(r.symbol) == upstream_name)
+                    .then_some(i)
+            }) {
+                fill = upstream_fill;
+                continue;
+            }
+            if upstream_name.is_none() {
+                let has_default = upstream_owner.children(body).any(|(_, r)| {
+                    matches!(
+                        r.tag,
+                        rom::NODE
+                            | rom::IF
+                            | rom::MATCH
+                            | rom::FOR
+                            | rom::SLOT
+                            | rom::LET
+                            | rom::PROVIDE
+                            | rom::CONSUME
+                    )
+                });
+                return Ok(has_default);
+            }
+            return Ok(false);
+        }
     }
 
     #[inline(never)]
@@ -2432,10 +2524,7 @@ impl Build<'_> {
                         super::vm::LengthValue::Unit(unit, amount)
                             if amount.is_finite() && amount > 0.0 && unit.tag() != 6 =>
                         {
-                            Some(
-                                (u64::from(unit.tag()) << 32)
-                                    | u64::from((amount as f32).to_bits()),
-                            )
+                            Some((u64::from(unit.tag()) << 32) | u64::from(amount.to_bits()))
                         }
                         _ => None,
                     }

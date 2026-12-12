@@ -3,36 +3,33 @@ import { AppTokens } from "../themes/light.fret"
 
 import { AppControl, FocusSkin } from "./button.fret"
 
-export component PinInput(
+import { Field } from "./field.fret"
+
+component PinInputControl(
     inout value: String = "",
-    label: String = "Verification code",
-    description: String = "",
-    error: String = "",
-    length: Int = 6,
-    pattern: String = "numeric",
-    separator_at: Int? = null,
-    separator: String = "–",
-    mask: Bool = false,
-    disabled: Bool = false,
-    autofocus: Bool = false,
-    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+    label: String,
+    invalid: Bool,
+    slot_count: Int,
+    pattern: String,
+    separator_at: Int?,
+    separator: String,
+    mask: Bool,
+    disabled: Bool,
+    autofocus: Bool,
 ) wraps headless::PinInput {
     event complete(String)
-    let slot_count = clamp(1, length, 64)
     col(
         w: 100%,
         gap: $AppTokens.space.xs,
-        ...root,
         value <=>? value,
         length: slot_count,
         pattern: pattern,
         mask: mask,
         disabled: disabled,
         a11y_label: label,
-        aria_invalid: error != "",
+        aria_invalid: invalid,
     ) {
         on complete => emit self::complete(value)
-        text(label, selectable: false)
         stack(w: 100%, h: 48dp, direction: .ltr, skin: FocusSkin)
             @visual_from(&pin_editor, .focus_visible, .invalid) {
             row(gap: $AppTokens.space.xs, align_y: .center, a11y: .decorative, hit: .none) {
@@ -117,7 +114,7 @@ export component PinInput(
                             a11y: .decorative,
                         ) as export part slot: Skin<Paint, Typography> {
                             when .active { border_color: $AppTokens.border.focus }
-                            when error != "" { border_color: $AppTokens.status.danger }
+                            when invalid { border_color: $AppTokens.status.danger }
                         }
                     }
                 }
@@ -128,25 +125,47 @@ export component PinInput(
                 opacity: 0.0,
                 autofocus: autofocus,
                 a11y_label: label,
-                aria_invalid: error != "",
+                aria_invalid: invalid,
             ) as export part input: Skin<Paint>
         }
-        if description != "" {
-            text(
-                description,
-                color: $AppTokens.text.secondary,
-                overflow_wrap: .anywhere,
-                selectable: true,
-            )
-        }
-        if error != "" {
-            text(
-                error,
-                color: $AppTokens.status.danger_ink,
-                role: .alert,
-                overflow_wrap: .anywhere,
-                selectable: true,
-            )
+    }
+}
+
+export component PinInput(
+    inout value: String = "",
+    label: String = "Verification code",
+    description: String = "",
+    error: String = "",
+    length: Int = 6,
+    pattern: String = "numeric",
+    separator_at: Int? = null,
+    separator: String = "–",
+    mask: Bool = false,
+    disabled: Bool = false,
+    autofocus: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event complete(String)
+    let slot_count = clamp(1, length, 64)
+    Field(label: label, description: description, error: error, disabled: disabled, ...root)
+        as export part root = root: Skin<Paint> {
+        fill(invalid) {
+            PinInputControl(
+                value <=>? value,
+                label: label,
+                invalid: invalid,
+                slot_count: slot_count,
+                pattern: pattern,
+                separator_at: separator_at,
+                separator: separator,
+                mask: mask,
+                disabled: disabled,
+                autofocus: autofocus,
+            ) as part input = input {
+                on complete(code) => emit self::complete(code)
+                export part slot = slot
+                export part input = input
+            }
         }
     }
 }

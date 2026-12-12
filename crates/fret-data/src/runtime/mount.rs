@@ -1775,8 +1775,17 @@ impl MountedBundle {
         if template.is_some_and(|name| self.bundle.string(owner.name) != Some(name)) {
             return None;
         }
-        let slot = self.public_state_slot(owner, name)?;
-        self.diagnostic_target_path(WriteTarget::State {
+        if let Some(slot) = self.public_state_slot(owner, name) {
+            return self.diagnostic_target_path(WriteTarget::State {
+                instance: scope,
+                slot,
+            });
+        }
+        let slot = build::parameters(&self.bundle, owner)
+            .ok()?
+            .into_iter()
+            .find_map(|(slot, param, _, mode)| (mode != 0 && param == name).then_some(slot))?;
+        self.diagnostic_target_path(WriteTarget::Backing {
             instance: scope,
             slot,
         })
@@ -2071,6 +2080,10 @@ impl MountedBundle {
                 .any(|&node| !tree.is_exiting_snapshot(node))
     }
 
+    pub(crate) fn has_pending_selector_changes(&self, tree: &UiTree) -> bool {
+        tree.has_pending_selector_changes(|node| self.node_index(*node).is_some())
+    }
+
     #[cfg(feature = "source")]
     fn binding_owner(&self) -> Option<MountToken> {
         self.binding_mount
@@ -2103,6 +2116,7 @@ impl MountedBundle {
     ) -> Result<bool, BundleError> {
         self.check_owner(tree, store)?;
         if !self.has_resumed_exit_bindings(tree)
+            && !self.has_pending_selector_changes(tree)
             && !self
                 .binding_owner()
                 .and_then(|owner| store.mount_changes(owner))

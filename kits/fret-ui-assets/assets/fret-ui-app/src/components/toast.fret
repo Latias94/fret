@@ -13,8 +13,6 @@ import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
 
 import { Spinner } from "./progress.fret"
 
-keyframes toast_enter { from { opacity: 0.0 } to { opacity: 1.0 } }
-
 keyframes toast_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
 
 component ToastCard(
@@ -32,11 +30,13 @@ component ToastCard(
         align_y: .center,
         bg: status_tint(tone),
         border_color: status_border(tone),
+        opacity: 0.01,
         ...root,
     )
         as export part item: Skin<Paint, Typography>
-        @animation(frames: toast_enter, duration: 120ms, track: "toast.enter", phase: .enter)
+        @transition(prop: .opacity, duration: 120ms, curve: .ease_out)
         @animation(frames: toast_exit, duration: 100ms, track: "toast.exit", phase: .exit) {
+        when .open { opacity: 1.0 }
         StatusIcon(tone: tone) as export part indicator = icon
         text(
             "",

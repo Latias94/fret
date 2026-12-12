@@ -238,7 +238,7 @@ impl ThemeScopes {
             style.font_weight = FontWeight::new(weight);
         }
         if let Some(height) = field!(line_height, OVERRIDE_LINE_HEIGHT, Number, 3) {
-            style.line_height = LineHeight::MetricsRelative(height.max(0.0));
+            style.line_height = LineHeight::FontSizeRelative(height.max(0.0));
         }
         if let Some(align) = field!(text_align, OVERRIDE_TEXT_ALIGN, Alignment, 4) {
             style.alignment = align;
@@ -327,10 +327,7 @@ impl UiTree {
             };
             scopes.fonts.get(&font_id).map(smol_str::SmolStr::as_str)
         });
-        family.or_else(|| {
-            self.text_style(id)
-                .map(|style| style.font_family.as_str())
-        })
+        family.or_else(|| self.text_style(id).map(|style| style.font_family.as_str()))
     }
 
     /// Reserves room for new lexical scopes, including slots released by retiring nodes.
@@ -634,6 +631,33 @@ impl UiTree {
             self.release_projected_foreground(id, ink);
         }
         changed
+    }
+
+    pub(super) fn ensure_projected_foreground_color(&mut self, id: NodeId) {
+        if !self.links.contains_key(id) || self.is_exiting_snapshot(id) {
+            return;
+        }
+        let Some(ink) = self.node_typography_ink(id) else {
+            return;
+        };
+        if self.owns_projected_foreground(id, ink) {
+            return;
+        }
+        let (metrics, overrides) = self.theme_scopes.typography.get(id).map_or(
+            (TextMetrics::default(), Flags::empty()),
+            |entry| {
+                let id = entry.own.metrics_id;
+                (
+                    self.theme_scopes
+                        .metrics
+                        .get(id)
+                        .copied()
+                        .unwrap_or_default(),
+                    self.theme_scopes.metrics.present(id),
+                )
+            },
+        );
+        let _ = self.project_node_typography(id, metrics, overrides | Flags::OVERRIDE_COLOR);
     }
 
     /// Resets inheritance to the active theme host's typography, before applying this node's overrides.

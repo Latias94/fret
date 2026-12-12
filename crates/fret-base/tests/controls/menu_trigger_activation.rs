@@ -62,6 +62,7 @@ pub(super) fn collect_files(workspace: &Path, dir: &str, files: &mut Vec<(String
             || name.ends_with(".ftl")
             || name.ends_with(".svg")
             || name.ends_with(".ttf")
+            || name.ends_with(".wav")
             || name.ends_with("/fret.toml")
         {
             files.push((name, fs::read(entry.path()).unwrap()));

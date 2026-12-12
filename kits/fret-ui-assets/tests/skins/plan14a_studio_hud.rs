@@ -1553,9 +1553,11 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
         for configured in [false, true] {
             for gamepad in [false, true] {
                 let radial = label == "Action wheel";
-                let config = configured
-                    .then(|| format!(r#", feedback: {{ asset: "{CUE}", haptic: "light" }}"#))
-                    .unwrap_or_default();
+                let config = if configured {
+                    format!(r#", feedback: {{ asset: "{CUE}", haptic: "light" }}"#)
+                } else {
+                    String::new()
+                };
                 let mut ui = mount_with_cues(
                     &imports,
                     &format!(
@@ -1699,12 +1701,12 @@ col(role: .group, a11y_label: "Carousel") {
             }
             }        }
     text &pagination_page(f"{page} / 3", key: "pagination_page", role: .status, aria_live: .polite)
-    button &pagination_previous(a11y_label: "Previous slide", disabled: page == 1, h: 28px) {
+    button &pagination_previous(a11y_label: "Previous slide", disabled: page == 1, w: 100px, h: 28px) {
         on click => {
                 set page = page - 1
             }
     }
-    button &pagination_next(a11y_label: "Next slide", disabled: page == 3, h: 28px) {
+    button &pagination_next(a11y_label: "Next slide", disabled: page == 3, w: 100px, h: 28px) {
         on click => {
                 set page = page + 1
             }

@@ -348,10 +348,9 @@ component MenuGrandchildren(items: List<MenuItem> = [], selected: RowKey?, close
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -380,10 +379,9 @@ component MenuChildren(items: List<MenuItem> = [], selected: RowKey?, close_on_s
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -412,10 +410,9 @@ component MenuItems(items: List<MenuItem> = [], selected: RowKey?, close_on_sele
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -462,10 +459,9 @@ export component Submenu(
                     items: item.items,
                     selected: selected,
                     close_on_select: item.close_on_select ?? close_on_select,
-                ) {
+                ) as part entry = entry {
                     on select(key) => emit self::select(key)
                     on check_request(request) => emit self::check_request(request)
-                    export part entry = entry
                 }
             }
         }
@@ -476,7 +472,7 @@ export component Menu(
     items: List<MenuItem> = [],
     selected: RowKey? = null,
     close_on_select: Bool? = null,
-    inout open: Bool? = null,
+    inout open: Bool?,
     title: String = "",
     trigger_label: String = "Open menu",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,

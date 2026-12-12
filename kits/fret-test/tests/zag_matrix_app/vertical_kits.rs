@@ -417,7 +417,9 @@ export component Main() {
         ui.tree.hit_test(ui.root(), first_point),
         Some(third),
         "the marquee should start on the third row at {first_point:?} within {bounds:?}; row={:?}, painted={}, style={:?}",
-        ui.tree.visual_bounds(third), ui.tree.is_painted(third), ui.tree.style(third)
+        ui.tree.visual_bounds(third),
+        ui.tree.is_painted(third),
+        ui.tree.style(third)
     );
     let mut route = |ui: &mut FretTester, event| {
         ui.dispatch_with(event, |tree, event, response| {

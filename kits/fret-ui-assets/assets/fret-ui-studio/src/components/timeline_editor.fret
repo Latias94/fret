@@ -181,6 +181,7 @@ export component DopeSheet(
                             font_weight: track.group ? 600 : 400,
                             truncate: true,
                             selectable: false,
+                            a11y_label: f"{track.label}{track.muted ? ", muted" : ""}{track.locked ? ", locked" : ""}{track.collapsed ? ", collapsed" : ""}",
                         )
                         if track.muted {
                             Icon(glyph: $Icons.volume_off, size: 12dp, a11y_label: "Muted")

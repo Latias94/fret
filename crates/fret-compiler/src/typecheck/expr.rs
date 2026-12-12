@@ -20,6 +20,20 @@ pub(crate) const LENGTH_PERCENT: u32 = 6;
 pub(super) const SIZE_TAG_FR: u32 = 2;
 const MAX_GRID_TRACKS: usize = 64;
 
+fn node_controller(owner: &SyntaxNode, node: &ast::Node, tag: &str) -> Option<nodes::Controller> {
+    let is_root = std::iter::successors(node.syntax().parent(), |parent| parent.parent())
+        .take_while(|parent| parent.range() != owner.range())
+        .all(|parent| parent.kind() != K::Node);
+    if is_root
+        && let Some(component) = ast::Component::cast(owner.clone())
+        && let Some(nodes::RootController::Native(controller)) =
+            nodes::RootController::declared(&component)
+    {
+        return Some(controller);
+    }
+    nodes::Controller::for_tag(tag)
+}
+
 pub(crate) fn numeric(text: &str) -> Option<(&str, &str)> {
     let end = text
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '_')))
@@ -861,8 +875,8 @@ impl Checker<'_> {
                     ..Env::default()
                 },
             )?
-        } else if let Some(ty) =
-            nodes::Controller::for_tag(&tag).and_then(|controller| controller.output_type(member))
+        } else if let Some(ty) = node_controller(&owner.node, &node, &tag)
+            .and_then(|controller| controller.output_type(member))
         {
             ty
         } else {
@@ -1851,7 +1865,7 @@ impl Checker<'_> {
         let invalid_keyword = if raw_hint.is_none()
             && let Some(cases) = nodes::builtin_property_keywords(n)
         {
-            let strict_dot_enum = matches!(n, "display" | "border_style");
+            let strict_dot_enum = matches!(n, "display" | "bg_clip" | "border_style");
             let allows_string = matches!(n, "nine_slice_x" | "nine_slice_y" | "visible_chars_mode");
             let wrong_type = strict_dot_enum && value.ty != TY_U64_ID
                 || n == "aria_current"
@@ -3206,7 +3220,7 @@ pub(super) fn property_type(n: &str) -> Option<Ty> {
         | "radial_clockwise"
         | "mirror_rtl" => TY_BOOL_ID,
         "ime_purpose" | "input_mode" | "enter_key_hint" | "a11y" | "role" | "a11y_role"
-        | "a11y_live" | "aria_live" | "cursor" | "border_style" | "nine_slice_x"
+        | "a11y_live" | "aria_live" | "cursor" | "bg_clip" | "border_style" | "nine_slice_x"
         | "nine_slice_y" => TY_U64_ID,
         "a11y_label"
         | "aria_label"

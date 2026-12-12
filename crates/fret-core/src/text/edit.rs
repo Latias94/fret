@@ -816,6 +816,29 @@ impl UiTree {
                 _ => {}
             }
         }
+        if changed && !self.secret_text(id) {
+            let event = EventKind::named("change");
+            if let Some(handler) = self.authored_handler(id, &event) {
+                let draft = self.text_edits[id].document.draft.clone();
+                let seat = self.event_seat();
+                let (surface, tx) = self.trigger_origin(id);
+                let _ = self.queue_scoped_authored_event(
+                    id,
+                    id,
+                    &event,
+                    handler,
+                    crate::input::AuthoredEventInput {
+                        source_kind: source,
+                        seat,
+                        surface,
+                        tx,
+                        point: None,
+                        command_context: None,
+                        payload: Some(UiValue::Str(draft.into())),
+                    },
+                );
+            }
+        }
         if changed || self.secret_text(id) {
             let _ = self.emit_cue(
                 id,

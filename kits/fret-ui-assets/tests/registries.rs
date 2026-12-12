@@ -1549,7 +1549,7 @@ export component Story() {
     // Delegating components may own no node spans. Check their mounted roots by handle.
     let catalog = package_fixtures::fixture(
         r#"@fret(1)
-import { Empty, HoldButton, NumberField, Progress, RangeSlider, Select, Submenu, light } from "@fret_ui/app"
+import { Empty, HoldButton, NumberField, PinInput, Progress, RangeSlider, Select, Submenu, light } from "@fret_ui/app"
 
 export component Story() {
     state limits: List<Number> = [20.0, 80.0]
@@ -1557,6 +1557,7 @@ export component Story() {
         HoldButton(label: "Hold to export")
         Empty &empty(title: "No exports")
         NumberField &number(label: "Retries", value: 2)
+        PinInput &pin(label: "Code")
         Progress &progress(label: "Export progress", value: 40)
         RangeSlider &range(label: "Export range", value <=> limits)
         Select &select(label: "Format", items: ["PNG", "JPEG"], value: "PNG")
@@ -1578,6 +1579,7 @@ export component Story() {
     for (path, name, handle) in [
         ("components/empty_state.fret", "Empty", "empty"),
         ("components/field.fret", "NumberField", "number"),
+        ("components/pin_input.fret", "PinInput", "pin"),
         ("components/menu.fret", "Submenu", "submenu"),
         ("components/progress.fret", "Progress", "progress"),
         ("components/select.fret", "Select", "select"),
@@ -1854,6 +1856,7 @@ export component Main() {
     ] {
         policy.allow_asset(format!("assets/icons/{icon}.svg"));
     }
+    policy.allow_asset("cues/click.wav");
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let level = store.key::<f64>("level");
@@ -2065,6 +2068,11 @@ fn mounted_path(tester: &FretTester, name: &str) -> fret_data::PathId {
     let mount = tester.mounted().unwrap();
     if let Some(path) = mount.state_path(None, name) {
         return path;
+    }
+    for node in mount.live_nodes() {
+        if let Some(path) = mount.state_path(Some(node), name) {
+            return path;
+        }
     }
     if let Some(path) = tester.store.find_path(&mount.namespace().qualify(name)) {
         return path;
@@ -2901,12 +2909,7 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
         );
     }
     let mut tester = mount_gallery(source, APP_SIZE, false);
-    check_pointer_cue(
-        &mut tester,
-        "Apply settings",
-        "gallery.apply",
-        "@fret_ui/app/cues/click",
-    );
+    check_pointer_cue(&mut tester, "Apply settings", "gallery.apply", "cues/click");
     let [publish] = Finder::Label("Publish preview")
         .and(Finder::Role(SemanticsRole::Button))
         .find(&tester.snapshot())
@@ -3732,7 +3735,7 @@ export component Fixture() {
             show_autoplay_toggle: show_toggle,
             slides: [{ id: 1u64, label: "First" }, { id: 2u64, label: "Second" }],
         )
-        button(key: "outside", a11y_label: "Outside")
+        button(key: "outside", a11y_label: "Outside", w: 80px, h: 24px)
     }
 }
 "#
@@ -4294,9 +4297,11 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
                         ("kind", text(if radio { "radio" } else { "checkbox" })),
                         (
                             "group",
-                            (!group.is_empty())
-                                .then(|| text(group))
-                                .unwrap_or(UiValue::Null),
+                            if group.is_empty() {
+                                UiValue::Null
+                            } else {
+                                text(group)
+                            },
                         ),
                         ("checked", checked),
                         ("default_checked", default_checked),
@@ -4630,7 +4635,7 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
     assert!(store.set(expanded, false.into()));
     let mut tester = mount_studio_component(
         r#"
-InspectorSection(label: "Local", expanded: false) {
+InspectorSection(label: "Local", default_expanded: false) {
     fill { text("Local body") }
 }
 InspectorSection(label: "Controlled", expanded <=> inspector_expanded) {
@@ -5026,7 +5031,6 @@ ContextMenu(key: "context", open <=> context_open, items: [
     { id: command_id + 1u64, separator: true },
     { id: command_id + 2u64, label: "Lock", kind: .Checkbox, checked: true, disabled: true },
 ]) {
-    on open => emit open_menu()
     on dismiss => emit close_menu()
     on select(id) => emit menu_choose(id)
     fill target {
@@ -5138,20 +5142,43 @@ ContextMenu(key: "context", open <=> context_open, items: [
                 chosen.actions
             )
         });
-    assert!(tester.tree.execute_overlay_command(
+    assert!(tester.tree.queue_overlay_command(
         panel,
         command,
         opening,
-        None,
         fret_core::ChangeSource::Keyboard
     ));
+    let close_write = chosen
+        .actions
+        .iter()
+        .rfind(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    path,
+                    mode: EditMode::Absolute(UiValue::Bool(false)),
+                    phase: EditPhase::Commit,
+                    ..
+                } if *path == open
+            )
+        })
+        .unwrap_or_else(|| panic!("expected context menu close write: {:?}", chosen.actions));
+    assert!(tester.store.set(open, false.into()));
+    let revision = tester.store.revision(open).unwrap();
+    assert!(tester.acknowledge_base_write(
+        close_write,
+        fret_base::WriteOutcome::Accepted {
+            canonical: false.into(),
+            revision,
+        },
+    ));
+    tester.pump(Duration::ZERO).unwrap();
     assert!(
         tester
             .tree
             .pseudo_state(panel)
             .contains(PseudoState::EXITING)
     );
-    assert!(tester.store.set(open, false.into()));
     tester.pump_until_settled().unwrap();
     assert!(tester.tree.surface_layers(root).next().is_none());
     assert_eq!(tester.tree.focused(), Some(source));
@@ -5512,7 +5539,6 @@ fn set_workspace_palette(tester: &mut FretTester, palette: &str) {
 
 #[test]
 fn app_gallery_keeps_checked_styles_in_rtl() {
-
     let mut pack = RegistryFixture::read("app");
     let source = revision(&mut pack, "light", APP_SIZE, "@fret_ui/app/", false);
     let ltr = mount_gallery(source.clone(), APP_SIZE, false);

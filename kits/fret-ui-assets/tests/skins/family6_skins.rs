@@ -315,7 +315,7 @@ export component Main() {
                 }
             }
         }
-        data_table &body(key: "body", role: .box, h: 90px, row_height: 30px, overflow: .clip)
+        data_table &body(key: "body", role: .box, w: 100%, h: 90px, row_height: 30px, overflow: .clip)
     }
 }
 "#,

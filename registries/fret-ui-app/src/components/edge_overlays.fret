@@ -157,7 +157,7 @@ component EdgePanel(
 }
 
 export component Sheet(
-    inout open: Bool = false,
+    inout open: Bool,
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open sheet",
@@ -211,7 +211,7 @@ export component Sheet(
 }
 
 export component Drawer(
-    inout open: Bool = false,
+    inout open: Bool,
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open drawer",

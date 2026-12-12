@@ -137,6 +137,7 @@ export(package) component OutlinerPoolRow(
     label: String = "Object",
     row_key: String = "",
     compact: Bool = false,
+    drop_zone: String = "",
 ) {
     row(
         w: 1fr,
@@ -148,7 +149,14 @@ export(package) component OutlinerPoolRow(
         item_key: row_key,
         a11y_label: label,
     ) as export part item: Skin<Paint> {
-        host_slot(key: "indent-guides", h: 1fr, hit: .none) as export part indent: Skin<Paint>
+        when .drop_target && drop_zone == "before" {
+            box_shadow: { inset: true, offset_y: 1px, color: $StudioTokens.border.focus }
+        }
+        when .drop_target && drop_zone == "after" {
+            box_shadow: { inset: true, offset_y: -1px, color: $StudioTokens.border.focus }
+        }
+        host_slot(key: "indent-guides", h: $StudioDensityTokens.density.row, hit: .none)
+            as export part indent: Skin<Paint>
         frame(w: compact ? 16dp : 20dp, h: 1fr, hit: .passthrough) {
             row(
                 w: 1fr,
