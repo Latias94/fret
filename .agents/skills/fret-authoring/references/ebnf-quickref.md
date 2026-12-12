@@ -26,6 +26,7 @@ The first non-trivia line of every module is exclusively `@fret(1)` (optional UT
 | Mod override | `@mod override Card { part surface { bg: #181420; when .hover { bg: #261e34 } } }` (`role = "mod"` only -> `E507`) |
 | Keyframes & component choreography | `keyframes fade_in { from { opacity: 0 } to { opacity: 1.0 } }` (top-level); `choreography panel_phase(phase) { from .Hidden -> .Open { &panel { play fade_in duration: 180ms curve: .ease_out phase: .enter } } }` (inside `component`) |
 | Component & control wrap | `export component Btn(label: String, ...root: Props<Layout, Paint>) wraps headless::Button { event press(); row &r(w: .fit, h: 36dp, ...root) as export part bg: Skin<Paint> { text(label) } }` |
+| Slots & partial fills | `slot control(id: String, disabled: Bool)`; non-relaying callers may omit binders (`fill control { ... }`) or select a named subset (`fill control(id: my_id) { ... }`); positional binders and `relay: true` require full payload arity; empty `fill control()` emits `E410` |
 
 ## Six Layout Topologies & Single-Slot `Size`
 
