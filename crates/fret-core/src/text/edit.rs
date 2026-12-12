@@ -871,7 +871,7 @@ impl UiTree {
         if changed && !secret {
             let event = EventKind::named("change");
             if let Some(handler) = self.authored_handler(id, &event) {
-                let draft: SmolStr = self.text_edits[id].draft().into();
+                let draft = std::sync::Arc::from(self.text_edits[id].draft());
                 let seat = self.event_seat();
                 let (surface, tx) = self.trigger_origin(id);
                 let _ = self.queue_scoped_authored_event(

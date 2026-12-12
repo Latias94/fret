@@ -1050,6 +1050,7 @@ frame(key: "primary_ink", w: 0dp, h: 0dp, bg: $AppTokens.text.primary, hit: .non
             let bounds = tester.tree.visual_bounds(control).unwrap();
             let resting = tester.tree.style(control).unwrap().background;
             tester.hover(&Finder::Id(control), true).unwrap();
+            tester.pump(Duration::ZERO).unwrap();
             let hovered_frame = tester.pump(Duration::from_millis(120)).unwrap();
             let hovered = quad(&tester, bounds).0;
             assert_ne!(hovered, resting, "{theme}/{target}");
@@ -1786,6 +1787,7 @@ import "@fret_ui/app/components/button.fret"
                 );
             }
             tester.hover(&finder, true).unwrap();
+            tester.pump(Duration::ZERO).unwrap();
             tester.pump(Duration::from_millis(120)).unwrap();
             assert_paint(&tester);
             let hovered = tester.tree.style(id).unwrap().background;

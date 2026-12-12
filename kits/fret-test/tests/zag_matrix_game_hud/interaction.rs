@@ -74,6 +74,7 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     silent(&mut ui);
 
     ui.dispatch(UP.at(PointerId::Mouse, point));
+    present(&mut ui);
     advance_ms(&mut ui, 25);
     let remaining = progress(&ui, trigger);
     assert!((remaining - 0.375).abs() < 1e-6, "{remaining}");
@@ -697,6 +698,7 @@ fn typewriter_live_reduced_motion_finishes_once_discards_wakes_and_does_not_rewi
     ui.store
         .set_surface_environment(&ui.tree, root, preferences);
     ui.tree.set_reduced_motion(false);
+    present(&mut ui);
     advance_ms(&mut ui, 500);
     assert_eq!(
         AccessKitFrame::new(&ui).node(advance).label(),

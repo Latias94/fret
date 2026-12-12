@@ -1,8 +1,8 @@
 use std::hash::{Hash, Hasher};
 
 use fret_render::{
-    BlendMode, ClipShape, Color, Corners, DrawCmd, DrawList, GradientView, Icon, Isolation,
-    MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, NineSliceInsets, QuadDecorationView, Rect, UvRect,
+    ClipShape, Color, Corners, DrawCmd, DrawList, GradientView, Icon, MAX_BOX_SHADOWS,
+    MAX_GRADIENT_STOPS, NineSliceInsets, QuadDecorationView, Rect, UvRect,
 };
 use smallvec::SmallVec;
 
@@ -40,7 +40,7 @@ impl Probe {
     ) -> Option<()> {
         self.clear();
         let parent = context.parent;
-        if parent.subpixel || parent.opacity != 1.0 {
+        if parent.subpixel || parent.opacity != 1.0 || parent.space.has_endpoints() {
             return None;
         }
         self.layout.option(parent.clip, Transcript::rect);
@@ -89,13 +89,7 @@ impl Probe {
         let styles = &tree.styles;
         let flags = styles.flags[id];
         let color_matrix = tree.color_matrix(id);
-        if tree.is_exiting_snapshot(id)
-            || tree.portal_host(id).is_some()
-            || (super::super::paint_opacity(flags.opacity) < 1.0
-                && flags.isolation == Isolation::Auto
-                && flags.blend_mode == BlendMode::SrcOver
-                && color_matrix.is_none())
-        {
+        if tree.is_exiting_snapshot(id) || tree.portal_host(id).is_some() {
             return None;
         }
         let projected = tree.project_box(
@@ -105,6 +99,9 @@ impl Probe {
             None,
             context.transforms.then_some(ProjectionDomain::Paint),
         );
+        if projected.space.has_endpoints() {
+            return None;
+        }
         self.layout.rect(projected.outer);
         self.layout.option(projected.local, Transcript::space);
         self.layout.floats(tree.visual_scroll_offset(id));

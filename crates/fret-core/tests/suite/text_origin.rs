@@ -669,3 +669,55 @@ fn centered_multiline_editor_keeps_first_line_reachable_when_overflowing() {
         "first-line caret {caret:?} must stay visible inside centered overflowing editor {bounds:?}"
     );
 }
+
+#[test]
+fn semantic_runs_stay_node_local_during_ancestor_translation_motion() {
+    use fret_core::behaviors::{Animation, KeyframeTrack, MotionProperty};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|s| {
+            s.width = Length::Px(240.0);
+            s.height = Length::Px(120.0);
+        }),
+    );
+    let panel = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| {
+                s.padding = fret_core::layout::EdgeInsets::all(Length::Px(20.0));
+            }),
+        )
+        .unwrap();
+    let label = tree
+        .spawn_child(panel, NodeKind::Text("Close".into()), NodeStyle::default())
+        .unwrap();
+    let mut cache = TextLayoutCache::new();
+    cache.register_font_bytes(font_test_data::AHEM);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])).with_text(&mut cache, 1.0));
+
+    let settled_runs = cache.semantic_runs(&tree, label).unwrap();
+    assert_eq!(settled_runs.len(), 1);
+    assert!(settled_runs[0].bounds.x.abs() < 1e-3);
+
+    let slide = Animation {
+        duration: 0.4,
+        tracks: vec![
+            KeyframeTrack::new(
+                MotionProperty::TranslateX,
+                vec![(0.0, UiValue::F64(40.0)), (1.0, UiValue::F64(0.0))],
+            )
+            .unwrap(),
+        ],
+        ..Animation::default()
+    };
+    tree.set_animation(panel, Some(slide));
+    let _ = tree.tick_animations(0.1);
+    let moving_runs = cache.semantic_runs(&tree, label).unwrap();
+    assert_eq!(
+        moving_runs[0].bounds, settled_runs[0].bounds,
+        "AccessKit TextRun bounds must remain relative to the text node during ancestor motion"
+    );
+}

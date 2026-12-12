@@ -966,6 +966,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
     assert!(tester.dispatch(InputEvent::KeyUp { stroke }).consumed);
     let open = mounted_path(&tester, "settings_open");
     assert!(tester.store.set(open, false.into()));
+    tester.pump(Duration::ZERO).unwrap();
     tester.pump(Duration::from_millis(200)).unwrap();
     assert!(!tester.tree.is_text_editing(project));
     assert!(!tester.tree.layers().contains(dialog));
@@ -4724,6 +4725,7 @@ fn studio_dock_hover_survives_widget_reconciliation() {
         let [tab] = finder.find(&tester.snapshot()).try_into().unwrap();
         let idle = tester.tree.style(tab).unwrap().background;
         tester.hover(&finder, true).unwrap();
+        tester.pump(Duration::ZERO).unwrap();
         tester.pump(Duration::from_millis(30)).unwrap();
         let hovered = registry_palette("studio", palette)("$surface.hover");
         let intermediate = tester.tree.style(tab).unwrap().background;

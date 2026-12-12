@@ -362,6 +362,7 @@ export component Main() {
     assert_eq!(native.node(trigger).described_by(), [native.id(panel)]);
     assert_eq!(native.node(panel).role(), Role::Tooltip);
     hover(&mut ui, [470.0, 340.0]);
+    ui.pump(Duration::ZERO).unwrap();
     advance(&mut ui, 35);
     let opacity = |ui: &mut FretTester| {
         ui.tree
@@ -369,7 +370,11 @@ export component Main() {
             .unwrap()[0]
     };
     let exiting = opacity(&mut ui);
-    assert!(exiting > 0.0 && exiting < 1.0);
+    assert!(
+        exiting > 0.0 && exiting < 1.0,
+        "expected mid-exit opacity, got {exiting:?}, pseudo={:?}",
+        ui.tree.pseudo_state(panel),
+    );
     hover(&mut ui, at);
     assert!((opacity(&mut ui) - exiting).abs() < 0.01);
     advance(&mut ui, 120);

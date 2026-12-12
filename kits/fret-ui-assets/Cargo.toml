@@ -42,7 +42,8 @@ fret-table = { path = "../fret-table" }
 fret-test = { workspace = true, features = ["surface-audit"] }
 fret-timeline = { path = "../fret-timeline" }
 fret-tooling.workspace = true
-swash = "0.2"
+skrifa = "0.50"
+zeno = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 accesskit_consumer = "0.39.2"

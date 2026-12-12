@@ -156,6 +156,10 @@ impl ProjectionSpace {
         }
     }
 
+    pub(crate) const fn has_endpoints(self) -> bool {
+        self.endpoints.is_some()
+    }
+
     pub(crate) fn compose(self, local: TransformSpace) -> Self {
         Self {
             world: self.world.compose(local),

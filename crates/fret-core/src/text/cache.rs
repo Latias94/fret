@@ -316,6 +316,20 @@ impl CachedTextLayout {
         align.origin(content, scroll, snap, block, clamp_center)
     }
 
+    fn local_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
+        let edit = tree.text_edit(id);
+        let scroll = edit
+            .zip(tree.text_selection_surface(id))
+            .map_or([0.0; 2], |(edit, root)| {
+                edit.project_scroll(
+                    &self.edit_geometry(content),
+                    tree.is_text_selection_visible(root, id),
+                )
+            });
+        let align = tree.text_alignment(id, edit, tree.authored_semantics(id));
+        self.origin(align, content, scroll, tree.text_snap(id), edit.is_some())
+    }
+
     fn projected_origin(&self, tree: &UiTree, id: NodeId, content: Rect) -> [f32; 2] {
         let edit = tree.text_edit(id);
         let sample = tree.text_projection(id);
@@ -1774,7 +1788,7 @@ impl TextLayoutCache {
         self.geometry(tree, id, false)
             .filter(|(entry, _)| !entry.presentation.is_masked())
             .map(|(entry, content)| {
-                let [x, y] = entry.projected_origin(tree, id, content);
+                let [x, y] = entry.local_origin(tree, id, content);
                 let origin = Rect::new(x - outer.x, y - outer.y, content.width, content.height);
                 (entry, origin)
             })
@@ -1832,7 +1846,7 @@ impl TextLayoutCache {
             )
         });
         let runs = (!entry.presentation.is_masked()).then(|| {
-            let [x, y] = entry.projected_origin(tree, id, local_content);
+            let [x, y] = entry.local_origin(tree, id, local_content);
             let origin = Rect::new(x, y, local_content.width, local_content.height);
             shape_runs(
                 &entry.text,

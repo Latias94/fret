@@ -130,6 +130,7 @@ pub struct Frame {
     pub stats: CoreFrameStats,
     pub repainted: bool,
     pub motion_busy: bool,
+    pub wake: fret_core::WakeDemand,
 }
 
 #[derive(Debug, Default)]
@@ -858,6 +859,7 @@ impl FretTester {
             stats,
             repainted: result.repainted,
             motion_busy: result.motion_busy,
+            wake: result.wake,
         })
     }
 
@@ -925,7 +927,27 @@ impl FretTester {
         }
         for _ in 0..max_frames {
             let frame = self.pump(step)?;
-            if !frame.motion_busy {
+            let pending_motion = match frame.wake {
+                fret_core::WakeDemand::Parked => false,
+                fret_core::WakeDemand::ContinuousFrame => true,
+                fret_core::WakeDemand::OneShotDeadline { .. } => self
+                    .tree
+                    .surface_wake_snapshot(self.root, self.tree.frame_monotonic_ns())
+                    .is_some_and(|snapshot| {
+                        snapshot.sources.iter().any(|source| {
+                            matches!(
+                                source.reason,
+                                fret_core::WakeReason::Animation
+                                    | fret_core::WakeReason::Transition
+                                    | fret_core::WakeReason::Entrance
+                                    | fret_core::WakeReason::Exit
+                                    | fret_core::WakeReason::Flip
+                                    | fret_core::WakeReason::Scroll
+                            )
+                        })
+                    }),
+            };
+            if !frame.motion_busy && !pending_motion {
                 return Ok(frame);
             }
         }

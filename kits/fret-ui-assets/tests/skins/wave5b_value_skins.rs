@@ -54,6 +54,7 @@ export component Fixture() {{
 }
 
 fn settle(ui: &mut FretTester) {
+    ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(150)).unwrap();
 }
 

@@ -20,11 +20,53 @@ use fret_render::{
     PositionedGlyph, QuadPaint, Rect,
 };
 use fret_test::{Finder, FretTester, check_a11y_invariants, golden::CpuGoldenRenderer};
-use swash::{
-    FontRef,
-    scale::ScaleContext,
-    zeno::{Angle, Transform},
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider,
+    instance::{LocationRef, NormalizedCoord, Size},
+    outline::{DrawSettings, OutlinePen},
 };
+use zeno::{Angle, Fill, Point, Transform, Verb, bounds as path_bounds};
+
+#[derive(Default)]
+struct ScaleContext {
+    points: Vec<Point>,
+    verbs: Vec<Verb>,
+}
+
+impl ScaleContext {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl OutlinePen for ScaleContext {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::MoveTo);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::LineTo);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.points.push(Point::new(cx, cy));
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::QuadTo);
+    }
+
+    fn curve_to(&mut self, cx: f32, cy: f32, dx: f32, dy: f32, x: f32, y: f32) {
+        self.points.push(Point::new(cx, cy));
+        self.points.push(Point::new(dx, dy));
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::CurveTo);
+    }
+
+    fn close(&mut self) {
+        self.verbs.push(Verb::Close);
+    }
+}
 
 use super::{
     RegistryFixture, cpu_preview, keyed, mount_registry_fixture, record, registry_palette,
@@ -280,10 +322,16 @@ fn assert_glyph_text(ui: &FretTester, glyphs: &[PositionedGlyph], text: &str) {
     );
     for (glyph, ch) in glyphs.iter().zip(text.chars()) {
         let font = ui.glyph_font(glyph.key.font_id).unwrap();
-        let face = FontRef::from_index(font.face.data.as_ref(), font.face.index as usize).unwrap();
-        let expected = face.charmap().map(ch);
-        assert_ne!(expected, 0, "missing fixture glyph for {ch:?}");
-        assert_eq!(glyph.key.glyph_id, expected, "{ch:?} in {text:?}");
+        let face = FontRef::from_index(font.face.data.as_ref(), font.face.index).unwrap();
+        let expected = face
+            .charmap()
+            .map(ch)
+            .unwrap_or_else(|| panic!("missing fixture glyph for {ch:?}"));
+        assert_eq!(
+            u32::from(glyph.key.glyph_id),
+            expected.to_u32(),
+            "{ch:?} in {text:?}"
+        );
     }
 }
 
@@ -320,23 +368,40 @@ pub(super) fn quad(ui: &FretTester, rect: Rect) -> (Color, BorderWidths, Option<
 
 fn glyph_outline(ui: &FretTester, context: &mut ScaleContext, glyph: PositionedGlyph) -> Rect {
     let font = ui.glyph_font(glyph.key.font_id).unwrap();
-    let face = FontRef::from_index(font.face.data.as_ref(), font.face.index as usize).unwrap();
+    let face = FontRef::from_index(font.face.data.as_ref(), font.face.index).unwrap();
     let size = f32::from(glyph.key.size_px_q4) / 16.0;
-    let mut scaler = context
-        .builder(face)
-        .size(size)
-        .normalized_coords(font.normalized_coords.iter())
-        .build();
-    let mut outline = scaler
-        .scale_outline(glyph.key.glyph_id)
-        .expect("outline for fixture text");
+    let coords: Vec<_> = font
+        .normalized_coords
+        .iter()
+        .copied()
+        .map(NormalizedCoord::from_bits)
+        .collect();
+    context.points.clear();
+    context.verbs.clear();
+    face.outline_glyphs()
+        .get(GlyphId::from(glyph.key.glyph_id))
+        .expect("outline for fixture text")
+        .draw(
+            DrawSettings::unhinted(Size::new(size), LocationRef::new(&coords)),
+            context,
+        )
+        .expect("draw outline for fixture text");
+    let transform = font
+        .synthesis
+        .skew()
+        .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
+    let mut bounds = path_bounds(
+        (context.points.as_slice(), context.verbs.as_slice()),
+        Fill::NonZero,
+        transform,
+    );
     if font.synthesis.embolden() {
-        outline.embolden(size / 32.0, size / 32.0);
+        let pad = size / 32.0;
+        bounds.min.x -= pad;
+        bounds.min.y -= pad;
+        bounds.max.x += pad;
+        bounds.max.y += pad;
     }
-    if let Some(skew) = font.synthesis.skew() {
-        outline.transform(&Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
-    }
-    let bounds = outline.bounds();
     Rect::new(
         glyph.x + bounds.min.x / SCALE,
         glyph.y - bounds.max.y / SCALE,

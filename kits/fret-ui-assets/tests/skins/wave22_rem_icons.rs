@@ -4,7 +4,7 @@ use fret_core::{NodeKind, layout::ViewportMetrics};
 use fret_data::runtime::FretBundle;
 use fret_render::{Icon, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 use fret_test::{FretTester, golden::CpuGoldenRenderer};
-use swash::zeno::{Fill, bounds, validate_svg};
+use zeno::{Fill, bounds, validate_svg};
 
 const APP_FONT_SIZES: &[(&str, u16)] = &[
     ("2xs", 11),

@@ -829,10 +829,6 @@ fn extract_impl<const PUBLIC: bool>(
         || tree.layers().contains(root)
         || tree.portal_host(root).is_some()
         || tree.exit_snapshot_portal_space(root).is_some()
-        || tree.has_active_animations()
-        || tree.has_anim_frame_request()
-        || tree.motion.flips.running()
-        || tree.has_translation_motion()
     {
         Some(SubtreeMissReason::UnsupportedFeature)
     } else {

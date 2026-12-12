@@ -90,9 +90,6 @@ opt-level = 2
 [profile.dev.package.fontique]
 opt-level = 2
 
-[profile.dev.package.swash]
-opt-level = 2
-
 [profile.dev.package.zeno]
 opt-level = 2
 

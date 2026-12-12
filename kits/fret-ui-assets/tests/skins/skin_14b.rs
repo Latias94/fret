@@ -13,11 +13,47 @@ use fret_inspector::{
 };
 use fret_render::{Affine2d, Color, DrawCmd, GlyphRunSource, PixelSnap, Rect};
 use fret_test::{Finder, FretTester};
-use swash::{
-    FontRef,
-    scale::ScaleContext,
-    zeno::{Angle, Transform},
+use skrifa::{
+    FontRef, MetadataProvider,
+    instance::{LocationRef, NormalizedCoord, Size},
+    outline::{DrawSettings, OutlinePen},
 };
+use zeno::{Angle, Fill, Point, Transform, Verb, bounds as path_bounds};
+
+#[derive(Default)]
+struct OutlinePath {
+    points: Vec<Point>,
+    verbs: Vec<Verb>,
+}
+
+impl OutlinePen for OutlinePath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::MoveTo);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::LineTo);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.points.push(Point::new(cx, cy));
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::QuadTo);
+    }
+
+    fn curve_to(&mut self, cx: f32, cy: f32, dx: f32, dy: f32, x: f32, y: f32) {
+        self.points.push(Point::new(cx, cy));
+        self.points.push(Point::new(dx, dy));
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::CurveTo);
+    }
+
+    fn close(&mut self) {
+        self.verbs.push(Verb::Close);
+    }
+}
 
 use super::common::{control_for_part, inspector_model_types, inspector_store, unique};
 use crate::package_fixtures::{fixture, part};
@@ -526,7 +562,7 @@ fn assert_editor_ink(ui: &mut FretTester, editor: NodeId, marker: Color) {
     let list = ui.draw_list();
     let mut transforms = vec![Affine2d::IDENTITY];
     let mut clips = Vec::<Rect>::new();
-    let mut outlines = ScaleContext::new();
+    let mut outline = OutlinePath::default();
     let mut expected = "Ắg".chars();
 
     for cmd in list.commands() {
@@ -560,26 +596,42 @@ fn assert_editor_ink(ui: &mut FretTester, editor: NodeId, marker: Color) {
                     let ch = expected.next().expect("two editor glyphs");
                     let font = ui.glyph_font(glyph.key.font_id).unwrap();
                     let face =
-                        FontRef::from_index(font.face.data.as_ref(), font.face.index as usize)
-                            .unwrap();
-                    let id = face.charmap().map(ch);
-                    assert_ne!(id, 0, "missing glyph for {ch}");
-                    assert_eq!(id, glyph.key.glyph_id, "glyph for {ch}");
+                        FontRef::from_index(font.face.data.as_ref(), font.face.index).unwrap();
+                    let id = face.charmap().map(ch).expect("missing glyph for char");
+                    assert_eq!(id.to_u32(), u32::from(glyph.key.glyph_id), "glyph for {ch}");
                     let size = f32::from(glyph.key.size_px_q4) / 16.0;
-                    let mut outline = outlines
-                        .builder(face)
-                        .size(size)
-                        .normalized_coords(font.normalized_coords.iter())
-                        .build()
-                        .scale_outline(id)
+                    let coords: Vec<_> = font
+                        .normalized_coords
+                        .iter()
+                        .copied()
+                        .map(NormalizedCoord::from_bits)
+                        .collect();
+                    outline.points.clear();
+                    outline.verbs.clear();
+                    face.outline_glyphs()
+                        .get(id)
+                        .unwrap()
+                        .draw(
+                            DrawSettings::unhinted(Size::new(size), LocationRef::new(&coords)),
+                            &mut outline,
+                        )
                         .unwrap();
+                    let transform = font
+                        .synthesis
+                        .skew()
+                        .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
+                    let mut extent = path_bounds(
+                        (outline.points.as_slice(), outline.verbs.as_slice()),
+                        Fill::NonZero,
+                        transform,
+                    );
                     if font.synthesis.embolden() {
-                        outline.embolden(size / 32.0, size / 32.0);
+                        let pad = size / 32.0;
+                        extent.min.x -= pad;
+                        extent.min.y -= pad;
+                        extent.max.x += pad;
+                        extent.max.y += pad;
                     }
-                    if let Some(skew) = font.synthesis.skew() {
-                        outline.transform(&Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
-                    }
-                    let extent = outline.bounds();
                     let ink = world.bounds(Rect::new(
                         glyph.x + offset[0] + extent.min.x / scale,
                         glyph.y + offset[1] - extent.max.y / scale,
