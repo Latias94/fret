@@ -19,6 +19,14 @@ const LEVEL_NAMES: [&str; 4] = ["info", "warning", "error", "success"];
 const COUNT_PATH: &str = "editor.log_count";
 const SEVERITY_COUNTS_PATH: &str = "editor.log_severity_counts";
 const NEW_COUNT_PATH: &str = "editor.log_new_count";
+const SEARCH_PATH: &str = "editor.log_search";
+const LEVEL_PATHS: [&str; 4] = [
+    "editor.log_show_info",
+    "editor.log_show_warning",
+    "editor.log_show_error",
+    "editor.log_show_success",
+];
+const COLLAPSE_PATH: &str = "editor.log_collapse";
 
 pub(super) struct Console {
     pub rows: ConsoleRows,
@@ -35,6 +43,11 @@ pub(super) struct Console {
 impl Console {
     pub fn seed(store: &mut DataStore) {
         set_value(store, NEW_COUNT_PATH, 0_i64.into());
+        set_label(store, SEARCH_PATH, "");
+        for path in LEVEL_PATHS {
+            set_value(store, path, true.into());
+        }
+        set_value(store, COLLAPSE_PATH, false.into());
     }
 
     pub fn new(ui: &HostedSurface, mount: &MountedBlueprint, content: NodeId) -> Result<Self> {
@@ -43,7 +56,7 @@ impl Console {
         else {
             return Err("LogConsole requires a vertically scrolling host slot".into());
         };
-        let paths = FilterPaths::new(&ui.tree, mount, panel)?;
+        let paths = FilterPaths::new(&ui.store)?;
         let row_height = ROW_HEIGHT;
         let filter = paths.filter(&ui.store);
         let view = LogView::new(LOG_COUNT, &filter);
@@ -495,32 +508,17 @@ struct FilterPaths {
 }
 
 impl FilterPaths {
-    fn new(tree: &UiTree, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
-        let console = tree.parent(panel).ok_or("LogConsole root")?;
-        let filters = tree
-            .children(console)
-            .iter()
-            .copied()
-            .find(|&node| mount.part(node) == Some("filters"))
-            .ok_or("LogConsole filters")?;
-        let path = |label: &str| {
-            tree.children(filters)
-                .iter()
-                .copied()
-                .find_map(|node| {
-                    if tree.authored_semantics(node)?.label.as_deref() == Some(label) {
-                        Some(mount.write_binding(node, "value")?.path)
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| format!("LogConsole control `{label}`"))
+    fn new(store: &DataStore) -> Result<Self> {
+        let path = |name| {
+            store
+                .find_path(name)
+                .ok_or_else(|| format!("Missing log filter path `{name}`"))
         };
-        let [info, warning, error, success] = ["Info", "Warnings", "Errors", "Success"].map(path);
+        let [info, warning, error, success] = LEVEL_PATHS.map(path);
         Ok(Self {
-            search: path("Search log messages")?,
+            search: path(SEARCH_PATH)?,
             levels: [info?, warning?, error?, success?],
-            collapse: path("Collapse repeated messages")?,
+            collapse: path(COLLAPSE_PATH)?,
         })
     }
 
@@ -724,9 +722,12 @@ mod tests {
         extern readonly log_count: String? = "editor.log_count"
         extern readonly log_severity_counts: LogSeverityCounts? = "editor.log_severity_counts"
         extern readonly log_new_count: Int? = "editor.log_new_count"
-        extern query: String = "fixture.console.query"
-        extern warning_enabled: Bool = "fixture.console.warning"
-        extern collapse_enabled: Bool = "fixture.console.collapse"
+        extern query: String = "editor.log_search"
+        extern info_enabled: Bool = "editor.log_show_info"
+        extern warning_enabled: Bool = "editor.log_show_warning"
+        extern error_enabled: Bool = "editor.log_show_error"
+        extern success_enabled: Bool = "editor.log_show_success"
+        extern collapse_enabled: Bool = "editor.log_collapse"
         action latest() = "editor.latest"
 
         export component Fixture() {
@@ -738,7 +739,10 @@ mod tests {
                     severity_counts: log_severity_counts ?? {},
                     new_count: log_new_count ?? 0,
                     search <=> query,
+                    info <=> info_enabled,
                     warning <=> warning_enabled,
+                    error <=> error_enabled,
+                    success <=> success_enabled,
                     collapse <=> collapse_enabled,
                     h: 1fr,
                     view_height: 1fr,
@@ -767,9 +771,6 @@ mod tests {
             let mut store = DataStore::new();
             Console::seed(&mut store);
             set_label(&mut store, "editor.log_title", "Log Console");
-            set_label(&mut store, "fixture.console.query", "");
-            set_value(&mut store, "fixture.console.warning", true.into());
-            set_value(&mut store, "fixture.console.collapse", false.into());
             let (mut ui, mount) = mount_surface(blueprint, "Fixture", store, &mut text)?;
             let mut console = Console::new(&ui, &mount, find(&ui, "console_list")?)?;
             console.clear(&mut ui);

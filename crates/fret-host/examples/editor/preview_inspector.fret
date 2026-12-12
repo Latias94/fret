@@ -52,10 +52,7 @@ skin MeshEntry {
     when .selected { bg: $StudioTokens.accent.subtle }
 }
 
-component MeshSearch(
-    options: List<MeshOption>,
-    ...root: Props<Layout, Paint, A11y>,
-) wraps headless::Combobox {
+component MeshSearch(options: List<MeshOption>, ...root: Props<Layout, Paint, A11y>) wraps headless::Combobox {
     event change(asset: String)
 
     col(value: "", w: 1fr, h: 28dp, ...root) {

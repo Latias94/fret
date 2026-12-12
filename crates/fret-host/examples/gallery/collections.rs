@@ -1,4 +1,4 @@
-use fret_base::UiSurfaceRuntime;
+use fret_base::{RowKey, UiSurfaceRuntime};
 use fret_core::{
     InputEvent, InputResponse, NodeId, PathId, PseudoState, UiTree, UiValue, layout::Length,
     semantics::SemanticActionRequest, text::TextVerticalAlign,
@@ -212,7 +212,7 @@ impl GalleryCollections {
         } else {
             &OLDER_EXPORTS
         };
-        let [name_key, state_key] = EXPORT_COLUMNS.map(|(id, _)| id.to_string());
+        let [name_key, state_key] = EXPORT_COLUMNS.map(|(id, _)| RowKey::Uint(id).focus_key());
         if self.bound_page != Some(self.page) {
             table.table.set_rows(
                 exports

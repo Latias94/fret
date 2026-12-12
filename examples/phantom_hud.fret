@@ -189,14 +189,7 @@ component SkillOption(
 }
 
 component SkillWheel() wraps headless::RadialMenu {
-    stack &wheel(
-        key: "wheel",
-        w: 344px,
-        h: 266px,
-        anchor: .center,
-        hit: .opaque,
-        deadzone: 22px,
-    ) {
+    stack &wheel(key: "wheel", w: 344px, h: 266px, anchor: .center, hit: .opaque, deadzone: 22px) {
         frame(
             w: 328px,
             h: 252px,

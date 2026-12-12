@@ -21,20 +21,25 @@ skin ShowcaseButtonSkin(selected: Bool, highlighted: Bool) {
     font_weight: 500
     color: $AppTokens.text.primary
     bg: highlighted ? $AppTokens.surface.elevated : #00000000
-    border: { width: 1px, color: selected ? $AppTokens.accent.selection : highlighted ? $AppTokens.border.default : #00000000 }
+    border: {
+        width: 1px,
+        color: selected ? $AppTokens.accent.selection : highlighted ? $AppTokens.border.default : #00000000,
+    }
     @transition(prop: .bg, duration: 80ms, curve: .ease_out)
     when .hover { bg: $AppTokens.surface.hover }
     when .pressed {
         bg: $AppTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .focus_visible {
-        outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
-    }
+    when .focus_visible { outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus } }
 }
 
-component ShowcaseButton(label: String, test_id: String, selected: Bool = false, highlighted: Bool = false)
-    wraps headless::Button {
+component ShowcaseButton(
+    label: String,
+    test_id: String,
+    selected: Bool = false,
+    highlighted: Bool = false,
+) wraps headless::Button {
     event activate()
     row(
         w: .fit,
@@ -105,10 +110,7 @@ export component ShowcaseBar(view: String) {
             aria_live: .polite,
         )
         row(align_y: .center, gap: $AppTokens.space.xs, role: .group, a11y_label: "Appearance") {
-            ShowcaseButton(
-                test_id: "dir-toggle",
-                label: $view.is_rtl ? "RTL" : "LTR",
-            ) {
+            ShowcaseButton(test_id: "dir-toggle", label: $view.is_rtl ? "RTL" : "LTR") {
                 on activate => emit change_direction()
             }
             ShowcaseButton(

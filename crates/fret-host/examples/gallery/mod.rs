@@ -2945,7 +2945,7 @@ mod tests {
     #[test]
     fn packaged_password_input_keeps_plaintext_out_of_actions_inspector_accesskit_and_clipboard()
     -> Result<()> {
-        use accesskit::{Role, TreeId};
+        use accesskit::{Action, ActionRequest, Role, TreeId};
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
@@ -2972,6 +2972,7 @@ mod tests {
             DataStore::new(),
             EnvironmentScope::Surface,
         )?;
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let frame = SurfaceFrameInput::new(
             ui.root,
             fret_core::layout::ViewportMetrics::new([320.0, 160.0]),
@@ -3039,11 +3040,15 @@ mod tests {
         let [label] = editor.labelled_by() else {
             return Err("expected one password label".into());
         };
-        let [error] = editor.described_by() else {
-            return Err("expected one password error description".into());
+        let [error_text, error_alert] = editor.described_by() else {
+            return Err("expected password error text and its alert container".into());
         };
+        assert_eq!(editor.error_message(), Some(*error_alert));
         let label = published(*label).ok_or("missing public password label")?;
-        let error = published(*error).ok_or("missing public password error")?;
+        let error = published(*error_text).ok_or("missing public password error")?;
+        let alert = published(*error_alert).ok_or("missing password error alert")?;
+        assert_eq!(alert.role(), Role::Alert);
+        assert!(alert.children().contains(error_text));
         assert_eq!(label.label().or(label.value()), Some("Preview password"));
         assert_eq!(
             error.label().or(error.value()),
@@ -3079,7 +3084,21 @@ mod tests {
         );
         assert!(response.consumed);
         assert_submit(&mut ui, input)?;
-        assert!(ui.tree.activate_semantic(ui.root, submit));
+        assert!(
+            ui.accessibility_action(
+                APP_SURFACE,
+                &mut (),
+                &bridge,
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: bridge
+                        .published_id(submit)
+                        .ok_or("missing AccessKit submit")?,
+                    data: None,
+                },
+            )
+        );
         assert_submit(&mut ui, submit)?;
         assert!(
             ui.tree

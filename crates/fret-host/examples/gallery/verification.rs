@@ -466,7 +466,35 @@ pub(super) fn verify_settings(
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), None);
     assert_eq!(ui.store.get(undo_path), Some(&true.into()));
-    assert!(ui.tree.activate_semantic(ui.root, undo));
+    use accesskit::{Action, ActionRequest, TreeId};
+    use fret_a11y::{Accessibility, GraftTarget};
+
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let _ = bridge.update(
+        &ui.tree,
+        ui.root,
+        &mut gallery.text_cache,
+        GraftTarget {
+            tree_id: TreeId::ROOT,
+            scale: 1.0,
+        },
+    );
+    assert!(
+        ui.accessibility_action(
+            surface,
+            &mut *gallery.app,
+            &bridge,
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: bridge
+                    .published_id(undo)
+                    .ok_or("missing AccessKit Undo button")?,
+                data: None,
+            },
+        )
+    );
     // The host changes the record while the user's Undo action is still queued.
     assert!(settings::change_samples_in_host(&mut ui.store, 48));
     let external = ui.store.get(path).cloned();
@@ -595,12 +623,26 @@ pub(super) fn verify_staples(
     for (role, label) in [
         (SemanticsRole::Form, "Project settings"),
         (SemanticsRole::MultilineTextInput, "Review notes"),
-        (SemanticsRole::TextInput, "Preview password"),
         (SemanticsRole::RadioGroup, "Preview view"),
         (SemanticsRole::RadioGroup, "Render quality"),
     ] {
         by_role_label(ui, role, label)?;
     }
+    assert!(
+        ui.tree
+            .snapshot(SnapshotMode::Public)
+            .nodes
+            .iter()
+            .any(|node| {
+                node.semantics.role == SemanticsRole::TextInput
+                    && node.semantics.flags.contains(SemanticsFlags::SECRET)
+                    && node.semantics.labelled_by_targets().any(|label| {
+                        ui.tree
+                            .text_content(label)
+                            .is_some_and(|text| text.as_str() == "Preview password")
+                    })
+            })
+    );
     assert!(
         ui.tree
             .snapshot(SnapshotMode::Public)

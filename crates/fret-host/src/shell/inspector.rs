@@ -1,3 +1,5 @@
+mod bundle;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,17 +11,19 @@ use fret_core::{
 };
 use fret_data::{DataStore, frame::PublishedAction, store::StoreId};
 use fret_devtools::{
-    BatchTrace, DevTools, DevToolsAction, DevToolsError, FrameTiming, OverlayDescriptor,
-    StageTiming, TimingStage,
+    BatchTrace, DevTools, DevToolsAction, DevToolsError, DevToolsView, FrameTiming,
+    OverlayDescriptor, StageTiming, TimingStage,
 };
 
-use super::{HostApp, HostedSurface, devtools_skin};
+use self::bundle::BundleInspection;
+use super::{HostApp, HostError, HostedSurface, devtools_skin};
 use crate::SurfaceId;
 
 #[derive(Debug, Default)]
 pub(super) struct HostInspector {
     tools: DevTools,
     appearance: devtools_skin::Appearance,
+    bundle: BundleInspection,
     owner: Option<InspectorOwner>,
     pub marks: Vec<OverlayDescriptor>,
     batches: Vec<BatchTrace>,
@@ -83,7 +87,7 @@ impl HostedSurface {
         enabled: bool,
         device: InputDeviceId,
         event: &InputEvent,
-    ) -> Result<bool, DevToolsError> {
+    ) -> Result<bool, HostError> {
         let detached = self.inspector.detach_if_foreign(
             &mut self.tree,
             &mut self.store,
@@ -103,6 +107,13 @@ impl HostedSurface {
                         .tools
                         .close(&mut self.tree, &mut self.store, &mut mounts)?;
                     self.inspector.clear();
+                    self.inspector.bundle.sync(
+                        &mut self.tree,
+                        &mut self.store,
+                        self.root,
+                        app.frame_bundles(surface),
+                        None,
+                    )?;
                 } else {
                     self.inspector
                         .open(&mut self.tree, &mut self.store, self.root)?;
@@ -134,7 +145,7 @@ impl HostedSurface {
         event: Option<&InputEvent>,
         response: &InputResponse,
         actions: &mut Vec<PublishedAction>,
-    ) -> Result<(), DevToolsError> {
+    ) -> Result<(), HostError> {
         self.inspector
             .detach_if_foreign(&mut self.tree, &mut self.store, self.root, app, surface);
         let origin = self.surface_origin();
@@ -199,7 +210,18 @@ impl HostedSurface {
             result = result.and(reset);
         }
         self.tree.request_anim_frame(self.root);
-        result
+        let result = result.map_err(HostError::from);
+        if self.inspector.is_open() {
+            return result;
+        }
+        let cleanup = self.inspector.bundle.sync(
+            &mut self.tree,
+            &mut self.store,
+            self.root,
+            app.frame_bundles(surface),
+            None,
+        );
+        result.and(cleanup.map_err(HostError::from))
     }
 
     pub(super) fn inspector_cues(&mut self, cues: &[UiCue]) {
@@ -211,10 +233,12 @@ impl HostedSurface {
         }
     }
 
+    #[cfg(feature = "backend-wgpu")]
     pub(super) fn inspector_wants_batch_trace(&self) -> bool {
         self.inspector.tools.wants_batch_trace()
     }
 
+    #[cfg(feature = "backend-wgpu")]
     pub(super) fn inspector_batch_trace(
         &mut self,
         trace: impl Iterator<Item = fret_wgpu::BatchBreak>,
@@ -286,6 +310,9 @@ impl HostInspector {
             if tree.occupant_id(root) == Some(owner.root) {
                 return false;
             }
+            let _ = self
+                .bundle
+                .sync(tree, store, root, app.frame_bundles(surface), None);
             let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
             if self.tools.close(tree, store, &mut mounts).is_ok() {
                 *self = Self::default();
@@ -323,10 +350,26 @@ impl HostInspector {
         &mut self,
         frame: &mut fret_data::frame::SurfaceFrame<'_>,
         root: fret_core::NodeId,
-        mounts: &mut [&mut fret_data::patch::MountedBlueprint],
+        app: &mut impl HostApp,
+        surface: SurfaceId,
         bindings: Duration,
         layout_start: Instant,
-    ) -> Result<(), DevToolsError> {
+    ) -> Result<(), HostError> {
+        frame.tree.flush_observer_invalidations();
+        let selected = if self.tools.view() == Some(DevToolsView::Style) && !self.tools.is_picking()
+        {
+            self.tools.selected()
+        } else {
+            None
+        };
+        self.bundle.sync(
+            frame.tree,
+            frame.store,
+            root,
+            app.frame_bundles(surface),
+            selected,
+        )?;
+        let mounts = &mut app.frame_mounts(surface).collect::<Vec<_>>();
         if self.tools.is_open() {
             self.appearance
                 .refresh(&mut self.tools, frame.tree, frame.store, root, mounts)?;

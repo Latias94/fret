@@ -225,6 +225,8 @@ extern readonly tools_theme: String = "host.devtools.theme"
 
 extern readonly tools_row_height: Length = "host.devtools.row_height"
 
+extern readonly bundle_style: StyleModel? = "host.devtools.bundle_style"
+
 export component HostDevTools() {
     state view: String = "elements"
     state elements: ElementsModel? = null
@@ -307,28 +309,28 @@ export component HostDevTools() {
                     ToolButton &preview_hover(
                         key: "preview_hover",
                         label: "Hover",
-                        disabled: elements?.selected == null,
+                        disabled: !(elements?.can_reset_state ?? false),
                     ) {
                         on activate => emit toggle_pseudo("hover")
                     }
                     ToolButton &preview_focus(
                         key: "preview_focus",
                         label: "Focus",
-                        disabled: elements?.selected == null,
+                        disabled: !(elements?.can_reset_state ?? false),
                     ) {
                         on activate => emit toggle_pseudo("focus-visible")
                     }
                     ToolButton &preview_active(
                         key: "preview_active",
                         label: "Active",
-                        disabled: elements?.selected == null,
+                        disabled: !(elements?.can_reset_state ?? false),
                     ) {
                         on activate => emit toggle_pseudo("active")
                     }
                     ToolButton &preview_disabled(
                         key: "preview_disabled",
                         label: "Disabled",
-                        disabled: elements?.selected == null,
+                        disabled: !(elements?.can_reset_state ?? false),
                     ) {
                         on activate => emit toggle_pseudo("disabled")
                     }
@@ -379,12 +381,13 @@ export component HostDevTools() {
                 }
             }
             col(skin: PaneSkin) as part style {
+                let resolved = bundle_style ?? style
                 text(
-                    (style?.available ?? false) ? "Resolved properties" : "Pick an authored element",
+                    (resolved?.available ?? false) ? "Resolved properties" : "Pick an authored element",
                     selectable: false,
                 )
                 scroll_view(skin: ScrollSkin, axis: .y) {
-                    for property in (style?.properties ?? []) key property.property {
+                    for property in (resolved?.properties ?? []) key property.property {
                         col(w: .fill) {
                             text(
                                 f"{property.property} / {property.origin}",
@@ -511,7 +514,9 @@ export component HostDevToolsRow() {
     state selected: Bool = false
 
     devtools_element(w: .fill, h: tools_row_height)
-        @theme(apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens) {
+        @theme(
+            apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens,
+        ) {
         row(w: .fill, h: tools_row_height, gap: 3dp, pad_start: min(depth, 12) * 8dp) as part item {
             ToolButton(label: expanded ? "−" : "+", w: 24dp, disabled: !branch) {
                 on activate => emit toggle_branch()

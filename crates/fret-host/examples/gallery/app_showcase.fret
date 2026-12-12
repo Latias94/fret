@@ -9,7 +9,9 @@ extern render_quality: String? = "gallery.render_quality"
 
 export component AppShowcase() {
     col(key: "showcase_root", w: 100vw, h: 100vh, bg: $AppTokens.surface.base)
-        @theme(apply: current_theme == "light" ? light : current_theme == "high-contrast" ? high_contrast : dark) {
+        @theme(
+            apply: current_theme == "light" ? light : current_theme == "high-contrast" ? high_contrast : dark,
+        ) {
         ShowcaseBar(view: "app")
         Gallery(hosted_collections: true, selected_render_quality <=> render_quality, h: 1fr)
         frame &collection_row_style(

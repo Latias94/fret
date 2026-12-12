@@ -246,7 +246,7 @@ fn publish_host_effects(
         actions: batch.actions,
         cues: ui.tree.drain_cues().collect(),
         has_settlements: !batch.settlements.is_empty(),
-        error: error.map(Into::into),
+        error,
     })
 }
 
@@ -372,8 +372,7 @@ fn deliver_host_effects(
     #[cfg(feature = "devtools")]
     let error = error.or(ui
         .inspector_actions(surface, app, event, response, &mut actions)
-        .err()
-        .map(Into::into));
+        .err());
     ui.delivered_edits.authorize(&mut actions, &ui.tree);
     ui.published_actions = actions;
     response.suppressed |= error.is_some();

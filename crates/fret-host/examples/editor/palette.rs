@@ -13,8 +13,8 @@ use super::{find, get_str, set_label, set_value};
 const OPEN: &str = "editor.palette_open";
 
 pub(super) fn control(ui: &HostedSurface) -> Option<&ControlState> {
-    let label = find(ui, "palette-open").ok()?;
-    successors(ui.tree.parent(label), |&node| ui.tree.parent(node))
+    let trigger = find(ui, "palette-open").ok()?;
+    successors(ui.tree.parent(trigger), |&node| ui.tree.parent(node))
         .filter_map(|node| {
             ui.controls
                 .control(node)
@@ -36,9 +36,6 @@ pub(super) fn register(ui: &mut HostedSurface) {
     ui.tree
         .commands_mut()
         .register(CommandDescriptor::new(action, "Open command palette"));
-    if let Some(trigger) = control(ui).and_then(|state| state.part(PartId("trigger"))) {
-        ui.tree.set_click_action(trigger, Some(action));
-    }
     if let Some(panel) = panel(ui)
         && let Ok(fade) = KeyframeTrack::new(
             MotionProperty::Opacity,

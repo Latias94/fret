@@ -38,10 +38,12 @@ action settings_undone() = "preview.settings.undo"
 
 export component StudioShowcase() {
     col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
-        @theme(apply: [
-            current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
-            current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
-        ]) {
+        @theme(
+            apply: [
+                current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+                current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+            ],
+        ) {
         ShowcaseBar(view: "studio")
         col(w: .fill, h: 1fr, pad: 8dp) {
             StudioGallery()
@@ -60,10 +62,12 @@ export component DualShowcase() {
     state live_sync: Bool = true
 
     col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
-        @theme(apply: [
-            current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
-            current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
-        ]) {
+        @theme(
+            apply: [
+                current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+                current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+            ],
+        ) {
         ShowcaseBar(view: "dual")
         row(w: .fill, h: 1fr, pad: 12dp, gap: 12dp, align_y: .stretch) {
             col(

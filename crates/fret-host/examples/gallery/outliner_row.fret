@@ -29,15 +29,25 @@ export component GalleryOutlinerRow() {
         a11y_label: label,
     ) as export part item: Skin<Paint> {
         frame(w: 0dp, h: .fill, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {}
-        stack &fold(w: 20dp, h: .fill, skin: GalleryOutlinerDisclosure, a11y_label: "Expand or collapse")
-            as export part trigger: Skin<Paint> {
-            icon($Icons.chevron_right, size: 14dp, mirror_rtl: true, anchor: .center, a11y: .decorative, hit: .none)
-                @visual_from(&fold, .open) {
+        stack &fold(
+            w: 20dp,
+            h: .fill,
+            skin: GalleryOutlinerDisclosure,
+            a11y_label: "Expand or collapse",
+        ) as export part trigger: Skin<Paint> {
+            icon(
+                $Icons.chevron_right,
+                size: 14dp,
+                mirror_rtl: true,
+                anchor: .center,
+                a11y: .decorative,
+                hit: .none,
+            ) @visual_from(&fold, .open) {
                 when .open { rotate: 90deg }
             }
         }
         stack(w: 1fr, h: .fill, hit: .passthrough) {
-            text(label, w: .fill, anchor: .center_start, truncate: true, selectable: false)
+            text(label, w: .fill, anchor: .start, truncate: true, selectable: false)
                 as export part label: Skin<Paint, Typography>
             text_input(w: .fill, h: .fill, anchor: .top_start, a11y_label: "Object name")
                 as export part input: Skin<Paint, Typography>

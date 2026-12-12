@@ -218,6 +218,7 @@ fn begin_window_frame(
 ) -> Result<(SurfaceFrameInput, FrameClockSample), HostError> {
     let now = Instant::now();
     let _ = ui.tree.take_anim_frame_request();
+    // Admission uses the uncapped timestamp for Real motion, timers, and shortcuts.
     let dt = crate::driver_core::sequential_frame_clock(&mut window.frame, now)
         .sim_delta
         .as_secs_f32();
@@ -353,7 +354,7 @@ fn flush_active_semantics<'ui>(
         return Ok((None, false));
     };
     let redraw = if *pending {
-        ui.flush_mounts_with_app(surface, text, app)?;
+        ui.flush_mounts_with_app(surface, None, text, app)?;
         *pending = false;
         redraw_after_input(&ui.tree, false)
     } else {

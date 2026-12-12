@@ -112,6 +112,18 @@ extern readonly editor_log_severity_counts: studio::LogSeverityCounts? = "editor
 
 extern readonly editor_log_new_count: Int? = "editor.log_new_count"
 
+extern log_search: String = "editor.log_search"
+
+extern log_show_info: Bool = "editor.log_show_info"
+
+extern log_show_warning: Bool = "editor.log_show_warning"
+
+extern log_show_error: Bool = "editor.log_show_error"
+
+extern log_show_success: Bool = "editor.log_show_success"
+
+extern log_collapse: Bool = "editor.log_collapse"
+
 extern readonly editor_row_mode_text: String = "editor.row_mode"
 
 extern readonly editor_preview_window_action: String = "editor.preview_window_action"
@@ -193,7 +205,14 @@ export component EditorWorkspace() {
                     on select(key) => emit editor_palette_select(key)
                     on submit => emit editor_palette_submit()
                     fill trigger {
-                        text("Commands", key: "palette-open", selectable: false)
+                        row(
+                            key: "palette-open",
+                            skin: WorkbenchButton,
+                            a11y_label: "Command palette",
+                        ) as part trigger {
+                            on click => emit editor_palette_open()
+                            text("Commands", selectable: false)
+                        }
                     }
                 }
             }
@@ -266,10 +285,12 @@ export component EditorWorkspace() {
                                     on select_multiple(keys) => emit editor_select_assets(keys)
                                     on context_menu => emit editor_context("assets")
                                     fill tools {
-                                        studio::Breadcrumb &asset_path(items: editor_asset_path) {
+                                        studio::Breadcrumb &asset_path(
+                                            items: editor_asset_path,
+                                            w: .fit,
+                                        ) {
                                             on select(key) => emit editor_asset_folder(key)
                                         }
-                                        spacer(1fr)
                                         button &asset_zoom_out(
                                             skin: WorkbenchButton,
                                             a11y_label: "Smaller asset tiles",
@@ -383,6 +404,12 @@ export component EditorConsole() {
             collapsible: true,
             severity_counts: editor_log_severity_counts ?? {},
             new_count: editor_log_new_count ?? 0,
+            search <=> log_search,
+            info <=> log_show_info,
+            warning <=> log_show_warning,
+            error <=> log_show_error,
+            success <=> log_show_success,
+            collapse <=> log_collapse,
             h: 1fr,
             view_height: .fill,
         ) {

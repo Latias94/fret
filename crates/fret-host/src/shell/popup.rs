@@ -63,7 +63,7 @@ impl NativePopup {
     ) -> Result<Frame, HostError> {
         let mut input = self.frame_input(ui.root, area, coordinates.scale() as f32, 0.0);
         environment.sync(self.surface, ui, app, &mut input, coordinates);
-        ui.flush_mounts_with_app(self.surface, text, app)?;
+        ui.flush_mounts_with_app(self.surface, Some(input), text, app)?;
         self.measure_published(ui, app, anchor, area, input, text)
     }
 

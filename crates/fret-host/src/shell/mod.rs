@@ -15,12 +15,14 @@ pub use fonts::FontPolicy;
 #[cfg(feature = "backend-wgpu")]
 mod gpu;
 mod input;
+mod inspection;
 #[cfg(feature = "devtools")]
 mod inspector;
 mod key;
 #[cfg(test)]
 #[path = "../../tests/support/mount_delta.rs"]
 mod mount_delta_tests;
+mod mounts;
 #[cfg(test)]
 #[path = "../../tests/support/native_backend.rs"]
 mod native_backend_tests;
@@ -38,6 +40,7 @@ pub use fret_core::input::LockOwner;
 pub use gpu::VectorFrame;
 #[cfg(feature = "backend-wgpu")]
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
+pub use inspection::BundleStyleProperty;
 pub use key::{NativeKey, gamepad_button_key};
 pub use popup::NativePopup;
 pub use window::{ContinuousGrab, ContinuousGrabMode, CursorGrab, SurfaceCoordinates};
@@ -68,6 +71,7 @@ use fret_data::frame::{
     PublishedAction, PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult,
 };
 use fret_data::patch::{MountDelta, MountedBlueprint};
+use fret_data::runtime::MountedBundle;
 use fret_data::{BlueprintError, DataStore};
 use fret_render::{Color, DrawList, UiSurface};
 #[cfg(feature = "backend-wgpu")]
@@ -185,6 +189,8 @@ records! {
         BackendUnavailable,
         #[error(transparent)]
         Blueprint(#[from] fret_data::BlueprintError),
+        #[error(transparent)]
+        Bundle(#[from] fret_data::runtime::BundleError),
         #[cfg(feature = "devtools")]
         #[error(transparent)]
         Inspector(#[from] fret_devtools::DevToolsError),
@@ -238,6 +244,7 @@ records! {
         accessibility_scroll: window::AccessibilityScroll,
         clock: SurfaceClock,
         published_actions: Vec<PublishedAction>,
+        bundle_receipts: Vec<fret_data::frame::EditSettlement>,
         delivered_edits: EditLeases,
     }
 }
@@ -261,6 +268,7 @@ impl HostedSurface {
                 accessibility_scroll: Default::default(),
                 clock: SurfaceClock::new(Instant::now()),
                 published_actions: Vec::new(),
+                bundle_receipts: Vec::new(),
                 delivered_edits: EditLeases::default(),
             }
         };
@@ -686,6 +694,7 @@ impl HostedSurface {
     }
 
     /// Runs a surface frame with a caller-sampled native monotonic time.
+    /// `input.delta_seconds` drives motion unless the input requests wall-clock motion.
     pub fn step_with_app_at(
         &mut self,
         surface: SurfaceId,
@@ -697,11 +706,14 @@ impl HostedSurface {
         input.root = self.root;
         let mut clock = self.native_frame_clock(input.delta_seconds, now);
         clock.frame_epoch = input.frame_epoch().unwrap_or(clock.frame_epoch);
+        input = input.with_clock(clock);
         self.tree
             .flush_diagnostics(clock.frame_epoch, fret_core::FrameStage::InputArbitration);
-        let mut runtime = self.control_frame(text).with_clock(clock);
+        let mut runtime = self.control_frame(text);
         runtime.set_frame_metrics(input);
-        app.flush_surface_mounts(surface, &mut runtime)?;
+        runtime.advance(std::time::Duration::ZERO);
+        mounts::flush_app_mounts(&mut runtime, app, surface, Some(input))?;
+        self.retry_bundle_receipts(app, surface);
         self.finish_app_frame(surface, input, clock, text, app)
     }
 
@@ -758,7 +770,8 @@ impl HostedSurface {
             inspector.sync(
                 &mut runtime.frame,
                 self.root,
-                &mut app.frame_mounts(surface).collect::<Vec<_>>(),
+                app,
+                surface,
                 layout_start.duration_since(started),
                 layout_start,
             )?;
@@ -778,43 +791,6 @@ impl HostedSurface {
     fn cursor_with_app(&self, surface: SurfaceId, app: &impl HostApp) -> CursorIcon {
         self.tree
             .cursor_icon_with(PointerId::Mouse, app.cursor_resolver(surface))
-    }
-
-    fn flush_mounts_with_app(
-        &mut self,
-        surface: SurfaceId,
-        text: &mut TextLayoutCache,
-        app: &mut impl HostApp,
-    ) -> Result<(), HostError> {
-        if self.store.has_pending_publication(&self.tree) {
-            return Ok(());
-        }
-        let epoch = self.next_native_frame_epoch();
-        let mut runtime = self.control_frame(text);
-        let result = app.flush_surface_mounts(surface, &mut runtime);
-        runtime
-            .frame
-            .tree
-            .flush_diagnostics(epoch, fret_core::FrameStage::Publication);
-        result?;
-        runtime.refresh_input_state();
-        Ok(())
-    }
-
-    fn publish_mounts_with_app(
-        &mut self,
-        surface: SurfaceId,
-        text: &mut TextLayoutCache,
-        app: &mut impl HostApp,
-        frame: Option<(SurfaceFrameInput, FrameClockSample)>,
-    ) -> Result<(PublishedBatch, Option<BlueprintError>), HostError> {
-        Ok(crate::driver_core::admit_publication(
-            self.control_frame(text),
-            frame,
-            app,
-            |app, runtime| app.flush_surface_mounts(surface, runtime),
-            |app, runtime| runtime.publish(app.frame_mounts(surface), |_, _, _, _| {}),
-        )?)
     }
 
     fn control_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
@@ -1038,7 +1014,14 @@ pub trait HostApp {
         std::iter::empty()
     }
 
-    /// Supplies mounts for input layout, presentation, or accessibility publication.
+    /// Supplies verified `.fretb` mounts owned by this surface's tree and store.
+    /// Attach their controllers with [`BaseRuntime::attach_bundle`] when creating the surface.
+    /// The host settles their bindings, controller changes, and actions before presentation.
+    fn frame_bundles(&mut self, _id: SurfaceId) -> impl Iterator<Item = &mut MountedBundle> {
+        std::iter::empty()
+    }
+
+    /// Supplies source-backed mounts for input layout, presentation, or accessibility publication.
     ///
     /// Override this to call [`UiSurfaceRuntime::flush_with_mount_deltas`] for external kit
     /// controllers. Supply all interdependent mounts in a single runtime flush. See
@@ -1092,7 +1075,7 @@ pub trait HostApp {
 
     /// Returns the intrinsic content size of a non-text leaf in logical pixels.
     ///
-    /// Taffy may probe with different constraints. Use a definite `available.width` to measure
+    /// Layout may probe with different constraints. Use a definite `available.width` to measure
     /// height at the content width. Mark the node with [`fret_core::DirtyFlags::LAYOUT`] when
     /// application-owned measurement inputs change. The default returns zero.
     fn measure(

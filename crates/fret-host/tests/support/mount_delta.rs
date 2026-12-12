@@ -235,7 +235,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
 
     let final_delta = app.mount.unmount(&mut ui.tree, &mut ui.store);
     assert_eq!(final_delta.removed, [panel]);
-    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+    ui.flush_mounts_with_app(SURFACE, None, &mut text, &mut app)
         .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&36));
     app.panels.receive()(&mut ui.tree, &ui.store, &app.mount, &final_delta);
@@ -251,7 +251,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
         panels: Panels::default(),
         final_delta: None,
     };
-    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+    ui.flush_mounts_with_app(SURFACE, None, &mut text, &mut app)
         .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&12));
 

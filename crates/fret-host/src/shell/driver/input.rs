@@ -1608,7 +1608,7 @@ fn disabling_a_scrubber_in_the_admitted_batch_releases_its_native_lock() {
         .unwrap();
     let mut app = App(mount);
     let mut text = TextLayoutCache::new();
-    ui.flush_mounts_with_app(SurfaceId::ROOT, &mut text, &mut app)
+    ui.flush_mounts_with_app(SurfaceId::ROOT, None, &mut text, &mut app)
         .unwrap();
     ui.tree
         .layout(LayoutPass::new(ViewportMetrics::new([120.0, 32.0])));
@@ -4228,7 +4228,12 @@ impl<A: HostApp> Driver<A> {
                 if let Some(surface) = window.active
                     && let Some((ui, _)) = self.session.surfaces.get_mut(&surface)
                 {
-                    match ui.flush_mounts_with_app(surface, &mut self.session.text, &mut self.app) {
+                    match ui.flush_mounts_with_app(
+                        surface,
+                        None,
+                        &mut self.session.text,
+                        &mut self.app,
+                    ) {
                         Ok(())
                             if window.delete_ime_surrounding(
                                 surface,

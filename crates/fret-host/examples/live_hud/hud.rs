@@ -11,7 +11,7 @@ use fret_core::paint::{
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
     ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, ThemedBackground, UiAction,
-    UiTree,
+    UiTree, WakeDemand,
 };
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
 use fret_data::atlas::{AtlasPage, AtlasRect, ResourceMap};
@@ -19,6 +19,8 @@ use fret_data::blueprint::SourceSpan;
 use fret_data::patch::{MountOptions, MountedBlueprint, ReloadDecision};
 use fret_data::{DataStore, UiValue};
 use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
+use fret_host::HostSessionDriver;
+use fret_host::driver_core::{SurfaceClock, sequential_frame_clock};
 use fret_host::session::NativeKey;
 use fret_loader::blake3_64;
 use fret_render::{
@@ -41,6 +43,7 @@ pub(super) const RESOURCE_DIR: &str = "hud_assets/";
 pub(super) const ATLAS: &str = "hud_assets/hud_atlas.json";
 pub(super) const FONT_FILES: [&str; 2] = ["hud_assets/hud.ttf", "hud_assets/hud.otf"];
 const COOLDOWN: Duration = Duration::from_secs(3);
+const COOLDOWN_SAMPLE_INTERVAL: Duration = Duration::from_millis(32);
 // Host-projected paint lives above the verified bundle's bounded ROM indices.
 const PANEL_IMAGE: PaintTemplateId = PaintTemplateId(u32::MAX);
 const PANEL_TINT: PaintInkRef = PaintInkRef(0x3fff_ffff);
@@ -74,7 +77,8 @@ pub(super) struct Hud {
     material: MaterialId,
     glow: Option<[f32; 3]>,
     fired_at: Option<Instant>,
-    motion_time: Option<Instant>,
+    clock: Option<SurfaceClock>,
+    last_sample: Option<Instant>,
     controls: BaseRuntime,
     tools: DevTools,
     tools_appearance: devtools_skin::Appearance,
@@ -117,7 +121,8 @@ impl Hud {
             material,
             glow: None,
             fired_at: None,
-            motion_time: None,
+            clock: None,
+            last_sample: None,
             controls,
             tools: DevTools::default(),
             tools_appearance: devtools_skin::Appearance::default(),
@@ -410,28 +415,73 @@ impl Hud {
         }
     }
 
-    pub fn needs_redraw(&self) -> bool {
-        self.fired_at.is_some() || self.tree.has_active_animations() || self.batches_changed
+    pub fn wake_demand(&self) -> WakeDemand {
+        if self.batches_changed || self.store.has_pending_publication(&self.tree) {
+            return WakeDemand::ContinuousFrame;
+        }
+        // Relative producers such as the caret measure from the last tick.
+        let monotonic_ns = self.tree.frame_monotonic_ns();
+        let demand = HostSessionDriver::wake_demand(
+            &self.tree,
+            &self.store,
+            &self.controls,
+            self.mounted.root(),
+            monotonic_ns,
+        )
+        .demand;
+        if let (Some(start), Some(clock)) = (self.fired_at, &self.clock) {
+            let end = start + COOLDOWN;
+            // The visible ring samples progress at a bounded cadence. A cooldown
+            // without painted progress needs only its completion frame.
+            let due = if self.material.0 != 0
+                && self.cooldown.is_some_and(|node| self.tree.is_painted(node))
+            {
+                (self.last_sample.unwrap_or(start) + COOLDOWN_SAMPLE_INTERVAL).min(end)
+            } else {
+                end
+            };
+            demand.combine(WakeDemand::OneShotDeadline {
+                deadline_ns: clock.nanoseconds(due),
+            })
+        } else {
+            demand
+        }
+    }
+
+    pub fn wake_instant(&self, deadline_ns: u64) -> Option<Instant> {
+        self.clock
+            .as_ref()?
+            .instant_at(Duration::from_nanos(deadline_ns))
     }
 
     fn advance_motion_clock(&mut self, now: Instant) {
-        let dt = self.motion_time.replace(now).map_or(0.0, |then| {
-            now.saturating_duration_since(then).as_secs_f32()
-        });
-        let _ = self.tree.tick_animations(dt);
+        let clock = self.clock.get_or_insert_with(|| SurfaceClock::new(now));
+        let sample = clock.frame(
+            sequential_frame_clock(&mut self.last_sample, now),
+            self.controls.frame_counter().saturating_add(1),
+        );
+        self.tree.catch_up_frame_clock(sample);
+        let _ = self
+            .tree
+            .tick_animations_domains_for_frame(sample.frame_epoch, 0.0, 0.0);
+        self.controls
+            .advance_for_frame(&mut self.tree, &mut self.store, sample);
+        let _ = self.tree.resolve_keymap_deadlines();
     }
 
     pub fn extract(&mut self, surface: UiSurface, now: Instant) -> Result<()> {
+        self.tree.admit_anim_frame_requests(self.mounted.root());
         self.advance_motion_clock(now);
         let _ = self.drain_actions(now)?;
         let progress = if let Some(start) = self.fired_at {
-            let progress =
-                now.saturating_duration_since(start).as_secs_f32() / COOLDOWN.as_secs_f32();
-            if progress >= 1.0 {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= COOLDOWN {
                 self.fired_at = None;
                 set(&mut self.store, "hud.status", UiValue::Str("Ready".into()));
+                1.0
+            } else {
+                elapsed.as_secs_f32() / COOLDOWN.as_secs_f32()
             }
-            progress.min(1.0)
         } else {
             1.0
         };
@@ -505,9 +555,6 @@ impl Hud {
             );
         }
         self.tree.clear_dirty();
-        if !self.tree.has_active_animations() {
-            self.motion_time = None;
-        }
         Ok(())
     }
 
@@ -687,14 +734,14 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     let status = hud.store.find_path("hud.status").unwrap();
     assert_eq!(hud.tree.style(panel).unwrap().opacity, 0.0);
     assert_eq!(hud.mounted_value(panel, "finished"), Some(&false.into()));
-    assert!(hud.needs_redraw());
+    assert_eq!(hud.wake_demand(), WakeDemand::ContinuousFrame);
     hud.extract(surface, now + Duration::from_millis(60))?;
     assert!((hud.tree.style(panel).unwrap().opacity - 0.5).abs() < 1e-6);
     assert_eq!(
         hud.store.get(status).and_then(UiValue::as_str),
         Some("Scan started")
     );
-    assert!(hud.needs_redraw());
+    assert_eq!(hud.wake_demand(), WakeDemand::ContinuousFrame);
     let end = now + Duration::from_millis(120);
     hud.extract(surface, end)?;
     assert_eq!(hud.tree.style(panel).unwrap().opacity, 1.0);
@@ -705,12 +752,28 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     );
     assert!(!hud.tree.has_active_animations());
     assert!(!hud.tree.has_input_output());
-    hud.extract(surface, end + COOLDOWN)?;
+    let due = end + COOLDOWN;
+    let deadline_ns = (Duration::from_millis(120) + COOLDOWN).as_nanos() as u64;
+    let wake = WakeDemand::OneShotDeadline { deadline_ns };
+    assert_eq!(hud.wake_demand(), wake);
+    assert_eq!(hud.wake_instant(deadline_ns), Some(due));
+    assert!(!HostSessionDriver::should_present(wake, deadline_ns - 1));
+    assert!(HostSessionDriver::should_present(wake, deadline_ns));
+    hud.cooldown = Some(panel);
+    assert_eq!(
+        hud.wake_demand()
+            .deadline_ns()
+            .and_then(|ns| hud.wake_instant(ns)),
+        Some(end + COOLDOWN_SAMPLE_INTERVAL),
+    );
+    hud.batches_changed = true;
+    assert_eq!(hud.wake_demand(), WakeDemand::ContinuousFrame);
+    hud.extract(surface, due)?;
     assert_eq!(
         hud.store.get(status).and_then(UiValue::as_str),
         Some("Ready")
     );
-    assert!(!hud.needs_redraw());
+    assert_eq!(hud.wake_demand(), WakeDemand::Parked);
     Ok(())
 }
 

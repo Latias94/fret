@@ -2798,6 +2798,7 @@ mod tests {
         mount: &fret_data::patch::MountedBlueprint,
         text: &mut TextLayoutCache,
     ) {
+        use fret_core::layout::DisplayMode;
         use fret_tooling::oracle::{
             LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutSource, OracleVerdict, inspect_layout,
         };
@@ -2812,22 +2813,28 @@ mod tests {
                 uri: "editor.fret",
             }),
             text,
-            root_font_size: frame_input(scene.root, SIZE).viewport.root_font_size,
-            scale_factor: 1.0,
             text_scale: 1.0,
             policy: LayoutPolicy::AllBoxes,
         })
         .issues
         .into_iter()
         .filter(|issue| {
-            issue.finding.verdict == OracleVerdict::Fail
-                && matches!(
-                    issue.kind,
-                    LayoutIssueKind::ZeroWidth
-                        | LayoutIssueKind::ZeroHeight
-                        | LayoutIssueKind::ChildOverflow { .. }
-                        | LayoutIssueKind::TextTruncation
-                )
+            if issue.finding.verdict != OracleVerdict::Fail {
+                return false;
+            }
+            match issue.kind {
+                LayoutIssueKind::ZeroWidth | LayoutIssueKind::ZeroHeight => {
+                    // The oracle reads the raw display field. A v1 contents node
+                    // has no box of its own and its children are checked separately.
+                    scene.tree.layout_box_model(issue.node).is_some()
+                        || !scene
+                            .tree
+                            .style(issue.node)
+                            .is_some_and(|style| style.display_mode == DisplayMode::Contents)
+                }
+                LayoutIssueKind::ChildOverflow { .. } | LayoutIssueKind::TextTruncation => true,
+                _ => false,
+            }
         })
         .collect();
         assert!(

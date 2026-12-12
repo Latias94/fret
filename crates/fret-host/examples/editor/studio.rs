@@ -128,7 +128,11 @@ impl Command {
             ("label", self.label.into()),
             (
                 "shortcut",
-                self.shortcut.replace("Primary", primary).as_str().into(),
+                if self.shortcut.is_empty() {
+                    UiValue::Null
+                } else {
+                    self.shortcut.replace("Primary", primary).as_str().into()
+                },
             ),
             ("disabled", UiValue::Bool(disabled)),
             ("checked", checked.map_or(UiValue::Null, UiValue::Bool)),

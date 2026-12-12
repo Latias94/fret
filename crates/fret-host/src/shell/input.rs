@@ -351,7 +351,7 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         event: &InputEvent,
-        input: SurfaceFrameInput,
+        mut input: SurfaceFrameInput,
         text: &mut fret_core::text::TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
@@ -373,7 +373,8 @@ impl HostedSurface {
                 delta, ..
             } if *delta != [0.0; 2])
         {
-            self.flush_mounts_with_app(surface, text, app)?;
+            input.root = self.root;
+            self.flush_mounts_with_app(surface, Some(input), text, app)?;
             let focused_editor = self
                 .tree
                 .focused()

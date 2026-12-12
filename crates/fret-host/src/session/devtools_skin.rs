@@ -17,6 +17,8 @@ pub(crate) struct Appearance {
 }
 
 impl Appearance {
+    pub(crate) const BUNDLE_STYLE: &str = "host.devtools.bundle_style";
+
     fn read(tree: &UiTree, store: &DataStore, root: NodeId) -> Self {
         let preference = |name| {
             store
@@ -77,6 +79,8 @@ impl Appearance {
         let appearance = Self::read(tree, store, root);
         let skin = appearance.skin()?;
         appearance.publish(store);
+        let bundle_style = store.path(Self::BUNDLE_STYLE);
+        let _ = store.set(bundle_style, UiValue::Null);
         tools.open(tree, store, root, parent, &skin)?;
         *self = appearance;
         Ok(())
