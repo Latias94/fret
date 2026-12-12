@@ -58,6 +58,7 @@ pub(super) struct Uniforms {
     buffer: Option<wgpu::Buffer>,
     binding: Option<wgpu::BindGroup>,
     slots: Vec<Slot>,
+    views: Vec<StagedView>,
     scratch: Vec<u8>,
     transforms: Vec<Matrix>,
     capacity: CapacityWindow<3>,
@@ -73,11 +74,22 @@ struct Slot {
     pin: Arc<()>,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct UniformRange {
     pub binding: wgpu::BindGroup,
     pub pin: Arc<()>,
     start: u32,
     stride: u32,
+    end: u64,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+struct StagedView {
+    globals: Globals,
+    range: UniformRange,
+    selected: bool,
+    pending: bool,
 }
 
 impl UniformRange {
@@ -89,6 +101,7 @@ impl UniformRange {
 impl Uniforms {
     pub fn update_geometry(&mut self, transforms: &[Matrix], storage_resized: bool) {
         if self.transforms != transforms {
+            self.views.clear();
             self.transforms.clear();
             self.transforms.extend_from_slice(transforms);
             for slot in &mut self.slots {
@@ -96,8 +109,60 @@ impl Uniforms {
             }
         }
         if storage_resized {
+            self.views.clear();
             self.binding = None;
         }
+    }
+
+    pub fn begin_views(&mut self) {
+        for view in &mut self.views {
+            view.selected = false;
+        }
+    }
+
+    pub fn finish_views(&mut self) {
+        self.views.retain(|view| view.selected);
+    }
+
+    pub fn submit_views(&mut self) {
+        for view in &mut self.views {
+            view.pending = false;
+        }
+    }
+
+    pub fn discard_pending_views(&mut self) {
+        self.views.retain(|view| !view.pending);
+    }
+
+    pub fn ready_view(&self, globals: Globals) -> Result<UniformRange, RenderError> {
+        self.views
+            .iter()
+            .find(|view| !view.pending && view.globals == globals)
+            .map(|view| view.range.clone())
+            .ok_or(RenderError::RingUploadRequired)
+    }
+
+    pub fn stage_view(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: (&wgpu::BindGroupLayout, &FrameBuffers),
+        globals: Globals,
+        upload: &mut impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError> {
+        if let Some(view) = self.views.iter_mut().find(|view| view.globals == globals) {
+            view.selected = true;
+            self.frame_end = self.frame_end.max(view.range.end as usize);
+            self.frame_bytes = self.frame_bytes.max(view.range.bytes as usize);
+        } else {
+            let range = self.acquire_with(device, bindings, globals, false, upload)?;
+            self.views.push(StagedView {
+                globals,
+                range,
+                selected: true,
+                pending: true,
+            });
+        }
+        Ok(())
     }
 
     pub fn observe_prepare(&mut self, device: &wgpu::Device) {
@@ -123,6 +188,7 @@ impl Uniforms {
             // Recorded passes retain their bindings even if this ring starts a new buffer.
             self.buffer = (size != 0).then(|| uniform_buffer(device, size));
             self.binding = None;
+            self.views.clear();
             self.slots.clear();
             self.slots.shrink_to(4);
         }
@@ -133,6 +199,26 @@ impl Uniforms {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (layout, buffers): (&wgpu::BindGroupLayout, &FrameBuffers),
         globals: Globals,
+    ) -> Result<UniformRange, RenderError> {
+        self.acquire_with(
+            device,
+            (layout, buffers),
+            globals,
+            true,
+            |buffer, offset, bytes| {
+                queue.write_buffer(buffer, offset, bytes);
+                Ok(())
+            },
+        )
+    }
+
+    fn acquire_with(
+        &mut self,
+        device: &wgpu::Device,
+        (layout, buffers): (&wgpu::BindGroupLayout, &FrameBuffers),
+        globals: Globals,
+        publish: bool,
+        mut upload: impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
     ) -> Result<UniformRange, RenderError> {
         let limits = device.limits();
         let alignment = u64::from(limits.min_uniform_buffer_offset_alignment).max(1);
@@ -161,7 +247,7 @@ impl Uniforms {
                 start = 0;
             }
             let end = start + bytes;
-            let buffer = self.buffer.as_ref().expect("allocated uniform ring");
+            let buffer = self.buffer.as_ref().ok_or(RenderError::UniformBufferFull)?;
             self.scratch.resize(bytes as usize, 0);
             let mut data = globals;
             for (record, &transform) in self
@@ -172,22 +258,27 @@ impl Uniforms {
                 data.local_transform = transform;
                 record[..size_of::<Globals>()].copy_from_slice(bytemuck::bytes_of(&data));
             }
-            queue.write_buffer(buffer, start, &self.scratch);
-            self.slots
-                .retain(|slot| slot.end <= start || slot.start >= end);
-            let index = self.slots.partition_point(|slot| slot.start < start);
+            upload(buffer, start, &self.scratch)?;
+            let index = self.slots.partition_point(|slot| slot.end <= start);
+            let end_index = self.slots.partition_point(|slot| slot.start < end);
+            let pin = self
+                .slots
+                .drain(index..end_index)
+                .next()
+                .map(|slot| slot.pin)
+                .unwrap_or_default();
             self.slots.insert(
                 index,
                 Slot {
                     start,
                     end,
-                    globals: Some(globals),
-                    pin: Arc::new(()),
+                    globals: publish.then_some(globals),
+                    pin,
                 },
             );
             &self.slots[index]
         };
-        let buffer = self.buffer.as_ref().expect("allocated uniform ring");
+        let buffer = self.buffer.as_ref().ok_or(RenderError::UniformBufferFull)?;
         let binding = self
             .binding
             .get_or_insert_with(|| buffers.bind_group(device, layout, buffer));
@@ -198,6 +289,8 @@ impl Uniforms {
             pin: Arc::clone(&slot.pin),
             start: slot.start as u32,
             stride: stride as u32,
+            end: slot.end,
+            bytes,
         })
     }
 

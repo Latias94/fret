@@ -16,6 +16,47 @@ const TILE: TextureId = TextureId(23);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
+fn checked_configuration_catches_validation_and_observes_terminal_device_loss() {
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let errors = Arc::new(DeviceErrorState::default());
+    let observer = Arc::clone(&errors);
+    device.set_device_lost_callback(move |reason, message| observer.report_loss(reason, &message));
+    let result = pollster::block_on(super::gpu::checked_surface_configuration(
+        &device,
+        &errors,
+        || {
+            let _ = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 3,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+        },
+    ));
+    assert!(result.is_err());
+    assert!(!errors.is_lost());
+    assert!(
+        errors
+            .latest()
+            .unwrap()
+            .contains("surface configuration failed")
+    );
+    assert!(
+        !pollster::block_on(super::gpu::checked_surface_configuration(
+            &device,
+            &errors,
+            || device.destroy()
+        ))
+        .unwrap()
+    );
+    assert!(errors.is_lost());
+}
+
+#[test]
 fn vram_rebuild_renders_retained_content_in_one_frame_and_parks_between_frames() {
     let instance = wgpu::Instance::default();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {

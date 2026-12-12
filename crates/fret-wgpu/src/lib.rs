@@ -13,12 +13,13 @@ mod batch;
 mod readback;
 pub mod renderer;
 mod sprite;
+pub mod staging;
 #[cfg(feature = "vello")]
 pub mod vello_layer;
 
 pub use batch::BatchBreak;
 pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
-pub use readback::{ReadbackError, Rgba8Readback};
+pub use readback::{AsyncReadbackQueue, ReadbackError, ReadbackTicket, Rgba8Readback};
 pub use renderer::{
     BackdropCapabilities, BackdropSource, ExternalTextureDesc, FrameStats, GammaParams,
     GpuAdmissionLimits, GpuAdmissionResource, LayerPrepass, MaterialDesc, PassTargetKey,
@@ -27,6 +28,10 @@ pub use renderer::{
     WgpuUiRenderer, ortho_projection,
 };
 pub use sprite::{SpriteUploadError, upload_srgb_sprite};
+pub use staging::{
+    DEFAULT_STAGING_CHUNK_SIZE, FrameRingUpload, STAGING_TEXTURE_ROW_ALIGNMENT, StagingError,
+    StagingRing,
+};
 #[cfg(feature = "vello")]
 pub use vello_layer::{
     VelloLayerError, VelloLayerFormat, VelloLayerId, VelloLayerOptions, VelloLayerRenderer,

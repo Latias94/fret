@@ -487,6 +487,10 @@ impl WgpuUiRenderer {
                     };
                     match source {
                         GlyphSource::Text(glyphs, private) => {
+                            let eviction_limit = pass
+                                .signature
+                                .admission
+                                .glyph_evictions(pass.signature.sandbox);
                             let (public_atlas, private_atlas, restricted) =
                                 if let Some(sandbox) = sandbox {
                                     (&mut sandbox.public, &mut sandbox.private, true)
@@ -494,7 +498,7 @@ impl WgpuUiRenderer {
                                     (&mut self.atlas, &mut self.private_atlas, false)
                                 };
                             let atlas = if private {
-                                private_atlas
+                                let atlas = private_atlas
                                     .get_or_insert_with(|| {
                                         let linear = &self.samplers[&TextureSamplerDesc::LINEAR];
                                         let mut atlas = GlyphAtlas::new(
@@ -511,14 +515,22 @@ impl WgpuUiRenderer {
                                             },
                                         });
                                         if restricted {
-                                            atlas.max_evictions = 0;
                                             atlas.max_new_glyphs = 16;
                                         }
                                         atlas.begin_frame();
                                         Box::new(atlas)
                                     })
-                                    .as_mut()
+                                    .as_mut();
+                                atlas.max_evictions = if restricted {
+                                    0
+                                } else {
+                                    eviction_limit.saturating_sub(public_atlas.evictions)
+                                };
+                                atlas
                             } else {
+                                public_atlas.max_evictions = eviction_limit.saturating_sub(
+                                    private_atlas.as_deref().map_or(0, |atlas| atlas.evictions),
+                                );
                                 public_atlas
                             };
                             let modulations = list.glyph_modulations(raw_source);
@@ -561,9 +573,17 @@ impl WgpuUiRenderer {
                             let icon_bounds =
                                 icon_raster_bounds(icon.fit_rect(bounds), snap, raster);
                             let mut clipped = None;
-                            let atlas = sandbox
-                                .as_mut()
-                                .map_or(&mut self.atlas, |sandbox| &mut sandbox.public);
+                            let eviction_limit = pass
+                                .signature
+                                .admission
+                                .glyph_evictions(pass.signature.sandbox);
+                            let (atlas, private_atlas) = match sandbox {
+                                Some(sandbox) => (&mut sandbox.public, &sandbox.private),
+                                None => (&mut self.atlas, &self.private_atlas),
+                            };
+                            atlas.max_evictions = eviction_limit.saturating_sub(
+                                private_atlas.as_deref().map_or(0, |atlas| atlas.evictions),
+                            );
                             let tile = atlas.icon_tile(
                                 &self.device,
                                 icon,

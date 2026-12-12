@@ -13,6 +13,25 @@ composite the result into the larger attachment at the pane's offset. With a ful
 a narrower scissor, pass the same physical scissor to `prepare_layers_with_viewport` and
 `UiRenderPass::with_scissor`.
 
+To capture live root slots, pass a replay-safe callback to `prepare_layers_with_slots`
+and `render_screen_with_slots`. Only slots preceding a reader of the root scene are
+replayed. Use `RenderSlotCall::target` to select the pipeline and `backdrop_prefix`
+to suppress presentation side effects. Prefix passes are depthless and single-sampled;
+slots retain the same effective rectangular scissor as in the main pass.
+
+For caller-owned staging, open a `StagingRing` frame, call `prepare_with_ring`, finish
+the ring on the upload encoder, and submit it before acknowledging the upload token.
+`recall` polls without waiting. Use `stage_view_with_ring` for additional projections
+or viewports and `prepare_layers_with_ring` for encoder-ordered backdrop uniforms.
+If preparation fails or is abandoned, discard the encoder before reusing the ring.
+For non-blocking readback, enqueue a copy with `AsyncReadbackQueue`, submit the encoder,
+and poll and take completed tickets from the host event loop.
+
+Glyph pages use coldest-first eviction with a four-page maximum per preparation.
+Under pressure, a miss is deferred instead of evicting any tile already used by the
+frame or leased by an in-flight pass. Hosts can tighten the eviction cap through
+`GpuAdmissionLimits` and explicitly release unused glyph pages under memory pressure.
+
 External texture registration and replacement return a `Result`. Supply a live single-sample,
 filterable 2D view with `TEXTURE_BINDING` usage from the renderer's wgpu device and instance.
 `wgpu` 30.0.2 exposes backing texture metadata through `TextureView::texture()`. The caller

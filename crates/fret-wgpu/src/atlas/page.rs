@@ -115,6 +115,10 @@ impl Page {
         Arc::strong_count(&self.pin) > 1
     }
 
+    pub fn is_cold(&self, serial: u64) -> bool {
+        self.used != serial && !self.is_pinned()
+    }
+
     pub fn byte_len(&self) -> u64 {
         u64::from(self.extent).pow(2)
             * u64::from(self.kind.bytes_per_texel() * self.texture.depth_or_array_layers())
@@ -133,8 +137,7 @@ impl Page {
         self.allocators
             .iter_mut()
             .for_each(BucketedAtlasAllocator::clear);
-        self.uploads.bytes.clear();
-        self.uploads.regions.clear();
+        self.uploads_submitted();
     }
 
     pub fn write(&mut self, [x, y, z]: [u32; 3], image: &RasterImage) -> [u32; 2] {
@@ -171,7 +174,15 @@ impl Page {
         [x | (y << 16), (x + width) | ((y + height) << 16)]
     }
 
-    pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
+    pub fn stage(
+        &mut self,
+        upload: &mut impl FnMut(
+            wgpu::TexelCopyTextureInfo<'_>,
+            wgpu::Extent3d,
+            u32,
+            &[u8],
+        ) -> Result<(), crate::RenderError>,
+    ) -> Result<u64, crate::RenderError> {
         let Uploads {
             bytes,
             regions,
@@ -220,27 +231,25 @@ impl Page {
                 }
                 &merged[..]
             };
-            queue.write_texture(
+            upload(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: 0,
                     origin: first.origin,
                     aspect: wgpu::TextureAspect::All,
                 },
-                payload,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: None,
-                },
                 size,
-            );
+                stride,
+                payload,
+            )?;
             remaining = &remaining[count..];
         }
-        let count = bytes.len() as u64;
-        bytes.clear();
-        regions.clear();
-        merged.clear();
-        count
+        Ok(bytes.len() as u64)
+    }
+
+    pub fn uploads_submitted(&mut self) {
+        self.uploads.bytes.clear();
+        self.uploads.regions.clear();
+        self.uploads.merged.clear();
     }
 }
