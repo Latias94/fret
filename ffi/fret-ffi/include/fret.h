@@ -237,7 +237,7 @@ FretStatus fret_context_destroy(FretContextPool *, FretContextHandle);
 FretStatus fret_session_create(FretContextPool *, FretContextHandle, const FretSessionDesc *, FretSessionHandle *);
 FretStatus fret_session_destroy(FretContextPool *, FretContextHandle, FretSessionHandle);
 /* Verifies the App and schema pin before instantiating the entry.
- * Apps with controller wraps currently return FRET_ERR_UNSUPPORTED.
+ * Authored wraps controllers attach during load.
  */
 FretStatus fret_session_load_fretb(FretContextPool *, FretContextHandle, FretSessionHandle, const FretAssetDesc *);
 /* Invalidates the mounted nodes, publishes cancellation, and leaves input suspended. */
@@ -264,8 +264,8 @@ FretStatus fret_session_pull_virtual_rows(FretContextPool *, FretContextHandle, 
  * the exact clipped band in source order with globally unique keys. Its state must serve the
  * requested version during the pull and any subsequent key queries. Lookup callbacks must be
  * thread-safe and remain live until session destruction. Match authored overscan and advance
- * revision on each change. Advance generation on provider replacement. Stage the window before
- * loading the App. Updates on a mounted App currently return FRET_ERR_UNSUPPORTED.
+ * revision on each change. Advance generation on provider replacement. The call stages the
+ * initial window before App load and updates the retained adapter on a mounted App.
  */
 FretStatus fret_session_set_virtual_window(FretContextPool *, FretContextHandle, FretSessionHandle, const FretVirtualWindowDesc *);
 FretStatus fret_session_intern(FretContextPool *, FretContextHandle, FretSessionHandle, FretBytes, FretSymbolId *);

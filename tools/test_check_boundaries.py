@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -51,6 +52,103 @@ fn test_open() { tree.open_presentation(request); }
             ["10", " open_portal_overlay; use BaseRuntime's floating subsystem"],
         ])
         self.assertTrue(all("src/controls/menu.rs" in message for message in errors))
+
+
+class SatelliteBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(check_boundaries, "ROOT", self.root))
+
+    def write(self, relative, source):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def test_legacy_artifact_discovery_covers_satellites_and_skips_generated_files(self):
+        paths = (
+            "registries/package/main.fret", "examples/demo/main.rs", "site/demos/demo.mjs",
+            "benches/package/Cargo.toml", "editors/grammar/queries/highlights.scm",
+            "fuzz/fuzz_targets/parse.rs", ".agents/skills/demo/SKILL.md",
+        )
+        retired_magic = "FRETB" + "2"
+        expected = {self.write(path, retired_magic) for path in paths}
+        for ignored in (
+            "benches/target/generated.rs", "site/node_modules/package/index.js",
+            "site/dist/bundled.js", "tools/check_boundaries.py", "tools/test_check_boundaries.py",
+        ):
+            self.write(ignored, retired_magic)
+
+        sources = check_boundaries.collect_legacy_sources()
+        self.assertEqual(set(sources), expected)
+        errors = []
+        check_boundaries.check_no_legacy_artifacts(sources, errors)
+        self.assertEqual(len(errors), len(paths), errors)
+
+    def test_v1_dsl_markers_cover_shipped_sources_and_embedded_rust(self):
+        self.write("registries/package/main.fret", "@fret(1)\nexport template Main {}\n")
+        self.write("registries/package/fret.toml", '[dependencies]\n"@fret-ui/app" = "1"\n')
+        self.write("examples/demo/main.rs", 'const SOURCE: &str = r##"@fret(1)\nstyle (.old) {}\n"##;\n')
+        self.write("site/demos/demo/preset.fret", "layer base {}\n@style-facts\n")
+        self.write("site/demos/demo/source.mjs", "const source = `@fret(1)\ntext($(label))`;\n")
+        self.write("kits/fret-ui-assets/assets/package/main.fret", "@fret(1)\ntext($(label))\n")
+        self.write("site/wasm-demos/src/skipped.fret", "template OutsideCheckedRoots {}\n")
+        self.write("examples/README.md", "Run `$(command)` from the example directory.\n")
+        self.write("examples/macro.rs", "macro_rules! list { ($($item:expr),*) => { [$($item),*] }; }\n")
+        self.write(
+            "examples/current.fret",
+            '@fret(1)\nimport { AppTokens } from "@fret_ui/app"\n'
+            'export component Main() { text("Hello", color: $AppTokens.text.primary) }\n',
+        )
+
+        errors = []
+        check_boundaries.check_no_legacy_dsl(check_boundaries.collect_legacy_sources(), errors)
+        self.assertEqual([error.split(": ", 1)[0] for error in errors], [
+            "examples/demo/main.rs:2",
+            "kits/fret-ui-assets/assets/package/main.fret:2",
+            "registries/package/fret.toml:2",
+            "registries/package/main.fret:2",
+            "site/demos/demo/preset.fret:1",
+            "site/demos/demo/preset.fret:2",
+            "site/demos/demo/source.mjs:2",
+        ])
+        markers = ("style (", "$(", "@fret-ui/", "template", "layer base", "@style-facts", "$(")
+        for error, marker in zip(errors, markers):
+            self.assertIn(f"forbidden v0 DSL marker {marker!r}", error)
+
+    def test_taffy_encapsulation_checks_satellite_targets_and_manifests(self):
+        self.write(
+            "Cargo.toml",
+            '[workspace.dependencies]\ntaffy = { version = "0.16", default-features = false }\n',
+        )
+        self.write("crates/fret-core/Cargo.toml", "[dependencies]\ntaffy.workspace = true\n")
+        self.write("crates/fret-core/tests/layout.rs", "use taffy::Layout;\n")
+        self.write("examples/target/generated.rs", "use taffy::Layout;\n")
+        self.write("examples/demo/tests/example.rs", "#![cfg(test)]\nuse taffy::Layout;\n")
+
+        targets = (
+            "benches/demo/benches/grid.rs", "examples/nested/demo/src/main.rs",
+            "fuzz/fuzz_targets/layout.rs", "site/wasm-demos/build.rs",
+        )
+        for path in targets:
+            self.write(path, "// Production target.\nuse {taffy as solver};\n")
+        manifests = (
+            "benches/demo/Cargo.toml", "examples/nested/demo/Cargo.toml",
+            "fuzz/Cargo.toml", "site/wasm-demos/Cargo.toml",
+        )
+        for path in manifests:
+            self.write(path, '[target."cfg(unix)".build-dependencies]\nsolver = { package = "taffy", version = "0.16" }\n')
+
+        errors = []
+        check_boundaries.check_taffy_workspace(errors)
+        self.assertEqual(len(errors), len(targets) + len(manifests), errors)
+        for path in targets:
+            self.assertIn(f"{path}:2: taffy must remain encapsulated inside crates/fret-core", errors)
+        for path in manifests:
+            self.assertIn(
+                f"{path} (target.cfg(unix).build-dependencies.solver): direct taffy dependency is allowed only inside crates/fret-core",
+                errors,
+            )
 
 
 class BoundaryReportTests(unittest.TestCase):
@@ -154,6 +252,7 @@ class BoundaryReportTests(unittest.TestCase):
             patch.object(check_boundaries.subprocess, "check_output", side_effect=check_output),
             patch.object(check_boundaries.subprocess, "run", side_effect=run),
             patch.object(check_boundaries, "read_manifest", side_effect=read_manifest),
+            patch.object(check_boundaries, "walk_source_roots", return_value=()),
             patch.object(check_boundaries, "collect_legacy_sources", return_value={}),
             redirect_stdout(stdout), redirect_stderr(stderr),
         ):

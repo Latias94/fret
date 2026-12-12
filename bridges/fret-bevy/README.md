@@ -21,7 +21,7 @@ This bridge requires `wgpu >=30.0.2, <31.0.0` and locks `30.0.2` in this checkou
 
 The Bevy rows map the released manifests and APIs to the shared-device
 requirements. The workspace has direct dependencies on `wgpu`, `fret-render`,
-`fret-wgpu` and `fret-data`, with `fret-core` used by tests.
+`fret-wgpu` and `fret-data`. The integration tests also use `fret-core` and `fret-compiler`.
 
 ## Render into a Bevy view
 
@@ -106,6 +106,12 @@ handles alive while they are needed. Publish `Pending` for an in-flight request,
 events against the host's current request before publishing. `AssetBytes::Shared`
 lets the provider share the asset's `Arc<[u8]>` with the Fret loader. Repeated ready
 events containing identical bytes keep the same revision.
+
+For compiled `.fretb` assets, poll the provider for the canonical URI and pass the
+ready bytes to `FretBundle::from_fretb` with the host's mount profile. Mount the
+entry with `FretBundle::mount` and extract a `DrawList` using the Bevy view's
+mapping. This path works with `fret-data`'s default features disabled.
+[Binary mount test](tests/hot_reload.rs)
 
 Use Fret's `source` and `hot-reload` features in the host if it mounts `.fret`
 sources. Start with `load_blueprint`, then watch the mounted dependency set with

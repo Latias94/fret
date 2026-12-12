@@ -16,12 +16,13 @@ Author transitions, keyframes, and timeline markers as data. The retained tree o
 active motion and samples it using host-supplied frame time, once per tree per frame.
 All roots presented from that tree share the tick.
 
-A template `choreography` maps edges of a finite unit enum to tracks on scoped
-handles. The first observation establishes state. An exact edge beats a wildcard.
-At commit, enter tracks bind the incoming generation and finite exit tracks bind
-frozen paint. `wait-exit` delays enters and edge cues until the last participating
-exit ends. `overlap(d)` starts enters at commit and retains outgoing paint for
-the specified duration. Neither delays input or semantic retirement. Interruption
+A component's `choreography` maps state edges to tracks on scoped handles.
+The first observation establishes state. An exact edge beats a wildcard.
+At commit, `phase: .enter` tracks bind the incoming generation and finite
+`phase: .exit` tracks bind frozen paint. `handoff: .wait_exit` delays enter tracks
+and edge cues until the last participating exit ends. `handoff: .overlap(40ms)`
+starts enter tracks at commit and retains outgoing paint for the specified
+duration. Input and semantic retirement still occur at commit. Interruption
 cancels pending cues, and reduced motion skips decorative cues.
 
 Motion updates presented values while the cascade and bindings own their resolved

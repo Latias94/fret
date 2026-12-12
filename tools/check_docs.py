@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check relative links in the README, docs and standalone skills (Plan 21c)."""
+"""Check relative Markdown links throughout the repository and within skill packages."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from functools import cache
 from html import unescape
 from pathlib import Path
 from urllib.parse import unquote
@@ -30,6 +31,11 @@ INLINE_END_RE = re.compile(
 )
 ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+HEADING_RE = re.compile(
+    r"^ {0,3}(?:#{1,6}[ \t]+(?P<atx>\S[^\n]*)|(?P<setext>\S[^\n]*)\n {0,3}(?:=+|-+)[ \t]*)$",
+    re.MULTILINE,
+)
+HTML_ANCHOR_RE = re.compile(r'''<[A-Za-z][^>]*?\s(?:id|name)=(?:"([^"]+)"|'([^']+)')[^>]*>''')
 
 
 def markdown_prose(text: str) -> str:
@@ -115,6 +121,25 @@ def link_destinations(text: str) -> Iterator[tuple[int, str]]:
             yield start, destination
 
 
+@cache
+def markdown_anchors(path: Path) -> set[str]:
+    text = re.sub(r"<!--.*?-->", "", markdown_prose(path.read_text(encoding="utf-8")), flags=re.DOTALL)
+    headings: set[str] = set()
+    for heading in HEADING_RE.finditer(text):
+        title = heading["atx"] or heading["setext"]
+        title = re.sub(r"[ \t]+#+[ \t]*$", "", title).strip()
+        title = re.sub(r"\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])", r"\1", title)
+        title = CODE_SPAN_RE.sub(lambda span: span[0].replace("<", "&lt;").replace(">", "&gt;"), title)
+        title = unescape(re.sub(r"</?[A-Za-z][^>]*>", "", title))
+        slug = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+        anchor, duplicate = slug, 1
+        while anchor in headings:
+            anchor = f"{slug}-{duplicate}"
+            duplicate += 1
+        headings.add(anchor)
+    return headings | {first or second for first, second in HTML_ANCHOR_RE.findall(text)}
+
+
 def check_markdown_file(path: Path) -> list[str]:
     text = markdown_prose(path.read_text(encoding="utf-8"))
     source = path.relative_to(ROOT)
@@ -126,13 +151,15 @@ def check_markdown_file(path: Path) -> list[str]:
         link = unescape(ESCAPE_RE.sub(r"\1", raw))
         if link.startswith("//") or SCHEME_RE.match(link):
             continue
-        rel = unquote(link.split("#", 1)[0].split("?", 1)[0])
-        if not rel:
+        destination, _, fragment = link.partition("#")
+        rel = unquote(destination.split("?", 1)[0])
+        fragment = unquote(fragment)
+        if not rel and not fragment:
             continue
         line = text.count("\n", 0, offset) + 1
         location = f"{source}:{line}"
         try:
-            target = (path.parent / rel).resolve()
+            target = (path.parent / (rel or path.name)).resolve()
         except (OSError, RuntimeError, ValueError):
             errors.append(f"{location}: broken relative link `{raw}`")
             continue
@@ -140,12 +167,17 @@ def check_markdown_file(path: Path) -> list[str]:
             errors.append(
                 f"{location}: relative link `{raw}` escapes skill package `{skill.relative_to(ROOT)}`"
             )
+        elif not target.is_relative_to(ROOT):
+            errors.append(f"{location}: relative link `{raw}` escapes the repository")
         elif not target.exists():
             errors.append(f"{location}: broken relative link `{raw}`")
+        elif fragment and target.suffix.lower() == ".md" and target.is_file():
+            if fragment not in markdown_anchors(target):
+                errors.append(f"{location}: missing Markdown anchor in relative link `{raw}`")
     return errors
 
 
-SKIP_DIRS = {".git", "target", "node_modules", "repo-ref", "dist", "pkg"}
+SKIP_DIRS = {".git", "build", "dist", "node_modules", "pkg", "repo-ref", "target"}
 
 
 def collect_markdown_files() -> list[Path]:
@@ -153,7 +185,7 @@ def collect_markdown_files() -> list[Path]:
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [name for name in sorted(dirnames) if name not in SKIP_DIRS]
         for filename in sorted(filenames):
-            if filename.endswith(".md"):
+            if filename.lower().endswith(".md"):
                 files.append(Path(dirpath) / filename)
     return sorted(files)
 

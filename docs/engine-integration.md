@@ -441,7 +441,7 @@ constructing its format result.
 | --- | --- |
 | `fret-table` | Keep sorted and filtered rows in the kit. Mount visible stable row keys and map changes back through `UiAction`. |
 | `fret-grid` | Plan lanes and visible bands with `VirtualAxis`, then reconcile reusable element nodes with `NodePool`. Use pinned indices for editing and sticky headings. |
-| `fret-nodes` | Apply `MountDelta` to maintain ports and graph handles. Draw connection segments at their UI order using a batchable `MaterialDesc`. |
+| `fret-graph` | Publish the host's node and port snapshot to `GraphController`. Draw wires and retained card widgets with `record_graph_sandwich`. |
 | `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
 
 Attach Rust-owned children to a trusted `host_slot` or a container registered through
@@ -459,12 +459,17 @@ keyed by live `NodeId`.
 When driving `UiSurfaceRuntime` yourself, use `flush_with_mount_deltas` to pass each delta to
 table and grid `apply_delta` calls alongside `BaseRuntime` from the same drain.
 
-The official external registry namespaces are `@fret-ui/app` for general applications,
-`@fret-ui/studio` for dense editor surfaces, and `@fret-ui/icons` for unified `1.5px` vector icons — packaged for zero-I/O consumption in `kits/fret-ui-assets` (`BuiltinAssetProvider`) or mountable from disk via `FsAssetProvider::mount_package`. Package-root resolution uses one shared non-overlapping package table for package-qualified imports.
-Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations. Apps can import
-a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
-`PathOrigin::Token`. Use separate aliases and per-surface queries such as `$(env.color-scheme)` when mounting both
-registries in one window. See the [registry guide](../registries/README.md).
+The official packages include `@fret_ui/app` for applications, `@fret_ui/studio`
+for dense editor surfaces, and `@fret_ui/icons` for vector icons. Use
+`BuiltinAssetProvider` to serve embedded files or `FsAssetProvider::mount_package`
+to serve them from disk. Declare package dependencies in `fret.toml` and import
+each package's public exports from an `@fret(1)` module. Use `<pkg>.<action>`
+for actions and `@<pkg>/<name>` for material registrations.
+
+Apply App and Studio palettes in their own lexical `@theme` scopes. Read color
+and density from the corresponding typed token schema. The host can pass its
+light or dark preference as typed input and let the scope layer on a contrast
+theme when `$env.prefers_high_contrast` is true. [Registry guide](../registries/README.md) · [Dual-skin example](../registries/stories/src/coexistence.fret)
 
 Implement `AssetProvider::supports_scheme` to opt in to a URI scheme. For a mounted sprite or
 viewport, `MountedBlueprint::asset_uri` returns the winning declared texture reference. The host
@@ -490,13 +495,13 @@ through their usual host paths.
 | Family | Slots |
 | --- | --- |
 | `surface` | `base`, `raised`, `elevated`, `overlay`, `input` |
-| `text` | `primary`, `secondary`, `muted`, `disabled`, `on-accent` |
+| `text` | `primary`, `secondary`, `muted`, `disabled`, `on_accent` |
 | `accent` | `primary`, `hover`, `active`, `subtle` |
 | `border` | `subtle`, `default`, `strong`, `focus` |
 | `status` | `info`, `success`, `warning`, `danger` |
 | `space` | `xs`, `sm`, `md`, `lg`, `xl` |
 | `radius` | `sm`, `md`, `lg`, `pill` |
-| `font` | `ui`, `mono`, `size-sm`, `size-md`, `size-lg` |
+| `font` | `ui`, `mono`, `size_sm`, `size_md`, `size_lg` |
 
 Treat downloaded assets as sandboxed mounts. Expose only the model paths, material namespaces,
 assets, and capabilities needed by the mount. Stream edits into a shadow `BlueprintDraft` and

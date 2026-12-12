@@ -23,10 +23,10 @@ A viewport and a windowed `for` select the same `@virtual` adapter and revision.
 A row window budgets `capacity` including overscan. A cell window budgets both
 axes and their checked product, including frozen bands. A `VirtualCell<T>` uses
 its ordered row and column keys across reorder. Mount work and key lookups stay
-bounded by the window. [Windowed collections](../fret-language-spec.md#37-windowed-collections-and-inspectors)
+bounded by the window. [Windowed collections](../contracts.md#hostless-seams-retained-mounts-and-virtualization)
 
 `NodePool` can refresh a surviving key's projection while retaining its slot
-generation and semantic identity. Template row pools preserve local state for
+generation and semantic identity. Component row pools preserve local state for
 surviving keys and reset it and its controller sessions on reassignment. Parking
 or reassigning a slot retires its occupancy and interaction state. Deferred work
 carries the occupancy generation, so a Grid cell that leaves and then returns

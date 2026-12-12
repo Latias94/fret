@@ -2,29 +2,39 @@
 
 These `@fret(1)` registries ship declarative components, typed skins, and semantic themes. The app pack uses clear focus rings, roomy spacing, and raised surfaces. The studio pack uses compact rows, hairline rules, and mono readouts. Every theme defines the canonical semantic tokens described in [Core Contracts](../docs/contracts.md) and [Component Craft Standards](../docs/component-craft-standards.md), plus its registry's density and decoration tokens.
 
-Use `@fret_ui/app`, `@fret_ui/studio`, `@fret_ui/icons`, `@fret_ui/game`, `@fret_ui/hud_recipes`, and `@fret_ui/stories` through `fret_ui_assets::BuiltinAssetProvider`, mount them from disk with `FsAssetProvider::mount_package`, or copy their `.fret` sources into your project. To override embedded assets, put your filesystem or memory provider first in a `CompositeAssetProvider` and register the same package roots. Import package modules via their `src/` paths (for example `@fret_ui/app/src/index.fret` or `@fret_ui/app/src/components/button.fret`).
+Use `@fret_ui/app`, `@fret_ui/studio`, `@fret_ui/icons`, `@fret_ui/game`, `@fret_ui/hud_recipes`, and `@fret_ui/stories` through `fret_ui_assets::BuiltinAssetProvider`, mount them from disk with `FsAssetProvider::mount_package`, or copy their `.fret` sources into your project. To override embedded assets, put your filesystem or memory provider first in a `CompositeAssetProvider` and register the same package roots. Declare the packages in `[dependencies]` and import them by package ID or by a subpath listed in `[exports]`. [App manifest](fret-ui-app/fret.toml) · [Icons manifest](fret-ui-icons/fret.toml)
 
 Package installation and upgrade workflows are tracked in the [plan index](../docs/plans/README.md).
 
 ```fret
 @fret(1)
 
-import { light } from "@fret_ui/app/src/themes/light.fret"
-import { Icon, icon_search } from "@fret_ui/icons/src/index.fret"
+import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
+import { Icon, Icons } from "@fret_ui/icons"
 
-export component SearchMark {
-    Icon(icon: icon_search, color: $text.primary)
+export component SearchMark() {
+    frame(w: 24dp, h: 24dp) @theme(apply: light) {
+        Icon(glyph: $Icons.search, color: $AppTokens.text.primary)
+    }
 }
 ```
+
+Copied components can use relative imports inside the package's `src/` tree.
 
 ```fret
 @fret(1)
 
-import { dark } from "./ui/themes/dark.fret"
-import { Button } from "./ui/components/button.fret"
+import { dark } from "./themes/dark.fret"
+import { Button } from "./components/button.fret"
+
+export component SaveMark() {
+    frame @theme(apply: dark) {
+        Button(label: "Save")
+    }
+}
 ```
 
-For both App and Studio packs in one window, import each package under its own namespace and scope palettes via `@theme` blocks. The two packs' control heights and density tokens remain independent. See [the same-window coexistence fixture](stories/src/coexistence.fret).
+For both App and Studio packs in one window, import the token schemas separately and apply the palettes with lexical `@theme` scopes. The two packs' control heights and density tokens remain independent. [Same-window coexistence story](stories/src/coexistence.fret)
 
 Compile with `fret_base::CONTROL_TAGS` and mount with `MountOptions::track_changes` (or mount a compiled ABI v1 `.fretb` bundle via `FretBundle::mount`). Attach the mount to `fret_base::BaseRuntime` and step it with `fret_base::UiSurfaceRuntime`. App's `Field` wires semantic links through explicit handles (`&field_label`, `&field_hint`, `&field_error_text`). `Input` and `NumberField` project their editors and affixes into an `InputGroup` frame, while sliders and numeric steppers write to their value bindings. Studio's `PropertyRow` takes a shared `label_width` and a scoped `control` slot.
 

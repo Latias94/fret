@@ -27,12 +27,12 @@ Driven directly by live interactive desktop testing of `gallery` and `editor`:
   - Fix macOS Retina double-scaling on locked `DeviceEvent::MouseMotion` while honoring custom `SurfaceMapping::scale()`.
   - Coalesce `surface.configure()` during live window drag-resize into `redraw()` and drain post-flush pointer-lock unlocks immediately.
   - Request redraw on `editor` 3D camera orbit/zoom (`scene_dirty -> HostCommand::Redraw(SCENE)`).
-- **`[DONE]` Reflection Inspector Skinning and `DragNumber` Range Fill (`fret-inspector`, `fret-base`, `@fret-ui/studio`)**
+- **`[DONE]` Reflection Inspector Skinning and `DragNumber` Range Fill (`fret-inspector`, `fret-base`, `@fret_ui/studio`)**
   - Skin every reflected `FieldKind` (`Bool` instant checkbox, `Int`, `Float`, `String`, `Enum`, `Vec2/3/4`, `Color` 4-channel + swatch, `Asset`, read-only) with real Studio components, smart default precision (`2` for floats), hard clipping, and Blender/ImGui-style inline range fill bars on bounded `ScrubNumber` controls (`fill` updates in place without orphaning locked cursor captures).
   - Replace the floating Inspector divider stub with an integrated draggable `PROPERTY | VALUE` header divider clamped to the 44% layout cap and clean section headers.
-- **`[DONE]` `@fret-ui/app` & `@fret-ui/studio` Visual & Interaction Perfection**
-  - Modernize `@fret-ui/app` Light & Dark design systems (Linear / shadcn v4 / LoopUI craft: subtle canvas/card elevation, refined resting control borders, recessed dark inputs, no inset bevels on light surfaces, instant `0ms` `:active` button/control press, `:invalid` preserved under `:hover` and `:focus-visible`, borderless `5px` `Slider`, symmetric `PasswordInput` inset, `overscroll=contain` nested lists) while keeping strict `>= 3:1` / `>= 7:1` guarantees on High-Contrast themes and focus/interactive indicators.
-  - Elevate `@fret-ui/studio` to Blender 4.x / Godot 4 / Dear ImGui / Zed density and polish (`ScrubNumber`, `Vec3Row`, `PropertyRow`, virtualized `TreeOutliner` real row hover, `AssetGrid`, `DockTabBar`, `SplitPanel` 1px resting divider, `LogConsole`, `ColorPickerPopover`, `editor` seamless `#182129` viewport framing, `--dump-dir` screenshot exports).
+- **`[DONE]` `@fret_ui/app` & `@fret_ui/studio` Skin and Interaction Defaults**
+  - Refine App's light and dark palettes with subtle card elevation, quiet resting borders, recessed dark inputs, a borderless `5px` slider track, and symmetric `PasswordInput` insets. App skins use instant `0ms` press feedback in `when .pressed`, preserve `.invalid` during `.hover` and `.focus_visible`, and contain nested scrolling with `overscroll: .contain` on scroll nodes. High-contrast themes retain the `>= 3:1` and `>= 7:1` targets.
+  - Calibrate Studio's `ScrubNumber`, `Vec3Row`, `PropertyRow`, virtualized `TreeOutliner`, `AssetGrid`, `DockTabBar`, `SplitPanel`, `LogConsole`, and `ColorPickerPopover` for dense editor surfaces. The editor demo uses seamless `#182129` viewport framing and exports captures via `--dump-dir`.
 
 ---
 
