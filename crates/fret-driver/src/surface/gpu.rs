@@ -1,5 +1,6 @@
 use crate::driver_core::Instant;
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -59,9 +60,12 @@ impl DeviceErrorState {
         self.report(error.into(), false);
     }
 
-    /// Forward the terminal device callback. Explicit destruction is a normal shutdown path.
+    /// Forward the terminal device callback. Explicit destruction does not schedule recovery.
     pub fn report_loss(self: &Arc<Self>, reason: wgpu::DeviceLostReason, message: &str) {
-        if reason != wgpu::DeviceLostReason::Destroyed {
+        if reason == wgpu::DeviceLostReason::Destroyed {
+            let _status = self.lock_status();
+            self.lost.store(true, Ordering::Release);
+        } else {
             self.report(format!("device lost ({reason:?}): {message}").into(), true);
         }
     }
@@ -104,6 +108,48 @@ impl DeviceErrorState {
         device
             .set_device_lost_callback(move |reason, message| dropped.report_loss(reason, &message));
     }
+}
+
+pub(super) async fn checked_surface_configuration(
+    device: &wgpu::Device,
+    errors: &Arc<DeviceErrorState>,
+    configure: impl FnOnce(),
+) -> Result<bool, GpuError> {
+    if errors.is_lost() {
+        return Ok(false);
+    }
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let poll = catch_unwind(AssertUnwindSafe(|| {
+        configure();
+        errors
+            .if_live(|| device.poll(wgpu::PollType::Poll))
+            .transpose()
+    }));
+    let validation = validation.pop();
+    let memory = memory.pop();
+    let internal = internal.pop();
+    match poll {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            errors.report_loss(wgpu::DeviceLostReason::Unknown, &error.to_string());
+            return Err(gpu_error(error));
+        }
+        Err(_) if errors.is_lost() => return Ok(false),
+        Err(payload) => resume_unwind(payload),
+    }
+    let error = memory.await.or(validation.await).or(internal.await);
+    if let Some(error) = error {
+        let error_message = format!("surface configuration failed: {error}");
+        if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+            errors.report_loss(wgpu::DeviceLostReason::Unknown, &error_message);
+        } else {
+            errors.report_error(error_message.as_str());
+        }
+        return Err(GpuError(error_message));
+    }
+    Ok(!errors.is_lost())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

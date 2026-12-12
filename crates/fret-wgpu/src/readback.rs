@@ -1,6 +1,8 @@
-//! Blocking readback for native offscreen RGBA8 targets.
+//! Checked RGBA8 readback for offscreen targets.
 
 use std::{sync::mpsc, time::Duration};
+
+use crate::staging::{MapState, MapStatus};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -31,6 +33,15 @@ pub enum ReadbackError {
     /// The mapped pixel range could not be read.
     #[error(transparent)]
     ReadPixels(#[from] wgpu::MapRangeError),
+    /// All of the asynchronous queue's slots are in use.
+    #[error("asynchronous readback queue is full")]
+    QueueFull,
+    /// Asynchronous mapping failed or the copy encoder was discarded.
+    #[error("asynchronous readback mapping failed")]
+    MapFailed,
+    /// The queue is bound to the device used for its first copy.
+    #[error("asynchronous readback queue belongs to a different device")]
+    ForeignDevice,
 }
 
 /// A checked copy layout for reading one native offscreen texture.
@@ -48,6 +59,10 @@ impl Rgba8Readback {
         if cfg!(target_arch = "wasm32") {
             return Err(ReadbackError::UnsupportedPlatform);
         }
+        Self::checked_layout(size, limits)
+    }
+
+    fn checked_layout(size: [u32; 2], limits: &wgpu::Limits) -> Result<Self, ReadbackError> {
         let [width, height] = size;
         if size.contains(&0) || width.max(height) > limits.max_texture_dimension_2d {
             return Err(ReadbackError::Size(size));
@@ -86,6 +101,23 @@ impl Rgba8Readback {
         mut encoder: wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) -> Result<Vec<u8>, ReadbackError> {
+        self.validate_source(texture)?;
+        let buffer = self.create_buffer(device);
+        self.copy(&mut encoder, texture, &buffer);
+        let submission = queue.submit([encoder.finish()]);
+        let (send, receive) = mpsc::sync_channel(1);
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = send.send(result);
+        });
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(TIMEOUT),
+        })?;
+        receive.recv_timeout(TIMEOUT)??;
+        self.read_mapped(&buffer)
+    }
+
+    fn validate_source(&self, texture: &wgpu::Texture) -> Result<(), ReadbackError> {
         if texture.size() != self.extent
             || texture.dimension() != wgpu::TextureDimension::D2
             || texture.sample_count() != 1
@@ -100,16 +132,28 @@ impl Rgba8Readback {
                 self.extent.height,
             ]));
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        Ok(())
+    }
+
+    fn create_buffer(&self, device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Fret RGBA8 readback"),
             size: self.buffer_size(),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        })
+    }
+
+    fn copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        buffer: &wgpu::Buffer,
+    ) {
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.stride),
@@ -118,22 +162,14 @@ impl Rgba8Readback {
             },
             self.extent,
         );
-        let submission = queue.submit([encoder.finish()]);
-        let (send, receive) = mpsc::sync_channel(1);
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            let _ = send.send(result);
-        });
-        device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(TIMEOUT),
-        })?;
-        receive.recv_timeout(TIMEOUT)??;
-        let bytes = {
-            let mapped = buffer.get_mapped_range(..)?;
-            self.pack_rows(&mapped)
-        };
+    }
+
+    fn read_mapped(&self, buffer: &wgpu::Buffer) -> Result<Vec<u8>, ReadbackError> {
+        let bytes = buffer
+            .get_mapped_range(..self.buffer_size())
+            .map(|mapped| self.pack_rows(&mapped));
         buffer.unmap();
-        Ok(bytes)
+        Ok(bytes?)
     }
 
     fn buffer_size(&self) -> u64 {
@@ -150,6 +186,120 @@ impl Rgba8Readback {
     }
 }
 
+/// Identifies the copy associated with one asynchronous readback result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadbackTicket(u64);
+
+/// Bounded, non-blocking readback queue with one reusable buffer per slot.
+/// Ready results occupy a slot until taken. Recreate the queue after device loss.
+#[derive(Debug)]
+pub struct AsyncReadbackQueue {
+    device: Option<wgpu::Device>,
+    capacity: usize,
+    next_ticket: u64,
+    slots: Vec<ReadbackSlot>,
+}
+
+#[derive(Debug, Default)]
+struct ReadbackSlot {
+    buffer: Option<wgpu::Buffer>,
+    map: MapStatus,
+    pending: Option<(ReadbackTicket, Rgba8Readback)>,
+}
+
+impl AsyncReadbackQueue {
+    /// Creates a queue admitting at most `capacity` outstanding copies. Storage is lazy.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            device: None,
+            capacity,
+            next_ticket: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Encodes a copy from a single-sample RGBA8 texture of the requested extent.
+    /// Submit this encoder to start mapping, or discard it to cancel the ticket.
+    pub fn enqueue_copy(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+    ) -> Result<ReadbackTicket, ReadbackError> {
+        self.check_device(device)?;
+        let free = self.slots.iter().position(|slot| slot.pending.is_none());
+        if free.is_none() && self.slots.len() == self.capacity {
+            return Err(ReadbackError::QueueFull);
+        }
+        let layout = Rgba8Readback::checked_layout(extent, &device.limits())?;
+        layout.validate_source(texture)?;
+        self.device.get_or_insert_with(|| device.clone());
+        let index = free.unwrap_or(self.slots.len());
+        if index == self.slots.len() {
+            self.slots.push(ReadbackSlot::default());
+        }
+        let slot = &mut self.slots[index];
+        let needed = layout.buffer_size();
+        if slot
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.size() < needed)
+        {
+            slot.buffer = None;
+        }
+        let buffer = slot
+            .buffer
+            .get_or_insert_with(|| layout.create_buffer(device));
+        layout.copy(encoder, texture, buffer);
+        encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, ..needed, slot.map.request());
+        let ticket = ReadbackTicket(self.next_ticket);
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        slot.pending = Some((ticket, layout));
+        Ok(ticket)
+    }
+
+    /// Polls once without waiting and returns the number of completed tickets, including failures.
+    pub fn poll_ready(&mut self, device: &wgpu::Device) -> Result<usize, ReadbackError> {
+        self.check_device(device)?;
+        device.poll(wgpu::PollType::Poll)?;
+        Ok(self
+            .slots
+            .iter()
+            .filter(|slot| slot.pending.is_some() && slot.map.state() != MapState::Waiting)
+            .count())
+    }
+
+    /// Takes one completed ticket and its tightly packed RGBA8 pixels or mapping error.
+    /// Can return a later ticket while earlier copies are still waiting for submission.
+    pub fn try_take(&mut self) -> Option<(ReadbackTicket, Result<Vec<u8>, ReadbackError>)> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.pending.is_some() && slot.map.state() != MapState::Waiting)?;
+        let (ticket, layout) = slot.pending.take()?;
+        let result = if slot.map.state() == MapState::Ready {
+            slot.buffer
+                .as_ref()
+                .ok_or(ReadbackError::MapFailed)
+                .and_then(|buffer| layout.read_mapped(buffer))
+        } else {
+            Err(ReadbackError::MapFailed)
+        };
+        if result.is_err() {
+            slot.buffer = None;
+        }
+        Some((ticket, result))
+    }
+
+    fn check_device(&self, device: &wgpu::Device) -> Result<(), ReadbackError> {
+        if self.device.as_ref().is_some_and(|bound| bound != device) {
+            return Err(ReadbackError::ForeignDevice);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -163,6 +313,83 @@ mod tests {
         [29, 30, 31, 200],
         [8, 7, 6, 5],
     ];
+
+    fn rgba8_texture(device: &wgpu::Device, [width, height]: [u32; 2]) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback test texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    #[test]
+    fn async_queue_rejects_bad_extents_and_caps_outstanding_tickets() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let texture = rgba8_texture(&device, SIZE);
+        let mut copies = AsyncReadbackQueue::new(1);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        assert!(matches!(
+            copies.enqueue_copy(&device, &mut encoder, &texture, [0, 2]),
+            Err(ReadbackError::Size(_))
+        ));
+        assert!(matches!(
+            copies.enqueue_copy(&device, &mut encoder, &texture, [1, 2]),
+            Err(ReadbackError::SourceTexture(_))
+        ));
+        let ticket = copies
+            .enqueue_copy(&device, &mut encoder, &texture, SIZE)
+            .unwrap();
+        assert!(copies.try_take().is_none());
+        assert_eq!(copies.poll_ready(&device).unwrap(), 0);
+        let mut second = device.create_command_encoder(&Default::default());
+        assert!(matches!(
+            copies.enqueue_copy(&device, &mut second, &texture, SIZE),
+            Err(ReadbackError::QueueFull)
+        ));
+        drop(encoder);
+        assert!(
+            matches!(copies.try_take(), Some((found, Err(ReadbackError::MapFailed))) if found == ticket)
+        );
+        let ticket = copies
+            .enqueue_copy(&device, &mut second, &texture, SIZE)
+            .unwrap();
+        queue.submit([second.finish()]);
+        assert_eq!(copies.poll_ready(&device).unwrap(), 1);
+        let (found, pixels) = copies.try_take().unwrap();
+        assert_eq!(found, ticket);
+        assert_eq!(pixels.unwrap().len(), PIXELS.as_flattened().len());
+    }
+
+    #[test]
+    fn async_queue_can_be_dropped_before_submission_or_while_mapping() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let texture = rgba8_texture(&device, SIZE);
+        for submit_first in [false, true] {
+            let mut copies = AsyncReadbackQueue::new(1);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            copies
+                .enqueue_copy(&device, &mut encoder, &texture, SIZE)
+                .unwrap();
+            let buffer = encoder.finish();
+            if submit_first {
+                queue.submit([buffer]);
+                drop(copies);
+            } else {
+                drop(copies);
+                queue.submit([buffer]);
+            }
+            device.poll(wgpu::PollType::Poll).unwrap();
+        }
+    }
 
     #[test]
     fn rgba8_readback_strips_padding_without_altering_channels() {

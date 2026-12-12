@@ -1,13 +1,16 @@
 use fret_render::{Color, ColorTransfer};
 use fret_wgpu::{UiPassState, WgpuUiRenderer};
 
-use super::{GpuError, SharedGpuContext, gpu_error};
+use super::{GpuError, SharedGpuContext, gpu::checked_surface_configuration, gpu_error};
 
 /// Output color policy for a native presentation.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum DisplayColor {
     #[default]
     Sdr,
+    /// Prefer SDR Display P3 primaries with the sRGB transfer function. Rendering on
+    /// a P3 surface expects P3 color values; unsupported surfaces fall back to sRGB.
+    WideSdr,
     /// Prefer an extended-linear surface when the adapter and display support it.
     /// `None` uses the platform's SDR white point. `Some` supplies white in nits
     /// on platforms that report absolute luminance.
@@ -22,6 +25,49 @@ pub struct GpuOptions {
     pub color: DisplayColor,
 }
 
+impl Default for GpuOptions {
+    fn default() -> Self {
+        Self {
+            clear_color: Color::BLACK,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            transparent: false,
+            color: DisplayColor::Sdr,
+        }
+    }
+}
+
+/// Native presentation settings and a low-latency swapchain hint.
+#[derive(Debug, Clone, Copy)]
+pub struct SwapchainPolicy {
+    pub options: GpuOptions,
+    /// The desired frame latency, clamped to 1–3 during configuration.
+    pub max_frame_latency: u32,
+}
+
+impl Default for SwapchainPolicy {
+    fn default() -> Self {
+        Self::new(GpuOptions::default())
+    }
+}
+
+impl SwapchainPolicy {
+    /// Uses the normal two-frame latency hint.
+    pub const fn new(options: GpuOptions) -> Self {
+        Self {
+            options,
+            max_frame_latency: 2,
+        }
+    }
+
+    /// Uses one frame of latency for a transient window such as a popup.
+    pub const fn transient(options: GpuOptions) -> Self {
+        Self {
+            options,
+            max_frame_latency: 1,
+        }
+    }
+}
+
 fn presentation_color(
     caps: &wgpu::SurfaceCapabilities,
     policy: DisplayColor,
@@ -29,6 +75,16 @@ fn presentation_color(
 ) -> Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace, f32)> {
     use wgpu::{SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat};
 
+    if policy == DisplayColor::WideSdr
+        && let Some(format) = caps
+            .format_capabilities
+            .iter()
+            .filter(|entry| entry.color_spaces.contains(Spaces::DISPLAY_P3))
+            .min_by_key(|entry| !entry.format.is_srgb())
+            .map(|entry| entry.format)
+    {
+        return Some((format, Space::DisplayP3, 1.0));
+    }
     let hdr_supported = caps.format_capabilities.iter().any(|entry| {
         entry.format == TextureFormat::Rgba16Float
             && entry.color_spaces.contains(Spaces::EXTENDED_SRGB_LINEAR)
@@ -71,11 +127,29 @@ pub fn config_from_capabilities(
     options: GpuOptions,
     display: &wgpu::DisplayHdrInfo,
 ) -> Option<(wgpu::SurfaceConfiguration, f32)> {
+    config_from_capabilities_with_policy(caps, size, limit, SwapchainPolicy::new(options), display)
+}
+
+/// Selects a compatible format, display color space, present mode, and latency hint.
+pub fn config_from_capabilities_with_policy(
+    caps: &wgpu::SurfaceCapabilities,
+    size: [u32; 2],
+    limit: u32,
+    policy: SwapchainPolicy,
+    display: &wgpu::DisplayHdrInfo,
+) -> Option<(wgpu::SurfaceConfiguration, f32)> {
     use wgpu::{CompositeAlphaMode as Alpha, PresentMode};
 
+    let SwapchainPolicy {
+        options,
+        max_frame_latency,
+    } = policy;
     let [width, height] = size.map(|axis| axis.min(limit));
     let (format, color_space, white) = presentation_color(caps, options.color, display)?;
-    if caps.present_modes.is_empty() {
+    if limit == 0
+        || caps.present_modes.is_empty()
+        || !caps.usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
         return None;
     }
     let present_mode = match options.present_mode {
@@ -99,12 +173,104 @@ pub fn config_from_capabilities(
             width: width.max(1),
             height: height.max(1),
             present_mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: max_frame_latency.clamp(1, 3),
             alpha_mode,
             view_formats: Vec::new(),
         },
         white,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{
+        CompositeAlphaMode as Alpha, PresentMode, SurfaceColorSpace as Space,
+        SurfaceColorSpaces as Spaces, TextureFormat as Format,
+    };
+
+    fn capabilities() -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            formats: vec![Format::Bgra8Unorm, Format::Bgra8UnormSrgb],
+            format_capabilities: vec![
+                wgpu::SurfaceFormatCapabilities {
+                    format: Format::Bgra8UnormSrgb,
+                    color_spaces: Spaces::SRGB,
+                },
+                wgpu::SurfaceFormatCapabilities {
+                    format: Format::Rgba16Float,
+                    color_spaces: Spaces::EXTENDED_SRGB | Spaces::EXTENDED_SRGB_LINEAR,
+                },
+            ],
+            present_modes: vec![PresentMode::Fifo],
+            alpha_modes: vec![Alpha::PreMultiplied],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    #[test]
+    fn wide_sdr_selects_a_supported_p3_attachment_without_enabling_hdr() {
+        let mut caps = capabilities();
+        let options = GpuOptions {
+            color: DisplayColor::WideSdr,
+            ..Default::default()
+        };
+        let display = wgpu::DisplayHdrInfo::default();
+        let (fallback, white) =
+            config_from_capabilities(&caps, [800, 600], 4096, options, &display).unwrap();
+        assert_eq!(
+            (fallback.format, fallback.color_space, white),
+            (Format::Bgra8UnormSrgb, Space::Auto, 1.0)
+        );
+        caps.format_capabilities
+            .push(wgpu::SurfaceFormatCapabilities {
+                format: Format::Rgba8UnormSrgb,
+                color_spaces: Spaces::DISPLAY_P3,
+            });
+        let (wide, white) =
+            config_from_capabilities(&caps, [800, 600], 4096, options, &display).unwrap();
+        assert_eq!(
+            (wide.format, wide.color_space, white),
+            (Format::Rgba8UnormSrgb, Space::DisplayP3, 1.0)
+        );
+        assert!(!wide.color_space.is_hdr());
+    }
+
+    #[test]
+    fn swapchain_policy_clamps_latency_extent_and_unsupported_present_modes() {
+        let caps = capabilities();
+        let display = wgpu::DisplayHdrInfo::default();
+        let options = GpuOptions {
+            transparent: true,
+            present_mode: PresentMode::Immediate,
+            ..Default::default()
+        };
+        assert_eq!(SwapchainPolicy::default().max_frame_latency, 2);
+        assert_eq!(SwapchainPolicy::transient(options).max_frame_latency, 1);
+        for (requested, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (u32::MAX, 3)] {
+            let policy = SwapchainPolicy {
+                max_frame_latency: requested,
+                options,
+            };
+            let (config, _) =
+                config_from_capabilities_with_policy(&caps, [0, 5000], 1024, policy, &display)
+                    .unwrap();
+            assert_eq!(config.desired_maximum_frame_latency, expected);
+            assert_eq!((config.width, config.height), (1, 1024));
+            assert_eq!(config.present_mode, PresentMode::AutoVsync);
+            assert_eq!(config.alpha_mode, Alpha::PreMultiplied);
+        }
+        assert!(
+            config_from_capabilities(
+                &wgpu::SurfaceCapabilities::default(),
+                [800, 600],
+                4096,
+                options,
+                &display
+            )
+            .is_none()
+        );
+    }
 }
 
 pub fn window_clear(
@@ -163,19 +329,22 @@ pub struct WindowGpu {
 }
 
 impl WindowGpu {
+    /// Records layer prepasses followed by the window's main pass. A slot in a
+    /// backdrop prefix can run twice, so callbacks must be safe to replay.
     pub fn record(
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
-        slots: impl for<'pass> FnMut(fret_wgpu::RenderSlotCall, &mut wgpu::RenderPass<'pass>),
+        mut slots: impl for<'pass> FnMut(fret_wgpu::RenderSlotCall, &mut wgpu::RenderPass<'pass>),
     ) -> Result<(), fret_wgpu::RenderError> {
         let extent = [texture.width(), texture.height()];
-        renderer.prepare_layers(
+        renderer.prepare_layers_with_slots(
             &mut self.pass,
             encoder,
             extent,
             fret_wgpu::BackdropSource::Clear(self.clear_color),
+            &mut slots,
         )?;
         let view = texture.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -203,38 +372,71 @@ impl WindowGpu {
         size: [u32; 2],
         options: GpuOptions,
     ) -> Result<Option<Self>, GpuError> {
+        Self::new_with_policy(surface, gpu, size, SwapchainPolicy::new(options))
+    }
+
+    /// Configures a swapchain with a caller-provided presentation policy.
+    /// Asynchronous backends must use [`Self::new_with_policy_async`].
+    pub fn new_with_policy(
+        surface: wgpu::Surface<'static>,
+        gpu: &SharedGpuContext,
+        size: [u32; 2],
+        policy: SwapchainPolicy,
+    ) -> Result<Option<Self>, GpuError> {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        let operation = Self::new_with_policy_async(surface, gpu, size, policy);
+        match std::pin::pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(gpu_error(
+                "surface configuration requires WindowGpu::new_with_policy_async",
+            )),
+        }
+    }
+
+    /// Configures a swapchain and resolves validation and allocation errors before acquiring.
+    pub async fn new_with_policy_async(
+        surface: wgpu::Surface<'static>,
+        gpu: &SharedGpuContext,
+        size: [u32; 2],
+        policy: SwapchainPolicy,
+    ) -> Result<Option<Self>, GpuError> {
         if gpu.errors.is_lost() {
             return Ok(None);
         }
-        let color = |surface: &wgpu::Surface<'_>| {
-            let caps = surface.get_capabilities(&gpu.adapter);
-            let display = if matches!(options.color, DisplayColor::Hdr { .. }) {
-                surface.display_hdr_info(&gpu.adapter)
-            } else {
-                wgpu::DisplayHdrInfo::default()
-            };
-            config_from_capabilities(
-                &caps,
-                size,
-                gpu.device.limits().max_texture_dimension_2d,
-                options,
-                &display,
-            )
-            .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let display = if matches!(policy.options.color, DisplayColor::Hdr { .. }) {
+            surface.display_hdr_info(&gpu.adapter)
+        } else {
+            wgpu::DisplayHdrInfo::default()
         };
-        let (config, paper_white) = color(&surface)?;
-        Ok(gpu.errors.if_live(|| {
+        let (config, paper_white) = config_from_capabilities_with_policy(
+            &caps,
+            size,
+            gpu.device.limits().max_texture_dimension_2d,
+            policy,
+            &display,
+        )
+        .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))?;
+        if !checked_surface_configuration(&gpu.device, &gpu.errors, || {
             surface.configure(&gpu.device, &config);
-            let hdr = config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
-            let pass = native_pass(&gpu.renderer, config.format, hdr, paper_white);
-            let clear_color = window_clear(options.clear_color, config.format, hdr, paper_white);
-            Self {
-                pass,
-                surface,
-                config,
-                clear_color,
-                paper_white,
-            }
+        })
+        .await?
+        {
+            return Ok(None);
+        }
+        let hdr = config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
+        let pass = native_pass(&gpu.renderer, config.format, hdr, paper_white);
+        let clear_color = window_clear(policy.options.clear_color, config.format, hdr, paper_white);
+        Ok(Some(Self {
+            pass,
+            surface,
+            config,
+            clear_color,
+            paper_white,
         }))
     }
 }

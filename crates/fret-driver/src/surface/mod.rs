@@ -1,5 +1,6 @@
 //! Shared backend resources and per-presentation attachments, independent of the desktop shell.
 
+mod backoff;
 #[cfg(feature = "backend-cpu")]
 mod cpu;
 #[cfg(feature = "backend-wgpu")]
@@ -10,6 +11,7 @@ mod slots;
 mod swapchain;
 mod textures;
 
+pub use backoff::{BackoffAction, SurfaceAcquireOutcome, SurfaceBackoff};
 #[cfg(feature = "backend-wgpu")]
 pub use slots::CompositorFrame;
 #[cfg(feature = "backend-wgpu")]
@@ -30,9 +32,11 @@ pub use gpu::{GPU_RECOVERY_ATTEMPTS, GPU_RETRY_DELAY, GPU_STABLE_PERIOD};
 #[cfg(feature = "backend-wgpu")]
 pub use gpu::{GpuOwnership, GpuRecovery};
 #[cfg(feature = "backend-wgpu")]
-pub use swapchain::{GpuOptions, WindowGpu};
+pub use swapchain::{GpuOptions, SwapchainPolicy, WindowGpu};
 #[cfg(feature = "backend-wgpu")]
-pub use swapchain::{config_from_capabilities, native_pass, window_clear};
+pub use swapchain::{
+    config_from_capabilities, config_from_capabilities_with_policy, native_pass, window_clear,
+};
 
 #[cfg(feature = "backend-wgpu")]
 use crate::{HostSessionDriver, SurfaceId};

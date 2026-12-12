@@ -211,7 +211,7 @@ pub struct BackdropCapabilities {
     pub supported: bool,
     /// Backdrop capture requires a full-attachment, zero-origin viewport (narrower scissors are supported).
     pub requires_full_attachment_viewport: bool,
-    /// Whether root backdrop capture invokes host `RenderSlot` callbacks.
+    /// Whether root backdrop capture can replay host `RenderSlot` callbacks.
     pub captures_render_slots: bool,
     /// Whether custom screen-space projection matrices are supported for backdrop passes.
     pub supports_custom_projection: bool,
@@ -284,7 +284,7 @@ impl RendererCapabilities {
         BackdropCapabilities {
             supported: self.backdrop,
             requires_full_attachment_viewport: true,
-            captures_render_slots: false,
+            captures_render_slots: self.backdrop,
             supports_custom_projection: false,
             attachments: self.attachments.clone(),
         }
@@ -641,7 +641,7 @@ mod tests {
         let supported = capabilities.backdrop_capabilities();
         assert!(supported.supported);
         assert!(supported.requires_full_attachment_viewport);
-        assert!(!supported.captures_render_slots);
+        assert!(supported.captures_render_slots);
         assert!(!supported.supports_custom_projection);
 
         let full = [0.0, 0.0, 1280.0, 720.0, 0.0, 1.0];

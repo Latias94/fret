@@ -154,7 +154,7 @@ impl RenderSlots {
     pub fn same_pass_callback<'a>(
         &'a mut self,
         mut placement: impl FnMut(u32) -> Option<(SurfaceId, u32)> + 'a,
-        target: PassTargetKey,
+        _target: PassTargetKey,
         hdr_white_scale: f32,
         (device, queue): (&'a wgpu::Device, &'a wgpu::Queue),
         placements: &'a mut Vec<CompositorLayerPlacement>,
@@ -172,20 +172,25 @@ impl RenderSlots {
                             bounds: slot.bounds,
                             scissor_px: slot.scissor_px,
                             hdr_white_scale,
-                            target,
+                            target: slot.target,
                             device,
                             queue,
                         },
                         pass,
                     ),
-                    SlotBinding::CompositorPlane => placements.push(CompositorLayerPlacement {
-                        surface,
-                        id,
-                        bounds: slot.bounds,
-                        visible_bounds_px: slot.scissor_px,
-                    }),
+                    SlotBinding::CompositorPlane if !slot.backdrop_prefix => {
+                        placements.push(CompositorLayerPlacement {
+                            surface,
+                            id,
+                            bounds: slot.bounds,
+                            visible_bounds_px: slot.scissor_px,
+                        });
+                    }
+                    SlotBinding::CompositorPlane => {}
                 }
-                recorded(surface);
+                if !slot.backdrop_prefix {
+                    recorded(surface);
+                }
             }
         }
     }

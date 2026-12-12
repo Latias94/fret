@@ -61,10 +61,13 @@ fn page_budget_counts_cleared_pages_until_recorded_draws_finish() {
             .unwrap();
     });
     drop(old);
-    assert!(matches!(
-        renderer.prepare(&mut replacement, &queue, &next, TARGET, super::SURFACE),
-        Err(RenderError::GlyphAtlasFull)
-    ));
+    let deferred = renderer
+        .prepare(&mut replacement, &queue, &next, TARGET, super::SURFACE)
+        .unwrap();
+    assert_eq!(
+        (deferred.glyph_instances, deferred.deferred_glyph_rasters),
+        (0, 1)
+    );
 
     let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
     assert_eq!(at(&pixels, 16, 16), [0, 0, 255, 255]);
@@ -124,10 +127,13 @@ fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
         Color::WHITE,
     );
     let fonts = font_resolver(|_| Some(regular_font(EMOJI)));
-    assert!(matches!(
-        renderer.prepare_with_resolver(&mut probe, &queue, &color, TARGET, super::SURFACE, &fonts),
-        Err(RenderError::GlyphAtlasFull)
-    ));
+    let deferred = renderer
+        .prepare_with_resolver(&mut probe, &queue, &color, TARGET, super::SURFACE, &fonts)
+        .unwrap();
+    assert_eq!(
+        (deferred.glyph_instances, deferred.deferred_glyph_rasters),
+        (0, 1)
+    );
 
     let small = filled_icon(12.0, super::RED);
     let stats = renderer
@@ -469,8 +475,81 @@ fn shared_atlas_grows_and_reclaims_hidpi_cjk_and_emoji_pages() {
             .prepare(&mut idle, &queue, &empty, TARGET, SURFACE)
             .unwrap(),
     );
+    assert!(renderer.glyph_atlas_page_count() > 0);
+    assert!(renderer.reclaim_unused_glyph_pages() > 0);
     assert_eq!(renderer.glyph_atlas_page_count(), 0);
-    assert_eq!(renderer.reclaim_unused_glyph_pages(), 0);
+}
+
+#[test]
+fn bounded_mixed_dpi_pressure_preserves_emoji_and_stops_evicting_at_the_tighter_limit() {
+    let cjk = FontRef::from_index(CJK, 0).unwrap().charmap();
+    let ids: Vec<_> = (0x4e00..0x4e00 + CJK_PER_SURFACE as u32)
+        .map(|codepoint| cjk.map(codepoint).unwrap_or_default().to_u32() as u16)
+        .collect();
+    let emoji = FontRef::from_index(EMOJI, 0)
+        .unwrap()
+        .charmap()
+        .map('😀')
+        .unwrap()
+        .to_u32() as u16;
+    let mut list = surface_list(FontScope::new(next_font_namespace(), 0), &ids, emoji);
+    list.glyphs_mut().rotate_right(1);
+    list.glyphs_mut()[0].x = 40.0;
+    list.glyphs_mut()[0].y = 28.0;
+    let fonts = font_resolver(|id| match id {
+        0 => Some(regular_font(CJK)),
+        1 => Some(regular_font(EMOJI)),
+        _ => None,
+    });
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_glyph_atlas_budget(GlyphAtlasBudget {
+        max_pages: 2,
+        max_bytes: 5 * 1024 * 1024,
+    });
+    let mut limits = fret_wgpu::GpuAdmissionLimits::default();
+    limits.max_glyph_evictions_per_frame = 1;
+    renderer.set_gpu_admission_limits(limits);
+
+    let mut state = renderer.create_pass_state();
+    for scale in [1.0, 2.0, 1.5, 2.5] {
+        let surface = UiSurface::Offscreen {
+            width: WIDTH as f32 / SCALE,
+            height: HEIGHT as f32 / SCALE,
+            scale_factor: scale,
+        };
+        let stats = renderer
+            .prepare_with_resolver(&mut state, &queue, &list, TARGET, surface, &fonts)
+            .unwrap();
+        assert!(stats.glyph_evictions <= 1);
+        assert!(stats.glyph_instances > 0);
+        assert!(stats.deferred_glyph_rasters > 0);
+        assert_eq!(renderer.glyph_atlas_page_count(), 2);
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [fret_wgpu::ortho_projection(128.0, 128.0)],
+            (TARGET, None),
+        );
+        assert!(
+            pixels
+                .iter()
+                .take(32 * SIDE as usize)
+                .any(|&[red, green, blue, alpha]| {
+                    alpha > 64 && red.abs_diff(blue).max(green.abs_diff(blue)) >= 16
+                }),
+            "color emoji missing under pressure at scale {scale}"
+        );
+    }
+    limits.max_glyph_evictions_per_frame = 0;
+    renderer.set_gpu_admission_limits(limits);
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &fonts)
+        .unwrap();
+    assert_eq!(stats.glyph_evictions, 0);
+    assert!(stats.deferred_glyph_rasters > 0);
 }
 
 fn surface_list(scope: FontScope, cjk: &[u16], emoji: u16) -> DrawList {

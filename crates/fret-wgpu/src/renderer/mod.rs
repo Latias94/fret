@@ -57,7 +57,7 @@ pub use texture_transaction::TextureTransaction;
 use uniforms::Uniforms;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-fn noop_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+pub(crate) fn noop_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
     noop_device_with_limits(wgpu::Limits::default())
 }
 
@@ -186,6 +186,12 @@ pub enum RenderError {
     /// The queue could not provide writable staging memory for the instance upload.
     #[error("the queue could not stage the instance upload")]
     InstanceUploadFailed,
+    /// A caller-owned staging ring could not encode an upload.
+    #[error(transparent)]
+    Staging(#[from] crate::StagingError),
+    /// The pass needs staged uniforms for a different view, or staged backdrop parameters.
+    #[error("this recording needs a staging ring upload before it can draw")]
+    RingUploadRequired,
     /// Recording requires acknowledgement of the prepared state's outstanding staging upload.
     #[error("the staging upload must be submitted before drawing this pass state")]
     StagingUploadNotSubmitted,
@@ -321,7 +327,7 @@ pub struct FrameStats {
     pub backdrop_copy_bytes: u64,
     /// Peak texture bytes owned by this pass state's layer and backdrop prepasses.
     pub peak_offscreen_attachment_bytes: u64,
-    /// Atlas page evictions or recycles in the active public glyph cache.
+    /// Atlas page evictions or recycles across the active glyph caches.
     pub glyph_evictions: u32,
     /// Glyph raster requests deferred to the next preparation.
     pub deferred_glyph_rasters: u32,
@@ -423,7 +429,7 @@ struct PrepareSignature {
 
 #[derive(Debug)]
 struct PreparedPass {
-    queue: wgpu::Queue,
+    queue: Option<wgpu::Queue>,
     signature: PrepareSignature,
     surface: UiSurface,
     awaiting_staging_submission: bool,
@@ -512,6 +518,14 @@ impl UiPassState {
             }
         }
         self.last_stats = FrameStats::default();
+    }
+
+    fn clear_glyph_pins(&mut self) {
+        if let Some(pins) = Arc::get_mut(&mut self.glyph_pins) {
+            pins.pages.clear();
+        } else {
+            self.glyph_pins = Arc::default();
+        }
     }
 
     /// Number of backdrop captures required by the current screen pass.
@@ -695,7 +709,7 @@ impl WgpuUiRenderer {
         state
     }
 
-    fn empty_glyph_atlas(&self) -> GlyphAtlas {
+    pub(crate) fn empty_glyph_atlas(&self) -> GlyphAtlas {
         GlyphAtlas::new(
             &self.textures_layout,
             &self.sdf_layout,
@@ -738,6 +752,7 @@ impl WgpuUiRenderer {
         let atlas = &mut self.atlas;
         atlas.collect_retired_pages();
         atlas.begin_frame();
+        atlas.max_evictions = self.admission_limits.glyph_evictions(None);
         struct PrewarmGuard<'a> {
             atlas: &'a mut GlyphAtlas,
             saved_max: u32,
@@ -775,7 +790,7 @@ impl WgpuUiRenderer {
                 )
                 .map(|_| ())
         });
-        guard.atlas.flush(queue);
+        guard.atlas.flush(queue)?;
         let rasterizations = guard.atlas.rasterizations;
         drop(guard);
         result.map(|()| rasterizations)
@@ -809,7 +824,7 @@ impl WgpuUiRenderer {
     }
 
     /// Releases atlas pages with no prepared or in-flight glyph tiles.
-    /// The next prepare also collects pages retired by a dropped pass state.
+    /// Preparation also collects pages retired by a dropped pass, at the per-frame cap.
     pub fn reclaim_unused_glyph_pages(&mut self) -> usize {
         if let Some(atlas) = self.private_atlas.as_mut() {
             atlas.reclaim_unused_pages();
