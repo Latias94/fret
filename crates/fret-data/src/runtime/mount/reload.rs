@@ -1018,6 +1018,12 @@ impl MountedBundle {
                 }
             }
         }
+        let mut undo_text_hashes = Vec::new();
+        for &(index, _) in plan.recycled.iter().flat_map(|row| &row.nodes) {
+            if let Some(hash) = self.nodes[index].projected_text_hash.take() {
+                undo_text_hashes.push((index, hash));
+            }
+        }
         let mut editors = Vec::new();
         let projected = self.flush_admitted(tree, store, None).and_then(|()| {
             let mut scratch = fret_core::runtime::FrameScratchBytes::default();
@@ -1033,6 +1039,9 @@ impl MountedBundle {
             Ok(())
         });
         if let Err(error) = projected {
+            for (index, hash) in undo_text_hashes {
+                self.nodes[index].projected_text_hash = Some(hash);
+            }
             for (frame, slot, value) in undo.into_iter().rev() {
                 self.instances[frame].parameters.insert(slot, value);
             }
