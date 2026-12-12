@@ -2,7 +2,8 @@ use std::{fs::File, io::BufWriter, path::Path, sync::mpsc, time::Duration};
 
 use fret_render::{DrawList, UiSurface};
 use fret_wgpu::{
-    FrameStats, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer, renderer::InstanceUpload,
+    FrameRingUpload, FrameStats, PassTargetKey, StagingRing, UiPassState, UiRenderPass,
+    WgpuUiRenderer,
 };
 
 use super::FrameOutput;
@@ -61,7 +62,7 @@ pub struct Offscreen {
     depth: Option<(wgpu::TextureView, wgpu::RenderPipeline)>,
     renderer: WgpuUiRenderer,
     state: UiPassState,
-    belt: wgpu::util::StagingBelt,
+    ring: StagingRing,
     size: [u32; 2],
 }
 
@@ -71,7 +72,7 @@ impl Offscreen {
         let renderer = WgpuUiRenderer::new(&device, &adapter)
             .map_err(|error| format!("unsupported Fret renderer device ({error:?})"))?;
         let state = renderer.create_pass_state();
-        let belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
+        let ring = StagingRing::with_chunk_size(&device, 2 * 1024 * 1024);
         let view = target(&device, size, FORMAT);
         let depth = caller_scene.then(|| (target(&device, size, DEPTH), scene_pipeline(&device)));
         Ok(Self {
@@ -82,7 +83,7 @@ impl Offscreen {
             depth,
             renderer,
             state,
-            belt,
+            ring,
             size,
         })
     }
@@ -119,26 +120,27 @@ impl Offscreen {
                 pass_target = pass_target.with_depth_format(DEPTH);
             }
             let mut upload_encoder = self.device.create_command_encoder(&Default::default());
+            self.ring.begin_frame().expect("begin staging ring");
             let staged = self
                 .renderer
-                .prepare_with_staging(
+                .prepare_with_ring(
                     &mut self.state,
                     &frame.list,
                     pass_target,
                     surface,
                     &frame.text,
-                    InstanceUpload {
-                        queue: &self.queue,
+                    FrameRingUpload {
                         encoder: &mut upload_encoder,
-                        belt: &mut self.belt,
+                        ring: &mut self.ring,
                     },
                 )
                 .expect("prepare offscreen UI");
             let stats = staged.stats();
-            self.belt.finish();
+            self.ring
+                .finish(&mut upload_encoder)
+                .expect("finish staging ring");
             let upload_submission = self.queue.submit([upload_encoder.finish()]);
             staged.submitted(&upload_submission);
-            self.belt.recall();
             totals(stats)
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -182,6 +184,9 @@ impl Offscreen {
                 timeout: None,
             })
             .expect("complete offscreen submission");
+        if frame.is_some() {
+            self.ring.recall().expect("recall staging ring");
+        }
         gpu
     }
 
