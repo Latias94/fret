@@ -851,6 +851,7 @@ struct Projection<'a> {
     semantic_role: Option<SemanticsRole>,
     semantic_label: Option<Option<smol_str::SmolStr>>,
     semantic_description: Option<Option<smol_str::SmolStr>>,
+    semantic_placeholder: Option<Option<smol_str::SmolStr>>,
     semantic_test_id: Option<Option<smol_str::SmolStr>>,
     semantic_value: Option<Option<smol_str::SmolStr>>,
     seeded_pseudo_mask: PseudoState,

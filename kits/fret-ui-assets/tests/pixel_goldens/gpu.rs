@@ -41,7 +41,7 @@ export component Scene() {
             offset_y: 40px,
             w: 32px,
             h: 24px,
-            isolation: true,
+            isolation: .isolate,
             bg: #ff0000,
             anchor: .top_start,
         ) {

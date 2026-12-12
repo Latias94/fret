@@ -1062,9 +1062,20 @@ impl Projection<'_> {
             Skin | Text | Content | RichText | Rich => (),
             // The portal publishes these properties when it resolves the layer.
             Layer | DismissOnEscape | DismissOnBackdrop | DismissOnBlur | DismissOnWheel => (),
+            Placeholder => {
+                if self.editor.is_some() {
+                    self.semantic_placeholder = Some(
+                        value
+                            .as_text()
+                            .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                            .filter(|text| !text.is_empty())
+                            .map(smol_str::SmolStr::new),
+                    );
+                }
+            }
             // The property bus forwards these values to the owning controller.
-            Min | Max | Value | ItemKey | Label | Placeholder | InspectorRow | Open | Closable
-            | Dirty | Expanded => (),
+            Min | Max | Value | ItemKey | Label | InspectorRow | Open | Closable | Dirty
+            | Expanded => (),
         }
         Ok(())
     }

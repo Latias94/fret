@@ -1492,6 +1492,7 @@ impl<'a> Projection<'a> {
             semantic_role: None,
             semantic_label: None,
             semantic_description: None,
+            semantic_placeholder: None,
             semantic_test_id: None,
             semantic_value: None,
             seeded_pseudo_mask: PseudoState::empty(),
@@ -2226,6 +2227,7 @@ impl<'a> Projection<'a> {
         if self.semantic_role.is_some()
             || self.semantic_label.is_some()
             || self.semantic_description.is_some()
+            || self.semantic_placeholder.is_some()
             || self.semantic_test_id.is_some()
             || self.semantic_value.is_some()
             || self.semantic_range.iter().any(Option::is_some)
@@ -2253,6 +2255,9 @@ impl<'a> Projection<'a> {
             }
             if let Some(description) = self.semantic_description {
                 semantics.description = description;
+            }
+            if let Some(placeholder) = self.semantic_placeholder {
+                semantics.placeholder = placeholder;
             }
             if let Some(test_id) = self.semantic_test_id {
                 semantics.test_id = test_id;

@@ -94,7 +94,7 @@ export component Glass() {
     stack(w: 64px, h: 48px, bg: #000000) {
         frame(w: 32px, h: 48px, bg: #ffffff)
         frame(
-            layer: "popover",
+            layer: .popover,
             offset_x: 16px,
             offset_y: 12px,
             w: 32px,
