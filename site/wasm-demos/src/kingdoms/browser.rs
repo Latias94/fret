@@ -7,6 +7,10 @@ use wasm_bindgen::{Clamped, JsCast, prelude::*};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
 #[allow(dead_code)]
+mod sprite_bundle {
+    include!(concat!(env!("OUT_DIR"), "/sprite_bundle.rs"));
+}
+#[allow(dead_code)]
 mod art {
     include!(concat!(env!("OUT_DIR"), "/kingdoms_art.rs"));
 }

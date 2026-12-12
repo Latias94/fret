@@ -430,6 +430,7 @@ dependencies = [
  "fret-ui-assets",
  "fret-wgpu",
  "js-sys",
+ "png",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",

@@ -1030,6 +1030,10 @@ fn escaped_text_input_does_not_reopen_or_claim_clipboard_before_keymap() {
     }
 
     // Plain typing still resumes editing after Escape.
-    let _ = tree.dispatch(input, InputEvent::TextCommit("!".into()), Default::default());
+    let _ = tree.dispatch(
+        input,
+        InputEvent::TextCommit("!".into()),
+        Default::default(),
+    );
     assert!(tree.is_text_editing(input));
 }

@@ -11,6 +11,8 @@ extern readonly preview_texture: AssetRef<Image> = "hud.viewport"
 
 extern readonly cooling: Bool = "hud.cooling"
 
+extern readonly warm: Bool = "hud.warm"
+
 action sandbox_cover() = "sandbox.cover"
 
 action sandbox_locale() = "sandbox.locale"
@@ -62,101 +64,108 @@ export component SandboxHud() {
     let locale_label = he ? "English" : "עברית"
     let cover_label = he ? "הזז מחסום" : "Move occluder"
 
-    hud_layer(w: 100vw, h: 100vh, hit: .passthrough, color: $hud.foreground) {
-        col &card(
+    hud_layer(w: 100vw, h: 100vh, hit: .passthrough, color: $hud.foreground)
+        @theme(apply: warm ? amber : null) {
+        stack &card(
             key: "card",
             w: clamp(0px, 100% - 48px, 356px),
             anchor: .top_start,
             offset_x: 24px,
             offset_y: 24px,
-            pad: 16px,
-            gap: 10px,
-            bg: #192d40,
-            bg_image: {
-                src: atlas,
-                slice: {
-                    top: panel_insets.1,
-                    bottom: panel_insets.3,
-                    start: panel_insets.0,
-                    end: panel_insets.2,
-                },
-                tint: $hud.panel,
-            },
         ) {
-            text &title(
-                he ? "מערכות טיסה" : "Flight systems",
-                key: "title",
-                h: 32px,
-                font_size: 24px,
+            nine_slice(
+                w: .fill,
+                h: .fill,
+                hit: .none,
+                texture: atlas,
+                uv: card_uv,
+                nine_slice: panel_insets,
+                tint: $hud.panel,
             )
-            row(h: 76px, gap: 12px, align_y: .center) {
-                stack(w: 96px, h: 76px, hit: .none) {
-                    frame &cooldown(key: "cooldown", w: 80px, h: .fill, anchor: .center)
-                        @material("hud_glow.wgsl")
-                    frame &particles(key: "particles", w: 96px, h: .fill)
-                        @material("hud_particles.wgsl")
+            col(w: .fill, pad: 16px, gap: 10px) {
+                text &title(
+                    he ? "מערכות טיסה" : "Flight systems",
+                    key: "title",
+                    h: 32px,
+                    font_size: 24px,
+                )
+                row(h: 76px, gap: 12px, align_y: .center) {
+                    stack(w: 96px, h: 76px, hit: .none) {
+                        frame &cooldown(key: "cooldown", w: 80px, h: .fill, anchor: .center)
+                            @material("hud_glow.wgsl")
+                        frame &particles(key: "particles", w: 96px, h: .fill)
+                            @material("hud_particles.wgsl")
+                    }
+                    text &status(
+                        he ? (cooling ? "בטעינה" : "הפעימה מוכנה") : (
+                            cooling ? "Recharging" : "Pulse ready"
+                        ),
+                        key: "status",
+                        w: 1fr,
+                        h: 24px,
+                        font_size: 17px,
+                    )
                 }
-                text &status(
-                    he ? (cooling ? "בטעינה" : "הפעימה מוכנה") : (
-                        cooling ? "Recharging" : "Pulse ready"
-                    ),
-                    key: "status",
-                    w: 1fr,
-                    h: 24px,
-                    font_size: 17px,
+                row(gap: 8px) {
+                    button &pulse(key: "pulse", skin: SandboxControl, a11y_label: pulse_label) {
+                        on click => emit sandbox_pulse()
+                        text(pulse_label, selectable: false)
+                    }
+                    button &theme(key: "theme", skin: SandboxControl, a11y_label: theme_label) {
+                        on click => emit sandbox_theme()
+                        text(theme_label, selectable: false)
+                    }
+                }
+                row(gap: 8px) {
+                    button &locale(key: "locale", skin: SandboxControl, a11y_label: locale_label) {
+                        on click => emit sandbox_locale()
+                        text(locale_label, selectable: false)
+                    }
+                    button &cover(key: "cover", skin: SandboxControl, a11y_label: cover_label) {
+                        on click => emit sandbox_cover()
+                        text(cover_label, selectable: false)
+                    }
+                }
+                text(
+                    he ? "חצים לבחירה ולחצן אישור" : "D-pad + A  /  Arrows + Enter",
+                    h: 20px,
+                    font_size: 13px,
+                    color: $hud.muted,
                 )
             }
-            row(gap: 8px) {
-                button &pulse(key: "pulse", skin: SandboxControl, a11y_label: pulse_label) {
-                    on click => emit sandbox_pulse()
-                    text(pulse_label, selectable: false)
-                }
-                button &theme(key: "theme", skin: SandboxControl, a11y_label: theme_label) {
-                    on click => emit sandbox_theme()
-                    text(theme_label, selectable: false)
-                }
-            }
-            row(gap: 8px) {
-                button &locale(key: "locale", skin: SandboxControl, a11y_label: locale_label) {
-                    on click => emit sandbox_locale()
-                    text(locale_label, selectable: false)
-                }
-                button &cover(key: "cover", skin: SandboxControl, a11y_label: cover_label) {
-                    on click => emit sandbox_cover()
-                    text(cover_label, selectable: false)
-                }
-            }
-            text(
-                he ? "חצים לבחירה ולחצן אישור" : "D-pad + A  /  Arrows + Enter",
-                h: 20px,
-                font_size: 13px,
-                color: $hud.muted,
-            )
         }
-        col &preview(
+        stack &preview(
             key: "preview",
             w: 344px,
             h: 248px,
             anchor: .bottom_end,
             offset_x: -24px,
             offset_y: -24px,
-            pad: 12px,
-            gap: 4px,
             isolation: .isolate,
-            bg: #192d40,
-            bg_image: {
-                src: atlas,
-                slice: {
-                    top: panel_insets.1,
-                    bottom: panel_insets.3,
-                    start: panel_insets.0,
-                    end: panel_insets.2,
-                },
-                tint: $hud.preview,
-            },
         ) {
-            text(he ? "תצוגת הסצנה" : "Scene viewport", h: 20px, font_size: 14px, color: $hud.muted)
-            image &preview_image(preview_texture, key: "preview-image", w: .fill, h: 200px)
+            nine_slice(
+                w: .fill,
+                h: .fill,
+                hit: .none,
+                texture: atlas,
+                uv: preview_uv,
+                nine_slice: panel_insets,
+                tint: $hud.preview,
+            )
+            col(w: .fill, h: .fill, pad: 12px, gap: 4px) {
+                text(
+                    he ? "תצוגת הסצנה" : "Scene viewport",
+                    h: 20px,
+                    font_size: 14px,
+                    color: $hud.muted,
+                )
+                viewport &preview_image(
+                    texture: preview_texture,
+                    key: "preview-image",
+                    w: .fill,
+                    h: 200px,
+                )
+            }
         }
     }
 }

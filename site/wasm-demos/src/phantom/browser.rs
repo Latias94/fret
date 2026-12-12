@@ -9,6 +9,9 @@ use web_sys::HtmlCanvasElement;
 mod art;
 #[path = "../../../../crates/fret-host/examples/phantom_hud/mesh.rs"]
 mod mesh;
+mod sprite_bundle {
+    include!(concat!(env!("OUT_DIR"), "/sprite_bundle.rs"));
+}
 // The native HUD includes a probe used by its desktop-only GPU tests.
 #[cfg_attr(test, allow(dead_code))]
 mod hud {

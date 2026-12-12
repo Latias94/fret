@@ -4,19 +4,18 @@
 use std::{error::Error, sync::Arc};
 
 use fret_core::{
-    ActionId, ActiveInputDevice, ChangeSource, InputEvent, NavDirection, NodeId, NodeKind,
-    NodeStyle, PointerButton, PointerFilter, PointerId, Ray3, SeatId, UiAction, UiTree,
+    ActionId, ActiveInputDevice, ChangeSource, HapticKind, InputEvent, NavDirection, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId, Ray3, SeatId, UiAction, UiTree,
     WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad,
-    input::{CueTrigger, PointerPhase, UiCue},
+    input::{CueId, CueSpec, CueTrigger, PointerPhase, UiCue},
     layout::{Direction, EdgeInsets, LayoutPass, Length, Position, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
 };
 use fret_data::{
-    DataStore, PathId, UiValue,
+    DataStore, PathId, UiBlueprint, UiValue,
     i18n::{L10nRequest, Localizer},
-    parse_blueprint,
-    patch::{MountedBlueprint, mount_blueprint},
+    runtime::{BundleMaterialBinding, BundleMountOptions, FretBundle, MountedBundle},
 };
 use fret_render::{Color, Corners, DrawList, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
@@ -261,44 +260,151 @@ impl HudInput {
 fn mount_hud(
     source: &str,
     [glow, particles]: [MaterialId; 2],
-) -> Result<(UiTree, DataStore, MountedBlueprint)> {
+) -> Result<(UiTree, DataStore, MountedBundle)> {
+    const ATLAS_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    // Distinct 1x1 PNG (1x1 opaque white) so its blake3 digest never collides with ATLAS_PNG.
+    const VIEWPORT_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0B, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const SILENT_WAV: &[u8] =
+        b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
     tree.set_cue_capacity(64);
+    let manifest = "[package]\nname = 'sandbox_hud'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[assets]\ninclude = ['assets/*.png', 'assets/sandbox/*.wav']\n";
+    let files = vec![
+        ("fret.toml".to_owned(), manifest.as_bytes().to_vec()),
+        ("src/main.fret".to_owned(), source.as_bytes().to_vec()),
+        ("assets/atlas.png".to_owned(), ATLAS_PNG.to_vec()),
+        ("assets/viewport.png".to_owned(), VIEWPORT_PNG.to_vec()),
+        ("assets/sandbox/marker.wav".to_owned(), SILENT_WAV.to_vec()),
+    ];
+    let compiled = UiBlueprint::from_package_files("", files)
+        .map_err(|error| format!("{HUD_SOURCE} ({error})"))?
+        .compile(&[])
+        .map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
+    let bundle = FretBundle::from_fretb(
+        compiled
+            .fretb_bytes()
+            .ok_or("missing compiled HUD bundle")?,
+        &Default::default(),
+    )?;
+    let mut textures = Vec::new();
+    let mut atlas_asset = None;
+    let mut viewport_asset = None;
+    for id in 0..bundle.asset_count() {
+        let descriptor = bundle.asset(id).ok_or("missing asset descriptor")?;
+        let name = bundle
+            .string(descriptor.path_id)
+            .ok_or("missing asset path")?;
+        if name == "assets/atlas.png" {
+            textures.push((descriptor.digest, HUD_ATLAS));
+            atlas_asset = Some(u64::from(id));
+        } else if name == "assets/viewport.png" {
+            textures.push((descriptor.digest, VIEWPORT));
+            viewport_asset = Some(u64::from(id));
+        }
+    }
+    let mut extern_paths = Vec::new();
     for (name, value) in [
-        ("hud.atlas", UiValue::Texture(HUD_ATLAS)),
-        ("hud.card_uv", UiValue::Vec4([0.0, 0.0, 0.5, 1.0])),
-        ("hud.preview_uv", UiValue::Vec4([0.5, 0.0, 1.0, 1.0])),
-        ("hud.insets", UiValue::Vec4([7.0; 4])),
-        ("hud.viewport", UiValue::Texture(VIEWPORT)),
+        ("hud.atlas", UiValue::U64(atlas_asset.unwrap_or(0))),
+        (
+            "hud.card_uv",
+            UiValue::List(vec![0.0.into(), 0.0.into(), 0.5.into(), 1.0.into()].into()),
+        ),
+        (
+            "hud.preview_uv",
+            UiValue::List(vec![0.5.into(), 0.0.into(), 1.0.into(), 1.0.into()].into()),
+        ),
+        (
+            "hud.insets",
+            UiValue::List(vec![UiValue::Length(Length::Px(7.0)); 4].into()),
+        ),
+        ("hud.viewport", UiValue::U64(viewport_asset.unwrap_or(0))),
         ("hud.cooling", UiValue::Bool(false)),
+        ("hud.warm", UiValue::Bool(false)),
     ] {
         let path = store.path(name);
         let _ = store.set(path, value);
+        extern_paths.push(path);
     }
+    let mut materials = Vec::new();
     for (uri, id) in [(GLOW_SHADER, glow), (PARTICLE_SHADER, particles)] {
-        let path = store.path(&format!("$asset::{uri}"));
-        let _ = store.set(path, UiValue::I64(i64::from(id.0)));
+        let path = store.path(&format!("hud.material.{uri}"));
+        let binding = BundleMaterialBinding::new(uri, path, &[])?;
+        let generation = store
+            .material_registry_mut()
+            .register(id, binding.layout().clone())?;
+        let _ = store.set_registered_material(path, id, generation)?;
+        materials.push(binding);
     }
     store.set_localizer(Some(Box::new(Locale::English)));
-    let blueprint = parse_blueprint(source).map_err(|error| format!("{HUD_SOURCE} ({error})"))?;
-    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "SandboxHud", None)?;
+    let mounted = bundle.mount(
+        "SandboxHud",
+        &mut tree,
+        &mut store,
+        BundleMountOptions {
+            extern_paths: &extern_paths,
+            actions: &[
+                "sandbox.cover",
+                "sandbox.locale",
+                "sandbox.pulse",
+                "sandbox.theme",
+            ],
+            textures: &textures,
+            materials: &materials,
+            ..Default::default()
+        },
+    )?;
     tree.node_mut(mounted.root()).and_then(|mut node| {
         node.edit_style(|style| style.pointer_filter = PointerFilter::IgnoreSelf)
     })?;
+    for key in ["pulse", "theme", "locale", "cover"] {
+        if let Some(button) = find_node(&tree, mounted.root(), key) {
+            tree.set_cue(
+                button,
+                CueTrigger::Focus,
+                Some(CueSpec {
+                    cue: CueId("sandbox/focus".into()),
+                    haptic: HapticKind::None,
+                    param: None,
+                }),
+            );
+            tree.set_cue(
+                button,
+                CueTrigger::Click,
+                Some(CueSpec {
+                    cue: CueId("sandbox/activate".into()),
+                    haptic: HapticKind::Light,
+                    param: None,
+                }),
+            );
+        }
+    }
     Ok((tree, store, mounted))
 }
 
 struct Hud {
     layer: Layer,
     store: DataStore,
-    mounted: MountedBlueprint,
+    mounted: MountedBundle,
     cooldown_node: NodeId,
     particle_node: NodeId,
     #[cfg(not(target_arch = "wasm32"))]
     particle_material: MaterialId,
     cooling_path: PathId,
-    accent_path: PathId,
+    warm_path: PathId,
     cooldown: f32,
     burst_age: f32,
     warm: bool,
@@ -308,33 +414,35 @@ struct Hud {
 
 impl Hud {
     fn new(renderer: &WgpuUiRenderer, assets: Assets, materials: [MaterialId; 2]) -> Result<Self> {
-        let (tree, mut store, mounted) = mount_hud(&assets.hud, materials)?;
-        let cooling_path = store.path("hud.cooling");
+        let (tree, store, mounted) = mount_hud(&assets.hud, materials)?;
+        let cooling_path = store.find_path("hud.cooling").ok_or("missing cooling")?;
+        let warm_path = store.find_path("hud.warm").ok_or("missing warm")?;
         let root = mounted.root();
         let mut layer = Layer::new(renderer, tree, root);
         let hebrew = Blob::new(Arc::new(assets.hebrew));
-        if layer
+        let hebrew_families = layer
             .text
             .font_collection_mut()
-            .register_fonts(hebrew, None)
-            .is_empty()
-        {
+            .register_fonts(hebrew, None);
+        if hebrew_families.is_empty() {
             return Err(format!("{HEBREW_FONT} has no readable font faces").into());
         }
+        layer.text.font_collection_mut().append_generic_families(
+            GenericFamily::SansSerif,
+            hebrew_families.into_iter().map(|(id, _)| id),
+        );
         Ok(Self {
             cooldown_node: find_node(&layer.tree, root, "cooldown")
                 .ok_or("missing cooldown node")?,
             particle_node: find_node(&layer.tree, root, "particles")
                 .ok_or("missing particles node")?,
-            accent_path: store
-                .find_path(&mounted.namespace().qualify("$accent"))
-                .ok_or("missing accent token")?,
             layer,
             store,
             mounted,
             #[cfg(not(target_arch = "wasm32"))]
             particle_material: materials[1],
             cooling_path,
+            warm_path,
             cooldown: 0.0,
             burst_age: BURST,
             warm: false,
@@ -345,10 +453,7 @@ impl Hud {
 
     fn toggle_theme(&mut self) {
         self.warm = !self.warm;
-        let themes = self.warm.then_some("amber".into());
-        self.mounted
-            .set_themes(&mut self.layer.tree, &mut self.store, themes)
-            .expect("apply sandbox theme");
+        let _ = self.store.set(self.warm_path, UiValue::Bool(self.warm));
     }
 
     fn toggle_locale(&mut self) {
@@ -356,7 +461,13 @@ impl Hud {
             Locale::English => Locale::Hebrew,
             Locale::Hebrew => Locale::English,
         };
+        let (tag, dir) = match self.locale {
+            Locale::English => ("en", Direction::Ltr),
+            Locale::Hebrew => ("he", Direction::Rtl),
+        };
         self.store.set_localizer(Some(Box::new(self.locale)));
+        self.store.set_system_locale(Some(tag), dir);
+        self.layer.tree.set_root_language(dir, Some(tag.into()));
     }
 
     fn extract(&mut self, surface: UiSurface, dt: f32) {
@@ -369,9 +480,10 @@ impl Hud {
             .flush(&mut self.layer.tree, &mut self.store)
             .expect("flush sandbox HUD");
         let ready = 1.0 - self.cooldown / COOLDOWN;
-        let accent = match self.store.get(self.accent_path) {
-            Some(UiValue::Color(color)) => *color,
-            _ => ACCENT,
+        let accent = if self.warm {
+            Color::from_srgb8(0xff, 0xd2, 0x97, 0xff)
+        } else {
+            ACCENT
         };
         let mut particle_params = [[0.0; 4], accent.to_array()];
         particle_params[0][0] = self.burst_age / BURST;
@@ -1280,6 +1392,7 @@ impl Sandbox {
                     saturation: 1.0,
                 });
         }
+        self.renderer.mark_texture_updated(VIEWPORT);
         let overlay = self
             .hud
             .layer
@@ -2322,16 +2435,18 @@ mod native {
             ),
             "cooldown changes the shared glow shader output"
         );
-        assert_eq!(
-            sandbox.hud.layer.tree.kind(status),
-            Some(&NodeKind::Text("Recharging".into()))
-        );
+        assert!(matches!(
+            sandbox.hud.layer.tree.text_content(status),
+            Some(fret_core::text::TextContent::Plain("Recharging"))
+        ));
 
-        let tint = sandbox.hud.layer.tree.style(card).unwrap().tint;
+        let card_bg = sandbox.hud.layer.tree.children(card)[0];
+        let tint = sandbox.hud.layer.tree.style(card_bg).unwrap().tint;
         let remaining = sandbox.hud.cooldown;
         assert!(sandbox.pad(Pad::Move(NavDirection::Right), gamepad, seat));
         assert!(sandbox.pad(Pad::Confirm, gamepad, seat));
-        assert_ne!(sandbox.hud.layer.tree.style(card).unwrap().tint, tint);
+        sandbox.draw(view, 0.0);
+        assert_ne!(sandbox.hud.layer.tree.style(card_bg).unwrap().tint, tint);
         assert_eq!(sandbox.hud.layer.tree.focused_for_seat(seat), Some(theme));
         assert_eq!(sandbox.hud.cooldown, remaining);
         assert!(hud_bounds(sandbox, "pulse").x < hud_bounds(sandbox, "theme").x);
@@ -2343,10 +2458,10 @@ mod native {
             (layer.tree.root_locale(), layer.tree.root_direction()),
             (Some("he"), Direction::Rtl)
         );
-        assert_eq!(
-            layer.tree.kind(title),
-            Some(&NodeKind::Text("מערכות טיסה".into()))
-        );
+        assert!(matches!(
+            layer.tree.text_content(title),
+            Some(fret_core::text::TextContent::Plain("מערכות טיסה"))
+        ));
         assert_eq!(layer.tree.focused(), Some(locale));
         assert!(hud_bounds(sandbox, "pulse").x > hud_bounds(sandbox, "theme").x);
         assert!(
@@ -2374,10 +2489,10 @@ mod native {
         let [recharged, _] = sandbox.draw(view, COOLDOWN);
         assert_eq!(sandbox.hud.cooldown, 0.0);
         assert_eq!(recharged.custom_materials, 1);
-        assert_eq!(
-            sandbox.hud.layer.tree.kind(status),
-            Some(&NodeKind::Text("הפעימה מוכנה".into()))
-        );
+        assert!(matches!(
+            sandbox.hud.layer.tree.text_content(status),
+            Some(fret_core::text::TextContent::Plain("הפעימה מוכנה"))
+        ));
     }
 
     fn read_assets() -> Result<Assets> {

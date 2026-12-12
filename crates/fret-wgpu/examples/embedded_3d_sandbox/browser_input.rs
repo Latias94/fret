@@ -2,13 +2,17 @@ use std::fmt;
 
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, PhysicalKey, ShortcutPlatform, UiCue,
-    UiTree,
+    UiTree, layout::ViewportMetrics, paint::PaintCache,
 };
-use fret_data::{DataStore, patch::MountedBlueprint};
-use fret_render::{MaterialId, UiSurface};
+use fret_data::{
+    DataStore,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    runtime::MountedBundle,
+};
+use fret_render::{DrawList, MaterialId, UiSurface};
 use wasm_bindgen::prelude::{JsError, wasm_bindgen};
 
-use super::{HudInput, gamepad, layout_ui_frame, mount_hud, ui_text};
+use super::{HudInput, gamepad, mount_hud, ui_text};
 
 pub(super) fn shortcut_platform(platform: &str) -> ShortcutPlatform {
     let platform = platform.to_ascii_lowercase();
@@ -231,8 +235,10 @@ impl HudInput {
 pub struct BrowserInputProbe {
     tree: UiTree,
     store: DataStore,
-    mounted: MountedBlueprint,
+    mounted: MountedBundle,
     text: fret_core::text::TextLayoutCache,
+    paint: PaintCache,
+    list: DrawList,
     input: HudInput,
 }
 
@@ -253,6 +259,8 @@ impl BrowserInputProbe {
             store,
             mounted,
             text: ui_text(),
+            paint: PaintCache::new(),
+            list: DrawList::new(),
             input: HudInput::default(),
         };
         probe.frame(0.0)?;
@@ -268,7 +276,24 @@ impl BrowserInputProbe {
             height: 600.0,
             scale_factor: 1.0,
         };
-        layout_ui_frame(&mut self.tree, &mut self.text, surface, dt);
+        let input = SurfaceFrameInput::new(
+            self.mounted.root(),
+            ViewportMetrics::new([960.0, 600.0]),
+            1.0,
+            dt.max(0.0),
+        )
+        .for_surface(surface);
+        SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            paint_cache: &mut self.paint,
+            draw_list: &mut self.list,
+        }
+        .finish(input, |layout, tree, text| {
+            layout.layout(tree, text);
+            None
+        });
         Ok(())
     }
 

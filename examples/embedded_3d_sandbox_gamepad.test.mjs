@@ -149,7 +149,7 @@ export component SandboxHud() {
 
     choreography pulse(playing) {
         from false -> true {
-            cue(asset("sandbox/marker"), param: 0.75) at 350ms
+            cue("sandbox/marker", param: 0.75) at 350ms
         }
     }
 
