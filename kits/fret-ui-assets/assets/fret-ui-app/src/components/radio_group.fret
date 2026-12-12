@@ -1,0 +1,102 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { ChoiceItem } from "./select.fret"
+
+import { ChoiceControlSkin } from "./checkbox.fret"
+
+export component RadioGroup(
+    items: List<ChoiceItem>,
+    inout selected: RowKey? = null,
+    label: String = "Options",
+    orientation: String = "vertical",
+    activation: String = "automatic",
+    enter_activates: Bool = false,
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::RadioGroup {
+    event change(RowKey)
+    col(
+        key: "radio_options",
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=>? selected,
+        orientation: orientation,
+        activation: activation,
+        enter_activates: enter_activates,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+        labelled_by: &group_label,
+    ) as export part root: Skin<Paint, Typography> {
+        on change => {
+            if let key = selected {
+                emit self::change(key)
+            }
+        }
+        text &group_label(label, font_weight: 500, selectable: false)
+            as export part label: Skin<Paint, Typography>
+        flow(
+            w: 100%,
+            dir: orientation == "vertical" ? .col : .row,
+            wrap: orientation != "vertical",
+            gap: $AppTokens.space.xs,
+        ) {
+            for item in items key item.id {
+                row &option(
+                    key: "radio_option",
+                    w: orientation == "vertical" ? 100% : clamp(0px, .fit, 100%),
+                    skin: ChoiceControlSkin(invalid: aria_invalid),
+                    item_key: item.id,
+                    a11y_label: item.label,
+                    disabled: item.disabled,
+                    aria_invalid: aria_invalid,
+                ) as export part item: Skin<Paint, Typography> {
+                    when .pressed && !.disabled { bg: $AppTokens.accent.subtle }
+                    frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
+                        frame(
+                            key: "radio_indicator",
+                            w: 16px,
+                            h: 16px,
+                            anchor: .center,
+                            radius: $AppTokens.radius.pill,
+                            border: { width: 1px, color: $AppTokens.border.strong },
+                            bg: $AppTokens.surface.input,
+                            a11y: .decorative,
+                            hit: .none,
+                        )
+                            as export part indicator: Skin<Paint>
+                            @visual_from(&option, .checked, .invalid) {
+                            when .checked {
+                                bg: $AppTokens.accent.selection
+                                border_color: $AppTokens.accent.selection
+                            }
+                            when .invalid { border_color: $AppTokens.status.danger }
+                            frame(
+                                key: "radio_dot",
+                                w: 8px,
+                                h: 8px,
+                                anchor: .center,
+                                bg: $AppTokens.text.on_selection,
+                                radius: $AppTokens.radius.pill,
+                                opacity: 0.0,
+                                a11y: .decorative,
+                            ) as export part dot: Skin<Paint> @visual_from(&option, .checked) {
+                                when .checked { opacity: 1.0 }
+                            }
+                        }
+                    }
+                    text(
+                        item.label,
+                        key: "radio_caption",
+                        w: 1fr,
+                        overflow_wrap: .anywhere,
+                        selectable: false,
+                    )
+                }
+            }
+        }
+    }
+}

@@ -246,6 +246,7 @@ fn seed_workspace(store: &mut DataStore) {
 
 fn seed_craft(store: &mut DataStore) {
     seed_tabs(store);
+    StoryMotion::default().publish(store);
     list(
         store,
         "gallery.menu_items",

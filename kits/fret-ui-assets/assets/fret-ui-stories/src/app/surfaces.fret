@@ -1,0 +1,55 @@
+// fret-story {"schema": 1, "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "SparkBar", "CapacityMeter", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
+@fret(1)
+@story("app.surfaces")
+
+import "@fret_ui/app" as app
+
+export import "./_themes.fret"
+
+export component Story() {
+    state page: Int = 1
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 20dp,
+        gap: 12dp,
+        bg: $app::AppTokens.surface.base,
+    ) {
+        app::Breadcrumb(items: [{ id: 1u64, label: "Projects" }, { id: 2u64, label: "Atlas" }])
+        row(align_y: .center, gap: 8dp) {
+            app::Avatar(label: "Ada Lovelace", initials: "AL")
+            app::Tag(label: "Draft")
+            app::StatusIcon(tone: .Success)
+            app::Kbd(label: "Shift")
+        }
+        app::Carousel(
+            page <=> page,
+            slides: [{ id: 2u64, label: "Atlas" }, { id: 3u64, label: "Orion" }],
+        )
+        app::FileDropzone(
+            label: "Drag and drop workspace assets here, or browse",
+            hint: "Supports .toml, .json, .png, up to 200 MB",
+            show_browse: true,
+        )
+        app::Progress(value: 68.0, label: "Compiling assets")
+        app::CapacityMeter(
+            value: 7.2,
+            max: 16.0,
+            label: "Inline capacity meter",
+            value_text: "7.2 GB / 16.0 GB (45%)",
+        )
+        row(align_y: .center, gap: 16dp) {
+            app::SparkBar(value: 65.0, label: "Render pipeline", tone: "accent")
+            app::SparkBar(value: 85.0, label: "GPU allocator", tone: "warning")
+        }
+        app::Skeleton()
+        app::ScrollArea(h: 176dp) {
+            app::Empty(
+                title: "No recent files",
+                description: "Create a new scene or drop assets above to start.",
+                compact: true,
+                shortcut: "Ctrl+N",
+            )
+        }
+    }
+}

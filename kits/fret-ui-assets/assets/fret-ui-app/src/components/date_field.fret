@@ -1,0 +1,113 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { FieldSkin } from "./field.fret"
+
+import { DateTimeSegmentSkin } from "./time_picker.fret"
+
+export struct DateFieldSegment {
+    key: String,
+    text: String,
+    value: Int?,
+    min: Int,
+    max: Int,
+    step: Int,
+    active: Bool
+}
+
+export struct DateFieldView {
+    value: String?,
+    separator: String,
+    segments: List<DateFieldSegment>,
+    invalid: Bool,
+    error: String?
+}
+
+export component DateField(
+    view: DateFieldView,
+    label: String = "Date",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::DateField {
+    col(w: 100%, gap: $AppTokens.space.xs, ...root, a11y_label: label)
+        as export part root: Skin<Paint> {
+        text(label, selectable: false)
+        DateSegments(view: view) {
+            export part year = year
+            export part month = month
+            export part date_day = date_day
+        }
+        if view.invalid && view.error != null {
+            text(
+                view.error ?? "",
+                color: $AppTokens.status.danger_ink,
+                role: .alert,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part error: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component DateSegments(
+    view: DateFieldView,
+    year_label: String = "Year",
+    month_label: String = "Month",
+    day_label: String = "Day",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    row(
+        w: .fit,
+        skin: FieldSkin,
+        gap: 2px,
+        direction: .ltr,
+        align_y: .center,
+        ...root,
+        aria_invalid: view.invalid,
+    ) as export part frame: Skin<Paint> {
+        for segment, index in view.segments key segment.key {
+            if index > 0 {
+                text(
+                    view.separator,
+                    color: $AppTokens.text.muted,
+                    selectable: false,
+                    a11y: .decorative,
+                )
+            }
+            match segment.key {
+                "year" => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: year_label,
+                        aria_invalid: view.invalid,
+                        selectable: false,
+                    ) as export part year: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+                "month" => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: month_label,
+                        aria_invalid: view.invalid,
+                        selectable: false,
+                    ) as export part month: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+                _ => {
+                    text(
+                        segment.text,
+                        skin: DateTimeSegmentSkin,
+                        a11y_label: day_label,
+                        aria_invalid: view.invalid,
+                        selectable: false,
+                    ) as export part date_day: Skin<Paint, Typography> {
+                        when segment.active { bg: $AppTokens.accent.selection_subtle }
+                    }
+                }
+            }
+        }
+    }
+}

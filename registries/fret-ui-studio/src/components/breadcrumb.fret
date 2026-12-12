@@ -31,12 +31,13 @@ export component Breadcrumb(
     event select(RowKey)
 
     flow(
-        w: 1fr,
+        w: 100%,
         h: .fit,
         dir: .row,
         wrap: true,
         gap: $StudioTokens.space.xs,
         align_y: .center,
+        role: .group,
         a11y_label: label,
         ...root,
     ) as export part breadcrumb: Skin<Paint, Layout, A11y> {
@@ -45,10 +46,11 @@ export component Breadcrumb(
                 slot separator {
                     icon(
                         $Icons.chevron_right,
-                        size: 12dp,
+                        size: 12px,
                         color: $StudioTokens.text.muted,
+                        stroke_width: 3px,
                         a11y: .decorative,
-                    ) as part separator: Skin<Paint> {
+                    ) as part separator {
                         when .rtl { scale_x: -1.0 }
                     }
                 }
@@ -62,10 +64,10 @@ export component Breadcrumb(
                     color: $StudioTokens.text.primary,
                 ) as export part current: Skin<Paint, Typography>
             } else {
-                row(w: .fit, skin: BreadcrumbButtonSkin, a11y_label: item.label)
+                button(w: .fit, skin: BreadcrumbButtonSkin, a11y_label: item.label)
                     as part segment: Skin<Paint> {
-                    on press => emit self::select(item.id)
-                    text(item.label, truncate: true, selectable: false)
+                    on click => emit self::select(item.id)
+                    text(item.label, truncate: true, selectable: false, hit: .none)
                 }
             }
         }

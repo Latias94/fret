@@ -744,7 +744,7 @@ fn typography_projects_all_fields_and_reset_uses_the_host_baseline() {
                 assert_eq!(style.font_family.as_str(), "Ahem");
                 assert_eq!(style.font_size, if id == reset { expected } else { 40. });
                 assert_eq!(style.font_weight, FontWeight::new(650.));
-                assert_eq!(style.line_height, LineHeight::MetricsRelative(1.25));
+                assert_eq!(style.line_height, LineHeight::FontSizeRelative(1.25));
                 assert_eq!(style.alignment, Alignment::Center);
                 assert_eq!(style.font_style, FontStyle::Italic);
                 assert!(style.tabular_nums);
@@ -831,4 +831,92 @@ fn cancelling_a_snapshot_restores_layout_and_invalidates_old_receipts() {
     );
     assert!(!context.is_valid_in(&tree));
     assert_ne!(tree.begin_exit_snapshot(first, 1), Some(old));
+}
+
+#[test]
+fn set_text_color_overrides_inherited_theme_scope_foreground() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = tree
+        .spawn_child(root, NodeKind::Text("Heading".into()), NodeStyle::default())
+        .unwrap();
+    let inherited = Color::from_srgb8(0xEC, 0xEC, 0xEC, 0xFF);
+    let override_ink = Color::from_srgb8(0x11, 0x77, 0xCC, 0xFF);
+    tree.node_mut(root)
+        .unwrap()
+        .set_text_color(inherited)
+        .unwrap();
+    assert!(tree.project_node_typography(root, TextMetrics::default(), Flags::OVERRIDE_COLOR));
+    assert_eq!(tree.node_foreground(child), inherited);
+
+    tree.node_mut(child)
+        .unwrap()
+        .set_text_color(override_ink)
+        .unwrap();
+    assert_eq!(tree.node_foreground(child), override_ink);
+    assert_eq!(tree.node_foreground(root), inherited);
+}
+
+#[test]
+fn text_input_emits_authored_change_event_with_draft_and_suppresses_secrets() {
+    use std::sync::Arc;
+
+    use fret_core::{
+        DispatchOptions, EventKind, InputEvent, UiValue,
+        semantics::{SemanticsFlags, SemanticsNode},
+        text::TextEditConfig,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let focusable = NodeStyle::default().with(|style| {
+        style.focus_mode = FocusMode::All;
+    });
+    let plain = tree
+        .spawn_child(root, NodeKind::Text("".into()), focusable.clone())
+        .unwrap();
+    let secret = tree
+        .spawn_child(root, NodeKind::Text("".into()), focusable)
+        .unwrap();
+    tree.set_text_input(plain, Some(TextEditConfig::default()));
+    tree.set_text_input(secret, Some(TextEditConfig::default()));
+    tree.node_mut(secret)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+        ))
+        .unwrap();
+    let owner = Arc::new(());
+    tree.set_authored_event_handlers(
+        plain,
+        &[(EventKind::named("change"), 1)],
+        Arc::downgrade(&owner),
+    );
+    tree.set_authored_event_handlers(
+        secret,
+        &[(EventKind::named("change"), 2)],
+        Arc::downgrade(&owner),
+    );
+
+    assert!(tree.set_focus_in(root, plain));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("hi".into()),
+        DispatchOptions::default(),
+    );
+    let events = tree.take_authored_events();
+    assert!(events.iter().any(|(_, event)| {
+        event.handler == 1
+            && event.source == plain
+            && matches!(event.payload.as_ref(), Some(UiValue::Str(text)) if &**text == "hi")
+    }));
+
+    assert!(tree.set_focus_in(root, secret));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::TextCommit("pw".into()),
+        DispatchOptions::default(),
+    );
+    let events = tree.take_authored_events();
+    assert!(!events.iter().any(|(_, event)| event.handler == 2));
 }

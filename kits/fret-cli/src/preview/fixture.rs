@@ -12,6 +12,7 @@ use fret_data::{
     ColorScheme, DataStore, PathOrigin, PathPrivacy, SurfaceEnvironment, UiBlueprint, UiValue,
     blueprint::BlueprintManifest,
     i18n::{InputPrompt, L10nRequest, Localizer},
+    patch::MountedBlueprint,
     runtime::FretBundle,
 };
 use fret_render::{Color, TextureId};
@@ -412,6 +413,7 @@ fn mock_value(value: &Value, kind: Option<&str>) -> CliResult<UiValue> {
 
 pub(super) fn missing_host_data<'a>(
     manifest: &'a BlueprintManifest,
+    mounted: &MountedBlueprint,
     store: &DataStore,
     mock: &BTreeSet<String>,
 ) -> BTreeSet<&'a str> {
@@ -423,7 +425,9 @@ pub(super) fn missing_host_data<'a>(
             (!path.instance_local
                 && host_path(name)
                 && !mock.contains(name)
-                && store.find_path(name).and_then(|id| store.origin(id)) == Some(PathOrigin::Host))
+                && store.find_path(name).is_some_and(|id| {
+                    store.origin(id) == Some(PathOrigin::Host) && mounted.reads_path(id)
+                }))
             .then_some(name)
         })
         .collect()

@@ -1,0 +1,6 @@
+@fret(1)
+import { GameViewportTokens } from "./desktop.fret"
+
+export theme handheld for GameViewportTokens {
+    scale = 1.25
+}

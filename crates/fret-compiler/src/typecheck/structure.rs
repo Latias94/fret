@@ -29,6 +29,9 @@ const MOD_CAPS: u8 = CAP_PAINT | CAP_COMPOSITE | CAP_TYPOGRAPHY | CAP_TRANSFORM 
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
     pub(crate) entries: BTreeMap<Site, Vec<String>>,
+    pub(crate) row_template_entries: BTreeMap<Site, Vec<String>>,
+    pub(crate) row_templates: Vec<(usize, String, String)>,
+    pub(crate) internal_row_entries: BTreeSet<String>,
     pub(crate) export_parts: BTreeMap<(String, String), u8>,
     pub(crate) overrides: Vec<Override>,
     pub(super) verified_roots: BTreeMap<Site, ast::Node>,
@@ -222,8 +225,8 @@ fn capabilities(
 
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
     match property {
-        "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
-        | "cursor" | "visible" | "border_style" => CAP_PAINT,
+        "bg" | "bg_clip" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling"
+        | "pixel_snap" | "cursor" | "visible" | "border_style" | "stroke_width" => CAP_PAINT,
         "backdrop_blur"
         | "backdrop_saturation"
         | "box_shadow"
@@ -238,17 +241,16 @@ pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
         | "visible_ratio" | "visible_chars" | "visible_chars_mode" | "text_effect" => {
             CAP_TYPOGRAPHY
         }
-        "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
-            CAP_TRANSFORM
-        }
+        "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot"
+        | "origin_x" | "origin_y" | "mirror_rtl" => CAP_TRANSFORM,
         "a11y" | "role" | "tab_index" => CAP_A11Y,
-        "hit" => CAP_HIT,
+        "hit" | "hit_slop" | "touch_action" | "forward_focus" | "clear_text" => CAP_HIT,
         "w" | "h" | "size" | "len" | "min" | "max" | "aspect_ratio" | "display" | "overflow"
         | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index" | "align_x"
         | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align" | "self_align_x"
         | "self_align_y" | "self_cross_align" | "anchor" | "offset_x" | "offset_y" | "cols"
         | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span" | "split_scope" | "pad"
-        | "padding" | "margin" | "gap" | "safe_area" | "axis" | "overscroll"
+        | "reverse" | "padding" | "margin" | "gap" | "safe_area" | "axis" | "overscroll"
         | "ensure_visible_key" => CAP_LAYOUT,
         name if name.starts_with("aria_") || name.starts_with("a11y_") => CAP_A11Y,
         name if name.starts_with("radius") => CAP_PAINT,
@@ -1594,6 +1596,8 @@ fn animatable(property: &str) -> bool {
             | "scale_x"
             | "scale_y"
             | "pivot"
+            | "origin_x"
+            | "origin_y"
             | "offset_x"
             | "offset_y"
             | "gap"
@@ -3014,6 +3018,10 @@ pub(crate) fn check_structure(
     }
     let mut export_parts = BTreeMap::new();
     let mut entries = BTreeMap::<_, Vec<_>>::new();
+    let mut row_template_entries = BTreeMap::<Site, Vec<String>>::new();
+    let mut row_templates = Vec::new();
+    let mut internal_row_entries = BTreeSet::new();
+    let mut row_template_targets = BTreeSet::new();
     if let Some(package) = program
         .packages
         .get(program.root)
@@ -3033,12 +3041,112 @@ pub(crate) fn check_structure(
                 }
             }
         }
+        let mut used_entry_names: BTreeSet<String> = entries
+            .values()
+            .flat_map(|names| names.iter().cloned())
+            .collect();
+        let mut seen_refs = BTreeSet::new();
+        for &module in program.emission_modules() {
+            let Some(linked) = program.modules.get(module) else {
+                continue;
+            };
+            let source = Source { program, module };
+            let mut refs = Vec::new();
+            for node in linked.ast.syntax().descendants() {
+                let expr = match node.kind() {
+                    K::Actual => ast::Actual::cast(node)
+                        .filter(|arg| key(arg.key()).as_deref() == Some("row_template"))
+                        .and_then(|arg| actual_value(&arg)),
+                    K::Property => ast::Property::cast(node)
+                        .filter(|prop| key(prop.key()).as_deref() == Some("row_template"))
+                        .and_then(|prop| prop.value()),
+                    K::Param => ast::Param::cast(node)
+                        .filter(|param| param.name().map(name).as_deref() == Some("row_template"))
+                        .and_then(|param| param.default_value()),
+                    _ => None,
+                };
+                if let Some(expr) = expr {
+                    for sub in expr.syntax().descendants().filter_map(Expr::cast) {
+                        if let Some(token) =
+                            literal(&sub).filter(|t| matches!(t.kind(), K::String | K::Raw))
+                            && let Some(text) = fret_syntax::decode_string_literal(token.text())
+                            && !text.is_empty()
+                        {
+                            refs.push(text);
+                        }
+                    }
+                }
+            }
+            for authored in refs {
+                if !seen_refs.insert((module, authored.clone())) {
+                    continue;
+                }
+                let Some((origin, target)) = source.resolve(&authored) else {
+                    continue;
+                };
+                if target.kind() != K::Component {
+                    continue;
+                }
+                let Some(component) = ast::Component::cast(target.clone()) else {
+                    continue;
+                };
+                if component.type_params().is_some() {
+                    continue;
+                }
+                let target_site = origin.at(target);
+                row_template_targets.insert(target_site);
+                let rom_entry = if let Some(existing) =
+                    entries.get(&target_site).and_then(|names| names.first())
+                {
+                    existing.clone()
+                } else if let Some(existing) = row_template_entries
+                    .get(&target_site)
+                    .and_then(|names| names.first())
+                {
+                    existing.clone()
+                } else {
+                    let comp_name = component
+                        .name()
+                        .map(name)
+                        .unwrap_or_else(|| authored.clone());
+                    let preferred =
+                        if Some(module) == package.entry && !used_entry_names.contains(&authored) {
+                            authored.clone()
+                        } else if let Some(entry_mod) = package.entry
+                            && let Some(alias) = program.namespace_alias(entry_mod, origin.module)
+                            && !used_entry_names.contains(&format!("{alias}::{comp_name}"))
+                        {
+                            format!("{alias}::{comp_name}")
+                        } else {
+                            let pkg = program
+                                .modules
+                                .get(origin.module)
+                                .and_then(|m| program.packages.get(m.package))
+                                .map_or("module", |p| p.manifest.name.as_str());
+                            let base = format!("{pkg}::{comp_name}");
+                            if !used_entry_names.contains(&base) {
+                                base
+                            } else {
+                                format!("{base}@{}", origin.module)
+                            }
+                        };
+                    used_entry_names.insert(preferred.clone());
+                    internal_row_entries.insert(preferred.clone());
+                    row_template_entries
+                        .entry(target_site)
+                        .or_default()
+                        .push(preferred.clone());
+                    preferred
+                };
+                row_templates.push((module, authored, rom_entry));
+            }
+        }
     }
     lints::check_source_lints(program, &repeated, diagnostics);
     let overrides = check_overrides(program, &components, &frames, diagnostics);
     let mut verified_roots = BTreeMap::new();
     let mut delegated = BTreeSet::new();
-    let mut standalone = BTreeSet::new();
+    let mut standalone = row_template_targets;
     // Find helpers whose only use is as another component's controller root.
     // The controller itself is resolved while checking each call.
     for &site in ordered.iter().rev() {
@@ -3079,6 +3187,9 @@ pub(crate) fn check_structure(
     }
     Structure {
         entries,
+        row_template_entries,
+        row_templates,
+        internal_row_entries,
         export_parts,
         overrides,
         verified_roots,

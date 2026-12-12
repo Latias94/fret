@@ -557,7 +557,10 @@ export component App() {
         Some(&fret_render::ColorMatrix::saturate(0.25))
     );
     assert_eq!(tree.backdrop_saturation(decorated), 0.4);
-    assert_eq!(tree.key(mount.named_node("left").unwrap()), Some("42"));
+    assert_eq!(
+        tree.key(mount.named_node("left").unwrap()),
+        Some(fret_core::value::NodeKey::Unsigned(42).encode().as_str())
+    );
     let left = tree.bounds(mount.named_node("left").unwrap()).unwrap();
     let right = tree.bounds(mount.named_node("right").unwrap()).unwrap();
     assert_eq!(left.y, right.y, "flow(wrap: false) must not wrap children");

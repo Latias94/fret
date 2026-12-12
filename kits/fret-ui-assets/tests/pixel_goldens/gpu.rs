@@ -21,71 +21,54 @@ const SOLID: GoldenTolerance = GoldenTolerance {
 #[test]
 fn gpu_backdrop_mask_and_sdf_quad() {
     let mut ui = fixture(
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        template Scene {
-            box {
-                width: 96px
-                height: 72px
-                bg: #0000ff
-                box {
-                    position: "absolute"
-                    inset-left: 0px
-                    inset-top: 0px
-                    width: 48px
-                    height: 32px
-                    bg: #000000
-                }
-                box {
-                    position: "absolute"
-                    inset-left: 48px
-                    inset-top: 0px
-                    width: 48px
-                    height: 32px
-                    bg: #ffffff
-                }
-                box {
-                    position: "absolute"
-                    inset-left: 32px
-                    inset-top: 4px
-                    width: 32px
-                    height: 24px
-                    radius: 4
-                    backdrop-blur: 6
-                }
-                box {
-                    position: "absolute"
-                    inset-left: 8px
-                    inset-top: 40px
-                    width: 32px
-                    height: 24px
-                    isolate-layer: true
-                    bg: #ff0000
-                    box {
-                        position: "absolute"
-                        inset-left: 0px
-                        inset-top: 0px
-                        width: 16px
-                        height: 24px
-                        bg: #ffffff
-                        blend-mode: "dst-in"
-                    }
-                }
-                box {
-                    position: "absolute"
-                    inset-left: 56px
-                    inset-top: 40px
-                    width: 32px
-                    height: 24px
-                    radius: 7
-                    bg: #00ff00
-                    border-width: 3
-                    border-color: #ffff00
-                }
-            }
+export component Scene() {
+    stack(w: 96px, h: 72px, bg: #0000ff) {
+        frame(offset_x: 0px, offset_y: 0px, w: 48px, h: 32px, bg: #000000, anchor: .top_start)
+        frame(offset_x: 48px, offset_y: 0px, w: 48px, h: 32px, bg: #ffffff, anchor: .top_start)
+        frame(
+            offset_x: 32px,
+            offset_y: 4px,
+            w: 32px,
+            h: 24px,
+            radius: 4px,
+            backdrop_blur: 6px,
+            anchor: .top_start,
+        )
+        stack(
+            offset_x: 8px,
+            offset_y: 40px,
+            w: 32px,
+            h: 24px,
+            isolation: true,
+            bg: #ff0000,
+            anchor: .top_start,
+        ) {
+            frame(
+                offset_x: 0px,
+                offset_y: 0px,
+                w: 16px,
+                h: 24px,
+                bg: #ffffff,
+                blend_mode: .dst_in,
+                anchor: .top_start,
+            )
         }
-        "#,
+        frame(
+            offset_x: 56px,
+            offset_y: 40px,
+            w: 32px,
+            h: 24px,
+            radius: 7px,
+            bg: #00ff00,
+            border_width: 3px,
+            border_color: #ffff00,
+            anchor: .top_start,
+        )
+    }
+}
+"#,
         [96, 72],
         1.0,
         "en-US",
@@ -240,47 +223,37 @@ fn gpu_custom_material_and_interleaved_caller_pass() {
 #[test]
 fn gpu_cpu_parity_for_shared_primitives() {
     let mut ui = fixture(
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        template Scene {
-            box {
-                width: 112px
-                height: 72px
-                bg: #223249
-                box {
-                    position: "absolute"
-                    inset-left: 6px
-                    inset-top: 6px
-                    width: 48px
-                    height: 56px
-                    bg: #467c9d
-                    radius: 8
-                    clip-children: true
-                    border-width: 2
-                    border-color: #ffd396
-                    box {
-                        position: "absolute"
-                        inset-left: -8px
-                        inset-top: 19px
-                        width: 68px
-                        height: 28px
-                        bg: #e16f8cc0
-                    }
-                }
-                text {
-                    value: "Aa"
-                    position: "absolute"
-                    inset-left: 67px
-                    inset-top: 24px
-                    width: 34px
-                    font-size: 20px
-                    font-family: "Inter"
-                    color: #fef7eb
-                }
-            }
+export component Scene() {
+    stack(w: 112px, h: 72px, bg: #223249) {
+        stack(
+            offset_x: 6px,
+            offset_y: 6px,
+            w: 48px,
+            h: 56px,
+            bg: #467c9d,
+            radius: 8px,
+            overflow: .clip,
+            border_width: 2px,
+            border_color: #ffd396,
+            anchor: .top_start,
+        ) {
+            frame(offset_x: -8px, offset_y: 19px, w: 68px, h: 28px, bg: #e16f8cc0, anchor: .top_start)
         }
-        "#,
+        text(
+            "Aa",
+            offset_x: 67px,
+            offset_y: 24px,
+            w: 34px,
+            font_size: 20px,
+            font_family: "Inter",
+            color: #fef7eb,
+            anchor: .top_start,
+        )
+    }
+}
+"#,
         [112, 72],
         1.25,
         "en-US",

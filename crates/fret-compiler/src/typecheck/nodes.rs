@@ -102,9 +102,7 @@ const SPRITE: &[&str] = &[
 ];
 const ICON: &[&str] = &[
     "icon",
-    "icon_path",
     "path",
-    "value",
     "view_box",
     "fill",
     "stroke_width",
@@ -139,7 +137,7 @@ pub const ELEMENT_PROPERTIES: &[(&str, &[&str])] = &[
     ("sprite", SPRITE),
     ("nine_slice", SPRITE),
     ("viewport", VIEWPORT),
-    ("render_slot", &["id", "vertex_count"]),
+    ("render_slot", &["id"]),
     ("host_slot", &["key"]),
 ];
 
@@ -159,7 +157,7 @@ fn element_properties(tag: &str) -> Option<&'static [&'static str]> {
         "icon" => ICON,
         "sprite" | "nine_slice" => SPRITE,
         "viewport" => VIEWPORT,
-        "canvas" | "render_slot" | "render-slot" => &["id", "vertex_count"],
+        "canvas" | "render_slot" | "render-slot" => &["id"],
         "host_slot" => &["key"],
         _ => return None,
     })
@@ -227,6 +225,7 @@ pub const COMMON_PROPERTIES: &[&str] = &[
     // Paint, compositing and transforms.
     "skin",
     "bg",
+    "bg_clip",
     "bg_image",
     "outline",
     "opacity",
@@ -336,10 +335,13 @@ pub const COMMON_PROPERTIES: &[&str] = &[
     "aria_current",
     "aria_roledescription",
     "hit",
+    "hit_slop",
     "cursor",
     "focusable",
     "focus_mode",
     "autofocus",
+    "forward_focus",
+    "clear_text",
     "stop_propagation",
     "touch_action",
     "disabled",
@@ -530,6 +532,7 @@ const CURSOR_CASES: &[&str] = &[
 /// Closed dot-enum domains for built-in style, layout, media, and semantics properties.
 pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
     ("display", &["auto", "none", "contents"]),
+    ("bg_clip", &["border_box", "padding_box"]),
     ("border_style", &["solid", "dashed"]),
     ("direction", &["inherit", "ltr", "rtl"]),
     ("overflow", OVERFLOW_CASES),
@@ -578,6 +581,12 @@ pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
     ("a11y_role", ROLE_CASES),
     ("a11y_live", &["off", "polite", "assertive"]),
     ("aria_live", &["off", "polite", "assertive"]),
+    ("aria_orientation", &["horizontal", "vertical"]),
+    ("aria_sort", &["none", "ascending", "descending", "other"]),
+    (
+        "aria_current",
+        &["page", "step", "location", "date", "time"],
+    ),
     ("cursor", CURSOR_CASES),
     (
         "ime_purpose",
@@ -743,8 +752,7 @@ impl Controller {
             "PinInput" | "pin_input" => PinInput,
             "Slider" | "slider" => Slider,
             "DragNumber" | "drag_number" => DragNumber,
-            "Meter" => Meter,
-            "meter" if explicit => Meter,
+            "Meter" if explicit => Meter,
             "ScrollBar" | "scroll_bar" => ScrollBar,
             "ScrollArea" | "scroll_area" => ScrollArea,
             "SplitPane" | "split_pane" => SplitPane,
@@ -779,10 +787,14 @@ impl Controller {
         use Controller::*;
         Some(match (self, name) {
             (Toggle | Switch | MenuItemCheckbox | MenuItemRadio, "value")
-            | (Collapsible | Menu | Overlay, "open")
+            | (
+                Collapsible | Menu | Overlay | Select | Combobox | Autocomplete | CommandPalette,
+                "open",
+            )
             | (ToastViewport, "expanded") => TY_BOOL_ID,
             (Field | PinInput | InputCapture | RadialMenu, "value") => nullable(TY_STRING_ID),
-            (Meter | ScrollBar | SplitPane, "value") => TY_NUMBER_ID,
+            (Carousel, "page") => nullable(TY_INT_ID),
+            (Meter | ScrollBar | SplitPane | DragNumber, "value") => TY_NUMBER_ID,
             _ => return None,
         })
     }
@@ -812,8 +824,8 @@ impl Controller {
             (Tabs, "selection_fallback") => Keyword(&["adjacent", "recent"]),
             (Tabs, "keep_lifecycle") => Keyword(&["keep", "release", "destroy"]),
             (Tabs, "indicator_space") => Keyword(&["layout", "transformed"]),
-            (Button | HoldButton | RadialMenu, "cue_asset") => Exact(TY_ASSET_CUE_ID),
-            (Button | HoldButton | RadialMenu, "cue_haptic") => Keyword(&[
+            (Button | HoldButton | Form | RadialMenu, "cue_asset") => Exact(TY_ASSET_CUE_ID),
+            (Button | HoldButton | Form | RadialMenu, "cue_haptic") => Keyword(&[
                 "none",
                 "light",
                 "medium",
@@ -904,7 +916,7 @@ impl Controller {
             | (SlotTransfer, "enabled" | "preview_rejected" | "drop_rejected")
             | (InputCapture, "allow_modifiers")
             | (TextEdit, "multiline" | "secret") => Exact(TY_BOOL_ID),
-            (Slider | DragNumber | Meter, "min" | "max")
+            (Slider | DragNumber | Meter, "min" | "max" | "minimum" | "maximum")
             | (Slider | DragNumber | ScrollBar | ScrollArea | SplitPane, "step")
             | (DragNumber | Meter | ScrollBar | SplitPane, "value" | "default_value")
             | (HoldButton, "hold_ms" | "decay_rate")
@@ -1456,6 +1468,7 @@ impl Checker<'_> {
                     Listbox | Select | Combobox | ToggleGroup,
                     "change" | "select"
                 )
+                | (Accordion, "change")
                 | (CheckboxGroup | RadioGroup, "change")
                 | (Menu | MenuItem | MenuBar | CommandPalette, "select")
                 | (SlotTransfer, "pickup" | "cancel" | "transfer" | "preview")
@@ -1479,7 +1492,9 @@ impl Checker<'_> {
         }
         let row_key = match context.row_key {
             Some(ty) => ty,
-            None if needs_key => return dynamic(self, "RowKey type"),
+            None if needs_key && !(controller == Accordion && context.value.is_some()) => {
+                return dynamic(self, "RowKey type");
+            }
             None => TY_NULL_LITERAL,
         };
         let optional_key = nullable(row_key);
@@ -1538,6 +1553,17 @@ impl Checker<'_> {
                                 "multiple"
                             },
                         );
+                    }
+                }
+            }
+            (Accordion, "change") => {
+                if let Some(value) = context.value {
+                    &[("value", value)]
+                } else {
+                    match context.multiple {
+                        Some(true) => &[("keys", list(self, row_key)?)],
+                        Some(false) => &[("key", optional_key)],
+                        None => return dynamic(self, "multiple"),
                     }
                 }
             }

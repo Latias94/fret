@@ -2,49 +2,57 @@ use std::borrow::Cow;
 
 use fret_base::{CONTROL_TAGS, PartId};
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    SeatId,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, SeatId,
     input::PointerPhase,
     layout::{Direction, ViewportMetrics},
     semantics::{SemanticsFlags, SemanticsRole},
 };
-use fret_data::{
-    FieldKind, UiReflect, UiSchema, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-    fret_schema,
-};
+use fret_data::{FieldKind, UiReflect, UiSchema, UiValue, fret_schema};
 use fret_inspector::{
     DocumentId, InspectorController, InspectorTargets, ModelInspectorParts, TargetId, TargetRef,
-    color::ColorPickerParts,
 };
 use fret_render::{Affine2d, Color, DrawCmd, GlyphRunSource, PixelSnap, Rect};
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 use swash::{
     FontRef,
     scale::ScaleContext,
     zeno::{Angle, Transform},
 };
 
+use super::common::{control_for_part, inspector_model_types, inspector_store, unique};
+use crate::package_fixtures::{fixture, part};
+
 fn story(path: &str, size: (f32, f32)) -> FretTester {
-    let mut assets = BuiltinAssetProvider::new();
-    let uri = assets.package_roots().resolve(path).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded story {uri} must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::load(path);
     let mut ui =
         FretTester::mount(blueprint, "Story", size, &fret_tooling::standard_tags()).unwrap();
     ui.pump_until_settled().unwrap();
     ui
 }
 
-fn keyed(ui: &FretTester, key: &str) -> NodeId {
-    ui.tree.find_by_key(ui.root(), key).unwrap()
+fn high_contrast_story(path: &str, size: (f32, f32)) -> FretTester {
+    let blueprint = fixture(&format!(
+        r#"@fret(1)
+import {{ Story as Sample }} from "{path}"
+import {{ high_contrast }} from "@fret_ui/app/themes/high_contrast.fret"
+export component Story() {{
+    Sample() @theme(apply: high_contrast)
+}}
+"#
+    ));
+    let mut ui = FretTester::mount(blueprint, "Story", size, CONTROL_TAGS).unwrap();
+    ui.pump_until_settled().unwrap();
+    ui
 }
 
+#[track_caller]
+fn keyed(ui: &FretTester, key: &str) -> NodeId {
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+#[track_caller]
 fn bounds(ui: &FretTester, node: NodeId) -> Rect {
     ui.tree.visual_bounds(node).unwrap()
 }
@@ -75,18 +83,16 @@ fn key(ui: &mut FretTester, code: KeyCode) {
 
 #[test]
 fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
-    let mut ui = story("@fret-ui/stories/app/pin_input.fret", (560.0, 544.0));
+    let mut ui = high_contrast_story("@fret_ui/stories/app/pin_input.fret", (560.0, 544.0));
     ui.tree.set_root_language(Direction::Rtl, None);
     let mut viewport = ViewportMetrics::new([560.0, 544.0]);
     viewport.root_font_size *= 2.0;
     ui.set_viewport(viewport);
-    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["high_contrast".into()]))
-        .unwrap()
-        .unwrap();
-    let sample = keyed(&ui, "sample-code");
-    let pin = ui.tree.find_by_key(sample, "pin").unwrap();
-    let editor = ui.tree.find_by_key(pin, "pin_editor").unwrap();
-    let control = ui.base.control(pin).unwrap();
+    let editor = unique(
+        &ui,
+        Finder::Role(SemanticsRole::TextInput).within(Finder::TestId("sample-code")),
+    );
+    let control = control_for_part(&ui, editor);
     assert!(
         ui.tree
             .navigate_focus_for_seat(ui.root(), SeatId::PRIMARY, editor)
@@ -109,7 +115,18 @@ fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
             .windows(2)
             .all(|pair| bounds(&ui, pair[0]).x < bounds(&ui, pair[1]).x)
     );
-    let separator = ui.tree.find_by_key(pin, "pin_separator").unwrap();
+    let row = ui.tree.parent(slots[2]).unwrap();
+    let separator = ui
+        .tree
+        .children(row)
+        .iter()
+        .copied()
+        .find(|&node| {
+            ui.tree
+                .text_content(node)
+                .is_some_and(|text| text.as_str() == "–")
+        })
+        .expect("PIN separator");
     assert!(ui.tree.is_painted(separator));
     let divider = bounds(&ui, separator);
     let left = bounds(&ui, slots[2]);
@@ -121,13 +138,18 @@ fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
         ui.tree.style(slots[2]).unwrap().border_color,
         ui.tree.style(slots[3]).unwrap().border_color
     );
-    let frame = ui.tree.style(pin).unwrap().decoration.unwrap();
+    let frame = ui
+        .tree
+        .style(ui.tree.parent(editor).unwrap())
+        .unwrap()
+        .decoration
+        .unwrap();
     assert!(frame.ring_width > 0.0 && frame.ring_color.a > 0.0);
     let surface = Rect::new(0.0, 0.0, viewport.size[0], viewport.size[1]);
-    for key in ["sample-code", "invalid-code", "disabled-code"] {
+    for id in ["sample-code", "invalid-code", "disabled-code"] {
         assert!(
-            contains(surface, bounds(&ui, keyed(&ui, key))),
-            "{key} should fit at 2×"
+            contains(surface, bounds(&ui, unique(&ui, Finder::TestId(id)))),
+            "{id} should fit at 2×"
         );
     }
 
@@ -144,14 +166,14 @@ fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
             .len(),
         1
     );
-    let invalid = ui
-        .tree
-        .find_by_key(keyed(&ui, "invalid-code"), "pin_editor")
-        .unwrap();
-    let disabled = ui
-        .tree
-        .find_by_key(keyed(&ui, "disabled-code"), "pin_editor")
-        .unwrap();
+    let [invalid, disabled] = ["invalid-code", "disabled-code"].map(|id| {
+        let control = ui.base.control(unique(&ui, Finder::TestId(id))).unwrap();
+        ui.base
+            .state(control)
+            .unwrap()
+            .part(PartId("input"))
+            .unwrap()
+    });
     assert!(
         ui.tree
             .semantic_flags(invalid)
@@ -166,9 +188,9 @@ fn pin_entry_tracks_the_active_slot_and_completes_in_rtl() {
 
 #[test]
 fn tag_input_removes_chips_with_backspace_and_pointer() {
-    let mut ui = story("@fret-ui/stories/app/tag_input.fret", (560.0, 420.0));
-    let control = ui.base.control(keyed(&ui, "tags")).unwrap();
-    let editor = keyed(&ui, "tag_query");
+    let mut ui = story("@fret_ui/stories/src/app/tag_input.fret", (560.0, 420.0));
+    let editor = part(&ui, "input");
+    let control = control_for_part(&ui, editor);
     let design = Finder::Label("Remove Design").and(Finder::Role(SemanticsRole::Button));
     let qa = Finder::Label("Remove QA").and(Finder::Role(SemanticsRole::Button));
     assert_eq!(design.find(&ui.snapshot()).len(), 1);
@@ -177,7 +199,7 @@ fn tag_input_removes_chips_with_backspace_and_pointer() {
     key(&mut ui, KeyCode::Backspace);
     assert_eq!(
         ui.base.state(control).unwrap().accepted_value().as_list(),
-        Some(&[UiValue::from("Design")][..])
+        Some(&[UiValue::U64(1)][..])
     );
     assert!(qa.find(&ui.snapshot()).is_empty());
     ui.click(&design, true).unwrap();
@@ -196,22 +218,24 @@ fn tag_input_removes_chips_with_backspace_and_pointer() {
 
 #[test]
 fn tag_input_shows_selected_marks_and_all_story_results_at_double_text_scale() {
-    let mut ui = story("@fret-ui/stories/app/tag_input.fret", (560.0, 420.0));
+    let mut ui = high_contrast_story("@fret_ui/stories/app/tag_input.fret", (560.0, 420.0));
     let mut viewport = ViewportMetrics::new([560.0, 420.0]);
     viewport.root_font_size *= 2.0;
     ui.set_viewport(viewport);
     ui.tree.set_root_language(Direction::Rtl, None);
-    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["high_contrast".into()]))
-        .unwrap()
-        .unwrap();
-    let editor = keyed(&ui, "tag_query");
+    let editor = part(&ui, "input");
     focus(&mut ui, editor);
     key(&mut ui, KeyCode::Arrow(NavDirection::Down));
 
-    let popup = keyed(&ui, "tag_results");
+    let control = control_for_part(&ui, editor);
+    let popup = ui
+        .base
+        .state(control)
+        .unwrap()
+        .part(PartId("content"))
+        .unwrap();
     assert!(ui.tree.is_painted(popup));
     let viewport = bounds(&ui, ui.tree.children(popup)[0]);
-    let control = ui.base.control(keyed(&ui, "tags")).unwrap();
     let options: Vec<_> = ui
         .base
         .state(control)
@@ -249,12 +273,12 @@ fn tag_input_shows_selected_marks_and_all_story_results_at_double_text_scale() {
 
 #[test]
 fn studio_vector_scrub_sweeps_vertically_across_channels() {
-    let mut ui = story("@fret-ui/stories/studio/vector_scrub.fret", (640.0, 320.0));
-    let axes = keyed(&ui, "axes");
-    let [x, y, z] = ui.tree.children(axes) else {
-        panic!("expected three sibling scrub controls");
-    };
-    let controls = [*x, *y, *z].map(|node| ui.base.control(node).unwrap());
+    let mut ui = story(
+        "@fret_ui/stories/src/studio/vector_scrub.fret",
+        (640.0, 320.0),
+    );
+    let controls = ["Position X", "Position Y", "Position Z"]
+        .map(|label| control_for_part(&ui, unique(&ui, Finder::Label(label))));
     let handles = controls.map(|control| {
         let handle = ui
             .base
@@ -297,7 +321,7 @@ fn studio_vector_scrub_sweeps_vertically_across_channels() {
 
 #[test]
 fn game_pause_modal_stays_inside_the_play_pane() {
-    let mut ui = story("@fret-ui/stories/game/pause_menu.fret", (960.0, 360.0));
+    let mut ui = story("@fret_ui/stories/src/game/pause_menu.fret", (960.0, 360.0));
     let pane = keyed(&ui, "play-pane");
     let pause = keyed(&ui, "game-pause");
     let resume = keyed(&ui, "pause-resume");
@@ -322,38 +346,34 @@ fn game_pause_modal_stays_inside_the_play_pane() {
     assert!(ui.tree.portal_host(pause).is_none());
     ui.click(&Finder::Key("pause-open"), true).unwrap();
     ui.pump_until_settled().unwrap();
-    assert_eq!(bounds(&ui, pause), bounds(&ui, pane));
+    assert_eq!(bounds(&ui, keyed(&ui, "game-pause")), bounds(&ui, pane));
 }
 
 #[test]
 fn game_pause_host_dimensions_limit_the_modal_input_scope() {
     let source = br#"@fret(1)
-import "@fret-ui/game/components/pause_menu_shell.fret"
+
+import { PauseMenuShell } from "@fret_ui/game/components/pause_menu_shell.fret"
+
 action outside()
-export template Scene {
-    box {
-        width: 100%
-        height: 100%
-        button { key: "outside"; width: 80px; height: 30px; position: "absolute"; inset-left: 360px; label: "Outside"; on click => emit outside() }
+
+export component Scene() {
+    stack(w: 100%, h: 100%) {
+        button(key: "outside", w: 80px, h: 30px, offset_x: 360px, label: "Outside", anchor: .top_start) {
+            on click => emit outside()
+        }
         PauseMenuShell(host_width: 300px, host_height: 180px) {
-            slot content { button { key: "covered"; width: 80px; height: 30px; label: "Covered" } }
-            slot actions { button { key: "resume"; width: 100px; height: 26px; label: "Resume" } }
+            fill content {
+                button(key: "covered", w: 80px, h: 30px, label: "Covered")
+            }
+            fill actions {
+                button(key: "resume", w: 100px, h: 26px, label: "Resume")
+            }
         }
     }
 }
 "#;
-    let mut memory = MemoryAssetProvider::default();
-    memory
-        .insert("pause.fret", AssetBytes::Static(source))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(
-        &mut assets,
-        &fret_data::asset::AssetUri::new("pause.fret").unwrap(),
-    )
-    .unwrap() else {
-        panic!("expected the pause fixture to load");
-    };
+    let blueprint = crate::package_fixtures::fixture(std::str::from_utf8(source).unwrap());
     let mut ui = FretTester::mount(blueprint, "Scene", (480.0, 300.0), CONTROL_TAGS).unwrap();
     ui.pump_until_settled().unwrap();
     let host = keyed(&ui, "game-pause-host");
@@ -375,7 +395,7 @@ export template Scene {
 #[test]
 fn curtain_default_loading_text_meets_contrast() {
     let ui = story(
-        "@fret-ui/stories/game/transition_curtain.fret",
+        "@fret_ui/stories/src/game/transition_curtain.fret",
         (640.0, 360.0),
     );
     let curtain = keyed(&ui, "game-curtain");
@@ -390,17 +410,21 @@ fn curtain_default_loading_text_meets_contrast() {
     assert!((luminance(text) + 0.05) / (luminance(surface) + 0.05) >= 4.5);
 }
 
-const INSPECTOR: &[u8] = br#"@fret(1)
-import "@fret-ui/studio/components/workbench_inspector.fret"
-import "@fret-ui/studio/themes/dark.fret"
-action edit(InspectorEditRequest) = "test.inspector-edit"
+const INSPECTOR: &str = r#"
 
-template Fixture {
-    col {
-        width: 100vw
-        height: 100vh
-        padding: 12px
-        PropertyInspector(model: { document: 1u64, targets: [1u64] }, edit_request: edit)
+extern readonly selection: InspectorModel
+extern readonly rows: List<InspectorRow>
+extern readonly studio_model: StudioModel
+
+action edit(StudioEditRequest) = "test.inspector-edit"
+
+export component Fixture() {
+    col(w: 100vw, h: 100vh, pad: 12px) {
+        reflection_inspector &panel(model: selection, rows: rows, studio_model: studio_model, edit_request: "test.inspector-edit") {
+            PropertyInspector(model: studio_model) @theme(apply: studio_dark) {
+                on edit(value) => emit edit(value)
+            }
+        }
     }
 }
 "#;
@@ -433,31 +457,22 @@ impl InspectorTargets for SceneName {
 
 #[test]
 fn workbench_editors_preserve_full_glyph_ink_at_double_text_scale() {
-    let builtin = BuiltinAssetProvider::new();
-    let uri = builtin
-        .package_roots()
-        .resolve("inspector-scale.fret")
-        .unwrap();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    memory
-        .insert(uri.as_str(), AssetBytes::Static(INSPECTOR))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("inspector fixture must load synchronously");
-    };
+    let blueprint = fixture(&format!(
+        "@fret(1)\nimport {{ PropertyInspector, InspectorModel as StudioModel, InspectorEditRequest as StudioEditRequest, studio_dark }} from \"@fret_ui/studio\"\n{}{INSPECTOR}",
+        inspector_model_types()
+    ));
     let mut viewport = ViewportMetrics::new([440.0, 320.0]);
-    let tags = [
-        CONTROL_TAGS,
-        &[
-            ModelInspectorParts::TAG_SPEC,
-            ColorPickerParts::tag("hdr_color_picker"),
-        ],
-    ]
-    .concat();
-    let mut ui = FretTester::mount(blueprint, "Fixture", viewport.size.into(), &tags).unwrap();
+    let tags = [CONTROL_TAGS, &[ModelInspectorParts::TAG_SPEC]].concat();
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Fixture",
+        viewport.size.into(),
+        &tags,
+        inspector_store(DocumentId(1), vec![TargetId(1)]),
+    )
+    .unwrap();
     ui.set_screen_overlay(true);
-    let inspector = keyed(&ui, "property-inspector");
+    let inspector = ui.mounted().unwrap().named_node("panel").unwrap();
     ui.with_mount(|tree, store, _, mount| {
         ModelInspectorParts::attach(tree, store, mount, inspector)
             .unwrap()
@@ -472,7 +487,10 @@ fn workbench_editors_preserve_full_glyph_ink_at_double_text_scale() {
     })
     .unwrap();
     ui.pump_until_settled().unwrap();
-    let editor = keyed(&ui, "inspector-text");
+    let editor = unique(
+        &ui,
+        Finder::Role(SemanticsRole::TextInput).and(Finder::Label("Name")),
+    );
     let original_height = bounds(&ui, editor).height;
 
     viewport.root_font_size *= 2.0;
@@ -480,17 +498,19 @@ fn workbench_editors_preserve_full_glyph_ink_at_double_text_scale() {
     focus(&mut ui, editor);
     assert!(bounds(&ui, editor).height > original_height);
     assert!(contains(
-        bounds(&ui, keyed(&ui, "property")),
+        bounds(&ui, part(&ui, "property")),
         bounds(&ui, editor)
     ));
     assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "Ắg");
     assert_editor_ink(&mut ui, editor, Color::from_srgb8(233, 61, 137, 255));
 
-    let filter = keyed(&ui, "inspector-filter");
+    let filter = part(&ui, "filter");
     focus(&mut ui, filter);
     assert!(ui.dispatch(InputEvent::TextCommit("Ắg".into())).consumed);
     ui.pump_until_settled().unwrap();
-    assert!(matches!(ui.tree.kind(filter), Some(NodeKind::Text(text)) if text.as_str() == "Ắg"));
+    assert!(
+        matches!(ui.tree.text_content(filter), Some(fret_core::text::TextContent::Plain(text)) if text == "Ắg")
+    );
     assert_editor_ink(&mut ui, filter, Color::from_srgb8(61, 137, 233, 255));
 }
 

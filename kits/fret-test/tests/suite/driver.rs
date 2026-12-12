@@ -7,23 +7,22 @@ use fret_data::{DataStore, MountId, UiValue, parse_blueprint, patch::MountOption
 use fret_test::{Dt, FretTester, Role, Selector, SemanticAction, TestError};
 
 const SOURCE: &str = r#"@fret(1)
+
 state count: Int = 0
+
 state roughness: Number = 0.25
-export template Test {
-    col {
-        key: "panel"
-        width: 100px
-        height: 80px
-        bg: #14181c
-        button { key: "save"; label: "Save"; width: 80px; height: 20px; bg: #ff0000; on click => set count = count + 1 }
-        button { label: "Save"; width: 80px; height: 20px; on click => set count = count + 2 }
-        drag_number &rough {
-            key: "rough"
-            value <=> roughness
-            min: 0.0
-            max: 1.0
-            box @part(handle) { width: 20px; height: 20px }
-            text_input @part(input) { aria-label: "Roughness"; width: 60px; height: 20px }
+
+export component Test() {
+    col(key: "panel", w: 100px, h: 80px, bg: #14181c) {
+        button(key: "save", a11y_label: "Save", w: 80px, h: 20px, bg: #ff0000) {
+            on click => set count = count + 1
+        }
+        button(a11y_label: "Save", w: 80px, h: 20px) {
+            on click => set count = count + 2
+        }
+        drag_number &rough(key: "rough", value <=> roughness, min: 0.0, max: 1.0) {
+            frame(w: 20px, h: 20px) as part handle
+            text_input(a11y_label: "Roughness", w: 60px, h: 20px) as part input
         }
     }
 }
@@ -158,24 +157,26 @@ fn semantic_and_captured_actions_share_the_committed_surface() {
     use fret_core::semantics::SemanticsFlags;
 
     let source = r#"@fret(1)
+
 state draft: String = ""
-template Main {
-    col { width: 240px; height: 220px
-        text_input { key: "editor"; value <=> draft; width: 180px; height: 24px }
-        collapsible { key: "detail"; default-open: false
-            button @part(trigger) { key: "expand"; label: "Details"; width: 90px; height: 24px }
-            box @part(content) { height: 24px }
+
+export component Main() {
+    col(w: 240px, h: 220px) {
+        text_input(key: "editor", value <=> draft, w: 180px, h: 24px)
+        collapsible(key: "detail", default_open: false) {
+            button(key: "expand", a11y_label: "Details", w: 90px, h: 24px) as part trigger
+            frame(h: 24px) as part content
         }
-        tabs { default-value: "first"
-            row @part(strip) { width: 240px; height: 24px
-                box @part(tab) { item-key: "first"; aria-label: "First"; flex-grow: 1 }
-                box @part(tab) { item-key: "second"; aria-label: "Second"; flex-grow: 1 }
+        tabs(default_value: "first") {
+            row(w: 240px, h: 24px) as part strip {
+                frame(item_key: "first", a11y_label: "First", w: 1fr) as part tab
+                frame(item_key: "second", a11y_label: "Second", w: 1fr) as part tab
             }
         }
-        scroll_view { key: "scroll"; scroll-axis: "vertical"; width: 180px; height: 64px
-            col { height: 200px; flex-shrink: 0
-                box { height: 176px; flex-shrink: 0 }
-                button { key: "end"; label: "End"; width: 140px; height: 24px }
+        scroll_view(key: "scroll", axis: .y, w: 180px, h: 64px) {
+            col(h: 200px) {
+                frame(h: 176px)
+                button(key: "end", a11y_label: "End", w: 140px, h: 24px)
             }
         }
     }
@@ -242,13 +243,24 @@ fn observations_redact_private_labels_and_reject_changed_store_revisions() {
     use fret_core::semantics::SemanticsFlags;
 
     let source = r##"@fret(1)
+
 extern name: String
-template Main {
-    col {
-        box { key: "public"; role: "button"; width: 80px; height: 20px; labelled-by: &caption }
-        text &caption { key: "hidden"; value: "private-caption" }
-        text_input { key: "private-field"; test-id: "private-id"; aria-label: "private-label"; secret: true; value: "private-value" }
-        text { value: name }
+
+export component Main() {
+    state private_value: Secret<String> = "private-value"
+    col() {
+        frame(key: "public", role: .button, w: 80px, h: 20px, labelled_by: &caption)
+        text &caption("private-caption", key: "hidden")
+        text_input(
+            key: "private-field",
+            test_id: "private-id",
+            a11y_label: "private-label",
+            value <=> private_value,
+            secret: true,
+            w: 80px,
+            h: 20px,
+        )
+        text(name)
     }
 }
 "##;

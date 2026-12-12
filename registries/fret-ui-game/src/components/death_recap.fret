@@ -22,8 +22,12 @@ export component DeathRecap(
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     col &recap(
+        key: "game-recap",
         skin: HudPanelSkin,
         w: clamp(0dp, 100%, $GameTokens.recap_width * $GameViewportTokens.scale),
+        pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+        gap: $GameTokens.space_xs,
+        line_height: 1.1x,
         hit: .none,
         role: .group,
         a11y_label: title,
@@ -34,10 +38,15 @@ export component DeathRecap(
             HudLabel(label: f"{killer_label} · {killer}", color: $GameTokens.signal.danger)
         }
         if lethal_source != "" {
-            HudLabel(label: f"{source_label} · {lethal_source}", color: $GameTokens.muted)
+            HudLabel(
+                label: f"{source_label} · {lethal_source}",
+                w: 100%,
+                truncate: false,
+                color: $GameTokens.muted,
+            )
         }
         if len(damage) > 0 {
-            col &breakdown(w: .fill, role: .list, gap: $GameTokens.space_sm)
+            col &breakdown(w: .fill, role: .list, gap: $GameTokens.space_xs)
                 as export part breakdown: Skin<Paint, Typography> {
                 for item in damage key item.id {
                     let fraction = clamp(0.0, item.share, 1.0)
@@ -62,8 +71,12 @@ export component DeathRecap(
             }
         }
         if respawn_countdown != "" {
-            frame &respawn(w: .fill, pad: $GameTokens.space_sm, bg: $GameTokens.band)
-                as export part respawn: Skin<Paint, Typography, Motion> {
+            row &respawn(
+                w: .fill,
+                pad_x: $GameTokens.space_sm,
+                pad_y: $GameTokens.space_xs,
+                bg: $GameTokens.band,
+            ) as export part respawn: Skin<Paint, Typography, Motion> {
                 HudLabel(
                     label: respawn_countdown,
                     color: $GameTokens.signal.warning,

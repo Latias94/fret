@@ -17,13 +17,13 @@ const ONE_MS: Duration = Duration::from_millis(1);
 const FRAME: Duration = Duration::from_millis(16);
 
 const TOAST_FIXTURE: &str = r#"@fret(1)
-template Scene {
-    col { width: 480px; height: 320px; padding-left: 80px; padding-top: 32px
-        toast_viewport { key: "deck"; width: 140px; default-expanded: true
-            queue-capacity: 1; visible-count: 1; flex-direction: "column"
-            row @part(item) { key: "slot"; width: 140px; height: 40px
-                box { key: "body"; width: 100px; height: 40px }
-                button @part(toast-dismiss) { key: "dismiss"; width: 40px; height: 40px }
+
+export component Scene() {
+    col(w: 480px, h: 320px, pad_start: 80px, pad_top: 32px) {
+        toast_viewport(key: "deck", w: 140px, default_expanded: true, queue_capacity: 1, visible_count: 1) {
+            row(key: "slot", w: 140px, h: 40px) as part item {
+                frame(key: "body", w: 100px, h: 40px)
+                button(key: "dismiss", w: 40px, h: 40px) as part toast_dismiss
             }
         }
     }
@@ -31,23 +31,22 @@ template Scene {
 "#;
 
 const MENU_FIXTURE: &str = r#"@fret(1)
+
 extern rtl: Bool
-template Scene {
-    col { width: 100vw; height: 100vh; direction: "ltr"; padding-top: 40px
-        padding-left: max(0, $(env.vw) - 420)
-        col { width: 120px
-            menu { key: "root-menu"
-                box @part(trigger) { key: "opener"; width: 120px; height: 30px }
-                col @part(content) { key: "main-panel"; width: 120px; height: 110px
-                    menu @part(entry) {
-                        box @part(trigger) { key: "invoker"; width: 120px; height: 60px
-                            direction: rtl ? "rtl" : "ltr"
-                        }
-                        box @part(content) { key: "submenu"; width: 100px; height: 45px
-                            box @part(item) { key: "leaf"; width: 100px; height: 45px }
+
+export component Scene() {
+    col(w: 100vw, h: 100vh, direction: .ltr, pad_top: 40px, pad_start: max(0px, $view.w - 420px)) {
+        col(w: 120px) {
+            menu(key: "root-menu") {
+                frame(key: "opener", w: 120px, h: 30px) as part trigger
+                col(key: "main-panel", w: 120px, h: 110px) as part content {
+                    menu() as part entry {
+                        frame(key: "invoker", w: 120px, h: 60px, direction: rtl ? .rtl : .ltr) as part trigger
+                        frame(key: "submenu", w: 100px, h: 45px) as part content {
+                            frame(key: "leaf", w: 100px, h: 45px) as part item
                         }
                     }
-                    box @part(item) { key: "sibling"; width: 120px; height: 32px }
+                    frame(key: "sibling", w: 120px, h: 32px) as part item
                 }
             }
         }
@@ -56,12 +55,13 @@ template Scene {
 "#;
 
 const CONTEXT_MENU_FIXTURE: &str = r#"@fret(1)
-template Scene {
-    col { width: 100%; height: 100%; padding: 32px
-        context_menu {
-            box @part(trigger) { key: "zone"; width: 220px; height: 48px }
-            col @part(content) { key: "panel"; width: 100px; height: 40px
-                box @part(item) { key: "item"; width: 100px; height: 40px }
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 32px) {
+        context_menu() {
+            frame(key: "zone", w: 220px, h: 48px) as part trigger
+            col(key: "panel", w: 100px, h: 40px) as part content {
+                frame(key: "item", w: 100px, h: 40px) as part item
             }
         }
     }

@@ -9,49 +9,24 @@ use fret_test::FretTester;
 
 const SOURCE: &str = r#"@fret(1)
 
-template Main {
-    scroll_view &scroll {
-        key: "scroll"
-        width: 180px
-        height: 64px
-        flex-direction: "column"
-        drag_number &number {
-            key: "number"
-            default-value: 10
-            step: 2
-            wheel-adjust: true
-            width: 160px
-            height: 32px
-            flex-shrink: 0
-            text_input &editor @part(input) {
-                key: "editor"
-                aria-label: "Quantity"
-                width: 96px
-                height: 32px
+component Quantity() wraps headless::DragNumber {
+    state quantity: Number = 10.0
+    row(key: "number", value <=> quantity, step: 2, wheel_adjust: true, w: 160px, h: 32px) {
+        text_input &editor(key: "editor", a11y_label: "Quantity", w: 96px, h: 32px) as part input
+        frame &handle(key: "handle", w: 48px, h: 32px) as part handle
+    }
+}
+
+export component Main() {
+    scroll_view &scroll(key: "scroll", w: 180px, h: 64px, axis: .y) {
+        col() {
+            Quantity()
+            toggle &toggle(key: "toggle", w: 60px, h: 32px) {
+                frame(a11y_label: "Enable", w: 60px, h: 32px) as part trigger
             }
-            box &handle @part(handle) {
-                key: "handle"
-                width: 48px
-                height: 32px
-            }
+            frame(w: 160px, h: 128px)
+            host_slot &external(key: "external")
         }
-        toggle &toggle {
-            key: "toggle"
-            width: 60px
-            height: 32px
-            flex-shrink: 0
-            box @part(trigger) {
-                aria-label: "Enable"
-                width: 60px
-                height: 32px
-            }
-        }
-        box {
-            width: 160px
-            height: 128px
-            flex-shrink: 0
-        }
-        host_slot &external { key: "external" }
     }
 }
 "#;
@@ -174,7 +149,10 @@ fn replacing_a_part_before_the_first_pump_detaches_its_previous_owner() {
     let mut ui = mount_unpumped();
     let previous = node(&ui, "handle");
     let owner = ui.base.part_owner(previous).unwrap();
-    let replacement = SOURCE.replace("key: \"handle\"", "key: \"replacement_handle\"");
+    let replacement = SOURCE.replace(
+        "&handle(key: \"handle\"",
+        "&replacement_handle(key: \"replacement_handle\"",
+    );
     ui.reload(parse_blueprint(&replacement).unwrap()).unwrap();
 
     let handle = node(&ui, "replacement_handle");
@@ -243,16 +221,10 @@ fn reload_reconciles_controls_before_the_next_frame_and_preserves_mount_changes(
         parse_blueprint(
             r#"@fret(1)
 
-template Main {
-    scroll_view &scroll {
-        key: "scroll"
-        checkbox &replacement {
-            key: "replacement"
-            default-value: true
-            box &check @part(trigger) {
-                key: "check"
-                aria-label: "Enable"
-            }
+export component Main() {
+    scroll_view &scroll(key: "scroll", axis: .y) {
+        checkbox &replacement(key: "replacement", value: true) {
+            frame &check(key: "check", a11y_label: "Enable") as part trigger
         }
     }
 }

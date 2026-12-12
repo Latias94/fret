@@ -1139,12 +1139,11 @@ mod tests {
     #[test]
     fn transparent_canvas_capture_matches_straight_alpha_cpu_pixels() {
         let source = r#"@fret(1)
-template Scene {
-    row {
-        width: 24px
-        height: 8px
-        box { width: 8px; height: 8px; bg: #fff; opacity: 0.85 }
-        box { width: 8px; height: 8px; bg: #0f0 }
+
+export component Scene() {
+    row(w: 24px, h: 8px) {
+        frame(w: 8px, h: 8px, bg: #fff, opacity: 0.85)
+        frame(w: 8px, h: 8px, bg: #0f0)
     }
 }
 "#;

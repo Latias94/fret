@@ -7,6 +7,7 @@ export component Alert(
     title: String = "Notice",
     description: String = "",
     tone: StatusTone = .Info,
+    show_actions: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
@@ -19,6 +20,7 @@ export component Alert(
         border: { width: 1px, color: status_border(tone) },
         text_style: $AppTokens.font.body,
         color: status_ink(tone),
+        a11y_live: tone == .Danger ? .assertive : .polite,
         ...root,
         role: match tone { .Danger => .alert, _ => .status },
         a11y_label: title,
@@ -33,8 +35,10 @@ export component Alert(
             }
             slot
         }
-        row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
-            slot actions
+        if show_actions {
+            row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions
+            }
         }
     }
 }

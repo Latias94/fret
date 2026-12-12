@@ -131,7 +131,7 @@ pub enum Locator<'a> {
         owner_key: &'a str,
         part: &'static str,
     },
-    /// A repeated part selected by its authored item key.
+    /// A repeated part selected by its authored item key, encoded with [`fret_base::RowKey::focus_key`].
     ItemPart {
         owner_key: &'a str,
         part: &'static str,

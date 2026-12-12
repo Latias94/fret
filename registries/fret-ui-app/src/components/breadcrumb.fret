@@ -38,7 +38,7 @@ export component Breadcrumb(
                     item.label,
                     color: $AppTokens.text.primary,
                     font_weight: 600,
-                    aria_current: "page",
+                    aria_current: .page,
                     selectable: false,
                 ) as export part current: Skin<Paint, Typography>
             } else if interactive {

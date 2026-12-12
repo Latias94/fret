@@ -1,5 +1,6 @@
+use fret_core::value::NodeKey;
 use fret_data::UiValue;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 
 /// A logical row or part identity. Numeric keys do not alias string keys.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -44,25 +45,19 @@ impl RowKey {
     pub fn focus_key(&self) -> SmolStr {
         match self {
             Self::String(value) if !value.starts_with('\0') => value.clone(),
-            Self::String(value) => format_smolstr!("\0{value}"),
-            Self::Int(value) => format_smolstr!("\0i{value}"),
-            Self::Uint(value) => format_smolstr!("\0u{value}"),
+            Self::String(value) => NodeKey::Text(value).encode(),
+            Self::Int(value) => NodeKey::Signed(*value).encode(),
+            Self::Uint(value) => NodeKey::Unsigned(*value).encode(),
         }
     }
 
     /// Decodes an address produced by [`Self::focus_key`].
     pub fn from_focus_key(value: &str) -> Option<Self> {
-        if let Some(encoded) = value.strip_prefix('\0') {
-            if encoded.starts_with('\0') {
-                Some(Self::from(encoded))
-            } else if let Some(value) = encoded.strip_prefix('i') {
-                value.parse().ok().map(Self::Int)
-            } else {
-                encoded.strip_prefix('u')?.parse().ok().map(Self::Uint)
-            }
-        } else {
-            Some(Self::from(value))
-        }
+        Some(match NodeKey::decode(value)? {
+            NodeKey::Text(value) => Self::from(value),
+            NodeKey::Signed(value) => Self::Int(value),
+            NodeKey::Unsigned(value) => Self::Uint(value),
+        })
     }
 }
 

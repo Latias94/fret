@@ -1,0 +1,41 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component Separator(
+    orientation: String = "horizontal",
+    label: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    flow(
+        dir: orientation == "vertical" ? .col : .row,
+        w: orientation == "vertical" ? .fit : 100%,
+        h: orientation == "vertical" ? 100% : .fit,
+        distribute: .center,
+        align_y: .center,
+        gap: $AppTokens.space.sm,
+        ...root,
+        role: .separator,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        frame(
+            w: orientation == "vertical" ? 1px : 1fr,
+            h: orientation == "vertical" ? 1fr : 1px,
+            bg: $AppTokens.border.subtle,
+            a11y: .decorative,
+        ) as export part line: Skin<Paint>
+        if label != "" {
+            text(
+                label,
+                font_size: $AppTokens.font.size_xs,
+                color: $AppTokens.text.secondary,
+                selectable: false,
+            ) as export part label: Skin<Paint, Typography>
+            frame(
+                w: orientation == "vertical" ? 1px : 1fr,
+                h: orientation == "vertical" ? 1fr : 1px,
+                bg: $AppTokens.border.subtle,
+                a11y: .decorative,
+            ) as export part line: Skin<Paint>
+        }
+    }
+}

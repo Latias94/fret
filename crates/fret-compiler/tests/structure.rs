@@ -830,3 +830,21 @@ export component Main(active: Bool = false) {
 }
 "#));
 }
+
+#[test]
+fn forward_referenced_global_state_resolves_across_component_declarations() {
+    let output = app(r#"
+export component App() {
+    col {
+        text(f"count: {global_count}")
+        frame {
+            on click => { set global_count = global_count + 1 }
+        }
+    }
+}
+
+state global_count: Int = 3
+"#);
+    clean(&output);
+    assert!(output.fretb.is_some());
+}

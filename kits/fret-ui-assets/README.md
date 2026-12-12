@@ -1,18 +1,23 @@
 # fret-ui-assets
 
-Embed the official `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons` packages with
-`BuiltinAssetProvider`. The provider serves static bytes through `fret_data::asset::AssetProvider`.
-The crate builds from its own `assets/` directory, and applications can load these packages
-without a registry directory at runtime.
+`BuiltinAssetProvider` embeds the official `@fret_ui/app`, `@fret_ui/studio`, `@fret_ui/icons`,
+`@fret_ui/game`, `@fret_ui/hud_recipes`, and `@fret_ui/stories` packages. It serves their exact
+registry bytes through `fret_data::asset::AssetProvider`, including `fret.toml` and all source
+and asset paths relative to each package root.
 
 ```rust
-use fret_data::asset::{AssetProvider, load_blueprint};
+use std::path::Path;
+use fret_data::asset::AssetProvider;
+use fret_tooling::project::EmbeddedPackages;
 use fret_ui_assets::BuiltinAssetProvider;
 
 let mut assets = BuiltinAssetProvider::new();
-let uri = assets.package_roots().resolve("@fret-ui/app/gallery.fret")?;
-let gallery = load_blueprint(&mut assets, &uri)?;
-let manifest = assets.manifest();
+let paths = assets.manifest().packages.iter()
+    .flat_map(|package| &package.assets)
+    .map(|asset| asset.uri.as_str());
+let packages = EmbeddedPackages::new(Path::new("registry"), &mut assets, paths)?;
+let uri = assets.package_roots().resolve("@fret_ui/app/src/gallery.fret")?;
+let gallery = packages.compile_entry(&uri, |_| None)?;
 ```
 
 Import a matching theme alongside the App or Studio catalog. Register the controller tags
@@ -37,18 +42,17 @@ overlay when replacing files in an embedded package.
 
 ## App core
 
-`@fret-ui/app/core.fret` exposes the App components that use Fret primitives and `fret-base`
-controls. The full `@fret-ui/app/index.fret` also exports `Calendar`, `DatePicker`, `TimePicker`,
+The package export `@fret_ui/app/core.fret` exposes the App components that use Fret primitives
+and `fret-base` controls. The root export `@fret_ui/app` also exports `Calendar`, `DatePicker`, `TimePicker`,
 `DataTable`, and `DataGrid`.
 
 ```fret
 @fret(1)
-import "@fret-ui/app/core.fret" as app
-theme dark {
-    import "@fret-ui/app/themes/dark.fret" as app
-}
+import { Button, dark } from "@fret_ui/app/core.fret"
 
-template Main { app::Button(label: "Apply") }
+export component Main() {
+    col() @theme(apply: dark) { Button(label: "Apply") }
+}
 ```
 
 Enable `app-core` to use `fret_ui_assets::app_core::CONTROL_TAGS` for linking,
@@ -61,22 +65,20 @@ fret-ui-assets = { version = "0.2", default-features = false, features = ["app-c
 
 ## Icons
 
-The catalog exports named SVG paths and the `Icon` template. Icons default to 16 logical
+The catalog exports named SVG assets and the `Icon` component. Icons default to 16 logical
 pixels, with a 1.5-unit stroke inside a 24 × 24 view box and round caps and joins. Set
-`color` with a token or a color literal such as `#2563eb`, or override `icon.default-color` in
-a subtree. Imports with aliases qualify both the template and the corresponding tokens.
+`color` with a token or a color literal such as `#2563eb`, or apply a theme for `Icons` to
+set its `default_color` within a subtree.
 
 ```fret
 @fret(1)
 
-import "@fret-ui/icons/index.fret" as icons
+import { Icon, Icons } from "@fret_ui/icons"
 
-template Main {
-    row {
-        icons::Icon(path: $(icons::icon.search))
-        icons::Icon(path: $(icons::icon.check), size: 24px, color: #2563eb) {
-            root { aria-label: "Complete" }
-        }
+export component Main() {
+    row() {
+        Icon(glyph: $Icons.search)
+        Icon(glyph: $Icons.check, size: 24px, color: #2563eb, a11y_label: "Complete")
     }
 }
 ```

@@ -4,40 +4,37 @@ use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{Role, TreeId},
 };
-use fret_base::TreeRow;
+use fret_base::{PartId, RowKey, TreeRow};
 use fret_core::{InputEvent, KeyCode, KeyStroke, NodeId, layout::Direction, text::TextLayoutCache};
 use fret_data::{
     DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     i18n::{L10nRequest, Localizer},
 };
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
-const SOURCE: &[u8] = br#"
-@fret(1)
-import "@fret-ui/app/components/field.fret" as app
-import "@fret-ui/studio/components/tree_outliner.fret" as studio
-import "@fret-ui/studio/themes/dark.fret"
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-}
+const SOURCE: &[u8] = br#"@fret(1)
+
+import "@fret_ui/app/components/field.fret" as app
+
+import "@fret_ui/studio/components/tree_outliner.fret" as studio
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
 
 extern field_label: String
-state samples: Int = 8
-state selection: String = "scene"
-action rename(Object) = "scene.rename"
 
-template Main {
-    box @theme(apply: dark) {
-        width: 400px
-        flex-direction: "column"
-        app::NumberField(label: field_label, value: samples)
-        studio::TreeOutliner(selection <=> selection, selection_mode: "single") {
-            on rename(request) => emit rename(request)
+state samples: Number? = 8.0
+
+state selection: List<RowKey> = [1u64]
+
+action rename(key: RowKey, label: String) = "scene.rename"
+
+export component Main() {
+    col(w: 400px) @theme(apply: dark) {
+        app::NumberField(label: field_label, value <=> samples)
+        studio::TreeOutliner(selection <=> selection, view_height: 144px) {
+            on rename(key: key, label: label) => emit rename(key, label)
         }
     }
 }
@@ -83,15 +80,7 @@ impl Localizer for Catalog {
 }
 
 fn mount_controls(store: DataStore) -> FretTester {
-    let uri = "official_l10n.fret";
-    let mut memory = MemoryAssetProvider::default();
-    memory.insert(uri, AssetBytes::Static(SOURCE)).unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new(uri).unwrap()).unwrap()
-    else {
-        panic!("official assets must be available synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(std::str::from_utf8(SOURCE).unwrap());
     FretTester::mount_with_store(
         blueprint,
         "Main",
@@ -111,29 +100,35 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
     let root = ui.root();
     let outline = ui.tree.find_by_key(root, "outline").unwrap();
     let control = ui.base.control(outline).unwrap();
-    let mut child = TreeRow::new("camera", "Camera");
-    child.parent = Some("scene".into());
+    let scene = RowKey::Uint(1);
+    let mut child = TreeRow::new_typed(2_u64, "Camera");
+    child.parent = Some(scene.clone());
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
-            [TreeRow::new("scene", "Scene"), child],
+            [TreeRow::new_typed(scene.clone(), "Scene"), child],
         )
         .unwrap();
     ui.pump(Duration::ZERO).unwrap();
 
-    let row = ui
-        .base
-        .tree_view(control)
-        .unwrap()
-        .row_node("scene")
-        .unwrap();
-    let fold = ui.tree.find_by_key(row, "fold").unwrap();
-    let [toggle] = ui.tree.children(fold) else {
-        panic!("expected a disclosure trigger");
+    let view = ui.base.tree_view(control).unwrap();
+    assert!(view.row_node_by_key(&scene).is_some());
+    let row_part = |part| {
+        ui.tree
+            .node_ids()
+            .find(|&node| {
+                view.row_typed_key(node) == Some(&scene)
+                    && ui
+                        .base
+                        .part_owner(node)
+                        .is_some_and(|owner| owner.part == PartId(part))
+            })
+            .unwrap_or_else(|| panic!("missing Scene row part {part}"))
     };
-    let editor = ui.tree.find_by_key(row, "rename").unwrap();
+    let toggle = row_part("trigger");
+    let editor = row_part("input");
     let targets = [
         (
             ui.tree.find_by_key(root, "number_decrease").unwrap(),
@@ -143,7 +138,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
             ui.tree.find_by_key(root, "number_increase").unwrap(),
             Role::Button,
         ),
-        (*toggle, Role::Button),
+        (toggle, Role::Button),
         (editor, Role::TextInput),
     ];
 

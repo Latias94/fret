@@ -38,6 +38,9 @@ pub(crate) struct Artifacts {
     pub(crate) mod_near_quota: Vec<&'static str>,
     pub(crate) host_types: HostTypes,
     pub(crate) node_sources: Vec<crate::NodeSource>,
+    pub(crate) row_templates: Vec<crate::RowTemplateEntry>,
+    pub(crate) internal_row_entries: Vec<String>,
+    pub(crate) icon_assets: Vec<([u8; 16], Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -180,12 +183,41 @@ pub(crate) fn encode(
     } else {
         Vec::new()
     };
+    let row_templates = if role == BundleRole::App {
+        checked
+            .structure
+            .row_templates
+            .iter()
+            .filter_map(|(module, reference, rom_entry)| {
+                let path = program.modules.get(*module)?.path.clone();
+                Some(crate::RowTemplateEntry {
+                    path,
+                    reference: reference.clone(),
+                    rom_entry: rom_entry.clone(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let internal_row_entries = if role == BundleRole::App {
+        checked.structure.internal_row_entries.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let snapshot = (role == BundleRole::App).then_some(AbiSnapshot {
         host_schema_hash: binding_hash,
         presentation_hash,
         export_parts: checked.structure.export_parts,
         exported_tokens: checked.tokens.exported,
     });
+    let icon_assets: Vec<_> = checked
+        .resources
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == 1)
+        .map(|asset| (asset.digest, asset.bytes.clone()))
+        .collect();
     let fretpak = if role == BundleRole::Mod && *pack_mod {
         Some(container::archive(
             &fretb,
@@ -215,6 +247,9 @@ pub(crate) fn encode(
         mod_near_quota,
         host_types,
         node_sources,
+        row_templates,
+        internal_row_entries,
+        icon_assets,
     })
 }
 

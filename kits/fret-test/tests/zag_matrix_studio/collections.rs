@@ -1,10 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fret_a11y::accesskit::{Action, Role};
-use fret_base::{ControlId, TreeRow, TreeViewSkin};
+use fret_base::{ControlId, RowKey, TreeRow, WriteOutcome};
 use fret_core::{
-    ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, NavDirection, NodeId, PointerId,
-    PseudoState, SeatId, UiAction,
+    ActiveInputDevice, ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode,
+    NavDirection, NodeId, PathId, PointerId, PseudoState, SeatId, UiAction,
     input::{DragKindId, DropTarget, DropZone, PointerPhase},
     layout::Direction,
     semantics::SemanticsRole,
@@ -14,45 +14,40 @@ use fret_render::BorderStyle;
 use fret_test::{FretTester, assert_retained_topology};
 
 use super::{
-    AccessFrame, center, click, down, keyed, labelled, labelled_role, mount, move_to, press,
-    replace_text, tick, up,
+    AccessFrame, center, click, control_part, down, keyed, labelled, labelled_role, mount, move_to,
+    press, reject, replace_text, tick, up,
 };
 
 const OUTLINE: &str = r#"
-import "@fret-ui/studio/components/tree_outliner.fret"
-extern selected: Value
-action rename_object(Object) = "studio.rename-object"
-action move_objects(Object) = "studio.move-objects"
+import "@fret_ui/studio/components/tree_outliner.fret"
+extern selected: List<RowKey>
+struct RenamedObject { key: RowKey; label: String }
+action rename_object(RenamedObject) = "studio.rename-object"
 "#;
 
-fn outliner(selected: &[&str]) -> (FretTester, ControlId) {
+const CAMERA: RowKey = RowKey::Uint(1);
+const LENS: RowKey = RowKey::Uint(2);
+const LIGHT: RowKey = RowKey::Uint(3);
+const WORLD: RowKey = RowKey::Uint(4);
+
+fn outliner(selected: &[RowKey]) -> (FretTester, ControlId) {
     let mut ui = mount(
         OUTLINE,
         r#"
-        TreeOutliner(selection <=> selected, view_height: 160) {
-            on rename(request) => emit rename_object(request)
-            on drop(request) => emit move_objects(request)
-        }
-        button("Outside A") { key: "outside-a"; width: 144px; height: 32px }
-        button("Outside B") { key: "outside-b"; width: 144px; height: 32px }
-        "#,
+TreeOutliner(selection <=> selected, view_height: 160px, row_capacity: 8, drag_kind: 41) {
+    on rename(key: key, label: label) => emit rename_object({ key: key, label: label })
+}
+button(a11y_label: "Outside A", key: "outside-a", w: 144px, h: 32px)
+button(a11y_label: "Outside B", key: "outside-b", w: 144px, h: 32px)
+"#,
         &[(
             "selected",
-            UiValue::List(selected.iter().copied().map(UiValue::from).collect()),
+            UiValue::List(selected.iter().map(RowKey::to_value).collect()),
         )],
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8)
-                .with_drag_kind(DragKindId(41)),
-        )
-        .unwrap();
-        base.set_tree_view_rows(tree, store, control, outliner_rows("Camera"))
+    ui.with_mount(|tree, store, base, _| {
+        base.set_tree_view_rows_by_key(tree, store, control, outliner_rows("Camera"))
             .unwrap();
     })
     .unwrap();
@@ -61,74 +56,119 @@ fn outliner(selected: &[&str]) -> (FretTester, ControlId) {
     (ui, control)
 }
 
-fn outliner_rows(camera_label: &str) -> [TreeRow; 4] {
+fn outliner_rows(camera_label: &str) -> [TreeRow<RowKey>; 4] {
     [
         TreeRow {
             expanded: true,
-            ..TreeRow::new("camera", camera_label)
+            ..TreeRow::new_typed(CAMERA, camera_label)
         },
         TreeRow {
-            parent: Some("camera".into()),
-            ..TreeRow::new("lens", "Lens")
+            parent: Some(CAMERA),
+            ..TreeRow::new_typed(LENS, "Lens")
         },
-        TreeRow::new("light", "Light"),
-        TreeRow::new("world", "World"),
+        TreeRow::new_typed(LIGHT, "Light"),
+        TreeRow::new_typed(WORLD, "World"),
     ]
 }
 
-fn row(ui: &FretTester, control: ControlId, key: &str) -> NodeId {
+fn row(ui: &FretTester, control: ControlId, key: RowKey) -> NodeId {
     ui.base
         .tree_view(control)
         .unwrap()
-        .row_node(key)
+        .row_node_by_key(&key)
         .expect("mounted outliner row")
+}
+
+#[track_caller]
+fn close_transaction(
+    actions: &[UiAction],
+    shown: PathId,
+    source: ChangeSource,
+    reason: ChangeReason,
+) -> &UiAction {
+    let [
+        UiAction::SetPath {
+            path: begin_path,
+            mode: EditMode::Absolute(UiValue::Bool(true)),
+            phase: EditPhase::Begin,
+            tx: begin_tx,
+            source_kind: begin_source,
+            reason: begin_reason,
+            ..
+        },
+        commit @ UiAction::SetPath {
+            path: commit_path,
+            mode: EditMode::Absolute(UiValue::Bool(false)),
+            phase: EditPhase::Commit,
+            tx: commit_tx,
+            source_kind: commit_source,
+            reason: commit_reason,
+            ..
+        },
+    ] = actions
+    else {
+        panic!("{source:?} {reason:?} close transaction: {actions:?}");
+    };
+    assert_eq!([*begin_path, *commit_path], [shown; 2]);
+    assert_eq!(begin_tx, commit_tx);
+    assert_eq!([*begin_source, *commit_source], [source; 2]);
+    assert_eq!([*begin_reason, *commit_reason], [reason; 2]);
+    commit
+}
+
+fn accept_close(ui: &mut FretTester, commit: &UiAction, shown: PathId) {
+    assert!(ui.store.set(shown, false.into()));
+    let revision = ui.store.revision(shown).unwrap();
+    assert!(ui.acknowledge_base_write(
+        commit,
+        WriteOutcome::Accepted {
+            canonical: false.into(),
+            revision,
+        },
+    ));
+    ui.pump_until_settled().unwrap();
 }
 
 #[test]
 fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
+    const LOCKED_TEXTURE: RowKey = RowKey::Uint(1);
+    const LINEN: RowKey = RowKey::Uint(2);
+
     for keyboard in [true, false] {
         let mut ui = mount(
             r#"
-            import "@fret-ui/studio/components/asset_picker_popover.fret"
+            import "@fret_ui/studio/components/asset_picker_popover.fret"
             extern shown: Bool
             extern query: String
             action show()
             action choose_asset(RowKey)
             "#,
             r#"
-            button("Before") { key: "before"; height: 28px }
-            AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear: false) {
-                on open => emit show()
-                on pick(id) => emit choose_asset(id)
-            }
-            "#,
+button(a11y_label: "Before", key: "before", h: 28px)
+AssetPickerPopover(open <=> shown, query <=> query, label: "Texture", can_clear: false) {
+    on open => emit show()
+    on pick(key: key) => emit choose_asset(key)
+}
+"#,
             &[("shown", false.into()), ("query", "".into())],
         );
         ui.store.set_system_locale(Some("ar"), Direction::Rtl);
-        let trigger = keyed(&ui, "asset-field");
+        let trigger = control_part(&ui, "popover", "trigger");
         let results = keyed(&ui, "asset_picker_results");
         let panel = keyed(&ui, "asset-picker-panel");
         let control = ui.base.control(results).unwrap();
-        ui.with_mount(|tree, store, base, mount| {
-            base.set_tree_view_rows(
+        ui.with_mount(|tree, store, base, _| {
+            base.set_tree_view_rows_by_key(
                 tree,
                 store,
                 control,
                 [
                     TreeRow {
                         disabled: true,
-                        ..TreeRow::new("locked", "Locked texture")
+                        ..TreeRow::new_typed(LOCKED_TEXTURE, "Locked texture")
                     },
-                    TreeRow::new("linen", "Linen"),
+                    TreeRow::new_typed(LINEN, "Linen"),
                 ],
-            )
-            .unwrap();
-            base.set_tree_view_skin(
-                tree,
-                store,
-                mount,
-                control,
-                TreeViewSkin::new(Arc::clone(mount.module()), "AssetPickerRow", 8),
             )
             .unwrap();
         })
@@ -173,7 +213,7 @@ fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
         assert_eq!(access.node(trigger).is_expanded(), Some(true));
         assert_eq!(access.update.focus, access.id(search));
         assert!(ui.tree.layers().contains(panel));
-        let [locked, linen] = ["locked", "linen"].map(|key| row(&ui, control, key));
+        let [locked, linen] = [LOCKED_TEXTURE, LINEN].map(|key| row(&ui, control, key));
         assert!(ui.tree.resolved_layout_direction(locked).is_rtl());
         assert!(access.node(locked).is_disabled());
         assert!(!access.node(locked).supports_action(Action::Click));
@@ -203,22 +243,45 @@ fn rtl_asset_picker_waits_for_host_open_and_escapes_to_its_default_trigger() {
         );
         press(&mut ui, KeyCode::Enter);
         let picks = ui.take_output().actions;
-        assert!(
-            matches!(picks.as_slice(), [UiAction::Trigger { action, payload: Some(key), seat: SeatId::PRIMARY, .. }]
-            if ui.store.action_interner().resolve(*action) == Some("choose_asset") && key.as_str() == Some("linen")),
-            "{picks:?}"
+        let [
+            UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(UiValue::Bool(false)),
+                phase: EditPhase::Commit,
+                tx: close_tx,
+                seat: SeatId::PRIMARY,
+                ..
+            },
+            UiAction::Trigger {
+                action,
+                payload: Some(key),
+                tx: pick_tx,
+                seat: SeatId::PRIMARY,
+                ..
+            },
+        ] = picks.as_slice()
+        else {
+            panic!("asset pick with close intent: {picks:?}");
+        };
+        assert_eq!(*path, shown);
+        assert_eq!(close_tx, pick_tx);
+        assert_eq!(
+            ui.store.action_interner().resolve(*action),
+            Some("choose_asset")
         );
+        assert_eq!(key, &LINEN.to_value());
+        assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(true)));
+        assert!(ui.tree.layers().contains(panel));
 
         press(&mut ui, KeyCode::Escape);
-        let requests = ui.take_output().actions;
-        assert!(
-            matches!(requests.as_slice(), [UiAction::SetPath {
-            path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
-        }] if *path == shown),
-            "{requests:?}"
+        let actions = ui.take_output().actions;
+        let commit = close_transaction(
+            &actions,
+            shown,
+            ChangeSource::Keyboard,
+            ChangeReason::Escape,
         );
-        assert!(ui.store.set(shown, false.into()));
-        ui.pump_until_settled().unwrap();
+        accept_close(&mut ui, commit, shown);
         let access = AccessFrame::read(&ui);
         assert_eq!(access.node(trigger).is_expanded(), Some(false));
         assert_eq!(access.update.focus, access.id(trigger));
@@ -233,18 +296,20 @@ fn default_asset_picker_trigger_proposes_close_on_click_and_keyboard_retry() {
     for keyboard in [true, false] {
         let mut ui = mount(
             r#"
-import "@fret-ui/studio/components/asset_picker_popover.fret"
+import "@fret_ui/studio/components/asset_picker_popover.fret"
 extern shown: Bool
 state query: String = ""
 action show()
 "#,
             r#"
-AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
+AssetPickerPopover(open <=> shown, query <=> query) {
+    on open => emit show()
+}
 "#,
             &[("shown", false.into())],
         );
         let shown = ui.store.path("shown");
-        let trigger = keyed(&ui, "asset-field");
+        let trigger = control_part(&ui, "popover", "trigger");
         let panel = keyed(&ui, "asset-picker-panel");
         click(&mut ui, trigger);
         assert!(matches!(
@@ -255,7 +320,7 @@ AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
         ui.pump_until_settled().unwrap();
         let search = labelled(&ui, "Search assets");
         assert_eq!(ui.tree.focused(), Some(search));
-        for accept_close in [false, true] {
+        for host_accepts_close in [false, true] {
             if keyboard {
                 assert!(ui.tree.set_focus_in(ui.root(), trigger));
                 press(&mut ui, KeyCode::Enter);
@@ -274,21 +339,20 @@ AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
                 tick(&mut ui);
             }
             let actions = ui.take_output().actions;
-            assert!(
-                matches!(actions.as_slice(), [UiAction::SetPath {
-                    path, mode: EditMode::Absolute(UiValue::Bool(false)), phase: EditPhase::Commit, ..
-                }] if *path == shown),
-                "keyboard={keyboard}, accept={accept_close}: {actions:?}"
-            );
+            let source = if keyboard {
+                ChangeSource::Keyboard
+            } else {
+                ChangeSource::Mouse
+            };
+            let commit = close_transaction(&actions, shown, source, ChangeReason::TriggerToggle);
             assert!(ui.tree.layers().contains(panel));
             assert_eq!(
                 AccessFrame::read(&ui).node(trigger).is_expanded(),
                 Some(true)
             );
-            if accept_close {
+            if host_accepts_close {
                 assert!(ui.tree.set_focus_in(ui.root(), search));
-                assert!(ui.store.set(shown, false.into()));
-                ui.pump_until_settled().unwrap();
+                accept_close(&mut ui, commit, shown);
                 assert_eq!(ui.tree.focused(), Some(trigger));
                 assert!(!ui.tree.layers().contains(panel));
                 assert_eq!(
@@ -296,6 +360,7 @@ AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
                     Some(false)
                 );
             } else {
+                assert!(reject(&mut ui, commit));
                 tick(&mut ui);
                 assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(true)));
                 assert!(ui.tree.layers().contains(panel));
@@ -308,11 +373,11 @@ AssetPickerPopover(open <=> shown, query <=> query) { on open => emit show() }
 #[test]
 fn outliner_keeps_multi_selection_when_primary_focus_dims_and_the_other_seat_moves() {
     const PEER: SeatId = SeatId(2);
-    let (mut ui, control) = outliner(&["camera", "light"]);
+    let (mut ui, control) = outliner(&[CAMERA, LIGHT]);
     let root = ui.root();
     let outline = keyed(&ui, "outline");
-    let [camera, light] = ["camera", "light"].map(|key| row(&ui, control, key));
-    let header = keyed(&ui, "header");
+    let [camera, light] = [CAMERA, LIGHT].map(|key| row(&ui, control, key));
+    let header = crate::package_fixtures::part(&ui, "header");
     let outside_a = keyed(&ui, "outside-a");
     let outside_b = keyed(&ui, "outside-b");
     assert!(ui.tree.set_focus_for_seat(root, PEER, outside_a));
@@ -365,9 +430,9 @@ fn outliner_keeps_multi_selection_when_primary_focus_dims_and_the_other_seat_mov
 
 #[test]
 fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_readback() {
-    let (mut ui, control) = outliner(&["camera"]);
+    let (mut ui, control) = outliner(&[CAMERA]);
     let outline = keyed(&ui, "outline");
-    let original = row(&ui, control, "camera");
+    let original = row(&ui, control, CAMERA);
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, outline));
     press(&mut ui, KeyCode::Home);
@@ -408,7 +473,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
         Some("studio.rename-object")
     );
     assert_eq!(*seat, SeatId::PRIMARY);
-    assert_eq!(fields["key"].as_str(), Some("camera"));
+    assert_eq!(fields["key"], CAMERA.to_value());
     assert_eq!(fields["label"].as_str(), Some("Main camera"));
     assert_eq!(ui.tree.focused(), Some(outline));
     assert_eq!(
@@ -417,7 +482,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
     );
 
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
@@ -426,7 +491,7 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
         .unwrap();
     tick(&mut ui);
     let access = AccessFrame::read(&ui);
-    assert_eq!(row(&ui, control, "camera"), original);
+    assert_eq!(row(&ui, control, CAMERA), original);
     assert_eq!(access.node(original).label(), Some("Main camera"));
     assert_eq!(
         access.node(outline).active_descendant(),
@@ -437,9 +502,9 @@ fn outliner_inline_rename_cancels_then_requests_the_same_key_and_accepts_host_re
 #[test]
 fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle() {
     let (mut ui, control) = outliner(&[]);
-    let source = row(&ui, control, "camera");
-    let descendant = center(&ui, row(&ui, control, "lens"));
-    let target = row(&ui, control, "world");
+    let source = row(&ui, control, CAMERA);
+    let descendant = center(&ui, row(&ui, control, LENS));
+    let target = row(&ui, control, WORLD);
     let start = center(&ui, source);
     let target_rect = ui.tree.visual_bounds(target).unwrap();
     let mut previous = descendant;
@@ -474,19 +539,6 @@ fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle
         1,
         "{accepted:?}"
     );
-    assert_eq!(
-        accepted
-            .iter()
-            .filter(|action| matches!(action,
-        UiAction::Trigger { action, payload: Some(UiValue::Object(fields)), .. }
-        if ui.store.action_interner().resolve(*action) == Some("studio.move-objects")
-            && fields["target"].as_str() == Some("world")
-            && fields["zone"].as_str() == Some("after")
-            && fields["sources"].as_list() == Some(&[UiValue::from("camera")][..])))
-            .count(),
-        1,
-        "{accepted:?}"
-    );
     assert_eq!(ui.tree.state_attr(target, "data-drop-zone"), None);
 
     down(&mut ui, start);
@@ -517,27 +569,35 @@ fn outliner_drop_zones_publish_before_inside_after_and_reject_a_descendant_cycle
 fn assets() -> FretTester {
     mount(
         r#"
-        import "@fret-ui/studio/components/asset_grid.fret"
+        import "@fret_ui/studio/components/asset_grid.fret"
         extern readonly rejected: Bool
-        state selected: Value = "atlas"
+        extern selected: RowKey?
         "#,
         r#"
-        AssetGrid(virtualized: true, selection <=> selected, view_height: 112, content_height: 96) {
-            row {
-                gap: 8px
-                AssetTile(label: "Atlas", asset_key: "atlas", draggable: true,
-                    drag_kind: 17, drag_handle: 1) { root { width: 100px; height: 80px } }
-                AssetTile(label: "River", asset_key: "river", drop_rejected: rejected) {
-                    root { width: 100px; height: 80px }
-                }
-                AssetTile(label: "Forest", asset_key: "forest") {
-                    root { width: 100px; height: 80px }
-                }
-            }
+AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content_height: 96px) {
+    fill virtual_rows {
+        row(gap: 8px) {
+            AssetTile(
+                label: "Atlas",
+                asset_key: 1u64,
+                draggable: true,
+                drag_kind: 17,
+                drag_handle: 1u64,
+                w: 100px,
+                h: 80px,
+            ) as part option = option
+            AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
+                as part option = option
+            AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px) as part option = option
         }
-        button("Outside") { key: "outside"; width: 100px; height: 32px }
-        "#,
-        &[("rejected", false.into())],
+    }
+}
+button(a11y_label: "Outside", key: "outside", w: 100px, h: 32px)
+"#,
+        &[
+            ("rejected", false.into()),
+            ("selected", RowKey::Uint(1).to_value()),
+        ],
     )
 }
 
@@ -663,32 +723,21 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     use fret_core::{KeyStroke, Modifiers};
 
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/tree_outliner.fret"
-        state picked: List<RowKey> = ["row-00"]"#,
-        "TreeOutliner(selection <=> picked, view_height: 96)",
-        &[],
+        r#"import "@fret_ui/studio/components/tree_outliner.fret"
+        extern picked: List<RowKey>"#,
+        "TreeOutliner(selection <=> picked, view_height: 96px, row_capacity: 8)",
+        &[("picked", UiValue::List([RowKey::Uint(1).to_value()].into()))],
     );
     let control = ui.base.control(keyed(&ui, "outline")).unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_tree_view_skin(
-            tree,
-            store,
-            mount,
-            control,
-            TreeViewSkin::new(Arc::clone(mount.module()), "TreeOutlinerRow", 8).with_overscan(0),
-        )
-        .unwrap();
-    })
-    .unwrap();
     let outline = keyed(&ui, "outline");
     let surface = ui.root();
-    let key = |index| format!("row-{index:02}");
+    let key = |index: u64| RowKey::Uint(index + 1);
     ui.base
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
-            (0..60).map(|index| TreeRow::new(key(index), key(index))),
+            (0..60).map(|index| TreeRow::new_typed(key(index), format!("row-{index:02}"))),
         )
         .unwrap();
     tick(&mut ui);
@@ -697,7 +746,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     press(&mut ui, KeyCode::Arrow(NavDirection::Down));
     let model = ui.base.tree_view(control).unwrap();
     let mounted_before: Vec<_> = (0..60)
-        .filter(|&index| model.row_node(&key(index)).is_some())
+        .filter(|&index| model.row_node_by_key(&key(index)).is_some())
         .collect();
     assert!(mounted_before.len() < 60);
     let stroke = KeyStroke::logical(
@@ -738,7 +787,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
             ui.base
                 .tree_view(control)
                 .unwrap()
-                .row_node(&key(index))
+                .row_node_by_key(&key(index))
                 .and_then(|node| ui.tree.occupant_id(node))
                 == active
         }) {
@@ -749,7 +798,7 @@ fn virtual_outliner_shift_page_down_reveals_a_previously_unmounted_row() {
     let target = semantic.active_descendant.unwrap();
     let model = ui.base.tree_view(control).unwrap();
     let index = (0..60)
-        .find(|&index| model.row_node(&key(index)) == Some(target))
+        .find(|&index| model.row_node_by_key(&key(index)) == Some(target))
         .unwrap();
     assert!(!mounted_before.contains(&index));
     let native = AccessFrame::read(&ui);

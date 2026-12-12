@@ -932,9 +932,15 @@ impl StyleColumns {
             Some(ContainerTopology::Row) => FlexDirection::Row,
             Some(ContainerTopology::Col) => FlexDirection::Column,
             Some(ContainerTopology::Flow) => {
-                match query.flow_axis.unwrap_or(self.layout[id].flow_axis) {
-                    LayoutAxis::X => FlexDirection::Row,
-                    LayoutAxis::Y => FlexDirection::Column,
+                let layout = &self.layout[id];
+                match (
+                    query.flow_axis.unwrap_or(layout.flow_axis),
+                    layout.flex_direction.is_reverse(),
+                ) {
+                    (LayoutAxis::X, false) => FlexDirection::Row,
+                    (LayoutAxis::X, true) => FlexDirection::RowReverse,
+                    (LayoutAxis::Y, false) => FlexDirection::Column,
+                    (LayoutAxis::Y, true) => FlexDirection::ColumnReverse,
                 }
             }
             _ => self.layout[id].flex_direction,
@@ -1096,16 +1102,8 @@ impl StyleColumns {
             flex_direction: self.flex_axis(id, query).to_taffy(),
             flex_wrap: query
                 .wrap
-                .unwrap_or_else(|| {
-                    if topology == Some(ContainerTopology::Flow)
-                        && layout.flex_wrap == FlexWrap::NoWrap
-                    {
-                        FlexWrap::Wrap
-                    } else {
-                        layout.flex_wrap
-                    }
-                })
-                .to_taffy(),
+                .unwrap_or(layout.flex_wrap)
+                .to_taffy(topology == Some(ContainerTopology::Flow)),
             flex_grow: node::solver_length(layout.flex_grow, true),
             flex_shrink: node::solver_length(
                 if layout.flex_shrink.is_finite() {
@@ -2314,6 +2312,30 @@ fn publish_clean_bounds(tree: &mut UiTree) {
 }
 
 impl UiTree {
+    pub(crate) fn sync_root_direction(&mut self, direction: Direction) {
+        self.layout.root_direction = direction;
+        let mut stack = std::mem::take(&mut self.layout.stack);
+        stack.extend(
+            self.layout
+                .root_ids()
+                .filter(|&id| self.styles.layout[id].direction == LayoutDirection::Inherit),
+        );
+        while let Some(id) = stack.pop() {
+            if self.layout.is_exiting(id) {
+                continue;
+            }
+            if let Some(entry) = self.layout.nodes.get_mut(id) {
+                entry.direction = None;
+            }
+            for &child in self.children(id) {
+                if self.styles.layout[child].direction == LayoutDirection::Inherit {
+                    stack.push(child);
+                }
+            }
+        }
+        self.layout.stack = stack;
+    }
+
     pub(crate) fn invalidate_authored_direction(&mut self, root: NodeId) {
         let authored = self.styles.layout[root].direction;
         let Some(node) = self.layout.nodes.get_mut(root) else {

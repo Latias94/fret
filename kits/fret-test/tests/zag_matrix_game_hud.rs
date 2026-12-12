@@ -15,16 +15,8 @@ use fret_core::{
     PointerId, SeatId, UiAction, input::PointerPhase, layout::ViewportMetrics,
     semantics::SemanticsRole, text::TextLayoutCache,
 };
-use fret_data::{
-    DataStore, SurfaceEnvironment, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-    patch::MountOptions,
-};
+use fret_data::{DataStore, SurfaceEnvironment, UiValue, patch::MountOptions};
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
 #[path = "zag_matrix_game_hud/combat.rs"]
 mod combat;
@@ -43,15 +35,7 @@ const DOWN: PointerPhase = PointerPhase::Down(PointerButton::Primary);
 const UP: PointerPhase = PointerPhase::Up(PointerButton::Primary);
 
 fn mount(source: &str, store: DataStore, size: (f32, f32), options: MountOptions) -> FretTester {
-    let entry = AssetUri::new("game_hud.fret").unwrap();
-    let mut fixture = MemoryAssetProvider::default();
-    fixture
-        .insert(entry.as_str(), AssetBytes::Shared(source.as_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(fixture, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &entry).unwrap() else {
-        panic!("all fixture dependencies must resolve from the embedded registry");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut ui =
         FretTester::mount_with_options(blueprint, "Scene", size, CONTROL_TAGS, store, options)
             .expect("Game/HUD scene mounts");
@@ -264,3 +248,6 @@ impl AccessKitFrame {
         assert!(ui.run_semantic_action(request));
     }
 }
+
+#[path = "../../fret-ui-assets/tests/fixtures/packages.rs"]
+mod package_fixtures;

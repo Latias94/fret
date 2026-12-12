@@ -71,13 +71,20 @@ export component CraftPage() {
         flow(wrap: true, w: 100%, gap: $app::AppTokens.space.lg, align_y: .start) {
             col(w: clamp(370dp, 1.35fr, 740dp), gap: $app::AppTokens.space.md) {
                 app::CardFrame &state_board(title: "Control states") {
-                    row(w: 100%, gap: $app::AppTokens.space.lg, align_y: .start) {
+                    flow(w: 100%, wrap: true, gap: $app::AppTokens.space.lg, align_y: .start) {
                         DensitySample &density_28(size: .Sm, label: "28 px")
                         DensitySample &density_32(size: .Md, label: "32 px")
                         DensitySample &density_36(size: .Lg, label: "36 px")
                     }
                 }
                 app::Card &disclosure_card(title: "Disclosure and feedback") {
+                    app::Switch &transfer_activity(
+                        label: "Show transfer activity",
+                        checked <=> transfer_active,
+                    )
+                    if transfer_active {
+                        app::Spinner(label: "Preparing preview", show_label: true)
+                    }
                     app::Tabs &workspace_tabs(
                         items: workspace_tab_items ?? default_tabs,
                         selected <=> workspace_tab,
@@ -98,13 +105,6 @@ export component CraftPage() {
                     }
                     app::ProgressBar(label: "Preview export", value: 64.0)
                     app::Meter(label: "Preview cache", value: 72.0)
-                    app::Switch &transfer_activity(
-                        label: "Show transfer activity",
-                        checked <=> transfer_active,
-                    )
-                    if transfer_active {
-                        app::Spinner(label: "Preparing preview", show_label: true)
-                    }
                 }
             }
             col(w: clamp(300dp, 1fr, 540dp), gap: $app::AppTokens.space.md) {
@@ -162,7 +162,7 @@ export component CraftPage() {
                         description: "Exports use the current display profile.",
                         tone: .Info,
                     )
-                    app::Button(label: "Send sample notification", size: .Sm, variant: .Outline) {
+                    app::HoldButton(label: "Hold to send toast", size: .Sm, variant: .Outline) {
                         on activate => emit gallery_toast_preview()
                     }
                 }
@@ -173,6 +173,7 @@ export component CraftPage() {
                             f"{motion_ms ?? 200} / 200 ms",
                             skin: GalleryMonoSkin,
                             role: .status,
+                            a11y_label: f"Motion time: {motion_ms ?? 200} of 200 milliseconds",
                             selectable: false,
                         )
                     }
@@ -199,7 +200,7 @@ export component CraftPage() {
                     }
                     flow(wrap: true, gap: $app::AppTokens.space.sm) {
                         app::Button(
-                            label: motion_playing == true ? "Pause" : "Play",
+                            label: (motion_playing ?? false) ? "Pause" : "Play",
                             size: .Sm,
                             variant: .Outline,
                         ) {
@@ -226,7 +227,7 @@ export component CraftPage() {
 }
 
 component DensitySample(size: app::ButtonSize, label: String) {
-    col(w: 1fr, gap: $app::AppTokens.space.sm) {
+    col(w: clamp(6.5rem, 1fr, 100%), gap: $app::AppTokens.space.sm) {
         text(label, skin: GalleryMonoSkin, selectable: false)
         app::Button(size: size, label: "Solid", w: 100%)
         app::Button(size: size, label: "Outline", variant: .Outline, w: 100%)

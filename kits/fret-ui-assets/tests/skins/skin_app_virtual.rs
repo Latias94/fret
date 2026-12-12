@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use fret_base::{
     AUTOCOMPLETE_OPTIONS_ADAPTER, BaseRuntime, COMBOBOX_OPTIONS_ADAPTER,
-    COMMAND_PALETTE_OPTIONS_ADAPTER, CONTROL_TAGS, CollectionItem, ControlId, RowKey,
+    COMMAND_PALETTE_OPTIONS_ADAPTER, CONTROL_TAGS, CollectionItem, ControlId, PartId, RowKey,
     SELECT_OPTIONS_ADAPTER,
 };
 use fret_core::{
@@ -12,7 +12,6 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SurfaceEnvironment, UiBlueprint, UiValue, ValueKey,
-    asset::{AssetUri, LoadOutcome, load_blueprint},
     patch::{
         EnvironmentScope, MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
         VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualItemKey, VirtualKeyOracle,
@@ -25,12 +24,16 @@ use fret_tooling::{
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
-const STORY: &str = "@fret-ui/stories/app/virtual_collections.fret";
+use super::common::record;
+
+const STORY: &str = "@fret_ui/stories/src/app/virtual_collections.fret";
 const ROW_COUNT: usize = 1_000;
 const KEY_BASE: u64 = 1 << 53;
+const OVERSCAN: usize = 4;
 
 struct Specimen {
     adapter: &'static str,
+    tag: &'static str,
     opener: &'static str,
     owner: &'static str,
     selection: &'static str,
@@ -39,26 +42,30 @@ struct Specimen {
 const SPECIMENS: [Specimen; 4] = [
     Specimen {
         adapter: COMBOBOX_OPTIONS_ADAPTER,
-        opener: "combobox_trigger",
-        owner: "combobox_search",
+        tag: "combobox",
+        opener: "trigger",
+        owner: "input",
         selection: "project",
     },
     Specimen {
         adapter: AUTOCOMPLETE_OPTIONS_ADAPTER,
-        opener: "autocomplete_input",
-        owner: "autocomplete_input",
+        tag: "autocomplete",
+        opener: "input",
+        owner: "input",
         selection: "search",
     },
     Specimen {
         adapter: SELECT_OPTIONS_ADAPTER,
-        opener: "select_trigger",
-        owner: "select_trigger",
+        tag: "select",
+        opener: "trigger",
+        owner: "trigger",
         selection: "workspace",
     },
     Specimen {
         adapter: COMMAND_PALETTE_OPTIONS_ADAPTER,
-        opener: "command_palette_trigger",
-        owner: "command_palette_search",
+        tag: "command_palette",
+        opener: "trigger",
+        owner: "input",
         selection: "command",
     },
 ];
@@ -106,28 +113,42 @@ fn label(index: usize) -> String {
     format!("Project {index:04}")
 }
 
-fn window(revision: u64, visible: Range<usize>, pin_payloads: &[usize]) -> VirtualWindowSnapshot {
+fn window(
+    specimen: &Specimen,
+    revision: u64,
+    visible: Range<usize>,
+    pin_payloads: &[usize],
+) -> VirtualWindowSnapshot {
     let revision = VirtualRevision {
         generation: 1,
         revision,
     };
-    let items = visible
-        .clone()
-        .chain(pin_payloads.iter().copied())
-        .map(|row| VirtualWindowItem {
+    let admitted = visible.start.saturating_sub(OVERSCAN)..(visible.end + OVERSCAN).min(ROW_COUNT);
+    let items = admitted.chain(pin_payloads.iter().copied()).map(|row| {
+        let common = [
+            ("id", UiValue::U64(key(row))),
+            ("label", label(row).into()),
+            ("disabled", UiValue::Bool(row == 1)),
+        ];
+        let value = if specimen.tag == "command_palette" {
+            let [id, label, disabled] = common;
+            record([
+                id,
+                label,
+                disabled,
+                ("shortcut", "Ctrl+P".into()),
+                ("detail", UiValue::Null),
+            ])
+        } else {
+            record(common)
+        };
+        VirtualWindowItem {
             row,
             column: None,
-            value: UiValue::Object(Arc::new(
-                [
-                    ("id".into(), UiValue::U64(key(row))),
-                    ("label".into(), label(row).into()),
-                    ("disabled".into(), UiValue::Bool(row == 1)),
-                    ("shortcut".into(), "Ctrl+P".into()),
-                ]
-                .into(),
-            )),
+            value,
             fields: vec![],
-        });
+        }
+    });
     VirtualWindowSnapshot::new(
         revision,
         Arc::new(Keys(revision)),
@@ -163,7 +184,7 @@ impl Scene {
             assert!(store.set(enabled, true.into()));
             for specimen in &SPECIMENS {
                 adapters
-                    .insert(specimen.adapter, window(1, 0..4, &[]))
+                    .insert(specimen.adapter, window(specimen, 1, 0..4, &[]))
                     .unwrap();
             }
         }
@@ -198,8 +219,12 @@ impl Scene {
         scene
     }
 
-    fn node(&self, key: &str) -> NodeId {
-        self.tree.find_by_key(self.mount.root(), key).unwrap()
+    fn part(&self, specimen: &Specimen, name: &'static str) -> NodeId {
+        self.base
+            .state(self.control(specimen))
+            .unwrap()
+            .part(PartId(name))
+            .unwrap_or_else(|| panic!("missing {} {name} part", specimen.tag))
     }
 
     fn settle(&mut self) {
@@ -236,23 +261,28 @@ impl Scene {
     }
 
     fn open(&mut self, specimen: &Specimen) -> NodeId {
-        let opener = self.node(specimen.opener);
+        let opener = self.part(specimen, specimen.opener);
         assert!(self.tree.set_focus_in(self.mount.root(), opener));
         self.press(if specimen.adapter == AUTOCOMPLETE_OPTIONS_ADAPTER {
             KeyCode::Arrow(NavDirection::Down)
         } else {
             KeyCode::Enter
         });
-        let owner = self.node(specimen.owner);
+        let owner = self.part(specimen, specimen.owner);
         assert_eq!(self.tree.focused(), Some(owner), "{}", specimen.adapter);
         owner
     }
 
     fn control(&self, specimen: &Specimen) -> ControlId {
-        self.base
-            .part_owner(self.node(specimen.owner))
-            .unwrap()
-            .control
+        let nodes = self
+            .mount
+            .live_nodes()
+            .filter(|&node| self.mount.tag(node) == Some(specimen.tag));
+        let controls: Vec<_> = nodes.filter_map(|node| self.base.control(node)).collect();
+        let &[control] = controls.as_slice() else {
+            panic!("expected one {} control, got {controls:?}", specimen.tag);
+        };
+        control
     }
 
     fn active_row(&self, owner: NodeId) -> NodeId {
@@ -264,10 +294,8 @@ impl Scene {
     }
 
     fn selection(&self, specimen: &Specimen) -> &UiValue {
-        let path = self.mount.namespace().qualify(specimen.selection);
-        self.store
-            .get(self.store.find_path(&path).unwrap())
-            .unwrap()
+        let path = self.mount.state_path(None, specimen.selection).unwrap();
+        self.store.get(path).unwrap()
     }
 
     fn virtual_rows(&self, id: ControlId) -> usize {
@@ -286,14 +314,7 @@ impl Scene {
 }
 
 fn load(uri: &str) -> UiBlueprint {
-    let LoadOutcome::Ready(blueprint) = load_blueprint(
-        &mut BuiltinAssetProvider::new(),
-        &AssetUri::new(uri).unwrap(),
-    )
-    .unwrap() else {
-        panic!("pending embedded source {uri}");
-    };
-    blueprint
+    crate::package_fixtures::load(uri)
 }
 
 #[test]
@@ -302,7 +323,7 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
     for specimen in &SPECIMENS {
         let mut scene = Scene::new(&blueprint, true);
         let id = scene.control(specimen);
-        assert_eq!(scene.virtual_rows(id), 4, "{}", specimen.adapter);
+        assert_eq!(scene.virtual_rows(id), 4 + OVERSCAN, "{}", specimen.adapter);
         assert!(
             scene.base.set_collection_items_by_key(
                 &mut scene.tree,
@@ -382,15 +403,15 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
                     &mut scene.mount,
                     id,
                     specimen.adapter,
-                    window(2, tail, &[0, 2]).with_persisted_keys([pin.clone()]),
+                    window(specimen, 2, tail, &[0, 2]).with_persisted_keys([pin.clone()]),
                 )
                 .unwrap()
         );
         scene.settle();
-        let control = scene.base.state(id).unwrap().node();
+        let viewport = scene.tree.parent(scene.active_row(owner)).unwrap();
         let snapshot = scene
             .mount
-            .virtual_viewport_snapshot(control)
+            .virtual_viewport_snapshot(viewport)
             .unwrap()
             .as_window()
             .unwrap();
@@ -407,7 +428,7 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
                 .mount
                 .accepts_virtual_row_lease(&scene.tree, first_occupant)
         );
-        assert!((9..=10).contains(&scene.virtual_rows(id)));
+        assert!((9 + OVERSCAN..=10 + OVERSCAN).contains(&scene.virtual_rows(id)));
         assert_eq!(
             scene
                 .base
@@ -439,17 +460,23 @@ fn app_collections_keep_working_without_virtual_adapters() {
     for specimen in &SPECIMENS {
         let mut scene = Scene::new(&blueprint, false);
         let id = scene.control(specimen);
-        let control = scene.base.state(id).unwrap().node();
-        assert!(scene.mount.virtual_viewport_snapshot(control).is_none());
+        assert!(
+            scene
+                .mount
+                .live_nodes()
+                .all(|node| scene.mount.virtual_viewport_snapshot(node).is_none())
+        );
         assert_eq!(scene.virtual_rows(id), 0);
         scene.open(specimen);
         scene.press(KeyCode::Arrow(NavDirection::Down));
         scene.press(KeyCode::Enter);
         assert_eq!(
-            scene.selection(specimen).as_str(),
-            Some("research"),
-            "{}",
-            specimen.adapter
+            scene.selection(specimen),
+            &UiValue::U64(3),
+            "{}: accepted={:?}, focus={:?}",
+            specimen.adapter,
+            scene.base.state(id).unwrap().accepted_value(),
+            scene.tree.focused()
         );
     }
 }
@@ -458,20 +485,20 @@ fn app_collections_keep_working_without_virtual_adapters() {
 fn app_virtual_collection_sources_have_no_diagnostics() {
     let files = [
         (
-            "@fret-ui/app/components/combobox.fret",
-            include_str!("../../../../registries/fret-ui-app/components/combobox.fret"),
+            "@fret_ui/app/components/combobox.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/combobox.fret"),
         ),
         (
-            "@fret-ui/app/components/select.fret",
-            include_str!("../../../../registries/fret-ui-app/components/select.fret"),
+            "@fret_ui/app/components/select.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/select.fret"),
         ),
         (
-            "@fret-ui/app/components/command_palette.fret",
-            include_str!("../../../../registries/fret-ui-app/components/command_palette.fret"),
+            "@fret_ui/app/components/command_palette.fret",
+            include_str!("../../../../registries/fret-ui-app/src/components/command_palette.fret"),
         ),
         (
             STORY,
-            include_str!("../../../../registries/stories/app/virtual_collections.fret"),
+            include_str!("../../../../registries/stories/src/app/virtual_collections.fret"),
         ),
     ];
     let mut provider = BuiltinAssetProvider::new();

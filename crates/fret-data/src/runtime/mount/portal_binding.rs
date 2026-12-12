@@ -34,6 +34,8 @@ fn portal_layer(node: NodeId, spec: &PortalSpec) -> Layer {
         layer.initial_focus = spec.initial_focus;
         layer.dismiss_on_escape = spec.dismiss_on_escape.unwrap_or(kind == LayerKind::Modal);
         layer.dismiss_on_backdrop = spec.dismiss_on_backdrop.unwrap_or(false);
+        layer.dismiss_on_blur = spec.dismiss_on_blur.unwrap_or(false);
+        layer.dismiss_on_wheel = spec.dismiss_on_wheel.unwrap_or(false);
     })
 }
 
@@ -425,6 +427,8 @@ impl MountedBundle {
             initial_focus,
             dismiss_on_escape: self.portal_bool(index, "dismiss_on_escape", tree, store),
             dismiss_on_backdrop: self.portal_bool(index, "dismiss_on_backdrop", tree, store),
+            dismiss_on_blur: self.portal_bool(index, "dismiss_on_blur", tree, store),
+            dismiss_on_wheel: self.portal_bool(index, "dismiss_on_wheel", tree, store),
             command,
         }))
     }

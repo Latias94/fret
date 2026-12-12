@@ -5,7 +5,7 @@
 import { TransitionCurtain } from "@fret_ui/game/components/transition_curtain.fret"
 
 export component Story() {
-    stack(w: 100%, h: 100vh) {
+    stack(w: 100vw, h: 100vh) {
         TransitionCurtain(covered: true, loading_text: "Loading checkpoint")
     }
 }

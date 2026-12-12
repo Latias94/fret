@@ -1085,10 +1085,23 @@ pub(super) fn color<'a>(x: Operands<'_, 'a>) -> VmResult<Payload<'a>> {
             ]
         }
         3 if mode == COLOR_WITH_ALPHA => {
-            let [r, g, b, old] = premultiplied(a)?;
-            let alpha = number(x.arg(1)?)?.clamp(0.0, 1.0);
-            let scale = if old > 0.0 { alpha / old } else { 0.0 };
-            [r * scale, g * scale, b * scale, alpha]
+            let [r, g, b, old] = match a.get()? {
+                Payload::Color(color) if a.ty.inner == TY_COLOR_ID => color.premultiplied(),
+                _ => return Err(VmFault::Type),
+            };
+            let alpha = number(x.arg(1)?)?.clamp(0.0, 1.0) as f32;
+            let lanes = if old > 0.0 {
+                let unpremul = |c: f32| if old == 1.0 { c } else { c / old };
+                [
+                    unpremul(r) * alpha,
+                    unpremul(g) * alpha,
+                    unpremul(b) * alpha,
+                    alpha,
+                ]
+            } else {
+                [0.0, 0.0, 0.0, alpha]
+            };
+            return x.read.scope.rgba(lanes);
         }
         regs @ (1 | 3) if matches!(mode, COLOR_LINEAR_RGBA | COLOR_SRGBA) => {
             if regs == 1 {
@@ -1105,9 +1118,9 @@ pub(super) fn color<'a>(x: Operands<'_, 'a>) -> VmResult<Payload<'a>> {
             } else {
                 channel(3)?
             }
-            .clamp(0.0, 1.0);
+            .clamp(0.0, 1.0) as f32;
             let encode = |v: f64| {
-                let v = v.max(0.0);
+                let v = (v as f32).max(0.0);
                 if mode == COLOR_LINEAR_RGBA {
                     return v * alpha;
                 }
@@ -1119,12 +1132,13 @@ pub(super) fn color<'a>(x: Operands<'_, 'a>) -> VmResult<Payload<'a>> {
                 };
                 linear * alpha
             };
-            [
+            let lanes = [
                 encode(channel(0)?),
                 encode(channel(1)?),
                 encode(channel(2)?),
                 alpha,
-            ]
+            ];
+            return x.read.scope.rgba(lanes);
         }
         _ => return Err(VmFault::Type),
     };

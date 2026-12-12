@@ -88,6 +88,10 @@ pub struct PortalSpec {
     pub dismiss_on_escape: Option<bool>,
     /// Explicit outside-press policy, if authored.
     pub dismiss_on_backdrop: Option<bool>,
+    /// Explicit focus-blur dismissal policy, if authored.
+    pub dismiss_on_blur: Option<bool>,
+    /// Explicit outside-wheel dismissal policy, if authored.
+    pub dismiss_on_wheel: Option<bool>,
     /// Command invocation associated with the declared anchor and seat.
     pub command: Option<Arc<CommandContext>>,
 }

@@ -924,19 +924,17 @@ fn fold_color(mode: u16, args: &[Expr], number: impl Fn(&Expr) -> Option<f64>) -
     };
 
     let rgba = |value: &Expr| match &value.kind {
-        ExprKind::Constant(Constant::Color(bits)) => {
-            Some(bits.map(|lane| f64::from(f32::from_bits(lane))))
-        }
+        ExprKind::Constant(Constant::Color(bits)) => Some(bits.map(f32::from_bits)),
         _ => None,
     };
-    let srgb = |c: f64| {
+    let srgb = |c: f32| {
         if c <= 0.04045 {
             c / 12.92
         } else {
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lanes = match (mode, args) {
+    let lanes: [f32; 4] = match (mode, args) {
         (COLOR_LINEAR_RGBA | COLOR_SRGBA, [rgb, alpha]) => {
             let ExprKind::Composite { slots } = &rgb.kind else {
                 return None;
@@ -944,8 +942,9 @@ fn fold_color(mode: u16, args: &[Expr], number: impl Fn(&Expr) -> Option<f64>) -
             let [(0, r), (1, g), (2, b)] = slots.as_slice() else {
                 return None;
             };
-            let alpha = number(alpha)?.clamp(0.0, 1.0);
+            let alpha = number(alpha)?.clamp(0.0, 1.0) as f32;
             let convert = |x: f64| {
+                let x = x as f32;
                 if mode == COLOR_SRGBA {
                     srgb(x.clamp(0.0, 1.0))
                 } else {
@@ -961,19 +960,24 @@ fn fold_color(mode: u16, args: &[Expr], number: impl Fn(&Expr) -> Option<f64>) -
         }
         (COLOR_WITH_ALPHA, [color, alpha]) => {
             let [r, g, b, old_alpha] = rgba(color)?;
-            let alpha = number(alpha)?.clamp(0.0, 1.0);
-            let scale = if old_alpha > 0.0 {
-                alpha / old_alpha
+            let alpha = number(alpha)?.clamp(0.0, 1.0) as f32;
+            if old_alpha > 0.0 {
+                let unpremul = |c: f32| if old_alpha == 1.0 { c } else { c / old_alpha };
+                [
+                    unpremul(r) * alpha,
+                    unpremul(g) * alpha,
+                    unpremul(b) * alpha,
+                    alpha,
+                ]
             } else {
-                0.0
-            };
-            [r * scale, g * scale, b * scale, alpha]
+                [0.0, 0.0, 0.0, alpha]
+            }
         }
         (COLOR_MIX, [a, b, t]) => {
             let t = number(t)?.clamp(0.0, 1.0);
-            let [ar, ag, ab, aa] = rgba(a)?;
-            let [br, bg, bb, ba] = rgba(b)?;
-            let mix = |a, b| a + (b - a) * t;
+            let [ar, ag, ab, aa] = rgba(a)?.map(f64::from);
+            let [br, bg, bb, ba] = rgba(b)?.map(f64::from);
+            let mix = |a, b| (a + (b - a) * t) as f32;
             [mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba)]
         }
         (COLOR_OKLCH, [lightness, chroma, hue]) => {
@@ -983,15 +987,17 @@ fn fold_color(mode: u16, args: &[Expr], number: impl Fn(&Expr) -> Option<f64>) -
             let lms_m = (l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
             let lms_s = (l - 0.0894841775 * a - 1.2914855480 * b).powi(3);
             [
-                (4.0767416621 * lms_l - 3.3077115913 * lms_m + 0.2309699292 * lms_s).max(0.0),
-                (-1.2684380046 * lms_l + 2.6097574011 * lms_m - 0.3413193965 * lms_s).max(0.0),
-                (-0.0041960863 * lms_l - 0.7034186147 * lms_m + 1.7076147010 * lms_s).max(0.0),
+                (4.0767416621 * lms_l - 3.3077115913 * lms_m + 0.2309699292 * lms_s).max(0.0)
+                    as f32,
+                (-1.2684380046 * lms_l + 2.6097574011 * lms_m - 0.3413193965 * lms_s).max(0.0)
+                    as f32,
+                (-0.0041960863 * lms_l - 0.7034186147 * lms_m + 1.7076147010 * lms_s).max(0.0)
+                    as f32,
                 1.0,
             ]
         }
         _ => return None,
     };
-    let lanes = lanes.map(|c| c as f32);
     lanes.into_iter().all(f32::is_finite).then(|| Expr {
         ty: TY_COLOR_ID,
         kind: ExprKind::Constant(Constant::Color(lanes.map(f32::to_bits))),

@@ -9,7 +9,7 @@ import { AppControl } from "./button.fret"
 
 import { FieldSkin } from "./field.fret"
 
-import { ChoiceItem, ChoiceRow, OptionSkin } from "./select.fret"
+import { ChoiceItem, ChoiceRow, SelectOption } from "./select.fret"
 
 import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
 
@@ -27,7 +27,7 @@ export component Combobox(
     disabled: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Combobox {
-    col &host(
+    col(
         w: 100%,
         gap: $AppTokens.space.xs,
         ...root,
@@ -35,9 +35,7 @@ export component Combobox(
         open <=>? open,
         disabled: disabled,
         a11y_label: label,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) as export part root: Skin<Paint> {
         text(label, selectable: false)
         row &trigger(
             w: 100%,
@@ -51,9 +49,7 @@ export component Combobox(
             Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         col(w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
-            as export part content: Skin<Paint>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            as export part content: Skin<Paint> {
             text_input(
                 w: 100%,
                 skin: FieldSkin,
@@ -72,12 +68,7 @@ export component Combobox(
                 }
                 if virtualized {
                     if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                             ChoiceRow(
                                 key_value: item.id,
                                 label: item.label,
@@ -95,8 +86,13 @@ export component Combobox(
                         }
                     }
                 }
-                text(empty_label, color: $AppTokens.text.muted, role: .status, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }
@@ -181,8 +177,7 @@ export component TagInput(
         }
         col(w: 272dp, skin: TagInputPopupSkin, pad: $AppTokens.space.xs)
             as export part content: Skin<Paint>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+            @portal(to: &host) {
             scroll_view(
                 w: 100%,
                 h: clamp(0dp, .fit, 480dp),
@@ -199,8 +194,13 @@ export component TagInput(
                         export part option_label = option_label
                     }
                 }
-                text(empty_label, role: .status, color: $AppTokens.text.muted, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    role: .status,
+                    a11y_live: .polite,
+                    color: $AppTokens.text.muted,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }
@@ -208,6 +208,7 @@ export component TagInput(
 
 export component Autocomplete<T>(
     items: List<ChoiceItem> = [],
+    options: List<SelectOption<T>> = [],
     virtualized: Bool = false,
     adapter: VirtualAdapter<ChoiceItem>? = null,
     inout! value: T,
@@ -249,12 +250,7 @@ export component Autocomplete<T>(
                 }
                 if virtualized {
                     if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                             ChoiceRow(
                                 key_value: item.id,
                                 label: item.label,
@@ -271,9 +267,23 @@ export component Autocomplete<T>(
                             export part option_label = option_label
                         }
                     }
+                    for option in options key option.id {
+                        ChoiceRow(
+                            key_value: option.value,
+                            label: option.label,
+                            disabled: option.disabled,
+                        ) as export part option = option {
+                            export part option_label = option_label
+                        }
+                    }
                 }
-                text(empty_label, color: $AppTokens.text.muted, role: .status, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
             }
         }
     }

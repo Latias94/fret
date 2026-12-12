@@ -7,6 +7,8 @@ import { StudioDensityTokens } from "../themes/density.fret"
 
 import { StudioAction, StudioSelectionSkin } from "./icon_button.fret"
 
+import { ToggleButton } from "./toggle_button.fret"
+
 import { StudioInputSkin } from "./scrub_number.fret"
 
 export enum LogSeverity { Info, Warning, Error, Success }
@@ -59,10 +61,10 @@ skin LogTimeSkin {
 export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y>) {
     let meta_width = max(58dp, 3.625rem)
     col(w: 1fr, pad_x: $StudioTokens.space.sm, ...root) as export part entry: Skin<Paint> {
-        flow(w: 1fr, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+        flow(w: 1fr, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
             text &time(
                 entry.time,
-                w: clamp(0dp, max(64dp, 6rem - 32dp), 100%),
+                w: clamp(0dp, max(64dp, 6.25rem), 100%),
                 h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                 skin: LogTimeSkin,
                 color: $StudioTokens.text.secondary,
@@ -77,11 +79,11 @@ export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y
                 overflow_wrap: .anywhere,
                 selectable: false,
             ) as export part severity: Skin<Paint, Typography>
-            col(w: clamp(0dp, 1fr, 100%)) {
-                flow(w: 100%, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+            col(w: clamp(6rem, 1fr, 100%)) {
+                flow(w: 100%, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
                     text &message(
                         entry.message,
-                        w: clamp(0dp, 1fr, 100%),
+                        w: clamp(4rem, 1fr, 100%),
                         h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
                         line_height: 1.4x,
                         overflow_wrap: .anywhere,
@@ -104,7 +106,9 @@ export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y
                     text(
                         entry.detail,
                         w: 100%,
-                        pad_bottom: $StudioTokens.space.sm,
+                        h: clamp(max(16dp, 1rem), .fit, .unbounded),
+                        font_size: $StudioTokens.font.size_sm,
+                        line_height: 1.4545455x,
                         color: $StudioTokens.text.secondary,
                         overflow_wrap: .anywhere,
                         selectable: true,
@@ -120,11 +124,15 @@ component LogFilter(
     inout checked: Bool = true,
     counts: LogSeverityCount? = null,
     collapse: Bool = false,
-) wraps headless::Toggle {
+) wraps headless::Checkbox {
     event change()
 
-    row(skin: StudioSelectionSkin, align_y: .center, a11y_label: label, value <=>? checked)
-        as part trigger {
+    row(
+        skin: StudioSelectionSkin,
+        align_y: .center,
+        a11y_label: f"Show {label}",
+        value <=>? checked,
+    ) as part trigger {
         on change => emit self::change()
         text(label, selectable: false)
         if let count = counts {
@@ -166,6 +174,7 @@ export component LogConsole(
     event search(query: String)
     event filters_change()
 
+    let header_action_height = max($StudioDensityTokens.density.input, 1.375rem)
     let no_visible_levels = filters && (!info || severity_counts.info?.raw == 0) && (
         !warning || severity_counts.warning?.raw == 0
     ) && (!error || severity_counts.error?.raw == 0) && (
@@ -183,14 +192,24 @@ export component LogConsole(
         flow(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.section, .fit, 112dp),
+            key: "header",
             wrap: true,
             align_y: .center,
-            pad: $StudioTokens.space.sm,
+            pad_x: $StudioTokens.space.sm,
             gap: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
         ) as export part header: Skin<Paint> {
-            text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
-                as export part title: Skin<Paint, Typography>
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
             if let summary = count {
                 text(
                     summary,
@@ -200,12 +219,12 @@ export component LogConsole(
                 )
             }
             if new_count > 0 {
-                StudioAction(label: f"{new_count} new") {
+                StudioAction(label: f"{new_count} new", h: header_action_height) {
                     on activate => emit self::latest()
                 }
             }
             if can_clear {
-                StudioAction(label: clear_label, icon: $Icons.trash) {
+                StudioAction(label: clear_label, icon: $Icons.trash, h: header_action_height) {
                     on activate => emit self::clear()
                 }
             }
@@ -221,13 +240,14 @@ export component LogConsole(
                 bg: $StudioTokens.surface.section,
             ) as export part filters: Skin<Paint> {
                 text_input(
+                    key: "search",
                     w: clamp(96dp, 1fr, 280dp),
-                    value <=>? search using .change,
                     skin: StudioInputSkin,
+                    value <=>? search using .change,
                     a11y_label: "Search log messages",
                     placeholder: "Search logs…",
                 ) as export part search: Skin<Paint, Typography> {
-                    on change => emit self::search(search)
+                    on change(value) => emit self::search(value)
                 }
                 LogFilter(
                     label: "Info",
@@ -262,8 +282,19 @@ export component LogConsole(
                     on change => emit self::filters_change()
                 }
                 if collapsible {
-                    LogFilter(label: "Collapse repeated messages", checked <=>? collapse) {
-                        on change => emit self::filters_change()
+                    ToggleButton(
+                        label: "Collapse repeated messages",
+                        icon: $Icons.chevron_down,
+                        checked: collapse,
+                        w: .fit,
+                    ) {
+                        on change(value) => {
+                            emit write_intent(collapse, value)
+                            emit self::filters_change()
+                        }
+                        fill {
+                            text("Collapse", selectable: false)
+                        }
                     }
                 }
             }
@@ -292,6 +323,7 @@ export component LogConsole(
                                 color: $StudioTokens.text.secondary,
                                 a11y_role: .status,
                                 a11y_live: .polite,
+                                aria_valuetext: empty_label,
                                 selectable: false,
                             )
                         }

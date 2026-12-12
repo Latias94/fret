@@ -6,17 +6,13 @@ use fret_base::CONTROL_TAGS;
 use fret_core::{
     ActiveInputDevice, GestureAdmissionError, GestureCollector, GestureId, InputDeviceId,
     InputEvent, InputResponse, NavDirection, NodeId, OwnerStamp, PointerButton, PointerId,
-    PseudoState, SeatId, UiAction,
+    PseudoState, SeatId, UiAction, UiValue,
     behaviors::Interaction,
     input::{PointerDispatchOptions, PointerPhase},
     layout::ViewportMetrics,
 };
 use fret_data::{
     DataStore, SurfaceEnvironment,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_game::touch::VirtualStick;
@@ -24,7 +20,6 @@ use fret_test::{FretTester, assert_retained_topology};
 use fret_tooling::oracle::{
     ModalExitProbe, OracleVerdict, inspect_overlay_tail_reachability, inspect_stale_modal_backdrop,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 const SIZE: (f32, f32) = (640.0, 320.0);
 const P1: SeatId = SeatId::PRIMARY;
@@ -37,14 +32,7 @@ const DOWN: PointerPhase = PointerPhase::Down(PointerButton::Primary);
 const UP: PointerPhase = PointerPhase::Up(PointerButton::Primary);
 
 fn mount(source: &'static str, store: DataStore, options: MountOptions) -> FretTester {
-    let uri = AssetUri::new("scene.fret").unwrap();
-    let mut main = MemoryAssetProvider::default();
-    main.insert(uri.as_str(), AssetBytes::Static(source.as_bytes()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(main, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("HUD fixture assets are available");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut ui =
         FretTester::mount_with_options(blueprint, "Scene", SIZE, CONTROL_TAGS, store, options)
             .unwrap();
@@ -147,14 +135,24 @@ fn touch_controls_preserve_stick_ownership_and_release_button_once() {
     }
     let mut ui = mount(
         r#"@fret(1)
-import { TouchControls } from "@fret-ui/hud/touch_controls.fret"
+
+import { TouchControls } from "@fret_ui/hud_recipes/touch_controls.fret"
+
 extern stick_x: Number
+
 extern stick_y: Number
+
 extern sprinting: Bool
+
 action activate(RowKey)
-template Scene {
-    TouchControls(stick_x: stick_x, stick_y: stick_y, sprinting: sprinting,
-        actions: [{ id: "jump", label: "Jump" }]) {
+
+export component Scene() {
+    TouchControls(
+        stick_x: stick_x,
+        stick_y: stick_y,
+        sprinting: sprinting,
+        actions: [{ id: 1u64, label: "Jump" }],
+    ) {
         on activate(id) => emit activate(id)
     }
 }
@@ -163,14 +161,19 @@ template Scene {
         MountOptions::default(),
     );
     ui.tree.set_pointer_device_seat(TOUCHSCREEN, P2);
-    let stick_node = node(&ui, "hud-touch-stick");
+    let stick_node = crate::package_fixtures::part(&ui, "stick");
     let trigger = ui
-        .base
-        .state(ui.base.control(node(&ui, "jump")).unwrap())
+        .mounted()
         .unwrap()
-        .part(fret_base::PartId("trigger"))
+        .live_nodes()
+        .find(|&node| {
+            ui.tree.semantic_node(node).is_some_and(|sem| {
+                sem.role == fret_core::semantics::SemanticsRole::Button
+                    && sem.label.as_deref() == Some("Jump")
+            })
+        })
         .unwrap();
-    let thumb = ui.tree.children(stick_node)[0];
+    let thumb = crate::package_fixtures::part(&ui, "thumb");
     let start = point(&ui, stick_node);
     let jump = point(&ui, trigger);
     let neutral = point(&ui, thumb);
@@ -225,7 +228,7 @@ template Scene {
     let actions = ui.take_output().actions;
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { action, seat, payload: Some(value), .. }]
-        if *seat == P2 && value.as_str() == Some("jump") && ui.store.action_interner().resolve(*action) == Some("activate")),
+        if *seat == P2 && *value == UiValue::U64(1) && ui.store.action_interner().resolve(*action) == Some("activate")),
         "{actions:?}"
     );
     assert_eq!(stick.active_pointer(), Some(STICK));
@@ -285,28 +288,32 @@ fn seat_modal_host_traps_only_its_pane_and_exposes_the_tail_at_double_text_size(
     let scaled = SurfaceEnvironment::new(viewport, 1.0, 1.0).with_font_scale(2.0);
     let mut ui = mount(
         r#"@fret(1)
-import { SeatModalHost } from "@fret-ui/hud/seat_modal_host.fret"
+
+import { SeatModalHost } from "@fret_ui/hud_recipes/seat_modal_host.fret"
+
 extern shown: Bool
+
 state choices: List<String> = ["Audio", "Video", "Controls", "Network", "Accessibility", "Privacy", "Language", "Resume"]
+
 action peer_pressed()
-template Scene {
-    row { width: 100%; height: 100%
-        SeatModalHost(open: shown, title: "Player one paused") @input-seat(player_one) {
-            root { width: 50% }
-            slot content {
-                button { key: "opener"; value: "Pause"; height: 40px; width: 100px }
+
+export component Scene() {
+    row(w: 100vw, h: 100vh) {
+        SeatModalHost(open: shown, title: "Player one paused", w: 50%, h: .fill) @input_seat(.player_one) {
+            fill content {
+                button(key: "opener", a11y_label: "Pause", h: 40px, w: 100px)
             }
-            slot modal {
+            fill modal {
                 for choice in (choices) key (choice) {
-                    button { key: choice; value: choice; font-size: 1rem; min-height: 2rem; flex-shrink: 0 }
+                    button(key: choice, a11y_label: choice, w: .fill, font_size: 1rem, h: clamp(2rem, .fit, .unbounded))
                 }
             }
         }
-        col @input-seat(player_two) { width: 50%
-            button { key: "peer_a"; value: "Move"; height: 40px }
-            base_button {
+        col(w: 50%, h: .fill) @input_seat(.player_two) {
+            button(key: "peer_a", a11y_label: "Move", w: .fill, h: 40px)
+            base_button(w: .fill) {
                 on press => emit peer_pressed()
-                button @part(trigger) { key: "peer_b"; value: "Jump"; height: 40px }
+                button(key: "peer_b", a11y_label: "Jump", w: .fill, h: 40px) as part trigger
             }
         }
     }
@@ -329,8 +336,8 @@ template Scene {
     assert!(ui.tree.set_focus_for_seat(root, P2, first));
     assert!(ui.store.set(open, true.into()));
     present(&mut ui);
-    let modal = node(&ui, "hud-seat-modal");
-    let scroller = ui.tree.parent(node(&ui, "Resume")).unwrap();
+    let modal = crate::package_fixtures::part(&ui, "modal");
+    let scroller = crate::package_fixtures::part(&ui, "dialog");
     let last = node(&ui, "Resume");
     let generation = ui
         .tree
@@ -398,6 +405,7 @@ template Scene {
     assert_eq!(ui.tree.layer_open_generation(modal), None);
     assert_eq!(ui.tree.focused_for_seat(P1), Some(opener));
     assert_eq!(ui.tree.focused_for_seat(P2), Some(peer));
+    ui.pump_until_settled().unwrap();
     let verdict = inspect_stale_modal_backdrop(
         &ui.tree,
         root,

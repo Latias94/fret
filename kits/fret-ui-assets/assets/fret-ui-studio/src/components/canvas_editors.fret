@@ -1,0 +1,95 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export(package) skin CanvasFocusSkin {
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+export(package) enum CanvasCursor { Auto, Crosshair, ColResize }
+
+export(package) component StudioCanvas(
+    label: String,
+    focusable: Bool = true,
+    mount_key: String? = null,
+    feedback_key: String? = null,
+    canvas_cursor: CanvasCursor = .Auto,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    stack(w: 1fr, h: 1fr, bg: $StudioTokens.surface.input, overflow: .clip, ...root)
+        as export part surface: Skin<Paint> {
+        slot render(handle: &canvas, part: canvas) {
+            render_slot(
+                w: 1fr,
+                h: 1fr,
+                focusable: focusable,
+                hit: focusable ? .opaque : .none,
+                a11y_label: label,
+                key: mount_key,
+                cursor: match canvas_cursor {
+                    .Auto => .auto,
+                    .Crosshair => .crosshair,
+                    .ColResize => .col_resize,
+                },
+            ) as export part canvas: Skin<Paint>
+        }
+        slot overlay
+        frame(
+            key: feedback_key,
+            w: 1fr,
+            h: 1fr,
+            hit: .none,
+            a11y: .decorative,
+            skin: CanvasFocusSkin,
+        ) @visual_from(&canvas, .focus_visible) {}
+    }
+}
+
+export component CanvasEditors(...root: Props<Layout, Paint, A11y>) {
+    flow(
+        w: 1fr,
+        wrap: true,
+        gap: $StudioTokens.space.md,
+        pad: $StudioTokens.space.md,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        border_top_width: 1px,
+        border_top_color: $StudioTokens.border.hairline,
+        ...root,
+    ) as export part editors: Skin<Paint> {
+        col(w: clamp(132dp, 1fr, 720dp), gap: $StudioTokens.space.xs) {
+            text(
+                "Curve",
+                h: clamp($StudioDensityTokens.density.section, .fit, 48dp),
+                color: $StudioTokens.text.secondary,
+                selectable: false,
+            )
+            slot curve {
+                StudioCanvas(
+                    label: "Curve",
+                    h: 92dp,
+                    mount_key: "curve-plot",
+                    canvas_cursor: .Crosshair,
+                ) as export part curve = canvas: Skin<Paint>
+            }
+        }
+        col(w: clamp(132dp, 1fr, 720dp), gap: $StudioTokens.space.xs) {
+            text(
+                "Gradient",
+                h: clamp($StudioDensityTokens.density.section, .fit, 48dp),
+                color: $StudioTokens.text.secondary,
+                selectable: false,
+            )
+            slot gradient {
+                StudioCanvas(
+                    label: "Gradient",
+                    h: 92dp,
+                    mount_key: "gradient-ramp",
+                    canvas_cursor: .ColResize,
+                ) as export part gradient = canvas: Skin<Paint>
+            }
+        }
+    }
+}

@@ -6,27 +6,206 @@ use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
     text::{FontWeight, RichText, RichToken, TextSpan},
 };
-use fret_render::{Gradient, GradientColorSpace, UvRect};
+use fret_render::{
+    BoxShadow, Gradient, GradientColorSpace, Icon, IconPath, IconStyle, Rect, StrokeLineCap,
+    StrokeLineJoin,
+};
 
 use super::{BundleError, FretBundle, tree_error, vm};
+
+#[derive(Default)]
+pub(super) struct InlineIcon {
+    pub(super) path: Option<InlinePath>,
+    pub(super) asset: Option<Icon>,
+    pub(super) view_box: Option<Rect>,
+    pub(super) stroke_width: Option<f32>,
+    pub(super) even_odd: Option<bool>,
+    pub(super) cap: Option<StrokeLineCap>,
+    pub(super) join: Option<StrokeLineJoin>,
+}
+
+pub(super) enum InlinePath {
+    Current,
+    Updated(String),
+}
+
+impl InlineIcon {
+    pub(super) fn has_icon(&self) -> bool {
+        self.path.is_some() || self.asset.is_some()
+    }
+
+    pub(super) fn read_path(&mut self, path: Option<&str>, current: Option<&NodeKind>) {
+        self.path = path.filter(|path| !path.is_empty()).map(|path| {
+            if Self::current(current).is_some_and(|(_, previous)| previous.data == path) {
+                InlinePath::Current
+            } else {
+                InlinePath::Updated(path.to_owned())
+            }
+        });
+    }
+
+    fn current(kind: Option<&NodeKind>) -> Option<(&Icon, &IconPath)> {
+        let NodeKind::Icon(icon) = kind? else {
+            return None;
+        };
+        let [path] = icon.paths() else {
+            return None;
+        };
+        Some((icon, path))
+    }
+
+    pub(super) fn publish(self, tree: &mut UiTree, id: NodeId) -> Result<(), BundleError> {
+        let Some(path) = self.path else {
+            let Some(mut icon) = self.asset else {
+                return Ok(());
+            };
+            if let Some(view_box) = self.view_box {
+                let _ = icon.set_view_box(view_box);
+            }
+            if let Some(width) = self
+                .stroke_width
+                .filter(|width| width.is_finite() && *width >= 0.0)
+            {
+                let _ = icon.set_stroke_width(width);
+            }
+            if let Some(even_odd) = self.even_odd {
+                let _ = icon.set_even_odd_fill(even_odd);
+            }
+            if let Some(cap) = self.cap {
+                let _ = icon.set_stroke_line_cap(cap);
+            }
+            if let Some(join) = self.join {
+                let _ = icon.set_stroke_line_join(join);
+            }
+            if let Some(NodeKind::Icon(existing)) = tree.kind(id)
+                && (existing == &icon
+                    || (existing.view_box() == icon.view_box() && existing.paths() == icon.paths()))
+            {
+                return Ok(());
+            }
+            return tree
+                .node_mut(id)
+                .map_err(tree_error)?
+                .set_kind(NodeKind::Icon(icon))
+                .map_err(tree_error);
+        };
+        let stroke = self
+            .stroke_width
+            .filter(|width| width.is_finite() && *width > 0.0);
+        let (style, cap, join) = if let Some(width) = stroke {
+            (
+                IconStyle::Stroke { width },
+                self.cap.unwrap_or_default(),
+                self.join.unwrap_or_default(),
+            )
+        } else {
+            let style = if self.even_odd.unwrap_or(false) {
+                IconStyle::EvenOddFill
+            } else {
+                IconStyle::Fill
+            };
+            (style, StrokeLineCap::default(), StrokeLineJoin::default())
+        };
+        let view_box = self.view_box.unwrap_or(Icon::DEFAULT_VIEW_BOX);
+        let data = match path {
+            InlinePath::Current => {
+                let Some((icon, path)) = Self::current(tree.kind(id)) else {
+                    return Ok(());
+                };
+                if (path.style, path.line_cap, path.line_join) == (style, cap, join)
+                    && icon.view_box() == view_box
+                {
+                    return Ok(());
+                }
+                path.data.as_ref().to_owned()
+            }
+            InlinePath::Updated(data) => data,
+        };
+        let icon = Icon::new([IconPath::new(data, style).with_stroke_style(cap, join)])
+            .with_view_box(view_box);
+        tree.node_mut(id)
+            .map_err(tree_error)?
+            .set_kind(NodeKind::Icon(icon))
+            .map_err(tree_error)
+    }
+}
+
+pub(super) fn box_shadow(
+    value: vm::ValueRef<'_>,
+    density: f32,
+    root_font: f32,
+    limit_dp: Option<f32>,
+) -> Option<BoxShadow> {
+    use fret_core::layout::Length;
+
+    // The compiler lowers shadow records to six fields in lexical name order.
+    let pixels = |slot| match value.field(slot)?.as_length()?.to_core(density)? {
+        Length::Px(px) => Some(px),
+        Length::Rem(rem) if limit_dp.is_none() => Some(rem * root_font),
+        _ => None,
+    };
+    let mut shadow = BoxShadow {
+        blur: pixels(0)?.max(0.0),
+        color: value.field(1)?.as_color()?,
+        inset: value.field(2)?.as_bool()?,
+        offset: [pixels(3)?, pixels(4)?],
+        spread: pixels(5)?,
+    };
+    if let Some(limit_dp) = limit_dp {
+        let extent = 32.0 * density;
+        shadow.blur = shadow.blur.min(limit_dp.min(64.0) * density);
+        shadow.offset = shadow.offset.map(|px| px.clamp(-extent, extent));
+        shadow.spread = shadow.spread.clamp(-extent, extent);
+    }
+    Some(shadow.sanitized())
+}
+
+pub(super) fn clip_path(value: vm::ValueRef<'_>, density: f32) -> Option<fret_core::ClipPath> {
+    use fret_core::layout::Length;
+
+    let mut points = [[Length::Auto; 2]; fret_render::MAX_CLIP_POLYGON_VERTICES];
+    let points = points.get_mut(..value.len()?)?;
+    for (index, point) in points.iter_mut().enumerate() {
+        let pair = value.field(index)?;
+        for (axis, coordinate) in point.iter_mut().enumerate() {
+            *coordinate = pair.field(axis)?.as_length()?.to_core(density)?;
+        }
+    }
+    fret_core::ClipPath::polygon(points)
+}
 
 pub(super) fn set_text(
     tree: &mut UiTree,
     node: NodeId,
     bundle: &FretBundle,
     value: vm::ValueRef<'_>,
+    is_editor: bool,
+    previous_hash: Option<u64>,
+    projected_hash: &mut Option<u64>,
 ) -> Result<(), BundleError> {
     if let Some(text) = value.as_text() {
-        if tree.text_edit(node).is_some() {
-            if let Some(text) = text
-                .resolve(tree, bundle.text_bytes())
-                .and_then(|text| changed_editor_text(tree, node, text))
-            {
-                return set_editor_text(tree, node, text);
+        if is_editor || tree.text_edit(node).is_some() {
+            if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
+                let (hash, next) = changed_editor_text(tree, node, resolved, previous_hash);
+                if let Some(text) = next {
+                    if set_editor_text(tree, node, text)? {
+                        *projected_hash = Some(hash);
+                    }
+                } else {
+                    *projected_hash = Some(hash);
+                }
             }
             return Ok(());
         }
-        if let Some(NodeKind::RichText(_)) = tree.kind(node) {
+        let is_rich = matches!(tree.kind(node), Some(NodeKind::RichText(_)));
+        if let Some(resolved) = text.resolve(tree, bundle.text_bytes()) {
+            let hash = fret_loader::blake3_64(resolved.as_bytes());
+            *projected_hash = Some(hash);
+            if !is_rich && previous_hash == Some(hash) {
+                return Ok(());
+            }
+        }
+        if is_rich {
             tree.node_mut(node)
                 .map_err(tree_error)?
                 .set_kind(NodeKind::Text(Default::default()))
@@ -124,26 +303,35 @@ pub(super) fn changed_editor_text(
     tree: &UiTree,
     node: NodeId,
     text: &str,
-) -> Option<smol_str::SmolStr> {
-    tree.text_content(node)
+    previous_hash: Option<u64>,
+) -> (u64, Option<smol_str::SmolStr>) {
+    let hash = fret_loader::blake3_64(text.as_bytes());
+    if previous_hash == Some(hash) {
+        return (hash, None);
+    }
+    let next = tree
+        .text_content(node)
         .is_none_or(|current| current.as_str() != text)
-        .then(|| text.into())
+        .then(|| text.into());
+    (hash, next)
 }
 
 pub(super) fn set_editor_text(
     tree: &mut UiTree,
     node: NodeId,
     text: smol_str::SmolStr,
-) -> Result<(), BundleError> {
+) -> Result<bool, BundleError> {
     if tree.text_edit(node).is_none() {
-        return tree.set_text_authoritative(node, text).map_err(tree_error);
+        tree.set_text_authoritative(node, text)
+            .map_err(tree_error)?;
+        return Ok(true);
     }
     // The editor owns its draft, including deferred commits and IME composition.
-    let _ = tree
+    let applied = tree
         .node_mut(node)
         .map_err(tree_error)?
         .apply_property("value", &fret_core::UiValue::from(text.as_str()));
-    Ok(())
+    Ok(applied)
 }
 
 fn matches_rich<'a>(
@@ -229,13 +417,5 @@ fn gradient_paint(gradient: vm::GradientValue) -> Gradient {
             stops,
             color_space,
         },
-    }
-}
-
-pub(super) fn sprite(texture: fret_render::TextureId) -> NodeKind {
-    NodeKind::Sprite {
-        texture,
-        uv: UvRect::FULL,
-        nine_slice: None,
     }
 }

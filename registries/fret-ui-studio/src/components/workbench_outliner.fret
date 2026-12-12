@@ -15,7 +15,6 @@ export component WorkbenchOutlinerRow(
     item: OutlinerItem = { id: 0u64, label: "Object" },
     visible: Bool = true,
     locked: Bool = false,
-    pooled: Bool = false,
     ...root: Props<Layout, Paint, A11y>,
 ) {
     event rename(key: RowKey, label: String)
@@ -35,7 +34,6 @@ export component WorkbenchOutlinerRow(
         editing: item.editing,
         glyph: item.glyph,
         disabled: item.disabled,
-        pooled: pooled,
         ...root,
     ) as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
@@ -71,19 +69,6 @@ export component WorkbenchOutlinerRow(
     }
 }
 
-export(package) component WorkbenchOutlinerPoolRow() {
-    state row_key: RowKey = 0u64
-    state label: String = ""
-
-    WorkbenchOutlinerRow(item: { id: row_key, label: label }, pooled: true)
-        as export part item = item: Skin<Paint> {
-        export part indent = indent: Skin<Paint>
-        export part trigger = trigger: Skin<Paint>
-        export part input = input: Skin<Paint, Typography>
-        export part label = label: Skin<Paint, Typography>
-    }
-}
-
 export component WorkbenchOutliner(
     items: List<OutlinerItem>? = null,
     inout query: String = "",
@@ -107,7 +92,7 @@ export component WorkbenchOutliner(
         swipe_toggle: swipe_toggle,
         empty: empty,
         view_height: 1fr,
-        row_template: "WorkbenchOutlinerPoolRow",
+        compact: true,
         row_capacity: 160,
         drag_kind: 1179796820,
         content_key: "outline-content",

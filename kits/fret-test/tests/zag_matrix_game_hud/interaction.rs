@@ -2,9 +2,11 @@
 
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{WriteOutcome, WriteRejection};
-use fret_core::{Modifiers, NodeKind, PseudoState, input::GamepadAxis, semantics::SemanticsRole};
+use fret_core::{Modifiers, PseudoState, input::GamepadAxis, semantics::SemanticsRole};
 use fret_data::patch::{EnvironmentScope, MountOptions};
-use fret_render::BorderStyle;
+use fret_render::{BorderStyle, Color};
+
+use crate::package_fixtures::part;
 
 use super::{
     AccessKitFrame, ActionResult, DOWN, FretTester, InputEvent, KeyCode, KeyStroke, NavDirection,
@@ -15,11 +17,16 @@ use super::{
 
 const SIZE: (f32, f32) = (480.0, 320.0);
 const HOLD: &str = r#"@fret(1)
-import { HoldAction } from "@fret-ui/hud/hold_action.fret"
+
+import { HoldAction } from "@fret_ui/hud_recipes/hold_action.fret"
+
 extern readonly progress: Number
+extern readonly ready: Bool
+
 action extracted()
-template Scene {
-    HoldAction(label: "Hold to extract", hold_ms: 200, decay_rate: 1, progress: progress) {
+
+export component Scene() {
+    HoldAction(label: "Hold to extract", hold_ms: 200, decay_rate: 1, progress: progress, ready: ready) {
         on press => emit extracted()
     }
 }
@@ -28,7 +35,7 @@ template Scene {
 fn hold() -> FretTester {
     mount(
         HOLD,
-        store([("progress", 0.0.into())]),
+        store([("progress", 0.0.into()), ("ready", false.into())]),
         SIZE,
         Default::default(),
     )
@@ -42,10 +49,16 @@ fn progress(ui: &FretTester, trigger: NodeId) -> f64 {
         .unwrap()
 }
 
+fn painted_progress(ui: &FretTester) -> f32 {
+    let track = part(ui, "progress");
+    let fill = ui.tree.children(track)[0];
+    ui.tree.visual_bounds(fill).unwrap().width / ui.tree.bounds(track).unwrap().width
+}
+
 #[test]
 fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     let mut ui = hold();
-    let trigger = node(&ui, "hold-trigger");
+    let trigger = part(&ui, "trigger");
     let point = center(&ui, trigger);
     ui.dispatch(DOWN.at(PointerId::Mouse, point));
     for _ in 0..2 {
@@ -56,16 +69,8 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("holding"));
     set(&mut ui, "progress", charge);
     present(&mut ui);
-    let held = ui
-        .tree
-        .style(trigger)
-        .unwrap()
-        .decoration
-        .unwrap()
-        .gradient
-        .unwrap();
-    assert_eq!(held.stops()[1].offset, 0.5);
-    assert_eq!(held.stops()[2].offset, 0.5);
+    let painted = painted_progress(&ui);
+    assert!((painted - 0.5).abs() < 1e-6, "painted fraction {painted}");
     silent(&mut ui);
 
     ui.dispatch(UP.at(PointerId::Mouse, point));
@@ -74,16 +79,8 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
     assert!((remaining - 0.375).abs() < 1e-6, "{remaining}");
     set(&mut ui, "progress", remaining);
     present(&mut ui);
-    let decayed = ui
-        .tree
-        .style(trigger)
-        .unwrap()
-        .decoration
-        .unwrap()
-        .gradient
-        .unwrap();
-    assert_eq!(decayed.stops()[1].offset, 0.375);
-    assert_ne!(held, decayed);
+    let painted = painted_progress(&ui);
+    assert!((painted - 0.375).abs() < 1e-6, "painted fraction {painted}");
     advance_ms(&mut ui, 50);
     advance_ms(&mut ui, 25);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("idle"));
@@ -97,7 +94,7 @@ fn hold_pointer_paints_sampled_progress_and_early_release_decays_to_idle() {
 #[test]
 fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
     let mut ui = hold();
-    let trigger = node(&ui, "hold-trigger");
+    let trigger = part(&ui, "trigger");
     focus(&mut ui, P2, trigger);
     confirm(&mut ui, P2);
     for ms in [50, 50, 50, 25, 24] {
@@ -115,6 +112,8 @@ fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
     advance_ms(&mut ui, 1);
     assert_eq!(progress(&ui, trigger), 1.0);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("ready"));
+    set(&mut ui, "ready", true);
+    present(&mut ui);
     let ready = AccessKitFrame::new(&ui);
     assert_eq!(
         ready.node(trigger).label(),
@@ -127,6 +126,8 @@ fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
     take_trigger(&mut ui, "extracted", P2, None);
     present(&mut ui);
     assert_eq!(ui.tree.state_attr(trigger, "data-state"), Some("idle"));
+    set(&mut ui, "ready", false);
+    present(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Hold to extract")
@@ -137,20 +138,33 @@ fn hold_gamepad_threshold_arms_the_second_confirm_and_emits_exactly_once() {
 }
 
 const RADIAL: &str = r#"@fret(1)
-import { RadialWheel } from "@fret-ui/hud/radial_wheel.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/game/themes/high_contrast.fret" }
+
+import { RadialWheel } from "@fret_ui/hud_recipes/radial_wheel.fret"
+
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
 extern selection: String
+
 extern west_disabled: Bool
+
 action chosen(String)
+
 action dismissed()
-template Scene {
-    col { width: 100%; height: 100%; padding: 16px; align-items: "start"
-        RadialWheel(value: selection, size: 220, deadzone: 22, show_cancel: true, items: [
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 16px, align_x: .start) @theme(apply: hud_high_contrast) {
+        RadialWheel(
+            value: selection,
+            size: 220,
+            deadzone: 22,
+            show_cancel: true,
+            items: [
             { id: "east", label: "East" },
             { id: "south", label: "South" },
             { id: "west", label: "West", disabled: west_disabled },
             { id: "north", label: "North" },
-        ]) {
+        ],
+        ) {
             on select(id) => emit chosen(id)
             on cancel => emit dismissed()
         }
@@ -199,7 +213,7 @@ fn assert_aim(ui: &FretTester, active: Option<&str>) {
 #[test]
 fn radial_stick_deadzones_recoil_dpad_skip_and_cancel_before_host_settlement() {
     let mut ui = radial(true);
-    let wheel = node(&ui, "wheel");
+    let wheel = labelled(&ui, "Action wheel");
     let south = labelled(&ui, "South");
     let west = labelled(&ui, "West");
     focus(&mut ui, P1, wheel);
@@ -274,6 +288,7 @@ fn radial_stick_deadzones_recoil_dpad_skip_and_cancel_before_host_settlement() {
 #[test]
 fn radial_high_contrast_changes_the_same_disabled_sector_without_fading_it() {
     let mut ui = radial(false);
+    ui.pump_until_settled().unwrap();
     let west = labelled(&ui, "West");
     #[cfg(feature = "cpu-golden")]
     let (mut renderer, bounds, enabled_pixels) = {
@@ -340,18 +355,25 @@ fn minimap_zoom_and_vec3_ratio_lock_show_dashes_without_fading_in_high_contrast(
     preferences.high_contrast = true;
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/hud/minimap_frame.fret"
-import "@fret-ui/studio/components/vec3_row.fret"
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/game/themes/high_contrast.fret"
-    import "@fret-ui/studio/themes/high_contrast.fret"
-}
+
+import { MinimapFrame } from "@fret_ui/hud_recipes/minimap_frame.fret"
+
+import { Vec3Row } from "@fret_ui/studio/components/vec3_row.fret"
+
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
+
 extern blocked: Bool
+
 extern locked: Bool
+
 action zoom()
+
 action toggle_lock()
-template Scene {
-    col { width: 100%; height: 100%; padding: 10px; gap: 8px
+
+export component Scene() {
+    col(w: 100%, h: 100%, pad: 10px, gap: 8px)
+        @theme(apply: [hud_high_contrast, studio_high_contrast]) {
         MinimapFrame(can_zoom_in: !blocked, can_zoom_out: !blocked) {
             on zoom_in => emit zoom()
             on zoom_out => emit zoom()
@@ -369,8 +391,7 @@ template Scene {
             ..Default::default()
         },
     );
-    let targets =
-        ["Zoom in", "Zoom out", "Lock proportional Position"].map(|name| labelled(&ui, name));
+    let targets = ["Zoom in", "Zoom out", "Link Position axes"].map(|name| labelled(&ui, name));
     let enabled = targets.map(|node| ui.tree.style(node).unwrap().opacity);
     let assert_disabled = |ui: &FretTester, index: usize| {
         let node = targets[index];
@@ -408,13 +429,21 @@ fn sector_pixels(image: &fret_test::golden::RgbaImage, bounds: fret_render::Rect
 }
 
 const KEYBIND: &str = r#"@fret(1)
-import { KeybindCapture } from "@fret-ui/hud/keybind_capture.fret"
+
+import { KeybindCapture } from "@fret_ui/hud_recipes/keybind_capture.fret"
+
 extern binding: String
+
 extern conflict: String
+
+extern readonly capturing: Bool
+
 action proposed(String)
+
 action cancelled()
-template Scene {
-    KeybindCapture(action_label: "Interact", binding: binding, conflict: conflict) {
+
+export component Scene() {
+    KeybindCapture &capture(action_label: "Interact", binding: binding, conflict: conflict, capturing: capturing) {
         on change(next) => emit proposed(next)
         on cancel => emit cancelled()
     }
@@ -424,18 +453,32 @@ template Scene {
 fn keybind() -> FretTester {
     mount(
         KEYBIND,
-        store([("binding", "Key(E)".into()), ("conflict", "".into())]),
+        store([
+            ("binding", "Key(E)".into()),
+            ("conflict", "".into()),
+            ("capturing", false.into()),
+        ]),
         SIZE,
         Default::default(),
     )
 }
 
+fn present_capture(ui: &mut FretTester) {
+    let root = ui.mounted().unwrap().named_node("capture").unwrap();
+    let capture = ui.base.control(root).unwrap();
+    let path = ui.store.path("capturing");
+    let _ = ui
+        .store
+        .set(path, ui.base.input_capture_is_armed(capture).into());
+    present(ui);
+}
+
 #[test]
 fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
     let mut ui = keybind();
-    let trigger = node(&ui, "rebind-trigger");
+    let trigger = part(&ui, "trigger");
     AccessKitFrame::new(&ui).click(&mut ui, trigger);
-    present(&mut ui);
+    present_capture(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Interact: Press a key or button")
@@ -467,7 +510,7 @@ fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
     ui.dispatch(InputEvent::KeyUp { stroke: chord });
     let request = take_trigger(&mut ui, "proposed", P1, Some("Ctrl+Shift+Key(K)".into()));
     assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
-    present(&mut ui);
+    present_capture(&mut ui);
     assert_eq!(
         AccessKitFrame::new(&ui).node(trigger).label(),
         Some("Interact: Key(E)")
@@ -480,12 +523,13 @@ fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
     assert!(ui.acknowledge_base_write(&request, rejected.clone()));
     set(&mut ui, "conflict", "Already bound to Jump");
     present(&mut ui);
-    let feedback = node(&ui, "rebind-feedback");
+    let feedback = part(&ui, "feedback");
     let a11y = AccessKitFrame::new(&ui);
     assert_eq!(a11y.node(trigger).described_by(), &[a11y.address(feedback)]);
     assert_eq!(a11y.node(feedback).live(), Some(Live::Polite));
-    assert!(
-        matches!(ui.tree.kind(feedback), Some(NodeKind::Text(value)) if value.as_str() == "Already bound to Jump")
+    assert_eq!(
+        ui.tree.text_content(feedback).unwrap().as_str(),
+        "Already bound to Jump"
     );
 
     a11y.click(&mut ui, trigger);
@@ -513,7 +557,7 @@ fn keybind_swallows_repeat_and_reports_host_conflict_then_accepts_a_retry() {
 #[test]
 fn keybind_escape_and_window_blur_end_capture_without_proposing_a_binding() {
     let mut ui = keybind();
-    let trigger = node(&ui, "rebind-trigger");
+    let trigger = part(&ui, "trigger");
     focus(&mut ui, P1, trigger);
     for interrupt in [
         InputEvent::KeyDown {
@@ -524,33 +568,49 @@ fn keybind_escape_and_window_blur_end_capture_without_proposing_a_binding() {
     ] {
         key(&mut ui, KeyCode::Enter);
         assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), Some("true"));
+        present_capture(&mut ui);
+        assert_eq!(
+            AccessKitFrame::new(&ui).node(trigger).label(),
+            Some("Interact: Press a key or button")
+        );
         silent(&mut ui);
         ui.dispatch(interrupt);
         take_trigger(&mut ui, "cancelled", P1, None);
         assert_eq!(ui.tree.state_attr(trigger, "data-capturing"), None);
         ui.dispatch(InputEvent::WindowFocus(true));
-        present(&mut ui);
+        present_capture(&mut ui);
         key(&mut ui, KeyCode::Character("q".into()));
         silent(&mut ui);
         assert_eq!(
             AccessKitFrame::new(&ui).node(trigger).label(),
             Some("Interact: Key(E)")
         );
-        assert!(
-            matches!(ui.tree.kind(node(&ui, "rebind-feedback")), Some(NodeKind::Text(value)) if value.as_str() == "Capture cancelled")
+        let feedback = part(&ui, "feedback");
+        assert_eq!(
+            ui.tree.text_content(feedback).unwrap().as_str(),
+            "Capture cancelled"
         );
     }
 }
 
 const DIALOGUE: &str = r#"@fret(1)
-import { TypewriterDialog } from "@fret-ui/hud/typewriter_dialog.fret"
+
+import { TypewriterDialog } from "@fret_ui/hud_recipes/typewriter_dialog.fret"
+
 extern line: String
+
+state completed_line: String? = null
+
 action completed()
+
 action advanced()
-template Scene {
-    TypewriterDialog(speaker: "Pilot", line: line, speed: 10) {
-        root { width: 260px }
-        on complete => emit completed()
+
+export component Scene() {
+    TypewriterDialog(speaker: "Pilot", line: line, revealing: line != completed_line, speed: 10, w: 260px) {
+        on complete => {
+            set completed_line = line
+            emit completed()
+        }
         on advance => emit advanced()
     }
 }
@@ -568,8 +628,8 @@ fn dialogue() -> FretTester {
 #[test]
 fn typewriter_reveals_graphemes_without_reflow_then_accesskit_skips_and_continues() {
     let mut ui = dialogue();
-    let text = node(&ui, "tw-text");
-    let advance = node(&ui, "tw-advance");
+    let text = part(&ui, "text");
+    let advance = part(&ui, "advance");
     let bounds = ui.tree.local_bounds(text).unwrap();
     let visible = |ui: &FretTester| ui.tree.text_style(text).unwrap().visible_chars;
     assert_eq!(visible(&ui), Some(0));
@@ -607,13 +667,13 @@ fn typewriter_reveals_graphemes_without_reflow_then_accesskit_skips_and_continue
 #[test]
 fn typewriter_live_reduced_motion_finishes_once_discards_wakes_and_does_not_rewind() {
     let mut ui = dialogue();
-    let text = node(&ui, "tw-text");
-    let advance = node(&ui, "tw-advance");
+    let text = part(&ui, "text");
+    let advance = part(&ui, "advance");
     advance_ms(&mut ui, 100);
     assert_eq!(ui.tree.text_style(text).unwrap().visible_chars, Some(1));
     assert!(matches!(
-        ui.tree
-            .surface_wake_demand(ui.root(), ui.tree.frame_monotonic_ns())
+        ui.base
+            .surface_timer_wake_demand(&ui.tree, ui.root(), ui.tree.frame_monotonic_ns())
             .demand,
         fret_core::WakeDemand::OneShotDeadline { .. }
     ));
@@ -656,14 +716,22 @@ fn dialog_high_contrast_marks_disabled_choices_with_a_dashed_border_even_under_t
     preferences.high_contrast = true;
     let mut ui = mount(
         r#"@fret(1)
-import { DialogBox } from "@fret-ui/hud/dialog_box.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/game/themes/high_contrast.fret" }
+
+import { DialogBox } from "@fret_ui/hud_recipes/dialog_box.fret"
+
+import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
+
 action chosen(RowKey)
-template Scene {
-    DialogBox(line: "Choose a route", choices: [
-        { id: "dock", label: "Dock" },
-        { id: "bridge", label: "Bridge", disabled: true },
-    ]) { on choose(id) => emit chosen(id) }
+
+export component Scene() {
+    col(w: .fill) @theme(apply: hud_high_contrast) {
+        DialogBox(line: "Choose a route", choices: [
+            { id: 1u64, label: "Dock" },
+            { id: 2u64, label: "Bridge", disabled: true },
+        ]) {
+            on choose(id) => emit chosen(id)
+        }
+    }
 }
 "#,
         store([]),
@@ -673,6 +741,7 @@ template Scene {
             ..Default::default()
         },
     );
+    assert_eq!(ui.tree.node_foreground(part(&ui, "line")), Color::WHITE);
     let [enabled, disabled] =
         ["Dock", "Bridge"].map(|label| labelled_role(&ui, label, SemanticsRole::Button));
     let normal = ui.tree.style(enabled).unwrap();
@@ -705,25 +774,32 @@ template Scene {
     present(&mut ui);
     assert!(ui.tree.pseudo_state(enabled).contains(PseudoState::HOVERED));
     super::click(&mut ui, enabled);
-    take_trigger(&mut ui, "chosen", P1, Some("dock".into()));
+    take_trigger(&mut ui, "chosen", P1, Some(1_u64.into()));
 }
 
 #[test]
 fn opening_pause_during_a_hold_clears_capture_and_requires_a_new_press() {
     let mut ui = mount(
         r#"@fret(1)
-import { PauseMenuShell } from "@fret-ui/game/components/pause_menu_shell.fret"
-import { HoldAction } from "@fret-ui/hud/hold_action.fret"
+
+import { PauseMenuShell } from "@fret_ui/game/components/pause_menu_shell.fret"
+
+import { HoldAction } from "@fret_ui/hud_recipes/hold_action.fret"
+
 extern paused: Bool
+
 action extracted()
-template Scene {
+
+export component Scene() {
     PauseMenuShell(open: paused, title: "Paused") {
-        slot content {
+        fill content {
             HoldAction(label: "Extract", hold_ms: 200, decay_rate: 1) {
                 on press => emit extracted()
             }
         }
-        slot actions { button("Resume") { key: "resume"; height: 36px } }
+        fill actions {
+            button(a11y_label: "Resume", key: "resume", h: 36px)
+        }
     }
 }
 "#,
@@ -731,8 +807,7 @@ template Scene {
         SIZE,
         Default::default(),
     );
-    let trigger = node(&ui, "hold-trigger");
-    let pause = node(&ui, "game-pause");
+    let trigger = part(&ui, "trigger");
     let point = center(&ui, trigger);
     ui.dispatch(DOWN.at(PointerId::Mouse, point));
     advance_ms(&mut ui, 60);
@@ -743,6 +818,7 @@ template Scene {
     );
     set(&mut ui, "paused", true);
     present(&mut ui);
+    let pause = part(&ui, "scrim");
     assert!(ui.tree.layer_open_generation(pause).is_some());
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
     assert!(!ui.tree.pseudo_state(trigger).contains(PseudoState::ACTIVE));
@@ -771,19 +847,29 @@ fn covered_stack_layer_can_disable_and_unmount_without_stealing_input() {
 
     let mut ui = mount(
         r#"@fret(1)
+
 extern lower_visible: Bool
+
 extern lower_disabled: Bool
+
 action activated(String)
-template Scene {
-    col { key: "hud"; width: 100%; height: 100%
-        button("Base") { key: "base"; height: 32px; on click => emit activated("base") }
+
+export component Scene() {
+    col(key: "hud", w: 100%, h: 100%) {
+        button(a11y_label: "Base", key: "base", h: 32px) {
+            on click => emit activated("base")
+        }
         if (lower_visible) {
-            col { key: "lower"; disabled: lower_disabled
-                button("Lower") { key: "lower-action"; height: 32px; on click => emit activated("lower") }
+            col(key: "lower", disabled: lower_disabled) {
+                button(a11y_label: "Lower", key: "lower-action", h: 32px) {
+                    on click => emit activated("lower")
+                }
             }
         }
-        col { key: "upper"
-            button("Upper") { key: "upper-action"; height: 32px; on click => emit activated("upper") }
+        col(key: "upper") {
+            button(a11y_label: "Upper", key: "upper-action", h: 32px) {
+                on click => emit activated("upper")
+            }
         }
     }
 }
@@ -841,33 +927,54 @@ template Scene {
 fn pause_blocks_stale_radial_transfer_and_rebind_gestures() {
     for (widget, start_label) in [
         (
-            r#"RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }]) { on select(id) => emit chosen(id) }"#,
+            r#"RadialWheel(items: [{ id: "east", label: "East" }, { id: "west", label: "West" }]) {
+    on select(id) => emit chosen(id)
+}"#,
             "East",
         ),
         (
-            r#"InventoryTransfer(label: "Inventory", slots: [{ id: "one", label: "One" }, { id: "two", label: "Two" }]) { on pickup(id) => emit picked(id); on transfer(move) => emit moved(move) }"#,
+            r#"InventoryTransfer(label: "Inventory", slots: [{ id: 1u64, label: "One" }, { id: 2u64, label: "Two" }]) {
+    on pickup(id) => emit picked(id);
+    on transfer(move) => emit moved(move)
+}"#,
             "One",
         ),
         (
-            r#"KeybindCapture(action_label: "Interact", binding: "Key(E)") { on change(binding) => emit proposed(binding) }"#,
+            r#"KeybindCapture(action_label: "Interact", binding: "Key(E)") {
+    on change(binding) => emit proposed(binding)
+}"#,
             "Interact: Key(E)",
         ),
     ] {
         let source = format!(
             r#"@fret(1)
-import {{ PauseMenuShell }} from "@fret-ui/game/components/pause_menu_shell.fret"
-import {{ RadialWheel }} from "@fret-ui/hud/radial_wheel.fret"
-import {{ InventoryTransfer }} from "@fret-ui/hud/inventory_transfer.fret"
-import {{ KeybindCapture }} from "@fret-ui/hud/keybind_capture.fret"
+
+import {{ PauseMenuShell }} from "@fret_ui/game/components/pause_menu_shell.fret"
+
+import {{ RadialWheel }} from "@fret_ui/hud_recipes/radial_wheel.fret"
+
+import {{ InventoryTransfer, TransferIntent }} from "@fret_ui/hud_recipes/inventory_transfer.fret"
+
+import {{ KeybindCapture }} from "@fret_ui/hud_recipes/keybind_capture.fret"
+
 extern paused: Bool
-action chosen(RowKey)
+
+action chosen(String)
+
 action picked(RowKey)
-action moved(Object)
+
+action moved(TransferIntent)
+
 action proposed(String)
-template Scene {{
+
+export component Scene() {{
     PauseMenuShell(open: paused) {{
-        slot content {{ {widget} }}
-        slot actions {{ button("Resume") {{ key: "resume"; height: 36px }} }}
+        fill content {{
+            {widget}
+        }}
+        fill actions {{
+            button(a11y_label: "Resume", key: "resume", h: 36px)
+        }}
     }}
 }}
 "#
@@ -895,18 +1002,14 @@ template Scene {{
         } else {
             ui.dispatch(DOWN.at(PointerId::Mouse, point));
             if start_label == "One" {
-                take_trigger(&mut ui, "picked", P1, Some("one".into()));
+                take_trigger(&mut ui, "picked", P1, Some(1_u64.into()));
                 assert_eq!(ui.tree.state_attr(target, "data-picked"), Some("true"));
             }
             assert!(ui.tree.pointer_capture(PointerId::Mouse).is_some());
         }
         set(&mut ui, "paused", true);
         present(&mut ui);
-        assert!(
-            ui.tree
-                .layer_open_generation(node(&ui, "game-pause"))
-                .is_some()
-        );
+        assert!(ui.tree.layer_open_generation(part(&ui, "scrim")).is_some());
         assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
         ui.dispatch(UP.at(PointerId::Mouse, release));
         key(&mut ui, KeyCode::Character("j".into()));

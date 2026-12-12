@@ -1,4 +1,4 @@
-use std::{num::NonZeroU16, sync::Arc, time::Duration};
+use std::{num::NonZeroU16, time::Duration};
 
 use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
@@ -10,16 +10,9 @@ use fret_core::{
     EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PseudoState, SeatId, UiAction,
     input::{KeyCode, NavDirection},
     layout::{Direction, ViewportMetrics},
-    semantics::SemanticActionRequest,
+    semantics::{SemanticActionRequest, SemanticsRole},
 };
-use fret_data::{
-    DataStore,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-    patch::MountOptions,
-};
+use fret_data::{DataStore, patch::MountOptions};
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
     Date, DateConstraint, DateFieldOptions, DateFieldState, DateFilter, DateFormatSpec,
@@ -32,7 +25,6 @@ use fret_datetime::{
     },
 };
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 
 use super::{common::IgnoreChanges, cpu_preview};
 
@@ -46,51 +38,38 @@ fn mount(theme: &str, rtl: bool, size: (f32, f32), body: &str, store: DataStore)
     let theme = theme.replace('-', "_");
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{theme}.fret"
+import "@fret_ui/app"
+import {{ {theme} }} from "@fret_ui/app/themes/{theme}.fret"
 extern readonly month: CalendarView = "{MONTH}"
 extern readonly date: DatePickerView = "{DATE_PICKER}"
 extern readonly time: TimePickerView = "{TIME_PICKER}"
 extern readonly field: DateFieldView
 extern readonly composite: DateTimePickerView
 action dismiss()
-action choose(Value)
-template Main {{
-    col {{
-        width: 100vw
-        height: 100vh
-        bg: $(surface.base)
-        padding: 20px
-        direction: "{direction}"
+action choose(String)
+export component Main() {{
+    col(w: 100vw, h: 100vh, bg: $AppTokens.surface.base, pad: 20px, direction: .{direction})
+        @theme(apply: {theme}) {{
         {body}
     }}
 }}
+
 "#
     );
-    let mut assets =
-        CompositeAssetProvider::new(MemoryAssetProvider::default(), BuiltinAssetProvider::new())
-            .unwrap();
-    assets
-        .primary_mut()
-        .insert(
-            "datetime-preview.fret",
-            AssetBytes::Shared(Arc::from(source.into_bytes())),
-        )
-        .unwrap();
-    mount_asset(assets, "datetime-preview.fret", "Main", size, store)
+    mount_asset(
+        crate::package_fixtures::fixture(&source),
+        "Main",
+        size,
+        store,
+    )
 }
 
 fn mount_asset(
-    mut assets: impl AssetProvider,
-    source: &str,
+    blueprint: fret_data::UiBlueprint,
     entry: &str,
     size: (f32, f32),
     store: DataStore,
 ) -> FretTester {
-    let uri = assets.package_roots().resolve(source).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded datetime assets must be available");
-    };
     let tags = [
         fret_base::CONTROL_TAGS,
         DATETIME_TAGS,
@@ -323,8 +302,8 @@ fn official_calendar_projects_keyed_days_and_mirrors_navigation() {
         );
         assert!(!disabled.data().supports_action(Action::Click));
 
-        let previous = part(&calendar, "previous-month");
-        let next = part(&calendar, "next-month");
+        let previous = part(&calendar, "previous_month");
+        let next = part(&calendar, "next_month");
         assert_eq!(
             ui.tree.bounds(previous).unwrap().x > ui.tree.bounds(next).unwrap().x,
             rtl
@@ -448,7 +427,9 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
         "light",
         false,
         (432.0, 454.0),
-        r#"DatePicker(view: date, calendar_view: month, label: "Visit date") { on dismiss => emit dismiss() }"#,
+        r#"DatePicker(view: date, calendar_view: month, label: "Visit date") {
+    on dismiss => emit dismiss()
+}"#,
         store,
     );
     let mut date = bind(&mut ui, "date_picker");
@@ -555,7 +536,7 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     let combo = live.node(input).unwrap();
     assert_eq!(combo.data().invalid(), Some(Invalid::True));
     assert_eq!(combo.value().as_deref(), Some("2025-02-29"));
-    let error = ui.tree.find_by_key(ui.root(), "date_picker_error").unwrap();
+    let error = crate::package_fixtures::part(&ui, "error");
     assert_eq!(live.node(error).unwrap().role(), Role::Alert);
     assert_eq!(
         combo.data().error_message(),
@@ -609,8 +590,8 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
     );
     let mut field_mount = bind(&mut ui, "date_field");
     let mut picker_mount = bind(&mut ui, "date_time_picker");
-    let field_day = part(&field_mount, "date-day");
-    let picker_day = part(&picker_mount, "date-day");
+    let field_day = part(&field_mount, "date_day");
+    let picker_day = part(&picker_mount, "date_day");
     let picker_hour = part(&picker_mount, "hour");
     let project_picker =
         |ui: &mut FretTester, mount: &mut DateTimeMount, picker: &DateTimePickerState| {
@@ -665,7 +646,7 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
         Some(DateTimePickerError::Date(DateValidationError::OutOfRange))
     );
     project_picker(&mut ui, &mut picker_mount, &picker);
-    let date_error = part(&picker_mount, "date-error");
+    let date_error = part(&picker_mount, "date_error");
     native.update(&mut ui);
     linked(&native, picker_day, date_error);
     assert_eq!(
@@ -690,8 +671,8 @@ fn official_segment_errors_follow_validation_and_clear_in_accesskit() {
     );
     focus(&mut ui, picker_hour);
     project_picker(&mut ui, &mut picker_mount, &picker);
-    assert!(picker_mount.parts().part(PartId("date-error")).is_none());
-    let time_error = part(&picker_mount, "time-error");
+    assert!(picker_mount.parts().part(PartId("date_error")).is_none());
+    let time_error = part(&picker_mount, "time_error");
     native.update(&mut ui);
     linked(&native, picker_hour, time_error);
     assert_eq!(
@@ -742,7 +723,9 @@ fn official_time_picker_routes_segments_and_slot_selection() {
         "light",
         false,
         (336.0, 330.0),
-        r#"TimePicker(view: time, label: "Visit time", show_slots: true) { on select_slot(slot) => emit choose(slot) }"#,
+        r#"TimePicker(view: time, label: "Visit time", show_slots: true) {
+    on select_slot(choice) => emit choose(choice)
+}"#,
         store,
     );
     let mut picker = bind(&mut ui, "time_picker");
@@ -850,8 +833,7 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     publish_date_picker(&mut store, date_path, &date);
     publish_time_picker(&mut store, time_path, &clock);
     let mut ui = mount_asset(
-        BuiltinAssetProvider::new(),
-        "@fret-ui/stories/app/datetime.fret",
+        crate::package_fixtures::load("@fret_ui/stories/src/app/datetime.fret"),
         "Story",
         (768.0, 640.0),
         store,
@@ -930,7 +912,11 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     ui.settle(FRAME, 60).unwrap();
     assert!(date_mount.bounds(&ui.tree, dialog).is_none());
 
-    ui.click(&Finder::Key("toggle_trigger"), true).unwrap();
+    ui.click(
+        &Finder::Label("Suggested times").and(Finder::Role(SemanticsRole::Button)),
+        true,
+    )
+    .unwrap();
     ui.settle(FRAME, 60).unwrap();
     ui.click(&Finder::Label("09:30"), true).unwrap();
     let output = ui.take_output();
@@ -961,8 +947,15 @@ fn calendar_navigation_names_follow_the_published_view() {
         "light",
         false,
         (480.0, 470.0),
-        r#"Calendar(view: month, previous_month_label: "Earlier month", next_month_label: "Later month",
-            previous_year_label: "Earlier year", next_year_label: "Later year")"#,
+        r#"
+Calendar(
+    view: month,
+    previous_month_label: "Earlier month",
+    next_month_label: "Later month",
+    previous_year_label: "Earlier year",
+    next_year_label: "Later year",
+)
+"#,
         store,
     );
     let mut calendar = bind(&mut ui, "calendar");
@@ -977,7 +970,7 @@ fn calendar_navigation_names_follow_the_published_view() {
         put_calendar(&mut ui.store, &state, &labels);
         flush(&mut ui, &mut [&mut calendar]);
         project_calendar(&mut ui, &calendar, &state, &labels);
-        for (slot, expected) in [("previous-month", previous), ("next-month", next)] {
+        for (slot, expected) in [("previous_month", previous), ("next_month", next)] {
             let node = part(&calendar, slot);
             assert_eq!(
                 ui.tree.authored_semantics(node).unwrap().label.as_deref(),

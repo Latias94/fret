@@ -1,0 +1,171 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppControl, FocusSkin } from "./button.fret"
+
+import { Field } from "./field.fret"
+
+component PinInputControl(
+    inout value: String = "",
+    label: String,
+    invalid: Bool,
+    slot_count: Int,
+    pattern: String,
+    separator_at: Int?,
+    separator: String,
+    mask: Bool,
+    disabled: Bool,
+    autofocus: Bool,
+) wraps headless::PinInput {
+    event complete(String)
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        value <=>? value,
+        length: slot_count,
+        pattern: pattern,
+        mask: mask,
+        disabled: disabled,
+        a11y_label: label,
+        aria_invalid: invalid,
+    ) {
+        on complete => emit self::complete(value)
+        stack(w: 100%, h: 48dp, direction: .ltr, skin: FocusSkin)
+            @visual_from(&pin_editor, .focus_visible, .invalid) {
+            row(gap: $AppTokens.space.xs, align_y: .center, a11y: .decorative, hit: .none) {
+                for index in [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31,
+                    32,
+                    33,
+                    34,
+                    35,
+                    36,
+                    37,
+                    38,
+                    39,
+                    40,
+                    41,
+                    42,
+                    43,
+                    44,
+                    45,
+                    46,
+                    47,
+                    48,
+                    49,
+                    50,
+                    51,
+                    52,
+                    53,
+                    54,
+                    55,
+                    56,
+                    57,
+                    58,
+                    59,
+                    60,
+                    61,
+                    62,
+                    63,
+                ] key index {
+                    if index < slot_count {
+                        if index > 0 && index == separator_at && separator != "" {
+                            text(separator, selectable: false, a11y: .decorative)
+                        }
+                        text(
+                            "",
+                            w: 36px,
+                            h: 44px,
+                            text_align: .center,
+                            font_numeric: .tabular,
+                            skin: AppControl,
+                            selectable: false,
+                            a11y: .decorative,
+                        ) as export part slot: Skin<Paint, Typography> {
+                            when .active { border_color: $AppTokens.border.focus }
+                            when invalid { border_color: $AppTokens.status.danger }
+                        }
+                    }
+                }
+            }
+            text_input &pin_editor(
+                w: 100%,
+                h: 100%,
+                opacity: 0.0,
+                autofocus: autofocus,
+                a11y_label: label,
+                aria_invalid: invalid,
+            ) as export part input: Skin<Paint>
+        }
+    }
+}
+
+export component PinInput(
+    inout value: String = "",
+    label: String = "Verification code",
+    description: String = "",
+    error: String = "",
+    length: Int = 6,
+    pattern: String = "numeric",
+    separator_at: Int? = null,
+    separator: String = "–",
+    mask: Bool = false,
+    disabled: Bool = false,
+    autofocus: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event complete(String)
+    let slot_count = clamp(1, length, 64)
+    Field(label: label, description: description, error: error, disabled: disabled, ...root)
+        as export part root = root: Skin<Paint> {
+        fill(invalid) {
+            PinInputControl(
+                value <=>? value,
+                label: label,
+                invalid: invalid,
+                slot_count: slot_count,
+                pattern: pattern,
+                separator_at: separator_at,
+                separator: separator,
+                mask: mask,
+                disabled: disabled,
+                autofocus: autofocus,
+            ) as part input = input {
+                on complete(code) => emit self::complete(code)
+                export part slot = slot
+                export part input = input
+            }
+        }
+    }
+}

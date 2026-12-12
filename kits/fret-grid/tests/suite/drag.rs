@@ -590,25 +590,13 @@ fn sibling_mounted_grids_transfer_items_in_one_tree() {
     let mut store = DataStore::new();
     let source = r#"@fret(1)
 
-template Transfer {
-    box {
-        width: 160px
-        height: 60px
-        flex-direction: "row"
-        data_grid &origin {
-            tile-width: 40
-            tile-height: 20
-            width: 80px
-            height: 60px
-            clip-children: true
-        }
-        data_grid &destination {
-            tile-width: 40
-            tile-height: 20
-            width: 80px
-            height: 60px
-            clip-children: true
-        }
+component GridViewport() wraps headless::DataGrid {
+    scroll_view(w: 80px, h: 60px, axis: .y, tile_width: 40px, tile_height: 20px)
+}
+export component Transfer() {
+    row(w: 160px, h: 60px) {
+        GridViewport &origin()
+        GridViewport &destination()
     }
 }
 "#;

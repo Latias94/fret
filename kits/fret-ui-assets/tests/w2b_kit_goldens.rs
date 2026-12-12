@@ -10,13 +10,7 @@ use std::{
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, Modifiers, layout::Direction, paint::PaintCache, text::Blob,
 };
-use fret_data::{
-    DataStore,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
-};
+use fret_data::DataStore;
 use fret_game::{
     materials::UI_PARTICLES,
     particles::{
@@ -32,7 +26,6 @@ use fret_tooling::{
     oracle::{OracleStatus, OracleVerdict, inspect_drawlist_focus},
     standard_tags,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 const INTER: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf");
 const MONO: &[u8] = include_bytes!("../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
@@ -55,15 +48,7 @@ fn mount_story(
     direction: Direction,
     store: DataStore,
 ) -> FretTester {
-    let mut memory = MemoryAssetProvider::default();
-    memory
-        .insert("scene.fret", AssetBytes::Shared(source.as_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let uri = AssetUri::new("scene.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded asset load unexpectedly pending");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut store = store;
     store.set_system_locale(
         Some(if direction == Direction::Rtl {
@@ -97,30 +82,29 @@ fn mount_story(
 
 #[test]
 fn gpu_cpu_parity_app_controls_light_dark_hc_and_rtl() {
-    let source = r#"
-@fret(1)
-import "@fret-ui/app/components/button.fret" as app
-import "@fret-ui/app/components/switch.fret" as app_sw
-import "@fret-ui/app/components/slider.fret" as app_sl
-import "@fret-ui/app/themes/light.fret"
-theme light @theme(palette: "light") { import "@fret-ui/app/themes/light.fret" }
-theme dark @theme(palette: "dark") { import "@fret-ui/app/themes/dark.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
+    let source = r#"@fret(1)
+
+import "@fret_ui/app/components/button.fret" as app
+
+import "@fret_ui/app/components/switch.fret" as app_sw
+
+import "@fret_ui/app/components/slider.fret" as app_sl
+
+import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
 state enabled: Bool = true
+
 state volume: Number = 65
-export template Scene {
-    col {
-        width: 320px
-        height: 168px
-        padding: 14px
-        gap: 10px
-        bg: $(surface.base)
-        direction: $(locale.dir)
-        row {
-            gap: 8px
-            align-items: "center"
-            app::Button(label: "Save", variant: Solid)
-            app::Button(label: "Cancel", variant: Secondary)
+
+export component Scene() {
+    col(w: 320px, h: 168px, pad: 14px, gap: 10px, bg: $AppTokens.surface.base) {
+        row(gap: 8px, align_y: .center) {
+            app::Button(label: "Save", variant: .Solid)
+            app::Button(label: "Cancel", variant: .Secondary)
         }
         app_sw::Switch(label: "Hardware Acceleration", checked <=> enabled)
         app_sl::Slider(label: "Volume", value <=> volume, min: 0, max: 100)
@@ -192,28 +176,31 @@ export template Scene {
 
 #[test]
 fn gpu_cpu_parity_studio_workbench_dense_rows() {
-    let source = r#"
-@fret(1)
-import "@fret-ui/studio/components/property_row.fret" as prop
-import "@fret-ui/studio/components/scrub_number.fret" as scrub
-import "@fret-ui/studio/components/vec3_row.fret" as vec3
-import "@fret-ui/studio/themes/dark.fret"
-theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
-state exposure: Number = 1.25
-state px: Number = 12.5
-state py: Number = -4.0
-state pz: Number = 0.75
-export template Scene {
-    col {
-        width: 320px
-        height: 112px
-        padding: 10px
-        gap: 6px
-        bg: $(surface.panel)
+    let source = r#"@fret(1)
+
+import "@fret_ui/studio/components/property_row.fret" as prop
+
+import "@fret_ui/studio/components/scrub_number.fret" as scrub
+
+import "@fret_ui/studio/components/vec3_row.fret" as vec3
+
+import { StudioTokens, studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
+
+state exposure: Number? = 1.25
+
+state px: Number? = 12.5
+
+state py: Number? = -4.0
+
+state pz: Number? = 0.75
+
+export component Scene() {
+    col(w: 320px, h: 112px, pad: 10px, gap: 6px, bg: $StudioTokens.surface.panel) {
         prop::PropertyRow(label: "Exposure") {
-            slot control {
-                scrub::ScrubNumber(target <=> exposure, label: "EV", min: -4, max: 8)
+            fill control(field_label: _, field_reason: _, field_disabled: _, field_readonly: _) {
+                scrub::ScrubNumber(value <=> exposure, label: "EV", min: -4, max: 8)
             }
         }
         vec3::Vec3Row(label: "Position", x <=> px, y <=> py, z <=> pz)
@@ -228,8 +215,8 @@ export template Scene {
     };
 
     for (theme, name) in [
-        ("dark", "w2b_studio_dark_125x"),
-        ("high_contrast", "w2b_studio_hc_125x"),
+        ("studio_dark", "w2b_studio_dark_125x"),
+        ("studio_high_contrast", "w2b_studio_hc_125x"),
     ] {
         let mut ui = mount_story(source, [320, 112], 1.25, Direction::Ltr, DataStore::new());
         ui.with_mount(|tree, store, _, mount| {
@@ -248,30 +235,23 @@ export template Scene {
 
 #[test]
 fn gpu_cpu_parity_game_hud_surface_and_particle_fallback() {
-    let source = r#"
-@fret(1)
-import "@fret-ui/hud/index.fret" as hud
-export template Scene {
-    col {
-        width: 360px
-        height: 196px
-        padding: 12px
-        gap: 10px
-        bg: #101521
+    let source = r#"@fret(1)
+
+import "@fret_ui/hud_recipes/index.fret" as hud
+
+export component Scene() {
+    col(w: 360px, h: 196px, pad: 12px, gap: 10px, bg: #101521) {
         hud::DialogBox(
             speaker: "Vanguard",
             line: "Hold the ridge until the orbital drop clears.",
             show_advance: true,
             advance_label: "Continue",
         )
-        hud::Hotbar(
-            slots: [
-                { id: "q", label: "Q Slash", cooldown: 0.0 },
-                { id: "e", label: "E Dash", cooldown: 0.45 },
-                { id: "r", label: "R Nova", cooldown: 0.0 },
-            ],
-            current: "q",
-        )
+        hud::Hotbar(slots: [
+                { id: 1u64, label: "Q Slash", cooldown: 0.0 },
+                { id: 3u64, label: "E Dash", cooldown: 0.45 },
+                { id: 4u64, label: "R Nova", cooldown: 0.0 },
+            ], current: 1u64)
     }
 }
 "#;
@@ -656,3 +636,6 @@ fn gpu_ui_particles_vertex_pulled_shader_clipped_mixed_alpha_and_additive() {
         "flipbook frame 1 should sample green quadrant, got {center:?}"
     );
 }
+
+#[path = "fixtures/packages.rs"]
+mod package_fixtures;

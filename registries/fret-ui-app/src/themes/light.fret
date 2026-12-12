@@ -8,7 +8,7 @@ export tokens AppTokens as app {
         elevated: Color = #F5F5F5
         overlay: Color = #FFFFFF
         input: Color = #FFFFFF
-        hover: Color = #F5F5F5
+        hover: Color = #EEEEEE
         pressed: Color = #EAEAEA
         clip: SurfaceClip = .PaddingBox
     }
@@ -42,6 +42,11 @@ export tokens AppTokens as app {
         default: Color = #00000038
         strong: Color = #767676
         focus: Color = #555555
+    }
+    focus {
+        halo_width: Length = 3px
+        halo_alpha: Ratio = 0.24
+        button_offset: Length = 0px
     }
     status {
         info: Color = #1D4ED8
@@ -87,6 +92,7 @@ export tokens AppTokens as app {
     }
     control {
         disabled_fill_mix: Ratio = 0.22
+        scroll_track_hover: Color = $app.border.subtle
     }
     space {
         hairline: Length = 1px

@@ -8,8 +8,8 @@ export theme high_contrast for AppTokens {
         elevated = #141414
         overlay = #000000
         input = #000000
-        hover = #141414
-        pressed = #0A0A0A
+        hover = #272727
+        pressed = #333333
         clip = .BorderBox
     }
     slider {
@@ -39,6 +39,11 @@ export theme high_contrast for AppTokens {
         default = #B3B3B3
         strong = #FFFFFF
         focus = #FFDF5D
+    }
+    focus {
+        halo_width = 2px
+        halo_alpha = 1.0
+        button_offset = 1px
     }
     status {
         info = #B6D8FF
@@ -76,6 +81,7 @@ export theme high_contrast for AppTokens {
         blur = 0px
     }
     control {
-        disabled_fill_mix = 0.14
+        disabled_fill_mix = 0.08
+        scroll_track_hover = #656565
     }
 }

@@ -22,7 +22,10 @@ export skin TableRowSkin {
     bg: $AppTokens.surface.raised
     border_bottom: { width: 1px, color: $AppTokens.border.subtle }
     when .hover && !.selected { bg: $AppTokens.surface.hover }
-    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .selected {
+        bg: $AppTokens.accent.selection_subtle
+        box_shadow: { inset: true, spread: 1px, color: $AppTokens.status.info }
+    }
     when .active { border_color: $AppTokens.accent.selection }
 }
 
@@ -31,7 +34,10 @@ export skin TableCellSkin {
     pad_start: $AppTokens.space.sm
     pad_end: $AppTokens.space.sm
     color: $AppTokens.text.primary
-    when .selected { bg: $AppTokens.accent.selection_subtle }
+    when .selected {
+        bg: $AppTokens.accent.selection_subtle
+        box_shadow: { inset: true, spread: 1px, color: $AppTokens.status.info }
+    }
     when .hover && !.selected { bg: $AppTokens.surface.hover }
 }
 
@@ -82,8 +88,8 @@ component TableRow(
         ...root,
         item_key: row.id,
         role: .row,
-        selected: selected == row.id,
     ) as export part row: Skin<Paint, Typography> {
+        when selected == row.id { selected: true }
         slot cell(row: row) {
             TableCells(row: row) {
                 export part cell = cell
@@ -103,6 +109,7 @@ export component DataTable(
     selected: RowKey? = null,
     loading: Bool = false,
     empty: Bool = false,
+    show_header: Bool = true,
     empty_label: String = "No rows",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
@@ -118,8 +125,16 @@ export component DataTable(
         a11y_label: label,
     ) as export part root: Skin<Paint> {
         when variant == .Card { border_width: 0px; radius: 0px }
-        row(w: 100%, align_y: .center) as export part header: Skin<Paint> {
-            slot header
+        if show_header {
+            row(
+                w: 100%,
+                align_y: .center,
+                pad_y: $AppTokens.space.sm,
+                pad_x: $AppTokens.space.md,
+                border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+            ) as export part header: Skin<Paint> {
+                slot header
+            }
         }
         row(
             key: "data_table_columns",
@@ -155,7 +170,6 @@ export component DataTable(
                                     cursor: .col_resize,
                                     hit: .opaque,
                                     item_key: column.id,
-                                    a11y: .decorative,
                                 ) as export part resize_divider: Skin<Paint> {
                                     when .hover || .pressed { bg: $AppTokens.border.strong }
                                 }
@@ -184,12 +198,7 @@ export component DataTable(
             } else {
                 slot row {
                     if let window = adapter {
-                        for row in @virtual(
-                            window,
-                            extent: row_height * 1px,
-                            capacity: 128,
-                            overscan: 4,
-                        ) {
+                        for row in @virtual(window, extent: 30px, capacity: 128, overscan: 4) {
                             TableRow(row: row, selected: selected, row_height: row_height)
                                 as export part row = row {
                                 fill cell(row: row, relay: true) {

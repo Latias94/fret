@@ -13,79 +13,49 @@ use crate::{FretTester, invariants::ReplayAudit};
 pub(super) const FIXTURE: &str = r#"@fret(1)
 
 extern amount: Number
+
 extern readonly caption: String
-action rename(Object)
-template Oracle {
-    box &surface {
-        key: "surface"
-        width: 100%
-        height: 100%
-        flex-direction: "column"
-        drag_number &number {
-            key: "number"
-            value <=> amount
-            min: 0
-            max: 100
-            step: 1
-            flex-direction: "row"
-            text_input &editor @part(input) {
-                key: "editor"
-                width: 100px
-                height: 24px
-                aria-label: "Amount"
-            }
-            box &grip @part(handle) {
-                key: "grip"
-                width: 48px
-                height: 24px
+
+struct RenamePayload {
+    key: String
+    label: String
+}
+
+action rename(RenamePayload)
+
+export component Oracle() {
+    state selection: String? = null
+    col &surface(key: "surface", w: 100%, h: 100%) {
+        drag_number &number(key: "number", value <=> amount, min: 0, max: 100, step: 1) {
+            text_input &editor(key: "editor", w: 100px, h: 24px, a11y_label: "Amount") as part input
+            frame &grip(key: "grip", w: 48px, h: 24px) as part handle
+        }
+        tree_view &outline(
+            key: "outline", value <=> selection, row_height: 20, w: 164px, h: 60px,
+            row_template: "TreeLine", row_capacity: 7, row_overscan: 1,
+        ) {
+            on rename(key: key, label: label) => emit rename({ key: key, label: label })
+            scroll_view &outline_scroll(key: "outline_scroll", w: 164px, h: 60px, axis: .y) {
+                host_slot &outline_content(key: "outline_content", w: 164px) as part content
             }
         }
-        tree_view &outline {
-            key: "outline"
-            row-height: 20
-            on rename(request) => emit rename(request)
-            width: 164px
-            height: 60px
-            scroll_view &outline_scroll {
-                key: "outline_scroll"
-                width: 164px
-                height: 60px
-                scroll-axis: "vertical"
-                host_slot &outline_content @part(content) {
-                    key: "outline_content"
-                    width: 164px
-                }
-            }
+        scroll_view &list(key: "list", w: 164px, h: 55px, axis: .y) {
+            host_slot &list_content(key: "list_content")
         }
-        scroll_view &list {
-            key: "list"
-            width: 164px
-            height: 55px
-            scroll-axis: "vertical"
-            host_slot &list_content { key: "list_content" }
+        row &panel(key: "panel", w: 70%, align_y: .baseline) {
+            text &caption(caption, key: "caption", w: 65%, font_size: 14px)
+            text &unit("units", key: "unit", font_size: 10px)
         }
-        box &panel {
-            key: "panel"
-            width: 70%
-            flex-direction: "row"
-            align-items: "baseline"
-            text &caption {
-                key: "caption"
-                text: caption
-                width: 65%
-                font-size: 14px
-            }
-            text &unit {
-                key: "unit"
-                value: "units"
-                font-size: 10px
-            }
-        }
-        box &churn {
-            key: "churn"
-            width: 164px
-            height: 24px
-        }
+        frame &churn(key: "churn", w: 164px, h: 24px)
+    }
+}
+
+export component TreeLine() {
+    state row_key: String = ""
+    state label: String = ""
+    row &tree_item(key: "tree_item", w: 164px, h: 20px) as part item {
+        text(label, key: "tree_label", w: 90px, font_size: 12px)
+        text_input &tree_editor(w: 70px, h: 20px, font_size: 12px) as part input
     }
 }
 "#;

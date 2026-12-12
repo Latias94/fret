@@ -1,0 +1,86 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { Kbd } from "./kbd.fret"
+
+export component EmptyState(
+    title: String = "No items yet",
+    description: String = "",
+    icon: AssetRef<Icon>? = $Icons.folder_open,
+    compact: Bool = false,
+    shortcut: String? = null,
+    show_actions: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(
+        w: 100%,
+        pad: compact ? $AppTokens.space.sm : $AppTokens.space.xl,
+        align_x: .center,
+        gap: $AppTokens.space.sm,
+        text_style: $AppTokens.font.body,
+        ...root,
+        role: .status,
+        a11y_label: title,
+    ) as export part root: Skin<Paint, Typography> {
+        if let glyph = icon {
+            frame(w: 40px, h: 40px, radius: $AppTokens.radius.md, bg: $AppTokens.surface.elevated)
+                as export part icon: Skin<Paint> {
+                Icon(
+                    glyph: glyph,
+                    size: 20px,
+                    color: $AppTokens.text.muted,
+                    anchor: .center,
+                    a11y: .decorative,
+                )
+            }
+        }
+        text(title, font_weight: 600, color: $AppTokens.text.primary, selectable: false)
+            as export part title: Skin<Paint, Typography>
+        if description != "" {
+            text(
+                description,
+                color: $AppTokens.text.secondary,
+                text_align: .center,
+                selectable: true,
+            ) as export part description: Skin<Paint, Typography>
+        }
+        if show_actions {
+            row(gap: $AppTokens.space.sm, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions {
+                    slot
+                }
+                if let hint = shortcut {
+                    Kbd(label: hint)
+                }
+            }
+        }
+    }
+}
+
+export component Empty(
+    title: String = "No items yet",
+    description: String = "",
+    icon: AssetRef<Icon>? = $Icons.folder_open,
+    compact: Bool = false,
+    shortcut: String? = null,
+    show_actions: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    EmptyState(
+        title: title,
+        description: description,
+        icon: icon,
+        compact: compact,
+        shortcut: shortcut,
+        show_actions: show_actions,
+        ...root,
+    ) {
+        fill actions {
+            slot actions {
+                slot
+            }
+        }
+    }
+}

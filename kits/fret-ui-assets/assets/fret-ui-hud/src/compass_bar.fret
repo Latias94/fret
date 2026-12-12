@@ -1,0 +1,96 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import { HudLabel } from "@fret_ui/game/components/primitives.fret"
+
+const compass_slots: List<Int> = [0, 1, 2, 3, 4, 5, 6, 7]
+
+export struct CompassMark {
+    id: RowKey;
+    glyph: String;
+    angle: Angle
+}
+
+component CompassTape(labels: List<String>, marks: List<CompassMark>, bearing: Angle) wraps headless::GameCompassTape {
+    stack &tape(
+        key: "hud-compass",
+        w: .fill,
+        h: 42dp * $GameViewportTokens.scale,
+        bg: $GameTokens.panel,
+        border: { width: $GameTokens.outline_width, color: $GameTokens.outline },
+        radius: $GameTokens.radius,
+        overflow: .clip,
+        hit: .none,
+        direction: .ltr,
+    ) as export part tape: Skin<Paint> {
+        row(
+            w: 100%,
+            h: 14dp * $GameViewportTokens.scale,
+            anchor: .top,
+            pad_x: $GameTokens.space_sm,
+            align_x: .space_between,
+        ) {
+            for tick in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] key tick {
+                frame(
+                    w: tick == 6 ? 2dp : 1dp,
+                    h: (tick % 3 == 0 ? 12dp : 6dp) * $GameViewportTokens.scale,
+                    bg: tick == 6 ? $GameTokens.accent : $GameTokens.outline,
+                    a11y: .decorative,
+                )
+            }
+        }
+        for index in compass_slots key index {
+            let mark: CompassMark? = index < len(marks) ? marks[index] : null
+            let turns = ((mark?.angle ?? bearing) - bearing) / 1turn
+            let distance = turns - floor(turns + 0.5)
+            text(
+                index < len(labels) ? labels[index] : mark?.glyph ?? "◆",
+                key: f"hud-compass-{index}",
+                item_key: index,
+                w: 56dp * $GameViewportTokens.scale,
+                h: 24dp * $GameViewportTokens.scale,
+                anchor: .bottom,
+                transform: { x: distance * 600dp * $GameViewportTokens.scale },
+                opacity: mark != null && abs(distance) <= 0.25 ? 1.0 : 0.0,
+                color: $GameTokens.faction.friendly,
+                text_align: .center,
+                font_numeric: .tabular,
+                truncate: true,
+                selectable: false,
+            ) as export part slot: Skin<Paint, Typography, Motion>
+        }
+    }
+}
+
+export component CompassBar(
+    heading: String = "N",
+    labels: List<String> = [],
+    marks: List<CompassMark> = [],
+    bearing: Angle = 0deg,
+    label: String = "Compass",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    col &compass(
+        w: clamp(0dp, 100%, 360dp * $GameViewportTokens.scale),
+        align_x: .center,
+        gap: $GameTokens.space_xs,
+        hit: .none,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        HudLabel(
+            label: heading,
+            font_numeric: .tabular,
+            direction: .ltr,
+            color: $GameTokens.accent,
+            font_weight: 700,
+        ) as export part heading: Skin<Paint, Typography>
+        CompassTape(labels: labels, marks: marks, bearing: bearing)
+            as export part tape = tape: Skin<Paint> {
+            export part slot = slot: Skin<Paint, Typography, Motion>
+        }
+    }
+}

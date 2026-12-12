@@ -1,0 +1,153 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioButtonSkin, StudioSelectionSkin } from "./icon_button.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+import { StudioPopupSkin } from "./asset_picker_popover.fret"
+
+export struct CommandItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    shortcut: String? = null
+}
+
+skin CommandOptionSkin {
+    ...StudioSelectionSkin
+    when .selected && !.disabled {
+        box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus }
+    }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+}
+
+keyframes command_palette_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
+keyframes command_palette_enter { from { opacity: 0.0 } to { opacity: 1.0 } }
+
+export component CommandPalette(
+    inout open: Bool,
+    inout query: String = "",
+    commands: List<CommandItem>? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::CommandPalette {
+    event open()
+    event close()
+    event select(key: RowKey)
+    event submit()
+
+    state local_query: String = query
+
+    col(
+        w: .fit,
+        ...root,
+        open <=>? open,
+        query: is_provided(query) ? query : local_query,
+        authored_results: commands != null,
+        placement_inset: 24dp,
+        scrim_color: $StudioTokens.scrim.modal,
+    ) {
+        slot trigger(part: trigger) {
+            row(skin: StudioButtonSkin, align_y: .center, a11y_label: "Command palette")
+                as export part trigger: Skin<Paint> {
+                on press => emit self::open()
+                text("Commands", selectable: false)
+            }
+        }
+        col(
+            key: "studio_command_palette_panel",
+            w: clamp(176dp, 94%, 356dp),
+            h: clamp(0dp, .fit, 288dp),
+            skin: StudioPopupSkin,
+            a11y_label: "Command palette",
+        )
+            as export part content: Skin<Paint>
+            @animation(
+                frames: command_palette_enter,
+                duration: 100ms,
+                track: "studio.command_palette.enter",
+                curve: .ease_out,
+                phase: .enter,
+            )
+            @animation(
+                frames: command_palette_exit,
+                duration: 100ms,
+                track: "studio.command_palette.exit",
+                curve: .ease_in,
+                phase: .exit,
+            ) {
+            on dismiss => emit self::close()
+            text_input(
+                key: "studio_command_palette_search",
+                w: 1fr,
+                skin: StudioInputSkin,
+                value <=>? query ?? local_query using .change,
+                a11y_label: "Search commands",
+                placeholder: "Type a command…",
+            ) as export part input: Skin<Paint, Typography> {
+                on submit => emit self::submit()
+            }
+            scroll_view(w: 1fr, h: clamp(24dp, .fit, 176dp), axis: .y, focusable: false)
+                as export part results: Skin<Paint> {
+                if let items = commands {
+                    for command in items key command.id {
+                        row(
+                            w: 1fr,
+                            align_y: .center,
+                            skin: CommandOptionSkin,
+                            item_key: command.id,
+                            a11y_label: command.label,
+                            disabled: command.disabled,
+                        ) as part option {
+                            on click => emit self::select(command.id)
+                            text(
+                                command.label,
+                                w: 1fr,
+                                hit: .none,
+                                truncate: true,
+                                selectable: false,
+                            ) as part option_label
+                            if let shortcut = command.shortcut {
+                                text(
+                                    shortcut,
+                                    direction: .ltr,
+                                    font_family: $StudioTokens.font.mono,
+                                    font_numeric: .tabular,
+                                    color: $StudioTokens.text.secondary,
+                                    hit: .none,
+                                    selectable: false,
+                                ) as part shortcut
+                            }
+                        }
+                    }
+                } else {
+                    slot results {
+                        for result_slot in [1u64, 2u64, 3u64, 4u64, 5u64] key result_slot {
+                            row(w: 1fr, align_y: .center, skin: CommandOptionSkin) as part option {
+                                text("", w: 1fr, hit: .none, truncate: true, selectable: false)
+                                    as part option_label
+                                text(
+                                    "",
+                                    font_family: $StudioTokens.font.mono,
+                                    color: $StudioTokens.text.secondary,
+                                    hit: .none,
+                                    selectable: false,
+                                ) as part shortcut
+                            }
+                        }
+                    }
+                }
+                text(
+                    "No matching commands",
+                    color: $StudioTokens.text.secondary,
+                    selectable: false,
+                    a11y_role: .status,
+                ) as part empty
+            }
+        }
+    }
+}

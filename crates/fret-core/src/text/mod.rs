@@ -17,7 +17,7 @@ mod style;
 mod typography;
 mod whitespace;
 
-pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
+pub use cache::{CjkLocale, FullTextMetrics, GlyphFont, TextLayoutCache};
 pub use effect::{TextEffect, TextModifierRange, TextModifierUnit};
 pub use geometry::Caret;
 pub use ime::{EnterKeyHint, ImeCommitStamp, ImePurpose, ImeQuery, InputMode, Utf16Range};

@@ -14,7 +14,7 @@ use fret_base::{CONTROL_TAGS, Toast};
 use fret_core::{InputEvent, KeyCode, KeyStroke, NavDirection, NodeId};
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountOptions};
 use fret_table::{CellKey, ColumnDef, DATA_TABLE_TAG, Row, Tables, WindowRequest};
-use fret_test::{FretTester, matrix::MemoryFixtureAssets};
+use fret_test::FretTester;
 
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -67,7 +67,7 @@ impl ApgSurface {
 
     fn mount_with_declarations(declarations: &str, body: &str) -> Self {
         let source = format!(
-            "@fret(1)\n{declarations}\ntemplate Main {{\ncol {{ width: 100%; height: 100%; padding: 16px; gap: 8px;\n{body}\n}}\n}}\n"
+            "@fret(1)\n{declarations}\nexport component Main() {{\ncol(w: 100%, h: 100%, pad: 16px, gap: 8px) {{\n{body}\n}}\n}}\n"
         );
         let ui = FretTester::mount(
             parse_blueprint(&source).expect("valid APG specimen"),
@@ -209,20 +209,16 @@ impl ApgSurface {
 fn modal_contract(tag: &str, role: Role, close_part: &str) {
     let mut apg = ApgSurface::mount(&format!(
         r#"
-        button {{ key: "background"; label: "Save"; height: 32px }}
-        {tag} {{
-            box @part(trigger) {{ key: "open"; aria-label: "Open approval"; height: 32px }}
-            col @part(content) {{
-                key: "panel"
-                width: 240px
-                labelled-by: &heading
-                described-by: &summary
-                text &heading {{ key: "heading"; value: "Approve changes?" }}
-                text &summary {{ key: "summary"; value: "This publishes the draft." }}
-                box @part({close_part}) {{ key: "close"; aria-label: "Keep draft"; height: 32px }}
+button(key: "background", a11y_label: "Save", h: 32px)
+{tag}() {{
+            frame(key: "open", a11y_label: "Open approval", h: 32px) as part trigger
+            col(key: "panel", w: 240px, labelled_by: &heading, described_by: &summary) as part content {{
+                text &heading("Approve changes?", key: "heading")
+                text &summary("This publishes the draft.", key: "summary")
+                frame(key: "close", a11y_label: "Keep draft", h: 32px) as part {close_part}
             }}
         }}
-        "#
+"#
     ));
     let background = apg.id("background");
     let stale_background = apg.address("background");
@@ -258,26 +254,26 @@ fn dialog_modal_relations_and_focus_restoration() {
 
 #[test]
 fn alert_dialog_modal_relations_and_safe_focus() {
-    modal_contract("alert_dialog", Role::AlertDialog, "safe-action");
+    modal_contract("alert_dialog", Role::AlertDialog, "safe_action");
 }
 
 #[test]
 fn tabs_arrow_navigation_updates_selection_and_panel_relations() {
     let mut apg = ApgSurface::mount(
         r#"
-        tabs {
-            default-value: "general"
-            activation: "automatic"
-            row @part(strip) {
-                key: "strip"
-                aria-label: "Settings"
-                box @part(tab) { key: "first"; item-key: "general"; aria-label: "General"; width: 96px; height: 32px }
-                box @part(tab) { key: "second"; item-key: "advanced"; aria-label: "Advanced"; width: 96px; height: 32px }
-            }
-            col @part(panel) { key: "first-panel"; item-key: "general"; text("General settings") }
-            col @part(panel) { key: "second-panel"; item-key: "advanced"; text("Advanced settings") }
-        }
-    "#,
+tabs(default_value: "general", activation: "automatic") {
+    row(key: "strip", a11y_label: "Settings") as part strip {
+        frame(key: "first", item_key: "general", a11y_label: "General", w: 96px, h: 32px) as part tab
+        frame(key: "second", item_key: "advanced", a11y_label: "Advanced", w: 96px, h: 32px) as part tab
+    }
+    col(key: "first-panel", item_key: "general") as part panel {
+        text("General settings")
+    }
+    col(key: "second-panel", item_key: "advanced") as part panel {
+        text("Advanced settings")
+    }
+}
+"#,
     );
     assert_eq!(apg.node("strip").role(), Role::TabList);
     apg.action("first", Action::Focus);
@@ -301,32 +297,26 @@ fn tabs_arrow_navigation_updates_selection_and_panel_relations() {
 }
 
 const COMBOBOX: &str = r#"
-    combobox {
-        text_input @part(input) { key: "query"; aria-label: "Fruit"; width: 200px; height: 32px; caret-blink-ms: 0 }
-        col @part(content) {
-            key: "options"
-            width: 200px
-            text("Apple") @part(option) { key: "apple"; item-key: "apple"; height: 32px }
-            text("Pear") @part(option) { key: "pear"; item-key: "pear"; height: 32px }
-        }
+combobox() {
+    text_input(key: "query", a11y_label: "Fruit", w: 200px, h: 32px, caret_blink_ms: 0) as part input
+    col(key: "options", w: 200px) as part content {
+        text("Apple", key: "apple", item_key: "apple", h: 32px) as part option
+        text("Pear", key: "pear", item_key: "pear", h: 32px) as part option
     }
+}
 "#;
 
 const COMMAND_PALETTE: &str = r#"
-    command_palette {
-        authored-results: true
-        button @part(trigger) { key: "open"; label: "Commands"; height: 32px }
-        col @part(content) {
-            key: "panel"
-            width: 200px
-            text_input @part(input) { key: "query"; aria-label: "Search commands"; height: 32px; caret-blink-ms: 0 }
-            col @part(results) {
-                key: "options"
-                button @part(option) { key: "apple"; item-key: "apple"; label: "Apple"; height: 32px }
-                button @part(option) { key: "pear"; item-key: "pear"; label: "Pear"; height: 32px }
-            }
+command_palette(authored_results: true) {
+    button(key: "open", a11y_label: "Commands", h: 32px) as part trigger
+    col(key: "panel", w: 200px) as part content {
+        text_input(key: "query", a11y_label: "Search commands", h: 32px, caret_blink_ms: 0) as part input
+        col(key: "options") as part results {
+            button(key: "apple", item_key: "apple", a11y_label: "Apple", h: 32px) as part option
+            button(key: "pear", item_key: "pear", a11y_label: "Pear", h: 32px) as part option
         }
     }
+}
 "#;
 
 fn open_combobox(apg: &mut ApgSurface) {
@@ -379,15 +369,11 @@ fn combobox_exposes_popup_and_committed_selection() {
 fn listbox_focus_and_selection_are_published_separately() {
     let mut apg = ApgSurface::mount(
         r#"
-        listbox {
-            key: "list"
-            aria-label: "Fruit"
-            default-value: "apple"
-            flex-direction: "column"
-            text("Apple") @part(option) { key: "apple"; item-key: "apple"; height: 32px }
-            text("Pear") @part(option) { key: "pear"; item-key: "pear"; height: 32px }
-        }
-    "#,
+listbox(key: "list", a11y_label: "Fruit", default_value: "apple") {
+    text("Apple", key: "apple", item_key: "apple", h: 32px) as part option
+    text("Pear", key: "pear", item_key: "pear", h: 32px) as part option
+}
+"#,
     );
     apg.action("list", Action::Focus);
     assert_eq!(apg.node("list").role(), Role::ListBox);
@@ -466,20 +452,27 @@ fn command_palette_announces_filtered_count_once() {
 
 #[test]
 fn range_controls_expose_bounds_value_text_and_adjustment_actions() {
-    let mut apg = ApgSurface::mount(
+    let mut apg = ApgSurface::mount_with_declarations(
+        "state brightness: Number = 6.0\nstate quantity: Number = 6.0",
         r#"
-        slider {
-            default-value: 6; min: 2; max: 12; step: 2; orientation: "vertical"
-            box @part(track) { width: 12px; height: 96px
-                box @part(thumb) { key: "slider"; aria-label: "Brightness"; aria-valuetext: "Medium"; width: 12px; height: 12px }
-            }
-        }
-        meter { key: "meter"; aria-label: "Battery"; default-value: 60; min: 10; max: 90; aria-valuetext: "60 percent"; height: 16px }
-        drag_number {
-            default-value: 6; min: 2; max: 12; step: 2
-            text_input @part(input) { key: "number"; aria-label: "Quantity"; aria-valuetext: "Six items"; height: 32px; caret-blink-ms: 0 }
-        }
-    "#,
+slider(value <=> brightness, min: 2, max: 12, step: 2, orientation: "vertical") {
+    frame(w: 12px, h: 96px) as part track {
+        frame(key: "slider", a11y_label: "Brightness", aria_valuetext: "Medium", w: 12px, h: 12px) as part thumb
+    }
+}
+meter(
+    key: "meter",
+    a11y_label: "Battery",
+    value: 60.0,
+    minimum: 10,
+    maximum: 90,
+    aria_valuetext: "60 percent",
+    h: 16px,
+)
+drag_number(value <=> quantity, min: 2, max: 12, step: 2) {
+    text_input(key: "number", a11y_label: "Quantity", aria_valuetext: "Six items", h: 32px, caret_blink_ms: 0) as part input
+}
+"#,
     );
     for (key, role, value, min, max, text) in [
         ("slider", Role::Slider, 6.0, 2.0, 12.0, "Medium"),
@@ -516,25 +509,18 @@ fn form_validation_links_the_error_and_announces_it_once() {
     let mut apg = ApgSurface::mount_with_declarations(
         r#"action submitted() = "apg.submit""#,
         r#"
-        form {
-            key: "form"
-            flex-direction: "column"
-            labelled-by: &form_label
-            on submit => emit submitted()
-            text &form_label { key: "form-label"; value: "Registration" }
-            field {
-                required: true
-                required-message: "Name is required"
-                described-by: &hint
-                flex-direction: "column"
-                text("Name") @part(label) { key: "label" }
-                text &hint { key: "hint"; value: "Use your full name" }
-                text_input @part(input) { key: "name"; height: 32px; caret-blink-ms: 0 }
-                text("") @part(error) { key: "error"; aria-live: "assertive" }
-            }
-            button @part(trigger) { key: "submit"; label: "Register"; height: 32px }
-        }
-    "#,
+form(key: "form", labelled_by: &form_label) {
+    on submit => emit submitted()
+    text &form_label("Registration", key: "form-label")
+    field(required: true, required_message: "Name is required", described_by: &hint) {
+        text("Name", key: "label") as part label
+        text &hint("Use your full name", key: "hint")
+        text_input(key: "name", h: 32px, caret_blink_ms: 0) as part input
+        text("", key: "error", aria_live: .assertive) as part error
+    }
+    button(key: "submit", a11y_label: "Register", h: 32px) as part trigger
+}
+"#,
     );
     assert_eq!(apg.node("form").role(), Role::Form);
     assert_eq!(
@@ -574,28 +560,29 @@ fn form_validation_links_the_error_and_announces_it_once() {
 fn menubar_popup_projects_checkboxes_radio_groups_and_submenu_state() {
     let mut apg = ApgSurface::mount(
         r#"
-        menu_bar {
-            key: "bar"
-            aria-label: "Main menu"
-            menu @part(entry) {
-                box @part(trigger) { key: "open"; aria-label: "View"; width: 96px; height: 32px }
-                col @part(content) {
-                    key: "menu"
-                    width: 144px
-                    height: 128px
-                    menu_item_checkbox @part(entry) { key: "check"; aria-label: "Rulers"; height: 32px }
-                    menu_item_radio @part(entry) { key: "first"; group: "density"; default-value: true; aria-label: "Compact"; height: 32px }
-                    menu_item_radio @part(entry) { key: "second"; group: "density"; aria-label: "Comfortable"; height: 32px }
-                    menu @part(entry) {
-                        box @part(trigger) { key: "more"; aria-label: "More"; width: 144px; height: 32px }
-                        col @part(content) { key: "submenu"; width: 100px; height: 32px
-                            menu_item @part(entry) { aria-label: "Zoom"; height: 32px }
-                        }
-                    }
+menu_bar(key: "bar", a11y_label: "Main menu") {
+    menu() as part entry {
+        frame(key: "open", a11y_label: "View", w: 96px, h: 32px) as part trigger
+        col(key: "menu", w: 144px, h: 128px) as part content {
+            menu_item_checkbox(key: "check", a11y_label: "Rulers", h: 32px) as part entry
+            menu_item_radio(
+                key: "first",
+                group: "density",
+                default_value: true,
+                a11y_label: "Compact",
+                h: 32px,
+            ) as part entry
+            menu_item_radio(key: "second", group: "density", a11y_label: "Comfortable", h: 32px) as part entry
+            menu() as part entry {
+                frame(key: "more", a11y_label: "More", w: 144px, h: 32px) as part trigger
+                col(key: "submenu", w: 100px, h: 32px) as part content {
+                    menu_item(a11y_label: "Zoom", h: 32px) as part entry
                 }
             }
         }
-    "#,
+    }
+}
+"#,
     );
     assert_eq!(apg.node("bar").role(), Role::MenuBar);
     apg.action("open", Action::Click);
@@ -648,14 +635,15 @@ fn disclosure_contract(source: &str) {
 fn accordion_trigger_exposes_expanded_state_and_controls_its_panel() {
     disclosure_contract(
         r#"
-        accordion {
-            reveal-duration: 0
-            box @part(heading) {
-                box @part(trigger) { key: "trigger"; item-key: "detail"; aria-label: "Details"; height: 32px }
-            }
-            col @part(content) { key: "panel"; item-key: "detail"; text("Project details") }
-        }
-    "#,
+accordion(reveal_duration: 0) {
+    frame() as part heading {
+        frame(key: "trigger", item_key: "detail", a11y_label: "Details", h: 32px) as part trigger
+    }
+    col(key: "panel", item_key: "detail") as part content {
+        text("Project details")
+    }
+}
+"#,
     );
 }
 
@@ -663,12 +651,13 @@ fn accordion_trigger_exposes_expanded_state_and_controls_its_panel() {
 fn disclosure_trigger_exposes_expanded_state_and_controls_its_panel() {
     disclosure_contract(
         r#"
-        collapsible {
-            reveal-duration: 0
-            box @part(trigger) { key: "trigger"; aria-label: "Details"; height: 32px }
-            col @part(content) { key: "panel"; text("Project details") }
-        }
-    "#,
+collapsible(reveal_duration: 0) {
+    frame(key: "trigger", a11y_label: "Details", h: 32px) as part trigger
+    col(key: "panel") as part content {
+        text("Project details")
+    }
+}
+"#,
     );
 }
 
@@ -685,14 +674,12 @@ fn toast_viewport_announces_urgent_messages_once() {
 fn assert_toast_announced_once(message: &str, priority: Live) {
     let mut apg = ApgSurface::mount(
         r#"
-        toast_viewport {
-            key: "deck"
-            visible-count: 1
-            default-expanded: true
-            flex-direction: "column"
-            row @part(item) { height: 32px; text("") @part(message) }
-        }
-    "#,
+toast_viewport(key: "deck", visible_count: 1, default_expanded: true) {
+    row(h: 32px) as part item {
+        text("") as part message
+    }
+}
+"#,
     );
     let deck = apg.ui.base.control(apg.id("deck")).unwrap();
     assert_eq!(apg.node("deck").live(), Live::Polite);
@@ -720,37 +707,18 @@ fn assert_toast_announced_once(message: &str, priority: Live) {
 
 #[test]
 fn data_table_projects_row_column_indices_and_header_sort() {
-    const ENTRY: &str = "table.fret";
-    const FILES: &[(&str, &str)] = &[
-        (
-            ENTRY,
-            r#"@fret(1)
-            import "@fret-ui/app/themes/light.fret"
-            import "@fret-ui/app/components/data_table.fret"
-            template Main {
-                DataTable(columns: [{ id: "name", label: "Name" }, { id: "rank", label: "Rank" }]) {
-                    root { width: 280px }
-                }
-            }
-        "#,
-        ),
-        (
-            "@fret-ui/app/themes/light.fret",
-            include_str!("../../../../registries/fret-ui-app/themes/light.fret"),
-        ),
-        (
-            "@fret-ui/app/components/data_table.fret",
-            include_str!("../../../../registries/fret-ui-app/components/data_table.fret"),
-        ),
-        (
-            "@fret-ui/app/components/skeleton.fret",
-            include_str!("../../../../registries/fret-ui-app/components/skeleton.fret"),
-        ),
-    ];
-    let blueprint = MemoryFixtureAssets::new(FILES)
-        .with_libraries(&["@fret-ui/app"])
-        .load(ENTRY)
-        .unwrap();
+    let blueprint = crate::package_fixtures::fixture(
+        r#"@fret(1)
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { DataTable } from "@fret_ui/app/components/data_table.fret"
+
+export component Main() {
+    DataTable(columns: [{ id: 1, label: "Name" }, { id: 2, label: "Rank" }], w: 280px)
+}
+"#,
+    );
     let mut ui = FretTester::mount_with_options(
         blueprint,
         "Main",
@@ -770,11 +738,12 @@ fn data_table_projects_row_column_indices_and_header_sort() {
     .unwrap();
     let mut apg = ApgSurface::new(ui);
     let table = tables.get_mut(apg.id("data_table_viewport")).unwrap();
+    let [name_column, rank_column] = [1, 2].map(|id| fret_base::RowKey::Uint(id).focus_key());
     table
         .table
         .set_columns(vec![
-            ColumnDef::new("name", 130.0),
-            ColumnDef::new("rank", 100.0),
+            ColumnDef::new(name_column.clone(), 130.0),
+            ColumnDef::new(rank_column.clone(), 100.0),
         ])
         .unwrap();
     table
@@ -784,7 +753,7 @@ fn data_table_projects_row_column_indices_and_header_sort() {
                 .into_iter()
                 .map(|(key, rank)| {
                     let mut row = Row::new(key);
-                    row.cells.insert("rank".into(), UiValue::I64(rank));
+                    row.cells.insert(rank_column.clone(), UiValue::I64(rank));
                     row
                 })
                 .collect(),
@@ -806,7 +775,7 @@ fn data_table_projects_row_column_indices_and_header_sort() {
     assert!(matches!(grid.role(), Role::Table | Role::Grid));
     assert_eq!(grid.data().row_count(), Some(3));
     assert_eq!(grid.data().column_count(), Some(2));
-    let header = apg.node("rank");
+    let header = apg.node(&rank_column);
     assert_eq!(header.role(), Role::ColumnHeader);
     assert_eq!(header.data().column_index(), Some(1));
     let header_row = successors(header.parent(), NodeRef::parent)
@@ -828,7 +797,7 @@ fn data_table_projects_row_column_indices_and_header_sort() {
                 table
                     .cell_node(&CellKey {
                         row: key.into(),
-                        column: "rank".into(),
+                        column: rank_column.clone(),
                     })
                     .unwrap(),
             )
@@ -840,14 +809,15 @@ fn data_table_projects_row_column_indices_and_header_sort() {
         (SortDirection::Ascending, "low"),
         (SortDirection::Descending, "high"),
     ] {
-        assert!(apg.node("rank").data().supports_action(Action::Click));
-        let ActionResult::Widget(action) = apg.request(apg.address("rank"), Action::Click) else {
+        assert!(apg.node(&rank_column).data().supports_action(Action::Click));
+        let ActionResult::Widget(action) = apg.request(apg.address(&rank_column), Action::Click)
+        else {
             panic!("native sort action did not reach fret-table");
         };
         assert!(table.handle_row_action(&apg.ui.tree, apg.ui.root(), action));
         reconcile(&mut apg, table);
-        assert_eq!(apg.node("rank").sort_direction(), Some(direction));
-        assert_eq!(apg.node("name").sort_direction(), None);
+        assert_eq!(apg.node(&rank_column).sort_direction(), Some(direction));
+        assert_eq!(apg.node(&name_column).sort_direction(), None);
         check_row(&apg, table, first.into(), 1);
     }
 }

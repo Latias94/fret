@@ -3,7 +3,7 @@
 
 //! State conformance for the embedded App components and their Base controllers.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
@@ -16,14 +16,9 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SurfaceEnvironment, UiValue,
-    asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    },
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
 
 #[path = "zag_matrix_app/collections.rs"]
 mod collections;
@@ -51,18 +46,7 @@ fn mount_at(
     size: (f32, f32),
     configure: impl FnOnce(&mut SurfaceEnvironment),
 ) -> FretTester {
-    let uri = AssetUri::new("app_matrix.fret").unwrap();
-    let mut entry = MemoryAssetProvider::default();
-    entry
-        .insert(
-            uri.as_str(),
-            AssetBytes::Shared(Arc::from(source.as_bytes())),
-        )
-        .unwrap();
-    let mut provider = CompositeAssetProvider::new(entry, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
-        panic!("embedded App fixture must load");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut store = DataStore::new();
     for (name, value) in values {
         let path = store.path(name);
@@ -296,3 +280,6 @@ impl Projection {
         frame(ui);
     }
 }
+
+#[path = "../../fret-ui-assets/tests/fixtures/packages.rs"]
+mod package_fixtures;

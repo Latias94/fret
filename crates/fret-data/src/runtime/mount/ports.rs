@@ -8,7 +8,7 @@ use std::{
 
 use fret_loader::{
     NULLABLE_TYPE_BIT, OP_LOAD_CONTEXT, OP_LOAD_PARAM, OP_LOAD_STATE, TAINT_PUBLIC, TY_BOOL_ID,
-    TY_NUMBER_ID, TY_STRING_ID, type_assignable_to_slot,
+    TY_INT_ID, TY_NUMBER_ID, TY_STRING_ID, type_assignable_to_slot,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -582,8 +582,17 @@ pub(super) fn link_native(
             .map_or((output.kind.as_str(), false), |base| (base, true));
         let base = match kind {
             "Bool" => TY_BOOL_ID,
+            "Int" => TY_INT_ID,
             "Number" => TY_NUMBER_ID,
             "String" => TY_STRING_ID,
+            "Value"
+                if matches!(
+                    ty & !NULLABLE_TYPE_BIT,
+                    TY_BOOL_ID | TY_INT_ID | TY_NUMBER_ID | TY_STRING_ID
+                ) =>
+            {
+                ty & !NULLABLE_TYPE_BIT
+            }
             _ => return Err(rom::INVALID.into()),
         };
         if ty & !NULLABLE_TYPE_BIT != base || is_nullable && ty & NULLABLE_TYPE_BIT == 0 {
@@ -935,10 +944,10 @@ impl MountedBundle {
     }
 
     fn native_output_value(&self, ty: u16, value: &UiValue) -> Option<UiValue> {
-        let value = if ty & !NULLABLE_TYPE_BIT == TY_NUMBER_ID && *value != UiValue::Null {
-            UiValue::F64(value.as_f64()?)
-        } else {
-            value.clone()
+        let value = match ty & !NULLABLE_TYPE_BIT {
+            TY_NUMBER_ID if *value != UiValue::Null => UiValue::F64(value.as_f64()?),
+            TY_INT_ID if *value != UiValue::Null => UiValue::I64(value.as_i64()?),
+            _ => value.clone(),
         };
         vm::accepts_ui(
             &self.bundle,

@@ -9,20 +9,13 @@ use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
     accesskit::{Action, ActionRequest, Node, NodeId as AccessId, TreeId, TreeUpdate},
 };
-use fret_base::{WriteOutcome, WriteRejection};
+use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, PointerButton, PointerId, UiAction,
     input::PointerPhase, semantics::SemanticsRole, text::TextLayoutCache,
 };
-use fret_data::{
-    DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
+use fret_data::{DataStore, UiValue};
 use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
 
 #[path = "zag_matrix_studio/collections.rs"]
 mod collections;
@@ -41,30 +34,18 @@ const FRAME: Duration = Duration::from_millis(16);
 fn mount(imports: &str, body: &str, values: &[(&str, UiValue)]) -> FretTester {
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/studio/themes/dark.fret"
-theme high_contrast @theme(contrast: true) {{ import "@fret-ui/studio/themes/high_contrast.fret" }}
+import {{ StudioTokens }} from "@fret_ui/studio/themes/dark.fret"
+import {{ studio_high_contrast }} from "@fret_ui/studio/themes/high_contrast.fret"
 {imports}
-template Main {{
-    col {{
-        width: 100vw
-        height: 100vh
-        padding: 12px
-        gap: 10px
+export component Main() {{
+    col(w: 100vw, h: 100vh, pad: 12px, gap: 10px)
+        @theme(apply: $env.prefers_high_contrast ? studio_high_contrast : StudioTokens) {{
         {body}
     }}
 }}
 "#
     );
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("studio_matrix.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("Studio fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let mut store = DataStore::new();
     for (name, value) in values {
         let path = store.path(name);
@@ -90,6 +71,23 @@ fn keyed(ui: &FretTester, key: &str) -> NodeId {
     ui.tree
         .find_by_key(ui.root(), key)
         .unwrap_or_else(|| panic!("missing key {key:?}"))
+}
+
+#[track_caller]
+fn control_part(ui: &FretTester, tag: &str, part: &'static str) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    let mut nodes = mount.live_nodes().filter_map(|node| {
+        (mount.tag(node) == Some(tag))
+            .then(|| ui.base.control(node))
+            .flatten()
+            .and_then(|id| ui.base.state(id))
+            .and_then(|control| control.part(PartId(part)))
+    });
+    let node = nodes
+        .next()
+        .unwrap_or_else(|| panic!("missing {tag}.{part}"));
+    assert!(nodes.next().is_none(), "multiple {tag}.{part} nodes");
+    node
 }
 
 fn labelled(ui: &FretTester, label: &str) -> NodeId {
@@ -253,3 +251,6 @@ impl AccessFrame {
         tick(ui);
     }
 }
+
+#[path = "../../fret-ui-assets/tests/fixtures/packages.rs"]
+mod package_fixtures;

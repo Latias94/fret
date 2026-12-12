@@ -1,9 +1,13 @@
 @fret(1)
+import { Icons } from "@fret_ui/icons"
+
 import { StudioTokens } from "../themes/dark.fret"
 
 import { StudioDensityTokens } from "../themes/density.fret"
 
-import { OutlinerItem, OutlinerRow } from "./outliner_row.fret"
+import { IconButton } from "./icon_button.fret"
+
+import { OutlinerItem, OutlinerPoolRow, OutlinerRow } from "./outliner_row.fret"
 
 export component TreeOutlinerRow(
     item: OutlinerItem = { id: 0u64, label: "Object" },
@@ -33,15 +37,40 @@ export component TreeOutlinerRow(
 }
 
 export(package) component TreeOutlinerPoolRow() {
-    state row_key: RowKey = 0u64
+    state row_key: String = ""
     state label: String = ""
+    state drop_zone: String = ""
 
-    OutlinerRow(row_key: row_key, label: label, pooled: true)
+    OutlinerPoolRow(row_key: row_key, label: label, drop_zone: drop_zone)
         as export part item = item: Skin<Paint> {
         export part indent = indent: Skin<Paint>
         export part trigger = trigger: Skin<Paint>
         export part input = input: Skin<Paint, Typography>
         export part label = label: Skin<Paint, Typography>
+    }
+}
+
+export(package) component WorkbenchOutlinerPoolRow() {
+    state row_key: String = ""
+    state label: String = ""
+    state drop_zone: String = ""
+
+    OutlinerPoolRow(row_key: row_key, label: label, compact: true, drop_zone: drop_zone)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+        fill accessories {
+            IconButton(
+                label: f"Hide {label}",
+                icon: $Icons.eye,
+                icon_color: $StudioTokens.text.secondary,
+            )
+            IconButton(label: f"Lock {label}", icon: $Icons.unlock)
+            IconButton(label: f"Change layer for {label}", icon: $Icons.layers)
+                as export part layer = trigger: Skin<Paint>
+        }
     }
 }
 
@@ -70,6 +99,7 @@ component OutlinerTree(
         selection_mode: .multiple,
         row_template: row_template,
         row_height: $StudioDensityTokens.density.row,
+        indentation: $StudioTokens.space.xl + $StudioTokens.space.sm,
         row_capacity: row_capacity,
         row_overscan: 2,
         drag_kind: drag_kind,
@@ -89,7 +119,8 @@ export component TreeOutliner(
     swipe_toggle: Bool = false,
     empty: Bool = false,
     empty_label: String = "No objects",
-    row_template: String = "TreeOutlinerPoolRow",
+    compact: Bool = false,
+    row_template: String = compact ? "WorkbenchOutlinerPoolRow" : "TreeOutlinerPoolRow",
     row_capacity: Int = 32,
     content_key: String = "outliner-content",
     ...root: Props<Layout, Paint, A11y>,
@@ -99,7 +130,7 @@ export component TreeOutliner(
     event rename(key: RowKey, label: String)
     event delete(keys: List<RowKey>)
 
-    OutlinerTree(
+    OutlinerTree &outline(
         label: label,
         selection <=>? selection,
         row_template: items == null ? row_template : null,
@@ -114,13 +145,24 @@ export component TreeOutliner(
         row(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.section, .fit, 60dp),
+            key: "header",
             pad_x: $StudioTokens.space.sm,
             align_y: .center,
             gap: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
-        ) as export part header: Skin<Paint> {
-            text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
-                as export part title: Skin<Paint, Typography>
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
+        ) as export part header: Skin<Paint> @visual_from(&outline, .focused) {
+            when .focused { border_color: $StudioTokens.border.focus }
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
             slot tools
         }
         scroll_view(

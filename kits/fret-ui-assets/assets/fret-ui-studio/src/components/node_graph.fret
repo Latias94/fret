@@ -1,0 +1,156 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioCanvas } from "./canvas_editors.fret"
+
+import { ToggleButton } from "./toggle_button.fret"
+
+export struct GraphPortRef {
+    node: u64
+    port: u64
+}
+
+export struct GraphConnectionPreview {
+    state: String
+    fixed: GraphPortRef
+    target: GraphPortRef? = null
+    replacing: u64? = null
+    reason: String? = null
+    cubic: List<List<Number>> = []
+}
+
+export struct GraphViewState {
+    lod: String = "full"
+    zoom: Number = 1.0
+    selection_count: u64 = 0u64
+    active_descendant: u64? = null
+    active_descendant_name: String? = null
+    active_port: GraphPortRef? = null
+    active_port_name: String? = null
+    hovered_port: GraphPortRef? = null
+    preview: GraphConnectionPreview? = null
+}
+
+fn lod_label(lod: String) -> String {
+    match lod { "compact" => "Compact", "overview" => "Overview", _ => "Full" }
+}
+
+component GraphSurface(
+    label: String,
+    description: String,
+    rejected: Bool,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::GraphCanvas {
+    render_slot &graph_canvas(
+        w: 1fr,
+        h: 1fr,
+        ...root,
+        key: "graph-canvas",
+        focusable: true,
+        hit: .opaque,
+        cursor: rejected ? .not_allowed : .crosshair,
+        a11y_label: label,
+        a11y_description: description,
+    )
+}
+
+export component NodeGraph(
+    title: String = "Node graph",
+    projection: GraphViewState = {},
+    show_minimap_toggle: Bool = false,
+    inout minimap: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event minimap_change(enabled: Bool)
+
+    let connection = projection.preview?.state
+    let rejected = connection == "rejected"
+    let valid = connection == "valid"
+
+    col(
+        w: 1fr,
+        h: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        border: { width: 1px, color: $StudioTokens.border.separator },
+        ...root,
+    ) as export part graph: Skin<Paint> {
+        flow(
+            w: 1fr,
+            h: clamp($StudioDensityTokens.density.row, .fit, 128dp),
+            wrap: true,
+            gap: $StudioTokens.space.sm,
+            pad_x: $StudioTokens.space.lg,
+            align_y: .center,
+            border_bottom_width: 1px,
+            border_bottom_color: $StudioTokens.border.separator,
+        ) as export part toolbar: Skin<Paint> {
+            text(title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            text(
+                f"{projection.zoom * 100.0:.0}%",
+                direction: .ltr,
+                font_family: $StudioTokens.font.mono,
+                font_numeric: .tabular,
+                color: $StudioTokens.text.secondary,
+                selectable: false,
+            ) as export part zoom: Skin<Paint, Typography>
+            text(lod_label(projection.lod), color: $StudioTokens.text.secondary, selectable: false)
+            text(
+                f"{projection.selection_count} selected",
+                color: projection.selection_count > 0u64 ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                direction: .ltr,
+                font_numeric: .tabular,
+                selectable: false,
+            )
+            if show_minimap_toggle {
+                ToggleButton(label: "Minimap", icon: $Icons.layers, checked <=>? minimap) {
+                    on change(enabled) => emit self::minimap_change(enabled)
+                }
+            }
+            slot actions
+        }
+        StudioCanvas(label: title, h: clamp(96dp, 1fr, .unbounded), feedback_key: "graph-feedback")
+            as export part canvas = canvas: Skin<Paint> {
+            fill render {
+                GraphSurface(
+                    label: title,
+                    description: projection.active_port_name ?? projection.active_descendant_name ?? "",
+                    rejected: rejected,
+                )
+            }
+            fill overlay {
+                slot canvas
+                if valid || rejected {
+                    frame(
+                        w: 1fr,
+                        h: 1fr,
+                        hit: .none,
+                        a11y: .decorative,
+                        outline: {
+                            width: 2px,
+                            offset: -2px,
+                            color: rejected ? $StudioTokens.status.danger : $StudioTokens.status.success,
+                        },
+                    ) {}
+                    text(
+                        rejected ? projection.preview?.reason ?? "Connection unavailable" : "Valid connection",
+                        w: clamp(0dp, .fit, 1fr),
+                        anchor: .top_end,
+                        pad: $StudioTokens.space.sm,
+                        overflow_wrap: .anywhere,
+                        color: rejected ? $StudioTokens.status.danger : $StudioTokens.status.success,
+                        bg: rejected ? $StudioTokens.status.danger_tint : $StudioTokens.status.success_tint,
+                        a11y_role: .status,
+                        a11y_live: .polite,
+                        selectable: false,
+                    ) as export part connection_status: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}

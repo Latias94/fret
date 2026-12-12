@@ -908,6 +908,15 @@ impl UiTree {
         /// Returns the authored layout direction before inheritance.
         pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
             self.links.contains_key(id).then(|| self.styles.layout[id].direction);
+        /// Returns the node's raw `display` field (excluding `set_control_hidden` masking)
+        /// without cloning its full style snapshot.
+        pub fn layout_display(&self, id: NodeId) -> Option<Display> =
+            self.links.contains_key(id).then(|| {
+                self.control_display
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.styles.flags[id].display)
+            });
         /// Borrows the key stored on this node, if a key was assigned.
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
@@ -1050,8 +1059,11 @@ impl UiTree {
         /// Updates the fill color with paint-only invalidation.
         pub(crate) fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> =
             self.set_paint_property(id, "background", UiValue::Color(background));
-        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> =
-            self.set_paint_property(id, "color", UiValue::Color(color));
+        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> = {
+            self.set_paint_property(id, "color", UiValue::Color(color))?;
+            self.ensure_projected_foreground_color(id);
+            Ok(())
+        };
         pub(crate) fn set_opacity(&mut self, id: NodeId, opacity: f32) -> Result<(), TreeError> =
             self.set_paint_property(id, "opacity", UiValue::F64(0.0_f32.max(opacity).min(1.0) as f64));
         pub(crate) fn set_border(&mut self, id: NodeId, width: f32, color: Color) -> Result<(), TreeError> = {
@@ -1410,15 +1422,33 @@ impl UiTree {
         id: NodeId,
         text: impl Into<SmolStr>,
     ) -> Result<(), TreeError> {
-        use crate::layout::{AlignItems, Length, Overflow};
+        use crate::layout::{AlignItems, AxisSizing, Length, Overflow};
         use crate::text::WhiteSpace;
         let text = text.into();
-        let kind = self.kind(id).ok_or(TreeError::MissingNode)?;
+        use crate::text::TextContent;
+        if self.kind(id).is_none() {
+            return Err(TreeError::MissingNode);
+        }
         let layout = &self.styles.layout[id];
         let flags = &self.styles.flags[id];
         let style = TextStyle::defaulted(self.text_styles.get(id));
-        let fixed =
+        let capped_to_one_line = self.node_text_leaf_options(id).map_or_else(
+            || style.max_lines.is_some_and(|lines| lines.get() == 1),
+            |leaf| leaf.max_lines.is_some_and(|lines| lines.get() == 1),
+        );
+        let fixed_len =
             |length| matches!(length, Length::Px(value) if value.is_finite() && value >= 0.0);
+        let fixed_axis = |sizing: Option<AxisSizing>, legacy: Length| match sizing {
+            Some(AxisSizing::Fixed(length) | AxisSizing::Length(length)) => fixed_len(length),
+            Some(AxisSizing::Clamp { min, value, max }) => {
+                fixed_len(value)
+                    && (min == Length::Auto || fixed_len(min))
+                    && (max == Length::Auto || fixed_len(max))
+            }
+            Some(_) => false,
+            None => fixed_len(legacy),
+        };
+        let [w, h] = self.styles.sizing.get(id);
         let single_line = |value: &str| {
             !value.contains([
                 '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -1432,16 +1462,19 @@ impl UiTree {
             });
             align == Some(AlignItems::BASELINE)
         });
-        let hides_axis =
-            |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
-        if self.kinds.has_cached_text(id)
-            || !matches!(kind, NodeKind::Text(old) if single_line(old))
+        let hides_axis = |axis| {
+            matches!(axis, Overflow::Hidden | Overflow::Clip)
+                || (axis == Overflow::Visible && flags.clip_children())
+        };
+        if !matches!(self.text_content(id), Some(TextContent::Plain(old)) if single_line(old))
             || !single_line(&text)
-            || !fixed(layout.width)
-            || !fixed(layout.height)
+            || !fixed_axis(w, layout.width)
+            || !fixed_axis(h, layout.height)
             || !hides_axis(flags.overflow_x)
             || !hides_axis(flags.overflow_y)
-            || style.wrap && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+            || !capped_to_one_line
+                && style.wrap
+                && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
             || baseline
             || self.text_edits.contains_key(id)
             || !self.children(id).is_empty()
@@ -1449,14 +1482,17 @@ impl UiTree {
         {
             return self.set_text_authoritative(id, text);
         }
+        if matches!(self.text_content(id), Some(TextContent::Plain(old)) if old == text.as_str()) {
+            return Ok(());
+        }
+        self.kinds.clear_cached_text(id);
         let Some(NodeKind::Text(current)) = self.kinds.get_mut(id) else {
             unreachable!()
         };
-        if update(current, text) {
-            let mut dirty = Dirty::PAINT;
-            dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
-            self.mark_dirty(id, dirty);
-        }
+        *current = text;
+        let mut dirty = Dirty::PAINT;
+        dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
+        self.mark_dirty(id, dirty);
         Ok(())
     }
 
@@ -1554,6 +1590,7 @@ impl UiTree {
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
         if update(&mut self.root_direction, direction) {
+            self.sync_root_direction(direction);
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles.layout[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))
@@ -1672,7 +1709,11 @@ impl UiTree {
         }
         if old.order.0 != Display::None && new.order.0 == Display::None {
             self.on_lifecycle_transition(Transition::NodeHidden(id));
-        } else if old.order.0 != Display::Contents && new.order.0 == Display::Contents {
+        } else if (old.order.0 != Display::Contents && new.order.0 == Display::Contents)
+            || (old.focus_mode != FocusMode::None
+                && new.focus_mode == FocusMode::None
+                && self.focus_mode(id) == FocusMode::None)
+        {
             self.recover_focus_where(id, |_, focused| focused == id);
         }
         changed

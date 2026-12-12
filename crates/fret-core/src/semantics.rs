@@ -246,6 +246,8 @@ records! {
         pub sort_direction: Option<SortDirection>,
         /// Shortcut description exposed to assistive technology.
         pub keyshortcuts: Option<SmolStr>,
+        /// Localized description of the element's role.
+        pub role_description: Option<SmolStr>,
         /// Whether and in which sense this item is current in its set.
         pub current: Option<AriaCurrent>,
         /// Total columns of a table or grid, including unrealized columns.
@@ -810,6 +812,9 @@ impl SemanticsProperties {
         if let Some(keyshortcuts) = &control.keyshortcuts {
             self.keyshortcuts = Some(keyshortcuts.clone());
         }
+        if let Some(role_description) = &control.role_description {
+            self.role_description = Some(role_description.clone());
+        }
         self.current = control.current.or(self.current);
         self.column_count = control.column_count.or(self.column_count);
     }
@@ -1008,11 +1013,12 @@ impl UiTree {
         if !style.set_aria_hidden(hidden) {
             return false;
         }
-        if !self
-            .authored_semantics(id)
-            .is_some_and(|node| node.flags.contains(F::HIDDEN))
-        {
-            self.semantic_visibility_changed(id, hidden);
+        self.mark_semantics(id);
+        if let Some(parent) = self.parent(id) {
+            self.mark_semantics(parent);
+        }
+        if hidden {
+            self.recover_focus(id);
         }
         true
     }

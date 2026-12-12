@@ -1,42 +1,54 @@
 use fret_a11y::accesskit::{Action, Live, Role};
 use fret_base::{Collection, WriteIssue};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    UiAction, Utf16Range, input::PointerPhase, layout::Direction, semantics::SemanticsRole,
+    ChangeSource, InputEvent, KeyCode, NavDirection, NodeId, PointerButton, PointerId, UiAction,
+    Utf16Range, input::PointerPhase, layout::Direction, semantics::SemanticsRole,
 };
 use fret_data::{UiValue, frame::SettlementOutcome};
 use fret_test::{Finder, FretTester};
 
 use super::{
-    Projection, accept, center, commit, control, focus, frame, mount, node, one, part, press,
-    reject, set,
+    Projection, accept, center, commit, control, focus, frame, mount, one, part, press, reject, set,
 };
 
 const COMBOBOX: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/combobox.fret" as app
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/combobox.fret" as app
+
 extern picked: RowKey?
+
 extern replaced: Bool
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px
-        app::Combobox(value <=> picked, label: "Species", items: replaced ? [
-            { id: "cedar", label: "Cedar" }, { id: "dogwood", label: "Dogwood" },
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px) {
+        app::Combobox(
+            value <=> picked,
+            label: "Species",
+            items: replaced ? [
+            { id: 3u64, label: "Cedar" }, { id: 4u64, label: "Dogwood" },
         ] : [
-            { id: "first", label: "First", disabled: true },
-            { id: "aster", label: "Aster" }, { id: "birch", label: "Birch" },
-            { id: "last", label: "Last", disabled: true },
-        ])
+            { id: 5u64, label: "First", disabled: true },
+            { id: 1u64, label: "Aster" }, { id: 2u64, label: "Birch" },
+            { id: 6u64, label: "Last", disabled: true },
+        ],
+        )
     }
 }
 "#;
 
 const TAGS: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/combobox.fret" as app
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/combobox.fret" as app
+
 extern picked: List<RowKey>
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px
-        app::TagInput(value <=> picked, items: ["Aster", "Birch", "Cedar"])
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px) {
+        app::TagInput(value <=> picked, items: [{ id: 1u64, label: "Aster" }, { id: 2u64, label: "Birch" }, { id: 3u64, label: "Cedar" }])
     }
 }
 "#;
@@ -97,11 +109,11 @@ fn check_preedit(ui: &FretTester, editor: NodeId) {
 }
 
 fn open_combo(ui: &mut FretTester) -> NodeId {
-    let trigger = node(ui, "combobox_trigger");
+    let trigger = part(ui, "combobox", "trigger");
     Projection::new(ui).invoke(ui, trigger);
-    let editor = node(ui, "combobox_search");
+    let editor = part(ui, "combobox", "input");
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert!(ui.tree.layers().contains(node(ui, "combobox_popup")));
+    assert!(ui.tree.layers().contains(part(ui, "combobox", "content")));
     editor
 }
 
@@ -115,14 +127,14 @@ fn combobox_late_receipt_during_ime_keeps_the_popup_editor_and_commit_token() {
     let aster = option(&ui, "Aster");
     active(&ui, editor, Some(aster));
     assert!(press(&mut ui, KeyCode::Enter).consumed);
-    let write = commit(&mut ui, "picked", "aster".into());
+    let write = commit(&mut ui, "picked", UiValue::U64(1));
     assert_eq!(control(&ui, "combobox").accepted_value(), &UiValue::Null);
 
     begin_preedit(&mut ui, editor);
     let token = ui.tree.capture_ime_commit(editor).unwrap();
     assert!(press(&mut ui, KeyCode::Enter).consumed);
     assert!(ui.take_output().actions.is_empty());
-    accept(&mut ui, &write, "aster".into());
+    accept(&mut ui, &write, UiValue::U64(1));
     check_preedit(&ui, editor);
     assert_eq!(ui.tree.capture_ime_commit(editor), Some(token));
     active(&ui, editor, Some(aster));
@@ -133,19 +145,16 @@ fn combobox_late_receipt_during_ime_keeps_the_popup_editor_and_commit_token() {
     active(&ui, editor, Some(option(&ui, "Birch")));
     assert_eq!(collection(&ui, editor).filter_query(), "Birch");
     assert_eq!(ui.tree.marked_range_utf16(editor), None);
-    assert_eq!(
-        control(&ui, "combobox").accepted_value().as_str(),
-        Some("aster")
-    );
+    assert_eq!(control(&ui, "combobox").accepted_value(), &UiValue::U64(1));
     assert!(ui.take_output().actions.is_empty());
 }
 
 #[test]
 fn tag_input_late_receipt_adds_a_chip_without_replacing_ime_preedit() {
-    let existing = UiValue::List(["Birch".into()].into());
-    let picked = UiValue::List(["Birch".into(), "Aster".into()].into());
+    let existing = UiValue::List([UiValue::U64(2)].into());
+    let picked = UiValue::List([UiValue::U64(2), UiValue::U64(1)].into());
     let mut ui = mount(TAGS, &[("picked", existing.clone())]);
-    let editor = node(&ui, "tag_query");
+    let editor = part(&ui, "combobox", "input");
     focus(&mut ui, editor);
     assert!(press(&mut ui, KeyCode::Arrow(NavDirection::Down)).consumed);
     let aster = option(&ui, "Aster");
@@ -179,9 +188,14 @@ fn controlled_combobox_remembers_the_opening_arrow_across_a_delayed_receipt() {
     let source = COMBOBOX
         .replace(
             "extern replaced: Bool",
-            "extern replaced: Bool\nextern shown: Bool",
+            "extern replaced: Bool\nextern shown: Bool?",
         )
-        .replace("app::Combobox(value", "app::Combobox(open <=> shown, value");
+        .replace(
+            "app::Combobox(
+",
+            "app::Combobox(open <=> shown,
+",
+        );
     for (opening, ignored, expected) in [
         (NavDirection::Up, NavDirection::Down, "Birch"),
         (NavDirection::Down, NavDirection::Up, "Aster"),
@@ -194,7 +208,7 @@ fn controlled_combobox_remembers_the_opening_arrow_across_a_delayed_receipt() {
                 ("shown", false.into()),
             ],
         );
-        let trigger = node(&ui, "combobox_trigger");
+        let trigger = part(&ui, "combobox", "trigger");
         let panel = part(&ui, "combobox", "content");
         focus(&mut ui, trigger);
         let stroke = |direction| {
@@ -236,7 +250,7 @@ fn controlled_combobox_remembers_the_opening_arrow_across_a_delayed_receipt() {
         assert!(ui.tree.layers().contains(panel));
         active(
             &ui,
-            node(&ui, "combobox_search"),
+            part(&ui, "combobox", "input"),
             Some(option(&ui, expected)),
         );
         assert!(ui.take_output().actions.is_empty());
@@ -271,11 +285,11 @@ fn combobox_replaces_remote_rows_mid_preedit_and_commits_only_the_new_query() {
     assert_eq!(collection(&ui, editor).filter_query(), "Dogwood");
     assert_eq!(ui.tree.marked_range_utf16(editor), None);
     Projection::new(&ui).invoke(&mut ui, dogwood);
-    let write = commit(&mut ui, "picked", "dogwood".into());
-    accept(&mut ui, &write, "dogwood".into());
+    let write = commit(&mut ui, "picked", UiValue::U64(4));
+    accept(&mut ui, &write, UiValue::U64(4));
     ui.pump_until_settled().unwrap();
     assert!(!ui.tree.layers().contains(panel));
-    assert_eq!(ui.tree.focused(), Some(node(&ui, "combobox_trigger")));
+    assert_eq!(ui.tree.focused(), Some(part(&ui, "combobox", "trigger")));
 }
 
 #[test]
@@ -298,7 +312,7 @@ fn combobox_enter_neither_selects_nor_reannounces_empty_or_disabled_results() {
         active(&ui, editor, None);
         let native = Projection::new(&ui);
         if query == "zzq" {
-            let empty = native.node(node(&ui, "combobox_empty"));
+            let empty = native.node(part(&ui, "combobox", "empty"));
             assert_eq!(
                 (empty.role(), empty.live()),
                 (Role::Status, Some(Live::Polite))
@@ -309,7 +323,7 @@ fn combobox_enter_neither_selects_nor_reannounces_empty_or_disabled_results() {
             assert!(!disabled.supports_action(Action::Click));
         }
         press(&mut ui, KeyCode::Enter);
-        assert!(ui.tree.layers().contains(node(&ui, "combobox_popup")));
+        assert!(ui.tree.layers().contains(part(&ui, "combobox", "content")));
         active(&ui, editor, None);
         assert!(announcements.pull(&ui.tree).is_empty());
         assert!(ui.take_output().actions.is_empty());
@@ -318,18 +332,26 @@ fn combobox_enter_neither_selects_nor_reannounces_empty_or_disabled_results() {
 }
 
 #[test]
-fn rtl_autocomplete_preserves_typed_commits_and_ime_across_host_receipts() {
+fn rtl_autocomplete_preserves_string_commits_and_ime_across_host_receipts() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Autocomplete } from "@fret-ui/app/components/combobox.fret"
-extern picked: RowKey
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px
-        Autocomplete(value <=> picked, label: "Species", items: [
-            { id: 7, label: "Aster" },
-            { id: "7", label: "Birch", disabled: true },
-        ])
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Autocomplete } from "@fret_ui/app/components/combobox.fret"
+
+extern picked: String
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px) {
+        Autocomplete(
+            value <=> picked,
+            label: "Species",
+            options: [
+                { id: 1u64, label: "Aster", value: "Aster" },
+                { id: 2u64, label: "Birch", value: "Birch", disabled: true },
+            ],
+        )
     }
 }
 "#,
@@ -337,7 +359,7 @@ export template Main {
     );
     ui.store.set_system_locale(Some("ar"), Direction::Rtl);
     frame(&mut ui);
-    let editor = node(&ui, "autocomplete_input");
+    let editor = part(&ui, "autocomplete", "input");
     let popup = part(&ui, "autocomplete", "content");
     press(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(editor));
@@ -366,7 +388,7 @@ export template Main {
 
     for accepted in [false, true] {
         click(&mut ui, aster);
-        let write = commit(&mut ui, "picked", UiValue::I64(7));
+        let write = commit(&mut ui, "picked", UiValue::from("Aster"));
         assert!(matches!(
             write,
             UiAction::SetPath {
@@ -384,10 +406,10 @@ export template Main {
         assert!(ui.take_output().actions.is_empty());
         active(&ui, editor, Some(aster));
         if accepted {
-            accept(&mut ui, &write, UiValue::I64(7));
+            accept(&mut ui, &write, UiValue::from("Aster"));
             assert_eq!(
                 control(&ui, "autocomplete").accepted_value(),
-                &UiValue::I64(7)
+                &UiValue::from("Aster")
             );
         } else {
             reject(&mut ui, &write);
@@ -440,7 +462,7 @@ export template Main {
     active(&ui, editor, None);
     assert_eq!(
         control(&ui, "autocomplete").accepted_value(),
-        &UiValue::I64(7)
+        &UiValue::from("Aster")
     );
     accept(&mut ui, &write, "Local draft".into());
     ui.pump_until_settled().unwrap();
@@ -455,16 +477,25 @@ export template Main {
 }
 
 const SELECT: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/select.fret" as app
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/select.fret" as app
+
 extern picked: RowKey?
+
 extern locked: Bool
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px
-        app::Select(value <=> picked, label: "Species", options: [
-            { id: "aster", label: "Aster" }, { id: "birch", label: "Birch", disabled: locked },
-            { id: "cedar", label: "Cedar" },
-        ])
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px) {
+        app::Select(
+            value <=> picked,
+            label: "Species",
+            options: [
+            { id: 1u64, label: "Aster" }, { id: 2u64, label: "Birch", disabled: locked },
+            { id: 3u64, label: "Cedar" },
+        ],
+        )
     }
 }
 "#;
@@ -473,9 +504,9 @@ export template Main {
 fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it() {
     let mut ui = mount(
         SELECT,
-        &[("picked", "birch".into()), ("locked", false.into())],
+        &[("picked", UiValue::U64(2)), ("locked", false.into())],
     );
-    let trigger = node(&ui, "select_trigger");
+    let trigger = part(&ui, "select", "trigger");
     Projection::new(&ui).invoke(&mut ui, trigger);
     let birch = option(&ui, "Birch");
     let aster = option(&ui, "Aster");
@@ -495,23 +526,41 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     );
     let birch_check = contents[1];
     let aster_check = aster_contents[1];
-    assert_eq!(
-        ui.tree.state_attr(birch_check, "data-visual-selected"),
-        Some("true")
+    assert!(
+        ui.tree
+            .pseudo_state(birch)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
-    assert_eq!(
-        ui.tree.state_attr(aster_check, "data-visual-selected"),
-        None
+    assert!(
+        !ui.tree
+            .pseudo_state(aster)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(aster_check).unwrap().opacity, 0.0);
 
     set(&mut ui, "locked", true);
-    assert_eq!(option(&ui, "Birch"), birch);
-    assert_eq!(ui.tree.children(birch), contents);
+    assert!(
+        ui.tree.is_painted(birch),
+        "disabling the selected row hid it: row={:?}, trigger={:?}, overlay={:?}",
+        ui.tree.semantic_flags(birch),
+        ui.tree.semantic_flags(trigger),
+        collection(&ui, trigger).open_state(&ui.tree)
+    );
+    let found = Finder::Role(SemanticsRole::Option)
+        .and(Finder::Label("Birch"))
+        .find(&ui.snapshot());
     assert_eq!(
-        ui.tree.state_attr(birch_check, "data-visual-selected"),
-        Some("true")
+        found,
+        [birch],
+        "selected option semantics after the change: {:?}",
+        ui.tree.semantic_node(birch)
+    );
+    assert_eq!(ui.tree.children(birch), contents);
+    assert!(
+        ui.tree
+            .pseudo_state(birch)
+            .contains(fret_core::PseudoState::SELECTED)
     );
     assert_eq!(ui.tree.style(birch_check).unwrap().opacity, 1.0);
     let native = Projection::new(&ui);
@@ -520,7 +569,7 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
     assert!(!native.node(birch).supports_action(Action::Click));
     assert_eq!(ui.tree.state_attr(birch, "data-selected"), Some("true"));
     assert!(
-        matches!(ui.tree.kind(node(&ui, "select_value")), Some(NodeKind::Text(text)) if text == "Birch")
+        matches!(ui.tree.text_content(part(&ui, "select", "value_label")), Some(fret_core::text::TextContent::Plain(text)) if text == "Birch")
     );
     press(&mut ui, KeyCode::Home);
     active(&ui, trigger, Some(aster));
@@ -536,22 +585,21 @@ fn select_keeps_a_disabled_selection_and_its_checkmark_while_navigation_skips_it
             .node(birch)
             .supports_action(Action::Click)
     );
-    assert_eq!(
-        control(&ui, "select").accepted_value().as_str(),
-        Some("birch")
-    );
+    assert_eq!(control(&ui, "select").accepted_value(), &UiValue::U64(2));
 }
 
 // The official Select has no close_on_select parameter. The Base port is exercised directly.
 const PERSISTENT_SELECT: &str = r#"@fret(1)
-extern picked: RowKey?
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px
-        select { value <=> picked; close-on-select: false
-            button @part(trigger) { aria-label: "Species"; width: 160px; height: 28px }
-            col @part(content) { width: 160px
-                text("Aster") @part(option) { item-key: "aster"; height: 28px }
-                text("Birch") @part(option) { item-key: "birch"; height: 28px }
+
+extern picked: String?
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px) {
+        select(value <=> picked, close_on_select: false) {
+            button(a11y_label: "Species", w: 160px, h: 28px) as part trigger
+            col(w: 160px) as part content {
+                text("Aster", item_key: "aster", h: 28px) as part option
+                text("Birch", item_key: "birch", h: 28px) as part option
             }
         }
     }

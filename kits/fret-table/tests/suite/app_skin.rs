@@ -1,67 +1,39 @@
-use std::{sync::Arc, time::Duration};
+#[path = "../../../fret-ui-assets/tests/fixtures/packages.rs"]
+mod packages;
 
+use std::time::Duration;
+
+use fret_base::RowKey;
 use fret_core::{
     CursorIcon, InputDeviceId, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
     PointerDispatchOptions, PointerId, PseudoState, UiValue,
     input::PointerPhase,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole, SortDirection},
 };
-use fret_data::{
-    DataStore,
-    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
-    patch::MountOptions,
-};
+use fret_data::{DataStore, patch::MountOptions};
 use fret_table::{
     CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, Row, SelectionMode, Tables, WindowRequest,
 };
-use fret_test::FretTester;
+use fret_test::{FretTester, matrix::MemoryFixtureAssets};
+use packages::{APP_MANIFEST, packages};
 
-const SKIN: &[u8] =
-    include_bytes!("../../../fret-ui-assets/assets/fret-ui-app/components/data_table.fret");
-const SKELETON: &[u8] =
-    include_bytes!("../../../fret-ui-assets/assets/fret-ui-app/components/skeleton.fret");
-const LIGHT: &[u8] = include_bytes!("../../../fret-ui-assets/assets/fret-ui-app/themes/light.fret");
-const DARK: &[u8] = include_bytes!("../../../fret-ui-assets/assets/fret-ui-app/themes/dark.fret");
-const HIGH_CONTRAST: &[u8] =
-    include_bytes!("../../../fret-ui-assets/assets/fret-ui-app/themes/high_contrast.fret");
-
-fn mount(theme: &'static [u8], body: &str) -> (FretTester, Tables) {
+fn mount(theme: &str, body: &str) -> (FretTester, Tables) {
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/data_table.fret"
-template Main {{
-    {body}
+import {{ {theme} }} from "@fret_ui/app"
+import {{ DataTable }} from "@fret_ui/app/components/data_table.fret"
+export component Main() {{
+    col(w: 100%, h: 100%) @theme(apply: {theme}) {{
+        {body}
+    }}
 }}
 "#
     );
-    let mut assets = MemoryAssetProvider::default();
-    assets
-        .insert("@fret-ui/app/themes/light.fret", AssetBytes::Static(theme))
-        .unwrap();
-    assets
-        .insert(
-            "@fret-ui/app/components/data_table.fret",
-            AssetBytes::Static(SKIN),
-        )
-        .unwrap();
-    assets
-        .insert(
-            "@fret-ui/app/components/skeleton.fret",
-            AssetBytes::Static(SKELETON),
-        )
-        .unwrap();
-    assets
-        .insert(
-            "test.fret",
-            AssetBytes::Shared(Arc::from(source.into_bytes())),
-        )
-        .unwrap();
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("test.fret").unwrap()).unwrap()
-    else {
-        panic!("in-memory assets should load synchronously");
-    };
+    let blueprint =
+        MemoryFixtureAssets::new(&[("fret.toml", APP_MANIFEST), ("src/main.fret", &source)])
+            .with_packages(packages())
+            .load("src/main.fret")
+            .unwrap();
     let mut ui = FretTester::mount_with_options(
         blueprint,
         "Main",
@@ -86,22 +58,44 @@ fn keyed(ui: &FretTester, key: &str) -> NodeId {
     ui.tree.find_by_key(ui.root(), key).unwrap()
 }
 
+fn column_key(id: u64) -> fret_table::ColumnKey {
+    RowKey::Uint(id).focus_key()
+}
+
+fn heading(ui: &FretTester, id: u64) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    mount
+        .live_nodes()
+        .find(|&node| {
+            ui.tree
+                .authored_semantics(node)
+                .is_some_and(|sem| sem.role == SemanticsRole::ColumnHeader)
+                && mount.active_prop(&ui.store, node, "item_key") == Some(UiValue::U64(id))
+        })
+        .unwrap()
+}
+
 #[test]
 fn table_reorder_and_marquee_keep_the_starting_physical_pointer() {
     let (mut ui, mut tables) = mount(
-        LIGHT,
+        "light",
         r#"
-        DataTable(columns: [{ id: "name", label: "Name" }, { id: "qty", label: "Qty" }]) {
-            root { width: 180px }
-        }
+        DataTable(w: 180px, columns: [{ id: 1, label: "Name" }, { id: 2, label: "Qty" }])
         "#,
     );
     let node = keyed(&ui, "data_table_viewport");
-    let [name, qty] = ["name", "qty"].map(|key| keyed(&ui, key));
+    let [name_key, qty_key] = [1, 2].map(column_key);
+    let [name, qty] = [1, 2].map(|id| heading(&ui, id));
     let table = tables.get_mut(node).unwrap();
     table
         .table
-        .set_columns([ColumnDef::new("name", 64.0), ColumnDef::new("qty", 64.0)].into())
+        .set_columns(
+            [
+                ColumnDef::new(name_key.clone(), 64.0),
+                ColumnDef::new(qty_key.clone(), 64.0),
+            ]
+            .into(),
+        )
         .unwrap();
     table
         .table
@@ -120,7 +114,7 @@ fn table_reorder_and_marquee_keep_the_starting_physical_pointer() {
         table
             .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
             .unwrap();
-        ui.pump(Duration::ZERO).unwrap();
+        ui.layout();
     };
     reconcile(&mut ui, table);
     let center = |ui: &FretTester, node| {
@@ -184,7 +178,7 @@ fn table_reorder_and_marquee_keep_the_starting_physical_pointer() {
                 .unwrap(),
         )
     };
-    let (start, end) = (cell(&ui, "a", "qty"), cell(&ui, "b", "name"));
+    let (start, end) = (cell(&ui, "a", &qty_key), cell(&ui, "b", &name_key));
     assert!(!send(&mut ui, table, a, down.at(id, start)));
     assert!(send(&mut ui, table, a, motion.at(id, end)));
     let marquee = table.marquee().unwrap();
@@ -206,16 +200,17 @@ fn table_reorder_and_marquee_keep_the_starting_physical_pointer() {
 #[test]
 fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
     let (mut ui, mut tables) = mount(
-        LIGHT,
+        "light",
         r#"
-        DataTable(columns: [
-            { id: "price", label: "Price" }, { id: "name", label: "Name" },
-            { id: "qty", label: "Qty" }, { id: "total", label: "Total" },
-        ]) { root { width: 142px } }
+        DataTable(w: 142px, columns: [
+            { id: 2, label: "Price" }, { id: 1, label: "Name" },
+            { id: 3, label: "Qty" }, { id: 4, label: "Total" },
+        ])
     "#,
     );
     let viewport = keyed(&ui, "data_table_viewport");
-    let [name, price, qty, total] = ["name", "price", "qty", "total"].map(|key| keyed(&ui, key));
+    let [name_key, price_key, qty_key, total_key] = [1, 2, 3, 4].map(column_key);
+    let [name, price, qty, total] = [1, 2, 3, 4].map(|id| heading(&ui, id));
     let divider = |ui: &FretTester, heading| {
         ui.tree
             .children(ui.tree.parent(heading).unwrap())
@@ -226,16 +221,16 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
     };
     let name_divider = divider(&ui, name);
     let table = tables.get_mut(viewport).unwrap();
-    let mut left = ColumnDef::new("name", 34.0);
+    let mut left = ColumnDef::new(name_key.clone(), 34.0);
     left.pin = ColumnPin::Left;
-    let mut right = ColumnDef::new("total", 34.0);
+    let mut right = ColumnDef::new(total_key.clone(), 34.0);
     right.pin = ColumnPin::Right;
     table
         .table
         .set_columns(vec![
-            ColumnDef::new("price", 64.0),
+            ColumnDef::new(price_key.clone(), 64.0),
             left,
-            ColumnDef::new("qty", 80.0),
+            ColumnDef::new(qty_key.clone(), 80.0),
             right,
         ])
         .unwrap();
@@ -245,7 +240,7 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
             [("high", 10), ("low", 1)]
                 .map(|(key, value)| {
                     let mut row = Row::new(key);
-                    row.cells.insert("price".into(), UiValue::I64(value));
+                    row.cells.insert(price_key.clone(), UiValue::I64(value));
                     row
                 })
                 .into(),
@@ -263,22 +258,21 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
         table
             .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
             .unwrap();
-        ui.pump(Duration::ZERO).unwrap();
+        ui.layout();
         window
     };
     reconcile(&mut ui, table, request);
-    let caption = ui.tree.children(price)[0];
-    assert!(ui.tree.eligibility(caption).is_painted());
+    assert!(ui.tree.eligibility(price).is_painted());
     for (key, heading) in [
-        ("name", name),
-        ("price", price),
-        ("qty", qty),
-        ("total", total),
+        (&name_key, name),
+        (&price_key, price),
+        (&qty_key, qty),
+        (&total_key, total),
     ] {
         let cell = table
             .cell_node(&CellKey {
                 row: "high".into(),
-                column: key.into(),
+                column: key.clone(),
             })
             .unwrap();
         let heading = ui.tree.bounds(heading).unwrap();
@@ -347,6 +341,11 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
 
     let bounds = ui.tree.bounds(name_divider).unwrap();
     let grip = [bounds.x + bounds.width * 0.5, y];
+    assert_eq!(ui.tree.hit_test(surface, grip), Some(name_divider));
+    assert_eq!(
+        ui.tree.style(name_divider).unwrap().cursor,
+        Some(CursorIcon::ColResize)
+    );
     assert!(!dispatch(
         &mut ui,
         table,
@@ -362,7 +361,7 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
     ));
     assert!(dispatch(&mut ui, table, event_at(up, end)));
     check_sort(&mut ui, table, SortDirection::Descending, "high");
-    assert_eq!(table.table.column("name").unwrap().size, 44.0);
+    assert_eq!(table.table.column(&name_key).unwrap().size, 44.0);
     assert_eq!(ui.tree.bounds(name).unwrap().width, 44.0);
     assert_eq!(
         ui.tree.bounds(total).unwrap().x,
@@ -379,7 +378,7 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
     assert!(
         !end.columns
             .iter()
-            .find(|col| col.key == "price")
+            .find(|col| col.key == price_key)
             .unwrap()
             .visible
     );
@@ -388,40 +387,54 @@ fn default_header_aligns_clips_sorts_and_resizes_through_dispatch() {
 
 #[test]
 fn row_and_cell_selection_remain_distinct_from_hover_and_focus_in_each_palette() {
-    for theme in [LIGHT, DARK, HIGH_CONTRAST] {
+    for theme in ["light", "dark", "high_contrast"] {
         let (mut ui, _) = mount(
             theme,
             r#"
-            DataTable(rows: [{ id: "row", cells: [{ id: "cell", label: "Cell" }] }])
+            DataTable(rows: [{ id: 1, cells: [{ id: 2, label: "Cell" }] }])
         "#,
         );
-        let row = keyed(&ui, "data_table_row");
-        let cell = ui.tree.children(row)[0];
+        let mount = ui.mounted().unwrap();
+        let [row, cell] = [SemanticsRole::Row, SemanticsRole::Cell].map(|role| {
+            mount
+                .live_nodes()
+                .find(|&node| {
+                    ui.tree
+                        .authored_semantics(node)
+                        .is_some_and(|sem| sem.role == role)
+                        && mount.active_prop(&ui.store, node, "item_key").is_some()
+                })
+                .unwrap()
+        });
         for node in [row, cell] {
             let mut state = |state| {
                 ui.with_mount(|tree, store, _, mount| {
-                    assert!(mount.force_pseudo(tree, store, node, Some(state)));
-                    ["bg", "inset-shadow-color", "ring-color"]
-                        .map(|property| mount.active_prop(store, node, property))
+                    assert!(mount.force_pseudo(tree, store, node, Some(state)).unwrap());
+                    let mut values = [None, None];
+                    for (name, value, _, _) in mount.style_trace(tree, store, node).unwrap() {
+                        match name {
+                            "bg" => values[0] = value.cloned(),
+                            "outline" => values[1] = value.cloned(),
+                            _ => {}
+                        }
+                    }
+                    values
                 })
                 .unwrap()
             };
-            let [hover, _, _] = state(PseudoState::HOVERED);
-            let [selected, accent, ring] = state(PseudoState::SELECTED);
-            let [selected_hover, hovered_accent, _] =
+            let [hover, _] = state(PseudoState::HOVERED);
+            let [selected, outline] = state(PseudoState::SELECTED);
+            let [selected_hover, hovered_outline] =
                 state(PseudoState::SELECTED | PseudoState::HOVERED);
-            let [selected_focus, focused_accent, focus_ring] =
+            let [selected_focus, focused_outline] =
                 state(PseudoState::SELECTED | PseudoState::FOCUS_VISIBLE);
             assert!(matches!(selected, Some(UiValue::Color(_))));
             assert_ne!(selected, hover);
             assert_eq!(selected, selected_hover);
             assert_eq!(selected, selected_focus);
-            assert!(matches!(accent, Some(UiValue::Color(_))));
-            assert_eq!(accent, hovered_accent);
-            assert_eq!(accent, focused_accent);
-            assert!(matches!(focus_ring, Some(UiValue::Color(_))));
-            assert_ne!(ring, focus_ring);
-            assert_ne!(accent, focus_ring);
+            assert_eq!(outline, hovered_outline);
+            assert!(matches!(focused_outline, Some(UiValue::Object(_))));
+            assert_ne!(outline, focused_outline);
         }
     }
 }

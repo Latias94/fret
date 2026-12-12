@@ -8,10 +8,8 @@ use fret_core::{
     semantics::SemanticsFlags,
 };
 use fret_data::{
-    DataSnapshot, DataStore, MountId, PathOrigin, UiValue,
-    patch::{CompiledIr, CustomTagSpec, FretbError, MountOptions},
-    sandbox::SandboxPolicy,
-    schema::EngineSchemaManifest,
+    DataSnapshot, DataStore, MountId, PathOrigin, PathPrivacy, UiValue,
+    patch::{CompiledModule, MountOptions},
 };
 use thiserror::Error;
 
@@ -22,8 +20,8 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum TapeError {
-    #[error(transparent)]
-    Asset(#[from] FretbError),
+    #[error("the tape requires a compiled @fret(1) module")]
+    Asset,
     #[error(transparent)]
     Test(#[from] TestError),
     #[error(transparent)]
@@ -37,10 +35,11 @@ pub enum TapeError {
 /// In-memory reproduction of a compiled headless fixture. Its debug view omits the asset bytes.
 #[derive(Clone)]
 pub struct DeterministicTape {
-    asset: Arc<[u8]>,
+    module: Arc<CompiledModule>,
     template: String,
     size: (f32, f32),
     initial: DataSnapshot,
+    secret_externs: Vec<String>,
     entries: Vec<TapeEntry>,
 }
 
@@ -133,34 +132,52 @@ impl TextKey {
 
 impl TapeRecorder {
     pub fn new(
-        fretb: impl Into<Arc<[u8]>>,
-        manifest: &EngineSchemaManifest,
-        tags: &[CustomTagSpec],
+        module: Arc<CompiledModule>,
         template: &str,
         size: (f32, f32),
         store: DataStore,
     ) -> Result<Self, TapeError> {
-        let asset = fretb.into();
-        let options = tape_mount_options();
-        let module = CompiledIr::load_fretb(
-            &asset,
-            manifest,
-            tags,
-            &SandboxPolicy::trusted(),
-            options.namespace.as_ref(),
+        if module.fretb_bytes().is_none() {
+            return Err(TapeError::Asset);
+        }
+        // Mount first to check the compiled extern contracts against the caller's seed.
+        let admitted = FretTester::mount_compiled(
+            Arc::clone(&module),
+            template,
+            size,
+            store,
+            tape_mount_options(),
         )?;
-        // Mounting first applies the compiled extern privacy declarations to the caller's seed.
-        let admitted =
-            FretTester::mount_compiled(Arc::clone(&module), template, size, store, options)?;
         let initial = admitted.store.snapshot();
+        let secret_externs = module
+            .manifest(template)
+            .map_err(TestError::from)?
+            .read_paths
+            .into_iter()
+            .map(|entry| entry.name)
+            .filter(|name| {
+                admitted
+                    .store
+                    .find_path(name)
+                    .is_some_and(|path| admitted.store.privacy(path) == Some(PathPrivacy::Secret))
+            })
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
         drop(admitted);
-        let ui = mount_public(module, template, size, &initial)?;
+        let ui = mount_public(
+            Arc::clone(&module),
+            template,
+            size,
+            &initial,
+            &secret_externs,
+        )?;
         Ok(Self {
             tape: DeterministicTape {
-                asset,
+                module,
                 template: template.to_owned(),
                 size,
                 initial,
+                secret_externs,
                 entries: Vec::new(),
             },
             ui,
@@ -272,20 +289,14 @@ impl DeterministicTape {
     }
 
     /// Re-mounts the compiled asset and checks every recorded software-rendered checkpoint.
-    pub fn replay(
-        &self,
-        manifest: &EngineSchemaManifest,
-        tags: &[CustomTagSpec],
-    ) -> Result<TapeReplay, TapeError> {
-        let options = tape_mount_options();
-        let module = CompiledIr::load_fretb(
-            &self.asset,
-            manifest,
-            tags,
-            &SandboxPolicy::trusted(),
-            options.namespace.as_ref(),
+    pub fn replay(&self) -> Result<TapeReplay, TapeError> {
+        let mut ui = mount_public(
+            Arc::clone(&self.module),
+            &self.template,
+            self.size,
+            &self.initial,
+            &self.secret_externs,
         )?;
-        let mut ui = mount_public(module, &self.template, self.size, &self.initial)?;
         let mut renderer = CpuGoldenRenderer::default();
         let mut frames = 0;
         let mut final_image = None;
@@ -329,13 +340,19 @@ fn tape_mount_options() -> MountOptions {
 }
 
 fn mount_public(
-    module: Arc<fret_data::patch::CompiledModule>,
+    module: Arc<CompiledModule>,
     template: &str,
     size: (f32, f32),
     initial: &DataSnapshot,
+    secret_externs: &[String],
 ) -> Result<FretTester, TestError> {
     let mut store = DataStore::new();
     store.hydrate(initial);
+    // A v1 extern only binds to a registered host path with matching privacy.
+    for name in secret_externs {
+        let path = store.path(name);
+        let _ = store.set_privacy(path, PathPrivacy::Secret);
+    }
     let mut ui = FretTester::mount_compiled(module, template, size, store, tape_mount_options())?;
     ui.store.hydrate(initial);
     ui.tree.set_shortcut_platform(ShortcutPlatform::Control);

@@ -715,6 +715,7 @@ impl UiTree {
             self.layer_matches_mount(*layer, target)
                 && modal.is_none_or(|modal| self.scope_contains(modal.root, layer.root))
                 && (layer.kind == LayerKind::Modal
+                    || layer.occlude
                     || self
                         .presentation_seat(layer.root)
                         .is_none_or(|owner| owner.seat == seat))
@@ -725,6 +726,7 @@ impl UiTree {
                 layer.kind.paint_rank() == 0
                     && (target.is_none_or(|node| self.layer_focus_contains(*layer, node))
                         || layer.kind == LayerKind::Modal
+                        || layer.occlude
                         || self.presentation_seat(layer.root).is_none()
                             && self.layer_logical_opener(layer.root).is_none())
             })
@@ -756,6 +758,17 @@ impl UiTree {
             .next_command_openers
             .insert(root, (target, opener));
         true
+    }
+
+    /// Peeks the queued command opener for this layer root without consuming it.
+    pub fn peek_next_layer_command_context(&self, root: NodeId) -> Option<&Arc<CommandContext>> {
+        let (target, opener) = self.layers.next_command_openers.get(&root)?;
+        (self.occupant_id(root) == Some(*target)
+            && target.is_live_in(self)
+            && opener.surface_origin().tree == self.id()
+            && opener.is_valid_in(self)
+            && !self.is_within(opener.target(), root))
+        .then_some(opener)
     }
 
     /// Discards the queued command opener for this layer root, if present.

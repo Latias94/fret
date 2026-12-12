@@ -44,6 +44,7 @@ export skin HudActionSkin(high_contrast: Bool = false) {
     }
     when .selected { border_color: $GameTokens.accent }
     when .disabled {
+        border_style: .dashed
         opacity: high_contrast ? ratio(1.0) : $GameTokens.disabled_opacity
         cursor: .auto
     }
@@ -92,10 +93,11 @@ export component HudLabel(
     let size = (heading ? $GameTokens.title_size : $GameTokens.label_size) * $GameViewportTokens.scale
     text(
         label,
-        w: clamp(0dp, .fit, size * max(1, budget) * 0.65),
+        w: heading ? .fill : clamp(0dp, .fit, size * max(1, budget) * 0.65),
         font_size: size,
         font_weight: heading ? 700 : 500,
-        truncate: true,
+        truncate: !heading,
+        overflow_wrap: .anywhere,
         selectable: false,
         ...root,
     )

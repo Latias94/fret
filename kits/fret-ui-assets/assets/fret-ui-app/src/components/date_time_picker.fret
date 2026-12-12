@@ -1,0 +1,71 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { CalendarView, CalendarBody } from "./calendar.fret"
+
+import { DateFieldView, DateSegments } from "./date_field.fret"
+
+import { TimePickerView, TimeSegments } from "./time_picker.fret"
+
+export struct DateTimePickerView {
+    value: String,
+    draft: String?,
+    date: DateFieldView,
+    time: TimePickerView,
+    calendar: CalendarView,
+    invalid: Bool,
+    error: String?
+}
+
+export component DateTimePicker(
+    view: DateTimePickerView,
+    label: String = "Date and time",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::DateTimePicker {
+    col(w: 100%, gap: $AppTokens.space.sm, ...root, a11y_label: label)
+        as export part root: Skin<Paint> {
+        text(label, selectable: false)
+        flow(dir: .row, wrap: true, gap: $AppTokens.space.sm) {
+            DateSegments(view: view.date) {
+                export part year = year
+                export part month = month
+                export part date_day = date_day
+            }
+            TimeSegments(view: view.time) {
+                export part hour = hour
+                export part minute = minute
+                export part second = second
+                export part meridiem = meridiem
+            }
+        }
+        if view.invalid && view.error != null {
+            if view.date.invalid {
+                text(
+                    view.error ?? "",
+                    color: $AppTokens.status.danger_ink,
+                    role: .alert,
+                    aria_live: .polite,
+                    selectable: true,
+                ) as export part date_error: Skin<Paint, Typography>
+            } else {
+                text(
+                    view.error ?? "",
+                    color: $AppTokens.status.danger_ink,
+                    role: .alert,
+                    aria_live: .polite,
+                    selectable: true,
+                ) as export part time_error: Skin<Paint, Typography>
+            }
+        }
+        CalendarBody(view: view.calendar, w: clamp(0dp, 100%, 352px)) {
+            export part grid = grid
+            export part week = week
+            export part day = day
+            export part previous_year = previous_year
+            export part previous_month = previous_month
+            export part next_year = next_year
+            export part next_month = next_month
+            export part drill_up = drill_up
+        }
+    }
+}

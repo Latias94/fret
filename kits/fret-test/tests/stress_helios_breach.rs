@@ -12,7 +12,7 @@ use fret_core::{
     layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
     observe::{CoreFrameStats, UiObserver},
     paint::{PaintCache, extract_draw_list},
-    text::{Blob, TextLayoutCache},
+    text::{Blob, TextLayoutCache, TextStyle, WhiteSpace},
 };
 use fret_data::{
     DataStore,
@@ -258,44 +258,33 @@ fn project_targets(frame: u64) -> [Option<WorldMarkerProjection>; TARGETS] {
 fn hud_source() -> String {
     let mut source = String::from(
         r#"@fret(1)
-template Main {
-    box {
-        width: 640px; height: 360px
-        game_world_markers {
-            key: "markers"; position: "absolute"; width: 640px; height: 360px
-            pointer-filter: "ignore-tree"
+
+component Markers() wraps headless::GameWorldMarkers {
+    stack(key: "markers", w: 640px, h: 360px, hit: .none, anchor: .top_start) {
 "#,
     );
     for index in 0..TARGETS {
         writeln!(
             source,
-            r#"            box @part(slot) {{
-                key: "m{index}"; item-key: "{index}"
-                position: "absolute"; inset-left: 0px; inset-top: 0px
-                width: 6px; height: 6px; bg: #36adc9
-            }}"#
+            r#"            frame(key: "m{index}", item_key: {index}u64, anchor: .top_start, w: 6px, h: 6px, bg: #36adc9) as part slot"#
         )
         .expect("write marker slot");
     }
     source.push_str(
-        r#"        }
-        game_damage_numbers {
-            key: "damage"; position: "absolute"; width: 640px; height: 360px
-            pointer-filter: "ignore-tree"
+        r#"    }
+}
+component Damage() wraps headless::GameDamageNumbers {
+    stack(key: "damage", anchor: .top_start, w: 640px, h: 360px, hit: .none) {
 "#,
     );
     for index in 0..DAMAGE_SLOTS {
         writeln!(
             source,
-            r#"            text("0") @part(slot) {{
-                key: "d{index}"; item-key: "{index}"
-                position: "absolute"; inset-left: 0px; inset-top: 0px
-                width: 48px; height: 20px; clip-children: true; white-space: "nowrap"; color: #fff
-            }}"#
+            r#"            host_slot(key: "d{index}", item_key: {index}u64, anchor: .top_start, w: 48px, h: 20px, a11y: .decorative) as part slot"#
         )
         .expect("write damage slot");
     }
-    source.push_str("        }\n    }\n}\n");
+    source.push_str("    }\n}\nexport component Main() {\n    stack(w: 640px, h: 360px) {\n        Markers()\n        Damage()\n    }\n}\n");
     source
 }
 
@@ -328,6 +317,27 @@ fn moving_targets_and_damage_slots_at_120hz_keep_layout_and_work_bounded() {
         )
         .expect("mount procedural HUD");
     let root = mount.root();
+    let label_style = NodeStyle::default().with(|style| {
+        style.width = Length::Px(48.0);
+        style.height = Length::Px(20.0);
+        style.clip_children = true;
+        style.text_color = Color::WHITE;
+    });
+    let typography = TextStyle::default().with(|style| style.white_space = WhiteSpace::NoWrap);
+    let damage_labels: [_; DAMAGE_SLOTS] = std::array::from_fn(|index| {
+        let carrier = tree
+            .find_by_key(root, &format!("d{index}"))
+            .expect("damage carrier");
+        assert!(mount.is_host_container(carrier));
+        let label = tree
+            .spawn_child(carrier, NodeKind::Text("0".into()), label_style.clone())
+            .expect("fixed-box damage label");
+        tree.node_mut(label)
+            .unwrap()
+            .set_text_style(Some(typography.clone()))
+            .unwrap();
+        label
+    });
     let input = |frame| {
         let dt = if frame == 0 { 0.0 } else { DT };
         SurfaceFrameInput::new(
@@ -363,9 +373,7 @@ fn moving_targets_and_damage_slots_at_120hz_keep_layout_and_work_bounded() {
     let damage_mount =
         GameHudMount::attach(&mut tree, &store, &mount, damage).expect("bind damage slots");
     let marker_slot = tree.find_by_key(root, "m0").expect("first marker slot");
-    let damage_slot = tree
-        .find_by_key(root, "d1")
-        .expect("first critical damage slot");
+    let damage_slot = damage_labels[1];
     let mut pool = DamageNumberPool::new(DAMAGE_SLOTS);
     let mut previous = project_targets(0);
     for marker in previous.iter().flatten() {
@@ -477,7 +485,10 @@ fn moving_targets_and_damage_slots_at_120hz_keep_layout_and_work_bounded() {
                 "frame {frame}: {observed:?} != {expected:?}"
             );
         }
-        assert_eq!(tree.kind(damage_slot), Some(&NodeKind::Text("99!".into())));
+        assert_eq!(
+            tree.text_content(damage_slot).map(|text| text.as_str()),
+            Some("99!")
+        );
     }
 
     #[cfg(not(debug_assertions))]

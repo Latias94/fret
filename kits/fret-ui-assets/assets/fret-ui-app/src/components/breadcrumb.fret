@@ -1,0 +1,60 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { ChoiceItem } from "./select.fret"
+
+import { Button } from "./button.fret"
+
+export component Breadcrumb(
+    items: List<ChoiceItem>,
+    label: String = "Breadcrumb",
+    interactive: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event select(RowKey)
+    row(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        ...root,
+        role: .navigation,
+        a11y_label: label,
+    ) as export part root: Skin<Paint, Typography> {
+        for item, index in items key item.id {
+            if index > 0 {
+                icon(
+                    $Icons.chevron_right,
+                    size: 14px,
+                    color: $AppTokens.text.muted,
+                    a11y: .decorative,
+                ) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+            if index + 1 == len(items) {
+                text(
+                    item.label,
+                    color: $AppTokens.text.primary,
+                    font_weight: 600,
+                    aria_current: .page,
+                    selectable: false,
+                ) as export part current: Skin<Paint, Typography>
+            } else if interactive {
+                Button(
+                    label: item.label,
+                    variant: .Ghost,
+                    size: .Xs,
+                    role: .Link,
+                    disabled: item.disabled,
+                ) as export part segment = trigger {
+                    on activate => emit self::select(item.id)
+                }
+            } else {
+                text(item.label, color: $AppTokens.text.secondary, selectable: false)
+                    as export part segment: Skin<Paint, Typography>
+            }
+        }
+    }
+}

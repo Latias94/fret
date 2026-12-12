@@ -26,19 +26,20 @@ const POINTER: PointerId = PointerId::Mouse;
 const SUBMENU_DWELL: Duration = Duration::from_millis(160);
 
 const MENU_BAR: &str = r#"@fret(1)
-template Scene {
-    col { width: 640px; height: 400px
-        menu_bar { height: 32px
-            menu @part(entry) {
-                box @part(trigger) { key: "first-trigger"; width: 80px; height: 32px }
-                box @part(content) { key: "first-panel"; width: 160px; height: 60px
-                    box @part(item) { key: "first-item"; width: 100px; height: 30px }
+
+export component Scene() {
+    col(w: 640px, h: 400px) {
+        menu_bar(h: 32px) {
+            menu() as part entry {
+                frame(key: "first-trigger", w: 80px, h: 32px) as part trigger
+                frame(key: "first-panel", w: 160px, h: 60px) as part content {
+                    frame(key: "first-item", w: 100px, h: 30px) as part item
                 }
             }
-            menu @part(entry) {
-                box @part(trigger) { key: "second-trigger"; width: 80px; height: 32px }
-                box @part(content) { key: "second-panel"; width: 100px; height: 60px
-                    box @part(item) { key: "second-item"; width: 100px; height: 30px }
+            menu() as part entry {
+                frame(key: "second-trigger", w: 80px, h: 32px) as part trigger
+                frame(key: "second-panel", w: 100px, h: 60px) as part content {
+                    frame(key: "second-item", w: 100px, h: 30px) as part item
                 }
             }
         }
@@ -47,18 +48,19 @@ template Scene {
 "#;
 
 const NESTED: &str = r#"@fret(1)
-template Scene {
-    col { width: 640px; height: 400px; padding-left: 180px
-        menu { key: "root-menu"
-            box @part(trigger) { key: "opener"; width: 120px; height: 30px }
-            col @part(content) { key: "main-panel"; width: 120px; height: 110px
-                menu @part(entry) {
-                    box @part(trigger) { key: "invoker"; width: 120px; height: 60px }
-                    box @part(content) { key: "submenu"; width: 100px; height: 45px
-                        box @part(item) { key: "leaf"; width: 100px; height: 45px }
+
+export component Scene() {
+    col(w: 640px, h: 400px, pad_start: 180px) {
+        menu(key: "root-menu") {
+            frame(key: "opener", w: 120px, h: 30px) as part trigger
+            col(key: "main-panel", w: 120px, h: 110px) as part content {
+                menu() as part entry {
+                    frame(key: "invoker", w: 120px, h: 60px) as part trigger
+                    frame(key: "submenu", w: 100px, h: 45px) as part content {
+                        frame(key: "leaf", w: 100px, h: 45px) as part item
                     }
                 }
-                box @part(item) { key: "sibling"; width: 120px; height: 32px }
+                frame(key: "sibling", w: 120px, h: 32px) as part item
             }
         }
     }
@@ -66,20 +68,24 @@ template Scene {
 "#;
 
 const CONTEXT: &str = r#"@fret(1)
+
 extern a_open: Bool
+
 action request_a(Bool)
-template Scene {
-    col { width: 640px; height: 400px; gap: 60px
-        context_menu { key: "a"; open: a_open; on open_change(open) => emit request_a(open)
-            box @part(trigger) { key: "zone-a"; width: 260px; height: 40px }
-            col @part(content) { key: "panel-a"; width: 90px; height: 40px
-                box @part(item) { key: "item-a"; width: 90px; height: 40px }
+
+export component Scene() {
+    col(w: 640px, h: 400px, gap: 60px) {
+        context_menu(key: "a", open: a_open) {
+            on open_change(open) => emit request_a(open)
+            frame(key: "zone-a", w: 260px, h: 40px) as part trigger
+            col(key: "panel-a", w: 90px, h: 40px) as part content {
+                frame(key: "item-a", w: 90px, h: 40px) as part item
             }
         }
-        context_menu {
-            box @part(trigger) { key: "zone-b"; width: 240px; height: 40px }
-            col @part(content) { key: "panel-b"; width: 90px; height: 40px
-                box @part(item) { width: 90px; height: 40px }
+        context_menu() {
+            frame(key: "zone-b", w: 240px, h: 40px) as part trigger
+            col(key: "panel-b", w: 90px, h: 40px) as part content {
+                frame(w: 90px, h: 40px) as part item
             }
         }
     }

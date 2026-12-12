@@ -765,6 +765,8 @@ dependencies = [
  "fret-core",
  "fret-data",
  "fret-test",
+ "fret-tooling",
+ "fret-ui-assets",
  "serde",
  "serde_json",
  "thiserror",

@@ -25,11 +25,15 @@ use super::{
 fn command_palette_dismissal_keeps_live_relations_until_the_host_accepts() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/command_palette.fret"
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { CommandPalette } from "@fret_ui/app/components/command_palette.fret"
+
 extern shown: Bool
-template Main {
-    CommandPalette(open <=> shown, items: [{ id: "export", label: "Export scene" }], show_close: true)
+
+export component Main() {
+    CommandPalette(open <=> shown, items: [{ id: 1u64, label: "Export scene" }], show_close: true)
 }
 "#,
         &[("shown", false.into())],
@@ -114,46 +118,29 @@ template Main {
 
 #[test]
 fn dialog_and_popover_descriptions_attach_and_retire_without_repeating_the_title() {
-    for (tag, template, title_key, description_key, role) in [
-        (
-            "alert_dialog",
-            "ConfirmDialog",
-            "dialog_title",
-            "dialog_description",
-            Role::AlertDialog,
-        ),
-        (
-            "alert_dialog",
-            "AlertDialog",
-            "alert_dialog_title",
-            "alert_dialog_description",
-            Role::AlertDialog,
-        ),
-        (
-            "popover",
-            "Popover",
-            "popover_title",
-            "popover_description",
-            Role::Dialog,
-        ),
-        (
-            "drawer",
-            "Drawer",
-            "edge_title",
-            "edge_description",
-            Role::Dialog,
-        ),
+    for (tag, template, role) in [
+        ("alert_dialog", "ConfirmDialog", Role::AlertDialog),
+        ("alert_dialog", "AlertDialog", Role::AlertDialog),
+        ("popover", "Popover", Role::Dialog),
+        ("drawer", "Drawer", Role::Dialog),
     ] {
         let source = format!(
             r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/confirm_dialog.fret"
-import "@fret-ui/app/components/popover.fret"
-import "@fret-ui/app/components/edge_overlays.fret"
+
+import {{ light }} from "@fret_ui/app/themes/light.fret"
+
+import "@fret_ui/app/components/confirm_dialog.fret"
+
+import "@fret_ui/app/components/popover.fret"
+
+import "@fret_ui/app/components/edge_overlays.fret"
+
 extern opened: Bool
+
 extern detail: String
-template Main {{
-    col {{ width: 100%; height: 100%; padding: 12px; align-items: "start"
+
+export component Main() {{
+    col(w: 100%, h: 100%, pad: 12px, align_x: .start) {{
         {template}(open <=> opened, title: "Review export", description: detail)
     }}
 }}
@@ -161,8 +148,15 @@ template Main {{
         );
         let mut ui = mount(&source, &[("opened", true.into()), ("detail", "".into())]);
         let panel = part(&ui, tag, "content");
-        let title = node(&ui, title_key);
-        for detail in ["", "The original files stay in the project.", ""] {
+        let text_node = |ui: &FretTester, value: &str| {
+            ui.tree.node_ids().find(|&node| {
+                ui.tree.eligibility(node).is_painted()
+                    && matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == value)
+            })
+        };
+        let title = text_node(&ui, "Review export").unwrap();
+        let description_text = "The original files stay in the project.";
+        for detail in ["", description_text, ""] {
             let path = ui.store.path("detail");
             if ui.store.get(path).and_then(|value| value.as_str()) != Some(detail) {
                 set(&mut ui, "detail", detail);
@@ -179,9 +173,9 @@ template Main {{
             assert_eq!(native.node(title).value(), Some("Review export"));
             if detail.is_empty() {
                 assert!(published.described_by().is_empty(), "{template}");
-                assert!(ui.tree.find_by_key(ui.root(), description_key).is_none());
+                assert!(text_node(&ui, description_text).is_none());
             } else {
-                let description = node(&ui, description_key);
+                let description = text_node(&ui, detail).unwrap();
                 assert_eq!(published.described_by(), [native.id(description)]);
                 assert_ne!(native.id(description), native.id(title));
                 assert_eq!(native.node(description).value(), Some(detail));
@@ -192,17 +186,28 @@ template Main {{
 }
 
 const SELECT_DIALOG: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/dialog.fret"
-import "@fret-ui/app/components/select.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Dialog } from "@fret_ui/app/components/dialog.fret"
+
+import { Select } from "@fret_ui/app/components/select.fret"
+
 extern shown: Bool
-extern picked: RowKey?
-template Main {
-    col { width: 100%; height: 100%; padding: 12px
+
+extern picked: String?
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px) {
         Dialog(open <=> shown, title: "Export settings") {
-            slot body {
-                box { height: 140px; flex-shrink: 0 }
-                Select(value <=> picked, label: "File format", items: ["PNG", "JPEG", "WebP"], max_popup_height: 116)
+            fill body {
+                frame(h: 140px)
+                Select(
+                    value <=> picked,
+                    label: "File format",
+                    items: ["PNG", "JPEG", "WebP"],
+                    max_popup_height: 116,
+                )
             }
         }
     }
@@ -240,7 +245,15 @@ fn select_drag_inside_dialog_flips_and_reopens_with_a_fresh_layer_generation() {
         .layer_open_generation(panel)
         .unwrap_or_else(|| panic!("select opens on press: {start:?} {response:?}"));
     assert_eq!(
-        ui.tree.layer_placement(panel).unwrap().side,
+        ui.tree
+            .layer_placement(panel)
+            .unwrap_or_else(|| panic!(
+                "Select placement {:?}; panel bounds {:?}; trigger bounds {:?}",
+                ui.tree.placement_status(panel),
+                ui.tree.visual_bounds(panel),
+                ui.tree.visual_bounds(trigger)
+            ))
+            .side,
         PlacementSide::Above
     );
     assert_eq!(ui.tree.pointer_capture(mouse).unwrap().target, panel);
@@ -275,12 +288,18 @@ fn select_drag_inside_dialog_flips_and_reopens_with_a_fresh_layer_generation() {
 fn official_drawer_swipe_waits_for_close_receipt_and_restores_the_opener() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/edge_overlays.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Drawer } from "@fret_ui/app/components/edge_overlays.fret"
+
 extern shown: Bool
-template Main {
-    col { width: 100%; height: 100%; align-items: "start"; padding: 12px
-        Drawer(open <=> shown) { box { height: 160px } }
+
+export component Main() {
+    col(w: 100%, h: 100%, align_x: .start, pad: 12px) {
+        Drawer(open <=> shown) {
+            frame(h: 160px)
+        }
     }
 }
 "#,
@@ -317,10 +336,13 @@ template Main {
 fn tooltip_reopen_preserves_exit_opacity_and_the_trigger_description_relation() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/dark.fret"
-import "@fret-ui/app/components/tooltip.fret"
-template Main {
-    col { width: 100%; height: 100%; padding: 20px
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import { Tooltip } from "@fret_ui/app/components/tooltip.fret"
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 20px) {
         Tooltip(message: "Inspect the source", delay: 0ms)
     }
 }
@@ -367,14 +389,18 @@ fn hover_card_fits_a_short_viewport_and_wheel_reaches_its_tail_before_escape() {
     const SIZE: (f32, f32) = (320.0, 190.0);
     let mut ui = mount_at(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/tooltip.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { HoverCard } from "@fret_ui/app/components/tooltip.fret"
+
 extern detail: String
-template Main {
-    col { width: 100%; height: 100%; padding: 12px; align-items: "start"
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px, align_x: .start) {
         HoverCard(title: "Profile preview", description: detail, delay: 0ms) {
-            box { height: 210px; flex-shrink: 0 }
-            text("End of profile") { key: "tail"; flex-shrink: 0 }
+            frame(h: 210px)
+            text("End of profile", key: "tail", selectable: true)
         }
     }
 }
@@ -431,12 +457,15 @@ template Main {
 fn toast_scene(direction: &str) -> (FretTester, ControlId) {
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/toast.fret"
-template Main {{
-    col {{ width: 100%; height: 100%; padding: 72px; direction: "{direction}"; align-items: "center"
-        button("Return to document") {{ key: "opener"; height: 32px }}
-        ToastViewport() {{ root {{ width: 260px }} }}
+
+import {{ light }} from "@fret_ui/app/themes/light.fret"
+
+import {{ ToastViewport }} from "@fret_ui/app/components/toast.fret"
+
+export component Main() {{
+    col(w: 100%, h: 100%, pad: 72px, direction: .{direction}, align_x: .center) {{
+        button(a11y_label: "Return to document", key: "opener", h: 32px)
+        ToastViewport(w: 260px)
     }}
 }}
 "#
@@ -444,7 +473,10 @@ template Main {{
     let ui = mount_at(&source, &[], super::SIZE, |env| {
         env.reduced_motion = Some(true)
     });
-    let deck = ui.base.control(node(&ui, "toast_viewport")).unwrap();
+    let deck = ui
+        .base
+        .control(control(&ui, "toast_viewport").node())
+        .unwrap();
     (ui, deck)
 }
 
@@ -459,6 +491,16 @@ fn push_toast(
         .unwrap()
 }
 
+fn toast_dismiss(ui: &FretTester, card: NodeId) -> NodeId {
+    let mount = ui.mounted().unwrap();
+    ui.tree
+        .children(card)
+        .iter()
+        .copied()
+        .find(|&node| mount.part(node) == Some("toast_dismiss"))
+        .expect("dismiss part in the assigned toast card")
+}
+
 fn focus_front_toast(ui: &mut FretTester, deck: ControlId) -> (NodeId, NodeId) {
     let card = ui
         .base
@@ -467,7 +509,7 @@ fn focus_front_toast(ui: &mut FretTester, deck: ControlId) -> (NodeId, NodeId) {
         .unwrap()
         .node
         .unwrap();
-    let dismiss = ui.tree.find_by_key(card, "toast_dismiss").unwrap();
+    let dismiss = toast_dismiss(ui, card);
     focus(ui, dismiss);
     let native = Projection::new(ui);
     assert_eq!(native.update.focus, native.id(dismiss));
@@ -498,7 +540,7 @@ fn toast_escape_ignores_repeat_after_slot_recycle_and_restores_the_opener() {
         .unwrap()
         .node
         .unwrap();
-    let dismiss = ui.tree.find_by_key(slot, "toast_dismiss").unwrap();
+    let dismiss = toast_dismiss(&ui, slot);
     for _ in 0..3 {
         if ui.tree.focused() == Some(dismiss) {
             break;
@@ -614,28 +656,34 @@ fn toast_rtl_swipe_dismisses_to_logical_end_after_hover_focus_and_blur_pause() {
 
 #[test]
 fn official_overlays_dismiss_only_on_a_complete_outside_mouse_press() {
-    for (tag, invocation, dismisses) in [
-        ("dialog", "Dialog(open <=> shown)", true),
-        ("alert_dialog", "AlertDialog(open <=> shown)", false),
-        ("drawer", "Drawer(open <=> shown)", true),
-        ("popover", "Popover(open <=> shown, title: \"Tools\")", true),
+    for (tag, open_type, invocation, dismisses) in [
+        ("dialog", "Bool", "Dialog(open <=> shown)", true),
+        ("alert_dialog", "Bool", "AlertDialog(open <=> shown)", false),
+        ("drawer", "Bool", "Drawer(open <=> shown)", true),
+        (
+            "popover",
+            "Bool",
+            "Popover(open <=> shown, title: \"Tools\")",
+            true,
+        ),
         (
             "menu",
-            "Menu(open <=> shown, items: [{ id: \"one\", label: \"Export\" }])",
+            "Bool?",
+            "Menu(open <=> shown, items: [{ id: 1, label: \"Export\" }])",
             true,
         ),
     ] {
         let source = format!(
             r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/dialog.fret"
-import "@fret-ui/app/components/confirm_dialog.fret"
-import "@fret-ui/app/components/edge_overlays.fret"
-import "@fret-ui/app/components/popover.fret"
-import "@fret-ui/app/components/menu.fret"
-extern shown: Bool
-export template Main {{
-    col {{ width: 100%; height: 100%; padding: 24px; align-items: "start"
+import "@fret_ui/app/themes/light.fret"
+import "@fret_ui/app/components/dialog.fret"
+import "@fret_ui/app/components/confirm_dialog.fret"
+import "@fret_ui/app/components/edge_overlays.fret"
+import "@fret_ui/app/components/popover.fret"
+import "@fret_ui/app/components/menu.fret"
+extern shown: {open_type}
+export component Main() {{
+    col(w: 100%, h: 100%, pad: 24px, align_x: .start) {{
         {invocation}
     }}
 }}
@@ -646,7 +694,11 @@ export template Main {{
         });
         let content = part(&ui, tag, "content");
         let inside = center(&ui, content);
-        let outside = [740.0, 12.0];
+        let bounds = ui.tree.visual_bounds(content).unwrap();
+        let outside = [[740.0, 12.0], [740.0, 508.0]]
+            .into_iter()
+            .find(|&[x, y]| !bounds.contains(x, y))
+            .expect("pointer target outside the overlay");
         let generation = ui.tree.layer_open_generation(content).unwrap();
         for (start, end) in [(inside, outside), (outside, inside)] {
             ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, start));

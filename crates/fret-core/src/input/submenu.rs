@@ -817,6 +817,13 @@ impl UiTree {
     }
 
     fn corridor_seat_matches(&self, root: NodeId, device: InputDeviceId) -> bool {
+        if self
+            .layers
+            .layer(root)
+            .is_some_and(|layer| matches!(layer.kind, LayerKind::HoverCard | LayerKind::Tooltip))
+        {
+            return self.is_seat_stamp_live(self.seat_stamp(self.pointer_device_seat(device)));
+        }
         let owner = self
             .presentation_seat(root)
             .unwrap_or_else(|| self.seat_stamp(crate::SeatId::PRIMARY));

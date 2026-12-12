@@ -25,46 +25,57 @@ const ONE_MS: Duration = Duration::from_millis(1);
 const WARM_GRACE: Duration = Duration::from_millis(400);
 
 const HOVER_CARD: &str = r#"@fret(1)
-template Scene {
-    col { width: 480px; height: 320px; padding-left: 80px; padding-top: 60px
-        hover_card { delay-ms: 32; side: "bottom"; placement-gap: 40
-            box @part(trigger) { key: "anchor"; width: 100px; height: 30px }
-            box @part(content) { key: "panel"; width: 120px; height: 70px }
+
+export component Scene() {
+    col(w: 480px, h: 320px, pad_start: 80px, pad_top: 60px) {
+        hover_card(delay_ms: 32, side: .bottom, placement_gap: 40) {
+            frame(key: "anchor", w: 100px, h: 30px) as part trigger
+            frame(key: "panel", w: 120px, h: 70px) as part content
         }
     }
 }
 "#;
 
 const TOOLTIP: &str = r#"@fret(1)
-template Scene {
-    col { width: 480px; height: 320px; padding-left: 80px; padding-top: 60px; gap: 60px
-        tooltip { delay-ms: 32; warm-group: "help"
-            box @part(trigger) { key: "anchor"; width: 100px; height: 30px }
-            box @part(content) { key: "tip"; width: 100px; height: 24px }
+
+export component Scene() {
+    col(w: 480px, h: 320px, pad_start: 80px, pad_top: 60px, gap: 60px) {
+        tooltip(delay_ms: 32, warm_group: "help") {
+            frame(key: "anchor", w: 100px, h: 30px) as part trigger
+            frame(key: "tip", w: 100px, h: 24px) as part content
         }
-        button { key: "next"; width: 100px; height: 30px }
+        button(key: "next", w: 100px, h: 30px)
     }
 }
 "#;
 
 const TOASTS: &str = r#"@fret(1)
-template Scene {
-    col { width: 480px; height: 320px; padding-left: 80px; padding-top: 32px
-        button { key: "before"; width: 110px; height: 30px }
-        col { key: "wrapper"
-            toast_viewport { key: "deck"; width: 140px; default-expanded: true
-                queue-capacity: 3; visible-count: 2; flex-direction: "column"; gap: 16px
-                swipe-direction: "right"; swipe-threshold: 48; swipe-motion: true
-                row @part(item) { key: "slot-a"; width: 140px; height: 40px
-                    box { key: "body-a"; width: 100px; height: 40px }
-                    button @part(toast-dismiss) { key: "dismiss-a"; width: 40px; height: 40px }
+
+export component Scene() {
+    col(w: 480px, h: 320px, pad_start: 80px, pad_top: 32px) {
+        button(key: "before", w: 110px, h: 30px)
+        col(key: "wrapper") {
+            toast_viewport(
+                key: "deck",
+                w: 140px,
+                default_expanded: true,
+                queue_capacity: 3,
+                visible_count: 2,
+                gap: 16px,
+                swipe_direction: "right",
+                swipe_threshold: 48,
+                swipe_motion: true,
+            ) {
+                row(key: "slot-a", w: 140px, h: 40px) as part item {
+                    frame(key: "body-a", w: 100px, h: 40px)
+                    button(key: "dismiss-a", w: 40px, h: 40px) as part toast_dismiss
                 }
-                row @part(item) { key: "slot-b"; width: 140px; height: 40px
-                    button @part(toast-dismiss) { key: "dismiss-b"; width: 40px; height: 40px }
+                row(key: "slot-b", w: 140px, h: 40px) as part item {
+                    button(key: "dismiss-b", w: 40px, h: 40px) as part toast_dismiss
                 }
             }
         }
-        button { key: "after"; width: 110px; height: 30px }
+        button(key: "after", w: 110px, h: 30px)
     }
 }
 "#;
@@ -115,10 +126,17 @@ fn hover_card(frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     let content = ui.tree.visual_bounds(panel).unwrap();
     let bridge_y = (trigger.y + trigger.height).midpoint(content.y);
     let [x, y] = point(&ui, anchor);
+    let raw_hit = ui.tree.hit_test(ui.root(), [x, bridge_y]);
+    assert_ne!(raw_hit, Some(anchor));
+    assert_ne!(raw_hit, Some(panel));
     let bridge = PointerPhase::Move([0.0, bridge_y - y]).at(PointerId::Mouse, [x, bridge_y]);
     let hit = dispatch_device(&mut ui, MOUSE_B, bridge).target;
-    assert_ne!(hit, Some(anchor));
-    assert_ne!(hit, Some(panel));
+    assert_eq!(hit, Some(anchor));
+    let opening_id = ui.tree.opening_id(panel).expect("live hover card opening");
+    assert!(
+        ui.tree
+            .floating_hover_held(opening_id, (MOUSE_B, PointerId::Mouse))
+    );
     frames.present(&mut ui, STORM_STEP, "secondary hover card corridor");
     assert_eq!(opening(&ui), Some(generation));
     assert!(
@@ -132,6 +150,10 @@ fn hover_card(frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     ui.tree.retire_input_seat(SECONDARY);
     frames.present(&mut ui, STORM_STEP, "hover card secondary seat retired");
     assert!(!ui.tree.is_seat_stamp_live(retired));
+    assert!(
+        !ui.tree
+            .floating_hover_held(opening_id, (MOUSE_B, PointerId::Mouse))
+    );
     assert!(
         !ui.tree
             .pointer_hovers_for_device(MOUSE_B, PointerId::Mouse, anchor)

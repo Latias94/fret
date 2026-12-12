@@ -1,8 +1,0 @@
-@fret(1)
-
-@tokens {
-    export view.scale: Number = 1.5
-    // The inset is per edge, leaving 90% for titles and 95% for actions.
-    export view.title-inset: Length = 5%
-    export view.action-inset: Length = 2.5%
-}

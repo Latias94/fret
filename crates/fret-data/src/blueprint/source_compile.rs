@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
+use smol_str::SmolStr;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use fret_compiler::{CompileOptions, CompilerDiagnostic, MemoryPackageFs, PackageFs, Severity};
 use fret_syntax::ast::{self, AstNode};
@@ -16,6 +20,9 @@ pub(crate) struct SourceCompilation {
     pub(crate) declarations: Arc<[BlueprintNode]>,
     pub(crate) host_types: fret_compiler::HostTypes,
     pub(crate) node_sources: NodeSources,
+    pub(crate) row_templates: BTreeMap<(u32, SmolStr), SmolStr>,
+    pub(crate) internal_row_entries: BTreeSet<SmolStr>,
+    pub(crate) icons: Arc<[([u8; 16], fret_render::Icon)]>,
 }
 
 impl std::fmt::Debug for SourceCompilation {
@@ -227,6 +234,27 @@ pub(crate) fn finish_compilation<'a>(
             "compiler did not emit an ABI v1 App bundle",
         )
     })?;
+    let row_templates = output
+        .row_templates
+        .into_iter()
+        .filter_map(|entry| {
+            let (file_id, _) = snapshot(&entry.path)?;
+            Some((
+                (file_id, SmolStr::new(entry.reference)),
+                SmolStr::new(entry.rom_entry),
+            ))
+        })
+        .collect();
+    let internal_row_entries = output
+        .internal_row_entries
+        .into_iter()
+        .map(SmolStr::new)
+        .collect();
+    let icons: Arc<[([u8; 16], fret_render::Icon)]> = output
+        .icon_assets
+        .into_iter()
+        .filter_map(|(digest, bytes)| Some((digest, fret_render::Icon::from_svg_bytes(&bytes)?)))
+        .collect();
     Ok(SourceCompilation {
         bytes: bytes.into(),
         warnings,
@@ -234,6 +262,9 @@ pub(crate) fn finish_compilation<'a>(
         declarations: Arc::default(),
         host_types: output.host_types,
         node_sources: NodeSources::new(&output.node_sources, snapshot),
+        row_templates,
+        internal_row_entries,
+        icons,
     })
 }
 

@@ -3,26 +3,45 @@ import { AppTokens } from "../themes/light.fret"
 
 import { AppDensityTokens } from "../themes/comfortable.fret"
 
-import { Icon, Icons } from "@fret_ui/icons"
+import { Icons } from "@fret_ui/icons"
 
-import { FocusSkin, AppControl } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
-export skin FieldSkin {
-    ...FocusSkin
-    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
-    pad_x: $AppTokens.space.sm
-    pad_y: $AppTokens.space.xs
-    radius: $AppTokens.radius.sm
-    bg: $AppTokens.surface.input
+export(package) skin EditorInk {
     color: $AppTokens.text.primary
     text_style: $AppTokens.font.body
     caret_color: $AppTokens.text.caret
     selection_color: $AppTokens.text.selection
     placeholder_color: $AppTokens.text.placeholder
+}
+
+export skin FieldSkin {
+    ...EditorInk
+    h: clamp($AppDensityTokens.control.height, .fit, 88dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.md
+    bg: $AppTokens.surface.input
+    bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
     border: { width: 1px, color: $AppTokens.border.strong }
-    when .hover && !.disabled { border_color: $AppTokens.border.focus }
+    when .hover && !.disabled && !.focused { border_color: $AppTokens.border.focus }
     when .invalid { border_color: $AppTokens.status.danger }
-    when .readonly { bg: $AppTokens.surface.elevated }
+    when .readonly { bg: mix_color($AppTokens.surface.input, $AppTokens.surface.hover, 0.65) }
+    when .focused && !.disabled {
+        border_color: $AppTokens.border.focus
+        box_shadow: null
+        outline: {
+            width: $AppTokens.focus.halo_width,
+            color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+        }
+        when .invalid {
+            border_color: $AppTokens.status.danger
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                color: with_alpha($AppTokens.status.danger, $AppTokens.focus.halo_alpha),
+            }
+        }
+    }
     when .disabled { opacity: 0.55 }
 }
 
@@ -36,6 +55,7 @@ export component Field(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Field {
     col &field(
+        key: "field",
         w: 100%,
         gap: $AppTokens.space.xs,
         text_style: $AppTokens.font.body,
@@ -45,7 +65,8 @@ export component Field(
         required: required,
         required_message: required_message,
         error: error,
-        labelled_by: label == "" ? null : &field_label,
+        labelled_by: &field_label,
+        described_by: description != "" ? &field_hint : (error != "" ? &field_error_text : null),
         aria_invalid: error != "",
     ) as export part root: Skin<Layout, Paint, Typography> {
         if label != "" {
@@ -63,36 +84,44 @@ export component Field(
             }
         }
         col(w: 100%) as export part input: Skin<Paint> {
-            slot(
-                label_ref: label == "" ? null : "#field_label",
-                description_ref: description != "" || error != "" ? "#field_hint" : null,
-                invalid: error != "",
-            )
+            slot(invalid: error != "")
         }
         if description != "" {
-            text(
+            text &field_hint(
                 description,
                 key: "field_hint",
                 color: $AppTokens.text.secondary,
                 font_size: $AppTokens.font.size_sm,
                 overflow_wrap: .anywhere,
                 selectable: true,
-            ) as export part description: Skin<Paint, Typography>
+            )
+                as export part description: Skin<Paint, Typography>
+                @visual_from(&field, .invalid, .disabled) {
+                when .invalid { color: $AppTokens.status.danger_ink }
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
         col(
+            key: "field_error",
             w: 100%,
+            h: clamp(1.375rem, .fit, .unbounded),
             color: $AppTokens.status.danger_ink,
             font_size: $AppTokens.font.size_sm,
+            line_height: 1.2x,
             role: .alert,
         ) as export part error: Skin<Paint, Typography> {
-            // Base projects validation messages into this node as they arrive.
-            text(
-                error,
-                key: description == "" ? "field_hint" : "field_error_text",
-                overflow_wrap: .anywhere,
-                selectable: true,
-            ) as export part error_text: Skin<Paint, Typography>
-            slot error
+            slot error {
+                // Reserve one line to keep adjacent actions steady when validation starts.
+                text &field_error_text(
+                    error,
+                    key: description == "" ? "field_hint" : "field_error_text",
+                    w: 100%,
+                    font_size: $AppTokens.font.size_sm,
+                    line_height: 1.2x,
+                    overflow_wrap: .anywhere,
+                    selectable: true,
+                ) as export part error_text: Skin<Paint, Typography>
+            }
         }
     }
 }
@@ -104,10 +133,12 @@ export component InputGroup(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
+        key: "input_group",
         w: 100%,
         skin: FieldSkin,
         gap: $AppTokens.space.sm,
         align_y: .center,
+        overflow: .clip,
         ...root,
         aria_invalid: invalid,
     ) as export part frame: Skin<Paint, Typography> {
@@ -148,21 +179,29 @@ export component Input(
         required_message: required_message,
         ...root,
     ) {
-        fill(label_ref, description_ref, invalid) {
-            row(w: 100%, align_y: .center, gap: $AppTokens.space.xs)
-                as export part frame: Skin<Paint> {
+        fill(invalid) {
+            row(
+                key: "input_frame",
+                w: 100%,
+                align_y: .center,
+                gap: $AppTokens.space.xs,
+                skin: FieldSkin,
+                aria_invalid: invalid,
+            )
+                as export part frame: Skin<Paint>
+                @visual_from(&editor, .focused, .invalid, .readonly, .disabled) {
                 slot prefix
-                text_input(
+                text_input &editor(
+                    key: "input",
                     w: 1fr,
-                    skin: FieldSkin,
+                    self_align_y: .stretch,
+                    skin: EditorInk,
                     value <=>? value using .change,
                     placeholder: placeholder,
                     disabled: disabled,
                     read_only: read_only,
                     autofocus: autofocus,
                     a11y_label: label,
-                    labelled_by: label_ref,
-                    described_by: description_ref,
                     aria_invalid: invalid,
                     font_numeric: numeric ? .tabular : .proportional,
                 ) as export part input: Skin<Paint, Typography>
@@ -181,47 +220,80 @@ component NumberEditor(
     precision: Int?,
     allow_empty: Bool,
     label: String,
-    label_ref: String?,
-    description_ref: String?,
     invalid: Bool,
     disabled: Bool,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::DragNumber {
-    // Keep the scalar domain in the wrapper contract. The property checker currently types min/max as Length.
-    row(
+    row &number(
+        key: "number_frame",
         w: 100%,
+        skin: FieldSkin,
         gap: $AppTokens.space.xs,
         align_y: .center,
         ...root,
         value <=>? value,
+        min: min,
+        max: max,
         step: step,
         unit: unit,
         precision: precision,
         allow_empty: allow_empty,
         disabled: disabled,
-        aria_invalid: invalid,
-    ) {
+    ) @visual_from(&editor, .focused, .readonly) {
         slot prefix
-        row(skin: AppControl, a11y_label: "Decrease value") as export part decrease: Skin<Paint> {
-            Icon(glyph: $Icons.minus, color: $AppTokens.text.secondary, a11y: .decorative)
+        row &decrease(
+            key: "number_decrease",
+            skin: NumberStepSkin,
+            a11y_label: t("fret-ui-app-number-field-decrease", args: { label: label }),
+        ) as export part decrease: Skin<Paint> {
+            icon($Icons.minus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
+                @visual_from(&decrease, .disabled) {
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
-        text(
-            value == null ? "" : f"{value ?? 0.0}",
+        text &editor(
+            "",
+            key: "number_input",
             w: 1fr,
-            skin: FieldSkin,
+            self_align_y: .stretch,
+            skin: EditorInk,
             font_numeric: .tabular,
             direction: .ltr,
             a11y_label: label,
-            labelled_by: label_ref,
-            described_by: description_ref,
-            aria_invalid: invalid,
             selectable: false,
-        ) as export part input: Skin<Paint, Typography>
-        row(skin: AppControl, a11y_label: "Increase value") as export part increase: Skin<Paint> {
-            Icon(glyph: $Icons.plus, color: $AppTokens.text.secondary, a11y: .decorative)
+            hit: .opaque,
+        ) as export part input: Skin<Paint, Typography> {
+            when invalid { aria_invalid: true }
+        }
+        row &increase(
+            key: "number_increase",
+            skin: NumberStepSkin,
+            a11y_label: t("fret-ui-app-number-field-increase", args: { label: label }),
+        ) as export part increase: Skin<Paint> {
+            icon($Icons.plus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
+                @visual_from(&increase, .disabled) {
+                when .disabled { color: $AppTokens.text.disabled }
+            }
         }
         slot suffix
     }
+}
+
+skin NumberStepSkin {
+    ...FocusSkin
+    w: 24px
+    h: 24px
+    align_x: .center
+    align_y: .center
+    radius: $AppTokens.radius.xs
+    color: $AppTokens.text.secondary
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .disabled { color: $AppTokens.text.disabled }
 }
 
 export component NumberField(
@@ -238,8 +310,14 @@ export component NumberField(
     allow_empty: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
-    Field(label: label, description: description, error: error, disabled: disabled, ...root) {
-        fill(label_ref, description_ref, invalid) {
+    Field &number_field(
+        label: label,
+        description: description,
+        error: error,
+        disabled: disabled,
+        ...root,
+    ) {
+        fill(invalid) {
             NumberEditor(
                 value <=>? value,
                 min: min,
@@ -249,11 +327,9 @@ export component NumberField(
                 precision: precision,
                 allow_empty: allow_empty,
                 label: label,
-                label_ref: label_ref,
-                description_ref: description_ref,
                 invalid: invalid,
                 disabled: disabled,
-            ) {
+            ) @visual_from(&number_field, .invalid) {
                 export part input = input
                 export part decrease = decrease
                 export part increase = increase

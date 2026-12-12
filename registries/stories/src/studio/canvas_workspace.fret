@@ -27,21 +27,21 @@ export {
 const curve: AssetRef<Icon> = "assets/timeline_curve.svg"
 
 const tracks: List<TimelineTrackRow> = [
-    { id: 1u64, label: "Camera rig", top: 0dp, height: 24dp, group: true },
-    { id: 2u64, label: "Dolly", top: 24dp, height: 24dp, child: true, selected: true },
-    { id: 3u64, label: "Tilt", top: 48dp, height: 24dp, child: true },
+    { id: "1", label: "Camera rig", top: 0dp, height: 24dp, group: true },
+    { id: "2", label: "Dolly", top: 24dp, height: 24dp, child: true, selected: true },
+    { id: "3", label: "Tilt", top: 48dp, height: 24dp, child: true },
 ]
 
 const ticks: List<TimelineRulerTick> = [
-    { id: 0u64, x: 0dp, major: true, label: "00:00:00" },
-    { id: 12u64, x: 60dp },
-    { id: 24u64, x: 120dp, major: true, label: "00:01:00" },
-    { id: 36u64, x: 180dp },
-    { id: 48u64, x: 240dp, major: true, label: "00:02:00" },
-    { id: 60u64, x: 300dp },
-    { id: 72u64, x: 360dp, major: true, label: "00:03:00" },
-    { id: 84u64, x: 420dp },
-    { id: 96u64, x: 480dp, major: true, label: "00:04:00" },
+    { id: "0", x: 0dp, major: true, label: "00:00:00" },
+    { id: "12", x: 60dp },
+    { id: "24", x: 120dp, major: true, label: "00:01:00" },
+    { id: "36", x: 180dp },
+    { id: "48", x: 240dp, major: true, label: "00:02:00" },
+    { id: "60", x: 300dp },
+    { id: "72", x: 360dp, major: true, label: "00:03:00" },
+    { id: "84", x: 420dp },
+    { id: "96", x: 480dp, major: true, label: "00:04:00" },
 ]
 
 skin GraphNodeSkin {
@@ -177,7 +177,7 @@ export component Story() {
                                 offset_x: tick.x + 12dp,
                                 offset_y: 31dp,
                                 size: 10dp,
-                                color: tick.id == 48u64 ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                                color: tick.id == "48" ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
                                 a11y: .decorative,
                             )
                         }

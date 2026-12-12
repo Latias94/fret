@@ -17,6 +17,7 @@ export component TransitionCurtain(
         as export part root: Skin<Paint, Typography, Motion> {
         if covered {
             col &cover(
+                key: "game-curtain",
                 skin: HudTypography,
                 size: .fill,
                 pad: $GameTokens.space_lg * $GameViewportTokens.scale,
@@ -25,8 +26,6 @@ export component TransitionCurtain(
                 align_y: .center,
                 bg: $GameTokens.curtain,
                 hit: .none,
-                layer: .persistent,
-                open: true,
                 role: .group,
                 a11y_label: label,
                 aria_busy: true,
@@ -44,13 +43,16 @@ export component TransitionCurtain(
                 if tip != "" {
                     HudLabel(
                         label: tip,
-                        w: clamp(0dp, 100%, $GameTokens.banner_width),
+                        w: clamp(0dp, 100%, $GameTokens.banner_width * $GameViewportTokens.scale),
                         text_align: .center,
+                        truncate: false,
                     )
                 }
                 slot loading {
                     text(
                         loading_text ?? label,
+                        key: "game-curtain-loading",
+                        color: $GameTokens.ink,
                         font_size: $GameTokens.title_size * $GameViewportTokens.scale,
                         font_weight: 600,
                         text_align: .center,

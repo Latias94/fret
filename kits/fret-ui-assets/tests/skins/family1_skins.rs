@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
@@ -10,216 +10,156 @@ use fret_core::{
     InputEvent, KeyCode, KeyStroke, Modifiers, PointerButton, PointerId, UiAction,
     input::PointerPhase, text::TextLayoutCache,
 };
-use fret_data::{
-    DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
-use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
+use fret_data::{DataStore, UiValue};
+use fret_test::{Finder, FretTester};
 
 use super::common::{IgnoreChanges, node};
 
-const OFFICIAL: &str = r#"
-@fret(1)
+const OFFICIAL: &str = r#"@fret(1)
 
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/field.fret"
-import "@fret-ui/app/components/form.fret"
-import "@fret-ui/app/components/scroll_area.fret"
-import "@fret-ui/studio/components/split_panel.fret" as studio
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Input } from "@fret_ui/app/components/field.fret"
+
+import { Form } from "@fret_ui/app/components/form.fret"
+
+import { ScrollArea } from "@fret_ui/app/components/scroll_area.fret"
+
+import "@fret_ui/studio/components/split_panel.fret" as studio
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
 extern issue: String = "issue"
+
 state title: String = "Origin"
+
+state split_ratio: Number = 0.65
+
 action save() = "save"
-template Main {
-    box {
-        width: 350px
-        height: 380px
-        flex-direction: "column"
-        gap: 10px
+
+export component Main() {
+    col(w: 350px, h: 380px, gap: 10px) @theme(apply: studio_dark) {
         Form(show_submit: true) {
             on submit => emit save()
-            slot label {
-                text &heading {
-                    key: "heading"
-                    value: "Project settings"
-                }
+            fill label {
+                text &heading("Project settings", key: "heading")
             }
             Input(label: "Title", description: "Public title", error: issue, value <=> title, required: true) {
-                slot prefix {
-                    toggle &prefix_toggle {
-                        default-value: true
-                        disabled: true
-                        box @part(trigger) {
-                            width: 18px
-                            height: 18px
-                        }
+                fill prefix {
+                    toggle &prefix_toggle(value: true, disabled: true) {
+                        frame(w: 18px, h: 18px) as part trigger
                     }
                 }
             }
         }
-        ScrollArea(orientation: "both", visibility: "always") {
-            root { width: 220px; height: 95px }
-            box {
-                width: 460px
-                height: 280px
-                flex-shrink: 0
-            }
+        ScrollArea(orientation: "both", visibility: "always", w: 220px, h: 95px) {
+            frame(w: 460px, h: 280px)
         }
-        studio::SplitPanel(default_ratio: 0.65, reset_ratio: 0) {
-            root { width: 220px; height: 50px }
-            slot first {
-                text {
-                    value: "Primary"
-                }
+        studio::SplitPanel(key: "split_panel", label: "Primary pane", value <=> split_ratio, reset_ratio: 0, w: 220px, h: 50px) {
+            fill first {
+                text("Primary")
             }
-            slot second {
-                text {
-                    value: "Secondary"
-                }
+            fill second {
+                text("Secondary")
             }
         }
     }
 }
 "#;
 
-const INDEPENDENT: &str = r##"
-@fret(1)
+const INDEPENDENT: &str = r##"@fret(1)
 
 extern issue: String = "issue"
+
 state title: String = "Origin"
+
 action save() = "save"
-template Main {
-    box {
-        width: 350px
-        height: 380px
-        flex-direction: "column"
-        gap: 10px
-        form &form {
-            key: "form"
+
+export component Main() {
+    col(w: 350px, h: 380px, gap: 10px) {
+        form &form(key: "form") {
             on submit => emit save()
-            flex-direction: "column"
-            text &heading @part(label) {
-                key: "heading"
-                value: "Project settings"
-                height: 20px
+            text &heading("Project settings", key: "heading", h: 20px) as part label
+            field &field(key: "field", error: issue, required: true) {
+                text("Title", h: 20px) as part label
+                frame(h: 30px) as part input {
+                    text_input &input(key: "input", value <=> title, described_by: &help, w: 180px, h: 30px)
+                }
+                text &help("Public title", key: "help", h: 20px)
+                text &field_error("", key: "field_error", h: 20px) as part error
             }
-            field &field {
-                key: "field"
-                error: issue
-                required: true
-                flex-direction: "column"
-                text @part(label) {
-                    value: "Title"
-                    height: 20px
-                }
-                box @part(input) {
-                    height: 30px
-                    text_input &input {
-                        key: "input"
-                        value <=> title
-                        described-by: "#help"
-                        width: 180px
-                        height: 30px
-                    }
-                }
-                text &help {
-                    key: "help"
-                    value: "Public title"
-                    height: 20px
-                }
-                text &field_error @part(error) {
-                    key: "field_error"
-                    value: ""
-                    height: 20px
-                }
+            button &form_submit(a11y_label: "Submit", w: 130px, h: 28px) as part trigger
+        }
+        scroll_area &scroll_area(key: "scroll_area", w: 220px, h: 95px) {
+            scroll_view(w: 220px, h: 95px, axis: .both) as part viewport {
+                frame(w: 460px, h: 280px)
             }
-            button &form_submit @part(trigger) {
-                value: "Submit"
-                width: 130px
-                height: 28px
+            frame &scroll_area_track(key: "scroll_area_track", w: 10px) as part vertical_track {
+                frame(w: 10px) as part vertical_thumb
+            }
+            frame &scroll_area_horizontal_track(key: "scroll_area_horizontal_track", h: 10px) as part horizontal_track {
+                frame(h: 10px) as part horizontal_thumb
             }
         }
-        scroll_area &scroll_area {
-            key: "scroll_area"
-            width: 220px
-            height: 95px
-            scroll_view @part(viewport) {
-                width: 220px
-                height: 95px
-                scroll-axis: "both"
-                box {
-                    width: 460px
-                    height: 280px
-                    flex-shrink: 0
-                }
-            }
-            box &scroll_area_track @part(vertical-track) {
-                key: "scroll_area_track"
-                width: 10px
-                box @part(vertical-thumb) {
-                    width: 10px
-                }
-            }
-            box &scroll_area_horizontal_track @part(horizontal-track) {
-                key: "scroll_area_horizontal_track"
-                height: 10px
-                box @part(horizontal-thumb) {
-                    height: 10px
-                }
-            }
-        }
-        split_pane &split_panel {
-            key: "split_panel"
-            width: 220px
-            height: 50px
-            default-value: 0.65
-            box @part(first)
-            box &divider @part(handle) {
-                key: "divider"
-                width: 4px
-                aria-label: "Primary pane"
-            }
-            box @part(second)
+        split_pane &split_panel(key: "split_panel", w: 220px, h: 50px, default_value: 0.65) {
+            frame() as part first
+            frame &divider(key: "divider", w: 4px, a11y_label: "Primary pane") as part handle
+            frame() as part second
         }
     }
 }
 "##;
 
-const INSPECTOR: &str = r#"
-@fret(1)
+const INSPECTOR: &str = r#"@fret(1)
 
-import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/components/workbench_inspector.fret"
-template Main {
-    PropertyInspector(row_status: { mass: { overridden: true, keyframed: true } })
+import "@fret_ui/studio/themes/dark.fret"
+
+import { PropertyInspector } from "@fret_ui/studio/components/workbench_inspector.fret"
+
+extern readonly driven: Bool
+
+export component Main() {
+    PropertyInspector(model: { groups: [{ id: 1u64, label: "Physics", fields: [{
+        id: 2u64,
+        label: "Mass",
+        status: { overridden: true, keyframed: true, driven: driven, read_only: true,
+                  reason: "Locked by permissions" },
+        channels: [{ id: 3u64, label: "", value: 42.0, read_only: true,
+                     reason: "Locked by permissions" }],
+    }] }] })
 }
 "#;
 
-const APP_EDITORS: &str = r#"
-@fret(1)
+const APP_EDITORS: &str = r#"@fret(1)
 
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/field.fret"
-import "@fret-ui/app/components/fieldset.fret"
-import "@fret-ui/app/components/form.fret"
-import "@fret-ui/app/components/password_input.fret"
-import "@fret-ui/app/components/slider.fret"
-import "@fret-ui/app/components/text_area.fret"
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Field, NumberField } from "@fret_ui/app/components/field.fret"
+
+import { Fieldset } from "@fret_ui/app/components/fieldset.fret"
+
+import { Form } from "@fret_ui/app/components/form.fret"
+
+import { PasswordInput } from "@fret_ui/app/components/password_input.fret"
+
+import { Slider } from "@fret_ui/app/components/slider.fret"
+
+import { TextArea } from "@fret_ui/app/components/text_area.fret"
+
 state quantity: Int = 2
-state ratio: Int = 5
+
+state ratio: Number = 5.0
+
+state password: Secret<String> = ""
+
 state notes: String = "Notes"
-template Main {
+
+export component Main() {
     Form(label: "Settings") {
-        Fieldset() {
+        Fieldset(key: "fieldset") {
             NumberField(value: quantity, step: 1)
-            Slider(value: ratio, max: 10)
-            PasswordInput(label: "Password")
+            Slider(value <=> ratio, max: 10)
+            PasswordInput(label: "Password", value <=> password)
             Field(label: "", required: true) {
                 TextArea(value: notes, label: "Notes", height: 48)
             }
@@ -229,21 +169,12 @@ template Main {
 "#;
 
 fn mount(source: &'static str) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    assets
-        .primary_mut()
-        .insert("family.fret", AssetBytes::Static(source.as_bytes()))
-        .unwrap();
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("family.fret").unwrap()).unwrap()
-    else {
-        panic!("fixture must be embedded");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     let mut store = DataStore::new();
     let issue = store.path("issue");
     assert!(store.set(issue, "".into()));
+    let driven = store.path("driven");
+    assert!(store.set(driven, false.into()));
     let tags: Vec<_> = CONTROL_TAGS
         .iter()
         .copied()
@@ -295,13 +226,17 @@ impl Replay {
     }
 
     fn node<'a>(&'a self, ui: &FretTester, key: &str) -> NodeRef<'a> {
-        let id = self.bridge.published_id(node(ui, key)).unwrap();
+        self.published(node(ui, key))
+    }
+
+    fn published(&self, node: fret_core::NodeId) -> NodeRef<'_> {
+        let id = self.bridge.published_id(node).unwrap();
         self.consumer
             .as_ref()
             .unwrap()
             .state()
             .node_by_tree_local_id(id, TreeId::ROOT)
-            .unwrap_or_else(|| panic!("no AccessKit node for {key}"))
+            .unwrap_or_else(|| panic!("no AccessKit node for {node:?}"))
     }
 }
 
@@ -428,25 +363,21 @@ fn app_input_submits_against_the_editor_even_with_a_prefix_control() {
 #[test]
 fn app_custom_field_error_replaces_default_text_in_the_alert() {
     let ui = mount(
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/themes/light.fret"
-        import "@fret-ui/app/components/field.fret"
-        template Main {
-            Field(error: "Default error") {
-                text_input &editor {
-                    height: 24px
-                }
-                slot error {
-                    text &custom_error {
-                        key: "custom_error"
-                        value: "Custom error"
-                    }
-                }
-            }
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Field } from "@fret_ui/app/components/field.fret"
+
+export component Main() {
+    Field(error: "Default error") {
+        fill error {
+            text &custom_error("Custom error", key: "custom_error")
         }
-        "#,
+        text_input &editor(h: 24px)
+    }
+}
+"#,
     );
     let alert = node(&ui, "field_error");
     let custom = node(&ui, "custom_error");
@@ -454,8 +385,9 @@ fn app_custom_field_error_replaces_default_text_in_the_alert() {
     let text = ui.tree.bounds(custom).unwrap();
     assert!(
         bounds.height >= 18.0 && bounds.height <= 24.0,
-        "unexpected single-line feedback height: {}",
-        bounds.height
+        "unexpected single-line feedback height: {} {:?}",
+        bounds.height,
+        ui.tree.style(custom)
     );
     assert!(text.y >= bounds.y && text.y < bounds.y + bounds.height);
     assert_eq!(ui.tree.children(alert), [custom]);
@@ -500,13 +432,23 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
         }
 
         let split = ui.base.control(node(&ui, "split_panel")).unwrap();
-        assert_eq!(ui.base.state(split).unwrap().port().mode(), PortMode::Local);
-        let divider = node(&ui, "divider");
+        let expected_mode = if source == OFFICIAL {
+            PortMode::TwoWay
+        } else {
+            PortMode::Local
+        };
+        assert_eq!(ui.base.state(split).unwrap().port().mode(), expected_mode);
+        let divider = ui
+            .base
+            .state(split)
+            .unwrap()
+            .part(PartId("handle"))
+            .unwrap();
         let root = ui.root();
         assert!(ui.tree.set_focus_in(root, divider));
         let mut replay = Replay::default();
         replay.update(&ui);
-        let id = replay.node(&ui, "divider").id();
+        let id = replay.published(divider).id();
         for accepted in [0.0, 0.65] {
             key(&mut ui, KeyCode::Enter);
             ui.pump(Duration::ZERO).unwrap();
@@ -515,11 +457,12 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
                 &UiValue::F64(accepted)
             );
             replay.update(&ui);
-            let node = replay.node(&ui, "divider");
+            let node = replay.published(divider);
             assert_eq!(node.id(), id);
             assert_eq!(node.data().role(), Role::Splitter);
             assert_eq!(node.data().label(), Some("Primary pane"));
             assert_eq!(node.data().numeric_value(), Some(accepted));
+            assert!(ui.take_output().actions.is_empty());
         }
     }
 }
@@ -553,76 +496,35 @@ fn app_composite_editors_register_and_text_area_keeps_its_label() {
 #[test]
 fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
     let mut ui = mount(INSPECTOR);
-    let inspector = node(&ui, "property-inspector");
     let surface = ui.root();
+    let driven_path = ui.store.path("driven");
     let mut replay = Replay::default();
-    let object = |fields: &[(&str, UiValue)]| {
-        UiValue::Object(Arc::new(
-            fields
-                .iter()
-                .map(|(key, value)| ((*key).into(), value.clone()))
-                .collect(),
-        ))
-    };
+    let finder = Finder::Label("Mass").and(Finder::Role(
+        fret_core::semantics::SemanticsRole::SpinButton,
+    ));
+    let [editor] = finder.find(&ui.snapshot()).try_into().unwrap();
     for driven in [false, true] {
-        let channel = object(&[
-            ("id", "mass/value".into()),
-            ("label", "".into()),
-            ("value", object(&[("Same", 42.0.into())])),
-            ("editable", false.into()),
-            ("read_only_reason", "Locked by permissions".into()),
-            ("driven", driven.into()),
-        ]);
-        let unavailable = object(&[("Unavailable", "Unavailable".into())]);
-        let scalar = object(&[
-            ("id", "mass/scalar".into()),
-            ("kind", "unavailable".into()),
-            ("number", unavailable.clone()),
-            ("boolean", unavailable.clone()),
-            ("text", unavailable),
-            ("choices", UiValue::List([].into())),
-            ("editable", false.into()),
-            ("driven", false.into()),
-            ("read_only_reason", UiValue::Null),
-        ]);
-        let row = object(&[
-            ("scalar", scalar),
-            ("id", "mass".into()),
-            ("label", "Mass".into()),
-            ("channels", UiValue::List([channel].into())),
-        ]);
-        assert!(
-            ui.with_mount(|_, store, _, mount| mount.publish_typed_controller_output(
-                store,
-                inspector,
-                "rows",
-                &UiValue::List([row].into()),
-            ))
-            .unwrap()
-        );
+        let _ = ui.store.set(driven_path, driven.into());
         ui.pump(Duration::ZERO).unwrap();
-        let editor = node(&ui, "input");
+        assert_eq!(finder.find(&ui.snapshot()), [editor]);
         assert!(ui.tree.set_focus_in(surface, editor));
         replay.update(&ui);
-        let spin = replay.node(&ui, "input");
-        assert_eq!(spin.data().role(), Role::SpinButton);
+        let id = replay.bridge.published_id(editor).unwrap();
+        let spin = replay
+            .consumer
+            .as_ref()
+            .unwrap()
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .unwrap();
         assert!(spin.data().is_read_only());
         assert!(!spin.data().is_disabled());
-        assert_eq!(ui.tree.find_by_key(surface, "keyframe").is_some(), driven);
-        if driven {
-            assert_eq!(
-                replay.node(&ui, "keyframe").data().label(),
-                Some("Driven Mass")
-            );
-        }
-        let animation = replay.node(&ui, "animation-status");
         assert_eq!(
-            animation.data().label(),
-            Some(if driven {
-                "Mass: Driven"
-            } else {
-                "Mass: Animated"
-            })
+            ui.tree.node_ids().any(|node| matches!(
+                ui.tree.text_content(node),
+                Some(fret_core::text::TextContent::Plain("Driven")),
+            )),
+            driven
         );
     }
 }

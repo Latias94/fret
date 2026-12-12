@@ -122,12 +122,19 @@ export component Main() {
 }
 
 #[test]
-fn zero_ink_oracle_fails_on_aria_hidden_surface_and_passes_painted_surface() {
+fn zero_ink_oracle_distinguishes_paint_visibility_from_semantic_visibility() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("quads.fret"), QUADS).unwrap();
+    let surface = r#"@fret(1)
+export component Main() {
+    frame(w: 120px, h: 48px, bg: #446688, a11y: .decorative) {
+        text("Decorative", color: #fff)
+    }
+}
+"#;
+    fs::write(dir.path().join("decorative.fret"), surface).unwrap();
     let painted = report(
         dir.path(),
-        &["preview", "quads.fret", "--check", "--format=json"],
+        &["preview", "decorative.fret", "--check", "--format=json"],
         true,
     );
     assert!(
@@ -139,15 +146,11 @@ fn zero_ink_oracle_fails_on_aria_hidden_surface_and_passes_painted_surface() {
         "{painted}"
     );
 
+    assert!(painted["cpu"]["commands_drawn"].as_u64().unwrap() > 0);
+
     fs::write(
         dir.path().join("hidden.fret"),
-        r#"@fret(1)
-export component Main() {
-    frame(w: 120px, h: 48px, bg: #446688, aria_hidden: true) {
-        text("Invisible", color: #fff)
-    }
-}
-"#,
+        surface.replace("a11y: .decorative", "opacity: 0"),
     )
     .unwrap();
     let hidden = report(
@@ -162,6 +165,26 @@ export component Main() {
             .iter()
             .any(|finding| finding["rule_id"] == "FRT-RT-013" && finding["verdict"] == "fail"),
         "{hidden}"
+    );
+
+    fs::write(
+        dir.path().join("absent.fret"),
+        surface.replace("a11y: .decorative", "visible: false"),
+    )
+    .unwrap();
+    let absent = report(
+        dir.path(),
+        &["preview", "absent.fret", "--check", "--format=json"],
+        true,
+    );
+    assert_eq!(absent["cpu"]["commands_drawn"], 0);
+    assert!(
+        !absent["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "FRT-RT-013"),
+        "{absent}"
     );
 }
 

@@ -100,14 +100,13 @@ export component NodeGraph(
                 selectable: false,
             ) as export part zoom: Skin<Paint, Typography>
             text(lod_label(projection.lod), color: $StudioTokens.text.secondary, selectable: false)
-            if projection.selection_count > 0u64 {
-                text(
-                    f"{projection.selection_count} selected",
-                    color: $StudioTokens.accent.text,
-                    font_numeric: .tabular,
-                    selectable: false,
-                )
-            }
+            text(
+                f"{projection.selection_count} selected",
+                color: projection.selection_count > 0u64 ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                direction: .ltr,
+                font_numeric: .tabular,
+                selectable: false,
+            )
             if show_minimap_toggle {
                 ToggleButton(label: "Minimap", icon: $Icons.layers, checked <=>? minimap) {
                     on change(enabled) => emit self::minimap_change(enabled)
@@ -115,7 +114,7 @@ export component NodeGraph(
             }
             slot actions
         }
-        StudioCanvas(label: title, h: clamp(96dp, 1fr, .unbounded))
+        StudioCanvas(label: title, h: clamp(96dp, 1fr, .unbounded), feedback_key: "graph-feedback")
             as export part canvas = canvas: Skin<Paint> {
             fill render {
                 GraphSurface(

@@ -72,11 +72,21 @@ export tokens Icons {
     warning: AssetRef<Icon> = "assets/icons/warning.svg"
 }
 
+/// Keep a 24-unit outline glyph's stroke at 1.5px when sized in pixels.
 export component Icon(
     glyph: AssetRef<Icon>,
     size: Length = 16px,
     color: Color = $Icons.default_color,
-    ...root: Props<Layout, Paint, A11y>,
+    mirror_rtl: Bool = false,
+    ...root: Props<Layout, Paint, Hit, A11y>,
 ) {
-    icon(glyph, w: size, h: size, color: color, ...root)
+    icon(
+        glyph,
+        w: size,
+        h: size,
+        color: color,
+        mirror_rtl: mirror_rtl,
+        stroke_width: 1.5px * (24px / max(1px, size)),
+        ...root,
+    ) as export part root: Skin<Paint>
 }

@@ -41,7 +41,7 @@ fn package_files(workspace: &Path, directory: &Path, files: &mut Vec<(String, Ve
         } else if path.file_name().is_some_and(|name| name == "fret.toml")
             || path
                 .extension()
-                .is_some_and(|ext| matches!(ext.to_str(), Some("fret" | "svg")))
+                .is_some_and(|ext| matches!(ext.to_str(), Some("fret" | "svg" | "ftl" | "wav")))
         {
             let relative = path.strip_prefix(workspace).unwrap().to_str().unwrap();
             files.push((relative.replace('\\', "/"), fs::read(path).unwrap()));

@@ -1,0 +1,98 @@
+@fret(1)
+import { GameTokens } from "@fret_ui/game/tokens.fret"
+
+import { GameViewportTokens } from "@fret_ui/game/themes/desktop.fret"
+
+import { HudButton, HudLabel, HudPanelSkin } from "@fret_ui/game/components/primitives.fret"
+
+export component MinimapFrame(
+    label: String = "Minimap",
+    coordinates: String = "",
+    north_label: String = "N",
+    north_bearing: Angle = 0deg,
+    render_id: Int? = null,
+    zoom_in_label: String = "Zoom in",
+    zoom_out_label: String = "Zoom out",
+    can_zoom_in: Bool = true,
+    can_zoom_out: Bool = true,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event zoom_in()
+    event zoom_out()
+
+    let disabled_opacity = $env.prefers_high_contrast ? ratio(1.0) : $GameTokens.disabled_opacity
+
+    col &minimap(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, 254dp * $GameViewportTokens.scale),
+        gap: $GameTokens.space_xs,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        stack &viewport(
+            w: .fill,
+            aspect_ratio: 1.5,
+            bg: $GameTokens.band,
+            overflow: .clip,
+            hit: .passthrough,
+        ) as export part viewport: Skin<Paint> {
+            slot map {
+                if let id = render_id {
+                    render_slot &map_render(id: id, size: .fill, hit: .none)
+                }
+            }
+            col &north(
+                anchor: .top_start,
+                pad: $GameTokens.space_xs,
+                gap: 2dp,
+                bg: $GameTokens.curtain,
+                a11y: .decorative,
+            ) as export part north: Skin<Paint, Typography> {
+                text(
+                    "↑",
+                    font_size: 18dp * $GameViewportTokens.scale,
+                    color: $GameTokens.accent,
+                    transform: { rotate: north_bearing },
+                    selectable: false,
+                    a11y: .decorative,
+                )
+                text(north_label, color: $GameTokens.accent, font_weight: 700, selectable: false)
+            }
+        }
+        row(w: .fill, align_x: .space_between, align_y: .center, gap: $GameTokens.space_xs) {
+            if coordinates != "" {
+                HudLabel(
+                    label: coordinates,
+                    direction: .ltr,
+                    font_numeric: .tabular,
+                    color: $GameTokens.muted,
+                ) as export part coordinates: Skin<Paint, Typography>
+            }
+            row(align_y: .center, gap: $GameTokens.space_xs) {
+                HudButton(
+                    label: "−",
+                    accessible_label: zoom_out_label,
+                    disabled: !can_zoom_out,
+                    w: 44dp * $GameViewportTokens.scale,
+                    border_style: can_zoom_out ? .solid : .dashed,
+                    color: can_zoom_out ? $GameTokens.ink : $GameTokens.muted,
+                    opacity: can_zoom_out ? ratio(1.0) : disabled_opacity,
+                ) as export part zoom_out = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::zoom_out()
+                }
+                HudButton(
+                    label: "+",
+                    accessible_label: zoom_in_label,
+                    disabled: !can_zoom_in,
+                    w: 44dp * $GameViewportTokens.scale,
+                    border_style: can_zoom_in ? .solid : .dashed,
+                    color: can_zoom_in ? $GameTokens.ink : $GameTokens.muted,
+                    opacity: can_zoom_in ? ratio(1.0) : disabled_opacity,
+                ) as export part zoom_in = trigger: Skin<Paint, Typography, Motion> {
+                    on press => emit self::zoom_in()
+                }
+            }
+        }
+    }
+}

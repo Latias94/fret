@@ -617,7 +617,8 @@ impl Checker<'_> {
             "cursor" => numeric == Some(crate::blake3_64(b"none")),
             "outline" => field_bound("width", 0.0, 8.0) || field_bound("offset", -8.0, 8.0),
             "box_shadow" => {
-                field_bound("blur", 0.0, 64.0)
+                value.ty != TY_NULL_LITERAL && member("blur").is_none()
+                    || field_bound("blur", 0.0, 64.0)
                     || ["offset_x", "offset_y", "spread"]
                         .into_iter()
                         .any(|key| field_bound(key, -32.0, 32.0))

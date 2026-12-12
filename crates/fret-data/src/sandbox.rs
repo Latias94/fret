@@ -875,13 +875,62 @@ impl Sandbox {
         pub(crate) fn validate_module(&self, module: &CompiledModule, store: &DataStore, template: &str) -> Checked<()> = {
             let source = module.documents();
             #[cfg(feature = "source")]
-            if module.bundle().is_some() {
-                for node in source.declarations("extern") {
-                    let writable = !node.flag("read-only");
-                    self.access(store, node.name()?, PathOrigin::Host, writable, node.span)?;
+            if let Some(bundle) = module.bundle() {
+                let Some(bus) = bundle.host_bus() else {
+                    return Err(issue(
+                        ValidationKind::ReadPath,
+                        Span::default(),
+                        "compiled bundle is missing host bus bindings",
+                    ));
+                };
+                let extern_decls: std::collections::BTreeMap<u64, (&str, Span)> = source
+                    .declarations("extern")
+                    .filter_map(|node| {
+                        let name = node.name().ok()?;
+                        Some((fret_loader::blake3_64(name.as_bytes()), (name, node.span)))
+                    })
+                    .collect();
+                for index in 0..bus.header.extern_count as usize {
+                    let Some(desc) = bus.extern_slot(index) else {
+                        return Err(issue(
+                            ValidationKind::ReadPath,
+                            Span::default(),
+                            "invalid compiled extern descriptor",
+                        ));
+                    };
+                    let Some(&(name, span)) = extern_decls.get(&desc.key_hash) else {
+                        return Err(issue(
+                            ValidationKind::ReadPath,
+                            Span::default(),
+                            "compiled bundle extern is missing from source declarations",
+                        ));
+                    };
+                    let writable = desc.flags & fret_loader::EXTERN_FLAG_READONLY == 0;
+                    self.access(store, name, PathOrigin::Host, writable, span)?;
                 }
-                for node in source.declarations("action") {
-                    self.action(node.name()?, node.span)?;
+                let action_decls: std::collections::BTreeMap<u64, (&str, Span)> = source
+                    .declarations("action")
+                    .filter_map(|node| {
+                        let name = node.name().ok()?;
+                        Some((fret_loader::blake3_64(name.as_bytes()), (name, node.span)))
+                    })
+                    .collect();
+                for index in 0..bus.header.action_count as usize {
+                    let Some(desc) = bus.action(index) else {
+                        return Err(issue(
+                            ValidationKind::Action,
+                            Span::default(),
+                            "invalid compiled action descriptor",
+                        ));
+                    };
+                    let Some(&(name, span)) = action_decls.get(&desc.key_hash) else {
+                        return Err(issue(
+                            ValidationKind::Action,
+                            Span::default(),
+                            "compiled bundle action is missing from source declarations",
+                        ));
+                    };
+                    self.action(name, span)?;
                 }
                 return Ok(());
             }

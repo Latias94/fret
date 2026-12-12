@@ -14,26 +14,33 @@ use super::{
 fn menu_bar() -> FretTester {
     let mut ui = mount(
         r#"
-        import { MenuBar } from "@fret-ui/studio/components/menu_bar.fret"
-        import { MenuCheckRequest, MenuEntryKind } from "@fret-ui/studio/components/context_menu.fret"
+        import { MenuBar } from "@fret_ui/studio/components/menu_bar.fret"
+        import { MenuCheckRequest, MenuEntryKind } from "@fret_ui/studio/components/context_menu.fret"
         extern grid: Bool
         extern detailed: Bool
+        extern readonly detailed_key: RowKey
         action check_item(MenuCheckRequest)
         "#,
         r#"
-        button("Canvas") { key: "canvas"; height: 32px }
-        MenuBar(check_request: check_item, menus: [
-            { id: "file", label: "File", items: [{ id: "new", label: "New scene" }] },
-            { id: "tools", label: "Tools", disabled: true },
-            { id: "view", label: "View", close_on_select: false, items: [
-                { id: "locked", label: "Unavailable", disabled: true },
-                { id: 7, label: "Grid", kind: MenuEntryKind::Checkbox, checked: grid },
-                { id: "compact", label: "Compact", kind: MenuEntryKind::Radio, group: "density", checked: !detailed },
-                { id: "7", label: "Detailed", kind: MenuEntryKind::Radio, group: "density", checked: detailed },
+button(a11y_label: "Canvas", key: "canvas", h: 32px)
+MenuBar(menus: [
+            { id: 1u64, label: "File", items: [{ id: 4u64, label: "New scene" }] },
+            { id: 2u64, label: "Tools", disabled: true },
+            { id: 3u64, label: "View", close_on_select: false, items: [
+                { id: 5u64, label: "Unavailable", disabled: true },
+                { id: 7u64, label: "Grid", kind: MenuEntryKind::Checkbox, checked: grid },
+                { id: 6u64, label: "Compact", kind: MenuEntryKind::Radio, group: "density", checked: !detailed },
+                { id: detailed_key, label: "Detailed", kind: MenuEntryKind::Radio, group: "density", checked: detailed },
             ] },
-        ])
-        "#,
-        &[("grid", false.into()), ("detailed", false.into())],
+        ]) {
+    on check(request: change) => emit check_item(change)
+}
+"#,
+        &[
+            ("grid", false.into()),
+            ("detailed", false.into()),
+            ("detailed_key", fret_base::RowKey::Uint(8).to_value()),
+        ],
     );
     ui.store.set_system_locale(Some("ar"), Direction::Rtl);
     tick(&mut ui);
@@ -135,7 +142,8 @@ fn rtl_menu_bar_skips_disabled_entries_and_retries_host_checks_by_keyboard_and_p
         assert!(center(&ui, view)[0] < center(&ui, tools)[0]);
         assert!(center(&ui, tools)[0] < center(&ui, file)[0]);
         let native = AccessFrame::read(&ui);
-        assert_eq!(native.node(keyed(&ui, "menu_bar")).role(), Role::MenuBar);
+        let menu = menu_node(&ui, "Main menu", SemanticsRole::MenuBar);
+        assert_eq!(native.node(menu).role(), Role::MenuBar);
         assert!(native.node(tools).is_disabled());
         press(&mut ui, KeyCode::Tab);
         assert_eq!(ui.tree.focused(), Some(keyed(&ui, "canvas")));
@@ -161,10 +169,10 @@ fn rtl_menu_bar_skips_disabled_entries_and_retries_host_checks_by_keyboard_and_p
 
         let compact = menu_node(&ui, "Compact", SemanticsRole::MenuItemRadio);
         for (target, key, path, initial, updated) in [
-            (grid, UiValue::I64(7), "grid", [false, false], [true, false]),
+            (grid, UiValue::U64(7), "grid", [false, false], [true, false]),
             (
                 detailed,
-                "7".into(),
+                UiValue::U64(8),
                 "detailed",
                 [true, false],
                 [true, true],

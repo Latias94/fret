@@ -1,0 +1,421 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+export enum ButtonVariant { Solid, Secondary, Outline, Ghost, Destructive, DestructiveSolid }
+
+export enum ButtonSize { Xs, Sm, Md, Lg, Xl, Icon }
+
+export enum ButtonRole { Auto, Button, Link, MenuItem, Tab }
+
+const click_cue: AssetRef<Cue> = "cues/click.wav"
+
+export(package) skin FocusSkin(invalid: Bool = false) {
+    when .focus_visible && !.disabled {
+        border_color: $AppTokens.border.focus
+        outline: {
+            width: $AppTokens.focus.halo_width,
+            color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+        }
+        when invalid || .invalid {
+            border_color: $AppTokens.status.danger
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                color: with_alpha($AppTokens.status.danger, $AppTokens.focus.halo_alpha),
+            }
+        }
+    }
+}
+
+export(package) skin AppControl {
+    h: clamp($AppDensityTokens.control.height, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    bg: $AppTokens.surface.raised
+    border: { width: 1px, color: $AppTokens.border.default }
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled && !.selected && !.checked { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .selected || .checked {
+        bg: $AppTokens.accent.selection_subtle
+        border_color: $AppTokens.accent.selection
+    }
+    when .invalid { border_color: $AppTokens.status.danger }
+    when .disabled { opacity: 0.55 }
+    ...FocusSkin
+}
+
+export skin ButtonSizeSkin(size: ButtonSize = .Md) {
+    w: .fit
+    h: clamp($AppDensityTokens.control.height, .fit, 80dp)
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    text_style: $AppTokens.font.body
+    pad_x: $AppTokens.space.md
+    font_weight: 500
+    when size == .Xs {
+        h: clamp($AppDensityTokens.control.height_xs, .fit, 80dp);
+        pad_x: $AppTokens.space.sm;
+        font_size: $AppTokens.font.size_xs
+    }
+    when size == .Sm {
+        h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp);
+        pad_x: $AppTokens.space.sm;
+        font_size: $AppTokens.font.size_sm
+    }
+    when size == .Lg {
+        h: clamp($AppDensityTokens.control.height_lg, .fit, 88dp);
+        pad_x: $AppTokens.space.lg;
+        font_size: $AppTokens.font.size_lg;
+        pad_y: 3dp
+    }
+    when size == .Xl {
+        h: clamp($AppDensityTokens.control.height_xl, .fit, 96dp);
+        pad_x: $AppTokens.space.xl;
+        font_size: $AppTokens.font.size_lg
+    }
+    when size == .Icon {
+        pad_x: $AppTokens.space.xs;
+        pad_y: $AppTokens.space.xs;
+        w: $AppDensityTokens.control.height
+    }
+}
+
+export skin ButtonSkin(variant: ButtonVariant = .Solid) {
+    ...FocusSkin
+    bg: $AppTokens.surface.raised
+    color: $AppTokens.text.primary
+    border: { width: 1px, color: $AppTokens.border.default }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when variant == .Solid {
+        bg: $AppTokens.accent.primary
+        color: $AppTokens.text.on_accent
+        border_color: $AppTokens.accent.primary
+    }
+    when variant == .Secondary {
+        bg: $AppTokens.surface.elevated
+        border_color: $AppTokens.border.subtle
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
+    }
+    when variant == .Outline {
+        bg: $AppTokens.surface.input
+        border_color: $AppTokens.border.default
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
+    }
+    when variant == .Ghost { bg: #00000000; border_color: #00000000 }
+    when variant == .Destructive {
+        bg: $AppTokens.status.danger_tint
+        color: $AppTokens.status.danger_ink
+        border_color: $AppTokens.status.danger_border
+        bg_clip: $AppTokens.surface.clip == .PaddingBox ? .padding_box : .border_box
+    }
+    when variant == .DestructiveSolid {
+        bg: $AppTokens.status.danger_solid
+        color: $AppTokens.status.danger_on_solid
+        border_color: $AppTokens.status.danger_solid
+    }
+    when .hover && !.disabled {
+        bg: $AppTokens.surface.hover
+        when variant == .Outline { border_color: $AppTokens.border.strong }
+        when variant == .Solid {
+            bg: $AppTokens.accent.hover
+            border_color: $AppTokens.accent.hover
+        }
+        when variant == .Destructive {
+            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.06)
+            border_color: $AppTokens.status.danger
+        }
+        when variant == .DestructiveSolid {
+            bg: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.1)
+            border_color: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.1)
+        }
+    }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        when variant == .Solid {
+            bg: $AppTokens.accent.active
+            border_color: $AppTokens.accent.active
+        }
+        when variant == .Destructive {
+            bg: mix_color($AppTokens.status.danger_tint, $AppTokens.status.danger_solid, 0.10)
+            border_color: $AppTokens.status.danger
+        }
+        when variant == .DestructiveSolid {
+            bg: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.2)
+            border_color: mix_color($AppTokens.status.danger_solid, $AppTokens.text.primary, 0.2)
+        }
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .selected { border_color: $AppTokens.accent.selection }
+    when .invalid { border_color: $AppTokens.status.danger }
+    when .disabled {
+        bg: mix_color(
+            $AppTokens.surface.raised,
+            $AppTokens.text.primary,
+            $AppTokens.control.disabled_fill_mix,
+        )
+        color: button_ink(variant, true)
+        border_color: $AppTokens.border.default
+        border_style: .dashed
+        cursor: .auto
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+        when variant == .Secondary || variant == .Outline { bg: $AppTokens.surface.input }
+        when variant == .Ghost { bg: #00000000; border_color: #00000000 }
+    }
+    when .focus_visible && !.disabled {
+        z_index: 2
+        when !.invalid {
+            border_color: $AppTokens.border.focus
+            outline: {
+                width: $AppTokens.focus.halo_width,
+                offset: $AppTokens.focus.button_offset,
+                color: with_alpha($AppTokens.border.focus, $AppTokens.focus.halo_alpha),
+            }
+            when variant == .Solid || variant == .DestructiveSolid {
+                outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus }
+            }
+        }
+        when .invalid && variant == .Destructive { border_color: $AppTokens.border.focus }
+        when .invalid && variant == .DestructiveSolid {
+            border_color: $AppTokens.status.danger_on_solid
+        }
+    }
+}
+
+keyframes rotate_loading { from { rotate: 0deg } to { rotate: 360deg } }
+
+fn button_ink(variant: ButtonVariant, disabled: Bool) -> Color {
+    disabled ? match variant {
+        .Secondary | .Outline | .Ghost => mix_color(
+            $AppTokens.text.secondary,
+            $AppTokens.text.disabled,
+            0.72,
+        ),
+        _ => $AppTokens.text.primary,
+    } : match variant {
+        .Solid => $AppTokens.text.on_accent,
+        .Destructive => $AppTokens.status.danger_ink,
+        .DestructiveSolid => $AppTokens.status.danger_on_solid,
+        _ => $AppTokens.text.primary,
+    }
+}
+
+component ButtonContent(label: String, loading: Bool, size: ButtonSize, ink: Color) {
+    row(
+        key: "button_content",
+        anchor: .center,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        opacity: loading ? 0.0 : 1.0,
+        aria_hidden: loading,
+        color: ink,
+    ) {
+        slot prefix {
+            if size == .Icon {
+                text(label, key: "caption", color: ink, selectable: false)
+            }
+        }
+        if size != .Icon {
+            text(label, key: "caption", color: ink, selectable: false)
+                as export part caption: Skin<Paint, Typography>
+        }
+        slot suffix
+    }
+    if loading {
+        frame(key: "button_spinner", size: 16dp, anchor: .center, a11y: .decorative, hit: .none) {
+            icon($Icons.refresh, size: 16dp, a11y: .decorative)
+                @animation(
+                    frames: rotate_loading,
+                    duration: 800ms,
+                    track: "loading",
+                    iterations: .infinite,
+                    curve: .linear,
+                )
+        }
+    }
+}
+
+export(package) component PressButton(
+    label: String,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: Bool = false,
+    loading: Bool = false,
+    pending: Bool = false,
+    aria_invalid: Bool = false,
+    selected: Bool = false,
+    role: ButtonRole = .Auto,
+    test_id: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Button {
+    event activate()
+    stack(
+        key: "button",
+        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
+        a11y_label: label,
+        ...root,
+        disabled: disabled,
+        loading: loading,
+        selected: selected,
+        aria_invalid: aria_invalid,
+        aria_busy: loading || pending,
+        cue_asset: click_cue,
+        cue_haptic: .light,
+        role: match role {
+            .Button => .button,
+            .Link => .link,
+            .MenuItem => .menuitem,
+            .Tab => .tab,
+            .Auto => .auto,
+        },
+        test_id: test_id,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        ButtonContent(
+            label: label,
+            loading: loading,
+            size: size,
+            ink: button_ink(variant, disabled),
+        ) {
+            export part caption = caption
+            fill prefix(relay: true) {
+                slot prefix
+            }
+            fill suffix(relay: true) {
+                slot suffix
+            }
+        }
+    }
+}
+
+export component HoldButton(
+    label: String = "Confirm",
+    hold_ms: Int = 600,
+    disabled: Bool = false,
+    loading: Bool = false,
+    pending: Bool = false,
+    aria_invalid: Bool = false,
+    variant: ButtonVariant = .Solid,
+    size: ButtonSize = .Md,
+    selected: Bool = false,
+    role: ButtonRole = .Auto,
+    test_id: String? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::HoldButton {
+    event activate()
+    stack(
+        key: "hold_button",
+        skin: [ButtonSkin(variant: variant), ButtonSizeSkin(size: size)],
+        a11y_label: label,
+        ...root,
+        hold_ms: hold_ms,
+        disabled: disabled,
+        loading: loading,
+        aria_invalid: aria_invalid,
+        aria_busy: loading || pending,
+        cue_asset: click_cue,
+        cue_haptic: .light,
+        selected: selected,
+        role: match role {
+            .Button => .button,
+            .Link => .link,
+            .MenuItem => .menuitem,
+            .Tab => .tab,
+            .Auto => .auto,
+        },
+        test_id: test_id,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        ButtonContent(
+            label: label,
+            loading: loading,
+            size: size,
+            ink: button_ink(variant, disabled),
+        ) {
+            export part caption = caption
+            fill prefix(relay: true) {
+                slot prefix
+            }
+            fill suffix(relay: true) {
+                slot suffix
+            }
+        }
+    }
+}
+
+// The two press protocols have distinct focus and completion semantics.
+export component Button(
+    label: String = "Apply",
+    variant: ButtonVariant = .Solid,
+    size: ButtonSize = .Md,
+    disabled: Bool = false,
+    loading: Bool = false,
+    pending: Bool = false,
+    aria_invalid: Bool = false,
+    selected: Bool = false,
+    role: ButtonRole = .Auto,
+    test_id: String? = null,
+    hold_ms: Int? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event activate()
+    frame(w: .fit, ...root) as export part surface: Skin<Layout, Paint, Typography> {
+        if hold_ms == null {
+            PressButton(
+                label: label,
+                variant: variant,
+                size: size,
+                disabled: disabled,
+                loading: loading,
+                pending: pending,
+                aria_invalid: aria_invalid,
+                selected: selected,
+                role: role,
+                test_id: test_id,
+            ) as export part trigger = trigger: Skin<Paint, Typography> {
+                on activate => emit self::activate()
+                export part caption = caption
+                fill prefix(relay: true) {
+                    slot prefix
+                }
+                fill suffix(relay: true) {
+                    slot suffix
+                }
+            }
+        } else {
+            HoldButton(
+                label: label,
+                hold_ms: hold_ms ?? 600,
+                variant: variant,
+                size: size,
+                disabled: disabled,
+                loading: loading,
+                pending: pending,
+                aria_invalid: aria_invalid,
+                selected: selected,
+                role: role,
+                test_id: test_id,
+            ) as export part trigger = trigger: Skin<Paint, Typography> {
+                on activate => emit self::activate()
+                export part caption = caption
+                fill prefix(relay: true) {
+                    slot prefix
+                }
+                fill suffix(relay: true) {
+                    slot suffix
+                }
+            }
+        }
+    }
+}

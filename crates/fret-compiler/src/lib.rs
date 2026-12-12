@@ -104,8 +104,25 @@ pub struct CompileOutput {
     pub host_types: HostTypes,
     /// Source-only locations for rendered template records, outside the binary image.
     pub node_sources: Vec<NodeSource>,
+    /// Lexically resolved `row_template` string references mapped to ROM entry names.
+    pub row_templates: Vec<RowTemplateEntry>,
+    /// ROM entry names emitted solely to support non-root `row_template` targets.
+    pub internal_row_entries: Vec<String>,
     /// Usage inside the selected package, suitable for manifest linting.
     pub usage: ManifestUsageReport,
+    /// Verified SVG icon payloads (`kind == 1`), keyed by their 16-byte BLAKE3 digest.
+    pub icon_assets: Vec<([u8; 16], Vec<u8>)>,
+}
+
+/// A lexically resolved `row_template` reference from an authored module to a ROM entry name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowTemplateEntry {
+    /// Declaring source module path in the package filesystem.
+    pub path: String,
+    /// Authored string literal passed to `row_template`.
+    pub reference: String,
+    /// Canonical entry name emitted in section `0x0B`.
+    pub rom_entry: String,
 }
 
 /// The authored location of an App template's retained node record.
@@ -176,12 +193,24 @@ pub fn compile_package(
     for (index, (package, usage)) in program.packages.iter().zip(&checked.usage).enumerate() {
         let path = manifest_path(&package.root);
         if package.manifest.role != PackageRole::App || root.manifest.role != PackageRole::Mod {
-            // An omitted host subpath can itself reference a package-wide asset glob.
-            let check_unused_asset_globs = !program.partial_host_libraries.contains(&index);
+            // An omitted host subpath or partially imported dependency library can reference
+            // package-wide asset globs or i18n keys.
+            let is_dependency_library =
+                index != program.root && package.manifest.role == PackageRole::Library;
+            let partial_app_library = is_dependency_library
+                && root.manifest.role == PackageRole::App
+                && program.modules.iter().enumerate().any(|(id, module)| {
+                    module.package == index && !program.emission_modules().contains(&id)
+                });
+            let check_unused_asset_globs =
+                !program.partial_host_libraries.contains(&index) && !partial_app_library;
             output.diagnostics.extend(
                 lint_manifest(&package.manifest, usage, &path)
                     .into_iter()
-                    .filter(|d| check_unused_asset_globs || d.code != "unused_asset_glob"),
+                    .filter(|d| {
+                        (check_unused_asset_globs || d.code != "unused_asset_glob")
+                            && (!is_dependency_library || d.code != "unused_i18n_key")
+                    }),
             );
         }
     }
@@ -217,6 +246,9 @@ pub fn compile_package(
                 output.abi_snapshot = artifacts.snapshot;
                 output.host_types = artifacts.host_types;
                 output.node_sources = artifacts.node_sources;
+                output.row_templates = artifacts.row_templates;
+                output.internal_row_entries = artifacts.internal_row_entries;
+                output.icon_assets = artifacts.icon_assets;
             }
         }
         Err(error) => output.diagnostics.push(CompilerDiagnostic::error(

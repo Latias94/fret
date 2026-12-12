@@ -100,6 +100,8 @@ pub struct BundleMountOptions<'a> {
     pub presentation_seat: fret_core::SeatId,
     /// Host-resolved textures, keyed by verified asset digest.
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
+    /// Decoded vector icons, keyed by verified `AssetRef<Icon>` digest.
+    pub icons: &'a [([u8; 16], fret_render::Icon)],
     /// Host material bindings matched against the App's reflected layouts by name.
     pub materials: &'a [BundleMaterialBinding],
     /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
@@ -354,10 +356,7 @@ impl HostBus {
                 let replacing = previous
                     .is_some_and(|bus| bus.externs.values().any(|extern_| extern_.path == path));
                 if !store.can_bind_bundle_extern(path, &contract, replacing) {
-                    return Err(mount_error(
-                        "E410",
-                        "extern conflicts with the host value or an active contract",
-                    ));
+                    return Err(BundleError::ExternConflict(name.into()));
                 }
                 bound.externs.insert(
                     slot,
@@ -645,7 +644,7 @@ impl BundleEffects {
             "bg" | "bg_image" | "outline" | "box_shadow" | "border_color" | "@material:" => {
                 self.paint = true
             }
-            "clip_path" => self.polygon |= may_enable("none"),
+            "clip_path" => self.polygon |= constant().is_none_or(|(ty, _)| ty != TY_NULL_LITERAL),
             "radius"
             | "radius_top_start"
             | "radius_top_end"
@@ -750,7 +749,11 @@ struct Retained {
     material: bool,
     text_reveal_mask: u8,
     media_mask: u8,
+    authored_pseudo_mask: fret_core::PseudoState,
+    authored_display: Option<fret_core::layout::DisplayMode>,
+    projected_text_hash: Option<u64>,
     motion: Option<Box<motion::Projection>>,
+    host_slot_style: Option<Box<NodeStyle>>,
 }
 
 #[derive(Debug)]
@@ -920,6 +923,7 @@ pub struct MountedBundle {
     portal_bindings: BTreeMap<NodeId, portal_binding::PortalBinding>,
     queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
+    icons: BTreeMap<[u8; 16], fret_render::Icon>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
     motion_generation: u64,
@@ -1031,7 +1035,7 @@ impl FretBundle {
                 return Err(error);
             }
         };
-        mount.activate_events(tree, store, events, None, false);
+        mount.activate_events(tree, store, events, None, false, None);
         mount.publish_sandbox_gpu(None, store, surface);
         mount.bind_structure_reads(store);
         mount.bind_invalidation(tree, store);
@@ -1286,6 +1290,11 @@ impl FretBundle {
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
             textures: options.textures.iter().copied().collect(),
+            icons: options
+                .icons
+                .iter()
+                .map(|(digest, icon)| (*digest, icon.clone()))
+                .collect(),
             mods: Vec::new(),
             motion_generation: 0,
             choreography: Vec::new(),
@@ -1615,6 +1624,13 @@ impl MountedBundle {
     }
 
     #[cfg(feature = "source")]
+    pub(crate) fn reads_path(&self, path: PathId) -> bool {
+        self.invalidation
+            .as_ref()
+            .is_some_and(|invalidation| invalidation.reads_path(path))
+    }
+
+    #[cfg(feature = "source")]
     pub(crate) fn structure_generation(&self) -> u64 {
         self.structure_generation
     }
@@ -1759,8 +1775,17 @@ impl MountedBundle {
         if template.is_some_and(|name| self.bundle.string(owner.name) != Some(name)) {
             return None;
         }
-        let slot = self.public_state_slot(owner, name)?;
-        self.diagnostic_target_path(WriteTarget::State {
+        if let Some(slot) = self.public_state_slot(owner, name) {
+            return self.diagnostic_target_path(WriteTarget::State {
+                instance: scope,
+                slot,
+            });
+        }
+        let slot = build::parameters(&self.bundle, owner)
+            .ok()?
+            .into_iter()
+            .find_map(|(slot, param, _, mode)| (mode != 0 && param == name).then_some(slot))?;
+        self.diagnostic_target_path(WriteTarget::Backing {
             instance: scope,
             slot,
         })
@@ -2055,6 +2080,10 @@ impl MountedBundle {
                 .any(|&node| !tree.is_exiting_snapshot(node))
     }
 
+    pub(crate) fn has_pending_selector_changes(&self, tree: &UiTree) -> bool {
+        tree.has_pending_selector_changes(|node| self.node_index(*node).is_some())
+    }
+
     #[cfg(feature = "source")]
     fn binding_owner(&self) -> Option<MountToken> {
         self.binding_mount
@@ -2087,6 +2116,7 @@ impl MountedBundle {
     ) -> Result<bool, BundleError> {
         self.check_owner(tree, store)?;
         if !self.has_resumed_exit_bindings(tree)
+            && !self.has_pending_selector_changes(tree)
             && !self
                 .binding_owner()
                 .and_then(|owner| store.mount_changes(owner))

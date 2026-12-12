@@ -1,0 +1,87 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { ChoiceItem } from "./select.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin SegmentSkin {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.md - 3px
+    color: $AppTokens.text.secondary
+    border: { width: 1px, color: #00000000 }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .checked {
+        bg: $AppTokens.surface.raised
+        color: $AppTokens.text.primary
+        border_color: $AppTokens.border.strong
+        box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
+        when .hover && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.14)
+        }
+        when .pressed && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.24)
+        }
+    }
+    when .disabled && !.checked {
+        bg: $AppTokens.surface.elevated
+        color: $AppTokens.text.secondary
+    }
+    ...FocusSkin
+}
+
+export component SegmentedControl(
+    items: List<ChoiceItem>,
+    inout selected: RowKey? = null,
+    label: String = "View",
+    activation: String = "automatic",
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::RadioGroup {
+    event change(RowKey)
+    row(
+        w: .fit,
+        pad: $AppTokens.space.xs,
+        gap: 2px,
+        bg: $AppTokens.surface.elevated,
+        radius: $AppTokens.radius.md,
+        ...root,
+        orientation: "horizontal",
+        activation: activation,
+        value <=>? selected,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        on change => {
+            if let key = selected {
+                emit self::change(key)
+            }
+        }
+        for item in items key item.id {
+            frame(
+                skin: SegmentSkin,
+                item_key: item.id,
+                a11y_label: item.label,
+                disabled: item.disabled,
+                aria_invalid: aria_invalid,
+            ) as export part item: Skin<Paint, Typography> {
+                text(
+                    item.label,
+                    color: item.disabled ? $AppTokens.text.secondary : $AppTokens.text.primary,
+                    selectable: false,
+                )
+            }
+        }
+    }
+}

@@ -12,7 +12,7 @@ use fret_data::{
     DataStore,
     expr::CompiledExpr,
     parse_blueprint,
-    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{MountOptions, MountedBlueprint},
 };
 use fret_table::{
     CellKey, ColumnDef, ColumnPin, DATA_TABLE_TAG, DEFAULT_ROW_HEIGHT, Filter, MountedTable,
@@ -23,16 +23,15 @@ use fret_test::FretTester;
 
 const SOURCE: &str = r#"@fret(1)
 
-template Main {
-    data_table &orders {
-        width: 120px
-        height: 120px
-        row-height: row_height
-        box &divider {
-            width: 8px
-            height: 20px
-        }
+extern readonly row_height: Length
+
+component Orders() wraps headless::DataTable {
+    scroll_view &orders(w: 120px, h: 120px, row_height: row_height, axis: .y) {
+        frame &divider(w: 8px, h: 20px)
     }
+}
+export component Main() {
+    Orders()
 }
 "#;
 
@@ -90,8 +89,8 @@ impl Fixture {
     fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let height = store.key::<f64>("row_height");
-        let _ = store.set_typed(height, 10.5);
+        let height = store.path("row_height");
+        let _ = store.set(height, fret_core::layout::Length::Px(10.5).into());
         let mounted = parse_blueprint(source)
             .unwrap()
             .compile(&[DATA_TABLE_TAG])
@@ -132,14 +131,22 @@ impl Fixture {
         );
     }
 
-    fn patch(&mut self, source: &str) {
-        patch_blueprint(
-            &mut self.tree,
-            &mut self.store,
-            &mut self.mounted,
-            parse_blueprint(source).unwrap(),
-        )
-        .unwrap();
+    fn reload(&mut self, source: &str) {
+        self.store
+            .reload_mount_with(
+                &mut self.tree,
+                &mut self.mounted,
+                parse_blueprint(source).unwrap(),
+                &mut (),
+            )
+            .unwrap();
+        self.deliver_delta();
+    }
+
+    fn reset_state(&mut self) {
+        self.mounted
+            .hard_reset_state(&mut self.tree, &mut self.store)
+            .unwrap();
         self.deliver_delta();
     }
 
@@ -320,7 +327,7 @@ fn host_column_updates_retire_a_resize_without_restoring_the_old_width() {
 }
 
 #[test]
-fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
+fn resetting_a_mounted_table_cancels_its_rust_divider_resize() {
     let source = SOURCE.replace(" &orders", "");
     let mut ui = Fixture::from_source(&source);
     let style = ui.tree.style(ui.divider).unwrap();
@@ -355,11 +362,7 @@ fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
     ui.resize_input(PointerPhase::Move([24.0, 0.0]).at(pointer, outside), false);
     assert_eq!(width(&ui), 64.0);
 
-    let revised = source.replace(
-        "template Main {",
-        "template Main { data_table { width: 120px; height: 120px }",
-    );
-    ui.patch(&revised);
+    ui.reset_state();
     assert_eq!(ui.tree.children(ui.mounted.root())[0], ui.id);
     assert_eq!(ui.tree.parent(ui.divider), Some(ui.id));
     assert!(ui.tree.pointer_capture(pointer).is_none());
@@ -372,16 +375,17 @@ fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
 }
 
 #[test]
-fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
+fn resetting_a_table_resets_all_cell_subtrees_before_restoring_focus() {
     use fret_core::{
         NodeStyle,
         behaviors::FocusRecovery,
         input::{CueId, CueSpec, CueTrigger, HapticKind},
     };
 
-    let source = SOURCE
-        .replace(" &orders", "")
-        .replace("    }\n}", "    }\n    box &landing { focusable: true }\n}");
+    let source = SOURCE.replace(" &orders", "").replace(
+        "    Orders()",
+        "    Orders()\n    frame &landing(focusable: true)",
+    );
     let mut ui = Fixture::from_source(&source);
     let landing = ui.tree.children(ui.mounted.root())[1];
     let table = ui.tables.get_mut(ui.id).unwrap();
@@ -448,15 +452,14 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         ui.tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))
     );
-    ui.patch(&source);
+    ui.reload(&source);
     assert_eq!(ui.tree.focused(), Some(first));
     assert_eq!(
         ui.tree.kind(first),
         Some(&NodeKind::Text("original draft".into()))
     );
 
-    let structural = source.replace("height: 120px", "height: 140px");
-    ui.patch(&structural);
+    ui.reset_state();
     assert_eq!(ui.tree.focused(), Some(landing));
     for editor in editors {
         assert_eq!(
@@ -783,8 +786,7 @@ fn center_overscan_cannot_hit_pinned_columns_or_the_sticky_header() {
 #[test]
 fn sticky_header_reveal_clears_the_row_in_one_scroll() {
     let (mut ui, mut tables, id) =
-        Fixture::from_source(&SOURCE.replace("height: 120px", "height: 60px"))
-            .into_tester((120.0, 60.0));
+        Fixture::from_source(&SOURCE.replace("h: 120px", "h: 60px")).into_tester((120.0, 60.0));
     let surface = ui.root();
     let table = tables.get_mut(id).unwrap();
     table.table.set_row_height(20.0);
@@ -1619,8 +1621,6 @@ fn disabled_rows_and_cells_survive_a_filter_round_trip_offscreen() {
 
 #[test]
 fn rtl_columns_preserve_pins_and_navigate_by_physical_position() {
-    use fret_core::layout::Direction;
-
     let (mut ui, mut tables, id) = Fixture::new().into_tester((120.0, 120.0));
     let surface = ui.root();
     let table = tables.get_mut(id).unwrap();
@@ -1645,7 +1645,14 @@ fn rtl_columns_preserve_pins_and_navigate_by_physical_position() {
         ..Default::default()
     };
     let original = table.table.window(request);
-    ui.tree.set_root_language(Direction::Rtl, None);
+    assert!(
+        ui.tree
+            .node_mut(id)
+            .unwrap()
+            .apply_property("direction", &UiValue::from("rtl"))
+    );
+    ui.tree
+        .layout(LayoutPass::new(ViewportMetrics::new([120.0, 120.0])));
     table
         .reconcile_nodes(&mut ui.tree, &original, |_, _| {})
         .unwrap();
@@ -2077,14 +2084,15 @@ fn fixed_header_selection_and_pool_traversal_follow_the_current_table_order() {
     let mut ui = Fixture::from_source(
         r#"@fret(1)
 
-        template Main {
-            box {
-                role: "table"
-                data_table { role: "box" }
-                box {
-                    role: "row"
-                    text("Name") { role: "columnheader" }
-                    text("Rank") { role: "columnheader" }
+        component Viewport() wraps headless::DataTable {
+            scroll_view(axis: .y, role: .box)
+        }
+        export component Main() {
+            col(role: .table) {
+                Viewport()
+                row(role: .row) {
+                    text("Name", role: .columnheader)
+                    text("Rank", role: .columnheader)
                 }
             }
         }
@@ -2330,12 +2338,16 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     assert_eq!(through_clip(&ui.tree, cell), Some(row));
     assert_eq!(ui.tree.semantic_node(ui.id).unwrap().size_of_set, Some(2));
 
-    let height = ui.store.key::<f64>("row_height");
-    let _ = ui.store.set_typed(height, 18.75);
+    let height = ui.store.path("row_height");
+    let _ = ui
+        .store
+        .set(height, fret_core::layout::Length::Px(18.75).into());
     ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
     ui.deliver_delta();
     assert_eq!(ui.tables.get(ui.id).unwrap().table.row_height(), 18.75);
-    let _ = ui.store.set_typed(height, -1.0);
+    let _ = ui
+        .store
+        .set(height, fret_core::layout::Length::Px(-1.0).into());
     ui.mounted.flush(&mut ui.tree, &mut ui.store).unwrap();
     ui.deliver_delta();
     assert_eq!(
@@ -2343,7 +2355,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
         DEFAULT_ROW_HEIGHT
     );
 
-    ui.patch(&SOURCE.replace("row-height: row_height", "row-height: 31.5"));
+    ui.reload(&SOURCE.replace("row_height: row_height", "row_height: 31.5px"));
     let table = ui.tables.get_mut(ui.id).unwrap();
     assert_eq!(table.table.row_height(), 31.5);
     assert_eq!(table.table.column("name").unwrap().size, 45.25);
@@ -2359,17 +2371,11 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     );
     assert_eq!(through_clip(&ui.tree, cell), Some(row));
 
-    let bad_source = SOURCE.replace("row-height: row_height", "row-height: false");
-    let err = patch_blueprint(
-        &mut ui.tree,
-        &mut ui.store,
-        &mut ui.mounted,
-        parse_blueprint(&bad_source).unwrap(),
-    )
-    .unwrap_err();
-    assert!(err.message.contains("row-height"));
+    let bad_source = SOURCE.replace("row_height: row_height", "row_height: missing_height");
+    let err = parse_blueprint(&bad_source).unwrap_err();
+    assert!(err.message.contains("missing_height"));
     assert_eq!(ui.mounted.tag(ui.id), Some("data_table"));
-    ui.patch(&SOURCE.replace("        row-height: row_height\n", ""));
+    ui.reload(&SOURCE.replace("row_height: row_height, ", ""));
     assert_eq!(
         ui.tables.get(ui.id).unwrap().table.row_height(),
         DEFAULT_ROW_HEIGHT
@@ -2387,21 +2393,28 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     }
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 2);
 
-    ui.patch(
+    ui.reload(
         &SOURCE
-            .replace("data_table", "box")
-            .replace("        row-height: row_height\n", ""),
+            .replace(" wraps headless::DataTable", "")
+            .replace("row_height: row_height, ", ""),
     );
-    assert_eq!(ui.mounted.tag(ui.id), Some("box"));
-    assert!(ui.tables.get(ui.id).is_none());
+    let retired_table = ui.id;
+    let replacement = ui.tree.children(ui.mounted.root())[0];
+    assert_ne!(replacement, retired_table);
+    assert_ne!(ui.mounted.tag(replacement), Some(DATA_TABLE_TAG.tag));
+    assert!(ui.tables.get(retired_table).is_none());
     assert!(ui.tree.kind(row).is_none() && ui.tree.kind(cell).is_none());
-    assert_eq!(ui.tree.children(ui.id), [ui.divider]);
-    let sem = ui.tree.semantic_node(ui.id).unwrap();
-    assert_eq!((sem.role, sem.size_of_set), (SemanticsRole::Box, None));
+    assert_eq!(ui.tree.children(replacement).len(), 1);
+    let sem = ui.tree.semantic_node(replacement).unwrap();
+    assert_eq!(
+        (sem.role, sem.size_of_set),
+        (SemanticsRole::ScrollView, None)
+    );
     let _ = ui.store.set(slot_width, UiValue::I64(50));
     assert_eq!(ui.store.flush(&mut ui.tree).bindings_evaluated, 0);
 
-    ui.patch(SOURCE);
+    ui.reload(SOURCE);
+    ui.id = ui.tree.children(ui.mounted.root())[0];
     let table = ui.tables.get_mut(ui.id).unwrap();
     table.table.set_rows(vec![Row::new("last")]).unwrap();
     table
@@ -2950,10 +2963,10 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     assert!(ui.tree.drag_session().is_none());
     assert!(ui.tree.pointer_capture(mouse).is_some());
     assert_eq!(width(&ui), 80.0);
-    ui.patch(
+    ui.reload(
         &SOURCE
-            .replace("data_table", "box")
-            .replace("        row-height: row_height\n", ""),
+            .replace(" wraps headless::DataTable", "")
+            .replace("row_height: row_height, ", ""),
     );
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.pointer_capture(mouse).is_none());

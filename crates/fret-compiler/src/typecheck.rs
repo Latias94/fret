@@ -601,6 +601,68 @@ impl Checker<'_> {
         Some(Site { owner, ..site })
     }
 
+    fn emit_style_value(&mut self, site: Site, node: &SyntaxNode, name: &str, value: Expr) {
+        if name != "transform" {
+            self.emit_value(site, node, name, value, None);
+            return;
+        }
+        let Some(fields) = self
+            .checked
+            .types
+            .get(value.ty)
+            .filter(|ty| ty.kind == NominalTypeKind::Struct && !types::optional(value.ty))
+            .map(|ty| ty.members.clone())
+        else {
+            self.error(site, node, "E205", "transform requires a non-null record");
+            return;
+        };
+        for (index, (field, ty)) in fields.into_iter().enumerate() {
+            let valid = match field.as_str() {
+                "x" | "y" => ty == TY_LENGTH_ID,
+                "rotate" => ty == TY_ANGLE_ID,
+                "scale" | "scale_x" | "scale_y" => ty == TY_NUMBER_ID,
+                "pivot" => self.checked.types.get(ty).is_some_and(|tuple| {
+                    !types::optional(ty)
+                        && tuple.kind == NominalTypeKind::Tuple
+                        && tuple.members.len() == 2
+                        && tuple
+                            .members
+                            .iter()
+                            .all(|(_, ty)| matches!(*ty, TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID))
+                }),
+                _ => false,
+            };
+            if !valid {
+                self.error(
+                    site,
+                    node,
+                    "E205",
+                    format!("invalid transform field `{field}`"),
+                );
+                return;
+            }
+            let Ok(index) = u16::try_from(index) else {
+                return;
+            };
+            let expression = match &value.kind {
+                ExprKind::Composite { slots } => slots
+                    .iter()
+                    .find_map(|(slot, value)| (*slot == index).then(|| value.clone())),
+                _ => Some(Expr {
+                    ty,
+                    kind: ExprKind::Field {
+                        receiver: Box::new(value.clone()),
+                        index,
+                        optional: false,
+                    },
+                }),
+            };
+            if let Some(expression) = expression {
+                self.emit_value(site, node, &field, expression, None);
+            }
+        }
+    }
+
     fn emit_value(
         &mut self,
         site: Site,

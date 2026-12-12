@@ -1016,7 +1016,11 @@ impl BaseRuntime {
     }
     /// Returns the primary controller and part role indexed for the node.
     pub fn part_owner(&self, node: NodeId) -> Option<PartOwner> {
-        self.owners.get(&node).copied()
+        self.owners.get(&node).copied().or_else(|| {
+            let control = self.control(node)?;
+            let part = self.controls[control].self_part?;
+            Some(PartOwner { control, part })
+        })
     }
     /// Drains accumulated controller changes since the last drain.
     pub fn take_delta(&mut self) -> BaseDelta {
@@ -1154,7 +1158,7 @@ impl BaseRuntime {
             }
         }
         for node in delta.removed.iter().copied().chain(candidates) {
-            let previous = self.part_owner(node);
+            let previous = self.owners.get(&node).copied();
             if previous.is_some_and(|owner| !self.control_owned_by(owner.control, instance)) {
                 continue;
             }
@@ -1399,6 +1403,9 @@ impl BaseRuntime {
                     control.part(registry::TRIGGER).unwrap_or(root),
                     fret_core::CueTrigger::Click,
                 )),
+                crate::ControlKind::Form => control
+                    .part(registry::TRIGGER)
+                    .map(|trigger| (trigger, fret_core::CueTrigger::Click)),
                 crate::ControlKind::RadialMenu => Some((root, fret_core::CueTrigger::ValueChange)),
                 _ => None,
             };
@@ -2485,6 +2492,8 @@ mod audit_tests {
                     initial_focus: None,
                     dismiss_on_escape: None,
                     dismiss_on_backdrop: None,
+                    dismiss_on_blur: None,
+                    dismiss_on_wheel: None,
                     command: None,
                 }),
             );

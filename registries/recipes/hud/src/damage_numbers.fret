@@ -42,6 +42,7 @@ export component DamageNumberPool(
             }
             text(
                 item?.value ?? "",
+                key: f"hud-damage-{index}",
                 item_key: index,
                 w: 136dp * $GameViewportTokens.scale,
                 h: 32dp * $GameViewportTokens.scale,

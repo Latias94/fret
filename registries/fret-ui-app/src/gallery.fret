@@ -163,7 +163,32 @@ component RenderQuality(inout selected: String? = "Balanced") wraps headless::Ra
     ) {
         text("Render quality", font_weight: 500, selectable: false)
         for quality in ["Draft", "Balanced", "High"] key quality {
-            row(skin: AppControl, item_key: quality, a11y_label: quality) as part item {
+            row &option(skin: AppControl, align_y: .center, item_key: quality, a11y_label: quality)
+                as part item {
+                frame(
+                    size: 16px,
+                    radius: $AppTokens.radius.pill,
+                    border: { width: 1px, color: $AppTokens.border.strong },
+                    bg: $AppTokens.surface.input,
+                    a11y: .decorative,
+                    hit: .none,
+                ) @visual_from(&option, .checked) {
+                    when .checked {
+                        bg: $AppTokens.accent.selection
+                        border_color: $AppTokens.accent.selection
+                    }
+                    frame(
+                        key: "radio_dot",
+                        size: 8px,
+                        anchor: .center,
+                        radius: $AppTokens.radius.pill,
+                        bg: $AppTokens.text.on_selection,
+                        opacity: 0.0,
+                        a11y: .decorative,
+                    ) @visual_from(&option, .checked) {
+                        when .checked { opacity: 1.0 }
+                    }
+                }
                 text(quality, selectable: false)
             }
         }
@@ -205,10 +230,13 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
     state file_search: String = ""
     col(key: "workspace_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Project workspace",
+            t("fret-ui-app-gallery-workspace"),
+            key: "gallery_section_title",
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -222,6 +250,7 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
                     FramePanel() {
                         Form(
                             label: "Project settings",
+                            show_label: false,
                             show_submit: true,
                             submit_label: "Apply settings",
                         ) {
@@ -262,7 +291,7 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
                         }
                     }
                 }
-                Card(title: "Review settings") {
+                Card(title: "Review settings", show_footer: false) {
                     TextArea(value <=> workspace_notes, label: "Review notes")
                     Separator(label: "Access")
                     PasswordInput(
@@ -331,7 +360,7 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
                     }
 
                 }
-                Card(title: "Preview choices") {
+                Card(title: "Preview choices", show_footer: false) {
                     SegmentedControl(
                         items: [{ id: 1, label: "Overview" }, { id: 2, label: "History" }],
                         selected <=> preview_mode,
@@ -371,10 +400,13 @@ component GalleryCraft() {
     state include_metadata: Bool = true
     col(w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Control craft and overlays",
+            t("fret-ui-app-gallery-craft"),
+            key: "gallery_section_title",
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -384,14 +416,14 @@ component GalleryCraft() {
         )
         flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
             col(w: clamp(280dp, 1fr, 640dp), gap: $AppTokens.space.lg) {
-                CardFrame(title: "Control states") {
-                    row(w: 100%, gap: $AppTokens.space.md) {
+                CardFrame(title: "Control states", show_footer: false) {
+                    flow(w: 100%, wrap: true, gap: $AppTokens.space.md) {
                         DensitySample(size: .Sm, label: "Small")
                         DensitySample(size: .Md, label: "Medium")
                         DensitySample(size: .Lg, label: "Large")
                     }
                 }
-                Card(title: "Disclosure and feedback") {
+                Card(title: "Disclosure and feedback", show_footer: false) {
                     Tabs(items: workspace_tab_items ?? default_tabs, selected <=> workspace_tab)
                     Accordion::<RowKey?>(
                         items: export_option_items ?? default_accordion,
@@ -409,7 +441,7 @@ component GalleryCraft() {
                 }
             }
             col(w: clamp(280dp, 1fr, 480dp), gap: $AppTokens.space.lg) {
-                CardFrame(title: "Overlay lab") {
+                CardFrame(title: "Overlay lab", show_footer: false) {
                     flow(dir: .row, wrap: true, gap: $AppTokens.space.sm) {
                         Popover(
                             open <=> draft_open,
@@ -452,12 +484,13 @@ component GalleryCraft() {
                         title: "Local preview",
                         description: "Exports use the current display profile.",
                         tone: .Info,
+                        show_actions: false,
                     )
                     Button(label: "Send sample notification", size: .Sm, variant: .Outline) {
                         on activate => emit gallery_toast_preview()
                     }
                 }
-                CardFrame(title: "Motion preview") {
+                CardFrame(title: "Motion preview", show_footer: false) {
                     row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
                         text(
                             "Entrance and exit",
@@ -519,10 +552,13 @@ component GalleryCraft() {
 component GalleryCollections(hosted_collections: Bool) {
     col(key: "collections_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
         text(
-            "Exports and preview assets",
+            t("fret-ui-app-gallery-collections"),
+            key: "gallery_section_title",
+            w: 100%,
             font_size: $AppTokens.font.size_xl,
             font_weight: 600,
             role: .heading,
+            overflow_wrap: .anywhere,
             selectable: false,
         )
         text(
@@ -531,7 +567,7 @@ component GalleryCollections(hosted_collections: Bool) {
             selectable: true,
         )
         flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
-            CardFrame(title: "Export history", w: clamp(280dp, 1fr, 640dp)) {
+            CardFrame(title: "Export history", show_footer: false, w: clamp(280dp, 1fr, 640dp)) {
                 Toolbar(label: "Export actions") {
                     Button(label: "Export PNG", size: .Sm, variant: .Outline)
                         as part item = trigger {
@@ -544,6 +580,7 @@ component GalleryCollections(hosted_collections: Bool) {
                 }
                 DataTable(
                     variant: .Card,
+                    show_header: false,
                     row_height: 32,
                     viewport_height: 96,
                     columns: export_columns ?? default_columns,
@@ -553,8 +590,13 @@ component GalleryCollections(hosted_collections: Bool) {
                 Pagination(page <=> export_page, page_count: 2)
             }
             col(w: clamp(280dp, 1fr, 480dp), gap: $AppTokens.space.lg) {
-                CardFrame(title: "Preview assets") {
-                    DataGrid(tile_width: 120, tile_height: 72, viewport_height: 148) {
+                CardFrame(title: "Preview assets", show_footer: false) {
+                    DataGrid(
+                        tile_width: 120,
+                        tile_height: 72,
+                        viewport_height: 148,
+                        show_header: false,
+                    ) {
                         fill tile {
                             if !hosted_collections {
                                 for preview in ["Hero", "Detail"] key preview {
@@ -576,10 +618,11 @@ component GalleryCollections(hosted_collections: Bool) {
                         }
                     }
                 }
-                Card(title: "Export queue") {
+                Card(title: "Export queue", show_footer: false) {
                     EmptyState(
                         title: "No queued exports",
                         description: "New exports appear here while they run.",
+                        show_actions: false,
                     )
                 }
             }
@@ -592,7 +635,8 @@ component GalleryCommandPalette() {
     CommandPalette(
         query <=> query,
         open: palette_visible ?? false,
-        items: palette_results ?? default_commands,
+        items: default_commands,
+        matches: palette_results,
         results_height: 160,
         show_close: true,
         trigger_label: "Commands",

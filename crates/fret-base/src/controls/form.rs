@@ -2237,7 +2237,10 @@ impl BaseRuntime {
             if tree
                 .authored_semantics(target.owner)
                 .is_none_or(|semantics| {
-                    semantics.label.is_none() && semantics.labelled_by_targets().next().is_none()
+                    semantics.labelled_by_targets().next().is_none()
+                        && (semantics.label.is_none()
+                            || semantics.label.as_ref()
+                                == authored.and_then(|field| field.label.as_ref()))
                 })
             {
                 labelled_by.extend(

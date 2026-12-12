@@ -1447,7 +1447,7 @@ fn render_entry(
             },
         ));
     }
-    let missing = fixture::missing_host_data(manifest, probe.runtime.store, &mock);
+    let missing = fixture::missing_host_data(manifest, probe.mounted, probe.runtime.store, &mock);
     fixture::report_limits(report, &missing, &locale, candidate.bundle());
     let file_uris = match candidate {
         Candidate::Project {

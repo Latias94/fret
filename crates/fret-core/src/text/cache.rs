@@ -50,7 +50,8 @@ use super::{
     Alignment, Blob, Brush, FirstLine, FontData, FontFeatureSettings, FontStyle, GenericFamily,
     LineHeight, ResolvedTextStyle, RichSpan, RichSpanHit, RichText, RichToken, SemanticTextRun,
     TextBlock, TextBoxTrim, TextContent, TextDecorationLine, TextDirection, TextLayout,
-    TextModifierUnit, TextPresentation, TextStyle, TextVerticalAlign, VisibleCharsMode,
+    TextModifierUnit, TextOverflow, TextPresentation, TextStyle, TextVerticalAlign,
+    VisibleCharsMode,
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, positive_or,
@@ -1377,6 +1378,19 @@ pub struct TextLayoutCache {
     font_namespace: u64,
 }
 
+/// Full text metrics at the node's laid-out width, before display clipping and elision.
+#[derive(Debug, Clone, Copy)]
+pub struct FullTextMetrics {
+    /// Logical width and height, including the active text box trim.
+    pub size: [f32; 2],
+    /// Number of shaped lines before application of the line limit.
+    pub lines: usize,
+    /// Maximum number of displayed lines.
+    pub max_lines: Option<usize>,
+    /// Resolved text overflow policy, including leaf options.
+    pub overflow: TextOverflow,
+}
+
 impl Default for TextLayoutCache {
     fn default() -> Self {
         Self::with_budget(DEFAULT_LAYOUT_BUDGET)
@@ -1721,6 +1735,34 @@ impl TextLayoutCache {
         }
     }
 
+    /// Measures public text before elision in the same logical units as layout.
+    pub fn full_text_metrics(&mut self, tree: &UiTree, id: NodeId) -> Option<FullTextMetrics> {
+        let (entry, _) = self.geometry(tree, id, false)?;
+        let metrics = (!entry.presentation.is_masked()).then(|| {
+            let layout = &entry.layout;
+            let (width, height, lines) = entry.numeric.map_or_else(
+                || {
+                    let lines = layout.len();
+                    let width = layout.lines().map(line_advance).fold(0.0, f32::max);
+                    (
+                        width / layout.scale(),
+                        text_block(layout, lines, entry.cap_trim).height,
+                        lines,
+                    )
+                },
+                |line| (line.measured.size.0, line.measured.size.1, 1),
+            );
+            FullTextMetrics {
+                size: [width, height],
+                lines,
+                max_lines: entry.style.max_lines.map(|limit| limit.get() as usize),
+                overflow: entry.style.text_overflow,
+            }
+        });
+        self.entries.discard_transient();
+        metrics
+    }
+
     /// Full text line byte ranges and bounds relative to the node's layout box.
     /// Display elision preserves the source ranges and line geometry for assistive technology.
     pub fn semantic_lines(
@@ -1745,8 +1787,17 @@ impl TextLayoutCache {
                         .map_or((m.block_min_coord, m.block_max_coord), |line| {
                             (0.0, line.line_bottom)
                         });
-                    let [x0, y0, x1, y1] =
-                        [m.inline_min_coord, top, m.inline_max_coord, bottom].map(f64::from);
+                    let left = m.inline_min_coord + m.offset;
+                    let right = line.items().last().map_or(left, |item| match item {
+                        parley::PositionedLayoutItem::GlyphRun(run) => run.offset() + run.advance(),
+                        parley::PositionedLayoutItem::InlineBox(inline) => inline.x + inline.width,
+                    });
+                    let (left, right) = if entry.layout.is_rtl() {
+                        (left + m.hanging_advance, right)
+                    } else {
+                        (left, right - m.hanging_advance)
+                    };
+                    let [x0, y0, x1, y1] = [left, top, right.max(left), bottom].map(f64::from);
                     let bounds =
                         logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
                     let range = line.text_range();

@@ -174,6 +174,13 @@ component NativeNode(...root: Props<Layout>) { slider(...root) }
 export component App() { col { meter(unit: "kg"); Relay(unit: "kg", width: "host"); NativeNode() } }
 "#;
     clean(&package("app", source));
+    for (node, property) in [
+        ("render_slot(vertex_count: 7)", "vertex_count"),
+        ("icon(icon_path: \"M0 0H4\")", "icon_path"),
+    ] {
+        let output = package("app", &format!("export component App() {{ {node} }}"));
+        rejects(&output, "E205", property);
+    }
     for node in [
         "slider(typo: 1)",
         "NativeNode(typo: 1)",

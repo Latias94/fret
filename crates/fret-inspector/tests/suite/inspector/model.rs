@@ -127,6 +127,12 @@ fn studio_blueprint() -> UiBlueprint {
     }
     collect(
         &workspace,
+        "registries/fret-ui-studio/locales",
+        "ftl",
+        &mut files,
+    );
+    collect(
+        &workspace,
         "registries/fret-ui-icons/assets/icons",
         "svg",
         &mut files,

@@ -19,18 +19,25 @@ fn calendar_navigation_has_a_dashed_edge_at_the_range_limit_in_high_contrast() {
     assert!(publish_calendar(&mut store, path, &calendar, &labels));
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
-import "@fret-ui/app/components/calendar.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { Calendar, CalendarView } from "@fret_ui/app/components/calendar.fret"
+
 extern readonly month: CalendarView
-template Main { Calendar(view: month) }
+
+export component Main() {
+    Calendar(view: month)
+}
 "#,
         store,
         true,
     );
     present(&mut ui);
     let mut binding = bind_date(&mut ui, "calendar");
-    let next = date_part(&binding, "next-month");
+    let next = date_part(&binding, "next_month");
     let mut project = |ui: &mut FretTester, calendar: &CalendarState| {
         ui.pump_with_mount_deltas(Duration::ZERO, |tree, _, mount, delta| {
             binding.sync(tree, mount, delta);

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use fret_a11y::accesskit::{Action, Role, Toggled};
 use fret_core::{
-    EditMode, EditPhase, KeyCode, NavDirection, NodeKind, PointerId, PseudoState, SeatId, UiAction,
+    EditMode, EditPhase, KeyCode, NavDirection, PointerId, PseudoState, SeatId, UiAction,
     input::CommandDescriptor,
     layout::{Direction, ViewportMetrics},
     semantics::SemanticsRole,
@@ -12,9 +12,9 @@ use fret_render::Color;
 use fret_test::FretTester;
 
 use super::{
-    AccessFrame, center, click, down, keyed, labelled_role, mount, move_to, press, replace_text,
-    tick, up,
+    AccessFrame, center, click, down, labelled_role, mount, move_to, press, replace_text, tick, up,
 };
+use crate::package_fixtures::part;
 
 #[path = "../zag_matrix_game_hud/paint_probe.rs"]
 mod paint_probe;
@@ -45,23 +45,34 @@ fn commit(ui: &mut FretTester, path: &str) -> UiAction {
 fn split_panel_disabled_drag_and_double_click_reset_share_host_ratio() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/split_panel.fret"
+import "@fret_ui/studio/components/split_panel.fret"
 extern ratio: Number
 extern disabled: Bool
 "#,
         r#"
-col { disabled: disabled
-    SplitPanel(ratio <=> ratio, reset_ratio: 0.5, label: "Resize views", min_first: 60, min_second: 60) {
-        root { width: 400px; height: 100px }
-        slot first { text("Source") }
-        slot second { text("Preview") }
+col(disabled: disabled) {
+    SplitPanel(
+        value <=> ratio,
+        reset_ratio: 0.5,
+        label: "Resize views",
+        min_first: 60,
+        min_second: 60,
+        w: 400px,
+        h: 100px,
+    ) {
+        fill first {
+            text("Source")
+        }
+        fill second {
+            text("Preview")
+        }
     }
 }
 "#,
         &[("ratio", 0.25.into()), ("disabled", true.into())],
     );
-    let divider = keyed(&ui, "divider");
-    let first = keyed(&ui, "first");
+    let divider = part(&ui, "handle");
+    let first = part(&ui, "first");
     let point = center(&ui, divider);
     assert!(AccessFrame::read(&ui).node(divider).is_disabled());
     down(&mut ui, point);
@@ -128,30 +139,37 @@ col { disabled: disabled
 fn painted_text(ui: &FretTester, value: &str) -> Option<fret_core::NodeId> {
     ui.tree.node_ids().find(|&node| {
         ui.tree.is_painted(node)
-            && matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == value)
+            && ui
+                .tree
+                .text_content(node)
+                .is_some_and(|text| text.as_str() == value)
     })
 }
 
 #[test]
 fn narrow_log_console_reflows_the_same_selectable_message_at_double_text_scale() {
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/log_console.fret""#,
+        r#"import "@fret_ui/studio/components/log_console.fret""#,
         r#"
-LogConsole(label: "Build log", count: "1 entry", view_height: 190, rows: [
-    { id: "mesh", time: "12:34:56.789", level: "success", message: "Mesh imported", repeats: 1234,
+LogConsole(
+    label: "Build log",
+    count: "1 entry",
+    view_height: 190px,
+    filters: false,
+    rows: [
+    { id: 1u64, time: "12:34:56.789", level: .Success, message: "Mesh imported", repeats: 1234,
       detail: "Assets / Environment / Dock" },
-]) { root { width: 320px } }
+],
+    w: 320px,
+)
 "#,
         &[],
     );
-    let message = keyed(&ui, "message");
-    let time = keyed(&ui, "time");
-    let repeat = keyed(&ui, "repeats");
+    let message = part(&ui, "message");
+    let time = part(&ui, "time");
+    let repeat = part(&ui, "repeats");
     let severity = painted_text(&ui, "Success").unwrap();
-    let panel = ui
-        .tree
-        .visual_bounds(ui.tree.parent(keyed(&ui, "header")).unwrap())
-        .unwrap();
+    let panel = ui.tree.visual_bounds(part(&ui, "console")).unwrap();
     assert!((panel.width - 320.0).abs() <= 0.5);
 
     for scale in [1.0, 2.0] {
@@ -160,7 +178,7 @@ LogConsole(label: "Build log", count: "1 entry", view_height: 190, rows: [
         let time_bounds = ui.tree.visual_bounds(time).unwrap();
         assert!(message_bounds.width >= 64.0, "{message_bounds:?}");
         assert_eq!(message_bounds.y > time_bounds.y + 1.0, scale == 2.0);
-        assert_eq!(keyed(&ui, "message"), message);
+        assert_eq!(part(&ui, "message"), message);
         paint_probe::assert_full_ink(
             &mut ui,
             &[
@@ -196,63 +214,37 @@ fn apply_preferences(ui: &mut FretTester, scale: f32, high_contrast: bool) {
     tick(ui);
 }
 
-fn inspector_row() -> UiValue {
-    fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
-        UiValue::Object(Arc::new(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key.into(), value))
-                .collect(),
-        ))
-    }
-    let choices = ["Simple", "Detailed"].map(|key| object([("id", key.into())]));
-    object([
-        ("id", "quality".into()),
-        ("label", "Quality".into()),
-        ("channels", UiValue::List([].into())),
-        (
-            "scalar",
-            object([
-                ("id", "quality/scalar".into()),
-                ("kind", "enum".into()),
-                ("number", "SameNull".into()),
-                ("boolean", "SameNull".into()),
-                ("text", object([("Same", "Simple".into())])),
-                ("choices", UiValue::List(choices.into())),
-                ("editable", true.into()),
-                ("driven", false.into()),
-                ("read_only_reason", UiValue::Null),
-            ]),
-        ),
-    ])
-}
-
 #[test]
 fn workbench_high_contrast_active_marker_does_not_replace_the_committed_selection() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/workbench_inspector.fret"
+import "@fret_ui/studio/components/workbench_inspector.fret"
 action edit_property(InspectorEditRequest)
 "#,
         r#"
-PropertyInspector(model: { document: 1u64, targets: [1u64] }, edit_request: edit_property) {
-    root { width: 320px; height: 260px }
+PropertyInspector(
+    model: {
+        document: 1u64,
+        targets: [1u64],
+        groups: [{ id: 1u64, label: "Display", fields: [{
+            id: 2u64,
+            label: "Quality",
+            value: .Choice(1u64),
+            choices: [
+                { id: 1u64, label: "Simple" },
+                { id: 2u64, label: "Detailed" },
+            ],
+        }] }],
+    },
+    w: 320px,
+    h: 260px,
+) {
+    on edit(request: request) => emit edit_property(request)
 }
 "#,
         &[],
     );
     apply_preferences(&mut ui, 1.0, true);
-    let inspector = keyed(&ui, "property-inspector");
-    ui.with_mount(|_, store, _, mounted| {
-        assert!(mounted.publish_typed_controller_output(
-            store,
-            inspector,
-            "rows",
-            &UiValue::List([inspector_row()].into()),
-        ));
-    })
-    .unwrap();
-    tick(&mut ui);
     let trigger = labelled_role(&ui, "Quality", Some(SemanticsRole::ComboBox));
     assert!(ui.tree.set_focus_in(ui.root(), trigger));
     press(&mut ui, KeyCode::Enter);
@@ -315,21 +307,40 @@ PropertyInspector(model: { document: 1u64, targets: [1u64] }, edit_request: edit
 #[test]
 fn log_console_query_to_zero_and_back_retires_the_empty_projection() {
     let mut ui = mount(
-        r#"import "@fret-ui/studio/components/log_console.fret""#,
         r#"
-LogConsole(rows: [
-    { id: "mesh", message: "Mesh imported", level: "info" },
-    { id: "font", message: "Font fallback", level: "warning" },
-], empty_label: "No matching log entries")
+import "@fret_ui/studio/components/log_console.fret"
+extern readonly rows: List<LogEntry>
+action search_logs(String) = "studio.search-logs"
 "#,
-        &[],
+        r#"
+LogConsole(rows: rows, empty_label: "No matching log entries") {
+    on search(query: query) => emit search_logs(query)
+}
+"#,
+        &[("rows", log_rows(""))],
     );
-    let search = keyed(&ui, "search");
+    let search = labelled_role(&ui, "Search log messages", Some(SemanticsRole::TextInput));
+    let query_logs = |ui: &mut FretTester, query| {
+        replace_text(ui, search, query);
+        let output = ui.take_output();
+        assert!(
+            matches!(
+                output.actions.as_slice(),
+                [UiAction::Trigger { action, payload: Some(payload), .. }]
+                    if ui.store.action_interner().resolve(*action) == Some("studio.search-logs")
+                        && payload.as_str() == Some(query)
+            ),
+            "{output:?}"
+        );
+        let rows = ui.store.path("rows");
+        assert!(ui.store.set(rows, log_rows(query)));
+        tick(ui);
+    };
     assert!(painted_text(&ui, "Mesh imported").is_some());
     assert!(painted_text(&ui, "Font fallback").is_some());
     assert!(painted_text(&ui, "No matching log entries").is_none());
     click(&mut ui, search);
-    replace_text(&mut ui, search, "shader");
+    query_logs(&mut ui, "shader");
     assert!(painted_text(&ui, "Mesh imported").is_none());
     assert!(painted_text(&ui, "Font fallback").is_none());
     let empty = painted_text(&ui, "No matching log entries").unwrap();
@@ -337,7 +348,7 @@ LogConsole(rows: [
     assert_eq!(native.update.focus, native.id(search));
     assert_eq!(native.node(search).value(), Some("shader"));
     assert_eq!(native.node(empty).value(), Some("No matching log entries"));
-    replace_text(&mut ui, search, "  FONT  ");
+    query_logs(&mut ui, "  FONT  ");
     assert!(painted_text(&ui, "Font fallback").is_some());
     assert!(painted_text(&ui, "Mesh imported").is_none());
     assert!(painted_text(&ui, "No matching log entries").is_none());
@@ -345,11 +356,38 @@ LogConsole(rows: [
     assert!(ui.take_output().actions.is_empty());
 }
 
+fn log_rows(query: &str) -> UiValue {
+    let query = query.trim().to_ascii_lowercase();
+    UiValue::List(
+        [
+            (1_u64, "Mesh imported", 0_u64), // LogSeverity::Info
+            (2_u64, "Font fallback", 1_u64), // LogSeverity::Warning
+        ]
+        .into_iter()
+        .filter(|(_, message, _)| message.to_ascii_lowercase().contains(&query))
+        .map(|(id, message, level)| {
+            UiValue::Object(Arc::new(
+                [
+                    ("id".into(), id.into()),
+                    ("time".into(), "".into()),
+                    ("message".into(), message.into()),
+                    ("level".into(), level.into()),
+                    ("level_label".into(), UiValue::Null),
+                    ("repeats".into(), 1_i64.into()),
+                    ("detail".into(), "".into()),
+                ]
+                .into(),
+            ))
+        })
+        .collect(),
+    )
+}
+
 #[test]
 fn command_palette_keeps_the_current_inset_during_press_and_executes_one_registered_command() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/command_palette.fret"
+import "@fret_ui/studio/components/command_palette.fret"
 state opened: Bool = false
 state query: String = ""
 "#,
@@ -363,9 +401,10 @@ state query: String = ""
     ui.tree
         .commands_mut()
         .register(CommandDescriptor::new(action, "Align selection"));
-    let trigger = keyed(&ui, "palette-open");
+    let trigger = part(&ui, "trigger");
     click(&mut ui, trigger);
-    let search = keyed(&ui, "palette-query");
+    ui.pump_until_settled().unwrap();
+    let search = part(&ui, "input");
     assert_eq!(ui.tree.focused(), Some(search));
     let row = labelled_role(&ui, "Align selection", Some(SemanticsRole::Option));
     let native = AccessFrame::read(&ui);
@@ -378,7 +417,12 @@ state query: String = ""
             .style(row)
             .unwrap()
             .decoration
-            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing result decoration in {:?}",
+                    ui.tree.pseudo_state(row)
+                )
+            })
             .shadows
             .into_iter()
             .find(|shadow| shadow.inset && shadow.spread == 2.0)
@@ -408,16 +452,16 @@ state query: String = ""
 fn dock_tabs_keep_dirty_labels_and_selected_panel_during_an_rtl_veto() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/dock_tab_bar.fret"
+import "@fret_ui/studio/components/dock_tab_bar.fret"
 extern active: RowKey?
 "#,
         r#"
 DockTabBar(active <=> active, tabs: [
-    { id: "mesh", label: "Mesh", dirty: true, closable: true },
-    { id: "rig", label: "Rig" },
+    { id: 1u64, label: "Mesh", dirty: true, closable: true },
+    { id: 2u64, label: "Rig" },
 ])
 "#,
-        &[("active", "mesh".into())],
+        &[("active", 1_u64.into())],
     );
     let mesh = labelled_role(&ui, "Mesh, unsaved changes", Some(SemanticsRole::Tab));
     let rig = labelled_role(&ui, "Rig", Some(SemanticsRole::Tab));
@@ -432,9 +476,13 @@ DockTabBar(active <=> active, tabs: [
     press(&mut ui, KeyCode::Arrow(NavDirection::Left));
     assert_eq!(ui.tree.focused(), Some(rig));
     let write = commit(&mut ui, "active");
-    assert!(
-        matches!(&write, UiAction::SetPath { mode: EditMode::Absolute(value), .. } if value.as_str() == Some("rig"))
-    );
+    assert!(matches!(
+        &write,
+        UiAction::SetPath {
+            mode: EditMode::Absolute(UiValue::U64(2)),
+            ..
+        }
+    ));
     assert!(super::reject(&mut ui, &write));
     tick(&mut ui);
     let native = AccessFrame::read(&ui);
@@ -447,19 +495,21 @@ DockTabBar(active <=> active, tabs: [
 fn tool_strip_toggle_and_radio_requests_follow_host_acceptance() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/tool_strip.fret"
+import "@fret_ui/studio/components/tool_strip.fret"
 extern enabled: Bool
 extern active: RowKey
 action selected(RowKey) = "studio.tool"
 "#,
         r#"
 ToolStrip(active_key: active, tools: [
-    { id: "move", label: "Move" },
-    { id: "rotate", label: "Rotate" },
-    { id: "snap", label: "Snap", checked: enabled },
-]) { on activate(id) => emit selected(id) }
+    { id: 1u64, label: "Move", icon: null, shortcut: null, checked: null },
+    { id: 2u64, label: "Rotate", icon: null, shortcut: null, checked: null },
+    { id: 3u64, label: "Snap", icon: null, shortcut: null, checked: enabled },
+]) {
+    on activate(id) => emit selected(id)
+}
 "#,
-        &[("enabled", false.into()), ("active", "move".into())],
+        &[("enabled", false.into()), ("active", 1_u64.into())],
     );
     let [move_tool, rotate, toggle] = ["Move", "Rotate", "Snap"]
         .map(|label| labelled_role(&ui, label, Some(SemanticsRole::Button)));
@@ -467,35 +517,40 @@ ToolStrip(active_key: active, tools: [
     assert_eq!(baseline.node(toggle).toggled(), Some(Toggled::False));
     ui.pump_until_settled().unwrap();
     let active_color = ui.tree.style(move_tool).unwrap().background;
-    let actions = |ui: &mut FretTester, name: &str| {
+    let idle_color = ui.tree.style(rotate).unwrap().background;
+    assert_ne!(active_color, idle_color);
+    let actions = |ui: &mut FretTester, key| {
         let actions = ui.take_output().actions;
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(value), seat: SeatId::PRIMARY, .. }]
-            if ui.store.action_interner().resolve(*action) == Some("studio.tool") && value.as_str() == Some(name)),
+            if ui.store.action_interner().resolve(*action) == Some("studio.tool") && *value == UiValue::U64(key)),
             "{actions:?}"
         );
     };
     baseline.perform(&mut ui, toggle, Action::Click);
-    actions(&mut ui, "snap");
+    actions(&mut ui, 3);
     assert_eq!(
         AccessFrame::read(&ui).node(toggle).toggled(),
         Some(Toggled::False)
     );
     click(&mut ui, rotate);
-    actions(&mut ui, "rotate");
+    actions(&mut ui, 2);
+    let point = center(&ui, rotate);
+    move_to(&mut ui, point, [0.0, 0.0]);
     ui.pump_until_settled().unwrap();
     assert_eq!(ui.tree.style(move_tool).unwrap().background, active_color);
-    assert!(!ui.tree.pseudo_state(rotate).contains(PseudoState::SELECTED));
+    assert_eq!(ui.tree.style(rotate).unwrap().background, idle_color);
     let active = ui.store.path("active");
     let enabled = ui.store.path("enabled");
-    assert!(ui.store.set(active, "rotate".into()));
+    assert!(ui.store.set(active, 2_u64.into()));
     assert!(ui.store.set(enabled, true.into()));
     tick(&mut ui);
     assert_eq!(
         AccessFrame::read(&ui).node(toggle).toggled(),
         Some(Toggled::True)
     );
-    assert!(ui.tree.pseudo_state(rotate).contains(PseudoState::SELECTED));
+    assert_eq!(ui.tree.style(rotate).unwrap().background, active_color);
+    assert_eq!(ui.tree.style(move_tool).unwrap().background, idle_color);
     assert!(ui.take_output().actions.is_empty());
 }
 
@@ -503,27 +558,30 @@ ToolStrip(active_key: active, tools: [
 fn narrow_rtl_dock_reveals_the_last_tab_and_preserves_the_insertion_edge_on_close_veto() {
     let mut ui = mount(
         r#"
-import "@fret-ui/studio/components/dock_tab_bar.fret"
+import "@fret_ui/studio/components/dock_tab_bar.fret"
 extern active: RowKey?
-action close_tab(TabCloseRequest)
+action close_tab(RowKey)
 "#,
         r#"
-DockTabBar(active <=> active, tabs: [
-    { id: "scene", label: "Scene overview" },
-    { id: "materials", label: "Material library" },
-    { id: "animation", label: "Animation", closable: true, reorder_target: "before" },
-]) {
-    root { width: 184px }
-    on close(request) => emit close_tab(request)
+DockTabBar(
+    active <=> active,
+    tabs: [
+    { id: 1u64, label: "Scene overview" },
+    { id: 2u64, label: "Material library" },
+    { id: 3u64, label: "Animation", closable: true, reorder_target: .Before },
+],
+    w: 184px,
+) {
+    on close(key: key) => emit close_tab(key)
 }
 "#,
-        &[("active", "scene".into())],
+        &[("active", 1_u64.into())],
     );
 
     let first = labelled_role(&ui, "Scene overview", Some(SemanticsRole::Tab));
     let last = labelled_role(&ui, "Animation", Some(SemanticsRole::Tab));
-    let strip = keyed(&ui, "dock_strip");
-    assert!(ui.tree.scroll_limit(strip)[0] > 0.0);
+    let viewport = part(&ui, "viewport");
+    assert!(ui.tree.scroll_limit(viewport)[0] > 0.0);
     assert!(ui.tree.set_focus_in(ui.root(), first));
     press(&mut ui, KeyCode::End);
     assert_eq!(ui.tree.focused(), Some(last));

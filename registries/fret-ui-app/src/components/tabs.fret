@@ -5,7 +5,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 
 import { Icons } from "@fret_ui/icons"
 
-import { AppControl, FocusSkin } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
 export struct TabItem {
     id: RowKey,
@@ -13,6 +13,37 @@ export struct TabItem {
     disabled: Bool = false,
     content: String = "",
     closable: Bool = false
+}
+
+skin TabSkin {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.xs
+    radius: $AppTokens.radius.xs
+    border: { width: 1px, color: #00000000 }
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_sm
+    font_weight: 500
+    color: $AppTokens.text.primary
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .selected {
+        bg: $AppTokens.surface.raised
+        border_color: $AppTokens.border.default
+    }
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focused && !.selected && !.disabled && !.pressed {
+        bg: $AppTokens.status.info_tint
+        border_color: $AppTokens.status.info
+        border_style: .dashed
+    }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
+    ...FocusSkin
 }
 
 export component Tabs(
@@ -26,8 +57,10 @@ export component Tabs(
 ) wraps headless::Tabs {
     event change(RowKey)
     event close(RowKey)
+    let vertical = orientation == "vertical"
     flow(
-        dir: orientation == "vertical" ? .row : .col,
+        key: "tabs",
+        dir: vertical ? .row : .col,
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
@@ -37,42 +70,51 @@ export component Tabs(
         indicator_duration: $env.prefers_reduced_motion ? 0 : indicator_duration,
         a11y_label: label,
     ) as export part root: Skin<Paint> {
+        on close(key: key) => emit self::close(key)
         on change => {
             if let key = selected {
                 emit self::change(key)
             }
         }
         scroll_view(
-            w: orientation == "vertical" ? 160dp : 100%,
-            h: orientation == "vertical" ? 240dp : 64dp,
-            axis: orientation == "vertical" ? .y : .x,
+            key: "tabs_list",
+            w: vertical ? 160dp : 100%,
+            h: vertical ? 240dp : clamp(0dp, .fit, 80dp),
+            axis: vertical ? .y : .x,
+            pad: $AppTokens.space.xs,
+            bg: $AppTokens.surface.elevated,
+            border: { width: 1px, color: $AppTokens.border.subtle },
+            radius: $AppTokens.radius.md,
             focusable: false,
             a11y_label: label,
         ) as export part strip: Skin<Paint> {
-            flow(w: 100%, dir: orientation == "vertical" ? .col : .row, gap: $AppTokens.space.xs) {
+            flow(w: vertical ? 100% : .fit, dir: vertical ? .col : .row, gap: $AppTokens.space.xs) {
                 slot tabs {
                     for tab in items key tab.id {
                         row(
-                            w: .fit,
-                            skin: AppControl,
+                            key: "tab",
+                            w: vertical ? 100% : clamp(72px, .fit, .unbounded),
+                            skin: TabSkin,
+                            align_x: .center,
                             align_y: .center,
                             item_key: tab.id,
                             closable: tab.closable,
                             disabled: tab.disabled,
+                            hit: .opaque,
                             a11y_label: tab.label,
                         ) as export part tab: Skin<Paint, Typography> {
-                            // Base routes close requests to the keyed tab or its close part.
-                            on close => emit self::close(tab.id)
-                            text(tab.label, selectable: false)
+                            text(tab.label, key: "tab_label", selectable: false)
                             if tab.closable {
                                 frame(
+                                    key: "tab_close",
                                     w: 24px,
                                     h: 24px,
                                     skin: FocusSkin,
                                     item_key: tab.id,
                                     a11y_label: f"Close {tab.label}",
                                 ) as export part close: Skin<Paint> {
-                                    on close => emit self::close(tab.id)
+                                    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+                                    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
                                     icon(
                                         $Icons.close,
                                         size: 14px,
@@ -86,8 +128,8 @@ export component Tabs(
                     }
                 }
                 frame(
-                    w: 0px,
-                    h: 2px,
+                    w: vertical ? 2px : 0px,
+                    h: vertical ? 0px : 2px,
                     bg: $AppTokens.accent.selection,
                     a11y: .decorative,
                     hit: .none,
@@ -95,8 +137,15 @@ export component Tabs(
             }
         }
         for tab in items key tab.id {
-            col(w: 100%, gap: $AppTokens.space.sm, item_key: tab.id, a11y_label: tab.label)
-                as export part panel: Skin<Paint, Typography> {
+            col(
+                w: vertical ? 1fr : 100%,
+                gap: $AppTokens.space.sm,
+                item_key: tab.id,
+                a11y_label: tab.label,
+            ) as export part panel: Skin<Paint, Typography> {
+                when .focus_visible {
+                    outline: { width: 2px, offset: -2px, color: $AppTokens.border.focus }
+                }
                 slot panel(tab: tab) {
                     text(tab.content, selectable: true)
                 }

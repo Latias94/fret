@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow", "DataTable"], "viewport": [720, 820]}
+// fret-story {"schema": 1, "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "WorkbenchInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow", "DataTable"], "viewport": [720, 820]}
 @fret(1)
 @story("studio.editors")
 
@@ -78,6 +78,19 @@ export component Story() {
         }
         studio::PropertyGroup(label: "Material")
         studio::PropertyInspector()
+        studio::WorkbenchInspector(
+            h: 156dp,
+            model: {
+                targets: [2u64],
+                groups: [
+                    {
+                        id: 8u64,
+                        label: "Visibility",
+                        fields: [{ id: 9u64, label: "Visible in editor", value: .Boolean(true) }],
+                    },
+                ],
+            },
+        )
         studio::PreviewInspector()
         studio::PreviewAssetRow()
         studio::WorkbenchOutliner(items: scene, query <=> query)
@@ -97,7 +110,7 @@ export component Story() {
 }
 
 component SceneRows() wraps headless::TreeView {
-    col(w: 100%, gap: 2dp, a11y_label: "Scene row examples") {
+    col(w: 100%, gap: 2dp, a11y_label: "Scene row examples") as part content {
         studio::OutlinerRow(row_key: 1u64, label: "Scene") as part item = item
         studio::TreeOutlinerRow(item: { id: 5u64, label: "Object" }) as part item = item
         studio::WorkbenchOutlinerRow(item: { id: 6u64, label: "Object" }) as part item = item

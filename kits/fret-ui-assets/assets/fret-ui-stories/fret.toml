@@ -1,0 +1,44 @@
+[package]
+name = "@fret_ui/stories"
+version = "1.0.0"
+role = "library"
+
+[dependencies]
+"@fret_ui/app" = { path = "../fret-ui-app" }
+"@fret_ui/game" = { path = "../fret-ui-game" }
+"@fret_ui/hud_recipes" = { path = "../recipes/hud" }
+"@fret_ui/icons" = { path = "../fret-ui-icons" }
+"@fret_ui/studio" = { path = "../fret-ui-studio" }
+
+[exports]
+"." = "src/index.fret"
+"./index.fret" = "src/index.fret"
+"./app/_collections_page.fret" = "src/app/_collections_page.fret"
+"./app/_command_palette.fret" = "src/app/_command_palette.fret"
+"./app/_craft_page.fret" = "src/app/_craft_page.fret"
+"./app/collections.fret" = "src/app/collections.fret"
+"./app/controls.fret" = "src/app/controls.fret"
+"./app/craft.fret" = "src/app/craft.fret"
+"./app/datetime.fret" = "src/app/datetime.fret"
+"./app/overlays.fret" = "src/app/overlays.fret"
+"./app/pin_input.fret" = "src/app/pin_input.fret"
+"./app/surfaces.fret" = "src/app/surfaces.fret"
+"./app/tag_input.fret" = "src/app/tag_input.fret"
+"./app/virtual_collections.fret" = "src/app/virtual_collections.fret"
+"./app/workspace.fret" = "src/app/workspace.fret"
+"./coexistence.fret" = "src/coexistence.fret"
+"./game/combat_and_rpg.fret" = "src/game/combat_and_rpg.fret"
+"./game/hud_kit_suite.fret" = "src/game/hud_kit_suite.fret"
+"./game/pause_menu.fret" = "src/game/pause_menu.fret"
+"./game/tactical_hud.fret" = "src/game/tactical_hud.fret"
+"./game/transition_curtain.fret" = "src/game/transition_curtain.fret"
+"./hud/mission.fret" = "src/hud/mission.fret"
+"./studio/canvas_workspace.fret" = "src/studio/canvas_workspace.fret"
+"./studio/editors.fret" = "src/studio/editors.fret"
+"./studio/inspector_scale.fret" = "src/studio/inspector_scale.fret"
+"./studio/tools.fret" = "src/studio/tools.fret"
+"./studio/vector_scrub.fret" = "src/studio/vector_scrub.fret"
+"./studio/workspace.fret" = "src/studio/workspace.fret"
+
+[assets]
+include = ["assets/timeline_curve.svg"]

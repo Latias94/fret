@@ -1,0 +1,19 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+export component Skeleton(
+    round: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    frame(
+        w: 100%,
+        h: $AppDensityTokens.control.height,
+        radius: round ? $AppTokens.radius.pill : $AppTokens.radius.sm,
+        bg: $AppTokens.surface.elevated,
+        ...root,
+        hit: .none,
+        a11y: .decorative,
+    ) as export part root: Skin<Paint>
+}

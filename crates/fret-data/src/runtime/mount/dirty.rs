@@ -32,8 +32,8 @@ impl Features {
         for prop in props {
             let name = bundle.string(prop.binding.name).unwrap_or_default();
             features |= match name {
-                "disabled" => Self::DISABLED,
-                "aria_invalid" => Self::INVALID,
+                "disabled" | "read_only" | "readonly" | "selected" | "checked" => Self::DISABLED,
+                "aria_invalid" | "a11y_invalid" => Self::INVALID,
                 "skin" => Self::SKIN,
                 "@portal:to" => Self::PORTAL,
                 "@focus:request" => Self::FOCUS_REQUEST,
@@ -404,6 +404,7 @@ impl DirectionSource {
 
 #[derive(Default)]
 struct Directions {
+    root: Direction,
     sources: FxHashMap<NodeId, (DirectionSource, SmallVec<[NodeId; 2]>)>,
     surfaces: FxHashMap<NodeId, (Direction, SmallVec<[NodeId; 2]>)>,
     resolved: FxHashMap<NodeId, Direction>,
@@ -411,7 +412,10 @@ struct Directions {
 
 impl Directions {
     fn new(tree: &UiTree, nodes: impl Iterator<Item = NodeId>) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            root: tree.root_direction(),
+            ..Self::default()
+        };
         for node in nodes {
             result
                 .resolved
@@ -459,7 +463,11 @@ impl Directions {
                 }
             }
         }
-        if surface_changed {
+        let root_changed = self.root != tree.root_direction();
+        if root_changed {
+            self.root = tree.root_direction();
+        }
+        if surface_changed || root_changed {
             for (&surface, (prior, sites)) in &mut self.surfaces {
                 let next = style::layout_direction(tree, surface);
                 if *prior != next {
@@ -467,6 +475,30 @@ impl Directions {
                     for &site in sites.iter() {
                         visit(site);
                     }
+                }
+            }
+        }
+        if reparented {
+            *self = Self::new(tree, self.resolved.keys().copied());
+        }
+    }
+
+    fn note_node_changed(&mut self, tree: &UiTree, node: NodeId, mut changed: impl FnMut(NodeId)) {
+        let Some((prior, sites)) = self.sources.get_mut(&node) else {
+            return;
+        };
+        let next = DirectionSource::sample(tree, node);
+        if *prior == next {
+            return;
+        }
+        let reparented = prior.parent != next.parent;
+        *prior = next;
+        for &site in sites.iter() {
+            if let Some(previous) = self.resolved.get_mut(&site) {
+                let next_dir = style::layout_direction(tree, site);
+                if *previous != next_dir {
+                    *previous = next_dir;
+                    changed(site);
                 }
             }
         }
@@ -982,7 +1014,12 @@ impl Invalidation {
                         target,
                     );
                 }
-                if prop.binding.pool != 0 {
+                if prop.binding.pool != 0
+                    || matches!(
+                        mount.bundle.string(prop.binding.name),
+                        Some("backdrop_blur" | "scrim_blur")
+                    )
+                {
                     push(&mut link.readers.env, target);
                 }
                 if typography::metric_tokens(&mount.bundle, prop.binding)
@@ -1010,7 +1047,7 @@ impl Invalidation {
                         link.dag(dag, Some(caller.instance), caller.theme_parent, target);
                     }
                 }
-                link.pseudo(index, target, false);
+                link.pseudo(index, target, true);
                 link.theme(caller.theme_parent, target);
                 link.direction(Some(index), target);
                 push(&mut link.readers.env, target);
@@ -1203,8 +1240,18 @@ impl Invalidation {
     }
 
     #[cfg(feature = "source")]
+    pub(super) fn reads_path(&self, path: PathId) -> bool {
+        self.subscription
+            .as_ref()
+            .is_some_and(|subscription| subscription.reads(path))
+    }
+
+    #[cfg(feature = "source")]
     pub(super) fn has_pending_values(&self, store: &DataStore) -> bool {
         self.paths_changed()
+            || self
+                .locale
+                .is_some_and(|locale| locale != LocaleKey::sample(store))
             || self.subscription.as_ref().is_some_and(|subscription| {
                 store
                     .staged_paths_since(0)
@@ -1293,15 +1340,38 @@ impl Invalidation {
         let exits = tree.has_pending_selector_changes(|node| {
             mount.node_index(*node).is_some() && tree.is_exiting_snapshot(*node)
         });
-        for node in tree.drain_pseudo_dirty(|node| {
+        let matches = |node: &NodeId| {
             self.readers.pseudo.contains_key(node) || mount.node_index(*node).is_some()
-        }) {
+        };
+        let mut mark = |node: NodeId| {
             if let Some(targets) = self.readers.pseudo.get(&node) {
                 self.work.extend(targets);
             }
             if exits && let Some(index) = mount.node_index(node) {
                 self.work.nodes.insert(index);
             }
+        };
+        for node in tree.drain_pseudo_dirty(matches) {
+            mark(node);
+        }
+        for node in tree.drain_state_attr_changes(matches) {
+            mark(node);
+        }
+    }
+
+    pub(super) fn watch_state_attrs(&self, tree: &mut UiTree) {
+        const ATTRS: [&str; 8] = [
+            "data-active",
+            "data-dragging",
+            "data-scrubbing",
+            "data-drop-target",
+            "data-invalid",
+            "data-disabled",
+            "data-state",
+            "data-autoplay",
+        ];
+        for &node in self.readers.pseudo.keys() {
+            tree.watch_state_attrs(node, ATTRS);
         }
     }
 
@@ -1363,6 +1433,16 @@ impl Invalidation {
         if let Some(readers) = self.readers.parameters.get(&(frame, slot)) {
             self.work.extend(readers);
         }
+    }
+
+    pub(super) fn direction_changed(&mut self, tree: &UiTree, node: NodeId) {
+        let work = &mut self.work;
+        let readers = &self.readers.direction;
+        self.direction.note_node_changed(tree, node, |site| {
+            if let Some(targets) = readers.get(&site) {
+                work.extend(targets);
+            }
+        });
     }
 
     pub(super) fn theme_changed(&mut self, index: usize) {

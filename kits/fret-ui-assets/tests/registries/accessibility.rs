@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{ExpectedWrite, accept_write, mount_registry_fixture};
+use super::{ExpectedWrite, accept_write, mount_registry_fixture, package_fixtures::part};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Action, Live, Orientation, Role, Toggled, TreeId, TreeUpdate},
@@ -21,15 +21,17 @@ fn mount(store: DataStore, body: &str) -> FretTester {
         r#"
         @fret(1)
 
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/light.fret"
+        import "@fret_ui/app/index.fret"
+        import {{ AppTokens }} from "@fret_ui/app/themes/light.fret"
         action password_submit() = "password.submit"
-        extern selected: String?
+        extern selected: RowKey?
+        extern readonly options: List<ChoiceItem>
+        extern readonly axis: String
         extern query: String
         extern notes: String
         extern dialog_open: Bool = "open"
         extern readonly progress: Number?
-        template Main {{
+        export component Main() {{
             {body}
         }}
         "#
@@ -43,6 +45,7 @@ fn settle(ui: &mut FretTester) {
     ui.pump(Duration::from_millis(250)).unwrap();
 }
 
+#[track_caller]
 fn one(ui: &FretTester, finder: Finder<'_>) -> NodeId {
     let nodes = finder.find(&ui.snapshot());
     let [id] = nodes.as_slice() else {
@@ -112,9 +115,9 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     let selected = store.path("selected");
     let orientation = store.path("axis");
     let options = [
-        ("draft", "Draft", false),
-        ("blocked", "Blocked", true),
-        ("high", "High", false),
+        (1u64, "Draft", false),
+        (2u64, "Blocked", true),
+        (3u64, "High", false),
     ]
     .map(|(id, label, disabled)| {
         UiValue::Object(
@@ -129,31 +132,21 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         )
     });
     assert!(store.set(items, UiValue::List(options.into())));
-    assert!(store.set(selected, "high".into()));
+    assert!(store.set(selected, 3u64.into()));
     assert!(store.set(orientation, "vertical".into()));
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            button &before {
-                key: "before"
-                value: "Before"
-            }
-            RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
-            button &after {
-                key: "after"
-                value: "After"
-            }
-            box &pressed_color {
-                key: "pressed_color"
-                bg: $(accent.subtle)
-            }
-        }
-        "#,
+col() {
+    button &before(key: "before", a11y_label: "Before")
+    RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
+    button &after(key: "after", a11y_label: "After")
+    frame &pressed_color(key: "pressed_color", bg: $AppTokens.accent.subtle)
+}
+"#,
     );
     let group = one(&ui, Finder::Key("radio_options"));
-    let label = one(&ui, Finder::Key("radio_group_label"));
+    let label = part(&ui, "label");
     let [draft, disabled, high] = *Finder::Role(SemanticsRole::RadioButton)
         .find(&ui.snapshot())
         .as_slice()
@@ -200,14 +193,11 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         &mut ui,
         group,
         selected,
-        "draft",
-        ExpectedWrite::Base("high".into()),
+        1u64,
+        ExpectedWrite::Base(3u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
-    assert_eq!(
-        ui.store.get(selected).and_then(UiValue::as_str),
-        Some("draft")
-    );
+    assert_eq!(ui.store.get(selected), Some(&UiValue::U64(1)));
     let updated = project(&mut a11y, &ui);
     assert_eq!(updated.focus, access_id(&a11y, draft));
     assert_eq!(
@@ -231,8 +221,8 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         &mut ui,
         group,
         selected,
-        "high",
-        ExpectedWrite::Base("draft".into()),
+        3u64,
+        ExpectedWrite::Base(1u64.into()),
         (ChangeSource::Keyboard, ChangeReason::StepKey),
     );
 
@@ -258,13 +248,19 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     const SECRET: &str = "F6a-private-draft";
     let mut ui = mount(
         DataStore::new(),
-        r#"PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) { on submit => emit password_submit() }"#,
+        r#"state password: Secret<String> = ""
+PasswordInput(value <=> password, label: "Preview password", error: "Password is required", show_submit: true) {
+    on submit => emit password_submit()
+}"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
-    let button = one(&ui, Finder::Key("password_submit"));
+    let button = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Submit")),
+    );
     let label = one(&ui, Finder::Key("field_label"));
     let error = one(&ui, Finder::Key("field_hint"));
-    let error_message = one(&ui, Finder::Key("field_error"));
+    let error_message = part(&ui, "error");
     assert!(ui.tree.set_focus_in(ui.root(), input));
     assert!(ui.dispatch(InputEvent::TextCommit(SECRET.into())).consumed);
     assert!(ui.tree.set_text_selection_utf16(input, [0, SECRET.len()]));
@@ -302,7 +298,8 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
 
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let keyboard = ui.take_output();
-    ui.click(&Finder::Key("password_submit"), true).unwrap();
+    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), SECRET);
+    ui.click(&Finder::Id(button), true).unwrap();
     let pointer = ui.take_output();
     for (output, node, kind) in [
         (keyboard, input, ChangeSource::Keyboard),
@@ -322,9 +319,12 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
     let mut ui = mount(store, r#"SearchInput(query <=> query, match_count: 2)"#);
-    let input = one(&ui, Finder::Key("search_input"));
-    let clear = one(&ui, Finder::Key("search_clear"));
-    let count = one(&ui, Finder::Key("search_match_count"));
+    let input = part(&ui, "input");
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
+    let count = part(&ui, "count");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     assert!(published(&update, &a11y, clear).supports_action(Action::Click));
@@ -332,9 +332,14 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert_eq!(count.role(), Role::Status);
     assert_eq!(count.live(), Some(Live::Polite));
 
-    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
+    ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
-    assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
+    assert_eq!(
+        ui.tree.text_edit(input).unwrap().draft(),
+        "",
+        "{:?}",
+        ui.tree.pending_actions()
+    );
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
     accept_write(
         &mut ui,
@@ -345,7 +350,11 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         (ChangeSource::Mouse, ChangeReason::Typing),
     );
     assert_eq!(ui.tree.focused(), Some(input));
-    assert!(Finder::Key("search_clear").find(&ui.snapshot()).is_empty());
+    assert!(
+        Finder::Label("Clear search")
+            .find(&ui.snapshot())
+            .is_empty()
+    );
     assert!(ui.dispatch(InputEvent::TextCommit("jpeg".into())).consumed);
     accept_write(
         &mut ui,
@@ -396,7 +405,10 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
         ExpectedWrite::Native,
         (ChangeSource::Keyboard, ChangeReason::Typing),
     );
-    let clear = one(&ui, Finder::Key("search_clear"));
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(clear));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
@@ -416,14 +428,13 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let mut store = DataStore::new();
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
-    let mut ui = mount(
-        store,
-        r#"SearchInput(query <=> query) { root { width: 240px } }"#,
-    );
-    let input = one(&ui, Finder::Key("search_input"));
+    let mut ui = mount(store, r#"SearchInput(query <=> query, w: 240px)"#);
+    let input = part(&ui, "input");
     assert!(ui.tree.set_focus_in(ui.root(), input));
-    let clear = one(&ui, Finder::Key("search_clear"));
-    let hit = one(&ui, Finder::Key("search_clear_hit"));
+    let clear = one(
+        &ui,
+        Finder::Role(SemanticsRole::Button).and(Finder::Label("Clear search")),
+    );
     let bounds = ui.tree.visual_bounds(clear).unwrap();
     let point = [
         bounds.x + bounds.width / 2.0,
@@ -439,7 +450,7 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     let marked = ui.tree.marked_range_utf16(input);
     assert!(marked.is_some());
 
-    assert_eq!(ui.tree.hit_test(ui.root(), point), Some(hit));
+    assert_eq!(ui.tree.hit_test(ui.root(), point), Some(clear));
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
@@ -449,7 +460,7 @@ fn search_clear_pointer_cancel_preserves_preedit_and_keyboard_space_clears() {
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
     assert!(ui.take_output().actions.is_empty());
 
-    ui.click(&Finder::Key("search_clear_hit"), true).unwrap();
+    ui.click(&Finder::Id(clear), true).unwrap();
     assert_eq!(ui.tree.marked_range_utf16(input), marked);
     assert!(ui.take_output().actions.is_empty());
     key(&mut ui, KeyCode::Escape, Modifiers::default());
@@ -485,9 +496,9 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
         r#"ConfirmDialog(open <=> dialog_open, title: "Clear notes?")"#,
     );
     settle(&mut ui);
-    let panel = one(&ui, Finder::Key("dialog_panel"));
+    let panel = part(&ui, "content");
     let controller = one(&ui, Finder::Key("confirm_dialog"));
-    let cancel = one(&ui, Finder::Key("confirm_dialog_cancel"));
+    let cancel = part(&ui, "safe_action");
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     let dialog = published(&update, &a11y, panel);
@@ -500,8 +511,7 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
             .is_empty()
     );
     assert_eq!(ui.tree.focused(), Some(cancel));
-    ui.click(&Finder::Key("confirm_dialog_cancel"), true)
-        .unwrap();
+    ui.click(&Finder::Id(cancel), true).unwrap();
     accept_write(
         &mut ui,
         controller,
@@ -542,9 +552,7 @@ fn alert_dialog_omits_redundant_description_and_keeps_distinct_copy() {
         assert_eq!(dialog.labelled_by().len(), 1);
         assert_eq!(dialog.described_by().len(), usize::from(expected));
         assert_eq!(
-            Finder::Key("alert_dialog_description")
-                .find(&ui.snapshot())
-                .len(),
+            Finder::Key("dialog_description").find(&ui.snapshot()).len(),
             usize::from(expected)
         );
     }
@@ -555,13 +563,13 @@ fn spark_and_capacity_meters_publish_normalized_percentages() {
     let mut ui = mount(
         DataStore::new(),
         r#"
-        col {
-            SparkBar(label: "Throughput", value: 50, max: 50)
-            CapacityMeter(label: "Storage", value: 50, max: 50)
-            CapacityMeter(label: "Partial", value: 10, max: 50)
-            SparkBar(label: "Unavailable", value: 50, max: 0, value_text: "No capacity")
-        }
-        "#,
+col() {
+    SparkBar(label: "Throughput", value: 50, max: 50)
+    CapacityMeter(label: "Storage", value: 50, max: 50)
+    CapacityMeter(label: "Partial", value: 10, max: 50)
+    SparkBar(label: "Unavailable", value: 50, max: 0, value_text: "No capacity")
+}
+"#,
     );
     settle(&mut ui);
     let mut a11y = bridge();
@@ -582,8 +590,8 @@ fn spark_and_capacity_meters_publish_normalized_percentages() {
         assert_eq!(meter.max_numeric_value(), Some(100.0));
         assert_eq!(meter.value(), Some(reading));
         assert!(ui.snapshot().nodes.iter().any(|node| matches!(
-            ui.tree.kind(node.id),
-            Some(fret_core::NodeKind::Text(value)) if value == reading
+            ui.tree.text_content(node.id),
+            Some(fret_core::text::TextContent::Plain(value)) if value == reading
         )));
     }
 }
@@ -592,19 +600,18 @@ fn spark_and_capacity_meters_publish_normalized_percentages() {
 fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
     let mut store = DataStore::new();
     let progress = store.path("progress");
-    assert!(store.set(progress, 64.into()));
+    assert!(store.set(progress, 64.0.into()));
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            ProgressBar(label: "Export", value: progress)
-            Alert(title: "Export rejected", tone: Danger)
-            Alert(title: "Export queued", tone: Info)
-        }
-        "#,
+col() {
+    ProgressBar(label: "Export", value: progress)
+    Alert(title: "Export rejected", tone: .Danger)
+    Alert(title: "Export queued", tone: .Info)
+}
+"#,
     );
-    let bar = one(&ui, Finder::Key("progress_bar"));
+    let bar = one(&ui, Finder::Role(SemanticsRole::ProgressIndicator));
     let danger = one(&ui, Finder::Role(SemanticsRole::Alert));
     let info = one(&ui, Finder::Role(SemanticsRole::Status));
     let mut a11y = bridge();
@@ -629,7 +636,8 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
     let indeterminate = published(&update, &a11y, bar);
     assert_eq!(indeterminate.role(), Role::ProgressIndicator);
     assert_eq!(indeterminate.numeric_value(), None);
-    assert_eq!(indeterminate.label(), Some("Export: In progress"));
+    assert_eq!(indeterminate.label(), Some("Export"));
+    assert_eq!(indeterminate.value(), Some("In progress"));
 }
 
 #[test]
@@ -640,20 +648,16 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
     let mut ui = mount(
         store,
         r#"
-        box {
-            flex-direction: "column"
-            TextArea(value <=> notes, commit: "blur")
-            button &after {
-                key: "after"
-                value: "After"
-            }
-        }
-        "#,
+col() {
+    TextArea(value <=> notes, commit: "blur")
+    button &after(key: "after", a11y_label: "After")
+}
+"#,
     );
     let editor = one(&ui, Finder::Key("text_area"));
-    let frame = one(&ui, Finder::Key("text_area_frame"));
+    let frame = part(&ui, "frame");
     let after = one(&ui, Finder::Key("after"));
-    ui.click(&Finder::Key("text_area"), true).unwrap();
+    ui.click(&Finder::Id(editor), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(ring_width(&ui, frame), 3.0);
@@ -699,17 +703,17 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
 
 #[test]
 fn date_field_and_date_time_picker_error_text_is_selectable() {
-    let source = r#"
-        @fret(1)
+    let source = r#"@fret(1)
 
-        import "@fret-ui/app/components/date_field.fret"
-        import "@fret-ui/app/components/date_time_picker.fret"
-        import "@fret-ui/app/themes/light.fret"
-        template Main {
-            col {
-                DateField(
-                    label: "Release date",
-                    view: {
+import { DateField } from "@fret_ui/app/components/date_field.fret"
+
+import { DateTimePicker } from "@fret_ui/app/components/date_time_picker.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+export component Main() {
+    col() {
+        DateField(label: "Release date", view: {
                         value: "2026-04-15",
                         separator: "-",
                         segments: [
@@ -719,11 +723,8 @@ fn date_field_and_date_time_picker_error_text_is_selectable() {
                         ],
                         invalid: true,
                         error: "Release date is out of range",
-                    },
-                )
-                DateTimePicker(
-                    label: "Publish window",
-                    view: {
+                    })
+        DateTimePicker(label: "Publish window", view: {
                         value: "2026-04-15T09:30",
                         draft: null,
                         date: {
@@ -749,11 +750,10 @@ fn date_field_and_date_time_picker_error_text_is_selectable() {
                         calendar: { month: "2026-04", label: "April 2026", weekdays: [], rows: [] },
                         invalid: true,
                         error: "Publish window must be in the future",
-                    },
-                )
-            }
-        }
-    "#;
+                    })
+    }
+}
+"#;
     let mut ui = mount_registry_fixture(
         "app",
         "Main",
@@ -764,15 +764,14 @@ fn date_field_and_date_time_picker_error_text_is_selectable() {
     settle(&mut ui);
     let text_node = |expected: &str| {
         let matches: Vec<NodeId> = ui
-            .snapshot()
-            .nodes
-            .iter()
-            .filter_map(|node| {
+            .mounted()
+            .unwrap()
+            .live_nodes()
+            .filter(|&node| {
                 matches!(
-                    ui.tree.kind(node.id),
-                    Some(fret_core::NodeKind::Text(content)) if content.as_str() == expected
+                    ui.tree.text_content(node),
+                    Some(fret_core::text::TextContent::Plain(content)) if content == expected
                 )
-                .then_some(node.id)
             })
             .collect();
         let [id] = matches.as_slice() else {

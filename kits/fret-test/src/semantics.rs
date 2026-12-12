@@ -13,6 +13,8 @@ use fret_render::Rect;
 /// Selects nodes from a redacted public semantic snapshot.
 #[derive(Debug)]
 pub enum Finder<'a> {
+    /// A live node resolved through a mounted component or controller contract.
+    Id(NodeId),
     Key(&'a str),
     TestId(&'a str),
     Label(&'a str),
@@ -43,6 +45,7 @@ impl Finder<'_> {
 
     fn matches(&self, node: &SnapshotNode, nodes: &HashMap<NodeId, &SnapshotNode>) -> bool {
         match self {
+            Self::Id(id) => node.id == *id,
             Self::Key(key) => node.key.as_deref() == Some(*key),
             Self::TestId(id) => node.semantics.test_id.as_deref() == Some(*id),
             Self::Label(label) => node.semantics.label.as_deref() == Some(*label),
@@ -201,7 +204,12 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
             && !labelled(node)
             && !label.is_some_and(labelled)
         {
-            issue("has actions that need an accessible label");
+            issue(&format!(
+                "has actions that need an accessible label ({:?}, key {:?}, actions {:?})",
+                sem.role,
+                node.key,
+                sem.actions & named_action,
+            ));
         }
     }
     if errors.is_empty() {

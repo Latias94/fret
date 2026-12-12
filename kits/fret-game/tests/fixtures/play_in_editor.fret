@@ -47,7 +47,7 @@ export component PlayInEditor() {
             }
         }
         game_damage_numbers &damage(w: 120px, h: 24px, hit: .none) {
-            text &damage_number("18", item_key: 0u64, w: 64px, h: 24px, overflow: .clip, max_lines: 1, color: $GameTokens.ink, a11y: .decorative)
+            text &damage_number("18", item_key: 0u64, w: 64px, h: 24px, overflow: .clip, max_lines: 1, selectable: false, color: $GameTokens.ink, a11y: .decorative)
                 as part slot
         }
     }

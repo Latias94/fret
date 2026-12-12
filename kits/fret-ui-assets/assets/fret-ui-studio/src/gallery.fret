@@ -1,0 +1,368 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens, studio_dark } from "./themes/dark.fret"
+
+import { studio_light } from "./themes/light.fret"
+
+import { slate_dark } from "./themes/slate_dark.fret"
+
+import { studio_high_contrast } from "./themes/high_contrast.fret"
+
+import { compact, studio_comfortable, touch } from "./themes/density.fret"
+
+import { AssetGrid, AssetItem } from "./components/asset_grid.fret"
+
+import { Breadcrumb, BreadcrumbItem } from "./components/breadcrumb.fret"
+
+import { ColorPickerPopover } from "./components/color_picker_popover.fret"
+
+import { CommandItem, CommandPalette } from "./components/command_palette.fret"
+
+import { MenuBar } from "./components/menu_bar.fret"
+
+import { MenuItem } from "./components/context_menu.fret"
+
+import { DockTab, DockTabBar } from "./components/dock_tab_bar.fret"
+
+import { StudioAction } from "./components/icon_button.fret"
+
+import { InspectorSection } from "./components/inspector_section.fret"
+
+import { LogConsole } from "./components/log_console.fret"
+
+import { NodeGraph } from "./components/node_graph.fret"
+
+import { OutlinerItem } from "./components/outliner_row.fret"
+
+import { PropertyGroup, PropertyRow } from "./components/property_row.fret"
+
+import { ScrubNumber } from "./components/scrub_number.fret"
+
+import { SplitPanel } from "./components/split_panel.fret"
+
+import { StatusBar } from "./components/status_bar.fret"
+
+import {
+    TimelineEditor,
+    TimelineRulerTick,
+    TimelineTrackRow,
+} from "./components/timeline_editor.fret"
+
+import { ToolItem, ToolStrip } from "./components/tool_strip.fret"
+
+import { Vec3, Vec3Row } from "./components/vec3_row.fret"
+
+import { WorkbenchOutliner } from "./components/workbench_outliner.fret"
+
+import { PreviewInspector } from "./components/workbench_preview.fret"
+
+export enum GalleryPalette { Dark, Light, Slate, HighContrast }
+
+export enum GalleryDensity { Compact, Comfortable, Touch }
+
+struct PaletteChoice {
+    id: GalleryPalette;
+    label: String
+}
+
+struct DensityChoice {
+    id: GalleryDensity;
+    label: String
+}
+
+const palettes: List<PaletteChoice> = [
+    { id: .Dark, label: "Dark" },
+    { id: .Light, label: "Light" },
+    { id: .Slate, label: "Slate" },
+    { id: .HighContrast, label: "High contrast" },
+]
+
+const densities: List<DensityChoice> = [
+    { id: .Compact, label: "Compact" },
+    { id: .Comfortable, label: "Comfortable" },
+    { id: .Touch, label: "Touch" },
+]
+
+const scene_path: List<BreadcrumbItem> = [
+    { id: 1u64, label: "Project" },
+    { id: 2u64, label: "Scenes" },
+    { id: 3u64, label: "Observatory" },
+]
+
+const scene_objects: List<OutlinerItem> = [
+    { id: 1u64, label: "Observatory", branch: true, expanded: true, glyph: $Icons.scene },
+    { id: 2u64, label: "Camera", indent: 12dp, glyph: $Icons.camera },
+    { id: 3u64, label: "Telescope", indent: 12dp, glyph: $Icons.mesh, selected: true },
+    { id: 4u64, label: "Key light", indent: 12dp, glyph: $Icons.light },
+]
+
+const scene_assets: List<AssetItem> = [
+    { id: 1u64, label: "Telescope", kind_label: "Mesh", icon: $Icons.mesh },
+    { id: 2u64, label: "Brushed metal", kind_label: "Material", icon: $Icons.material },
+    { id: 3u64, label: "Night sky", kind_label: "Texture", icon: $Icons.texture },
+]
+
+const viewport_tools: List<ToolItem> = [
+    { id: 1u64, label: "Select", icon: $Icons.check, shortcut: "Q", checked: false },
+    { id: 2u64, label: "Move", icon: $Icons.arrow_right, shortcut: "W", checked: false },
+    { id: 3u64, label: "Rotate", icon: $Icons.refresh, shortcut: "E", checked: false },
+]
+
+const workspace_tabs: List<DockTab> = [
+    { id: 1u64, label: "Viewport" },
+    { id: 2u64, label: "Material graph", dirty: true },
+]
+
+const tracks: List<TimelineTrackRow> = [
+    { id: "1", label: "Telescope", top: 0dp, height: 24dp, group: true },
+    { id: "2", label: "Rotation", top: 24dp, height: 24dp, child: true, selected: true },
+]
+
+const ticks: List<TimelineRulerTick> = [
+    { id: "0", x: 0dp, major: true, label: "0" },
+    { id: "24", x: 72dp, major: true, label: "24" },
+    { id: "48", x: 144dp, major: true, label: "48" },
+    { id: "72", x: 216dp, major: true, label: "72" },
+]
+
+const gallery_commands: List<CommandItem> = [
+    { id: 1u64, label: "Reset position" },
+    { id: 2u64, label: "Open material graph" },
+]
+
+const studio_menus: List<MenuItem> = [
+    { id: 1u64, label: "Scene", items: [{ id: 1u64, label: "Reset position", icon: $Icons.reset }] },
+    {
+        id: 2u64,
+        label: "View",
+        items: [{ id: 2u64, label: "Material graph", icon: $Icons.material }],
+    },
+]
+
+export component Gallery(
+    inout palette: GalleryPalette = .Dark,
+    inout density: GalleryDensity = .Compact,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    state inspector_split: Number = 0.72
+    state outliner_split: Number = 0.26
+    state active_view: RowKey? = 1u64
+    state active_tool: RowKey? = 1u64
+    state commands_open: Bool = false
+    state position: Vec3 = { x: 1.12, y: 0.0, z: -2.48 }
+    state focal_length: Number? = 50.0
+    state keyed: Bool = true
+    state tint: Color = #80ACDE
+    state preview_open: Bool = false
+
+    col(
+        w: 1fr,
+        h: 1fr,
+        bg: $StudioTokens.surface.frame,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        a11y_label: "Studio gallery",
+    )
+        as export part workspace: Skin<Paint>
+        @theme(
+            apply: [
+                palette == .Light ? studio_light : palette == .Slate ? slate_dark : palette == .HighContrast ? studio_high_contrast : studio_dark,
+                density == .Comfortable ? studio_comfortable : density == .Touch ? touch : compact,
+            ],
+        ) {
+        MenuBar(menus: studio_menus) {
+            on select(key) => {
+                if key == 1u64 {
+                    set position = { x: 0.0, y: 0.0, z: 0.0 }
+                } else {
+                    set active_view = 2u64
+                }
+            }
+        }
+        flow(
+            w: 1fr,
+            wrap: true,
+            align_y: .center,
+            gap: $StudioTokens.space.md,
+            pad: $StudioTokens.space.sm,
+        ) {
+            for choice in palettes key choice.id {
+                StudioAction(
+                    label: choice.label,
+                    bg: palette == choice.id ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => set palette = choice.id
+                }
+            }
+            for choice in densities key choice.id {
+                StudioAction(
+                    label: choice.label,
+                    bg: density == choice.id ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                ) {
+                    on activate => set density = choice.id
+                }
+            }
+            CommandPalette(open <=> commands_open, commands: gallery_commands) {
+                on select(key) => {
+                    if key == 1u64 {
+                        set position = { x: 0.0, y: 0.0, z: 0.0 }
+                    } else {
+                        set active_view = 2u64
+                    }
+                }
+            }
+        }
+        SplitPanel(
+            value <=> inspector_split,
+            min_first: 320.0,
+            min_second: 228.0,
+            h: 1fr,
+            label: "Resize inspector",
+        ) {
+            fill first {
+                SplitPanel(
+                    value <=> outliner_split,
+                    min_first: 152.0,
+                    min_second: 240.0,
+                    label: "Resize outliner",
+                ) {
+                    fill first {
+                        WorkbenchOutliner(items: scene_objects, h: 1fr)
+                    }
+                    fill second {
+                        col(w: 1fr, h: 1fr, gap: $StudioTokens.space.xs) {
+                            Breadcrumb(items: scene_path, pad_x: $StudioTokens.space.sm)
+                            DockTabBar(tabs: workspace_tabs, active <=> active_view, h: 1fr) {
+                                fill panels(active_key) {
+                                    if active_key == 2u64 {
+                                        NodeGraph(
+                                            title: "Material graph",
+                                            projection: { selection_count: 1u64 },
+                                            show_minimap_toggle: true,
+                                        )
+                                    } else {
+                                        ToolStrip(
+                                            tools: viewport_tools,
+                                            active_key: active_tool,
+                                            pad_x: $StudioTokens.space.sm,
+                                        ) {
+                                            on activate(key) => set active_tool = key
+                                        }
+                                        stack(
+                                            w: 1fr,
+                                            h: clamp(88dp, 1fr, .unbounded),
+                                            bg: $StudioTokens.surface.viewport,
+                                        ) {
+                                            slot viewport {
+                                                render_slot(
+                                                    w: 1fr,
+                                                    h: 1fr,
+                                                    a11y_label: "Scene viewport",
+                                                )
+                                                Icon(
+                                                    glyph: $Icons.mesh,
+                                                    size: 48dp,
+                                                    color: $StudioTokens.border.strong,
+                                                    anchor: .center,
+                                                    a11y_label: "Telescope",
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            TimelineEditor(playhead: 2.0, rows: tracks, ruler: ticks, h: 164dp)
+                        }
+                    }
+                }
+            }
+            fill second {
+                scroll_view(w: 1fr, h: 1fr, axis: .y, bg: $StudioTokens.surface.panel) {
+                    col(w: 1fr, gap: $StudioTokens.space.sm, pad: $StudioTokens.space.sm) {
+                        InspectorSection(label: "Telescope") {
+                            fill {
+                                PropertyGroup(label: "Transform") {
+                                    fill {
+                                        Vec3Row(
+                                            value <=> position,
+                                            overridden: true,
+                                            can_reset: true,
+                                            can_keyframe: true,
+                                            keyframe_state: keyed ? .Keyed : .None,
+                                        ) {
+                                            on reset => set position = { x: 0.0, y: 0.0, z: 0.0 }
+                                            on keyframe => set keyed = !keyed
+                                        }
+                                        PropertyRow(label: "Focal length") {
+                                            fill control(_, _, _, _) {
+                                                ScrubNumber(
+                                                    value <=> focal_length,
+                                                    label: "mm",
+                                                    accessible_name: "Focal length",
+                                                    step: 1.0,
+                                                )
+                                            }
+                                        }
+                                        PropertyRow(label: "Tint") {
+                                            fill control(_, _, _, _) {
+                                                ColorPickerPopover(
+                                                    label: "Tint",
+                                                    picker_view: { linear: tint, plane_color: tint },
+                                                    swatches: {
+                                                        saved: [
+                                                            {
+                                                                id: 1u64,
+                                                                color: #80ACDE,
+                                                                display: #80ACDE,
+                                                                label: "Sky blue",
+                                                            },
+                                                            {
+                                                                id: 2u64,
+                                                                color: #D39866,
+                                                                display: #D39866,
+                                                                label: "Copper",
+                                                            },
+                                                        ],
+                                                    },
+                                                ) {
+                                                    on saved_swatch(color) => set tint = color
+                                                    fill trigger {
+                                                        frame(
+                                                            w: 24dp,
+                                                            h: 14dp,
+                                                            bg: tint,
+                                                            radius: $StudioTokens.radius.xs,
+                                                            hit: .none,
+                                                            a11y: .decorative,
+                                                        ) {}
+                                                        text(
+                                                            "Edit tint",
+                                                            truncate: true,
+                                                            selectable: false,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                PreviewInspector(open <=> preview_open) {
+                                    on open => set preview_open = true
+                                }
+                            }
+                        }
+                        AssetGrid(assets: scene_assets)
+                    }
+                }
+            }
+        }
+        LogConsole(
+            rows: [{ id: 1u64, time: "12:03:11", level: .Success, message: "Scene loaded" }],
+            filters: false,
+            view_height: 34dp,
+        )
+        StatusBar(label: "Observatory", frame: 48.0, fps: 24.0, metric: "3 assets")
+    }
+}

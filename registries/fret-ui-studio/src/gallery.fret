@@ -115,15 +115,15 @@ const workspace_tabs: List<DockTab> = [
 ]
 
 const tracks: List<TimelineTrackRow> = [
-    { id: 1u64, label: "Telescope", top: 0dp, height: 24dp, group: true },
-    { id: 2u64, label: "Rotation", top: 24dp, height: 24dp, child: true, selected: true },
+    { id: "1", label: "Telescope", top: 0dp, height: 24dp, group: true },
+    { id: "2", label: "Rotation", top: 24dp, height: 24dp, child: true, selected: true },
 ]
 
 const ticks: List<TimelineRulerTick> = [
-    { id: 1u64, x: 0dp, major: true, label: "0" },
-    { id: 2u64, x: 72dp, major: true, label: "24" },
-    { id: 3u64, x: 144dp, major: true, label: "48" },
-    { id: 4u64, x: 216dp, major: true, label: "72" },
+    { id: "0", x: 0dp, major: true, label: "0" },
+    { id: "24", x: 72dp, major: true, label: "24" },
+    { id: "48", x: 144dp, major: true, label: "48" },
+    { id: "72", x: 216dp, major: true, label: "72" },
 ]
 
 const gallery_commands: List<CommandItem> = [

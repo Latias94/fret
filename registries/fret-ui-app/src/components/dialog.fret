@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { AppControl, Button, ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { AppControl, ButtonSkin, ButtonSizeSkin, PressButton } from "./button.fret"
 
 import {
     OverlaySurfaceSkin,
@@ -24,6 +24,7 @@ export component Dialog(
     title: String = "Project settings",
     description: String = "",
     trigger_label: String = "Open settings",
+    attached: Bool = false,
     cancel_label: String = "Cancel",
     confirm_label: String = "Save changes",
     request_open: Bool = false,
@@ -33,30 +34,149 @@ export component Dialog(
     show_confirm: Bool = false,
     dismiss_on_backdrop: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) wraps headless::Dialog {
+) {
     event open()
     event close()
     event dismiss()
     event confirm()
-    col &host(
+    let delegate_explicit_close = request_close || request_dismiss
+    col(
+        key: presentation == .Embedded ? "dialog" : null,
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
+    ) as export part root: Skin<Paint> {
+        if presentation == .Modal {
+            ModalDialog(
+                open <=>? open,
+                modal: modal,
+                role: role,
+                title: title,
+                description: description,
+                trigger_label: trigger_label,
+                attached: attached,
+                request_open: request_open,
+                delegate_close: delegate_explicit_close,
+                request_dismiss: request_dismiss,
+                dismiss_on_backdrop: dismiss_on_backdrop,
+            ) as export part content = content {
+                export part trigger = trigger
+                export part close = close
+                export part footer = footer
+                export part title = title
+                export part body = body
+                on open => emit self::open()
+                on close => emit self::close()
+                on dismiss => emit self::dismiss()
+                fill trigger(relay: true) {
+                    slot trigger {
+                        if !attached {
+                            text(trigger_label, selectable: false)
+                        }
+                    }
+                }
+                fill body {
+                    slot body
+                }
+                fill footer(relay: true) {
+                    slot footer {
+                        DialogActions(
+                            cancel_label: cancel_label,
+                            confirm_label: confirm_label,
+                            show_cancel: show_cancel,
+                            show_confirm: show_confirm,
+                        ) {
+                            export part authored_close = close
+                            on close => {
+                                if !delegate_explicit_close {
+                                    emit write_intent(open, false)
+                                }
+                                emit self::close()
+                            }
+                            on confirm => emit self::confirm()
+                        }
+                    }
+                }
+            }
+        } else {
+            col(display: .contents) as export part trigger: Skin<Paint, Typography> {
+                slot trigger
+            }
+            if open {
+                DialogPanel(title: title, description: description, role: role, w: 100%)
+                    as export part content = content {
+                    export part close = close
+                    export part footer = footer
+                    export part title = title
+                    export part body = body
+                    on close => {
+                        if !request_close {
+                            emit write_intent(open, false)
+                        }
+                        emit self::close()
+                    }
+                    fill body {
+                        slot body
+                    }
+                    fill footer(relay: true) {
+                        slot footer {
+                            DialogActions(
+                                cancel_label: cancel_label,
+                                confirm_label: confirm_label,
+                                show_cancel: show_cancel,
+                                show_confirm: show_confirm,
+                            ) {
+                                export part close = close
+                                on close => {
+                                    if !request_close {
+                                        emit write_intent(open, false)
+                                    }
+                                    emit self::close()
+                                }
+                                on confirm => emit self::confirm()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ModalDialog(
+    inout open: Bool = false,
+    modal: Bool,
+    role: DialogRole,
+    title: String,
+    description: String,
+    trigger_label: String,
+    attached: Bool,
+    request_open: Bool,
+    delegate_close: Bool,
+    request_dismiss: Bool,
+    dismiss_on_backdrop: Bool,
+) wraps headless::Dialog {
+    event open()
+    event close()
+    event dismiss()
+    col(
+        key: "dialog",
+        w: 100%,
         open <=>? open,
-        modal: modal && presentation == .Modal,
+        modal: modal,
+        trigger_wrapper: attached,
         delegate_open: request_open,
-        delegate_close: request_close,
+        delegate_close: delegate_close,
         delegate_dismiss: request_dismiss,
         dismiss_on_backdrop: dismiss_on_backdrop,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) {
         row(
+            key: "dialog_trigger",
             w: .fit,
             skin: AppControl,
-            display: presentation == .Embedded ? .contents : .auto,
+            display: attached ? .contents : .auto,
             a11y_label: trigger_label,
         ) as export part trigger: Skin<Paint, Typography> {
             on click => {
@@ -64,88 +184,39 @@ export component Dialog(
                     emit self::open()
                 }
             }
-            slot trigger {
-                if presentation != .Embedded {
-                    text(trigger_label, selectable: false)
-                }
-            }
+            slot trigger
         }
-        if presentation == .Modal {
-            DialogPanel(
-                title: title,
-                description: description,
-                role: role,
-                w: clamp(0dp, 416dp, 100vw),
-                skin: ModalMotionSkin,
-                anchor: .center,
-            ) as export part content = content @portal(to: &host) {
-                export part close = close
-                export part footer = footer
-                export part title = title
-                export part body = body
-                on dismiss => {
-                    if request_dismiss {
-                        emit self::dismiss()
-                    } else {
-                        emit self::close()
-                    }
-                }
-                on close => emit self::close()
-                on confirm => emit self::confirm()
-                fill body {
-                    slot body
-                }
-                fill footer(relay: true) {
-                    slot footer {
-                        DialogActions(
-                            cancel_label: cancel_label,
-                            confirm_label: confirm_label,
-                            show_cancel: show_cancel,
-                            show_confirm: show_confirm,
-                        ) {
-                            export part close = close
-                            on close => emit self::close()
-                            on confirm => emit self::confirm()
-                        }
-                    }
-                }
-            }
-        } else if open {
-            DialogPanel(title: title, description: description, role: role, w: 100%)
-                as export part content = content {
-                export part close = close
-                export part footer = footer
-                export part title = title
-                export part body = body
-                on close => {
-                    if !request_close {
-                        emit write_intent(open, false)
-                    };
+        DialogPanel(
+            title: title,
+            description: description,
+            role: role,
+            w: clamp(0dp, 416dp, max(0px, 100vw - 2 * $AppTokens.space.sm)),
+            h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
+            skin: [OverlaySurfaceSkin, ModalMotionSkin],
+            anchor: .center,
+        ) as export part content = content {
+            export part close = close
+            export part footer = footer
+            export part title = title
+            export part body = body
+            on dismiss => {
+                if request_dismiss {
+                    emit self::dismiss()
+                } else {
                     emit self::close()
                 }
-                on confirm => emit self::confirm()
-                fill body {
-                    slot body
+            }
+            on close => {
+                if !delegate_close {
+                    emit write_intent(open, false)
                 }
-                fill footer(relay: true) {
-                    slot footer {
-                        DialogActions(
-                            cancel_label: cancel_label,
-                            confirm_label: confirm_label,
-                            show_cancel: show_cancel,
-                            show_confirm: show_confirm,
-                        ) {
-                            export part close = close
-                            on close => {
-                                if !request_close {
-                                    emit write_intent(open, false)
-                                };
-                                emit self::close()
-                            }
-                            on confirm => emit self::confirm()
-                        }
-                    }
-                }
+                emit self::close()
+            }
+            fill body {
+                slot body
+            }
+            fill footer(relay: true) {
+                slot footer
             }
         }
     }
@@ -161,19 +232,26 @@ component DialogPanel(
     event dismiss()
     event confirm()
     col(
+        key: "dialog_panel",
         pad: $AppTokens.space.xl,
         skin: OverlaySurfaceSkin,
         gap: $AppTokens.space.md,
         radius: $AppTokens.radius.xl,
         ...root,
         role: match role { .Dialog => .dialog, .AlertDialog => .alertdialog },
-        a11y_label: title,
+        labelled_by: &dialog_title,
+        described_by: &dialog_description,
     ) as export part content: Skin<Paint, Typography> {
         on dismiss => emit self::dismiss()
         row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
-            text(title, w: 1fr, skin: OverlayTitleSkin, selectable: false)
-                as export part title: Skin<Paint, Typography>
-            frame(skin: AppControl, w: 28px, a11y_label: "Close")
+            text &dialog_title(
+                title,
+                key: "dialog_title",
+                w: 1fr,
+                skin: OverlayTitleSkin,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
+            button(key: "dialog_close", skin: AppControl, w: 28px, a11y_label: "Close")
                 as export part close: Skin<Paint> {
                 on click => emit self::close()
                 Icon(
@@ -185,10 +263,21 @@ component DialogPanel(
                 )
             }
         }
-        scroll_view(w: 100%, h: clamp(0dp, .fit, 420dp), axis: .y, overscroll: .contain)
-            as export part body: Skin<Paint> {
-            if description != "" {
-                text(description, skin: OverlayDescriptionSkin, selectable: true)
+        scroll_view(
+            w: 100%,
+            h: clamp(0dp, .fit, 420dp),
+            gap: $AppTokens.space.md,
+            axis: .y,
+            overscroll: .contain,
+        ) as export part body: Skin<Paint> {
+            when 100vh < 420dp + 9.5rem { h: clamp(0dp, .fit, max(0px, 100vh - 9.5rem)) }
+            if description != "" && description != title {
+                text &dialog_description(
+                    description,
+                    key: "dialog_description",
+                    skin: OverlayDescriptionSkin,
+                    selectable: true,
+                )
             }
             slot body
         }
@@ -208,8 +297,9 @@ component DialogActions(
     event close()
     event confirm()
     if show_cancel {
-        row(
-            skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+        button(
+            key: "dialog_cancel",
+            skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin],
             a11y_label: cancel_label,
             autofocus: true,
         ) as export part close: Skin<Paint> {
@@ -218,7 +308,7 @@ component DialogActions(
         }
     }
     if show_confirm {
-        Button(label: confirm_label) {
+        PressButton(key: "dialog_confirm", label: confirm_label, variant: .Solid, size: .Md) {
             on activate => emit self::confirm()
         }
     }

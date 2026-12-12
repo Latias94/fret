@@ -1,45 +1,62 @@
 use fret_a11y::accesskit::Role;
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    SeatId, UiAction, WakeDemand, input::PointerPhase, semantics::AriaCurrent,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, SeatId,
+    UiAction, WakeDemand,
+    input::PointerPhase,
+    semantics::{AriaCurrent, SemanticsRole},
 };
 use fret_render::BorderStyle;
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
 
 use super::{
     Projection, accept, advance, center, commit, control, focus, frame, mount, mount_at,
-    move_pointer, node, parts, press, set, timer_wake,
+    move_pointer, node, one, part, parts, press, set, timer_wake,
 };
 
 const TABS: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Tabs } from "@fret-ui/app/components/tabs.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { Tabs } from "@fret_ui/app/components/tabs.fret"
+
 extern picked: RowKey?
+
 extern activation: String
-extern direction: String
-export template Main {
-    col { width: 100%; height: 100%; padding: 8px; direction: direction
-        Tabs(selected <=> picked, activation: activation, label: "Workspace", items: [
-            { id: "alpha", label: "Architecture and workspace dependencies", content: "Architecture" },
-            { id: "disabled", label: "Unavailable administration", disabled: true },
-            { id: "beta", label: "Internationalization and accessibility preferences", content: "Preferences" },
-            { id: "gamma", label: "Saved configurations and permissions", content: "Configurations" },
-        ]) {
-            root { width: 280px; min-width: 0px }
-        }
+
+extern rtl: Bool
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 8px, direction: rtl ? .rtl : .ltr) @theme(apply: high_contrast) {
+        Tabs(
+            selected <=> picked,
+            activation: activation,
+            label: "Workspace",
+            items: [
+            { id: 1u64, label: "Architecture and workspace dependencies", content: "Architecture" },
+            { id: 2u64, label: "Unavailable administration", disabled: true },
+            { id: 3u64, label: "Internationalization and accessibility preferences", content: "Preferences" },
+            { id: 4u64, label: "Saved configurations and permissions", content: "Configurations" },
+        ],
+            w: 280px,
+        )
     }
 }
 "#;
 
 #[track_caller]
-fn keyed_part(ui: &FretTester, tag: &str, name: &'static str, key: &str) -> NodeId {
+fn keyed_part(ui: &FretTester, tag: &str, name: &'static str, key: u64) -> NodeId {
     let mut matches = ui
         .tree
         .node_ids()
         .filter_map(|node| ui.base.control(node).and_then(|id| ui.base.state(id)))
         .filter(|state| state.spec().tag == tag)
         .flat_map(|state| {
-            parts(state, name).filter(move |&node| state.part_key(node) == Some(key))
+            parts(state, name).filter(move |&node| {
+                ui.mounted()
+                    .unwrap()
+                    .active_prop(&ui.store, node, "item-key")
+                    == Some(fret_data::UiValue::U64(key))
+            })
         });
     let result = matches
         .next()
@@ -57,9 +74,9 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
         let mut ui = mount_at(
             TABS,
             &[
-                ("picked", "alpha".into()),
+                ("picked", 1_u64.into()),
                 ("activation", activation.into()),
-                ("direction", direction.into()),
+                ("rtl", (direction == "rtl").into()),
             ],
             (320.0, 320.0),
             |env| {
@@ -67,12 +84,12 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
                 env.high_contrast = true;
             },
         );
-        let strip = node(&ui, "tabs_list");
-        let alpha = keyed_part(&ui, "tabs", "tab", "alpha");
-        let beta = keyed_part(&ui, "tabs", "tab", "beta");
-        let disabled = keyed_part(&ui, "tabs", "tab", "disabled");
-        let alpha_panel = keyed_part(&ui, "tabs", "panel", "alpha");
-        let beta_panel = keyed_part(&ui, "tabs", "panel", "beta");
+        let strip = super::part(&ui, "tabs", "strip");
+        let alpha = keyed_part(&ui, "tabs", "tab", 1);
+        let beta = keyed_part(&ui, "tabs", "tab", 3);
+        let disabled = keyed_part(&ui, "tabs", "tab", 2);
+        let alpha_panel = keyed_part(&ui, "tabs", "panel", 1);
+        let beta_panel = keyed_part(&ui, "tabs", "panel", 3);
         assert!(ui.tree.local_bounds(strip).unwrap().width <= 320.0);
         let strip_limit = ui.tree.scroll_limit(strip)[0];
         let overflows = if direction == "rtl" {
@@ -107,7 +124,7 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
             dispatch_key(&mut ui, KeyCode::Enter);
         }
 
-        let write = commit(&mut ui, "picked", "beta".into());
+        let write = commit(&mut ui, "picked", 3_u64.into());
         assert_eq!(ui.tree.state_attr(beta, "data-state"), Some("pending"));
         // Resolve the initial edit projection before the next clocked frame retires the preview.
         ui.with_mount(|tree, store, _, mount| mount.flush(tree, store))
@@ -138,7 +155,7 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
         assert_eq!(ui.tree.state_attr(beta, "data-state"), Some("idle"));
         assert!(control(&ui, "tabs").edit_key().is_some());
         assert_eq!(Projection::new(&ui).node(alpha).is_selected(), Some(true));
-        accept(&mut ui, &write, "beta".into());
+        accept(&mut ui, &write, 3_u64.into());
         assert_eq!(ui.tree.state_attr(beta, "data-state"), Some("selected"));
         let native = Projection::new(&ui);
         assert_eq!(native.node(beta).is_selected(), Some(true));
@@ -149,19 +166,27 @@ fn narrow_two_x_tabs_roam_and_distinguish_the_pending_preview_from_selection() {
 }
 
 const CLOSABLE_TABS: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Tabs, TabItem } from "@fret-ui/app/components/tabs.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Tabs, TabItem } from "@fret_ui/app/components/tabs.fret"
+
 extern picked: RowKey?
+
 extern middle: Bool
+
 action close_tab(RowKey) = "tabs.close"
-export template Main {
-    let extra: List<TabItem> = middle ? [{ id: "draft", label: "Draft", closable: true }] : []
-    col { width: 100%; height: 100%; padding: 8px
-        Tabs(selected <=> picked, items: [
-            { id: "notes", label: "Notes" }, ...extra,
-            { id: "locked", label: "Locked", disabled: true },
-            { id: "settings", label: "Settings" },
-        ]) { on close(key) => emit close_tab(key) }
+
+export component Main() {
+    let notes: TabItem = { id: 5u64, label: "Notes" }
+    let draft: TabItem = { id: 6u64, label: "Draft", closable: true }
+    let locked: TabItem = { id: 7u64, label: "Locked", disabled: true }
+    let settings: TabItem = { id: 8u64, label: "Settings" }
+    let items: List<TabItem> = middle ? [notes, draft, locked, settings] : [notes, locked, settings]
+    col(w: 100%, h: 100%, pad: 8px) {
+        Tabs(selected <=> picked, items: items) {
+            on close(key) => emit close_tab(key)
+        }
     }
 }
 "#;
@@ -170,11 +195,11 @@ export template Main {
 fn closing_an_active_tab_requests_its_key_and_restores_focus_to_the_enabled_successor() {
     let mut ui = mount(
         CLOSABLE_TABS,
-        &[("picked", "draft".into()), ("middle", true.into())],
+        &[("picked", 6_u64.into()), ("middle", true.into())],
     );
-    let draft = keyed_part(&ui, "tabs", "tab", "draft");
-    let close = keyed_part(&ui, "tabs", "close", "draft");
-    let settings = keyed_part(&ui, "tabs", "tab", "settings");
+    let draft = keyed_part(&ui, "tabs", "tab", 6);
+    let close = keyed_part(&ui, "tabs", "close", 6);
+    let settings = keyed_part(&ui, "tabs", "tab", 8);
     focus(&mut ui, draft);
     Projection::new(&ui).invoke(&mut ui, close);
     let actions = ui.take_output().actions;
@@ -192,14 +217,14 @@ fn closing_an_active_tab_requests_its_key_and_restores_focus_to_the_enabled_succ
         ui.store.action_interner().resolve(*action),
         Some("tabs.close")
     );
-    assert_eq!(key.as_str(), Some("draft"));
+    assert_eq!(*key, fret_data::UiValue::U64(6));
     assert_eq!(Projection::new(&ui).node(draft).is_selected(), Some(true));
 
     set(&mut ui, "middle", false);
     assert!(ui.tree.kind(draft).is_none());
     assert_eq!(ui.tree.focused(), Some(settings));
-    let fallback = commit(&mut ui, "picked", "settings".into());
-    accept(&mut ui, &fallback, "settings".into());
+    let fallback = commit(&mut ui, "picked", 8_u64.into());
+    accept(&mut ui, &fallback, 8_u64.into());
     let native = Projection::new(&ui);
     assert_eq!(native.node(settings).is_selected(), Some(true));
     assert_eq!(native.update.focus, native.id(settings));
@@ -207,23 +232,29 @@ fn closing_an_active_tab_requests_its_key_and_restores_focus_to_the_enabled_succ
 }
 
 const NESTED_ACCORDIONS: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Accordion } from "@fret-ui/app/components/accordion.fret"
-export template Main {
-    col { width: 100%; height: 100%; padding: 12px
-        button("Secondary seat") { key: "peer"; width: 180px; height: 28px }
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Accordion } from "@fret_ui/app/components/accordion.fret"
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px) {
+        button(a11y_label: "Secondary seat", key: "peer", w: 180px, h: 28px)
         Accordion(items: [
-            { id: "outer_first", label: "Overview" },
-            { id: "outer_last", label: "Advanced" },
-        ], expanded: "outer_last") {
-            slot content(section) {
-                if (section.id == "outer_last") {
-                    Accordion(items: [
-                        { id: "inner_first", label: "Audio" },
-                        { id: "inner_last", label: "Video" },
-                        { id: "inner_disabled", label: "Unavailable", disabled: true },
-                    ], expanded: "inner_first", heading_level: 4)
-                }
+            { id: 9u64, label: "Overview" },
+            { id: 10u64, label: "Advanced" },
+        ], expanded: 10u64) {
+            fill content(section) {
+                if (section.id == 10u64) {
+                    Accordion(
+                        items: [
+                        { id: 11u64, label: "Audio" },
+                        { id: 12u64, label: "Video" },
+                        { id: 13u64, label: "Unavailable", disabled: true },
+                    ],
+                        expanded: 11u64,
+                        heading_level: 4,
+                    )                }
             }
         }
     }
@@ -235,10 +266,10 @@ fn nested_accordion_home_end_stays_in_its_own_group_and_preserves_the_other_seat
     let mut ui = mount_at(NESTED_ACCORDIONS, &[], (320.0, 360.0), |env| {
         env.reduced_motion = Some(true)
     });
-    let inner_first = keyed_part(&ui, "accordion", "trigger", "inner_first");
-    let inner_last = keyed_part(&ui, "accordion", "trigger", "inner_last");
-    let outer_first = keyed_part(&ui, "accordion", "trigger", "outer_first");
-    let outer_last = keyed_part(&ui, "accordion", "trigger", "outer_last");
+    let inner_first = keyed_part(&ui, "accordion", "trigger", 11);
+    let inner_last = keyed_part(&ui, "accordion", "trigger", 12);
+    let outer_first = keyed_part(&ui, "accordion", "trigger", 9);
+    let outer_last = keyed_part(&ui, "accordion", "trigger", 10);
     let peer = node(&ui, "peer");
     let second = SeatId(2);
     assert!(ui.tree.set_focus_for_seat(ui.root(), second, peer));
@@ -260,27 +291,38 @@ fn nested_accordion_home_end_stays_in_its_own_group_and_preserves_the_other_seat
 }
 
 const CAROUSEL: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Carousel } from "@fret-ui/app/components/carousel.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Carousel } from "@fret_ui/app/components/carousel.fret"
+
 extern page: Int
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px; gap: 16px
-        Carousel(page <=> page, autoplay: 120, wrap: true, slides: [
-            { id: "a", label: "Intro" }, { id: "b", label: "Details" },
-        ])
-        button("Outside") { key: "outside"; width: 140px; height: 32px }
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px, gap: 16px) {
+        Carousel(
+            page <=> page,
+            autoplay: 120,
+            wrap: true,
+            slides: [
+            { id: 14u64, label: "Intro" }, { id: 15u64, label: "Details" },
+        ],
+        )
+        button(a11y_label: "Outside", key: "outside", w: 140px, h: 32px)
     }
 }
 "#;
 
-fn assert_page(ui: &FretTester, current: i64) {
+fn assert_page(ui: &FretTester, current: i64, reading_role: SemanticsRole) {
     assert_eq!(
         control(ui, "carousel").accepted_value().as_i64(),
         Some(current)
     );
-    let status = node(ui, "pagination_page");
-    assert!(
-        matches!(ui.tree.kind(status), Some(NodeKind::Text(text)) if text == &format!("{current} / 2"))
+    let status = part(ui, "carousel", "status");
+    assert_eq!(ui.tree.semantic_node(status).unwrap().role, reading_role);
+    assert_eq!(
+        ui.tree.text_content(status).unwrap().as_str(),
+        format!("{current} / 2"),
     );
     let dots = parts(control(ui, "carousel"), "dot").collect::<Vec<_>>();
     assert_eq!(dots.len(), 2);
@@ -303,7 +345,7 @@ fn assert_page(ui: &FretTester, current: i64) {
 #[test]
 fn carousel_user_pause_stays_parked_through_hover_focus_and_window_blur() {
     let mut ui = mount(CAROUSEL, &[("page", 1_i64.into())]);
-    let next = node(&ui, "carousel_next");
+    let next = part(&ui, "carousel", "next");
     let outside = node(&ui, "outside");
     let carousel = ui.base.part_owner(next).unwrap().control;
     assert!(matches!(
@@ -330,7 +372,7 @@ fn carousel_user_pause_stays_parked_through_hover_focus_and_window_blur() {
     assert_eq!(ui.base.carousel_autoplay_paused(carousel), Some(true));
     assert_eq!(timer_wake(&ui), WakeDemand::Parked);
     assert!(ui.motion_settlement().settled);
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Status);
 
     assert!(
         ui.base
@@ -343,28 +385,32 @@ fn carousel_user_pause_stays_parked_through_hover_focus_and_window_blur() {
     assert_eq!(deadline_ns - ui.tree.frame_monotonic_ns(), 120_000_000);
     advance(&mut ui, 119);
     assert!(ui.take_output().actions.is_empty());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Text);
     advance(&mut ui, 1);
     let write = commit(&mut ui, "page", 2_i64.into());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Text);
     accept(&mut ui, &write, 2_i64.into());
-    assert_page(&ui, 2);
+    assert_page(&ui, 2, SemanticsRole::Text);
 }
 
 const CAROUSEL_SCROLL: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Carousel } from "@fret-ui/app/components/carousel.fret"
-import { ScrollArea } from "@fret-ui/app/components/scroll_area.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Carousel } from "@fret_ui/app/components/carousel.fret"
+
+import { ScrollArea } from "@fret_ui/app/components/scroll_area.fret"
+
 extern page: Int
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px; direction: "rtl"
-        ScrollArea(label: "Gallery scroll") {
-            root { width: 330px; height: 200px }
-            col { height: 520px; flex-shrink: 0
-                Carousel(page <=> page, slides: [{ id: "a", label: "Intro" }, { id: "b", label: "Details" }]) {
-                    slot content(slide) {
-                        box { width: 100%; height: 112px
-                            text(slide.label) { pointer-filter: "ignore-tree" }
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px, direction: .rtl) {
+        ScrollArea(label: "Gallery scroll", w: 330px, h: 200px) {
+            col(h: 520px) {
+                Carousel(page <=> page, slides: [{ id: 14u64, label: "Intro" }, { id: 15u64, label: "Details" }]) {
+                    fill content(slide) {
+                        frame(w: 100%, h: 112px) {
+                            text(slide.label, hit: .none)
                         }
                     }
                 }
@@ -378,7 +424,7 @@ export template Main {
 #[test]
 fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pages() {
     let mut ui = mount(CAROUSEL_SCROLL, &[("page", 1_i64.into())]);
-    let viewport = node(&ui, "scroll_area_viewport");
+    let viewport = part(&ui, "scroll_area", "viewport");
     let slide = parts(control(&ui, "carousel"), "slide")
         .find(|&node| ui.tree.state_attr(node, "data-active") == Some("true"))
         .expect("active carousel slide");
@@ -396,7 +442,7 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
     frame(&mut ui);
     assert!(ui.tree.scroll_offset(viewport)[1] > 0.0);
     assert!(ui.take_output().actions.is_empty());
-    assert_page(&ui, 1);
+    assert_page(&ui, 1, SemanticsRole::Status);
 
     assert!(ui.tree.set_scroll_offset(viewport, [0.0, 0.0]));
     frame(&mut ui);
@@ -408,7 +454,7 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
     frame(&mut ui);
     let write = commit(&mut ui, "page", 2_i64.into());
     accept(&mut ui, &write, 2_i64.into());
-    assert_page(&ui, 2);
+    assert_page(&ui, 2, SemanticsRole::Status);
     assert_eq!(ui.tree.scroll_offset(viewport), [0.0, 0.0]);
     assert!(ui.tree.pointer_capture(id).is_none());
 }
@@ -417,16 +463,20 @@ fn rtl_carousel_yields_vertical_touch_to_scroll_and_uses_horizontal_touch_for_pa
 fn disabling_file_dropzone_during_external_hover_blocks_the_drop() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { FileDropzone } from "@fret-ui/app/components/file_dropzone.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { FileDropzone } from "@fret_ui/app/components/file_dropzone.fret"
+
 extern locked: Bool
-export template Main {
+
+export component Main() {
     FileDropzone(disabled: locked)
 }
 "#,
         &[("locked", false.into())],
     );
-    let zone = node(&ui, "file_dropzone");
+    let zone = crate::package_fixtures::part(&ui, "target");
     let point = super::center(&ui, zone);
     let paths = vec!["sample.png".into()];
     ui.dispatch(InputEvent::ExternalFileHover {
@@ -478,13 +528,17 @@ export template Main {
 fn controlled_collapsible_restores_focus_before_its_contents_stop_painting() {
     let mut ui = mount_at(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Collapsible } from "@fret-ui/app/components/accordion.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Collapsible } from "@fret_ui/app/components/accordion.fret"
+
 extern shown: Bool
-export template Main {
-    col { width: 100%; gap: 8px
+
+export component Main() {
+    col(w: 100%, gap: 8px) {
         Collapsible(open <=> shown, label: "Settings") {
-            button("Inside") { key: "inside"; height: 36px }
+            button(a11y_label: "Inside", key: "inside", h: 36px)
         }
     }
 }
@@ -493,7 +547,7 @@ export template Main {
         super::SIZE,
         |env| env.reduced_motion = Some(true),
     );
-    let trigger = node(&ui, "collapsible_toggle");
+    let trigger = part(&ui, "collapsible", "trigger");
     let inside = node(&ui, "inside");
     focus(&mut ui, inside);
     let native = Projection::new(&ui);
@@ -511,30 +565,37 @@ export template Main {
 fn shrinking_pagination_retires_focused_page_and_tabs_to_a_live_destination() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Pagination } from "@fret-ui/app/components/pagination.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Pagination } from "@fret_ui/app/components/pagination.fret"
+
 extern page: Int
+
 extern count: Int
-export template Main {
+
+export component Main() {
     Pagination(page <=> page, page_count: count)
 }
 "#,
         &[("page", 6_i64.into()), ("count", 6_i64.into())],
     );
-    let page = |ui: &FretTester, label| super::one(ui, fret_test::Finder::Label(label));
+    let page = |ui: &FretTester, label| {
+        one(
+            ui,
+            Finder::Role(SemanticsRole::Button).and(Finder::Label(label)),
+        )
+    };
     let removed = page(&ui, "Page 6");
     focus(&mut ui, removed);
     set(&mut ui, "count", 2_i64);
     assert!(ui.tree.kind(removed).is_none());
     assert_ne!(ui.tree.focused(), Some(removed));
-    assert!(
-        matches!(ui.tree.kind(node(&ui, "pagination_page")), Some(NodeKind::Text(value)) if value.as_str() == "2 / 2")
-    );
+    let status = one(&ui, Finder::Role(SemanticsRole::Status));
+    assert_eq!(ui.tree.text_content(status).unwrap().as_str(), "2 / 2");
     assert_eq!(
-        Projection::new(&ui)
-            .node(page(&ui, "Page 2"))
-            .aria_current(),
-        Some(fret_a11y::accesskit::AriaCurrent::Page)
+        Projection::new(&ui).node(page(&ui, "Page 2")).is_selected(),
+        Some(true)
     );
     press(&mut ui, KeyCode::Tab);
     let recovered = ui.tree.focused().expect("Tab recovers a live page target");

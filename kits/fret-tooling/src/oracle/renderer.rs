@@ -144,9 +144,8 @@ pub fn warmed_upload_finding(instance_bytes: u64, atlas_bytes: u64) -> OracleFin
     )
 }
 
-/// `FRT-RT-013` (`zero-ink-surface`): flags a settled surface that laid out visible-sized
-/// descendants yet emitted zero paint primitives (for example because `aria-hidden: true`
-/// suppressed painting or every node resolved to transparent/unstyled paint).
+/// `FRT-RT-013` (`zero-ink-surface`): flags a settled surface with nonempty layout
+/// bounds and no visible paint, including paint suppression at zero opacity.
 pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<OracleFinding> {
     let emitted_primitives = count_visible_primitives(draw);
     if emitted_primitives > 0 {
@@ -155,29 +154,33 @@ pub fn inspect_zero_ink(tree: &UiTree, root: NodeId, draw: &DrawList) -> Option<
     let mut laid_out_nodes = 0usize;
     let mut paint_hidden_nodes = 0usize;
     let children = tree.children(root);
-    let mut stack = if children.is_empty() {
-        vec![root]
+    let mut stack = Vec::with_capacity(children.len().max(1));
+    if children.is_empty() {
+        stack.push((root, false));
     } else {
-        children.to_vec()
-    };
-    while let Some(id) = stack.pop() {
+        let root_transparent = tree.style(root).is_some_and(|style| style.opacity <= 0.0);
+        stack.extend(children.iter().map(|&child| (child, root_transparent)));
+    }
+    while let Some((id, transparent_parent)) = stack.pop() {
+        let style = tree.style(id);
         if (tree.layers().is_layer_root(id) && !tree.layers().contains(id))
-            || tree
-                .style(id)
+            || style
+                .as_ref()
                 .is_some_and(|style| style.display == Display::None)
         {
             continue;
         }
+        let transparent = transparent_parent || style.is_some_and(|style| style.opacity <= 0.0);
         if tree
             .bounds(id)
             .is_some_and(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
         {
             laid_out_nodes += 1;
-            if !tree.is_painted(id) {
+            if transparent || !tree.is_painted(id) {
                 paint_hidden_nodes += 1;
             }
         }
-        stack.extend_from_slice(tree.children(id));
+        stack.extend(tree.children(id).iter().map(|&child| (child, transparent)));
     }
     if laid_out_nodes == 0 {
         return None;

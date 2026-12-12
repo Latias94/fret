@@ -238,7 +238,7 @@ impl ThemeScopes {
             style.font_weight = FontWeight::new(weight);
         }
         if let Some(height) = field!(line_height, OVERRIDE_LINE_HEIGHT, Number, 3) {
-            style.line_height = LineHeight::MetricsRelative(height.max(0.0));
+            style.line_height = LineHeight::FontSizeRelative(height.max(0.0));
         }
         if let Some(align) = field!(text_align, OVERRIDE_TEXT_ALIGN, Alignment, 4) {
             style.alignment = align;
@@ -279,6 +279,57 @@ fn text_length(length: Length, viewport: ViewportMetrics) -> Option<f32> {
 }
 
 impl UiTree {
+    /// Returns the winning font size with its authored unit, after typography inheritance
+    /// and lexical theme resolution.
+    pub fn effective_font_size(&self, id: NodeId) -> Option<Length> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let length = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_SIZE)
+                .then_some(())?;
+            match metrics.font_size {
+                MetricField::Literal(size) => Some(size),
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[1],
+                ) {
+                    Some(ThemeMetricValue::Length(size)) => Some(size),
+                    _ => None,
+                },
+            }
+        });
+        length.or_else(|| self.text_style(id).map(|style| style.font_size))
+    }
+
+    /// Returns the winning font family stack after typography inheritance and lexical theme
+    /// resolution.
+    pub fn effective_font_family(&self, id: NodeId) -> Option<&str> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let family = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_FAMILY)
+                .then_some(())?;
+            let font_id = match metrics.font_family {
+                MetricField::Literal(font_id) => font_id,
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[0],
+                ) {
+                    Some(ThemeMetricValue::FontFamily(font_id)) => font_id,
+                    _ => return None,
+                },
+            };
+            scopes.fonts.get(&font_id).map(smol_str::SmolStr::as_str)
+        });
+        family.or_else(|| self.text_style(id).map(|style| style.font_family.as_str()))
+    }
+
     /// Reserves room for new lexical scopes, including slots released by retiring nodes.
     /// A scope borrowed by a survivor remains charged until its last holder leaves.
     pub fn reserve_theme_scope_replacement(
@@ -580,6 +631,33 @@ impl UiTree {
             self.release_projected_foreground(id, ink);
         }
         changed
+    }
+
+    pub(super) fn ensure_projected_foreground_color(&mut self, id: NodeId) {
+        if !self.links.contains_key(id) || self.is_exiting_snapshot(id) {
+            return;
+        }
+        let Some(ink) = self.node_typography_ink(id) else {
+            return;
+        };
+        if self.owns_projected_foreground(id, ink) {
+            return;
+        }
+        let (metrics, overrides) = self.theme_scopes.typography.get(id).map_or(
+            (TextMetrics::default(), Flags::empty()),
+            |entry| {
+                let id = entry.own.metrics_id;
+                (
+                    self.theme_scopes
+                        .metrics
+                        .get(id)
+                        .copied()
+                        .unwrap_or_default(),
+                    self.theme_scopes.metrics.present(id),
+                )
+            },
+        );
+        let _ = self.project_node_typography(id, metrics, overrides | Flags::OVERRIDE_COLOR);
     }
 
     /// Resets inheritance to the active theme host's typography, before applying this node's overrides.

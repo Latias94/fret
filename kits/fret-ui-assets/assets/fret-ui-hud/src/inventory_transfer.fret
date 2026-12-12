@@ -1,0 +1,101 @@
+@fret(1)
+import { GameTokens, GameViewportTokens, HudActionSkin } from "@fret_ui/game"
+
+export struct TransferSlotItem {
+    id: RowKey;
+    label: String
+}
+
+export struct TransferIntent {
+    from: RowKey;
+    to: RowKey
+}
+
+skin TransferSlotSkin(targeted: Bool = false, rejected: Bool = false, high_contrast: Bool = false) {
+    ...HudActionSkin(high_contrast: high_contrast)
+    bg: $GameTokens.panel
+    when targeted && !.disabled {
+        when rejected {
+            @transition(prop: .border_color, duration: 0ms, curve: .linear)
+            border_color: $GameTokens.damage_ghost
+            border_style: .dashed
+        }
+        when !rejected {
+            border_color: $GameTokens.accent
+            outline: { width: $GameTokens.focus_width, color: $GameTokens.accent, offset: -2dp }
+        }
+    }
+    when .dragging {
+        bg: $GameTokens.band
+        border_color: $GameTokens.accent
+    }
+}
+
+export component InventoryTransfer(
+    slots: List<TransferSlotItem> = [],
+    enabled: Bool = true,
+    wrap: Bool = true,
+    label: String = "Inventory",
+    preview_rejected: Bool = false,
+    drop_rejected: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::SlotTransfer {
+    event transfer(TransferIntent)
+    event preview(TransferIntent)
+    event pickup(RowKey)
+    event cancel(RowKey)
+    state proposed_target: RowKey? = null
+
+    flow &transfer(
+        dir: .row,
+        enabled: enabled,
+        wrap: wrap,
+        preview_rejected: preview_rejected,
+        drop_rejected: drop_rejected,
+        gap: $GameTokens.space_sm * $GameViewportTokens.scale,
+        role: .grid,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        on pickup(source) => {
+            set proposed_target = null
+            emit self::pickup(source)
+        }
+        on preview(from: source, to: destination) => {
+            set proposed_target = destination
+            emit self::preview({ from: source, to: destination })
+        }
+        on transfer(from: source, to: destination) => {
+            set proposed_target = null
+            emit self::transfer({ from: source, to: destination })
+        }
+        on cancel(source) => {
+            set proposed_target = null
+            emit self::cancel(source)
+        }
+        for item in slots key item.id {
+            frame(
+                w: 72dp * $GameViewportTokens.scale,
+                h: 64dp * $GameViewportTokens.scale,
+                skin: TransferSlotSkin(
+                    targeted: proposed_target == item.id,
+                    rejected: preview_rejected || drop_rejected,
+                    high_contrast: $env.prefers_high_contrast,
+                ),
+                role: .gridcell,
+                a11y_label: item.label,
+                disabled: !enabled,
+                item_key: item.id,
+            ) as export part slot: Skin<Paint, Typography, Motion> {
+                text(
+                    item.label,
+                    w: .fill,
+                    truncate: true,
+                    text_align: .center,
+                    selectable: false,
+                    a11y: .decorative,
+                )
+            }
+        }
+    }
+}

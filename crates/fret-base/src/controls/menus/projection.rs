@@ -146,10 +146,10 @@ impl Menus {
                     || tree.style(trigger).is_some_and(|style| {
                         style.focus_mode != FocusMode::None || style.tab_index.is_some()
                     });
+                let has_focusable_child = has_focusable_descendant(tree, trigger);
                 tree.set_control_focus_mode(
                     trigger,
-                    (!authored_focus && tree.children(trigger).is_empty())
-                        .then_some(FocusMode::All),
+                    (!authored_focus && !has_focusable_child).then_some(FocusMode::All),
                 );
             }
             let rules = [project(
@@ -213,4 +213,19 @@ impl BaseRuntime {
         tree.set_control_semantics(node, Some(semantics));
         menu.configure_trigger_activation(tree, node);
     }
+}
+
+fn has_focusable_descendant(tree: &UiTree, root: NodeId) -> bool {
+    let mut stack: Vec<NodeId> = tree.children(root).to_vec();
+    while let Some(node) = stack.pop() {
+        if tree.focus_mode(node) != FocusMode::None
+            || tree
+                .style(node)
+                .is_some_and(|style| style.tab_index.is_some())
+        {
+            return true;
+        }
+        stack.extend_from_slice(tree.children(node));
+    }
+    false
 }

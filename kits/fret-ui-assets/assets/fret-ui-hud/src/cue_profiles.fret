@@ -1,0 +1,18 @@
+@fret(1)
+export enum HudCueProfile { Click, Radial }
+
+/// Host-supplied feedback for a confirmed activation. Omit it to keep the recipe silent.
+export struct HudFeedback {
+    asset: AssetRef<Cue>
+    haptic: String = "light"
+}
+
+export tokens HudCueTokens as cue {
+    click: Color = #B9E9DC
+    radial: Color = #D1C7FF
+}
+
+export theme accessible for HudCueTokens {
+    click = #FFFFFF
+    radial = #FFE986
+}

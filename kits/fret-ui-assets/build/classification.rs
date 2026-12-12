@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, error::Error};
 use fret_data::asset::{AssetRef, AssetUri, PackageRoots};
 use fret_syntax::{
     SyntaxKind as K, SyntaxNode,
-    ast::{self, AstNode, Expr, Property, SurfaceKey},
+    ast::{self, Actual, AstNode, Expr, MotionCue, Property},
 };
 
 pub fn asset_kind(relative: &str, cue: bool) -> &'static str {
@@ -24,22 +24,19 @@ pub fn asset_kind(relative: &str, cue: bool) -> &'static str {
 
 fn cue_expression(node: SyntaxNode) -> Option<Expr> {
     match node.kind() {
-        K::MotionCue => ast::child(&node),
-        K::DirectiveAttachment | K::StandaloneLeaf
-            if ast::child::<SurfaceKey>(&node)?.syntax().text() == "cue" =>
-        {
-            let payload = ast::child::<ast::DirectivePayload>(&node)?;
-            ast::child(payload.syntax())
+        K::MotionCue => {
+            let asset = MotionCue::cast(node)?.arguments().next()?;
+            asset.key().is_none().then(|| asset.value()).flatten()
+        }
+        K::Actual => {
+            let actual = Actual::cast(node)?;
+            (actual.key()?.identifier()?.text() == "cue_asset").then_some(())?;
+            actual.binding()?.expression()
         }
         K::Property => {
             let property = Property::cast(node)?;
-            property
-                .key()?
-                .syntax()
-                .text()
-                .starts_with("cue-")
-                .then_some(())?;
-            property.binding()?.expression()
+            (property.key()?.identifier()?.text() == "cue_asset").then_some(())?;
+            property.value()
         }
         _ => None,
     }

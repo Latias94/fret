@@ -1,0 +1,99 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudFocusSkin, HudLabel, HudPanelSkin, hud_fade_in, hud_fade_out } from "./primitives.fret"
+
+// Supply the underlying HUD in content to include it in the local focus scope.
+export component PauseMenuShell(
+    title: String = "Paused",
+    status: String = "",
+    controller_hint: String = "",
+    keyboard_hint: String = "",
+    open: Bool = true,
+    /// The host's reduced-transparency preference for this surface.
+    reduced_transparency: Bool = false,
+    host_width: Size = .fill,
+    host_height: Size = .fill,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    stack &pause_host(
+        key: "game-pause-host",
+        w: host_width,
+        h: host_height,
+        hit: .passthrough,
+        ...root,
+    ) @portal_host(space: .local, clip: .panel, modal: .local) as export part root: Skin<Paint> {
+        slot content {}
+        if open {
+            col &pause(
+                key: "game-pause",
+                size: .fill,
+                pad: $GameTokens.space_lg * $GameViewportTokens.scale,
+                pad_y: $GameTokens.space_md * $GameViewportTokens.scale,
+                align_x: .center,
+                align_y: .center,
+                bg: reduced_transparency ? $GameTokens.curtain : $GameTokens.scrim,
+                hit: .opaque,
+                layer: .modal,
+                open: true,
+                dismiss_on_escape: false,
+                dismiss_on_backdrop: false,
+                role: .dialog,
+                a11y_label: title,
+            )
+                @portal(to: &pause_host)
+                @animation(frames: hud_fade_in, track: "arrival", duration: 140ms, phase: .enter)
+                @animation(frames: hud_fade_out, track: "departure", duration: 120ms, phase: .exit)
+                as export part scrim: Skin<Paint, Motion> {
+                scroll_view &panel(
+                    key: "game-pause-panel",
+                    skin: [HudPanelSkin, HudFocusSkin],
+                    axis: .y,
+                    w: clamp(0dp, 100%, $GameTokens.menu_width * $GameViewportTokens.scale),
+                    h: clamp(0dp, .fit, 100%),
+                    pad_x: $GameTokens.space_sm * $GameViewportTokens.scale,
+                    pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+                    line_height: 1.2x,
+                ) @focus(remember: true) as export part panel: Skin<Paint, Typography, Motion> {
+                    col(w: .fill, h: .fit, gap: $GameTokens.space_xs * $GameViewportTokens.scale) {
+                        HudLabel(label: title, heading: true, role: .heading)
+                        if status != "" {
+                            frame &pause_status(
+                                pad: $GameTokens.space_sm,
+                                bg: $GameTokens.band,
+                                border_start_width: $GameTokens.outline_width,
+                                border_color: $GameTokens.faction.friendly,
+                            ) as export part status: Skin<Paint, Typography> {
+                                HudLabel(label: status, role: .status, aria_live: .polite)
+                            }
+                        }
+                        slot actions {}
+                        if controller_hint != "" || keyboard_hint != "" {
+                            col &pause_hints(
+                                w: 100%,
+                                gap: $GameTokens.space_xs,
+                                pad_top: $GameTokens.space_sm,
+                                border_top_width: $GameTokens.outline_width,
+                                border_color: $GameTokens.outline,
+                            ) as export part hints: Skin<Paint, Typography> {
+                                if controller_hint != "" {
+                                    HudLabel(
+                                        label: controller_hint,
+                                        w: 100%,
+                                        truncate: false,
+                                        color: $GameTokens.muted,
+                                    )
+                                }
+                                if keyboard_hint != "" {
+                                    HudLabel(label: keyboard_hint, color: $GameTokens.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -6,7 +6,11 @@ import { StudioDensityTokens } from "../themes/density.fret"
 export enum ScrubAxis { None, X, Y, Z, W }
 
 export(package) skin StudioInputSkin {
-    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    h: clamp(
+        max($StudioDensityTokens.density.input, $StudioTokens.font.size_md * 1.4 + 2px),
+        .fit,
+        60dp,
+    )
     pad_start: $StudioTokens.space.md
     pad_end: $StudioTokens.space.md
     bg: $StudioTokens.surface.input
@@ -16,39 +20,173 @@ export(package) skin StudioInputSkin {
     radius: $StudioTokens.radius.sm
     when .hover && !.disabled { border_color: $StudioTokens.border.strong }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
-    when .invalid { color: $StudioTokens.status.danger }
+    when .invalid {
+        color: $StudioTokens.status.danger
+        border_color: $StudioTokens.status.danger
+    }
     when .disabled { color: $StudioTokens.text.disabled }
 }
 
-skin ScrubInputSkin {
+skin ScrubInputSkin(compact: Bool = false) {
     ...StudioInputSkin
+    h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
+    font_size: $StudioTokens.font.size_sm
+    when compact { pad_x: $StudioTokens.space.xs }
     when .dragging { bg: $StudioTokens.scrub.fill }
 }
 
-skin ScrubHandleSkin(axis: ScrubAxis = .None) {
-    w: 22dp
+export(package) component ScrubEditor(
+    label: String,
+    reason: String,
+    placeholder: String,
+    compact: Bool = false,
+    ...root: Props<Paint, Typography, A11y>,
+) {
+    text_input(
+        w: 1fr,
+        skin: ScrubInputSkin(compact: compact),
+        direction: .ltr,
+        font_numeric: .tabular,
+        ...root,
+        a11y_label: label,
+        a11y_description: reason,
+        placeholder: placeholder,
+    )
+}
+
+skin ScrubHandleSkin(axis: ScrubAxis = .None, compact: Bool = false) {
+    w: compact ? 1rem : 1.5rem
     h: clamp($StudioDensityTokens.density.input, .fit, 60dp)
     text_align: .center
+    font_size: $StudioTokens.font.size_sm
+    font_weight: 600
     color: $StudioTokens.text.secondary
     bg: $StudioTokens.surface.control
-    when axis == .X {
-        color: $StudioTokens.axis.x.ink
-        bg: $StudioTokens.axis.x.fill
-    }
-    when axis == .Y {
-        color: $StudioTokens.axis.y.ink
-        bg: $StudioTokens.axis.y.fill
-    }
-    when axis == .Z {
-        color: $StudioTokens.axis.z.ink
-        bg: $StudioTokens.axis.z.fill
-    }
-    when axis == .W {
-        color: $StudioTokens.axis.w.ink
-        bg: $StudioTokens.axis.w.fill
-    }
+    when axis == .X { color: $StudioTokens.axis.x.ink }
+    when axis == .Y { color: $StudioTokens.axis.y.ink }
+    when axis == .Z { color: $StudioTokens.axis.z.ink }
+    when axis == .W { color: $StudioTokens.axis.w.ink }
     when .hover && !.disabled { bg: $StudioTokens.surface.hover }
     when (.pressed || .dragging) && !.disabled { bg: $StudioTokens.surface.pressed }
+}
+
+export(package) struct ScrubSettings {
+    label: String = ""
+    axis: ScrubAxis = .None
+    disabled: Bool = false
+    read_only: Bool = false
+    compact: Bool = false
+    accessible_name: String = "Value"
+    reason: String = ""
+    placeholder: String = "—"
+    min: Number? = null
+    max: Number? = null
+    soft_min: Number? = null
+    soft_max: Number? = null
+    step: Number? = null
+    precision: Int = 2
+    drag_speed: Number = 0.01
+    proportional: Bool = false
+    wrap_around: Bool = false
+    scrub_group: String? = null
+    unit: String? = null
+}
+
+fn axis_ink(axis: ScrubAxis) -> Color {
+    match axis {
+        .None => #0000,
+        .X => $StudioTokens.axis.x.base,
+        .Y => $StudioTokens.axis.y.base,
+        .Z => $StudioTokens.axis.z.base,
+        .W => $StudioTokens.axis.w.base,
+    }
+}
+
+export(package) component ScrubField<Value>(
+    inout value: Value,
+    settings: ScrubSettings,
+    allow_empty: Bool,
+    label: String = settings.label,
+    axis: ScrubAxis = settings.axis,
+    accessible_name: String = settings.accessible_name,
+    scrub_group: String? = settings.scrub_group,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::DragNumber {
+    event change(value: Number?)
+
+    col &scrub(
+        w: 1fr,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        value <=>? value,
+        allow_empty: allow_empty,
+        disabled: settings.disabled,
+        readonly: settings.read_only,
+        scrub_input: true,
+        hide_scrub_cursor: true,
+        minimum: settings.min,
+        maximum: settings.max,
+        soft_min: settings.soft_min,
+        soft_max: settings.soft_max,
+        step: settings.step,
+        precision: settings.precision,
+        drag_speed: settings.drag_speed,
+        proportional: settings.proportional,
+        wrap_around: settings.wrap_around,
+        scrub_group: scrub_group,
+        unit: settings.unit,
+        font_numeric: .tabular,
+    ) {
+        stack(w: 1fr, key: "scrub-frame") {
+            row(w: 1fr, align_y: .center, gap: $StudioTokens.space.xs) {
+                if label != "" {
+                    text(
+                        label,
+                        selectable: false,
+                        skin: ScrubHandleSkin(axis: axis, compact: settings.compact),
+                    ) as part handle
+                }
+                stack(w: 1fr, align_y: .stretch) {
+                    if settings.soft_min != null && settings.soft_max != null {
+                        frame(
+                            h: 2px,
+                            anchor: .bottom_start,
+                            bg: $StudioTokens.scrub.fill,
+                            hit: .none,
+                            a11y: .decorative,
+                        ) as part fill {}
+                    }
+                    slot editor(part: input) {
+                        text_input(
+                            w: 1fr,
+                            skin: ScrubInputSkin(compact: settings.compact),
+                            direction: .ltr,
+                            font_numeric: .tabular,
+                            a11y_label: accessible_name,
+                            a11y_description: settings.reason,
+                            placeholder: settings.placeholder,
+                        ) as export part input: Skin<Paint, Typography>
+                    }
+                }
+            }
+            if axis != .None {
+                frame(
+                    key: "axis-stripe",
+                    w: 2px,
+                    h: 1fr,
+                    anchor: .top_start,
+                    bg: axis_ink(axis),
+                    hit: .none,
+                    a11y: .decorative,
+                ) {}
+            }
+        }
+        text("", w: 1fr, display: .none, color: $StudioTokens.status.danger, selectable: true)
+            as part feedback
+            @visual_from(&scrub, .invalid) {
+            when .invalid { display: .auto }
+        }
+    }
 }
 
 export component ScrubNumber(
@@ -60,8 +198,6 @@ export component ScrubNumber(
     accessible_name: String = "Value",
     reason: String = "",
     placeholder: String = "—",
-    /// Range hints for the fill and the default soft scrub bounds.
-    /// Native min/max currently type-check as Length in the v1 compiler.
     min: Number? = null,
     max: Number? = null,
     soft_min: Number? = min,
@@ -74,54 +210,34 @@ export component ScrubNumber(
     scrub_group: String? = null,
     unit: String? = null,
     ...root: Props<Layout, Paint, A11y>,
-) wraps headless::DragNumber {
+) {
     event change(value: Number?)
 
-    col &scrub(
-        w: 1fr,
-        ...root,
+    ScrubField(
         value <=>? value,
         allow_empty: true,
-        disabled: disabled,
-        readonly: read_only,
-        scrub_input: true,
-        hide_scrub_cursor: true,
-        soft_min: soft_min,
-        soft_max: soft_max,
-        step: step,
-        precision: precision,
-        drag_speed: drag_speed,
-        proportional: proportional,
-        wrap_around: wrap_around,
-        scrub_group: scrub_group,
-        unit: unit,
-        direction: .ltr,
-        font_numeric: .tabular,
-    ) {
-        row(w: 1fr, align_y: .center, gap: $StudioTokens.space.xs) {
-            if label != "" {
-                text(label, selectable: false, skin: ScrubHandleSkin(axis: axis)) as part handle
-            }
-            stack(w: 1fr, align_y: .stretch) {
-                if soft_min != null && soft_max != null {
-                    frame(
-                        h: 2px,
-                        anchor: .bottom_start,
-                        bg: $StudioTokens.scrub.fill,
-                        hit: .none,
-                        a11y: .decorative,
-                    ) as part fill {}
-                }
-                text_input(
-                    w: 1fr,
-                    skin: ScrubInputSkin,
-                    font_numeric: .tabular,
-                    a11y_label: accessible_name,
-                    a11y_description: reason,
-                    placeholder: placeholder,
-                ) as export part input: Skin<Paint, Typography>
-            }
-        }
-        text("", color: $StudioTokens.status.danger, selectable: true) as part feedback
+        settings: {
+            label: label,
+            axis: axis,
+            disabled: disabled,
+            read_only: read_only,
+            accessible_name: accessible_name,
+            reason: reason,
+            placeholder: placeholder,
+            min: min,
+            max: max,
+            soft_min: soft_min,
+            soft_max: soft_max,
+            step: step,
+            precision: precision,
+            drag_speed: drag_speed,
+            proportional: proportional,
+            wrap_around: wrap_around,
+            scrub_group: scrub_group,
+            unit: unit,
+        },
+        ...root,
+    ) as export part input = input: Skin<Paint, Typography> {
+        on change(value) => emit self::change(value)
     }
 }

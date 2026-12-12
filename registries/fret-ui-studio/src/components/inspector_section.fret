@@ -22,7 +22,8 @@ skin DisclosureSkin {
 
 export component InspectorSection(
     label: String = "Inspector",
-    inout expanded: Bool = true,
+    default_expanded: Bool = true,
+    inout expanded: Bool,
     reveal_duration: Duration = 0ms,
     ...root: Props<Layout, Paint, A11y>,
 ) wraps headless::Collapsible {
@@ -33,6 +34,8 @@ export component InspectorSection(
         text_style: $StudioTokens.font.body,
         ...root,
         open <=>? expanded,
+        default_open: default_expanded,
+        atomic_change: is_provided(expanded),
         reveal_duration: $env.prefers_reduced_motion ? 0ms : reveal_duration,
     ) as export part section: Skin<Paint> {
         row(
@@ -40,6 +43,7 @@ export component InspectorSection(
             align_y: .center,
             pad_end: $StudioTokens.space.sm,
             bg: $StudioTokens.surface.section,
+            border_color: $StudioTokens.border.default,
         ) {
             row &trigger(
                 w: 1fr,
@@ -47,7 +51,7 @@ export component InspectorSection(
                 pad_start: $StudioTokens.space.sm,
                 skin: DisclosureSkin,
                 a11y_label: label,
-            ) as export part trigger: Skin<Paint> {
+            ) as export part trigger: Skin<Layout, Paint> {
                 stack(w: 14dp, h: 14dp, hit: .none, a11y: .decorative) {
                     icon($Icons.chevron_right, size: 14dp, a11y: .decorative)
                         @visual_from(&trigger, .open) {
@@ -63,7 +67,7 @@ export component InspectorSection(
             }
             slot tools
         }
-        col(w: 1fr, gap: $StudioTokens.space.xs) as export part content: Skin<Paint> {
+        col(w: 1fr, gap: $StudioTokens.space.xs) as export part content: Skin<Layout, Paint> {
             slot
         }
     }

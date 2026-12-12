@@ -10,31 +10,22 @@ use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, SeatId, UiAction,
     input::PointerPhase, text::TextLayoutCache,
 };
-use fret_data::{
-    DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
-use fret_test::FretTester;
-use fret_ui_assets::BuiltinAssetProvider;
+use fret_data::{DataStore, UiValue};
+use fret_test::{Finder, FretTester};
 
 const IMPORTS: &str = r#"
 
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/button.fret"
-import "@fret-ui/app/components/dialog.fret"
-import "@fret-ui/app/components/confirm_dialog.fret"
-import "@fret-ui/app/components/edge_overlays.fret"
-import "@fret-ui/app/components/popover.fret"
-import "@fret-ui/app/components/tooltip.fret"
-import "@fret-ui/app/components/toast.fret"
-import "@fret-ui/app/components/progress.fret"
-import "@fret-ui/studio/components/color_picker_popover.fret" as studio
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
+import "@fret_ui/app/themes/light.fret"
+import "@fret_ui/app/components/button.fret"
+import "@fret_ui/app/components/dialog.fret"
+import "@fret_ui/app/components/confirm_dialog.fret"
+import "@fret_ui/app/components/edge_overlays.fret"
+import "@fret_ui/app/components/popover.fret"
+import "@fret_ui/app/components/tooltip.fret"
+import "@fret_ui/app/components/toast.fret"
+import "@fret_ui/app/components/progress.fret"
+import "@fret_ui/studio/components/color_picker_popover.fret" as studio
+import { StudioTokens, studio_dark } from "@fret_ui/studio/themes/dark.fret"
 "#;
 
 fn mount(content: &str, official: bool) -> FretTester {
@@ -51,38 +42,15 @@ fn mount(content: &str, official: bool) -> FretTester {
         action delegate_open() = "delegate_open"
         action closed() = "closed"
         action dismissed() = "dismissed"
-        template Main {{
-            box {{
-                width: 520px
-                height: 400px
-                flex-direction: "column"
-                gap: 4px
-                button &outside {{
-                    key: "outside"
-                    value: "Outside"
-                    width: 100px
-                    height: 24px
-                }}
+        export component Main() {{
+            col(w: 520px, h: 400px, gap: 4px) {{
+                button &outside(key: "outside", a11y_label: "Outside", w: 100px, h: 24px)
                 {content}
             }}
         }}
         "#
     );
-    let builtin = BuiltinAssetProvider::new();
-    let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    assets
-        .primary_mut()
-        .insert(
-            "family3.fret",
-            AssetBytes::Shared(source.into_bytes().into()),
-        )
-        .unwrap();
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("family3.fret").unwrap()).unwrap()
-    else {
-        panic!("fixture must resolve");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let tags = [
         CONTROL_TAGS,
         &[fret_inspector::color::ColorPickerParts::tag(
@@ -108,10 +76,7 @@ fn find(ui: &FretTester, key: &str) -> NodeId {
 }
 
 fn set(ui: &mut FretTester, path: &str, value: UiValue) {
-    let path = ui
-        .store
-        .find_path(&ui.mounted().unwrap().namespace().qualify(path))
-        .unwrap();
+    let path = ui.mounted().unwrap().state_path(None, path).unwrap();
     assert!(ui.store.set(path, value));
 }
 
@@ -122,7 +87,11 @@ fn controller(ui: &FretTester, key: &str) -> ControlId {
 }
 
 fn part(ui: &FretTester, control: ControlId, part: &'static str) -> NodeId {
-    ui.base.state(control).unwrap().part(PartId(part)).unwrap()
+    ui.base
+        .state(control)
+        .unwrap()
+        .part(PartId(part))
+        .unwrap_or_else(|| panic!("missing {part} for {control:?}"))
 }
 
 fn key(ui: &mut FretTester, key: KeyCode) {
@@ -264,47 +233,28 @@ impl Overlay {
             match self {
                 Self::Alert => {
                     r#"
-                button @part(safe-action) {
-                    value: "Keep"
-                }
-                "#
+button(a11y_label: "Keep") as part safe_action
+"#
                 }
                 _ => {
                     r#"
-                button @part(close) {
-                    value: "Close"
-                }
-                "#
+button(a11y_label: "Close") as part close
+"#
                 }
             }
         };
         format!(
             r##"
-            {tag} &{handle} {{
-                key: "{key}"
-                {open}
-                box {{
-                    button @part(trigger) {{
-                        value: "Help"
-                        width: 110px
-                        height: 32px
-                    }}
+            {tag} &{handle}(key: "{key}", {open}) {{
+                frame() {{
+                    button(a11y_label: "Help", w: 110px, h: 32px) as part trigger
                 }}
-                box {{
-                    box @part(content) {{
-                        width: 170px
-                        height: 72px
-                        flex-direction: "column"
-                        labelled-by: "#heading"
-                        described-by: "#message"
-                        box {{
-                            text &heading {{
-                                value: "Context"
-                            }}
+                frame() {{
+                    col(w: 170px, h: 72px, labelled_by: &heading, described_by: &message) as part content {{
+                        frame() {{
+                            text &heading("Context")
                         }}
-                        text &message {{
-                            value: "A description"
-                        }}
+                        text &message("A description")
                         {body}
                     }}
                 }}
@@ -357,7 +307,7 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
             let panel_id = panel.locate().0;
             assert_eq!(panel.data().role(), overlay.role());
             if matches!(overlay, Overlay::Alert) {
-                let safe = part(&ui, id, "safe-action");
+                let safe = part(&ui, id, "safe_action");
                 assert_eq!(ui.tree.focused(), Some(safe));
                 assert!(!panel.data().described_by().is_empty());
                 for phase in [
@@ -391,24 +341,15 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
     for dismiss in [KeyCode::Escape, KeyCode::Tab, KeyCode::Enter] {
         let mut ui = mount(
             r#"
-            Popover(open: shown, request_open: true, request_dismiss: true) {
-                on open => emit delegate_open()
-                on dismiss => emit dismissed()
-                slot body {
-                    button &inside {
-                        key: "inside"
-                        value: "Inside"
-                        autofocus: true
-                    }
-                }
-            }
-            button &next {
-                key: "next"
-                value: "Next"
-                width: 100px
-                height: 24px
-            }
-            "#,
+Popover(open: shown, request_open: true, request_dismiss: true) {
+    on open => emit delegate_open()
+    on dismiss => emit dismissed()
+    fill body {
+        button &inside(key: "inside", a11y_label: "Inside", autofocus: true)
+    }
+}
+button &next(key: "next", a11y_label: "Next", w: 100px, h: 24px)
+"#,
             true,
         );
         let id = controller(&ui, "popover");
@@ -468,12 +409,11 @@ fn dialog_close_and_dismiss_use_single_events_in_all_delegation_modes() {
             let mut ui = mount(
                 &format!(
                     r#"
-                    Dialog(open <=> shown, show_cancel: true,
-                        request_dismiss: {request_dismiss}, request_close: {request_close}) {{
-                        on close => emit closed()
-                        on dismiss => emit dismissed()
-                    }}
-                    "#
+Dialog(open <=> shown, show_cancel: true, request_dismiss: {request_dismiss}, request_close: {request_close}) {{
+    on close => emit closed()
+    on dismiss => emit dismissed()
+}}
+"#
                 ),
                 true,
             );
@@ -519,10 +459,7 @@ fn dialog_close_and_dismiss_use_single_events_in_all_delegation_modes() {
                 ),
                 "{gesture} with request_dismiss={request_dismiss}, request_close={request_close}"
             );
-            let shown = ui
-                .store
-                .find_path(&ui.mounted().unwrap().namespace().qualify("shown"))
-                .unwrap();
+            let shown = ui.mounted().unwrap().state_path(None, "shown").unwrap();
             assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(remains_open)));
             assert_eq!(
                 ui.base.overlay_state(&ui.tree, id).unwrap().presented,
@@ -536,21 +473,28 @@ fn dialog_close_and_dismiss_use_single_events_in_all_delegation_modes() {
 fn one_way_dialog_closes_once_from_a_custom_footer_button() {
     let mut ui = mount(
         r#"
-        Dialog(open: shown, request_close: false, request_dismiss: false) {
-            on close => {
+Dialog(open: shown, request_close: false, request_dismiss: false) {
+    on close => {
                 set shown = false
                 emit closed()
             }
-            slot footer { Button(label: "Done", part: "close") }
+    fill footer {
+        row(a11y_label: "Done", skin: ButtonSkin(variant: .Outline)) as part close {
+            text("Done", selectable: false)
         }
-        "#,
+    }
+}
+"#,
         true,
     );
     set(&mut ui, "shown", UiValue::Bool(true));
     pump(&mut ui, 180);
     let dialog = controller(&ui, "dialog");
     assert!(ui.base.overlay_state(&ui.tree, dialog).unwrap().presented);
-    let footer_button = find(&ui, "button");
+    let footer_button = super::common::unique(
+        &ui,
+        Finder::Label("Done").and(Finder::Role(fret_core::semantics::SemanticsRole::Button)),
+    );
     let position = point(&ui, footer_button);
     ui.take_output();
     for phase in [
@@ -572,29 +516,34 @@ fn one_way_dialog_closes_once_from_a_custom_footer_button() {
 #[test]
 fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
-        ("Dialog(open <=> shown)", "dialog"),
-        ("ConfirmDialog(open <=> shown)", "confirm_dialog"),
-        ("Sheet(open <=> shown)", "sheet"),
-        ("Drawer(open <=> shown)", "drawer"),
-        ("Popover(open <=> shown)", "popover"),
-        (r#"Tooltip(message: "Helpful")"#, "tooltip"),
-        ("HoverCard()", "hover_card"),
-        ("studio::ColorPickerPopover(open <=> shown)", "color-picker"),
+        ("Dialog(open <=> shown, attached: true)", "dialog"),
+        (
+            "ConfirmDialog(open <=> shown, attached: true)",
+            "confirm_dialog",
+        ),
+        ("Sheet(open <=> shown, attached: true)", "sheet"),
+        ("Drawer(open <=> shown, attached: true)", "drawer"),
+        ("Popover(open <=> shown, attached: true)", "popover"),
+        (r#"Tooltip(message: "Helpful", attached: true)"#, "tooltip"),
+        ("HoverCard(attached: true)", "hover_card"),
+        (
+            "studio::ColorPickerPopover(open <=> shown, attached: true)",
+            "color-picker",
+        ),
     ] {
+        let trigger_fill = if controller_key == "tooltip" {
+            "fill trigger(tooltip_text: tooltip_text) {"
+        } else {
+            "fill trigger {"
+        };
         let mut ui = mount(
             &format!(
                 r#"
                 {component} {{
-                    slot trigger {{
-                        button &first {{
-                            key: "first"
-                            value: "First"
-                        }}
-                        if (extra) {{
-                            button &second {{
-                                key: "second"
-                                value: "Second"
-                            }}
+                    {trigger_fill}
+                        button &first(key: "first", a11y_label: "First", w: 80px, h: 28px)
+                        if extra {{
+                            button &second(key: "second", a11y_label: "Second", w: 80px, h: 28px)
                         }}
                     }}
                 }}
@@ -604,7 +553,11 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
         );
         let id = controller(&ui, controller_key);
         let trigger = part(&ui, id, "trigger");
-        assert_eq!(ui.tree.focus_mode(trigger), fret_core::FocusMode::None);
+        assert_eq!(
+            ui.tree.focus_mode(trigger),
+            fret_core::FocusMode::None,
+            "{component}"
+        );
         assert_eq!(
             ui.tree.semantic_node(trigger).unwrap().role,
             fret_core::semantics::SemanticsRole::Box
@@ -630,7 +583,11 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
         }
         assert!(
             ui.base.overlay_state(&ui.tree, id).unwrap().presented,
-            "{controller_key}"
+            "{controller_key}: {:?}, trigger={:?}, child={:?}, hit={:?}",
+            ui.base.overlay_state(&ui.tree, id),
+            ui.tree.visual_bounds(trigger),
+            ui.tree.visual_bounds(first),
+            ui.tree.hit_test(root, point(&ui, first)),
         );
     }
 }
@@ -697,7 +654,7 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
         ("Popover(open <=> shown)", "popover", "popover_footer"),
     ] {
         let footer_slot = if controller_key == "popover" {
-            r#"slot footer { button { key: "popover_footer"; label: "Done" } }"#
+            r#"fill footer { button(key: "popover_footer", a11y_label: "Done") }"#
         } else {
             ""
         };
@@ -705,8 +662,8 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
             &format!(
                 r#"
                 {component} {{
-                    slot body {{
-                        box {{ key: "tall_body"; height: 700px; flex-shrink: 0 }}
+                    fill body {{
+                        frame(key: "tall_body", w: 100%, h: 700px)
                     }}
                     {footer_slot}
                 }}
@@ -721,7 +678,13 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
         let scroll = ui.tree.parent(body).unwrap();
         let footer = find(&ui, footer_key);
         let panel_bounds = ui.tree.visual_bounds(panel).unwrap();
-        assert!(ui.tree.scroll_limit(scroll)[1] > 0.0, "{component}");
+        assert!(
+            ui.tree.scroll_limit(scroll)[1] > 0.0,
+            "{component}: body={:?} scroll={:?} tag={:?} panel={panel_bounds:?}",
+            ui.tree.bounds(body),
+            ui.tree.bounds(scroll),
+            ui.mounted().unwrap().tag(scroll)
+        );
         assert!(panel_bounds.y >= 0.0 && panel_bounds.y + panel_bounds.height <= 400.0);
         if controller_key == "popover" {
             let placement = ui.tree.layer_placement(panel).unwrap();
@@ -742,22 +705,13 @@ fn app_dialogs_and_popover_contain_tall_bodies() {
 fn stationary_scroll_anchor_does_not_keep_frames_running() {
     let mut ui = mount(
         r#"
-        scroll_view &scroller {
-            key: "scroller"
-            width: 280px
-            height: 120px
-            box {
-                height: 300px
-                flex-direction: "column"
-                flex-shrink: 0
-                box {
-                    height: 40px
-                    flex-shrink: 0
-                }
-                Popover(open <=> shown)
-            }
-        }
-        "#,
+scroll_view &scroller(key: "scroller", w: 280px, h: 120px, axis: .y) {
+    col(h: 300px) {
+        frame(h: 40px)
+        Popover(open <=> shown)
+    }
+}
+"#,
         true,
     );
     let scroll = find(&ui, "scroller");
@@ -775,15 +729,12 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
         let mut ui = mount(
             &format!(
                 r#"
-                Tooltip(message: "{message}") {{
-                    slot trigger(tooltip_text) {{
-                        button &custom {{
-                            key: "custom"
-                            label: f"Help: {{tooltip_text}}!"
-                        }}
-                    }}
-                }}
-                "#
+Tooltip(message: "{message}") {{
+    fill trigger(tooltip_text) {{
+        button &custom(key: "custom", a11y_label: f"Help: {{tooltip_text}}!")
+    }}
+}}
+"#
             ),
             true,
         );
@@ -807,44 +758,42 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
 
 #[test]
 fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
-    for (source, id) in [
+    for (source, id, panel) in [
         (
             r#"
-            Dialog(open <=> shown, role: "alertdialog") {
-                style (::part(panel)) { opacity: 0.5 }
-            }
-            "#,
+Dialog(open <=> shown, role: .AlertDialog) {
+    override part content { opacity: 0.5 }
+}
+"#,
             "dialog",
+            "content",
         ),
         (
             r#"
-            ConfirmDialog(open <=> shown) {
-                style (::part(panel)) { opacity: 0.5 }
-                slot footer {
-                    button &custom {
-                        key: "custom"
-                        value: "Custom action"
-                    }
-                }
-            }
-            "#,
+ConfirmDialog(open <=> shown) {
+    override part content { opacity: 0.5 }
+    fill footer {
+        button &custom(key: "custom", a11y_label: "Custom action")
+    }
+}
+"#,
             "confirm_dialog",
+            "content",
         ),
     ] {
         let mut ui = mount(source, true);
         set(&mut ui, "shown", UiValue::Bool(true));
-        pump(&mut ui, 150);
+        ui.pump_until_settled().unwrap();
         let content = part(&ui, controller(&ui, id), "content");
         assert_eq!(
             ui.tree.semantic_node(content).unwrap().role,
             fret_core::semantics::SemanticsRole::AlertDialog
         );
-        assert!(
-            ui.tree.children(content).iter().any(|&node| ui
-                .tree
-                .style(node)
-                .is_some_and(|style| style.opacity == 0.5)),
-            "{id} must expose its panel child for instance styling"
+        let panel = crate::package_fixtures::part(&ui, panel);
+        assert_eq!(
+            ui.tree.style(panel).unwrap().opacity,
+            0.5,
+            "{id}: node={panel:?} content={content:?}"
         );
         if id == "confirm_dialog" {
             find(&ui, "custom");
@@ -867,43 +816,24 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
 #[test]
 fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency() {
     let raw = r#"
-    toast_viewport &toast_viewport {
-        key: "toast_viewport"
-        flex-direction: "column"
-        gap: 3px
-        box {
-            button @part(trigger) {
-                value: "Expand"
-                width: 120px
-                height: 20px
+toast_viewport &toast_viewport(key: "toast_viewport", gap: 3px) {
+    frame() {
+        button(a11y_label: "Expand", w: 120px, h: 20px) as part trigger
+    }
+    col(gap: 4px) {
+        row(h: 60px) as part item {
+            text("") as part message
+            frame() {
+                button(a11y_label: "Dismiss") as part toast_dismiss
             }
         }
-        box {
-            flex-direction: "column"
-            gap: 4px
-            box @part(item) {
-                height: 60px
-                text @part(message) {
-                    value: ""
-                }
-                box {
-                    button @part(toast-dismiss) {
-                        value: "Dismiss"
-                    }
-                }
-            }
-            box @part(item) {
-                height: 45px
-                text @part(message) {
-                    value: ""
-                }
-                button @part(toast-dismiss) {
-                    value: "Dismiss"
-                }
-            }
+        row(h: 45px) as part item {
+            text("") as part message
+            button(a11y_label: "Dismiss") as part toast_dismiss
         }
     }
-    "#;
+}
+"#;
     for (source, official) in [(r#"ToastViewport()"#, true), (raw, false)] {
         let mut ui = mount(source, official);
         let mut replay = Replay::default();
@@ -957,24 +887,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
         );
         let old = ui.tree.semantics_id(first_node);
         let old_access = replay.get(first_node).unwrap().locate().0;
-        let first_dismiss = ui
-            .tree
-            .find_by_key(first_node, "toast_dismiss")
-            .or_else(|| {
-                ui.base
-                    .state(viewport)?
-                    .parts()
-                    .iter()
-                    .find(|binding| {
-                        binding.owner.part == PartId("toast-dismiss")
-                            && std::iter::successors(Some(binding.node), |&node| {
-                                ui.tree.parent(node)
-                            })
-                            .any(|node| node == first_node)
-                    })
-                    .map(|binding| binding.node)
-            })
-            .unwrap();
+        let first_dismiss = toast_dismiss(&ui, viewport, first_node);
         assert!(
             ui.tree
                 .set_focus_for_seat(root, SeatId::PRIMARY, first_dismiss)
@@ -996,6 +909,26 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
         assert!(ui.tree.node_for_semantics_id(old).is_none());
         assert!(replay.get(second_node).is_some());
     }
+}
+
+fn toast_dismiss(ui: &FretTester, viewport: ControlId, card: NodeId) -> NodeId {
+    let mut buttons = ui
+        .base
+        .state(viewport)
+        .unwrap()
+        .parts()
+        .iter()
+        .filter(|binding| {
+            binding.owner.part == PartId("toast_dismiss")
+                && std::iter::successors(ui.tree.parent(binding.node), |&node| ui.tree.parent(node))
+                    .any(|node| node == card)
+        });
+    let button = buttons
+        .next()
+        .expect("toast must expose its dismiss button")
+        .node;
+    assert!(buttons.next().is_none());
+    button
 }
 
 #[test]
@@ -1055,16 +988,18 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
     };
     let exiting = node(&ui, first);
     let promoted = node(&ui, second);
-    let dismiss = |ui: &FretTester, card| ui.tree.find_by_key(card, "toast_dismiss").unwrap();
     let root = ui.root();
     let outside = find(&ui, "outside");
     assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, outside));
-    let target = dismiss(&ui, exiting);
+    let target = toast_dismiss(&ui, viewport, exiting);
     let point = point(&ui, target);
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
     assert_eq!(ui.tree.focused(), Some(target));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
-    assert_eq!(ui.tree.focused(), Some(dismiss(&ui, promoted)));
+    assert_eq!(
+        ui.tree.focused(),
+        Some(toast_dismiss(&ui, viewport, promoted))
+    );
     let check = |ui: &FretTester| {
         assert!(ui.tree.animation_running(exiting));
         assert!(
@@ -1174,9 +1109,13 @@ fn app_toast_gap_pauses_timers_and_reused_cards_fade_in() {
 fn app_expanded_toast_viewport_releases_the_underlying_hit_target_after_exit() {
     let mut ui = mount(
         r#"
-        button { key: "under_toasts"; position: "absolute"; inset: 0px; on click => emit closed() }
-        ToastViewport()
-    "#,
+stack(w: 100%, h: 1fr) {
+    button(key: "under_toasts", w: 100%, h: 100%) {
+        on click => emit closed()
+    }
+    ToastViewport()
+}
+"#,
         true,
     );
     let viewport = controller(&ui, "toast_viewport");
@@ -1232,44 +1171,37 @@ fn app_expanded_toast_viewport_releases_the_underlying_hit_target_after_exit() {
 
 #[test]
 fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
-    let raw = r##"
-    meter &meter {
-        key: "meter"
-        min: 0
-        max: maximum
-        value: level
-        low: 20
-        high: 60
-        optimum: 10
-        aria-valuetext: "72%"
-        labelled-by: "#label"
-        box {
-            text &label {
-                value: "Limit"
-            }
-            text &reading @part(value) {
-                value: ""
-            }
-        }
-        box {
-            box @part(fill) {
-                width: 120px
-                height: 10px
-            }
-        }
+    let raw = r#"
+meter &meter(
+    key: "meter",
+    minimum: 0,
+    maximum: maximum,
+    value: level,
+    low: 20,
+    high: 60,
+    optimum: 10,
+    aria_valuetext: "72%",
+    labelled_by: &label,
+) {
+    row() {
+        text &label("Limit")
+        text &reading("") as part value
     }
-    "##;
+    frame() {
+        frame(w: 120px, h: 10px) as part fill
+    }
+}
+"#;
     for (source, official) in [
         (
-            r#"Meter(label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
+            r#"Meter(key: "meter", label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
             true,
         ),
         (raw, false),
     ] {
         let mut ui = mount(source, official);
-        let root = find(&ui, "meter");
-        let id = controller(&ui, "meter");
-        let fill = part(&ui, id, "fill");
+        let root = meter_root(&ui);
+        let fill = part(&ui, ui.base.control(root).unwrap(), "fill");
         let mut replay = Replay::default();
         replay.update(&ui);
         let meter = replay.get(root).unwrap();
@@ -1296,6 +1228,10 @@ fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
     }
 }
 
+fn meter_root(ui: &FretTester) -> NodeId {
+    super::common::unique(ui, Finder::Role(fret_core::semantics::SemanticsRole::Meter))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum UiOp {
     Open,
@@ -1312,63 +1248,44 @@ enum UiOp {
 fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
     let source = if official {
         r#"
-        Dialog(open <=> shown)
-        ToastViewport()
-        Meter(value: level, max: maximum)
-        "#
+Dialog(open <=> shown)
+ToastViewport()
+Meter(key: "meter", value: level, max: maximum)
+"#
     } else {
         r#"
-        dialog &dialog {
-            key: "dialog"
-            open <=> shown
-            box {
-                box @part(content) {
-                    width: 160px
-                    height: 72px
-                    text {
-                        value: "Independent panel"
-                    }
-                }
-            }
+dialog &dialog(key: "dialog", open <=> shown) {
+    frame() {
+        frame(w: 160px, h: 72px) as part content {
+            text("Independent panel")
         }
-        toast_viewport &toast_viewport {
-            key: "toast_viewport"
-            box {
-                button @part(trigger) {
-                    value: "Expand"
-                }
-            }
-            box {
-                flex-direction: "column"
-                box @part(item) {
-                    text @part(message) {
-                        value: ""
-                    }
-                }
-                box @part(item) {
-                    text @part(message) {
-                        value: ""
-                    }
-                }
-            }
+    }
+}
+toast_viewport &toast_viewport(key: "toast_viewport") {
+    frame() {
+        button(a11y_label: "Expand") as part trigger
+    }
+    col() {
+        frame() as part item {
+            text("") as part message
         }
-        meter &meter {
-            key: "meter"
-            value: level
-            max: maximum
-            box {
-                text @part(value) {
-                    value: ""
-                }
-            }
+        frame() as part item {
+            text("") as part message
         }
-        "#
+    }
+}
+meter &meter(key: "meter", value: level, maximum: maximum) {
+    frame() {
+        text("") as part value
+    }
+}
+"#
     };
     let mut ui = mount(source, official);
     let dialog = controller(&ui, "dialog");
     let content = part(&ui, dialog, "content");
     let viewport = controller(&ui, "toast_viewport");
-    let meter = find(&ui, "meter");
+    let meter = meter_root(&ui);
     let expand = part(&ui, viewport, "trigger");
     let mut replay = Replay::default();
     let mut queue = std::collections::VecDeque::new();

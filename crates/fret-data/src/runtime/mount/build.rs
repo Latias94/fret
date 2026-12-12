@@ -33,7 +33,8 @@ use super::{
 };
 
 pub(super) const MAX_MOUNT_NODES: usize = 32_768;
-const MAX_EXPANSION_DEPTH: usize = 96;
+const MAX_SETTLE_PASSES: usize = 96;
+const MAX_EXPANSION_DEPTH: usize = 256;
 
 pub(super) struct VirtualSource {
     pub(super) name: SmolStr,
@@ -360,8 +361,8 @@ impl MountedBundle {
         }) {
             build.validate_input_roles(entry)?;
         }
-        for pass in 0..MAX_EXPANSION_DEPTH {
-            let instance = build.instance(entry, None, None, parameters)?;
+        for pass in 0..MAX_SETTLE_PASSES {
+            let instance = build.instance(entry, None, None, None, parameters)?;
             let site = Site {
                 instance,
                 parent: None,
@@ -386,7 +387,7 @@ impl MountedBundle {
             if !build.settle_branches()? {
                 break;
             }
-            if pass + 1 == MAX_EXPANSION_DEPTH {
+            if pass + 1 == MAX_SETTLE_PASSES {
                 return Err(super::mount_error(
                     "E216",
                     "structural output dependencies did not settle",
@@ -577,6 +578,7 @@ impl Build<'_> {
         owner: u16,
         caller: Option<(usize, usize)>,
         theme_parent: Option<usize>,
+        projection: Option<(u64, Option<usize>)>,
         provided: &[(&str, UiValue)],
     ) -> Result<usize, BundleError> {
         let id = self.mount.instances.len();
@@ -589,7 +591,7 @@ impl Build<'_> {
             .bundle
             .string(definition.name)
             .ok_or(rom::INVALID)?;
-        let identity = if let Some((parent, record)) = caller {
+        let mut identity = if let Some((parent, record)) = caller {
             let parent = self.mount.instances.get(parent).ok_or(rom::INVALID)?;
             let caller_owner = self
                 .mount
@@ -600,6 +602,12 @@ impl Build<'_> {
             site_identity(&self.mount.bundle, parent.identity, caller_owner, record)?
         } else {
             blake3_64(name.as_bytes())
+        };
+        let theme_parent = if let Some((projection_id, projected_theme)) = projection {
+            identity = scoped_identity(identity, projection_id);
+            projected_theme
+        } else {
+            theme_parent
         };
         let bundle = self.mount.bundle.clone();
         let params = parameters(&bundle, definition)?;
@@ -631,7 +639,8 @@ impl Build<'_> {
             } else if let Some((parent, _)) = caller
                 && let Some(actual) = actuals.iter().find(|actual| {
                     bundle.string(actual.value.name) == Some(name)
-                        && self.has_actual(parent, **actual)
+                        && (self.has_actual(parent, **actual)
+                            || self.write_channel(parent, **actual).is_some())
                 })
             {
                 let channel = self.write_channel(parent, *actual);
@@ -1067,7 +1076,9 @@ impl Build<'_> {
                     (record.tag == rom::FILL && self.mount.bundle.string(record.symbol) == name)
                         .then_some(index)
                 });
-                if let Some(fill) = fill {
+                if let Some(fill) = fill
+                    && self.fill_is_supplied(caller_site.clone(), fill)?
+                {
                     let bindings = caller_owner
                         .children(fill)
                         .filter(|(_, r)| r.tag == rom::FILL_ARG);
@@ -1177,6 +1188,95 @@ impl Build<'_> {
         }))
     }
 
+    fn fill_is_supplied(&self, mut site: Site, mut fill: usize) -> Result<bool, BundleError> {
+        let mut depth = 0usize;
+        loop {
+            let owner = self.owner(&site)?;
+            let record = owner.records.get(fill).ok_or(rom::INVALID)?;
+            if record.flags & rom::FILL_RELAY == 0 {
+                return Ok(true);
+            }
+            let mut children = owner.children(fill).filter(|(_, r)| r.tag != rom::FILL_ARG);
+            let Some((first_index, first_record)) = children.next() else {
+                return Ok(true);
+            };
+            if children.next().is_some() {
+                return Ok(true);
+            }
+            let slot_index = if first_record.tag == rom::BODY {
+                let mut body_children = owner.children(first_index);
+                let Some((slot_index, slot_record)) = body_children.next() else {
+                    return Ok(true);
+                };
+                if slot_record.tag != rom::SLOT || body_children.next().is_some() {
+                    return Ok(true);
+                }
+                slot_index
+            } else if first_record.tag == rom::SLOT {
+                first_index
+            } else {
+                return Ok(true);
+            };
+            let has_fallback = owner.children(slot_index).any(|(i, r)| {
+                if r.tag == rom::SLOT_ARGS {
+                    false
+                } else if r.tag == rom::BODY {
+                    owner.children(i).next().is_some()
+                } else {
+                    true
+                }
+            });
+            if has_fallback {
+                return Ok(true);
+            }
+            let Some((upstream_caller, upstream_call)) = site.caller else {
+                return Ok(false);
+            };
+            depth += 1;
+            if depth > 64 {
+                return Err(QUOTA.into());
+            }
+            let slot_record = owner.records.get(slot_index).ok_or(rom::INVALID)?;
+            let upstream_name = self.mount.bundle.string(slot_record.symbol);
+            site = Site {
+                instance: upstream_caller,
+                caller: self.mount.instances[upstream_caller].caller,
+                ..site
+            };
+            let upstream_owner = self.owner(&site)?;
+            let Some(body) = upstream_owner
+                .children(upstream_call)
+                .find_map(|(i, r)| (r.tag == rom::NODE_BODY).then_some(i))
+            else {
+                return Ok(false);
+            };
+            if let Some(upstream_fill) = upstream_owner.children(body).find_map(|(i, r)| {
+                (r.tag == rom::FILL && self.mount.bundle.string(r.symbol) == upstream_name)
+                    .then_some(i)
+            }) {
+                fill = upstream_fill;
+                continue;
+            }
+            if upstream_name.is_none() {
+                let has_default = upstream_owner.children(body).any(|(_, r)| {
+                    matches!(
+                        r.tag,
+                        rom::NODE
+                            | rom::IF
+                            | rom::MATCH
+                            | rom::FOR
+                            | rom::SLOT
+                            | rom::LET
+                            | rom::PROVIDE
+                            | rom::CONSUME
+                    )
+                });
+                return Ok(has_default);
+            }
+            return Ok(false);
+        }
+    }
+
     #[inline(never)]
     fn enter_component_node(
         &mut self,
@@ -1202,18 +1302,24 @@ impl Build<'_> {
             (record.tag == rom::DIRECTIVE_ATTACHMENT
                 && matches!(
                     self.mount.bundle.string(record.symbol),
-                    Some("attach_to" | "input_seat")
+                    Some(
+                        "attach_to"
+                            | "input_seat"
+                            | "theme"
+                            | "portal"
+                            | "portal_host"
+                            | "anchor_to"
+                            | "visual_from"
+                            | "focus"
+                            | "focus_scope"
+                            | "container"
+                    )
                 ))
             .then_some((site.instance, index))
         }));
         let projects_directives = !root_directives.is_empty();
         let ports = super::ports::decode(self.mount, callee, ports)?;
-        let instance = self.instance(callee, Some(caller), site.parent, &[])?;
-        if let Some((projection, theme_parent)) = site.projection {
-            let callee = &mut self.mount.instances[instance];
-            callee.identity = scoped_identity(callee.identity, projection);
-            callee.theme_parent = theme_parent;
-        }
+        let instance = self.instance(callee, Some(caller), site.parent, site.projection, &[])?;
         for port in ports {
             if self
                 .ports
@@ -1368,6 +1474,10 @@ impl Build<'_> {
         let mut props = Vec::new();
         let actuals = self.projected_actuals(owner, index, site.instance);
         for (instance, actual) in actuals {
+            if !self.has_actual(instance, actual) && self.write_channel(instance, actual).is_none()
+            {
+                continue;
+            }
             if let Some(name) = bundle.string(actual.value.name) {
                 let property = style::property_key(tag, name);
                 writebacks.retain(|(key, _)| key != &property);
@@ -1608,7 +1718,11 @@ impl Build<'_> {
             material: false,
             text_reveal_mask: 0,
             media_mask: 0,
+            authored_pseudo_mask: fret_core::PseudoState::empty(),
+            authored_display: None,
+            projected_text_hash: None,
             motion: None,
+            host_slot_style: None,
         });
         for part in parts {
             self.publish_part(site.instance, part, parent)?;
@@ -1732,6 +1846,7 @@ impl Build<'_> {
                             root,
                             caller,
                             record.tag == rom::PART,
+                            record.flags != 0,
                         );
                     if (local || forwarded)
                         && style::gates_pass(
@@ -1767,13 +1882,19 @@ impl Build<'_> {
         callee_root: usize,
         caller: usize,
         is_part: bool,
+        exported: bool,
     ) -> bool {
         match self.nearest_controller(Some(endpoint)) {
-            // A nested controller can be an enclosing controller's part when
-            // the enclosing controller explicitly selects that public root.
-            Some((root, _)) if root == endpoint => self
-                .nearest_controller(self.mount.nodes[root].parent)
-                .is_some_and(|(_, scope)| scope == caller),
+            // A nested controller root tracks its own role via `self_part`. An
+            // unexported `as part X = Y` always targets the enclosing controller,
+            // whereas `as export part` / `export part` binds only when the
+            // enclosing controller itself owns the call.
+            Some((root, _)) if root == endpoint => {
+                (is_part && !exported)
+                    || self
+                        .nearest_controller(self.mount.nodes[root].parent)
+                        .is_some_and(|(_, scope)| scope == caller)
+            }
             boundary => is_part && boundary.is_none_or(|(root, _)| root < callee_root),
         }
     }
@@ -2378,23 +2499,47 @@ impl Build<'_> {
         if !(1..=MAX_MOUNT_NODES).contains(&capacity) {
             return Err(QUOTA.into());
         }
-        let extent = |name| -> Result<Option<u64>, BundleError> {
+        let mut extent = |name| -> Result<Option<u64>, BundleError> {
             let Some(binding) = binding(name) else {
                 return Ok(None);
             };
-            let Some(crate::runtime::bundle::Constant {
+            if let Some(crate::runtime::bundle::Constant {
                 ty: fret_loader::TY_LENGTH_ID,
                 value: crate::runtime::bundle::ConstantValue::Bits(bits),
             }) = rom::literal(&bundle, binding.dag)
-            else {
-                return Err(rom::INVALID.into());
-            };
+            {
+                return Ok(Some(bits));
+            }
+            let input = style::Inputs::app(
+                self.mount,
+                self.store,
+                Some(site.instance),
+                site.parent,
+                Some(self.tree),
+            );
+            let bits =
+                super::vm::evaluate_with(&bundle, binding.dag, &input, self.tree, |value, _| {
+                    let length = value.value().as_length()?;
+                    match length {
+                        super::vm::LengthValue::Unit(unit, amount)
+                            if amount.is_finite() && amount > 0.0 && unit.tag() != 6 =>
+                        {
+                            Some((u64::from(unit.tag()) << 32) | u64::from(amount.to_bits()))
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten()
+                .ok_or(rom::INVALID)?;
             Ok(Some(bits))
         };
-        let extents = [
-            extent("@virtual:extent")?.or(extent("@virtual:row_extent")?),
-            extent("@virtual:col_extent")?,
-        ];
+        let row_extent = match extent("@virtual:extent")? {
+            Some(bits) => Some(bits),
+            None => extent("@virtual:row_extent")?,
+        };
+        let col_extent = extent("@virtual:col_extent")?;
+        let extents = [row_extent, col_extent];
         let grid = extents[1].is_some();
         let budget = WindowBudget {
             rows: integer("@virtual:rows", capacity)?,

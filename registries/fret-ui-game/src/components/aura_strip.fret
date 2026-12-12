@@ -55,6 +55,7 @@ export component AuraStrip(
                     width: $GameTokens.outline_width,
                     color: expiring ? $GameTokens.signal.warning : ink,
                 },
+                border_style: expired ? .dashed : .solid,
                 radius: $GameTokens.radius,
                 role: .listitem,
                 a11y_label: f"{debuff ? debuff_label : buff_label}: {aura.label}, {aura.stacks} {aura.stacks == 1 ? "stack" : "stacks"}{time_hint}{status_hint}",

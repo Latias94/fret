@@ -23,25 +23,20 @@ skin ChatInputSkin {
     radius: $GameTokens.radius / 2
 }
 
-component ChatInput(inout! value: String, label: String, placeholder: String) wraps headless::TextInput {
+component ChatInput(inout! value: String, label: String, placeholder: String) {
     event submit()
 
-    frame &input(
+    text_input &input(
+        key: "hud-chat-input",
         w: 1fr,
         skin: ChatInputSkin,
-        value <=> value,
-        role: .textbox,
+        value <=> value using .change,
         a11y_label: label,
         placeholder: placeholder,
+        placeholder_color: $GameTokens.muted,
         max_length: 256,
     ) as export part input: Skin<Paint, Typography, Motion> {
         on submit => emit self::submit()
-        text(
-            value == "" ? placeholder : value,
-            w: .fill,
-            truncate: true,
-            color: value == "" ? $GameTokens.muted : $GameTokens.ink,
-        )
     }
 }
 

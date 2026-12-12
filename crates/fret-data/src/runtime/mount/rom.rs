@@ -44,6 +44,7 @@ rom_tags! {
 pub(super) const NODE_COMPONENT: u16 = 1;
 pub(super) const NODE_TEXT: u16 = 1 << 1;
 pub(super) const NODE_SECRET: u16 = 1 << 2;
+pub(super) const FILL_RELAY: u16 = 1;
 
 pub(super) const MOTION_EXIT: u16 = 1 << 0;
 pub(super) const MOTION_INFINITE: u16 = 1 << 1;

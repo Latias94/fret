@@ -10,9 +10,46 @@ use std::{
 
 use fret_render::{Color, TextureId};
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::layout::Length;
+
+/// Typed identity encoded in a node or logical focus address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKey<'a> {
+    /// A text identity, including digit strings.
+    Text(&'a str),
+    /// A signed integer identity.
+    Signed(i64),
+    /// An unsigned integer identity, distinct from a signed integer.
+    Unsigned(u64),
+}
+
+impl<'a> NodeKey<'a> {
+    /// Encodes the identity as a string. Integer addresses fit in inline storage.
+    pub fn encode(self) -> SmolStr {
+        match self {
+            Self::Text(value) if value.starts_with('\0') => format_smolstr!("\0{value}"),
+            Self::Text(value) => SmolStr::new(value),
+            Self::Signed(value) => format_smolstr!("\0i{value}"),
+            Self::Unsigned(value) => format_smolstr!("\0u{value}"),
+        }
+    }
+
+    /// Decodes an address produced by [`Self::encode`].
+    pub fn decode(key: &'a str) -> Option<Self> {
+        let Some(encoded) = key.strip_prefix('\0') else {
+            return Some(Self::Text(key));
+        };
+        if encoded.starts_with('\0') {
+            Some(Self::Text(encoded))
+        } else if let Some(signed) = encoded.strip_prefix('i') {
+            signed.parse().ok().map(Self::Signed)
+        } else {
+            encoded.strip_prefix('u')?.parse().ok().map(Self::Unsigned)
+        }
+    }
+}
 
 /// Interned data path. The data store owns the interning table and the value slots.
 #[repr(transparent)]

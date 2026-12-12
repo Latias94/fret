@@ -79,7 +79,11 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
     // Paint, compositing & transforms (`style.rs`, `paint.rs`, `motion.rs`)
     "skin",
     "bg",
+    "bg_clip",
     "bg_image",
+    "outline",
+    "box_shadow",
+    "clip_path",
     "opacity",
     "tint",
     "visible",
@@ -110,6 +114,7 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
     "isolation",
     "color_matrix",
     "filter",
+    "transform",
     "x",
     "y",
     "rotate",
@@ -117,6 +122,9 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
     "scale_x",
     "scale_y",
     "pivot",
+    "origin_x",
+    "origin_y",
+    "mirror_rtl",
     // Typography & text reveal (`typography.rs`, `style.rs`)
     "color",
     "font_family",
@@ -166,12 +174,23 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
     "aria_valuemin",
     "aria_valuemax",
     "aria_live",
+    "aria_expanded",
+    "aria_required",
+    "aria_errormessage",
+    "aria_orientation",
+    "aria_sort",
+    "aria_current",
+    "aria_roledescription",
     // Interaction, overlays, drag, and headless controller metadata (`style.rs`, `overlay.rs`, `BaseRuntime`)
     "hit",
+    "hit_slop",
+    "touch_action",
     "cursor",
     "focusable",
     "focus_mode",
     "autofocus",
+    "forward_focus",
+    "clear_text",
     "stop_propagation",
     "disabled",
     "read_only",
@@ -210,7 +229,6 @@ const PROJECTED_OR_STRUCTURAL_COMMON: &[&str] = &[
 /// projection is scheduled to be wired next (immediately after Wave 4B-3 merges `style.rs`).
 /// This list MUST ONLY SHRINK — never add new properties here.
 const PENDING_COMMON_RUNTIME_PROJECTION: &[&str] = &[
-    "outline",
     "pixel_snap",
     "border_start_color",
     "border_end_color",
@@ -218,25 +236,13 @@ const PENDING_COMMON_RUNTIME_PROJECTION: &[&str] = &[
     "border_right_color",
     "border_top_color",
     "border_bottom_color",
-    "box_shadow",
-    "clip_path",
-    "transform",
-    "origin_x",
-    "origin_y",
-    "mirror_rtl",
-    "aria_expanded",
-    "aria_required",
-    "aria_errormessage",
-    "aria_orientation",
-    "aria_sort",
-    "aria_current",
-    "aria_roledescription",
-    "touch_action",
 ];
 
 const PROJECTED_OR_STRUCTURAL_ELEMENT: &[&str] = &[
     "dir",
     "axis",
+    "reverse",
+    "safe_area",
     "cols",
     "rows",
     "len",
@@ -249,8 +255,17 @@ const PROJECTED_OR_STRUCTURAL_ELEMENT: &[&str] = &[
     "src",
     "image",
     "icon",
+    "path",
+    "view_box",
+    "fill",
+    "stroke_width",
+    "fill_rule",
+    "stroke_linecap",
+    "stroke_linejoin",
     "fit",
     "texture",
+    "fallback_texture",
+    "fallback_color",
     "uv",
     "nine_slice",
     "inset_scale",
@@ -268,23 +283,7 @@ const PROJECTED_OR_STRUCTURAL_ELEMENT: &[&str] = &[
 
 /// Tracked debt list of compiler-accepted element-specific properties whose runtime projection
 /// is scheduled to be wired next. Must only shrink.
-const PENDING_ELEMENT_RUNTIME_PROJECTION: &[&str] = &[
-    "reverse",
-    "safe_area",
-    "ensure_visible_key",
-    "sampling",
-    "fallback_texture",
-    "fallback_color",
-    "icon_path",
-    "path",
-    "view_box",
-    "fill",
-    "stroke_width",
-    "fill_rule",
-    "stroke_linecap",
-    "stroke_linejoin",
-    "vertex_count",
-];
+const PENDING_ELEMENT_RUNTIME_PROJECTION: &[&str] = &["ensure_visible_key", "sampling"];
 
 #[test]
 fn every_compiler_common_property_is_accounted_for_in_runtime_projection() {

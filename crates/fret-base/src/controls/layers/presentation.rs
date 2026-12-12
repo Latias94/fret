@@ -457,9 +457,7 @@ impl BaseRuntime {
                     activation(tree, binding.node, FocusMode::All, ControlKeys::empty())
                 }
                 TRIGGER if tree.focus_mode(binding.node) == FocusMode::None => {
-                    let _ = tree.node_mut(binding.node).and_then(|mut node| {
-                        node.edit_style(|style| style.focus_mode = FocusMode::All)
-                    });
+                    tree.set_control_focus_mode(binding.node, Some(FocusMode::All));
                 }
                 CLOSE | AUTHORED_CLOSE => {
                     activation(tree, binding.node, FocusMode::All, ControlKeys::empty());

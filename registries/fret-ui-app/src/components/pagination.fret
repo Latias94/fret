@@ -3,7 +3,19 @@ import { AppTokens } from "../themes/light.fret"
 
 import { Icons } from "@fret_ui/icons"
 
-import { Button } from "./button.fret"
+import { Button, PressButton } from "./button.fret"
+
+fn page_window(current: Int, last: Int) -> List<Int> {
+    last <= 7 ? [1, 2, 3, 4, 5, 6, 7] : current <= 4 ? [1, 2, 3, 4, 5, -2, last] : current >= last - 3 ? [
+        1,
+        -1,
+        last - 4,
+        last - 3,
+        last - 2,
+        last - 1,
+        last,
+    ] : [1, -1, current - 1, current, current + 1, -2, last]
+}
 
 export component Pagination(
     inout! page: Int,
@@ -42,7 +54,9 @@ export component Pagination(
         }
         text(
             f"{current_page} / {last_page}",
+            key: "pagination_page",
             role: .status,
+            a11y_live: .polite,
             color: $AppTokens.text.secondary,
             font_numeric: .tabular,
             direction: .ltr,
@@ -63,34 +77,25 @@ export component Pagination(
         }
         if show_pages && last_page > 1 {
             row(gap: $AppTokens.space.xs, align_y: .center) {
-                if current_page > 3 {
-                    Button(label: "1", variant: .Ghost, size: .Sm, disabled: disabled) {
-                        on activate => emit write_intent(page, 1)
-                    }
-                    if current_page > 4 {
-                        text("…", selectable: false, a11y: .decorative)
-                    }
-                }
-                for offset in [-2, -1, 0, 1, 2] key offset {
-                    let destination = current_page + offset
-                    if destination >= 1 && destination <= last_page {
-                        Button(
+                for destination in page_window(current_page, last_page) key destination {
+                    if destination < 0 {
+                        text("…", key: "pagination_ellipsis", selectable: false, aria_hidden: true)
+                    } else if destination <= last_page {
+                        PressButton(
                             label: f"{destination}",
+                            a11y_label: f"Page {destination}",
+                            aria_current: destination == current_page ? .page : null,
                             variant: destination == current_page ? .Secondary : .Ghost,
                             size: .Sm,
                             selected: destination == current_page,
                             disabled: disabled,
                         ) {
-                            on activate => emit write_intent(page, destination)
+                            on activate => {
+                                if destination != current_page {
+                                    emit write_intent(page, destination)
+                                }
+                            }
                         }
-                    }
-                }
-                if current_page + 2 < last_page {
-                    if current_page + 3 < last_page {
-                        text("…", selectable: false, a11y: .decorative)
-                    }
-                    Button(label: f"{last_page}", variant: .Ghost, size: .Sm, disabled: disabled) {
-                        on activate => emit write_intent(page, last_page)
                     }
                 }
             }

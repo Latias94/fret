@@ -3,6 +3,76 @@ use crate::{ControlProjector, projector::Projection, runtime::ControlState};
 use super::*;
 
 impl TreeView {
+    pub(super) fn row_drop_zone(
+        &self,
+        tree: &UiTree,
+        key: &RowKey,
+        item: NodeId,
+    ) -> Option<DropZone> {
+        let rows = self.rows.as_ref()?;
+        rows.drags
+            .iter()
+            .filter_map(|drag| drag.hover)
+            .find(|hover| hover.node == item)
+            .map(|hover| hover.zone)
+            .or_else(|| {
+                tree.active_transfer_drags().find_map(|transfer| {
+                    let (node, zone) = transfer.over?;
+                    (node == item && self.model.allows_drop_target(key, zone)).then_some(zone)
+                })
+            })
+    }
+
+    pub(super) fn sync_row_drop_zones(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        let Some(rows) = &self.rows else {
+            return;
+        };
+        if !rows.had_drop_zone
+            && rows.drags.is_empty()
+            && tree.active_transfer_drags().next().is_none()
+        {
+            return;
+        }
+        let mut updates: SmallVec<[(fret_data::PathId, &'static str); 4]> = SmallVec::new();
+        let mut any_active = false;
+        for (key, parts) in &rows.live {
+            let zone = match self.row_drop_zone(tree, key, parts.item) {
+                Some(DropZone::Inside) => {
+                    any_active = true;
+                    "inside"
+                }
+                Some(DropZone::Before) => {
+                    any_active = true;
+                    "before"
+                }
+                Some(DropZone::After) => {
+                    any_active = true;
+                    "after"
+                }
+                None => "",
+            };
+            if let Some(path) = rows
+                .pool
+                .row_mount(key)
+                .and_then(|mount| mount.state_path(None, "drop_zone"))
+            {
+                updates.push((path, zone));
+            }
+        }
+        let mut changed = false;
+        for (path, zone) in updates {
+            if store.get(path).and_then(UiValue::as_str) != Some(zone) {
+                changed |= store.set(path, UiValue::from(zone));
+            }
+        }
+        if let Some(rows) = &mut self.rows {
+            rows.had_drop_zone = any_active;
+            if changed {
+                let _ = rows.pool.flush(tree, store);
+            }
+        }
+    }
+
     fn focus_seat(&self, tree: &UiTree, root: NodeId) -> Option<SeatId> {
         if !tree.window_has_focus(tree.interaction_root(root)) {
             return None;
@@ -93,19 +163,7 @@ impl TreeView {
             if editing == Some(key) {
                 row.attr("data-editing", "true");
             }
-            let drop_zone = rows
-                .drags
-                .iter()
-                .filter_map(|drag| drag.hover)
-                .find(|hover| hover.node == parts.item)
-                .map(|hover| hover.zone)
-                .or_else(|| {
-                    tree.active_transfer_drags().find_map(|transfer| {
-                        let (node, zone) = transfer.over?;
-                        (node == parts.item && self.model.allows_drop_target(key, zone))
-                            .then_some(zone)
-                    })
-                });
+            let drop_zone = self.row_drop_zone(tree, key, parts.item);
             if let Some(zone) = drop_zone {
                 row.attr(
                     "data-drop-zone",

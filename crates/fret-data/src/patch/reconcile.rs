@@ -735,6 +735,14 @@ fn set_controller_output(store: &mut DataStore, path: PathId, value: &UiValue) -
 }
 
 impl MountedBlueprint {
+    /// Reports whether the mounted entry currently subscribes to a data path.
+    #[cfg(feature = "source")]
+    pub fn reads_path(&self, path: PathId) -> bool {
+        self.mounted_bundle
+            .as_ref()
+            .is_some_and(|mount| mount.reads_path(path))
+    }
+
     /// Supplies the read inputs shared by source and binary control reconciliation.
     #[doc(hidden)]
     pub fn with_bundle_control_inputs<T>(
@@ -1987,7 +1995,7 @@ accessors! {
         if program.bundle.is_some() && schema.is_some() {
             return Err(invalid(Span::default(), "pinned constants and schema compatibility are unavailable on compiled source mounts").into());
         }
-        let (mut mounted, initial) = init_compiled_mount(tree, store, Arc::clone(&program), template, options, virtual_adapters)?;
+        let (mut mounted, initial) = init_compiled_mount(tree, store, Arc::clone(&program), template, options, virtual_adapters, false)?;
         #[cfg(feature = "source")]
         if let Some(bundle) = &program.bundle {
             let initial = InitialMount { materials, ..initial };
@@ -2008,8 +2016,13 @@ accessors! {
         Ok(mounted)
     };
     fn init_compiled_mount(tree: &UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
-        template: &str, options: MountOptions, virtual_adapters: VirtualAdapters) -> Checked<(MountedBlueprint, InitialMount)> = {
-        if !program.is_entry_template(template) {
+        template: &str, options: MountOptions, virtual_adapters: VirtualAdapters, allow_row_template: bool) -> Checked<(MountedBlueprint, InitialMount)> = {
+        let admitted = if allow_row_template {
+            program.is_row_pool_template(template)
+        } else {
+            program.is_entry_template(template)
+        };
+        if !admitted {
             return Err(invalid(Span::default(), format!("unknown entry template `{template}`")).into());
         }
         program.check_entry_context(template)?;
@@ -2019,7 +2032,9 @@ accessors! {
                 return Err(invalid(Span::default(), "invalid or duplicate input seat role").into());
             }
         }
-        program.validate_input_roles(template, |role| roles.contains(role))?;
+        if program.is_entry_template(template) {
+            program.validate_input_roles(template, |role| roles.contains(role))?;
+        }
         if let super::EnvironmentScope::Shared(surface) = options.environment {
             tree.kind(surface).ok_or(PatchError::MissingNode(surface))?;
         }

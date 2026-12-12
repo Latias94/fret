@@ -1624,6 +1624,7 @@ impl AnimationPlayer {
                 timeline.samples(&mut compose);
             } else if let AnimationRegistration::Entrance(entrance) = &slot.registration
                 && entrance.pending_origin.is_some()
+                && !entrance.resume
                 && matches!(
                     entrance.animation.fill,
                     AnimationFill::Backwards | AnimationFill::Both
@@ -4683,5 +4684,79 @@ mod tests {
         let _ = tree.tick_animations(1.0);
         assert!(tree.motion.nodes.is_empty());
         assert!(tree.motion.active.is_empty());
+    }
+
+    #[test]
+    fn backwards_fill_entrance_does_not_clobber_mid_exit_reversal_before_placement() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let layer = Layer::new(popup, LayerKind::Menu).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        });
+        let enter = Animation {
+            duration: 0.4,
+            fill: super::AnimationFill::Backwards,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(1.0))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        };
+        let exit = Animation {
+            duration: 0.4,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(0.0))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        };
+        tree.park_layer(popup).unwrap();
+        tree.defer_animation(popup, enter, ChangeSource::Programmatic, SeatId(0));
+        tree.set_exit_animation(popup, Some(exit.into()));
+
+        let viewport = ViewportMetrics::new([240.0, 120.0]);
+        tree.open_layer(surface, layer).unwrap();
+        tree.layout(LayoutPass::new(viewport));
+        let _ = tree.tick_animations(0.4);
+        assert!((tree.style(popup).unwrap().opacity - 1.0).abs() < 1e-4);
+
+        assert!(tree.start_exit(popup));
+        assert!(tree.tick_animations(0.2));
+        let mid_exit = tree.style(popup).unwrap().opacity;
+        assert!(
+            (mid_exit - 0.5).abs() < 0.05,
+            "expected mid-exit opacity ~0.5, got {mid_exit}"
+        );
+
+        // Cancelling the exit arms deferred entrance with resume=true.
+        // Backwards fill must not snap opacity back to 0.0 before placement starts the entrance.
+        tree.cancel_exit(popup);
+        let pre_placement = tree.style(popup).unwrap().opacity;
+        assert!(
+            (pre_placement - mid_exit).abs() < 1e-3,
+            "backwards fill clobbered mid-exit opacity: {mid_exit} -> {pre_placement}"
+        );
+
+        tree.start_deferred_animation(popup);
+        let after_start = tree.style(popup).unwrap().opacity;
+        assert!(
+            after_start >= mid_exit - 1e-3,
+            "resumed entrance dipped below mid-exit opacity: {mid_exit} -> {after_start}"
+        );
+        assert!(tree.tick_animations(0.2));
+        let resumed = tree.style(popup).unwrap().opacity;
+        assert!(
+            resumed > mid_exit && resumed <= 1.0,
+            "resumed entrance failed to advance toward 1.0: mid={mid_exit}, resumed={resumed}"
+        );
     }
 }

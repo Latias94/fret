@@ -1,0 +1,127 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudPanelSkin } from "./primitives.fret"
+
+export struct StatDiff {
+    id: RowKey
+    label: String
+    equipped: Number
+    candidate: Number
+    unit: String = ""
+    lower_is_better: Bool = false
+}
+
+component StatNumber(
+    readout: String,
+    width: Size,
+    header: Bool = false,
+    ink: Color = $GameTokens.ink,
+    strong: Bool = false,
+) {
+    text(
+        readout,
+        w: width,
+        role: header ? .columnheader : .cell,
+        color: ink,
+        font_weight: strong ? 700 : 500,
+        font_numeric: .tabular,
+        text_align: .end,
+        overflow_wrap: .anywhere,
+        selectable: false,
+    )
+}
+
+export component StatDiffCard(
+    label: String = "Equipment comparison",
+    stats: List<StatDiff> = [],
+    equipped_label: String = "Equipped",
+    candidate_label: String = "New",
+    delta_label: String = "Change",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let large_text = $view.text_a11y_scale > 1.0
+    let label_width: Size = clamp(0dp, 1fr, .unbounded)
+    let value_width: Size = large_text ? label_width : clamp(
+        0dp,
+        24%,
+        76dp * $GameViewportTokens.scale,
+    )
+    let wide_value_width: Size = large_text ? clamp(0dp, 1.15fr, .unbounded) : value_width
+    col &comparison(
+        skin: HudPanelSkin,
+        w: clamp(0dp, 100%, max(368dp, 18rem) * $GameViewportTokens.scale),
+        line_height: large_text ? 1.2x : $GameTokens.line_height,
+        hit: .none,
+        role: .table,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        HudLabel(
+            label: label,
+            heading: true,
+            role: .heading,
+            w: .fill,
+            truncate: !large_text,
+            overflow_wrap: .anywhere,
+        )
+        row(
+            w: 100%,
+            gap: $GameTokens.space_xs,
+            align_y: large_text ? .start : .baseline,
+            role: .row,
+        ) {
+            spacer(label_width)
+            StatNumber(
+                readout: equipped_label,
+                width: wide_value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
+            StatNumber(
+                readout: candidate_label,
+                width: value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
+            StatNumber(
+                readout: delta_label,
+                width: wide_value_width,
+                header: true,
+                ink: $GameTokens.muted,
+            )
+        }
+        for stat in stats key stat.id {
+            let delta = stat.candidate - stat.equipped
+            let improvement = stat.lower_is_better ? -delta : delta
+            let ink = improvement == 0.0 ? $GameTokens.muted : improvement > 0.0 ? $GameTokens.resource.health : $GameTokens.signal.danger
+            row &stat_row(
+                w: 100%,
+                gap: $GameTokens.space_xs,
+                align_y: large_text ? .start : .baseline,
+                role: .row,
+                border_top_width: $GameTokens.outline_width,
+                border_color: $GameTokens.track,
+                pad_top: $GameTokens.space_xs,
+            ) as export part stat_row: Skin<Paint, Typography> {
+                HudLabel(
+                    label: stat.label,
+                    w: label_width,
+                    role: .cell,
+                    truncate: false,
+                    overflow_wrap: .anywhere,
+                )
+                StatNumber(readout: f"{stat.equipped}{stat.unit}", width: wide_value_width)
+                StatNumber(readout: f"{stat.candidate}{stat.unit}", width: value_width)
+                StatNumber(
+                    readout: f"{delta > 0.0 ? "+" : ""}{delta}{stat.unit}",
+                    width: wide_value_width,
+                    ink: ink,
+                    strong: true,
+                )
+            }
+        }
+    }
+}

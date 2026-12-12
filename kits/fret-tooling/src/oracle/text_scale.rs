@@ -139,7 +139,7 @@ impl TextScaleSample {
             let Some(path) = node_path(tree, root, node) else {
                 continue;
             };
-            let font_size = tree.text_style(node).map(|style| style.font_size);
+            let font_size = tree.effective_font_size(node);
             let rem = matches!(font_size, Some(Length::Rem(size)) if size > 0.0);
             let fixed_px = matches!(font_size, Some(Length::Px(size)) if size > 0.0)
                 && (font_size != Some(default_font_size) || has_authored_font_size(node))
@@ -233,7 +233,7 @@ fn sample_glyph_ink(
         let sample = primary
             && planar_raster.is_some()
             && tree.text_edit(node).is_none()
-            && matches!(tree.text_style(node).map(|style| style.font_size), Some(Length::Rem(size)) if size > 0.0)
+            && matches!(tree.effective_font_size(node), Some(Length::Rem(size)) if size > 0.0)
             && sampled_runs.insert(run.glyphs.as_ptr());
         for (index, &glyph) in run.glyphs.iter().enumerate() {
             let size = (node, glyph.key.size_px_q4);

@@ -1,0 +1,229 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { PropertyRow } from "./property_row.fret"
+
+import { ScrubAxis, ScrubEditor, ScrubField, ScrubSettings } from "./scrub_number.fret"
+
+export struct Vec2 {
+    x: Number = 0.0
+    y: Number = 0.0
+}
+
+export struct Vec4 {
+    x: Number = 0.0
+    y: Number = 0.0
+    z: Number = 0.0
+    w: Number = 0.0
+}
+
+export(package) component VectorAxisField(
+    axis_label: String,
+    axis: ScrubAxis,
+    inout value: Number?,
+    inout coordinate: Number,
+    settings: ScrubSettings,
+) {
+    let accessible_name = f"{settings.label} {axis_label}"
+
+    if is_provided(value) {
+        ScrubField(
+            value <=>? value,
+            settings: settings,
+            label: axis_label,
+            axis: axis,
+            accessible_name: accessible_name,
+            scrub_group: settings.label,
+            allow_empty: true,
+            w: clamp(76dp, 1fr, .unbounded),
+        ) {
+            fill editor(relay: true) {
+                slot editor {
+                    ScrubEditor(
+                        label: accessible_name,
+                        reason: settings.reason,
+                        placeholder: settings.placeholder,
+                    )
+                }
+            }
+        }
+    } else {
+        ScrubField(
+            value <=>? coordinate,
+            settings: settings,
+            label: axis_label,
+            axis: axis,
+            accessible_name: accessible_name,
+            scrub_group: settings.label,
+            allow_empty: false,
+            w: clamp(76dp, 1fr, .unbounded),
+        ) {
+            fill editor(relay: true) {
+                slot editor {
+                    ScrubEditor(
+                        label: accessible_name,
+                        reason: settings.reason,
+                        placeholder: settings.placeholder,
+                    )
+                }
+            }
+        }
+    }
+}
+
+component VectorRow(
+    label: String,
+    four_axes: Bool,
+    inout x: Number?,
+    inout y: Number?,
+    inout z: Number?,
+    inout w_axis: Number?,
+    inout x_coordinate: Number,
+    inout y_coordinate: Number,
+    inout z_coordinate: Number,
+    inout w_coordinate: Number,
+    precision: Int,
+    step: Number?,
+    drag_speed: Number,
+    proportional: Bool,
+    wrap_around: Bool,
+    disabled: Bool,
+    read_only: Bool,
+    reason: String,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    let settings: ScrubSettings = {
+        label: label,
+        disabled: disabled,
+        read_only: read_only,
+        reason: reason,
+        precision: precision,
+        step: step,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+    }
+
+    PropertyRow(label: label, disabled: disabled, read_only: read_only, reason: reason, ...root)
+        as export part vector = property: Skin<Paint> {
+        fill control(_, _, _, _) {
+            flow(
+                w: 1fr,
+                h: .fit,
+                dir: .row,
+                wrap: true,
+                gap: $StudioTokens.space.xs,
+                font_numeric: .tabular,
+            ) {
+                VectorAxisField(
+                    axis_label: "X",
+                    axis: .X,
+                    value <=>? x,
+                    coordinate <=>? x_coordinate,
+                    settings: settings,
+                )
+                VectorAxisField(
+                    axis_label: "Y",
+                    axis: .Y,
+                    value <=>? y,
+                    coordinate <=>? y_coordinate,
+                    settings: settings,
+                )
+                if four_axes {
+                    VectorAxisField(
+                        axis_label: "Z",
+                        axis: .Z,
+                        value <=>? z,
+                        coordinate <=>? z_coordinate,
+                        settings: settings,
+                    )
+                    VectorAxisField(
+                        axis_label: "W",
+                        axis: .W,
+                        value <=>? w_axis,
+                        coordinate <=>? w_coordinate,
+                        settings: settings,
+                    )
+                }
+            }
+        }
+    }
+}
+
+export component Vec2Row(
+    label: String = "Offset",
+    inout value: Vec2,
+    inout x: Number?,
+    inout y: Number?,
+    precision: Int = 2,
+    step: Number? = null,
+    drag_speed: Number = 0.01,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+    disabled: Bool = false,
+    read_only: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    state coordinates: Vec2 = {}
+
+    VectorRow(
+        label: label,
+        four_axes: false,
+        x <=>? x,
+        x_coordinate <=>? value.x ?? coordinates.x,
+        y <=>? y,
+        y_coordinate <=>? value.y ?? coordinates.y,
+        precision: precision,
+        step: step,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        disabled: disabled,
+        read_only: read_only,
+        reason: reason,
+        ...root,
+    ) as export part vector = vector: Skin<Paint>
+}
+
+export component Vec4Row(
+    label: String = "Rotation",
+    inout value: Vec4,
+    inout x: Number?,
+    inout y: Number?,
+    inout z: Number?,
+    inout w_axis: Number?,
+    precision: Int = 2,
+    step: Number? = null,
+    drag_speed: Number = 0.01,
+    proportional: Bool = false,
+    wrap_around: Bool = false,
+    disabled: Bool = false,
+    read_only: Bool = false,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    state coordinates: Vec4 = {}
+
+    VectorRow(
+        label: label,
+        four_axes: true,
+        x <=>? x,
+        x_coordinate <=>? value.x ?? coordinates.x,
+        y <=>? y,
+        y_coordinate <=>? value.y ?? coordinates.y,
+        z <=>? z,
+        z_coordinate <=>? value.z ?? coordinates.z,
+        w_axis <=>? w_axis,
+        w_coordinate <=>? value.w ?? coordinates.w,
+        precision: precision,
+        step: step,
+        drag_speed: drag_speed,
+        proportional: proportional,
+        wrap_around: wrap_around,
+        disabled: disabled,
+        read_only: read_only,
+        reason: reason,
+        ...root,
+    ) as export part vector = vector: Skin<Paint>
+}

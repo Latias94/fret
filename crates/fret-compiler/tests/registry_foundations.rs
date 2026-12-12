@@ -16,6 +16,7 @@ const APP_FONTS: [(&str, &str); 2] = [
     ("Inter Variable", "fonts/InterVariable.ttf"),
     ("JetBrains Mono", "fonts/JetBrainsMonoVariable.ttf"),
 ];
+const APP_CUES: [&str; 1] = ["cues/click.wav"];
 
 const REGISTRIES: &[(&str, &[&str])] = &[
     (
@@ -140,6 +141,18 @@ fn registry_fs() -> MemoryPackageFs {
             format!("{package}/{MANIFEST_FILENAME}"),
         );
         insert_src_fret_files(&mut package_fs, &root, &root.join(package).join("src"));
+        let locales_dir = root.join(package).join("locales");
+        if locales_dir.is_dir() {
+            for entry in disk_entries(&locales_dir) {
+                if entry.path().extension().is_some_and(|ext| ext == "ftl") {
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .expect("UTF-8 locale filename");
+                    insert_file(&mut package_fs, &root, format!("{package}/locales/{name}"));
+                }
+            }
+        }
         for file in files {
             let full = format!("{package}/{file}");
             assert!(
@@ -149,6 +162,9 @@ fn registry_fs() -> MemoryPackageFs {
         }
     }
     for (_, path) in APP_FONTS {
+        insert_file(&mut package_fs, &root, format!("{APP_PACKAGE}/{path}"));
+    }
+    for path in APP_CUES {
         insert_file(&mut package_fs, &root, format!("{APP_PACKAGE}/{path}"));
     }
     let icon_dir = format!("{ICONS_PACKAGE}/{ICON_DIR}");
@@ -231,7 +247,7 @@ fn linked_registry_app_emits_resources_and_tokens() {
     assert_eq!(header.presentation_hash, snapshot.presentation_hash);
     assert_eq!(
         snapshot.exported_tokens.len(),
-        314,
+        324,
         "expected all 7 foundation token schemas in ABI snapshot"
     );
     for (token_path, expected_tag) in [
@@ -294,7 +310,10 @@ fn verify_resources(
     asset_count: u32,
 ) -> BTreeSet<u32> {
     assert_eq!(raw.u32_le(0), Some(asset_count));
-    assert_eq!(asset_count as usize, ICON_COUNT + APP_FONTS.len());
+    assert_eq!(
+        asset_count as usize,
+        ICON_COUNT + APP_FONTS.len() + APP_CUES.len()
+    );
     assert_eq!(raw.u32_le(4), Some(APP_FONTS.len() as u32));
     let mut icon_ids = BTreeSet::new();
     let mut paths = Vec::new();
@@ -307,6 +326,9 @@ fn verify_resources(
             assert_eq!(raw.u8_at(offset + 28), Some(1), "icon {path}");
             icon_ids.insert(id);
             ICONS_PACKAGE
+        } else if APP_CUES.contains(&path) {
+            assert_eq!(raw.u8_at(offset + 28), Some(3), "cue {path}");
+            APP_PACKAGE
         } else {
             assert!(
                 APP_FONTS.iter().any(|(_, file)| *file == path),
@@ -422,7 +444,7 @@ fn verify_tokens(strings: &[&str], raw: SafeBytes<'_>, slot_count: u32, icon_ids
     assert_eq!(emitted_themes, expected_themes);
     assert_eq!(&icon_slots, icon_ids);
     assert_eq!((bound_text_styles, inherited_text_styles), (2, 3));
-    assert_eq!(base_slots, 329);
+    assert_eq!(base_slots, 339);
     assert_eq!(physical_slots, slot_count as usize);
     assert!(remaining.is_empty());
 }

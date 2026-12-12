@@ -31,14 +31,14 @@ const SELECTION: ControlPortSpec = ControlPortSpec {
 pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
     "data_grid",
     &[
-        prop("tile-width", ValueKind::Length),
-        prop("tile-height", ValueKind::Length),
-        prop("header-height", ValueKind::Length),
-        prop("row-heights", ValueKind::List),
-        prop("column-widths", ValueKind::List),
+        prop("tile_width", ValueKind::Length),
+        prop("tile_height", ValueKind::Length),
+        prop("header_height", ValueKind::Length),
+        prop("row_heights", ValueKind::List),
+        prop("column_widths", ValueKind::List),
         prop("overscan", ValueKind::I64),
-        prop("sticky-headers", ValueKind::Bool),
-        prop("anchor-end", ValueKind::Bool),
+        prop("sticky_headers", ValueKind::Bool),
+        prop("anchor_end", ValueKind::Bool),
         prop("multiple", ValueKind::Bool),
     ],
 )
@@ -67,6 +67,7 @@ struct Entry {
     authored_layout: GridLayout,
     authored_options: GridOptions,
     multiple: bool,
+    list_port: bool,
     parts: MountedParts,
     selection: ControlledPort,
     pending: Option<PendingSelection>,
@@ -127,6 +128,19 @@ impl Entry {
                 .cloned()
                 .unwrap_or_default();
             self.grid.set_selection_anchor(seat, previous);
+            let value = self.grid.selection_value();
+            // A single-selection grid can still be bound to a list-valued port.
+            // A change in interaction mode must preserve the binding's value shape.
+            let value = if self.list_port && !self.multiple {
+                UiValue::List(
+                    (value != UiValue::Null)
+                        .then_some(value)
+                        .into_iter()
+                        .collect(),
+                )
+            } else {
+                value
+            };
             self.queued = Some(SelectionIntent {
                 origin: EditOrigin {
                     target: node,
@@ -136,7 +150,7 @@ impl Entry {
                 },
                 seat: tree.seat_stamp(seat),
                 reason,
-                value: self.grid.selection_value(),
+                value,
                 cursor,
             });
             self.read_selection(tree);
@@ -246,7 +260,8 @@ impl GridMounts {
     }
 
     /// Routes grid input after Core dispatch. An omitted selection is local. A one-way
-    /// selection proposes one `select` request. A two-way selection uses only its write route.
+    /// selection proposes a `select` request with the proposed key or list.
+    /// A two-way selection uses only its write route.
     pub fn handle_selection_input(
         &mut self,
         tree: &mut UiTree,
@@ -340,17 +355,13 @@ impl GridMounts {
         let Some(entry) = self.entries.get_mut(&node) else {
             return false;
         };
-        if entry
-            .pending
-            .as_ref()
-            .is_none_or(|pending| pending.key != key)
-        {
+        let Some(pending) = entry.pending.as_ref().filter(|pending| pending.key == key) else {
             return false;
-        }
+        };
         if matches!(&outcome,
             WriteOutcome::Accepted { canonical: value, .. }
                 | WriteOutcome::Conflict { current: value, .. }
-                if !entry.grid.valid_selection_value(value)
+                if !entry.grid.valid_selection_value(value, matches!(pending.value, UiValue::List(_)))
         ) {
             return false;
         }
@@ -558,6 +569,11 @@ impl GridMounts {
         node: NodeId,
     ) -> Result<(), GridError> {
         let (layout, options, multiple) = read_props(store, mounted, node)?;
+        let list_port = multiple
+            || matches!(
+                mounted.active_prop(store, node, SELECTION.name),
+                Some(UiValue::List(_))
+            );
         if let Some(entry) = self.entries.get_mut(&node) {
             let previous_options = entry.grid.options();
             let mut runtime_options = previous_options;
@@ -583,13 +599,14 @@ impl GridMounts {
             }
             entry.authored_layout = layout;
             entry.authored_options = options;
-            if entry.multiple != multiple {
+            if entry.multiple != multiple || entry.list_port != list_port {
                 entry
                     .selection
                     .cancel(tree, ChangeReason::Programmatic, true);
                 entry.pending = None;
                 entry.queued = None;
             }
+            entry.list_port = list_port;
             entry.multiple = multiple;
             entry.sync_selection(tree, store, mounted, delta);
         } else {
@@ -600,6 +617,7 @@ impl GridMounts {
                 authored_layout: layout,
                 authored_options: options,
                 multiple,
+                list_port,
                 parts: MountedParts::new(tree, mounted, node, &DATA_GRID_TAG),
                 selection: ControlledPort::new(node, SELECTION, UiValue::Null),
                 pending: None,
@@ -648,20 +666,20 @@ fn read_props(
             .ok_or(GridError::InvalidProp(name))
     };
     let bands = |name| read(name).filter(|value| *value != UiValue::Null);
-    let layout = match (bands("row-heights"), bands("column-widths")) {
+    let layout = match (bands("row_heights"), bands("column_widths")) {
         (None, None) => {
-            let tile_height = tile_size("tile-height")?;
+            let tile_height = tile_size("tile_height")?;
             GridLayout::Responsive {
-                tile_width: tile_size("tile-width")?,
+                tile_width: tile_size("tile_width")?,
                 tile_height,
-                header_height: read("header-height").map_or(Ok(tile_height), |value| {
-                    positive_size(&value).ok_or(GridError::InvalidProp("header-height"))
+                header_height: read("header_height").map_or(Ok(tile_height), |value| {
+                    positive_size(&value).ok_or(GridError::InvalidProp("header_height"))
                 })?,
             }
         }
         (rows, columns) => GridLayout::Matrix {
-            row_heights: size_list(rows, "row-heights")?,
-            column_widths: size_list(columns, "column-widths")?,
+            row_heights: size_list(rows, "row_heights")?,
+            column_widths: size_list(columns, "column_widths")?,
         },
     };
     let bool_prop = |name, default| match read(name) {
@@ -680,8 +698,8 @@ fn read_props(
         None => options.overscan,
         _ => return Err(GridError::InvalidProp("overscan")),
     };
-    options.sticky_headers = bool_prop("sticky-headers", options.sticky_headers)?;
-    if bool_prop("anchor-end", false)? {
+    options.sticky_headers = bool_prop("sticky_headers", options.sticky_headers)?;
+    if bool_prop("anchor_end", false)? {
         options.anchors[1] = ScrollAnchor::End;
     }
     Ok((layout, options, bool_prop("multiple", false)?))

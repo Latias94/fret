@@ -10,6 +10,7 @@ use fret_core::{
     },
 };
 use fret_loader::{BundleRole, LoadError, OP_LOAD_TOKEN, TAINT_PUBLIC, blake3_64};
+use fret_render::BoxShadow;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -19,13 +20,14 @@ use crate::{
 };
 
 use super::{
-    BundleError, FretBundle, Retained, mount_error,
+    BundleError, FretBundle, Retained, mount_error, paint,
     rom::{self, MotionTrack, NO_REF, Owner},
     style::{self, Inputs},
     vm,
 };
 
 const PAINT: u8 = 1 << 1;
+const COMPOSITE: u8 = 1 << 2;
 const TYPOGRAPHY: u8 = 1 << 3;
 const TRANSFORM: u8 = 1 << 4;
 const MOTION: u8 = 1 << 5;
@@ -51,6 +53,8 @@ slots! {
     "opacity": PAINT => Opacity;
     "bg": PAINT => Background;
     "border_color": PAINT => BorderColor;
+    "box_shadow": COMPOSITE => ShadowOffsetX, ShadowOffsetY, ShadowBlur, ShadowSpread, ShadowColor,
+        InsetShadowOffsetX, InsetShadowOffsetY, InsetShadowBlur, InsetShadowSpread, InsetShadowColor;
     "color": TYPOGRAPHY => TextColor;
     "x": TRANSFORM => TranslateX;
     "y": TRANSFORM => TranslateY;
@@ -59,6 +63,8 @@ slots! {
     "scale_x": TRANSFORM => ScaleX;
     "scale_y": TRANSFORM => ScaleY;
     "pivot": TRANSFORM => OriginX, OriginY;
+    "origin_x": TRANSFORM => OriginX;
+    "origin_y": TRANSFORM => OriginY;
 }
 
 #[derive(Debug, Default)]
@@ -480,6 +486,7 @@ fn animation(
     let mut lanes = BTreeMap::<MotionProperty, Vec<(f32, UiValue)>>::new();
     let mut markers = Vec::new();
     let is_mod = bundle.header().role == BundleRole::Mod;
+    let mod_blur_limit = input.layer.map(|layer| layer.summary.max_blur_radius_dp);
     for point in &frames.frames {
         for (_, record) in frames.children(point.record) {
             if record.tag == rom::EMIT
@@ -505,7 +512,9 @@ fn animation(
                 vm::evaluate_in_with(bundle, binding.dag, input, tree, |value, _| {
                     let value = value.value();
                     for &lane in slot.lanes {
-                        let Some(value) = sample(lane, value, key.density, key.font, is_mod) else {
+                        let Some(value) =
+                            sample(lane, value, key.density, key.font, mod_blur_limit)
+                        else {
                             continue;
                         };
                         let stops = lanes.entry(lane).or_default();
@@ -571,6 +580,15 @@ fn verify_frame_value(bundle: &FretBundle, binding: rom::Binding) -> Result<(), 
 
 fn underlying(lane: MotionProperty, style: &NodeStyle, transform: Transform2d) -> UiValue {
     use MotionProperty as P;
+    if let Some(inset) = shadow_inset(lane) {
+        let shadow = style
+            .decoration
+            .as_ref()
+            .and_then(|paint| paint.shadows.iter().find(|shadow| shadow.inset == inset))
+            .copied()
+            .unwrap_or_default();
+        return shadow_sample(lane, shadow);
+    }
     let scalar = match lane {
         P::Background => return UiValue::Color(style.background),
         P::TextColor => return UiValue::Color(style.text_color),
@@ -593,9 +611,16 @@ fn sample(
     value: vm::ValueRef<'_>,
     density: f32,
     font: f32,
-    is_mod: bool,
+    mod_blur_limit: Option<f32>,
 ) -> Option<UiValue> {
     use MotionProperty as P;
+    let is_mod = mod_blur_limit.is_some();
+    if let Some(inset) = shadow_inset(lane) {
+        let shadow = paint::box_shadow(value, density, font, mod_blur_limit)
+            .filter(|shadow| shadow.inset == inset)
+            .unwrap_or_default();
+        return Some(shadow_sample(lane, shadow));
+    }
     if matches!(lane, P::Background | P::TextColor | P::BorderColor) {
         return value.as_color().map(UiValue::Color);
     }
@@ -605,8 +630,8 @@ fn sample(
             fret_core::layout::Length::Rem(n) if !is_mod => n * font,
             _ => return None,
         },
-        P::OriginX => style::number(value.field(0)?)?,
-        P::OriginY => style::number(value.field(1)?)?,
+        P::OriginX => style::number(value.field(0).unwrap_or(value))?,
+        P::OriginY => style::number(value.field(1).unwrap_or(value))?,
         _ => style::number(value)?,
     };
     if !n.is_finite() {
@@ -622,12 +647,40 @@ fn sample(
     Some(UiValue::F64(f64::from(n)))
 }
 
+fn shadow_inset(lane: MotionProperty) -> Option<bool> {
+    use MotionProperty as P;
+    match lane {
+        P::ShadowOffsetX | P::ShadowOffsetY | P::ShadowBlur | P::ShadowSpread | P::ShadowColor => {
+            Some(false)
+        }
+        P::InsetShadowOffsetX
+        | P::InsetShadowOffsetY
+        | P::InsetShadowBlur
+        | P::InsetShadowSpread
+        | P::InsetShadowColor => Some(true),
+        _ => None,
+    }
+}
+
+fn shadow_sample(lane: MotionProperty, shadow: BoxShadow) -> UiValue {
+    use MotionProperty as P;
+    let value = match lane {
+        P::ShadowOffsetX | P::InsetShadowOffsetX => shadow.offset[0],
+        P::ShadowOffsetY | P::InsetShadowOffsetY => shadow.offset[1],
+        P::ShadowBlur | P::InsetShadowBlur => shadow.blur,
+        P::ShadowSpread | P::InsetShadowSpread => shadow.spread,
+        P::ShadowColor | P::InsetShadowColor => return UiValue::Color(shadow.color),
+        _ => return UiValue::Null,
+    };
+    UiValue::F64(f64::from(value))
+}
+
 pub(super) fn project_transform(
     transform: &mut Option<Transform2d>,
     name: &str,
     value: vm::ValueRef<'_>,
     units: (f32, f32),
-    is_mod: bool,
+    mod_blur_limit: Option<f32>,
 ) {
     use MotionProperty as P;
     let Some(slot) = SLOTS
@@ -637,7 +690,9 @@ pub(super) fn project_transform(
         return;
     };
     for &lane in slot.lanes {
-        let Some(n) = sample(lane, value, units.0, units.1, is_mod).and_then(|v| v.as_f64()) else {
+        let Some(n) =
+            sample(lane, value, units.0, units.1, mod_blur_limit).and_then(|v| v.as_f64())
+        else {
             continue;
         };
         let next = transform.get_or_insert_with(Transform2d::default);

@@ -1,16 +1,9 @@
 #![cfg(all(feature = "surface-audit", feature = "cpu-golden"))]
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fret_core::{InputEvent, PointerButton, PointerId, layout::ViewportMetrics};
-use fret_data::{
-    DataStore, MountId, UiBlueprint, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
-    },
-    parse_blueprint,
-    patch::MountOptions,
-};
+use fret_data::{DataStore, MountId, UiBlueprint, UiValue, parse_blueprint, patch::MountOptions};
 use fret_test::{
     FretTester,
     matrix::{
@@ -20,49 +13,7 @@ use fret_test::{
 };
 use fret_tooling::stories::StoryFixture;
 
-fn add_sources(assets: &mut MemoryAssetProvider, dir: &Path, prefix: &str) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        let uri = format!("{prefix}/{}", name.to_str().unwrap());
-        if entry.file_type().unwrap().is_dir() {
-            add_sources(assets, &entry.path(), &uri);
-        } else if entry.path().extension().is_some_and(|ext| ext == "fret") {
-            assets
-                .insert(
-                    &uri,
-                    AssetBytes::Shared(fs::read(entry.path()).unwrap().into()),
-                )
-                .unwrap();
-        }
-    }
-}
-
-fn load(source: &'static str) -> UiBlueprint {
-    let packages = [
-        ("@fret-ui/app", "fret-ui-app"),
-        ("@fret-ui/studio", "fret-ui-studio"),
-        ("@fret-ui/icons", "fret-ui-icons"),
-        ("@fret-ui/stories", "stories"),
-    ];
-    let mut roots = PackageRoots::new();
-    for (name, _) in packages {
-        roots.insert(name).unwrap();
-    }
-    let mut assets = MemoryAssetProvider::new(roots);
-    let registries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries");
-    for (name, dir) in packages {
-        add_sources(&mut assets, &registries.join(dir), name);
-    }
-    assets
-        .insert("Story.fret", AssetBytes::Static(source.as_bytes()))
-        .unwrap();
-    let entry = assets.package_roots().resolve("Story.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &entry).unwrap() else {
-        panic!("story imports are missing");
-    };
-    blueprint
-}
+use crate::package_fixtures::fixture as load;
 
 fn set(store: &mut DataStore, name: &str, value: impl Into<UiValue>) {
     let path = store.path(name);
@@ -107,9 +58,14 @@ fn register_text_fallbacks(ui: &mut FretTester) {
 fn real_gallery_pages_and_editor_run_the_full_page_oracles() {
     let gallery = load(
         r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/gallery.fret"
-template Main { Gallery() }
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Gallery } from "@fret_ui/app/gallery.fret"
+
+export component Main() {
+    Gallery()
+}
 "#,
     );
     let (gallery_pages, editor_coverage) = std::thread::scope(|scope| {
@@ -135,11 +91,14 @@ template Main { Gallery() }
                 for (name, value) in [
                     ("palette_open", false.into()),
                     ("palette_query", "".into()),
-                    ("grid_height", 400_i64.into()),
+                    ("grid_height", 400.0.into()),
                     ("grid_zoom", 88_i64.into()),
                     ("asset_kind", 1_i64.into()),
                     ("context_open", false.into()),
-                    ("context_point", UiValue::Vec2([0.0; 2])),
+                    (
+                        "context_point",
+                        UiValue::List([0.0.into(), 0.0.into()].into()),
+                    ),
                     ("status", "Scene ready".into()),
                     ("selection_label", "No selection".into()),
                 ] {
@@ -150,9 +109,9 @@ template Main { Gallery() }
             run_page_oracles(open_editor).unwrap_or_else(|error| panic!("Editor: {error}"))
         });
 
-        let section_handles: Vec<_> = ["workspace", "craft", "data"]
+        let section_handles: Vec<_> = [("workspace", 1_u64), ("craft", 2), ("data", 3)]
             .into_iter()
-            .map(|section| {
+            .map(|(section, key)| {
                 let gallery = &gallery;
                 scope.spawn(move || {
                     run_page_oracles(|| {
@@ -164,25 +123,13 @@ template Main { Gallery() }
                         ] {
                             fixture.seed(&mut store);
                         }
-                        let sections = [
-                            ("workspace", "Workspace & Settings"),
-                            ("craft", "Craft & Overlays"),
-                            ("data", "Data & Collections"),
-                        ]
-                        .map(|(id, label)| {
-                            UiValue::Object(Arc::new(
-                                [("id".into(), id.into()), ("label".into(), label.into())].into(),
-                            ))
-                        });
-                        set(&mut store, "gallery.sections", Vec::from(sections));
                         let mut ui = mount(gallery, "Main", store)?;
-                        let toolbar = ui.tree.find_by_key(ui.root(), "gallery_toolbar").unwrap();
-                        let id = ui
-                            .mounted()
-                            .unwrap()
-                            .module_local_path(&ui.store, toolbar, "gallery_tab")
+                        let toolbar = crate::package_fixtures::part(&ui, "toolbar");
+                        let mounted = ui.mounted().unwrap();
+                        let id = mounted
+                            .local_path(mounted.instance(toolbar).unwrap(), "section")
                             .expect("gallery section state");
-                        let _ = ui.store.set(id, section.into());
+                        assert!(ui.store.commit_local_value(id, key.into()).is_some());
                         Ok(ui)
                     })
                     .unwrap_or_else(|error| panic!("Gallery {section}: {error}"))
@@ -212,17 +159,16 @@ template Main { Gallery() }
 #[test]
 fn shrinking_retains_the_input_that_introduces_an_unlabelled_control() {
     let source = r#"@fret(1)
+
 state revealed: Bool = false
-template Main {
-    col {
-        width: 160px; height: 80px
-        button {
-            label: "Reveal"; width: 80px; height: 30px
+
+export component Main() {
+    col(w: 160px, h: 80px) {
+        button(a11y_label: "Reveal", w: 80px, h: 30px) {
             on click => set revealed = true
         }
         if (revealed) {
-            button {
-                width: 80px; height: 30px
+            button(w: 80px, h: 30px) {
                 on click => set revealed = false
             }
         }
@@ -267,49 +213,40 @@ template Main {
 }
 
 const EDGE_CASES: &str = r##"@fret(1)
-style (.motion) {
-    box-shadow: "0 2px 3px #0007"
-    backdrop-blur: 1px
-    @transition(shadow-blur, 120ms, "linear")
+
+skin MotionSkin {
+    box_shadow: { offset_y: 2px, blur: 3px, color: #0007 }
+    backdrop_blur: 1px
+    @transition(prop: .box_shadow, duration: 120ms, curve: .linear)
+    when .hover { box_shadow: { offset_y: 6px, blur: 10px, color: #000a }; backdrop_blur: 4px }
 }
-style (.motion:hover) {
-    box-shadow: "0 6px 10px #000a"
-    backdrop-blur: 4px
-}
-template Main {
-    col {
-        width: 100vw; height: 100vh; bg: #24304a
-        scroll_view {
-            key: "outer"; scroll-axis: "vertical"
-            width: 260px; height: 170px; flex-shrink: 0
-            col {
-                width: 100%; height: 430px; flex-shrink: 0
-                scroll_view {
-                    key: "inner"; scroll-axis: "vertical"; scroll-mode: "reserve"
-                    width: 200px; height: 90px; flex-shrink: 0
-                    text { value: "Scroll inside"; width: 180px; height: 210px; flex-shrink: 0 }
+
+export component Main() {
+    state first: String = "a"
+    state second: String = "b"
+    col(w: 100vw, h: 100vh, bg: #24304a) {
+        scroll_view(key: "outer", axis: .y, w: 260px, h: 170px) {
+            col(w: 100%, h: 430px) {
+                scroll_view(key: "inner", axis: .y, w: 200px, h: 90px) {
+                    text("Scroll inside", w: 180px, h: 210px)
                 }
-                scroll_view {
-                    key: "zero"; scroll-axis: "vertical"; overscroll-behavior: "contain"
-                    width: 200px; height: 50px; flex-shrink: 0
-                    text { value: "No overflow"; height: 24px }
+                scroll_view(key: "zero", axis: .y, overscroll: .contain, w: 200px, h: 50px) {
+                    text("No overflow", h: 24px)
                 }
             }
         }
-        box {
-            key: "auto"; width: 100vw; height: 36px; flex-shrink: 0
-            box { width: 320px; height: 20px; flex-shrink: 0; bg: #bd905d }
+        frame(key: "auto", w: 100vw, h: 36px) {
+            frame(w: 320px, h: 20px, bg: #bd905d)
         }
-        text_input { key: "first"; width: 250px; height: 28px; selection-color: #f83380; value: "a" }
-        text_input { key: "second"; width: 250px; height: 28px; selection-color: #f83380; value: "b" }
-        box { key: "motion"; class: "motion"; width: 200px; height: 40px; bg: #590a4070; interactive: true }
-        text { value: "一 二 三 四 五 六 七 八 九 十 🦀 🐎 🐹 😀"; height: 24px }
-        dialog {
-            button @part(trigger) { width: 140px; height: 32px; label: "Inspect" }
-            col @part(content) {
-                width: 200px; height: 110px; role: "dialog"; aria-label: "Inspector"
-                button { width: 140px; height: 32px; label: "Apply"; autofocus: true }
-                button @part(close) { width: 140px; height: 32px; label: "Close" }
+        text_input(key: "first", w: 250px, h: 28px, selection_color: #f83380, value <=> first using .change)
+        text_input(key: "second", w: 250px, h: 28px, selection_color: #f83380, value <=> second using .change)
+        frame(key: "motion", w: 200px, h: 40px, bg: #590a4070, hit: .opaque, skin: MotionSkin)
+        text("一 二 三 四 五 六 七 八 九 十 🦀 🐎 🐹 😀", h: 24px)
+        dialog() {
+            button(w: 140px, h: 32px, a11y_label: "Inspect") as part trigger
+            col(w: 200px, h: 110px, role: .dialog, a11y_label: "Inspector") as part content {
+                button(w: 140px, h: 32px, a11y_label: "Apply", autofocus: true)
+                button(w: 140px, h: 32px, a11y_label: "Close") as part close
             }
         }
     }
@@ -327,6 +264,12 @@ fn each_page_oracle_exercises_a_matching_edge_case() {
             fret_base::CONTROL_TAGS,
         )?;
         register_text_fallbacks(&mut ui);
+        let inner = ui.tree.find_by_key(ui.root(), "inner").unwrap();
+        ui.tree
+            .node_mut(inner)
+            .unwrap()
+            .edit_style(|style| style.scroll_mode = fret_core::layout::ScrollMode::Reserve)
+            .unwrap();
         let auto = ui.tree.find_by_key(ui.root(), "auto").unwrap();
         ui.tree
             .node_mut(auto)

@@ -327,6 +327,8 @@ impl FloatingTree {
             layer.dismiss_on_backdrop = spec
                 .dismiss_on_backdrop
                 .unwrap_or(layer.dismiss_on_backdrop);
+            layer.dismiss_on_blur = spec.dismiss_on_blur.unwrap_or(layer.dismiss_on_blur);
+            layer.dismiss_on_wheel = spec.dismiss_on_wheel.unwrap_or(layer.dismiss_on_wheel);
             floating = spec.floating;
             if floating.is_some() {
                 layer.placement = None;

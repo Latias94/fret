@@ -309,18 +309,31 @@ impl FretTester {
         module: Arc<CompiledModule>,
         template: &str,
         size: (f32, f32),
+        store: DataStore,
+        options: MountOptions,
+    ) -> Result<Self, TestError> {
+        let mut admission = fret_data::patch::MountAdmissionOptions::default();
+        admission.mount = options;
+        Self::mount_compiled_with_admission(module, template, size, store, admission)
+    }
+
+    /// Mounts a compiled module with explicit admission options such as material bindings.
+    pub fn mount_compiled_with_admission(
+        module: Arc<CompiledModule>,
+        template: &str,
+        size: (f32, f32),
         mut store: DataStore,
-        mut options: MountOptions,
+        mut options: fret_data::patch::MountAdmissionOptions,
     ) -> Result<Self, TestError> {
         let viewport = ViewportMetrics::new(size.into());
         let mut tree = UiTree::new();
-        if options.environment == EnvironmentScope::Surface {
-            options.environment =
+        if options.mount.environment == EnvironmentScope::Surface {
+            options.mount.environment =
                 EnvironmentScope::Initial(SurfaceEnvironment::new(viewport, 1.0, 1.0));
         }
-        let track_changes = options.track_changes;
-        options.track_changes = true;
-        let mounted = module.mount(&mut tree, &mut store, template, options)?;
+        let track_changes = options.mount.track_changes;
+        options.mount.track_changes = true;
+        let mounted = module.mount_with_admission(&mut tree, &mut store, template, options)?;
         let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
         tester
             .base
