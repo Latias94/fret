@@ -171,8 +171,8 @@ pub enum RenderError {
     /// The supplied face for a local font ID could not be loaded.
     #[error("font {0} contains invalid face data")]
     InvalidFont(u32),
-    /// A glyph tile could not fit within the atlas budget with live pages pinned.
-    #[error("glyph atlas budget cannot accommodate the tile while live pages are pinned")]
+    /// This frame's visible glyph working set cannot fit even after older GPU work drains.
+    #[error("the visible glyph working set exceeds the atlas budget")]
     GlyphAtlasFull,
     /// The frame exceeds the device's storage binding limit for instance data.
     #[error("the frame's instance data exceeds the device storage binding limit")]
@@ -327,9 +327,9 @@ pub struct FrameStats {
     pub backdrop_copy_bytes: u64,
     /// Peak texture bytes owned by this pass state's layer and backdrop prepasses.
     pub peak_offscreen_attachment_bytes: u64,
-    /// Atlas page evictions or recycles across the active glyph caches.
+    /// Public atlas page evictions or recycles. Does not include private text.
     pub glyph_evictions: u32,
-    /// Glyph raster requests deferred to the next preparation.
+    /// Public glyph raster requests deferred to the next preparation.
     pub deferred_glyph_rasters: u32,
 }
 
@@ -524,6 +524,7 @@ impl UiPassState {
         if let Some(pins) = Arc::get_mut(&mut self.glyph_pins) {
             pins.pages.clear();
         } else {
+            self.glyph_pins.retire();
             self.glyph_pins = Arc::default();
         }
     }
@@ -738,6 +739,8 @@ impl WgpuUiRenderer {
 
     /// Fills the shared atlas for the supplied pens during loading, bypassing the raster quota.
     /// Use the draw list's font scope, target surface and active local transform.
+    /// Returns the number of nonempty placements resident at the end of the call,
+    /// including existing tiles. Temporarily deferred placements are not counted.
     pub fn prewarm_glyphs(
         &mut self,
         queue: &wgpu::Queue,
@@ -777,6 +780,7 @@ impl WgpuUiRenderer {
             pins,
         };
         let mut ink = ClippedInk::default();
+        let mut placed = 0_u32;
         let result = glyphs.into_iter().try_for_each(|glyph| {
             guard
                 .atlas
@@ -788,12 +792,11 @@ impl WgpuUiRenderer {
                     (&mut guard.pins, &mut ink),
                     |_| true,
                 )
-                .map(|_| ())
+                .map(|tile| placed = placed.saturating_add(u32::from(tile.is_some())))
         });
         guard.atlas.flush(queue)?;
-        let rasterizations = guard.atlas.rasterizations;
         drop(guard);
-        result.map(|()| rasterizations)
+        result.map(|()| placed)
     }
 
     /// Clears cached glyphs and invalidates prepare signatures.

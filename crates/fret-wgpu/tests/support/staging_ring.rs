@@ -5,7 +5,8 @@ use fret_render::{
     PaintThemeContextId, Rect, font_resolver,
 };
 use fret_wgpu::{
-    AsyncReadbackQueue, FrameRingUpload, RenderError, StagingRing, UiRenderPass, WgpuUiRenderer,
+    AsyncReadbackQueue, FrameRingUpload, ReadbackError, RenderError, StagingRing, UiRenderPass,
+    WgpuUiRenderer, submit_checked,
 };
 
 use super::{
@@ -77,7 +78,7 @@ fn ring_uploads_odd_r8_and_rgba8_rows_from_nonzero_offsets() {
 }
 
 #[test]
-fn abandoned_ring_prepare_reuploads_indexed_paint_and_both_atlas_formats() {
+fn abandoned_and_rejected_ring_prepares_reupload_indexed_paint_and_both_atlas_formats() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut ring = StagingRing::new(&device);
@@ -124,7 +125,14 @@ fn abandoned_ring_prepare_reuploads_indexed_paint_and_both_atlas_formats() {
     let fonts = font_resolver(|_| Some(regular_font(emoji)));
 
     let mut initial_atlas_bytes = 0;
-    for abandon in [true, false] {
+    for attempt in 0..3 {
+        let destroyed = texture(
+            &device,
+            1,
+            1,
+            TARGET.color_format(),
+            wgpu::TextureUsages::COPY_DST,
+        );
         let mut upload = device.create_command_encoder(&Default::default());
         ring.begin_frame().unwrap();
         let token = renderer
@@ -143,12 +151,12 @@ fn abandoned_ring_prepare_reuploads_indexed_paint_and_both_atlas_formats() {
         let stats = token.stats();
         assert_eq!(stats.glyph_instances, 2);
         assert!(stats.instance_upload_bytes > 176);
-        ring.finish(&mut upload).unwrap();
-        if abandon {
+        if attempt == 0 {
             assert!(stats.atlas_upload_bytes > 25 * 25);
             initial_atlas_bytes = stats.atlas_upload_bytes;
             drop(token);
             drop(upload);
+            ring.abort_unsubmitted();
             let mut probe = device.create_command_encoder(&Default::default());
             let _ = record_pixels(&device, &mut probe, TARGET, None, |pass| {
                 assert!(matches!(
@@ -159,7 +167,24 @@ fn abandoned_ring_prepare_reuploads_indexed_paint_and_both_atlas_formats() {
         } else {
             assert_eq!(stats.atlas_rasterizations, 0);
             assert_eq!(stats.atlas_upload_bytes, initial_atlas_bytes);
-            token.submitted(&queue.submit([upload.finish()]));
+            if attempt == 1 {
+                ring.copy_texture(
+                    &mut upload,
+                    destroyed.as_image_copy(),
+                    destroyed.size(),
+                    &[0; 4],
+                )
+                .unwrap();
+                destroyed.destroy();
+                ring.finish(&mut upload).unwrap();
+                assert!(pollster::block_on(submit_checked(&device, &queue, upload)).is_err());
+                token.abort();
+            } else {
+                ring.finish(&mut upload).unwrap();
+                pollster::block_on(submit_checked(&device, &queue, upload)).unwrap();
+                token.confirm_submitted();
+            }
+            ring.recall().unwrap();
         }
     }
 
@@ -238,6 +263,7 @@ fn async_readback_preserves_odd_rows_and_reuses_slots() {
         assert!(copies.try_take().is_none());
         ring.finish(&mut encoder).unwrap();
         queue.submit([encoder.finish()]);
+        assert!(copies.confirm_submitted(id));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -249,6 +275,48 @@ fn async_readback_preserves_odd_rows_and_reuses_slots() {
             }
             assert!(Instant::now() < deadline, "asynchronous readback timed out");
             std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+fn a_rejected_copy_cannot_publish_the_previous_pixels_of_a_reused_slot() {
+    let (_, device, queue) = headless_gpu();
+    let mut copies = AsyncReadbackQueue::new(1);
+    for (channel, reject) in [(89, false), (4, true), (53, false)] {
+        let target = texture(
+            &device,
+            3,
+            2,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        );
+        let expected = [channel; 24];
+        super::put(&queue, &target, &expected);
+        queue.submit([]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let ticket = copies
+            .enqueue_copy(&device, &mut encoder, &target, [3, 2])
+            .unwrap();
+        if reject {
+            target.destroy();
+        }
+        let accepted = pollster::block_on(submit_checked(&device, &queue, encoder));
+        assert_eq!(accepted.is_err(), reject);
+        assert_eq!(copies.poll_ready(&device).unwrap(), 0);
+        assert!(copies.try_take().is_none());
+        if reject {
+            assert!(copies.reject_submission(ticket));
+            assert!(
+                matches!(copies.try_take(), Some((found, Err(ReadbackError::SubmissionRejected))) if found == ticket)
+            );
+        } else {
+            assert!(copies.confirm_submitted(ticket));
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(copies.ready_count(), 1);
+            let (found, pixels) = copies.try_take().unwrap();
+            assert_eq!(found, ticket);
+            assert_eq!(pixels.unwrap(), expected);
         }
     }
 }

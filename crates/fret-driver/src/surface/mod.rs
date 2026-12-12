@@ -202,15 +202,35 @@ impl SurfaceRuntime {
         size: [u32; 2],
         options: GpuOptions,
     ) -> Result<(), GpuError> {
-        let gpu = self
-            .gpu
-            .as_ref()
-            .filter(|_| !self.gpu_suspended)
-            .ok_or_else(|| gpu_error("GPU presentation is suspended or unavailable"))?;
+        let gpu = self.gpu_for_attachment()?;
         let attachment = WindowGpu::new(surface, gpu, size, options)?
             .ok_or_else(|| gpu_error("device lost while configuring surface"))?;
         self.attachments.insert(id, attachment);
         Ok(())
+    }
+
+    /// Configures a driver-owned swapchain, awaiting validation before publishing it.
+    /// Create `surface` from this runtime's instance.
+    pub async fn attach_gpu_surface_async(
+        &mut self,
+        id: SurfaceId,
+        surface: wgpu::Surface<'static>,
+        size: [u32; 2],
+        options: GpuOptions,
+    ) -> Result<(), GpuError> {
+        let gpu = self.gpu_for_attachment()?;
+        let attachment = WindowGpu::new_async(surface, gpu, size, options)
+            .await?
+            .ok_or_else(|| gpu_error("device lost while configuring surface"))?;
+        self.attachments.insert(id, attachment);
+        Ok(())
+    }
+
+    fn gpu_for_attachment(&self) -> Result<&SharedGpuContext, GpuError> {
+        self.gpu
+            .as_ref()
+            .filter(|_| !self.gpu_suspended)
+            .ok_or_else(|| gpu_error("GPU presentation is suspended or unavailable"))
     }
 
     pub fn detach_gpu_surface(&mut self, id: SurfaceId) -> bool {

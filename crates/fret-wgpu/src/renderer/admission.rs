@@ -85,7 +85,7 @@ pub struct GpuAdmissionLimits {
     pub max_attachment_dimension: u32,
     /// Maximum physical samples in one compositing attachment, in millions.
     pub max_attachment_megapixels: u32,
-    /// Maximum glyph page evictions or recycles across both atlases in one preparation.
+    /// Maximum glyph page evictions or recycles per atlas in one preparation.
     pub max_glyph_evictions_per_frame: u32,
 }
 

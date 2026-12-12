@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use etagere::{Allocation, BucketedAtlasAllocator, Size, size2};
 use fret_render::raster::RasterImage;
@@ -32,10 +35,27 @@ pub(super) struct Page {
     pub binding: wgpu::BindGroup,
     pub extent: u32,
     pub kind: PageKind,
-    pub pin: Arc<()>,
+    pub pin: Arc<PageLease>,
     pub used: u64,
     texture: wgpu::Texture,
     uploads: Uploads,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PageLease(AtomicBool);
+
+impl PageLease {
+    pub fn retire(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn reuse(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Default)]
@@ -102,13 +122,17 @@ impl Page {
             extent,
             kind,
             uploads: Uploads::default(),
-            pin: Arc::new(()),
+            pin: Arc::default(),
             used: 0,
         }
     }
 
-    pub fn touch(&mut self, serial: u64) -> Option<Arc<()>> {
-        (std::mem::replace(&mut self.used, serial) != serial).then(|| Arc::clone(&self.pin))
+    pub fn touch(&mut self, serial: u64) -> Option<Arc<PageLease>> {
+        if std::mem::replace(&mut self.used, serial) == serial {
+            return None;
+        }
+        self.pin.reuse();
+        Some(Arc::clone(&self.pin))
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -134,6 +158,7 @@ impl Page {
     }
 
     pub fn reset(&mut self) {
+        self.pin.reuse();
         self.allocators
             .iter_mut()
             .for_each(BucketedAtlasAllocator::clear);

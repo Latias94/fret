@@ -28,6 +28,7 @@ pub struct PollPace {
     phase: Duration,
     last_vsync: Option<Duration>,
     last_frame: Option<Duration>,
+    consumed_edge: Option<u128>,
     state: State,
 }
 
@@ -53,6 +54,7 @@ impl PollPace {
             phase: Duration::ZERO,
             last_vsync: None,
             last_frame: None,
+            consumed_edge: None,
             state: State::Grid(Duration::ZERO),
         }
     }
@@ -67,7 +69,7 @@ impl PollPace {
             return;
         }
         self.refresh_period = period;
-        self.phase = self.last_vsync.unwrap_or(now);
+        self.anchor(self.last_vsync.unwrap_or(now));
         let next = self.next_wake_deadline(now);
         self.state = match self.state {
             State::Grid(deadline) if deadline > now => State::Grid(next),
@@ -80,7 +82,7 @@ impl PollPace {
     /// stop an active timer fallback. An actual callback restores normal pacing.
     pub fn await_frame_callback(&mut self, now: Duration) {
         if matches!(self.state, State::Grid(_)) {
-            self.state = State::Callback(now.saturating_add(self.refresh_period.saturating_mul(2)));
+            self.state = State::Callback(now);
         }
     }
 
@@ -91,14 +93,27 @@ impl PollPace {
             return;
         }
         let period = self.refresh_period.as_nanos();
-        let elapsed = timestamp.saturating_sub(self.phase).as_nanos();
-        let offset = elapsed % period;
-        if self.last_vsync.is_none() || offset.min(period - offset) > self.guard().as_nanos() {
-            self.phase = timestamp;
+        let offset = timestamp.abs_diff(self.phase).as_nanos() % period;
+        if offset.min(period - offset) > self.guard().as_nanos() {
+            self.anchor(timestamp);
+        } else if self.last_vsync.is_none() && timestamp >= self.phase {
+            let phase = if offset <= self.guard().as_nanos() {
+                timestamp - nanos(offset)
+            } else {
+                timestamp.saturating_add(nanos(period - offset))
+            };
+            self.anchor(phase);
         }
         self.last_vsync = Some(timestamp);
+        let consumed = self
+            .edge(timestamp)
+            .zip(self.consumed_edge)
+            .is_some_and(|(edge, last)| edge <= last);
         let wake = match self.last_frame {
-            Some(last) if timestamp <= last.saturating_add(self.guard()) => {
+            Some(last) if consumed || timestamp <= last.saturating_add(self.guard()) => {
+                if matches!(self.state, State::Callback(_)) {
+                    return;
+                }
                 self.deadline_after_frame(last)
             }
             _ => timestamp,
@@ -121,22 +136,24 @@ impl PollPace {
         let period = self.refresh_period.as_nanos();
         let offset = ((now - self.phase).as_nanos() + guard.as_nanos()) % period;
         let until = period - offset;
-        now.saturating_add(Duration::new(
-            (until / 1_000_000_000) as u64,
-            (until % 1_000_000_000) as u32,
-        ))
+        now.saturating_add(nanos(until))
     }
 
     /// Returns one due frame at most, skipping missed grid edges instead of replaying them.
     pub fn poll(&mut self, now: Duration) -> PaceAction {
         let (deadline, timer) = match self.state {
             State::Grid(deadline) => (deadline, false),
-            State::Callback(deadline) | State::Timer(deadline) => (deadline, true),
+            State::Callback(start) => (
+                start.saturating_add(self.refresh_period.saturating_mul(2)),
+                true,
+            ),
+            State::Timer(deadline) => (deadline, true),
         };
         if now < deadline || self.last_frame.is_some_and(|last| last >= now) {
             return PaceAction::WaitUntil(deadline);
         }
         self.last_frame = Some(now);
+        self.consumed_edge = self.edge(now);
         let next = self.deadline_after_frame(now);
         if timer {
             self.state = State::Timer(next);
@@ -151,9 +168,27 @@ impl PollPace {
         Self::JUDDER_GUARD.min(self.refresh_period / 2)
     }
 
+    fn edge(&self, timestamp: Duration) -> Option<u128> {
+        (timestamp.as_nanos() + self.guard().as_nanos())
+            .checked_sub(self.phase.as_nanos())
+            .map(|elapsed| elapsed / self.refresh_period.as_nanos())
+    }
+
+    fn anchor(&mut self, phase: Duration) {
+        self.phase = phase;
+        self.consumed_edge = self.last_frame.and_then(|timestamp| self.edge(timestamp));
+    }
+
     fn deadline_after_frame(&self, timestamp: Duration) -> Duration {
         self.next_wake_deadline(timestamp.saturating_add(self.guard()))
     }
+}
+
+fn nanos(value: u128) -> Duration {
+    Duration::new(
+        (value / 1_000_000_000) as u64,
+        (value % 1_000_000_000) as u32,
+    )
 }
 
 #[cfg(test)]
@@ -245,5 +280,28 @@ mod tests {
         assert_eq!(pace.next_wake_deadline(us(7)), us(9));
         assert_eq!(pace.poll(Duration::MAX), Frame);
         assert_eq!(pace.poll(Duration::MAX), WaitUntil(Duration::MAX));
+    }
+
+    #[test]
+    fn early_and_late_callbacks_for_the_same_edge_do_not_release_two_frames() {
+        let mut pace = PollPace::new(us(10_000));
+        pace.frame_callback(us(9_600));
+        assert_eq!(pace.poll(us(9_600)), Frame);
+        pace.await_frame_callback(us(9_700));
+        pace.frame_callback(us(10_400));
+        assert_eq!(pace.poll(us(10_400)), WaitUntil(us(29_700)));
+        pace.frame_callback(us(20_400));
+        assert_eq!(pace.poll(us(20_400)), Frame);
+    }
+
+    #[test]
+    fn callback_timeout_tracks_the_current_refresh_period_from_the_original_start() {
+        let mut pace = PollPace::new(us(10_000));
+        assert_eq!(pace.poll(us(0)), Frame);
+        pace.await_frame_callback(us(1_000));
+        pace.set_refresh_period(us(20_000), us(8_000));
+        assert_eq!(pace.poll(us(21_000)), WaitUntil(us(41_000)));
+        pace.set_refresh_period(us(8_000), us(21_500));
+        assert_eq!(pace.poll(us(21_500)), TimerFrame);
     }
 }
