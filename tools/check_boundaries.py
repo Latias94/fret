@@ -33,6 +33,9 @@ V1_DSL_ROOTS = (
     "examples",
     "site/demos",
     "kits/fret-ui-assets/assets",
+    "crates/fret-host/src/session",
+    "crates/fret-host/examples",
+    "tools/packaged_smoke",
 )
 TAFFY_SCAN_ROOTS = (
     "crates", "kits", "ffi", "bridges", "benches", "examples", "site/wasm-demos", "fuzz",
