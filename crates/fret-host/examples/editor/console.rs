@@ -704,14 +704,14 @@ fn log_level(index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use fret_core::{
-        PointerId,
+        PointerButton, PointerId,
         input::{PointerPhase, ScrollPhase},
         layout::Direction,
         text::TextLayoutCache,
     };
     use fret_data::i18n::PseudoLocalizer;
 
-    use super::super::{editor_fonts, find, mount_surface, screen};
+    use super::super::{editor_fonts, find, mount_surface, route_editor_binding, screen};
     use super::*;
 
     const SOURCE: &str = r#"
@@ -821,6 +821,41 @@ mod tests {
             })
         }
 
+        fn dispatch_widget(&mut self, event: InputEvent) -> Result<()> {
+            let response = self.ui.controls.dispatch(
+                &mut self.ui.tree,
+                &mut self.ui.store,
+                self.ui.root,
+                event.clone(),
+                Default::default(),
+            );
+            assert!(response.consumed, "{event:?}");
+            let batch = self.ui.publish_with_mount_deltas(
+                &mut self.text,
+                [&mut self.mount],
+                |_, _, _, _| {},
+            )?;
+            for item in batch.actions {
+                route_editor_binding(&mut self.ui, item.action, None);
+            }
+            Ok(())
+        }
+
+        fn click(&mut self, node: NodeId) -> Result<()> {
+            let bounds = self.ui.tree.visual_bounds(node).unwrap();
+            let point = [
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ];
+            for phase in [
+                PointerPhase::Down(PointerButton::Primary),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                self.dispatch_widget(phase.at(PointerId::Mouse, point))?;
+            }
+            Ok(())
+        }
+
         fn wheel(&mut self, phase: PointerPhase) -> bool {
             let panel = self.console.rows.panel;
             let bounds = self.ui.tree.bounds(panel).unwrap();
@@ -866,23 +901,48 @@ mod tests {
         assert_eq!(fixture.severity("info"), [2, 1]);
         assert_eq!(fixture.severity("warning"), [1, 1]);
 
-        assert!(
+        let search = find(&fixture.ui, "search")?;
+        assert_eq!(
             fixture
-                .ui
-                .store
-                .set(fixture.console.paths.search, "STAGING cache".into())
+                .mount
+                .write_binding(search, "value")
+                .map(|binding| binding.path),
+            Some(fixture.console.paths.search)
+        );
+        fixture.click(search)?;
+        assert_eq!(fixture.ui.tree.focused(), Some(search));
+        fixture.dispatch_widget(InputEvent::TextCommit("STAGING cache".into()))?;
+        assert_eq!(
+            fixture.ui.tree.text_edit(search).unwrap().draft(),
+            "STAGING cache"
         );
         fixture.sync()?;
+        assert_eq!(fixture.read(SEARCH_PATH).as_str(), Some("STAGING cache"));
         assert_eq!(fixture.console.rows.axis.item_count(), 1);
+        assert_eq!(fixture.console.rows.window.len(), 1);
+        assert!(fixture.has_label("Asset upload retried"));
         assert_eq!(fixture.severity("info"), [0, 0]);
         assert_eq!(fixture.severity("warning"), [1, 1]);
-        assert!(
-            fixture
-                .ui
-                .store
-                .set(fixture.console.paths.levels[1], false.into())
-        );
+        let warnings = fixture
+            .ui
+            .tree
+            .node_ids()
+            .find(|&node| {
+                fixture.ui.tree.is_painted(node)
+                    && fixture
+                        .ui
+                        .tree
+                        .semantic_node(node)
+                        .and_then(|item| item.label)
+                        .as_deref()
+                        == Some("Show Warnings")
+            })
+            .ok_or("missing warning filter")?;
+        assert_eq!(fixture.read(LEVEL_PATHS[1]).as_bool(), Some(true));
+        fixture.click(warnings)?;
         fixture.sync()?;
+        assert_eq!(fixture.read(LEVEL_PATHS[1]).as_bool(), Some(false));
+        assert_eq!(fixture.read(SEARCH_PATH).as_str(), Some("STAGING cache"));
         assert!(fixture.console.rows.window.is_empty());
         assert_eq!(fixture.read(COUNT_PATH).as_str(), Some("0 entries"));
         assert_eq!(fixture.severity("warning"), [1, 1]);

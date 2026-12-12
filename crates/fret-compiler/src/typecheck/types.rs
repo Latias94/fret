@@ -22,6 +22,7 @@ enum TypeKey {
     Decl(usize, u32, Vec<Ty>),
     Anonymous(u8, Vec<(String, Ty)>),
     Adapter(Ty),
+    SchemaParameter(usize, u32, String),
 }
 
 #[derive(Debug, Clone)]
@@ -66,26 +67,32 @@ pub(crate) const fn nullable(ty: Ty) -> Ty {
     ty | NULLABLE_TYPE_BIT
 }
 
+const BUILTIN_TYPES: &[(&str, Ty)] = &[
+    ("Bool", TY_BOOL_ID),
+    ("Int", TY_INT_ID),
+    ("u64", TY_U64_ID),
+    ("Number", TY_NUMBER_ID),
+    ("Ratio", TY_RATIO_ID),
+    ("RatioScale", TY_RATIO_SCALE_ID),
+    ("Length", TY_LENGTH_ID),
+    ("Angle", TY_ANGLE_ID),
+    ("Duration", TY_DURATION_ID),
+    ("Color", TY_COLOR_ID),
+    ("Gradient", TY_GRADIENT_ID),
+    ("String", TY_STRING_ID),
+    ("RichSpan", TY_RICH_SPAN_ID),
+    ("RichText", TY_RICH_TEXT_ID),
+    ("Size", TY_SIZE_SPEC_ID),
+    ("TrackSize", TY_TRACK_SIZE_ID),
+];
+
 pub(crate) fn builtin(n: &str) -> Option<Ty> {
-    Some(match n {
-        "Bool" => TY_BOOL_ID,
-        "Int" => TY_INT_ID,
-        "u64" => TY_U64_ID,
-        "Number" => TY_NUMBER_ID,
-        "Ratio" => TY_RATIO_ID,
-        "RatioScale" => TY_RATIO_SCALE_ID,
-        "Length" | "NonPercentLength" => TY_LENGTH_ID,
-        "Angle" => TY_ANGLE_ID,
-        "Duration" => TY_DURATION_ID,
-        "Color" => TY_COLOR_ID,
-        "Gradient" => TY_GRADIENT_ID,
-        "String" => TY_STRING_ID,
-        "RichSpan" => TY_RICH_SPAN_ID,
-        "RichText" => TY_RICH_TEXT_ID,
-        "Size" => TY_SIZE_SPEC_ID,
-        "TrackSize" => TY_TRACK_SIZE_ID,
-        _ => return None,
-    })
+    if n == "NonPercentLength" {
+        return Some(TY_LENGTH_ID);
+    }
+    BUILTIN_TYPES
+        .iter()
+        .find_map(|&(name, ty)| (name == n).then_some(ty))
 }
 
 #[derive(Debug)]
@@ -291,6 +298,87 @@ pub(crate) struct Types {
 }
 
 impl Types {
+    pub(super) fn type_label(&self, ty: Ty) -> String {
+        let mut label = String::new();
+        self.write_type_label(ty, &mut label, 0);
+        label
+    }
+
+    fn write_type_label(&self, ty: Ty, label: &mut String, depth: usize) {
+        // Bound the display expansion of shared structural types.
+        if depth >= 128 || label.len() >= 4096 {
+            label.push_str("...");
+            return;
+        }
+        if ty == TY_NULL_LITERAL {
+            label.push_str("null");
+            return;
+        }
+        let atom = match base(ty) {
+            TY_ASSET_ICON_ID => Some("AssetRef<Icon>"),
+            TY_ASSET_IMAGE_ID => Some("AssetRef<Image>"),
+            TY_ASSET_CUE_ID => Some("AssetRef<Cue>"),
+            TY_ASSET_FONT_ID => Some("AssetRef<Font>"),
+            TY_ASSET_CURSOR_ID => Some("AssetRef<Cursor>"),
+            ty => BUILTIN_TYPES
+                .iter()
+                .find_map(|&(name, id)| (id == ty).then_some(name)),
+        };
+        if let Some(atom) = atom {
+            label.push_str(atom);
+        } else if let Some(nominal) = self.get(ty).filter(|nominal| nominal.adapter) {
+            label.push_str(&nominal.name);
+            if let Some(element) = self.list_elem(ty) {
+                label.push('<');
+                self.write_type_label(element, label, depth + 1);
+                label.push('>');
+            }
+        } else if let Some(nominal) = self.get(ty) {
+            let (prefix, suffix) = match nominal.kind {
+                NominalTypeKind::List => ("List<", ">"),
+                NominalTypeKind::SecretWrap => ("Secret<", ">"),
+                NominalTypeKind::Tuple => ("(", ")"),
+                _ if nominal.name.is_empty() => ("{", "}"),
+                _ => {
+                    label.push_str(&nominal.name);
+                    if optional(ty) && nominal.arguments.is_empty() {
+                        label.push('?');
+                    }
+                    if nominal.arguments.is_empty() {
+                        return;
+                    }
+                    ("<", ">")
+                }
+            };
+            label.push_str(prefix);
+            let fields = nominal.arguments.iter().map(|&ty| ("", ty)).chain(
+                nominal
+                    .members
+                    .iter()
+                    .filter(|_| nominal.name.is_empty())
+                    .map(|(name, ty)| (if prefix == "{" { name.as_str() } else { "" }, *ty)),
+            );
+            for (i, (name, ty)) in fields.enumerate() {
+                if i > 0 {
+                    label.push_str(", ");
+                }
+                if label.len() >= 4096 {
+                    label.push_str("...");
+                    break;
+                }
+                if !name.is_empty() {
+                    label.push_str(name);
+                    label.push_str(": ");
+                }
+                self.write_type_label(ty, label, depth + 1);
+            }
+            label.push_str(suffix);
+        }
+        if optional(ty) {
+            label.push('?');
+        }
+    }
+
     pub(crate) fn get(&self, ty: Ty) -> Option<&Nominal> {
         self.entries
             .get(usize::from(base(ty).checked_sub(FIRST_NOMINAL_TYPE_ID)?))
@@ -335,6 +423,26 @@ impl Types {
         self.entries.push(nominal);
         self.interned.insert(key, id);
         Ok(id)
+    }
+
+    pub(super) fn schema_parameter(
+        &mut self,
+        module: usize,
+        start: u32,
+        name: &str,
+    ) -> Result<Ty, TypeError> {
+        self.intern(
+            TypeKey::SchemaParameter(module, start, name.to_owned()),
+            Nominal {
+                kind: NominalTypeKind::Struct,
+                name: name.to_owned(),
+                origin: None,
+                members: Vec::new(),
+                units: BTreeSet::new(),
+                adapter: false,
+                arguments: Vec::new(),
+            },
+        )
     }
 
     pub(crate) fn anonymous(

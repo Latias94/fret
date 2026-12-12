@@ -11,11 +11,11 @@ use fret_render::{
     BorderWidths, ClipShape, Color, Corners, DrawCmd, DrawList, QuadDecoration, QuadPaint, Rect,
 };
 use fret_tooling::oracle::{
-    CoverageLimit, FocusBaseline, LayoutInput, LayoutIssueKind, LayoutPolicy, Measurements,
-    MixedChannelScrubObservation, ModalExitProbe, OracleFinding, OracleReport, OracleStatus,
-    OracleVerdict, ProportionalLockObservation, TextScaleSample, ValidationCue, ValidationFrame,
-    WakeObservation, inspect_focus, inspect_high_contrast_disabled, inspect_idle, inspect_layout,
-    inspect_mixed_channel_step, inspect_proportional_lock, inspect_resting_border,
+    CoverageLimit, FocusBaseline, LayoutInput, LayoutInspection, LayoutIssueKind, LayoutPolicy,
+    Measurements, MixedChannelScrubObservation, ModalExitProbe, OracleFinding, OracleReport,
+    OracleStatus, OracleVerdict, ProportionalLockObservation, TextScaleSample, ValidationCue,
+    ValidationFrame, WakeObservation, inspect_focus, inspect_high_contrast_disabled, inspect_idle,
+    inspect_layout, inspect_mixed_channel_step, inspect_proportional_lock, inspect_resting_border,
     inspect_stale_modal_backdrop, inspect_text_scale, inspect_text_scale_glyph_coverage,
     inspect_text_scale_overlay_focus, inspect_text_scale_overlay_tail_glyphs,
     inspect_validation_persistence, inspect_wake_pair,
@@ -212,6 +212,80 @@ fn sized(width: f32, height: f32) -> NodeStyle {
         style.width = Length::Px(width);
         style.height = Length::Px(height);
     })
+}
+
+fn inspect_contents_fixture(nodes: &str) -> (UiTree, NodeId, LayoutInspection) {
+    let source =
+        format!("@fret(1)\nexport component App() {{ col(w: 80dp, h: 50dp) {{ {nodes} }} }}\n");
+    let module = fret_data::parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = fret_data::DataStore::new();
+    let root = module
+        .mount(&mut tree, &mut store, "App", Default::default())
+        .unwrap()
+        .root();
+    let mut text = TextLayoutCache::new();
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([80.0, 50.0])).for_root(root, RootSizing::Surface),
+    );
+    let result = inspect_layout(LayoutInput {
+        tree: &tree,
+        root,
+        source: None,
+        text: &mut text,
+        text_scale: 1.0,
+        policy: LayoutPolicy::AllBoxes,
+    });
+    (tree, root, result)
+}
+
+#[test]
+fn layout_oracle_skips_the_boxless_contents_wrapper() {
+    let (tree, root, result) = inspect_contents_fixture(
+        "col(key: \"wrapper\", display: .contents) { frame(w: 12dp, h: 10dp) }",
+    );
+    let wrapper = tree.find_by_key(root, "wrapper").unwrap();
+    assert!(tree.layout_box_model(wrapper).is_none());
+    assert!(result.nodes.iter().any(|node| node.node == wrapper));
+    assert!(result.issues.is_empty(), "{:#?}", result.issues);
+}
+
+#[test]
+fn layout_oracle_reports_a_real_zero_size_box() {
+    let (tree, root, result) = inspect_contents_fixture("col(key: \"empty\", w: 12dp, h: .fit)");
+    let empty = tree.find_by_key(root, "empty").unwrap();
+    assert_eq!(tree.layout_box_model(empty).unwrap().border.height, 0.0);
+    assert!(
+        result
+            .issues
+            .iter()
+            .any(|issue| issue.node == empty && issue.kind == LayoutIssueKind::ZeroHeight),
+        "{:#?}",
+        result.issues
+    );
+}
+
+#[test]
+fn layout_oracle_reports_a_zero_size_child_inside_contents() {
+    let (tree, root, result) = inspect_contents_fixture(
+        "col(key: \"wrapper\", display: .contents) { col(key: \"empty\", w: 12dp, h: .fit) }",
+    );
+    let wrapper = tree.find_by_key(root, "wrapper").unwrap();
+    let empty = tree.find_by_key(wrapper, "empty").unwrap();
+    assert!(tree.layout_box_model(wrapper).is_none());
+    assert_eq!(tree.layout_box_model(empty).unwrap().border.height, 0.0);
+    assert!(!result.issues.iter().any(|issue| issue.node == wrapper));
+    assert!(
+        result
+            .issues
+            .iter()
+            .any(|issue| issue.node == empty && issue.kind == LayoutIssueKind::ZeroHeight),
+        "{:#?}",
+        result.issues
+    );
 }
 
 #[test]

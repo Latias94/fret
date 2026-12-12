@@ -280,6 +280,12 @@ pub const BUILTIN_LINT_RULES: &[LintRuleSpec] = &[
         summary: "removing or retyping an exported token or DiscreteEnum triggers E612 rollback on existing Mods",
     },
     LintRuleSpec {
+        name: "app_breaking_host_slot_removed",
+        group: LintGroup::ModCompat,
+        default_level: LintLevel::Deny,
+        summary: "removing a host_slot from an exported entry or making its guaranteed presence conditional breaks host attachments",
+    },
+    LintRuleSpec {
         name: "host_schema_hash_changed",
         group: LintGroup::ModCompat,
         default_level: LintLevel::Warn,

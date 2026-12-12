@@ -48,6 +48,23 @@ impl Sources {
         self.resolve_with_recovery(input, true)
     }
 
+    fn input_path(&self, input: &Path) -> io::Result<PathBuf> {
+        if !package_path(input)
+            && !input.is_absolute()
+            && let Some(root) = self
+                .pinned_root
+                .as_ref()
+                .map(PinnedDirectory::path)
+                .or(self.root.as_deref())
+        {
+            let rooted = root.join(input);
+            if rooted.try_exists()? || !input.try_exists()? {
+                return Ok(rooted);
+            }
+        }
+        Ok(input.to_owned())
+    }
+
     fn resolve_with_recovery(&self, input: &Path, recover: bool) -> CliResult<(Files, PathBuf)> {
         let configured_root = self
             .pinned_root
@@ -57,16 +74,7 @@ impl Sources {
         if let Some(root) = &self.pinned_root {
             root.verify()?;
         }
-        let mut path = input.to_owned();
-        if !package_path(input)
-            && !input.is_absolute()
-            && let Some(root) = configured_root
-        {
-            let rooted = root.join(input);
-            if rooted.try_exists()? || !input.try_exists()? {
-                path = rooted;
-            }
-        }
+        let mut path = self.input_path(input)?;
         let starting_dir = if package_path(input) {
             std::path::absolute(configured_root.unwrap_or(Path::new(".")))?
         } else if path.is_dir() {
@@ -328,6 +336,10 @@ fn directory_identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 impl Files {
+    pub(super) fn manifest_path(&self) -> Option<&Path> {
+        self.manifest.as_deref()
+    }
+
     pub(super) fn catalog(&self) -> &ProjectCatalog {
         &self.catalog
     }

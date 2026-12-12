@@ -1,11 +1,14 @@
 //! Host-supplied package reads for the canonical Fret compiler.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
 
-use fret_compiler::{CompileOptions, CompileOutput, PackageFs};
+use fret_compiler::{
+    CompileOptions, CompileOutput, CompilerDiagnostic, ComponentContracts, PackageFs,
+    ResolvedLintConfig, SourceModuleLink, WorkspaceManifest,
+};
 use fret_data::{
     BlueprintError, UiBlueprint,
     asset::AssetUri,
@@ -45,10 +48,22 @@ pub fn package_import(path: &str) -> Option<(&str, String)> {
     (!relative.is_empty()).then(|| (package, format!("./{relative}")))
 }
 
+pub(crate) fn parse_manifest_metadata(
+    source: &str,
+) -> (Option<PackageManifest>, Vec<CompilerDiagnostic>) {
+    // Package compilation resolves the enclosing workspace and validates its inherited lints.
+    let (package, _, diagnostics) = parse_manifest(
+        &MemoryPackageFs::new(),
+        "",
+        source,
+        Some(&WorkspaceManifest::default()),
+    );
+    (package, diagnostics)
+}
+
 /// Parses a package manifest when only its authored metadata is needed.
 pub fn read_manifest(source: &str) -> Result<PackageManifest, String> {
-    let (package, _, diagnostics) =
-        parse_manifest(&fret_compiler::MemoryPackageFs::new(), "", source, None);
+    let (package, _, diagnostics) = parse_manifest(&MemoryPackageFs::new(), "", source, None);
     if let Some(error) = diagnostics
         .iter()
         .find(|item| item.severity == fret_compiler::Severity::Error)
@@ -109,6 +124,11 @@ pub struct ProjectCompilation {
     pub fretb: Option<Vec<u8>>,
     pub abi: Option<AbiSnapshot>,
     pub sources: BTreeMap<PathBuf, Source>,
+    pub(crate) component_contracts: ComponentContracts,
+    source_links: BTreeMap<String, SourceModuleLink>,
+    asset_paths: BTreeMap<String, BTreeSet<String>>,
+    lints: ResolvedLintConfig,
+    manifest_uri: String,
     anchor: PathBuf,
     package: String,
     files: BTreeMap<String, Vec<u8>>,
@@ -118,6 +138,17 @@ pub struct ProjectCompilation {
 }
 
 impl ProjectCompilation {
+    /// Compares a baseline against this App with the candidate package's resolved lint levels.
+    pub fn diff_abi(&self, baseline: &AbiSnapshot) -> Option<Vec<Diagnostic>> {
+        let candidate = self.abi.as_ref()?;
+        Some(
+            diff_app_abi(baseline, candidate, &self.lints, &self.manifest_uri)
+                .into_iter()
+                .map(|item| Diagnostic::from_compiler(item, &self.manifest_uri, None))
+                .collect(),
+        )
+    }
+
     pub fn entry_source(&self) -> Option<&Source> {
         self.sources.get(&self.anchor.join(self.entry.as_ref()?))
     }
@@ -151,12 +182,67 @@ impl ProjectCompilation {
     }
 
     pub fn source_file_ids(&self) -> impl Iterator<Item = (u32, &Source)> {
+        self.checked_sources().map(|(id, _, source)| (id, source))
+    }
+
+    pub(crate) fn checked_sources(&self) -> impl Iterator<Item = (u32, &str, &Source)> {
         self.package_files()
             .filter(|(name, bytes)| name.ends_with(".fret") && std::str::from_utf8(bytes).is_ok())
             .enumerate()
             .filter_map(|(id, (name, _))| {
-                Some((id as u32, self.sources.get(&self.anchor.join(name))?))
+                Some((
+                    id as u32,
+                    name.as_str(),
+                    self.sources.get(&self.anchor.join(name))?,
+                ))
             })
+    }
+
+    pub(crate) fn module_link(&self, path: &str) -> Option<&SourceModuleLink> {
+        self.source_links.get(path)
+    }
+
+    pub(crate) fn facade_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let root = Path::new(&self.package);
+        self.manifests
+            .get(&self.anchor.join(root))
+            .into_iter()
+            .flat_map(move |manifest| manifest.exports.values().map(move |path| root.join(path)))
+    }
+
+    pub(crate) fn schema_source_uri(&self, path: &str, source: &Source) -> String {
+        let Some(module) = self.module_link(path) else {
+            return source.uri().to_owned();
+        };
+        let relative = Path::new(path)
+            .strip_prefix(&module.package_root)
+            .ok()
+            .and_then(Path::to_str)
+            .unwrap_or(path);
+        self.schema_uri(&module.package_root, &module.package, relative)
+    }
+
+    pub(crate) fn schema_asset_uris(&self) -> impl Iterator<Item = String> + '_ {
+        self.asset_paths.iter().flat_map(move |(root, paths)| {
+            self.manifests
+                .get(&self.anchor.join(root))
+                .into_iter()
+                .flat_map(move |manifest| {
+                    paths
+                        .iter()
+                        .map(move |path| self.schema_uri(root, &manifest.name, path))
+                })
+        })
+    }
+
+    fn schema_uri(&self, package_root: &str, package: &str, relative: &str) -> String {
+        if package_root == self.package {
+            relative.to_owned()
+        } else if package.starts_with('@') {
+            format!("{package}/{relative}")
+        } else {
+            format!("package://{package}/{relative}")
+        }
     }
 
     pub fn source_uris(&self) -> BTreeMap<u32, &str> {
@@ -236,6 +322,12 @@ impl ProjectCompilation {
 
     /// Resolves an import to a source in the captured compiler inputs.
     pub fn import_target(&self, source: &Path, authored: &str) -> Option<&Source> {
+        let path = source.strip_prefix(&self.anchor).ok()?.to_str()?;
+        if let Some(module) = self.module_link(path) {
+            return self
+                .sources
+                .get(&self.anchor.join(module.imports.get(authored)?));
+        }
         let directory = source.parent()?;
         let (root, manifest) = directory
             .ancestors()
@@ -345,8 +437,13 @@ pub fn compile_project(
         diagnostics,
         fretb,
         abi_snapshot,
+        component_contracts,
+        source_links,
+        asset_paths,
+        lints,
         ..
-    } = fret_compiler::compile_package(&fs, &package, None, &options);
+    } = fret_compiler::compile_package_with_contracts(&fs, &package, None, &options);
+    let manifest_uri = source_uri(&package_root.join(MANIFEST_FILENAME));
     let mut diagnostics = diagnostics
         .into_iter()
         .map(|diagnostic| {
@@ -361,37 +458,49 @@ pub fn compile_project(
         match FretBundle::from_fretb(bytes, &options.mount_profile) {
             Ok(bundle) => Some(bundle),
             Err(error) => {
-                diagnostics.push(bundle_diagnostic(
-                    &source_uri(&package_root.join(MANIFEST_FILENAME)),
-                    error,
-                ));
+                diagnostics.push(bundle_diagnostic(&manifest_uri, error));
                 None
             }
         }
     });
-    let manifest_path = format!("{package}/{MANIFEST_FILENAME}");
-    let entry = fs.read_utf8(&manifest_path).and_then(|text| {
-        let (manifest, _, _) = parse_manifest(&fs, &package, &text, None);
-        Some(format!("{package}/{}", manifest?.entry?))
-    });
     let files = files.into_inner();
-    let manifests = files
+    let manifests: BTreeMap<_, _> = files
         .iter()
         .filter_map(|(relative, bytes)| {
             let physical = path(relative);
             if physical.file_name()?.to_str()? != MANIFEST_FILENAME {
                 return None;
             }
-            let manifest = read_manifest(std::str::from_utf8(bytes).ok()?).ok()?;
-            Some((physical.parent()?.to_owned(), manifest))
+            let (manifest, diagnostics) = parse_manifest_metadata(std::str::from_utf8(bytes).ok()?);
+            if diagnostics
+                .iter()
+                .any(|item| item.severity == fret_compiler::Severity::Error)
+            {
+                return None;
+            }
+            Some((physical.parent()?.to_owned(), manifest?))
         })
         .collect();
+    let entry = manifests
+        .get(package_root)
+        .and_then(|manifest| manifest.entry.as_ref())
+        .map(|entry| {
+            Path::new(&package)
+                .join(entry)
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        });
     Some(ProjectCompilation {
         diagnostics,
         fretb: bundle.as_ref().and(fretb),
         bundle,
         abi: abi_snapshot,
         sources: sources.into_inner(),
+        component_contracts,
+        source_links,
+        asset_paths,
+        lints,
+        manifest_uri,
         anchor: anchor.to_owned(),
         package,
         files,

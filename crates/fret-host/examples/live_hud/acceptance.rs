@@ -74,6 +74,7 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
         sources
             .load(&mut HudAssets(&mut assets), Some(&atlas))?
             .ok_or("HUD imports pending")?,
+        now,
     )?;
     hud.extract(SURFACE, now)?;
     check_font_reload(&hud, focus, title)?;
@@ -92,6 +93,7 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
         sources
             .load(&mut HudAssets(&mut assets), Some(&atlas))?
             .ok_or("HUD imports pending")?,
+        now,
     )?;
     hud.extract(SURFACE, now)?;
     let paint = panel_image(&hud).ok_or("missing authored HUD background")?;
@@ -107,6 +109,7 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
         sources
             .load(&mut HudAssets(&mut assets), Some(&atlas))?
             .ok_or("HUD imports pending")?,
+        now,
     )?;
     hud.extract(SURFACE, now)?;
     assert_eq!(hud.node("panel"), Some(panel));
@@ -133,6 +136,7 @@ pub(super) fn input_only(root: &Path) -> Result<()> {
         sources
             .load(&mut HudAssets(&mut assets), Some(&atlas))?
             .ok_or("HUD imports pending")?,
+        now,
     )?;
     hud.extract(SURFACE, now)?;
     assert!(!has_cooldown_paint(&hud));

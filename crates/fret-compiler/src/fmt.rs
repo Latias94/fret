@@ -9,6 +9,7 @@ use std::fmt;
 
 use fret_syntax::{DiagnosticCode, GreenElement, GreenNode, ParseLimits, SyntaxKind as K, parse};
 
+use crate::{FillSyntaxError, ModuleSyntaxDiagnostic, module_syntax_diagnostics};
 use layout::Layout;
 
 /// The maximum supported number of spaces per indentation level.
@@ -50,6 +51,8 @@ pub enum FormatError {
     LosslessPrint,
     /// The parser reported a syntax diagnostic.
     InvalidSyntax(DiagnosticCode),
+    /// A fill binder list violates the source contract.
+    InvalidFill(FillSyntaxError),
     /// The formatted output does not parse to the same normalized CST.
     ChangedSyntax,
     /// A second formatting pass produced different output.
@@ -65,6 +68,7 @@ impl fmt::Display for FormatError {
         match self {
             Self::LosslessPrint => f.write_str("the CST does not cover the source bytes"),
             Self::InvalidSyntax(code) => write!(f, "source has a syntax error ({code:?})"),
+            Self::InvalidFill(error) => f.write_str(error.message()),
             Self::ChangedSyntax => f.write_str("formatting changed the normalized CST"),
             Self::UnstableLayout => f.write_str("formatting did not reach a stable layout"),
             Self::IndentLimit => write!(f, "indent width exceeds {MAX_INDENT_WIDTH} spaces"),
@@ -162,8 +166,13 @@ fn verified_format(
             edits: Vec::new(),
         });
     }
-    if let Some(diagnostic) = original.diagnostics().first() {
-        return Err(FormatError::InvalidSyntax(diagnostic.code));
+    if let Some(diagnostic) = module_syntax_diagnostics(&original).into_iter().next() {
+        return Err(match diagnostic {
+            ModuleSyntaxDiagnostic::Parser(diagnostic) => {
+                FormatError::InvalidSyntax(diagnostic.code)
+            }
+            ModuleSyntaxDiagnostic::Fill { error, .. } => FormatError::InvalidFill(error),
+        });
     }
     if original.lossless_print() != source {
         return Err(FormatError::LosslessPrint);

@@ -7,10 +7,12 @@ use fret_syntax::ast::{self, AstNode, Expr, ParamMode};
 use fret_syntax::{BuiltinDirective, SyntaxKind as K, SyntaxNode};
 
 use crate::linker::LinkedProgram;
-use crate::{CompilerDiagnostic, PackageRole};
+use crate::{CompilerDiagnostic, ComponentContracts, PackageRole};
 
 mod channels;
 mod handles;
+mod host_slots;
+pub(crate) use host_slots::host_slot_contracts;
 #[path = "lints.rs"]
 mod lints;
 use handles::{check_handles, lacks_portal_host};
@@ -44,6 +46,7 @@ pub(crate) struct Structure {
     pub(crate) row_templates: Vec<(usize, String, String)>,
     pub(crate) internal_row_entries: BTreeSet<String>,
     pub(crate) export_parts: BTreeMap<(String, String), u8>,
+    pub(crate) component_contracts: ComponentContracts,
     pub(crate) overrides: Vec<Override>,
     pub(super) verified_roots: BTreeMap<Site, ast::Node>,
     pub(super) delegated_only: BTreeSet<Site>,
@@ -1151,38 +1154,17 @@ fn public_components(
 ) -> BTreeMap<String, Site> {
     let mut exports = BTreeMap::new();
     for module in modules {
-        let Some(linked) = program.modules.get(module) else {
-            continue;
-        };
-        let source = Source { program, module };
-        for item in linked.ast.items() {
-            let public = item
-                .visibility()
-                .is_some_and(|visibility| !visibility.is_package());
-            if let Some(component) = ast::Component::cast(item.syntax().clone()) {
-                if (public || selectable_entry == Some(module))
-                    && let Some(name) = component.name().map(name)
-                {
-                    exports.insert(name, source.at(component.syntax()));
-                }
-            } else if public {
-                let selection = ast::Import::cast(item.syntax().clone())
-                    .and_then(|item| item.selection())
-                    .or_else(|| {
-                        ast::Reexport::cast(item.syntax().clone()).and_then(|item| item.selection())
-                    });
-                if let Some(selection) = selection {
-                    for symbol in selection
-                        .items()
-                        .filter_map(|symbol| symbol.alias().or_else(|| symbol.name()))
-                        .map(name)
-                    {
-                        if let Some((origin, node)) = source.resolve(&symbol)
-                            && node.kind() == K::Component
-                        {
-                            exports.insert(symbol, origin.at(node));
-                        }
-                    }
+        for (name, symbol) in program.module_exports(module) {
+            if symbol.node.kind() == K::Component {
+                exports.insert(name.to_owned(), (symbol.module, symbol.node.range().start));
+            }
+        }
+        if selectable_entry == Some(module)
+            && let Some(linked) = program.modules.get(module)
+        {
+            for component in linked.ast.components() {
+                if let Some(name) = component.name().map(name) {
+                    exports.insert(name, (module, component.syntax().range().start));
                 }
             }
         }
@@ -1321,6 +1303,7 @@ fn check_overrides(
 pub(crate) fn check_structure(
     program: &LinkedProgram,
     diagnostics: &mut Vec<CompilerDiagnostic>,
+    collect_contracts: bool,
 ) -> Structure {
     let frames = collect_frames(program, diagnostics);
     let skins = collect_skins(program, &frames, diagnostics);
@@ -1537,12 +1520,28 @@ pub(crate) fn check_structure(
             }
         }
     }
+    let mut component_contracts = ComponentContracts::new();
+    if collect_contracts {
+        for ((module, start), component) in components {
+            if !component.parts.is_empty()
+                && let Some(source) = program.modules.get(module)
+            {
+                component_contracts
+                    .entry(source.path.clone())
+                    .or_default()
+                    .entry(start)
+                    .or_default()
+                    .parts = component.parts;
+            }
+        }
+    }
     Structure {
         entries,
         row_template_entries,
         row_templates,
         internal_row_entries,
         export_parts,
+        component_contracts,
         overrides,
         verified_roots,
         delegated_only: delegated.difference(&standalone).copied().collect(),

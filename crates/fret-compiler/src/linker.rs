@@ -26,6 +26,7 @@ pub(crate) struct LinkedProgram {
     pub(crate) modules: Vec<LinkedModule>,
     scopes: Vec<Scope>,
     facades: Vec<BTreeMap<String, usize>>,
+    imports: Vec<Vec<ImportEdge>>,
     emission: Vec<usize>,
     pub(crate) partial_host_libraries: FxHashSet<usize>,
 }
@@ -179,6 +180,32 @@ impl LinkedProgram {
         &self.emission
     }
 
+    pub(crate) fn source_links(&self) -> BTreeMap<String, crate::SourceModuleLink> {
+        self.modules
+            .iter()
+            .zip(&self.imports)
+            .map(|(module, imports)| {
+                let package = &self.packages[module.package];
+                (
+                    module.path.clone(),
+                    crate::SourceModuleLink {
+                        package: package.manifest.name.clone(),
+                        package_root: package.root.clone(),
+                        imports: imports
+                            .iter()
+                            .filter_map(|edge| {
+                                Some((
+                                    import_path(&edge.node)?,
+                                    self.modules[edge.module].path.clone(),
+                                ))
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn lookup_facade(
         &self,
         modules: impl IntoIterator<Item = usize>,
@@ -294,7 +321,6 @@ struct Linker<'a> {
     package_ids: FxHashMap<String, Option<usize>>,
     dependencies: Vec<BTreeMap<String, usize>>,
     module_ids: FxHashMap<(usize, String), Option<usize>>,
-    imports: Vec<Vec<ImportEdge>>,
     diagnostics: Vec<CompilerDiagnostic>,
 }
 
@@ -323,25 +349,32 @@ fn link_with_hash(
             )],
         };
     };
+    let mut diagnostics = Vec::new();
+    let workspace = find_workspace(fs, &root, workspace, &mut diagnostics);
     let mut linker = Linker {
         fs,
-        workspace: find_workspace(fs, &root, workspace),
+        workspace,
         program: LinkedProgram {
             root: 0,
             packages: Vec::new(),
             modules: Vec::new(),
             scopes: Vec::new(),
             facades: Vec::new(),
+            imports: Vec::new(),
             emission: Vec::new(),
             partial_host_libraries: FxHashSet::default(),
         },
         package_ids: FxHashMap::default(),
         dependencies: Vec::new(),
         module_ids: FxHashMap::default(),
-        imports: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics,
     };
-    if let Some(root) = linker.load_package(&root) {
+    if !linker
+        .diagnostics
+        .iter()
+        .any(|diag| diag.severity == Severity::Error)
+        && let Some(root) = linker.load_package(&root)
+    {
         linker.program.root = root;
         linker.load_dependencies();
         linker.check_package_cycles();
@@ -634,12 +667,10 @@ impl Linker<'_> {
                 .filter(|item| matches!(item.syntax().kind(), K::Import | K::Reexport))
             {
                 let node = item.syntax();
-                let source = ast::token(node, K::String).or_else(|| ast::token(node, K::Raw));
-                if let Some(source) = source
-                    && let Some(path) = decode_string_literal(source.text())
+                if let Some(path) = import_path(node)
                     && let Some(module) = self.resolve_import(from, node, &path)
                 {
-                    self.imports[from].push(ImportEdge {
+                    self.program.imports[from].push(ImportEdge {
                         node: node.clone(),
                         module,
                     });
@@ -698,7 +729,7 @@ impl Linker<'_> {
                 .modules
                 .push(LinkedModule { package, path, ast });
             self.program.scopes.push(Scope::new());
-            self.imports.push(Vec::new());
+            self.program.imports.push(Vec::new());
             index
         });
         self.module_ids.insert(key, index);
@@ -789,6 +820,7 @@ impl Linker<'_> {
 
     fn module_order(&mut self) -> Option<Vec<usize>> {
         let edges: Vec<Vec<_>> = self
+            .program
             .imports
             .iter()
             .map(|imports| imports.iter().map(|edge| edge.module).collect())
@@ -796,7 +828,10 @@ impl Linker<'_> {
         match dependency_order(&edges) {
             Ok(order) => Some(order),
             Err((from, to)) => {
-                if let Some(edge) = self.imports[from].iter().find(|edge| edge.module == to) {
+                if let Some(edge) = self.program.imports[from]
+                    .iter()
+                    .find(|edge| edge.module == to)
+                {
                     let origin = &self.program.modules[from];
                     let target = &self.program.modules[to].path;
                     self.diagnostics.push(source_error(
@@ -821,7 +856,7 @@ impl Linker<'_> {
             .collect();
         while let Some(module) = pending.pop() {
             if Some(self.program.modules[module].package) != root.target && reached.insert(module) {
-                pending.extend(self.imports[module].iter().map(|edge| edge.module));
+                pending.extend(self.program.imports[module].iter().map(|edge| edge.module));
             }
         }
         reached
@@ -878,7 +913,7 @@ impl Linker<'_> {
                     );
                 }
             }
-            for edge in &self.imports[module] {
+            for edge in &self.program.imports[module] {
                 bind_import(
                     &self.program,
                     current,
@@ -1032,6 +1067,11 @@ impl Linker<'_> {
             }
         }
     }
+}
+
+fn import_path(node: &SyntaxNode) -> Option<String> {
+    let token = ast::token(node, K::String).or_else(|| ast::token(node, K::Raw))?;
+    decode_string_literal(token.text())
 }
 
 fn source_error(
@@ -1405,6 +1445,7 @@ fn find_workspace(
     fs: &dyn PackageFs,
     root: &str,
     supplied: Option<&WorkspaceManifest>,
+    diagnostics: &mut Vec<CompilerDiagnostic>,
 ) -> Option<Workspace> {
     let ancestors = || std::iter::successors(Some(root), |path| parent_path(path));
     for ancestor in ancestors() {
@@ -1412,12 +1453,24 @@ fn find_workspace(
         if !fs.is_symlink_escape(&manifest_path)
             && let Some(source) = fs.read_utf8(&manifest_path)
         {
-            let (_, workspace, _) = parse_manifest(fs, ancestor, &source, supplied);
+            let (_, workspace, errors) = parse_manifest(fs, ancestor, &source, supplied);
             if let Some(workspace) = workspace {
+                if ancestor != root {
+                    diagnostics.extend(errors);
+                }
                 return Some(Workspace {
                     root: ancestor.to_owned(),
                     manifest: supplied.cloned().unwrap_or(workspace),
                 });
+            }
+            if !errors.is_empty()
+                && toml::from_str::<toml::Table>(&source)
+                    .map_or(true, |table| table.contains_key("workspace"))
+            {
+                if ancestor != root {
+                    diagnostics.extend(errors);
+                }
+                return None;
             }
         }
     }

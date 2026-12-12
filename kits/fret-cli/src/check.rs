@@ -16,8 +16,8 @@ use fret_tooling::{
     catalog::{ProjectCatalog, ProjectCatalogError, TagScope},
     check_blueprint, check_error, check_error_with_file_uris,
     diagnostics::{
-        SourceDiagnostic, deprecation_diagnostics, distinct_compiler_diagnostics,
-        projection_diagnostics, source_diagnostics,
+        SourceDiagnostic, SourceDiagnosticCode, deprecation_diagnostics,
+        distinct_compiler_diagnostics, projection_diagnostics, source_diagnostics,
     },
     project::ProjectCompilation,
     semantic::{DocumentIndex, Projection},
@@ -150,10 +150,10 @@ pub(super) fn run(
     Ok(success)
 }
 
-fn write_diagnostics(
+pub(super) fn write_diagnostics(
     format: Format,
     diagnostics: &[Diagnostic],
-    schema_stdout: bool,
+    payload_stdout: bool,
 ) -> CliResult<()> {
     match format {
         Format::Human => {
@@ -163,7 +163,7 @@ fn write_diagnostics(
         }
         Format::Compact => {
             for item in diagnostics {
-                if schema_stdout {
+                if payload_stdout {
                     eprintln!("{}", item.compact());
                 } else {
                     println!("{}", item.compact());
@@ -172,7 +172,7 @@ fn write_diagnostics(
         }
         Format::Json => {
             let output = Diagnostic::render_json(diagnostics)?;
-            if !schema_stdout {
+            if !payload_stdout {
                 println!("{output}");
             } else if !diagnostics.is_empty() {
                 eprintln!("{output}");
@@ -307,21 +307,14 @@ fn inspect_package(
                             )
                         })
                         .transpose()?;
-                    Ok((compiled, manifest))
+                    Ok(manifest)
                 })
                 .transpose()
         });
         match result {
-            Ok(Some((compiled, manifest))) => {
-                if let (Some(schema), Some(manifest)) = (&mut schema, manifest) {
-                    schema.add(compiled.documents(), &manifest);
-                }
-            }
-            Ok(None) => {
+            Ok(manifest) => {
                 if let Some(schema) = &mut schema {
-                    for source in package.sources.values() {
-                        schema.add_source(source.uri(), source.text())?;
-                    }
+                    schema.add_project(&package, manifest.flatten().as_ref())?;
                 }
             }
             Err(error) => diagnostics.extend(check_error_with_file_uris(
@@ -526,14 +519,17 @@ fn syntax_diagnostics(uri: &str, bytes: &[u8], catalog: &DescriptorCatalog) -> V
         return Vec::new();
     };
     let index = DocumentIndex::new(uri, text);
-    if index.parse().is_ok() {
-        return Vec::new();
+    let diagnostics = source_diagnostics(&index, catalog, &TagScope::default());
+    if diagnostics.iter().any(|item| {
+        matches!(
+            item.code,
+            SourceDiagnosticCode::Syntax(_) | SourceDiagnosticCode::FillSyntax(_)
+        )
+    }) {
+        convert_source_diagnostics(&index, bytes, diagnostics)
+    } else {
+        Vec::new()
     }
-    convert_source_diagnostics(
-        &index,
-        bytes,
-        source_diagnostics(&index, catalog, &TagScope::default()),
-    )
 }
 
 fn convert_source_diagnostics(

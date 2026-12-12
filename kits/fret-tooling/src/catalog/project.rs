@@ -245,8 +245,7 @@ impl ProjectCatalog {
 }
 
 fn manifest_catalog_path(path: &Path, text: &str) -> Result<Option<PathBuf>, ProjectCatalogError> {
-    let (package, _, diagnostics) =
-        fret_compiler::parse_manifest(&fret_compiler::MemoryPackageFs::new(), "", text, None);
+    let (package, diagnostics) = crate::project::parse_manifest_metadata(text);
     if let Some(error) = diagnostics
         .iter()
         .find(|item| item.severity == fret_compiler::Severity::Error)

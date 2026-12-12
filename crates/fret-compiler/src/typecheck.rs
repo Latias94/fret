@@ -27,7 +27,8 @@ use crate::emit::{
     host_bus::HostBus,
 };
 use crate::{
-    CompilerDiagnostic, ManifestUsageReport, PackageFs, PackageRole, Severity, blake3_64,
+    CompilerDiagnostic, ComponentContracts, ManifestUsageReport, PackageFs, PackageRole, Severity,
+    SlotContract, SlotField, blake3_64,
     catalog::{ControlId, PackageCatalogs},
     linker::LinkedProgram,
 };
@@ -235,7 +236,7 @@ pub(crate) struct Survivor {
     pub(crate) slot: u16,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Checked {
     pub(crate) types: Types,
     pub(crate) resources: Resources,
@@ -260,6 +261,7 @@ pub(crate) struct Checked {
     pub(crate) survivors: Vec<Survivor>,
     pub(crate) dags: Vec<Dag>,
     pub(crate) secret_hosts: BTreeSet<(u16, u32)>,
+    pub(crate) host_slot_nodes: BTreeMap<(u16, u32), String>,
     pub(crate) bus: HostBus,
     pub(crate) admission: StaticAdmissionSummary,
     pub(crate) structure: Structure,
@@ -275,6 +277,7 @@ pub(crate) struct CheckOutput {
     pub(crate) checked: Checked,
     pub(crate) diagnostics: Vec<CompilerDiagnostic>,
     pub(crate) usage: Vec<ManifestUsageReport>,
+    pub(crate) component_contracts: ComponentContracts,
 }
 
 struct Checker<'a> {
@@ -311,7 +314,7 @@ type ComponentSpecialization = (
     Option<nodes::RootController>,
     nodes::NativeInputs,
 );
-type PortArguments = Vec<(Option<String>, Ty)>;
+type PortArguments<T = Ty> = Vec<(Option<String>, T)>;
 
 #[derive(Debug)]
 pub(crate) struct EventBinding {
@@ -321,7 +324,7 @@ pub(crate) struct EventBinding {
 }
 
 struct SlotSignature {
-    fields: PortArguments,
+    fields: PortArguments<Option<Ty>>,
     axes: body::Axes,
 }
 
@@ -332,92 +335,193 @@ pub(crate) fn check(
     role: PackageRole,
     profile: &MountProfile,
     catalogs: &PackageCatalogs,
+    collect_contracts: bool,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
-    let structure = structure::check_structure(program, &mut diagnostics);
-    let skin_ids = active_modules
-        .iter()
-        .copied()
-        .filter_map(|module| Some((module, &program.modules.get(module)?.ast)))
-        .flat_map(|(module, ast)| {
-            ast.skins()
-                .map(move |skin| (module, skin.syntax().range().start))
-        })
-        .enumerate()
-        .filter_map(|(id, origin)| Some((origin, u32::try_from(id).ok()?)))
-        .collect();
-    let usage = program
-        .packages
-        .iter()
-        .map(|package| package.usage.clone())
-        .collect();
-    let mut checker = Checker {
+    let structure = structure::check_structure(program, &mut diagnostics, collect_contracts);
+    let mut checker = Checker::new(
         program,
         fs,
-        role,
         profile,
         catalogs,
+        role,
         active_modules,
-        usage,
-        diagnostics,
-        checked: Checked {
-            types: Types::default(),
-            resources: Resources::default(),
-            tokens: TokenTables::default(),
-            owners: Vec::new(),
-            bindings: Vec::new(),
-            component_calls: BTreeMap::new(),
-            output_reads: BTreeMap::new(),
-            component_parameters: BTreeMap::new(),
-            state_types: BTreeMap::new(),
-            loop_slots: BTreeMap::new(),
-            fill_arguments: BTreeMap::new(),
-            context_records: BTreeMap::new(),
-            choreography_states: BTreeMap::new(),
-            emit_targets: BTreeMap::new(),
-            event_bindings: BTreeMap::new(),
-            event_signatures: BTreeMap::new(),
-            named_emits: BTreeSet::new(),
-            skin_ids,
-            skin_luts: BTreeMap::new(),
-            skin_spreads: BTreeMap::new(),
-            survivors: Vec::new(),
-            dags: Vec::new(),
-            secret_hosts: BTreeSet::new(),
-            bus: HostBus::default(),
-            admission: StaticAdmissionSummary::default(),
-            structure,
-        },
-        globals: BTreeMap::new(),
-        immutable_values: BTreeMap::new(),
-        active_values: BTreeSet::new(),
-        components: BTreeMap::new(),
-        native_node_inputs: BTreeMap::new(),
-        secret_layout_requirements: BTreeMap::new(),
-        events: BTreeMap::new(),
-        slots: BTreeMap::new(),
-        contexts: BTreeMap::new(),
-        active_components: BTreeSet::new(),
-        token_eval: None,
-        token_active: BTreeSet::new(),
-        next_param: 0,
-        next_state: 0,
-        next_context: 0,
-    };
+        structure,
+    );
+    checker.diagnostics = diagnostics;
     checker.load_resources();
     checker.collect_tokens();
     checker.check_all();
     checker.check_library_dags();
     checker.check_output_cycles();
     checker.finish_resources();
+    let component_contracts = checker.collect_component_contracts(collect_contracts);
     CheckOutput {
         checked: checker.checked,
         diagnostics: checker.diagnostics,
         usage: checker.usage,
+        component_contracts,
     }
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
+    fn new(
+        program: &'a LinkedProgram,
+        fs: &'a dyn PackageFs,
+        profile: &'a MountProfile,
+        catalogs: &'a PackageCatalogs,
+        role: PackageRole,
+        active_modules: Vec<usize>,
+        structure: Structure,
+    ) -> Self {
+        let skin_ids = active_modules
+            .iter()
+            .copied()
+            .filter_map(|module| Some((module, &program.modules.get(module)?.ast)))
+            .flat_map(|(module, ast)| {
+                ast.skins()
+                    .map(move |skin| (module, skin.syntax().range().start))
+            })
+            .enumerate()
+            .filter_map(|(id, origin)| Some((origin, u32::try_from(id).ok()?)))
+            .collect();
+        Self {
+            program,
+            fs,
+            profile,
+            catalogs,
+            role,
+            active_modules,
+            checked: Checked {
+                skin_ids,
+                structure,
+                ..Checked::default()
+            },
+            usage: program
+                .packages
+                .iter()
+                .map(|package| package.usage.clone())
+                .collect(),
+            diagnostics: Vec::new(),
+            globals: BTreeMap::new(),
+            immutable_values: BTreeMap::new(),
+            active_values: BTreeSet::new(),
+            components: BTreeMap::new(),
+            native_node_inputs: BTreeMap::new(),
+            secret_layout_requirements: BTreeMap::new(),
+            events: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            contexts: BTreeMap::new(),
+            active_components: BTreeSet::new(),
+            token_eval: None,
+            token_active: BTreeSet::new(),
+            next_param: 0,
+            next_state: 0,
+            next_context: 0,
+        }
+    }
+
+    fn collect_component_contracts(&mut self, collect: bool) -> ComponentContracts {
+        let mut contracts = std::mem::take(&mut self.checked.structure.component_contracts);
+        if !collect
+            || self
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        {
+            return contracts;
+        }
+        self.record_slot_contracts(&mut contracts, |_, owner| {
+            ast::child::<ast::TypeParams>(&owner.node).is_none()
+        });
+        self.collect_generic_slot_contracts(&mut contracts);
+        contracts
+    }
+
+    fn record_slot_contracts(
+        &self,
+        contracts: &mut ComponentContracts,
+        include: impl Fn(u16, &Owner) -> bool,
+    ) {
+        for ((id, name), signature) in &self.slots {
+            let Some(owner) = self
+                .checked
+                .owners
+                .get(usize::from(*id))
+                .filter(|owner| include(*id, owner))
+            else {
+                continue;
+            };
+            let fields = signature
+                .fields
+                .iter()
+                .filter_map(|(name, ty)| {
+                    Some(SlotField {
+                        name: name.clone()?,
+                        ty: ty.map_or_else(
+                            || "<unresolved>".to_owned(),
+                            |ty| self.checked.types.type_label(ty),
+                        ),
+                    })
+                })
+                .collect();
+            contracts
+                .entry(self.path(owner.module).to_owned())
+                .or_default()
+                .entry(owner.node.range().start)
+                .or_default()
+                .slots
+                .insert(SlotContract {
+                    name: name.clone(),
+                    fields,
+                });
+        }
+    }
+
+    fn collect_generic_slot_contracts(&mut self, contracts: &mut ComponentContracts) {
+        let declarations = self
+            .active_modules
+            .iter()
+            .copied()
+            .flat_map(|module| {
+                self.program
+                    .modules
+                    .get(module)
+                    .into_iter()
+                    .flat_map(|source| source.ast.components())
+                    .filter(|component| {
+                        component.type_params().is_some()
+                            && component
+                                .syntax()
+                                .descendants()
+                                .any(|node| node.kind() == K::Slot)
+                    })
+                    .map(move |component| (module, component))
+            })
+            .collect::<Vec<_>>();
+        if declarations.is_empty() {
+            return;
+        }
+        let mut schema = Self::new(
+            self.program,
+            self.fs,
+            self.profile,
+            self.catalogs,
+            self.role,
+            self.active_modules.clone(),
+            std::mem::take(&mut self.checked.structure),
+        );
+        schema.load_resources();
+        schema.collect_tokens();
+        schema.collect_externs();
+        let owners: BTreeSet<_> = declarations
+            .into_iter()
+            .filter_map(|(module, component)| schema.check_generic_declaration(module, &component))
+            .collect();
+        schema.record_slot_contracts(contracts, |id, _| owners.contains(&id));
+        self.checked.structure = schema.checked.structure;
+    }
+
     fn check_library_dags(&mut self) {
         if self.role != PackageRole::Library
             || self

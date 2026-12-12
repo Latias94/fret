@@ -285,19 +285,23 @@ impl Checker<'_> {
                 seen.insert(k, value);
             }
         }
-        if n == "host_slot"
-            && (seen
+        if n == "host_slot" && callee.is_none() {
+            if let Some(key) = seen
                 .get("key")
                 .and_then(super::expr::text)
-                .is_none_or(str::is_empty)
-                || seen.contains_key("id"))
-        {
-            self.error(
-                site,
-                node.syntax(),
-                "E205",
-                "host_slot requires a non-empty literal key",
-            );
+                .filter(|key| !key.is_empty() && !seen.contains_key("id"))
+            {
+                self.checked
+                    .host_slot_nodes
+                    .insert((site.owner, node.syntax().range().start), key.to_owned());
+            } else {
+                self.error(
+                    site,
+                    node.syntax(),
+                    "E205",
+                    "host_slot requires a non-empty literal key",
+                );
+            }
         }
         for (name, param) in &params {
             if param.mode() == ast::ParamMode::Input
