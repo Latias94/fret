@@ -502,7 +502,7 @@ impl WgpuUiRenderer {
             .uniforms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .stage_view(
+            .stage_extra_view(
                 &self.device,
                 (&self.frame_layout, &state.frame_buffers),
                 self.globals(state, frame, target, viewport),

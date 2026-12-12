@@ -10,7 +10,8 @@ pub enum SurfaceAcquireOutcome {
     Timeout,
     Occluded,
     Outdated,
-    Lost,
+    SurfaceLost,
+    DeviceLost,
     OutOfMemory,
 }
 
@@ -18,8 +19,13 @@ pub enum SurfaceAcquireOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackoffAction {
     Present,
+    /// Present the acquired texture before reconfiguring the surface.
+    PresentAndReconfigureImmediate,
+    /// Present now and schedule reconfiguration without delaying further presents.
+    PresentThenRetryReconfigureAfter(Duration),
     ReconfigureImmediate,
     RetryAfter(Duration),
+    RecreateSurface,
     RecreateDevice,
     SuspendUntilVisible,
 }
@@ -49,8 +55,8 @@ impl SurfaceBackoff {
         *self = Self::default();
     }
 
-    /// Advances the retry policy. After a delayed retry, attempt acquisition again; the
-    /// shell can reconfigure first if the preceding result was suboptimal or outdated.
+    /// Advances the retry policy. A delayed surface reconfiguration must not suppress
+    /// presentation of an acquired texture or postpone an already scheduled retry.
     pub fn advance(&mut self, outcome: SurfaceAcquireOutcome) -> BackoffAction {
         match outcome {
             SurfaceAcquireOutcome::Ok => {
@@ -58,23 +64,31 @@ impl SurfaceBackoff {
                 BackoffAction::Present
             }
             SurfaceAcquireOutcome::Occluded => BackoffAction::SuspendUntilVisible,
-            SurfaceAcquireOutcome::Lost | SurfaceAcquireOutcome::OutOfMemory => {
+            SurfaceAcquireOutcome::SurfaceLost => BackoffAction::RecreateSurface,
+            SurfaceAcquireOutcome::DeviceLost | SurfaceAcquireOutcome::OutOfMemory => {
                 BackoffAction::RecreateDevice
             }
-            SurfaceAcquireOutcome::Suboptimal | SurfaceAcquireOutcome::Outdated
-                if !self.tried_reconfigure =>
-            {
+            SurfaceAcquireOutcome::Suboptimal if !self.tried_reconfigure => {
+                self.tried_reconfigure = true;
+                BackoffAction::PresentAndReconfigureImmediate
+            }
+            SurfaceAcquireOutcome::Suboptimal => {
+                BackoffAction::PresentThenRetryReconfigureAfter(self.retry_delay())
+            }
+            SurfaceAcquireOutcome::Outdated if !self.tried_reconfigure => {
                 self.tried_reconfigure = true;
                 BackoffAction::ReconfigureImmediate
             }
-            SurfaceAcquireOutcome::Timeout
-            | SurfaceAcquireOutcome::Suboptimal
-            | SurfaceAcquireOutcome::Outdated => {
-                let delay = self.next_delay;
-                self.next_delay = delay.saturating_mul(2).min(Self::MAX_RETRY);
-                BackoffAction::RetryAfter(delay)
+            SurfaceAcquireOutcome::Timeout | SurfaceAcquireOutcome::Outdated => {
+                BackoffAction::RetryAfter(self.retry_delay())
             }
         }
+    }
+
+    fn retry_delay(&mut self) -> Duration {
+        let delay = self.next_delay;
+        self.next_delay = delay.saturating_mul(2).min(Self::MAX_RETRY);
+        delay
     }
 }
 
@@ -92,12 +106,12 @@ mod tests {
         assert_eq!(policy.advance(Outcome::Outdated), ReconfigureImmediate);
         for millis in [8, 16, 32, 64, 128, 250, 250, 250] {
             assert_eq!(
-                policy.advance(Outcome::Suboptimal),
+                policy.advance(Outcome::Outdated),
                 RetryAfter(Duration::from_millis(millis))
             );
         }
         assert_eq!(policy.advance(Outcome::Ok), Present);
-        assert_eq!(policy.advance(Outcome::Suboptimal), ReconfigureImmediate);
+        assert_eq!(policy.advance(Outcome::Outdated), ReconfigureImmediate);
         assert_eq!(
             policy.advance(Outcome::Outdated),
             RetryAfter(Duration::from_millis(4))
@@ -109,11 +123,32 @@ mod tests {
         let mut policy = SurfaceBackoff::default();
         assert_eq!(policy.advance(Outcome::Occluded), SuspendUntilVisible);
         assert_eq!(policy.advance(Outcome::OutOfMemory), RecreateDevice);
-        assert_eq!(policy.advance(Outcome::Lost), RecreateDevice);
+        assert_eq!(policy.advance(Outcome::SurfaceLost), RecreateSurface);
+        assert_eq!(policy.advance(Outcome::DeviceLost), RecreateDevice);
         policy.reset();
         assert_eq!(
             policy.advance(Outcome::Timeout),
             RetryAfter(SurfaceBackoff::MIN_RETRY)
+        );
+    }
+
+    #[test]
+    fn every_suboptimal_acquisition_presents_even_at_the_backoff_ceiling() {
+        let mut policy = SurfaceBackoff::default();
+        assert_eq!(
+            policy.advance(Outcome::Suboptimal),
+            PresentAndReconfigureImmediate
+        );
+        for millis in [4, 8, 16, 32, 64, 128, 250, 250, 250] {
+            assert_eq!(
+                policy.advance(Outcome::Suboptimal),
+                PresentThenRetryReconfigureAfter(Duration::from_millis(millis))
+            );
+        }
+        assert_eq!(policy.advance(Outcome::Ok), Present);
+        assert_eq!(
+            policy.advance(Outcome::Suboptimal),
+            PresentAndReconfigureImmediate
         );
     }
 }

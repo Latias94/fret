@@ -2,7 +2,7 @@
 
 use std::{sync::mpsc, time::Duration};
 
-use crate::staging::{MapState, MapStatus};
+use crate::staging::{MapState, MapStatus, poll_device};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,9 +39,16 @@ pub enum ReadbackError {
     /// Asynchronous mapping failed or the copy encoder was discarded.
     #[error("asynchronous readback mapping failed")]
     MapFailed,
-    /// The queue is bound to the device used for its first copy.
+    /// The queue is bound to the device used for its first copy. Device equality
+    /// is a best-effort check within a single wgpu instance.
     #[error("asynchronous readback queue belongs to a different device")]
     ForeignDevice,
+    /// The caller rejected the submission containing the copy.
+    #[error("asynchronous readback submission rejected")]
+    SubmissionRejected,
+    /// The device was lost before the ticket was taken.
+    #[error("asynchronous readback device lost")]
+    DeviceLost,
 }
 
 /// A checked copy layout for reading one native offscreen texture.
@@ -186,7 +193,7 @@ impl Rgba8Readback {
     }
 }
 
-/// Identifies the copy associated with one asynchronous readback result.
+/// Identifies a copy within the queue that issued the ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReadbackTicket(u64);
 
@@ -198,13 +205,40 @@ pub struct AsyncReadbackQueue {
     capacity: usize,
     next_ticket: u64,
     slots: Vec<ReadbackSlot>,
+    lost: bool,
 }
 
 #[derive(Debug, Default)]
 struct ReadbackSlot {
     buffer: Option<wgpu::Buffer>,
     map: MapStatus,
-    pending: Option<(ReadbackTicket, Rgba8Readback)>,
+    pending: Option<PendingCopy>,
+}
+
+#[derive(Debug)]
+struct PendingCopy {
+    ticket: ReadbackTicket,
+    layout: Rgba8Readback,
+    submission: CopySubmission,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopySubmission {
+    Unconfirmed,
+    Confirmed,
+    Rejected,
+}
+
+impl ReadbackSlot {
+    fn ready_ticket(&self, lost: bool) -> Option<ReadbackTicket> {
+        let pending = self.pending.as_ref()?;
+        (lost
+            || pending.submission == CopySubmission::Rejected
+            || self.map.state() == MapState::Abandoned
+            || (pending.submission == CopySubmission::Confirmed
+                && self.map.state() != MapState::Waiting))
+            .then_some(pending.ticket)
+    }
 }
 
 impl AsyncReadbackQueue {
@@ -215,11 +249,14 @@ impl AsyncReadbackQueue {
             capacity,
             next_ticket: 0,
             slots: Vec::new(),
+            lost: false,
         }
     }
 
     /// Encodes a copy from a single-sample RGBA8 texture of the requested extent.
-    /// Submit this encoder to start mapping, or discard it to cancel the ticket.
+    /// Confirm an accepted submission with [`Self::confirm_submitted`]. A submission
+    /// index or a successful map alone does not prove the copy ran. Reject a failed
+    /// submission with [`Self::reject_submission`]. Discarding the encoder cancels the map.
     pub fn enqueue_copy(
         &mut self,
         device: &wgpu::Device,
@@ -255,30 +292,100 @@ impl AsyncReadbackQueue {
         encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, ..needed, slot.map.request());
         let ticket = ReadbackTicket(self.next_ticket);
         self.next_ticket = self.next_ticket.wrapping_add(1);
-        slot.pending = Some((ticket, layout));
+        slot.pending = Some(PendingCopy {
+            ticket,
+            layout,
+            submission: CopySubmission::Unconfirmed,
+        });
         Ok(ticket)
     }
 
-    /// Polls once without waiting and returns the number of completed tickets, including failures.
-    pub fn poll_ready(&mut self, device: &wgpu::Device) -> Result<usize, ReadbackError> {
-        self.check_device(device)?;
-        device.poll(wgpu::PollType::Poll)?;
-        Ok(self
-            .slots
-            .iter()
-            .filter(|slot| slot.pending.is_some() && slot.map.state() != MapState::Waiting)
-            .count())
+    /// Confirms that the encoder for `ticket` was accepted. Call after checking submission
+    /// errors, for example with [`crate::submit_checked`]. Returns whether it was pending.
+    pub fn confirm_submitted(&mut self, ticket: ReadbackTicket) -> bool {
+        self.resolve_submission(ticket, CopySubmission::Confirmed)
     }
 
-    /// Takes one completed ticket and its tightly packed RGBA8 pixels or mapping error.
-    /// Can return a later ticket while earlier copies are still waiting for submission.
+    /// Settles `ticket` as rejected. Its buffer will never be reused, even if a deferred
+    /// map callback reports success after the rejection.
+    pub fn reject_submission(&mut self, ticket: ReadbackTicket) -> bool {
+        self.resolve_submission(ticket, CopySubmission::Rejected)
+    }
+
+    /// Cancels this copy. Discard the unsubmitted encoder before calling this.
+    pub fn abort_unsubmitted(&mut self, ticket: ReadbackTicket) -> bool {
+        self.reject_submission(ticket)
+    }
+
+    fn resolve_submission(&mut self, ticket: ReadbackTicket, outcome: CopySubmission) -> bool {
+        if self.lost {
+            return false;
+        }
+        for slot in &mut self.slots {
+            if let Some(pending) = &mut slot.pending
+                && pending.ticket == ticket
+                && pending.submission == CopySubmission::Unconfirmed
+            {
+                if outcome == CopySubmission::Rejected {
+                    slot.buffer = None;
+                }
+                pending.submission = outcome;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Discards all buffer storage and settles outstanding tickets as `DeviceLost`.
+    /// Call this when the host observes device loss, including on the web.
+    pub fn mark_device_lost(&mut self) {
+        self.lost = true;
+        for slot in &mut self.slots {
+            slot.buffer = None;
+        }
+        self.device = None;
+    }
+
+    /// Counts completed tickets, including failures, without polling or running callbacks.
+    pub fn ready_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.ready_ticket(self.lost).is_some())
+            .count()
+    }
+
+    /// Drives `Device::poll(Poll)` callbacks on the calling thread without waiting
+    /// for GPU execution. Use [`Self::ready_count`] with a host-owned polling loop.
+    /// A failed or unwinding poll settles all outstanding tickets as `DeviceLost`.
+    pub fn poll_ready(&mut self, device: &wgpu::Device) -> Result<usize, ReadbackError> {
+        self.check_device(device)?;
+        if !poll_device(device) {
+            self.mark_device_lost();
+            return Err(ReadbackError::DeviceLost);
+        }
+        Ok(self.ready_count())
+    }
+
+    /// Takes the earliest enqueued ready ticket and its packed RGBA8 pixels or error.
+    /// Skips waiting tickets without polling or running callbacks.
     pub fn try_take(&mut self) -> Option<(ReadbackTicket, Result<Vec<u8>, ReadbackError>)> {
-        let slot = self
+        let lost = self.lost;
+        let next_ticket = self.next_ticket;
+        let (_, slot) = self
             .slots
             .iter_mut()
-            .find(|slot| slot.pending.is_some() && slot.map.state() != MapState::Waiting)?;
-        let (ticket, layout) = slot.pending.take()?;
-        let result = if slot.map.state() == MapState::Ready {
+            .filter_map(|slot| Some((slot.ready_ticket(lost)?, slot)))
+            .max_by_key(|(ticket, _)| next_ticket.wrapping_sub(ticket.0))?;
+        let PendingCopy {
+            ticket,
+            layout,
+            submission,
+        } = slot.pending.take()?;
+        let result = if lost {
+            Err(ReadbackError::DeviceLost)
+        } else if submission == CopySubmission::Rejected {
+            Err(ReadbackError::SubmissionRejected)
+        } else if submission == CopySubmission::Confirmed && slot.map.state() == MapState::Ready {
             slot.buffer
                 .as_ref()
                 .ok_or(ReadbackError::MapFailed)
@@ -288,11 +395,15 @@ impl AsyncReadbackQueue {
         };
         if result.is_err() {
             slot.buffer = None;
+            slot.map = MapStatus::default();
         }
         Some((ticket, result))
     }
 
     fn check_device(&self, device: &wgpu::Device) -> Result<(), ReadbackError> {
+        if self.lost {
+            return Err(ReadbackError::DeviceLost);
+        }
         if self.device.as_ref().is_some_and(|bound| bound != device) {
             return Err(ReadbackError::ForeignDevice);
         }
@@ -363,10 +474,83 @@ mod tests {
             .enqueue_copy(&device, &mut second, &texture, SIZE)
             .unwrap();
         queue.submit([second.finish()]);
+        assert_eq!(copies.poll_ready(&device).unwrap(), 0);
+        assert!(copies.confirm_submitted(ticket));
         assert_eq!(copies.poll_ready(&device).unwrap(), 1);
         let (found, pixels) = copies.try_take().unwrap();
         assert_eq!(found, ticket);
         assert_eq!(pixels.unwrap().len(), PIXELS.as_flattened().len());
+    }
+
+    #[test]
+    fn reuse_of_an_early_slot_cannot_starve_an_older_ready_ticket() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let texture = rgba8_texture(&device, SIZE);
+        let mut copies = AsyncReadbackQueue::new(2);
+        let mut waiting = device.create_command_encoder(&Default::default());
+        let oldest = copies
+            .enqueue_copy(&device, &mut waiting, &texture, SIZE)
+            .unwrap();
+        let submit = |copies: &mut AsyncReadbackQueue| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let ticket = copies
+                .enqueue_copy(&device, &mut encoder, &texture, SIZE)
+                .unwrap();
+            queue.submit([encoder.finish()]);
+            assert!(copies.confirm_submitted(ticket));
+            copies.poll_ready(&device).unwrap();
+            ticket
+        };
+        let next = submit(&mut copies);
+        assert_eq!(copies.try_take().unwrap().0, next);
+        let older_ready = submit(&mut copies);
+        queue.submit([waiting.finish()]);
+        assert!(copies.confirm_submitted(oldest));
+        assert_eq!(copies.poll_ready(&device).unwrap(), 2);
+        assert_eq!(copies.try_take().unwrap().0, oldest);
+        let newest = submit(&mut copies);
+        assert_eq!(copies.try_take().unwrap().0, older_ready);
+        assert_eq!(copies.try_take().unwrap().0, newest);
+    }
+
+    #[test]
+    fn explicit_loss_settles_waiting_and_already_mapped_tickets() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let texture = rgba8_texture(&device, SIZE);
+        let mut copies = AsyncReadbackQueue::new(2);
+        let mut waiting = device.create_command_encoder(&Default::default());
+        let first = copies
+            .enqueue_copy(&device, &mut waiting, &texture, SIZE)
+            .unwrap();
+        let mut completed = device.create_command_encoder(&Default::default());
+        let second = copies
+            .enqueue_copy(&device, &mut completed, &texture, SIZE)
+            .unwrap();
+        queue.submit([completed.finish()]);
+        assert!(copies.confirm_submitted(second));
+        assert_eq!(copies.poll_ready(&device).unwrap(), 1);
+        copies.mark_device_lost();
+        assert!(matches!(
+            copies.poll_ready(&device),
+            Err(ReadbackError::DeviceLost)
+        ));
+        assert!(matches!(
+            copies.enqueue_copy(&device, &mut waiting, &texture, SIZE),
+            Err(ReadbackError::DeviceLost)
+        ));
+        assert_eq!(copies.ready_count(), 2);
+        for ticket in [first, second] {
+            assert!(
+                matches!(copies.try_take(), Some((found, Err(ReadbackError::DeviceLost))) if found == ticket)
+            );
+        }
+        drop(waiting);
+        assert!(
+            copies
+                .slots
+                .iter()
+                .all(|slot| slot.pending.is_none() && slot.buffer.is_none())
+        );
     }
 
     #[test]

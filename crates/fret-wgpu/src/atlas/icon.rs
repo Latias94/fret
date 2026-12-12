@@ -39,8 +39,9 @@ impl GlyphAtlas {
                 if !self.icon_rasterizer.render(icon, size, &mut self.scratch) {
                     return Ok(None);
                 }
-                let stored = self.store_image(device, extent, kind, mask_kind, Rect::default());
-                let Some(tile) = self.defer_when_full(stored.map(Some))? else {
+                let Some(tile) =
+                    self.store_image(device, extent, kind, mask_kind, Rect::default())?
+                else {
                     return Ok(None);
                 };
                 self.icons.insert(key, tile);

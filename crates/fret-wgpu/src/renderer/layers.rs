@@ -631,8 +631,8 @@ impl LayerState {
     }
 }
 
-/// A recorded layer prepass. Submit its encoder, then confirm the submission.
-/// Dropping an unconfirmed recording makes the next cached prepass encode it again.
+/// A recorded layer prepass. Confirm after checking that its submission was accepted.
+/// Dropping or aborting an unconfirmed prepass makes the next prepass encode it again.
 #[must_use = "submit the prepass encoder and confirm its submission"]
 #[derive(Debug)]
 pub struct LayerPrepass<'state> {
@@ -648,8 +648,15 @@ impl LayerPrepass<'_> {
         self.state
     }
 
-    /// Confirms submission of the prepass so its cached attachment can be reused.
-    pub fn submitted(mut self, _submission: &wgpu::SubmissionIndex) {
+    /// Acknowledges an accepted submission. Check errors before calling this method.
+    /// A wgpu submission index alone does not prove acceptance.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        self.confirm_submitted();
+    }
+
+    /// Publishes the prepass after checking acceptance with [`crate::submit_checked`]
+    /// or the caller's submission error scopes.
+    pub fn confirm_submitted(mut self) {
         if let Some(extent) = self.candidate
             && let Some(layers) = &mut self.state.layers
         {
@@ -662,6 +669,9 @@ impl LayerPrepass<'_> {
         }
         self.recorded = false;
     }
+
+    /// Rejects the prepass. Discard its encoder if it was never submitted.
+    pub fn abort(self) {}
 }
 
 impl Drop for LayerPrepass<'_> {
@@ -669,6 +679,7 @@ impl Drop for LayerPrepass<'_> {
         if self.recorded {
             if let Some(layers) = &mut self.state.layers {
                 layers.ready = false;
+                layers.confirmed = None;
             }
             if let Some(backdrop) = &mut self.state.backdrop {
                 if self.staged_backdrop {
@@ -916,8 +927,13 @@ impl WgpuUiRenderer {
             slots,
         )
         .inspect_err(|_| {
+            if let Some(layers) = &mut state.layers {
+                layers.ready = false;
+                layers.confirmed = None;
+            }
             if let Some(backdrop) = &mut state.backdrop {
                 backdrop.resolve_uploads(false);
+                backdrop.invalidate();
             }
         })?;
         Ok(LayerPrepass {

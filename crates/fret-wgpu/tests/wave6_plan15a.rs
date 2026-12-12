@@ -499,8 +499,8 @@ fn static_quad_layer_skips_a_real_pass_after_submit_confirmation() {
     let output = color_target(&gpu, SIZE, SDR);
     let mut reference = None;
     let mut resident = 0;
-    for frame in 0..6 {
-        if frame == 4 {
+    for frame in 0..7 {
+        if frame == 5 {
             let DrawCmd::SdfQuad { fill, .. } = &mut list.commands_mut()[1] else {
                 unreachable!()
             };
@@ -510,7 +510,7 @@ fn static_quad_layer_skips_a_real_pass_after_submit_confirmation() {
             .renderer
             .prepare(&mut state, &gpu.queue, &list, TARGET, surface(SIZE))
             .unwrap();
-        if frame != 0 && frame != 4 {
+        if frame != 0 && frame != 5 {
             no_upload(stats);
         }
         let mut encoder = gpu.encoder();
@@ -539,13 +539,29 @@ fn static_quad_layer_skips_a_real_pass_after_submit_confirmation() {
         let stats = prepass.state().last_stats();
         assert_eq!(
             stats.layer_pass_count,
-            if frame == 3 || frame == 5 { 0 } else { 1 }
+            if frame == 4 || frame == 6 { 0 } else { 1 }
         );
         assert_eq!(stats.peak_offscreen_attachment_bytes, resident);
         assert_eq!((stats.filter_pass_count, stats.backdrop_copy_bytes), (0, 0));
         if frame == 1 {
             drop(prepass);
             drop(encoder);
+            continue;
+        }
+        if frame == 2 {
+            let source = gpu.texture([1, 1], SDR, Usage::COPY_SRC);
+            let dest = gpu.texture([1, 1], SDR, Usage::COPY_DST);
+            encoder.copy_texture_to_texture(
+                source.as_image_copy(),
+                dest.as_image_copy(),
+                source.size(),
+            );
+            source.destroy();
+            assert!(
+                pollster::block_on(fret_wgpu::submit_checked(&gpu.device, &gpu.queue, encoder))
+                    .is_err()
+            );
+            prepass.abort();
             continue;
         }
         gpu.record(
@@ -557,7 +573,7 @@ fn static_quad_layer_skips_a_real_pass_after_submit_confirmation() {
         );
         let (submission, pixels) = gpu.submit::<[u8; 4]>(encoder, &output);
         prepass.submitted(&submission);
-        if frame <= 3 {
+        if frame <= 4 {
             assert_eq!(pixels, reference);
         } else if let Some(pixels) = pixels {
             assert_eq!(pixels[(SIZE[0] * 12 + 12) as usize], [0, 0, 255, 255]);

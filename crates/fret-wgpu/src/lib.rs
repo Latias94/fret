@@ -14,6 +14,7 @@ mod readback;
 pub mod renderer;
 mod sprite;
 pub mod staging;
+mod submission;
 #[cfg(feature = "vello")]
 pub mod vello_layer;
 
@@ -32,6 +33,7 @@ pub use staging::{
     DEFAULT_STAGING_CHUNK_SIZE, FrameRingUpload, STAGING_TEXTURE_ROW_ALIGNMENT, StagingError,
     StagingRing,
 };
+pub use submission::submit_checked;
 #[cfg(feature = "vello")]
 pub use vello_layer::{
     VelloLayerError, VelloLayerFormat, VelloLayerId, VelloLayerOptions, VelloLayerRenderer,

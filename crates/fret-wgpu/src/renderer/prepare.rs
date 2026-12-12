@@ -41,15 +41,22 @@ pub struct InstanceUpload<'a> {
 }
 
 /// A prepared frame awaiting acknowledgement of its staging submission.
-/// To abandon the frame, drop the token and discard the upload encoder. The pass state
-/// must be prepared again before it can draw.
+/// Confirm only after checking that the encoder was accepted, for example with
+/// [`crate::submit_checked`]. Dropping or aborting a frame token leaves it dirty for retry.
 #[derive(Debug)]
 #[must_use = "submit the upload encoder and acknowledge its submission"]
 pub struct StagingUploadToken<'a> {
     state: &'a mut UiPassState,
     paint_uploads: PaintUploads,
     atlas_uploads: AtlasUploads<'a>,
-    ring_uniforms: bool,
+    kind: Option<StagedUpload>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedUpload {
+    Belt,
+    Ring,
+    ExtraView,
 }
 
 #[derive(Debug)]
@@ -65,8 +72,14 @@ impl StagingUploadToken<'_> {
         self.state.last_stats()
     }
 
-    /// Acknowledges the caller's submission of the encoder containing the upload.
-    pub fn submitted(mut self, _submission: &wgpu::SubmissionIndex) {
+    /// Acknowledges an accepted submission. The caller must check submission errors
+    /// first. wgpu can return an index even when it rejected the commands.
+    pub fn submitted(self, _submission: &wgpu::SubmissionIndex) {
+        self.confirm_submitted();
+    }
+
+    /// Publishes the staged uploads after the caller has verified submission acceptance.
+    pub fn confirm_submitted(mut self) {
         std::mem::take(&mut self.paint_uploads).submitted(&mut self.state.paint_buffers);
         let atlases = match &mut self.atlas_uploads {
             AtlasUploads::None => None,
@@ -83,28 +96,41 @@ impl StagingUploadToken<'_> {
                 private.uploads_submitted();
             }
         }
-        if self.ring_uniforms {
+        if matches!(
+            self.kind.take(),
+            Some(StagedUpload::Ring | StagedUpload::ExtraView)
+        ) {
             self.state
                 .uniforms
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner)
                 .submit_views();
-            self.ring_uniforms = false;
         }
         if let Some(frame) = &mut self.state.prepared {
             frame.awaiting_staging_submission = false;
         }
     }
+
+    /// Rejects this upload. Discard its encoder if it was never submitted.
+    pub fn abort(self) {}
 }
 
 impl Drop for StagingUploadToken<'_> {
     fn drop(&mut self) {
-        if self.ring_uniforms {
-            self.state
-                .uniforms
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .discard_pending_views();
+        if let Some(kind) = self.kind {
+            if kind != StagedUpload::Belt {
+                self.state
+                    .uniforms
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .discard_pending_views();
+            }
+            if kind != StagedUpload::ExtraView {
+                self.state.clear_glyph_pins();
+            }
+            if let Some(frame) = &mut self.state.prepared {
+                frame.awaiting_staging_submission = kind != StagedUpload::ExtraView;
+            }
         }
     }
 }
@@ -116,8 +142,6 @@ enum PrepareUploads<'a> {
         upload: FrameRingUpload<'a>,
         atlas_staged: bool,
     },
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    RingProbe,
 }
 
 impl PrepareUploads<'_> {
@@ -126,8 +150,6 @@ impl PrepareUploads<'_> {
             Self::Queued(queue) => Some(queue),
             Self::Belt(upload) => Some(upload.queue),
             Self::Ring { .. } => None,
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::RingProbe => None,
         }
     }
 
@@ -154,22 +176,11 @@ impl PrepareUploads<'_> {
                     .ring
                     .copy_buffer(upload.encoder, buffer, offset, bytes)?
             }
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::RingProbe => {
-                std::hint::black_box(bytes);
-            }
         }
         Ok(())
     }
 
     fn atlas(&mut self, atlas: &mut GlyphAtlas) -> Result<u64, RenderError> {
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        if matches!(self, Self::RingProbe) {
-            return atlas.stage_uploads(|_, _, _, bytes| {
-                std::hint::black_box(bytes);
-                Ok(())
-            });
-        }
         if let Self::Ring {
             upload,
             atlas_staged,
@@ -327,14 +338,15 @@ impl WgpuUiRenderer {
             fonts,
             &mut PrepareUploads::Belt(upload),
         )?;
+        let awaiting_submission = stats.instance_upload_bytes != 0;
         if let Some(frame) = &mut state.prepared {
-            frame.awaiting_staging_submission = stats.instance_upload_bytes != 0;
+            frame.awaiting_staging_submission = awaiting_submission;
         }
         Ok(StagingUploadToken {
             state,
             paint_uploads,
             atlas_uploads: AtlasUploads::None,
-            ring_uniforms: false,
+            kind: awaiting_submission.then_some(StagedUpload::Belt),
         })
     }
 
@@ -391,7 +403,8 @@ impl WgpuUiRenderer {
         }
         self.stage_default_views(state, &mut |buffer, offset, bytes| {
             uploads.buffer(buffer, offset, bytes)
-        })?;
+        })
+        .inspect_err(|_| state.clear_glyph_pins())?;
         let atlas_uploads = if matches!(
             uploads,
             PrepareUploads::Ring {
@@ -411,13 +424,14 @@ impl WgpuUiRenderer {
             state,
             paint_uploads,
             atlas_uploads,
-            ring_uniforms: true,
+            kind: Some(StagedUpload::Ring),
         })
     }
 
     /// Stages uniforms for an additional root view after ring preparation, for example a
     /// world-space projection. Match the attachment size and viewport supplied to [`crate::UiRenderPass`].
-    /// Finish and acknowledge this upload before drawing the view.
+    /// The new extra view replaces the previous extra view. Recorded draws keep their
+    /// uniform ranges until completion. Finish and confirm the upload before drawing.
     pub fn stage_view_with_ring<'state>(
         &self,
         state: &'state mut UiPassState,
@@ -446,7 +460,7 @@ impl WgpuUiRenderer {
             state,
             paint_uploads: PaintUploads::default(),
             atlas_uploads: AtlasUploads::None,
-            ring_uniforms: true,
+            kind: Some(StagedUpload::ExtraView),
         })
     }
 
@@ -530,6 +544,7 @@ impl WgpuUiRenderer {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     state.prepared = None;
+                    state.clear_glyph_pins();
                     return Err(error);
                 }
             };
@@ -549,18 +564,21 @@ impl WgpuUiRenderer {
             state.last_stats.atlas_upload_bytes = 0;
             let eviction_limit = signature.admission.glyph_evictions(signature.sandbox);
             let (atlas, private) = self.frame_atlases(state.sandbox.as_deref_mut());
-            state.last_stats.glyph_evictions = if eviction_limit != 0
-                && (atlas.needs_retirement()
-                    || private.as_deref().is_some_and(GlyphAtlas::needs_retirement))
-            {
-                atlas.begin_frame();
-                if let Some(private) = private.as_deref_mut() {
-                    private.begin_frame();
+            atlas.begin_frame();
+            atlas.max_evictions = eviction_limit;
+            atlas.touch_pinned_pages(&state.glyph_pins.pages);
+            if atlas.needs_trim() {
+                atlas.trim_after_prepare();
+            }
+            if let Some(private) = private {
+                private.begin_frame();
+                private.max_evictions = private_eviction_limit(signature);
+                private.touch_pinned_pages(&state.glyph_pins.pages);
+                if private.needs_trim() {
+                    private.trim_after_prepare();
                 }
-                trim_frame_atlases(atlas, private.as_deref_mut(), signature)
-            } else {
-                0
-            };
+            }
+            state.last_stats.glyph_evictions = atlas.evictions;
             state.last_stats.deferred_glyph_rasters = 0;
             state.last_stats.reset_prepasses();
             state.frame_buffers.observe_reuse();
@@ -645,7 +663,7 @@ impl WgpuUiRenderer {
             self.atlas.max_evictions = signature.admission.glyph_evictions(None);
             if let Some(private) = &mut self.private_atlas {
                 private.begin_frame();
-                private.max_evictions = self.atlas.max_evictions;
+                private.max_evictions = private_eviction_limit(signature);
             }
         }
         // Recorded passes keep the old pin set until their GPU work completes.
@@ -654,8 +672,12 @@ impl WgpuUiRenderer {
             .expect("unique frame glyph pins")
             .pages;
         if let Some(mut preflight_pins) = admitted_pins.take() {
-            if signature.sandbox.is_some() {
+            if let Some(sandbox) = &mut state.sandbox {
                 std::mem::swap(pins, &mut preflight_pins);
+                sandbox.public.touch_pinned_pages(pins);
+                if let Some(private) = &mut sandbox.private {
+                    private.touch_pinned_pages(pins);
+                }
             } else {
                 preflight_pins.clear();
             }
@@ -1077,19 +1099,21 @@ fn trim_frame_atlases(
     signature: PrepareSignature,
 ) -> u32 {
     let limit = signature.admission.glyph_evictions(signature.sandbox);
-    atlas.max_evictions = limit.saturating_sub(private.as_ref().map_or(0, |atlas| atlas.evictions));
+    atlas.max_evictions = limit;
     atlas.trim_after_prepare();
-    let mut evictions = atlas.evictions;
     if let Some(private) = private {
-        private.max_evictions = if signature.sandbox.is_some() {
-            0
-        } else {
-            limit.saturating_sub(evictions)
-        };
+        private.max_evictions = private_eviction_limit(signature);
         private.trim_after_prepare();
-        evictions += private.evictions;
     }
-    evictions
+    atlas.evictions
+}
+
+pub(super) fn private_eviction_limit(signature: PrepareSignature) -> u32 {
+    if signature.sandbox.is_some() {
+        0
+    } else {
+        signature.admission.glyph_evictions(None)
+    }
 }
 
 fn upload_ranges(
@@ -1358,12 +1382,13 @@ fn translation(matrix: Matrix) -> Option<[f32; 2]> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn warmed_hud_fill_update_reuses_batch_and_upload_storage() {
+    use crate::{StagingRing, staging::tests::RawCopyBaseline};
     use fret_render::{Color, Rect};
 
     const SIDE: usize = 100;
     const QUADS: usize = SIDE * SIDE;
     const SAMPLES: usize = 200;
-    let (adapter, device, _) = super::noop_device();
+    let (adapter, device, queue) = super::noop_device();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm)
@@ -1388,50 +1413,61 @@ fn warmed_hud_fill_update_reuses_batch_and_upload_storage() {
             Default::default(),
         );
     }
-    let mut frame = |color| {
+    let mut ring = StagingRing::new(&device);
+    let mut frame = |state: &mut UiPassState, ring: &mut StagingRing, color| {
         let DrawCmd::SdfQuad { fill, .. } = &mut list.commands_mut()[QUADS - 1] else {
             unreachable!();
         };
         *fill = color;
-        let (stats, _) = renderer
-            .prepare_frame(
-                &mut state,
-                (&list, &[]),
-                (target, surface),
+        let mut encoder = device.create_command_encoder(&Default::default());
+        ring.begin_frame().unwrap();
+        let token = renderer
+            .prepare_with_ring(
+                state,
+                &list,
+                target,
+                surface,
                 &font_resolver(|_| None),
-                &mut PrepareUploads::RingProbe,
+                FrameRingUpload {
+                    encoder: &mut encoder,
+                    ring,
+                },
             )
             .unwrap();
-        renderer
-            .stage_default_views(&state, &mut |_, _, bytes| {
-                std::hint::black_box(bytes);
-                Ok(())
-            })
-            .unwrap();
-        state.uniforms.get_mut().unwrap().submit_views();
+        let stats = token.stats();
+        ring.finish(&mut encoder).unwrap();
+        queue.submit([encoder.finish()]);
+        token.confirm_submitted();
+        ring.recall().unwrap();
         assert_eq!((stats.quad_instances, stats.draw_calls), (QUADS as u32, 1));
         stats.instance_upload_bytes
     };
-    frame(Color::BLACK);
-    assert_eq!(frame(Color::WHITE), 16);
-    let mut allocated = [0; SAMPLES];
-    for (sample, bytes) in allocated.iter_mut().enumerate() {
-        *bytes = allocation_counter::measure(|| {
+    frame(&mut state, &mut ring, Color::BLACK);
+    assert_eq!(frame(&mut state, &mut ring, Color::WHITE), 16);
+    let dst = state.frame_buffers.instances.clone();
+    let (offset, bytes) = {
+        let mut writes = state.frame_buffers.uploads.instances.writes();
+        let (offset, bytes) = writes.next().unwrap();
+        let bytes: [u8; 16] = bytes.try_into().unwrap();
+        assert!(writes.next().is_none());
+        (offset, bytes)
+    };
+    let baseline = RawCopyBaseline::for_warm_chunk(&ring);
+    let raw_frame = || baseline.frame(&device, &queue, (&dst, offset), &bytes);
+    raw_frame();
+    for sample in 0..SAMPLES {
+        let raw = allocation_counter::measure(raw_frame);
+        let actual = allocation_counter::measure(|| {
             let fill = if sample.is_multiple_of(2) {
                 Color::BLACK
             } else {
                 Color::WHITE
             };
-            assert_eq!(frame(fill), 16);
-        })
-        .bytes_total;
+            assert_eq!(frame(&mut state, &mut ring, fill), 16);
+        });
+        assert_eq!(actual.bytes_total, raw.bytes_total, "HUD frame {sample}");
+        assert_eq!(actual.count_total, raw.count_total, "HUD frame {sample}");
     }
-    let max = allocated.into_iter().max().unwrap();
-    println!(
-        "HUD batching: {max} B/frame max, {} B over {SAMPLES} frames",
-        allocated.iter().sum::<u64>()
-    );
-    assert_eq!(max, 0);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
