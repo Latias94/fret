@@ -202,8 +202,8 @@ fn append_trapezoid(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CanvasCmd, Painter2D};
     use super::*;
-    use crate::{CanvasCmd, Painter2D};
     use fret_render::Color;
 
     fn capacities(scratch: &StrokeUnion) -> [usize; 5] {

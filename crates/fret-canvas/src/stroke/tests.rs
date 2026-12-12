@@ -1,5 +1,5 @@
+use super::super::PathBuilder;
 use super::*;
-use crate::PathBuilder;
 
 #[test]
 fn wires_1000_never_spill_paths_or_grow_warmed_mesh_storage() {
