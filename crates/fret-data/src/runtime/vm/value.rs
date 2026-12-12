@@ -736,8 +736,17 @@ impl<'a> ValueRef<'a> {
             || self.read.scope.is_kind(inner, NominalTypeKind::Tuple)
     }
 
-    pub(in crate::runtime) fn as_enum_variant(self) -> Option<(u16, Option<Self>)> {
-        let Payload::Enum { .. } = self.public()? else {
+    pub(in crate::runtime) fn as_enum_variant(
+        self,
+        allow_secret: bool,
+    ) -> Option<(u16, Option<Self>)> {
+        if !allow_secret && self.slot.ty.taint != TAINT_PUBLIC {
+            return None;
+        }
+        if self.slot.ty.has_secret_envelope() {
+            return None;
+        }
+        let Payload::Enum { .. } = self.slot.get().ok()? else {
             return None;
         };
         let (variant, payload) = self.read.variant(self.slot).ok()?;

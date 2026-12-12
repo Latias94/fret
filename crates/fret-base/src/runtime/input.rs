@@ -182,7 +182,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mount: &fret_data::patch::MountedBlueprint,
+        mount: super::ControlMount<'_>,
         delta: &fret_data::patch::MountDelta,
     ) {
         let instance = mount.root_instance();

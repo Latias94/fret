@@ -829,6 +829,7 @@ struct Projection<'a> {
     parent_rtl: bool,
     border_order: [usize; 4],
     ensure_visible: Option<smol_str::SmolStr>,
+    cursor_asset: Option<[u8; 16]>,
     reduced_transparency: bool,
     split: Option<fret_core::runtime::SplitScopeConfig>,
     editor: Option<TextEditConfig>,

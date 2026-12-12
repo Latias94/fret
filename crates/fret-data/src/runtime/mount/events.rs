@@ -2048,7 +2048,8 @@ fn host_value_inner(
     if let Some(color) = value.as_color() {
         return Some(UiValue::Color(color));
     }
-    if let Some(names) = fields.get(&(value.ty() & !fret_loader::NULLABLE_TYPE_BIT))
+    if (allow_secret || value.taint() == TAINT_PUBLIC)
+        && let Some(names) = fields.get(&(value.ty() & !fret_loader::NULLABLE_TYPE_BIT))
         && value.len() == Some(names.len())
     {
         if let Some(UiValue::Object(previous)) = previous
@@ -2108,7 +2109,7 @@ fn host_value_inner(
             .map(|items| UiValue::List(items.into()));
     }
     if !fields.is_empty()
-        && let Some((variant, payload)) = value.as_enum_variant()
+        && let Some((variant, payload)) = value.as_enum_variant(allow_secret)
     {
         let tag = UiValue::U64(u64::from(variant));
         return match payload {

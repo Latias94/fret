@@ -296,6 +296,25 @@ impl<'mount> ControlMount<'mount> {
         }
     }
 
+    pub(super) fn input_seat_role(self, node: NodeId) -> Option<&'mount str> {
+        match self {
+            Self::Source(mount) => mount.input_seat_role(node),
+            Self::Bundle(mount) => mount.input_role(node),
+        }
+    }
+
+    pub(super) fn input_scope_seat(
+        self,
+        tree: &UiTree,
+        store: &DataStore,
+        node: NodeId,
+    ) -> Option<SeatId> {
+        match self {
+            Self::Source(mount) => mount.input_scope_seat(tree, store, node),
+            Self::Bundle(mount) => mount.input_scope_seat(tree, node),
+        }
+    }
+
     pub(crate) fn is_live_node(self, node: NodeId) -> bool {
         match self {
             Self::Source(mount) => mount.is_live_node(node),
@@ -1070,11 +1089,9 @@ impl BaseRuntime {
         let mut removed = SmallVec::<[PartBinding; 8]>::new();
         let mut added = SmallVec::<[PartBinding; 8]>::new();
         let instance = mount.root_instance();
+        self.sync_seat_scopes(tree, store, mount, delta);
         let source = match mount {
-            ControlMount::Source(source) => {
-                self.sync_seat_scopes(tree, store, source, delta);
-                Some(source)
-            }
+            ControlMount::Source(source) => Some(source),
             ControlMount::Bundle(_) => None,
         };
         for &node in delta.removed.iter().chain(&delta.parts_changed) {

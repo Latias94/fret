@@ -177,6 +177,7 @@ impl MountedBundle {
             truncate: projection.truncate,
             text_reveal: projection.text_reveal,
             media: (!projection.media.is_empty()).then(|| Box::new(projection.media)),
+            cursor_asset: projection.cursor_asset,
             split: projection.split,
             typography_reset: projection.typography_reset,
         })
@@ -204,6 +205,7 @@ impl MountedBundle {
             truncate,
             text_reveal,
             media,
+            cursor_asset,
             split,
             typography_reset,
         } in nodes
@@ -287,6 +289,11 @@ impl MountedBundle {
                 }
                 None => 0,
             };
+            if let Some(digest) = cursor_asset {
+                self.node_cursors.insert(id, digest);
+            } else {
+                self.node_cursors.remove(&id);
+            }
             if let Some(motion) = motion {
                 let empty = Effects::default();
                 let old = node
@@ -643,6 +650,7 @@ impl MountedBundle {
         let Published {
             visible,
             ensure_visible,
+            cursor_asset,
             transform,
             gradient,
             material,
@@ -658,6 +666,11 @@ impl MountedBundle {
         } = result?;
         if ensure_visible.is_some() || self.scroll_reveals.contains_key(&node) {
             self.update_scroll_reveal(tree, node, ensure_visible);
+        }
+        if let Some(digest) = cursor_asset.filter(|_| visible) {
+            self.node_cursors.insert(node, digest);
+        } else {
+            self.node_cursors.remove(&node);
         }
         if capture {
             let mut previous = self.properties.insert(node, properties).unwrap_or_default();
@@ -1323,6 +1336,7 @@ pub(in crate::runtime::mount) struct PreparedNode {
     truncate: bool,
     text_reveal: TextReveal,
     media: Option<Box<MediaProjection>>,
+    cursor_asset: Option<[u8; 16]>,
     split: Option<fret_core::runtime::SplitScopeConfig>,
     typography_reset: bool,
 }
@@ -1330,6 +1344,7 @@ pub(in crate::runtime::mount) struct PreparedNode {
 struct Published {
     visible: bool,
     ensure_visible: Option<smol_str::SmolStr>,
+    cursor_asset: Option<[u8; 16]>,
     transform: bool,
     gradient: bool,
     material: bool,
@@ -1440,6 +1455,7 @@ impl<'a> Projection<'a> {
                 .is_some_and(|parent| layout_direction(tree, parent).is_rtl()),
             border_order: [0; 4],
             ensure_visible: None,
+            cursor_asset: None,
             reduced_transparency: mount
                 .environment
                 .is_some_and(|env| env.reduced_transparency),
@@ -2318,6 +2334,7 @@ impl<'a> Projection<'a> {
         Ok(Published {
             visible,
             ensure_visible: self.ensure_visible,
+            cursor_asset: self.cursor_asset,
             transform: self.transform.is_some(),
             gradient,
             material,

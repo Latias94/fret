@@ -1200,6 +1200,11 @@ impl MountedBundle {
                 .iter()
                 .map(|(&digest, icon)| (digest, icon.clone()))
                 .collect::<Vec<_>>(),
+            cursors: &self
+                .cursors
+                .iter()
+                .map(|(&digest, &cursor)| (digest, cursor))
+                .collect::<Vec<_>>(),
             materials: &self
                 .bus
                 .material_bindings
@@ -2199,8 +2204,11 @@ impl MountedBundle {
             candidate
                 .computed_styles
                 .retain(|id, _| managed.contains(id));
+            candidate.node_cursors = std::mem::take(&mut self.node_cursors);
+            candidate.node_cursors.retain(|id, _| managed.contains(id));
         } else {
             candidate.computed_styles.clear();
+            candidate.node_cursors.clear();
         }
         candidate.control_properties = std::mem::take(&mut self.control_properties);
         candidate.control_properties.retain(|id, properties| {

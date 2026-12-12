@@ -147,6 +147,24 @@ impl ModArchive {
         let record = self.entries.get(find_index(&self.entries, kind, digest)?)?;
         SafeBytes(&self.bundle.0.bytes).slice(record.offset, record.len)
     }
+
+    /// Iterates verified icon payloads (`kind == 1`) paired with their BLAKE3-128 digests.
+    pub fn icons(&self) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        self.assets_by_kind(1)
+    }
+
+    /// Iterates verified cursor payloads (`kind == 5`) paired with their BLAKE3-128 digests.
+    pub fn cursors(&self) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        self.assets_by_kind(5)
+    }
+
+    fn assets_by_kind(&self, kind: u8) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        let raw = SafeBytes(&self.bundle.0.bytes);
+        self.entries
+            .iter()
+            .filter(move |entry| entry.kind == kind)
+            .filter_map(move |entry| Some((entry.digest, raw.slice(entry.offset, entry.len)?)))
+    }
 }
 
 fn verify_assets(bytes: &[u8], bundle: Range<usize>) -> Result<Vec<AssetEntry>, LoadError> {

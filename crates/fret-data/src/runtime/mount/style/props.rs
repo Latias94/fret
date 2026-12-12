@@ -545,8 +545,18 @@ impl Projection<'_> {
                 })();
             }
             Cursor => {
-                self.style.cursor = authored_name(value, fret_core::CursorIcon::AUTHORED_NAMES)
-                    .and_then(fret_core::CursorIcon::from_name);
+                if let Some(asset) = value
+                    .as_asset()
+                    .and_then(|id| bundle.asset(id))
+                    .filter(|asset| asset.kind == 5)
+                {
+                    self.cursor_asset = Some(asset.digest);
+                    self.style.cursor = input.mount.cursors.get(&asset.digest).copied();
+                } else {
+                    self.cursor_asset = None;
+                    self.style.cursor = authored_name(value, fret_core::CursorIcon::AUTHORED_NAMES)
+                        .and_then(fret_core::CursorIcon::from_name);
+                }
             }
             MaxLines => {
                 self.max_lines = value

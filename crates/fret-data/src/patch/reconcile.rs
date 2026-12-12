@@ -1178,6 +1178,14 @@ impl MountedBlueprint {
             }
             None
         };
+        /// Returns the verified `AssetRef<Cursor>` BLAKE3-128 digest projected on a live node.
+        pub fn node_cursor_asset(&self, id: NodeId) -> Option<[u8; 16]> = {
+            #[cfg(feature = "source")]
+            if let Some(mount) = &self.mounted_bundle {
+                return self.is_live_node(id).then(|| mount.node_cursor_asset(id)).flatten();
+            }
+            None
+        };
         /// Resolves the write contract after template arguments and keyed row paths are projected.
         pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
             if let Some(inputs) = &self.controller_inputs {

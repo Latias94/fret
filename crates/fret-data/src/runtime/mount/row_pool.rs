@@ -375,6 +375,7 @@ impl MountedBundle {
         self.drag.clear();
         self.properties.clear();
         self.computed_styles.clear();
+        self.node_cursors.clear();
         self.control_properties.clear();
         self.portal_bindings.clear();
         self.clear_control_nodes();

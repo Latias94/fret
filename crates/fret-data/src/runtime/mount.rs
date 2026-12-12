@@ -102,6 +102,8 @@ pub struct BundleMountOptions<'a> {
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
     /// Decoded vector icons, keyed by verified `AssetRef<Icon>` digest.
     pub icons: &'a [([u8; 16], fret_render::Icon)],
+    /// Host fallback cursor icons, keyed by verified `AssetRef<Cursor>` digest.
+    pub cursors: &'a [([u8; 16], fret_core::CursorIcon)],
     /// Host material bindings matched against the App's reflected layouts by name.
     pub materials: &'a [BundleMaterialBinding],
     /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
@@ -926,6 +928,8 @@ pub struct MountedBundle {
     queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
     icons: BTreeMap<[u8; 16], fret_render::Icon>,
+    cursors: BTreeMap<[u8; 16], fret_core::CursorIcon>,
+    node_cursors: BTreeMap<NodeId, [u8; 16]>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
     motion_generation: u64,
@@ -1298,6 +1302,8 @@ impl FretBundle {
                 .iter()
                 .map(|(digest, icon)| (*digest, icon.clone()))
                 .collect(),
+            cursors: options.cursors.iter().copied().collect(),
+            node_cursors: BTreeMap::new(),
             mods: Vec::new(),
             motion_generation: 0,
             choreography: Vec::new(),
@@ -1664,6 +1670,23 @@ impl MountedBundle {
     /// Returns the authored seat role inherited by a retained node.
     pub fn input_role(&self, id: NodeId) -> Option<&str> {
         self.nodes[self.node_index(id)?].input_role.as_deref()
+    }
+
+    /// Resolves the live seat for a retained node's authored input seat role.
+    pub fn input_scope_seat(&self, tree: &UiTree, id: NodeId) -> Option<fret_core::SeatId> {
+        tree.kind(id)?;
+        let role = self.input_role(id)?;
+        let seat = self
+            .input_roles
+            .iter()
+            .find_map(|(name, seat)| (name == role).then_some(*seat))?;
+        let generation = self.role_generations.get(role).copied()?;
+        (tree.input_seat_generation(seat) == generation).then_some(seat)
+    }
+
+    /// Returns the verified `AssetRef<Cursor>` BLAKE3-128 digest projected on a live node.
+    pub fn node_cursor_asset(&self, id: NodeId) -> Option<[u8; 16]> {
+        self.node_cursors.get(&id).copied()
     }
 
     /// Looks up a visible host slot by its public key.
