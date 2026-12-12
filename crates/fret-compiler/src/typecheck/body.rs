@@ -145,7 +145,7 @@ impl Checker<'_> {
         }
     }
 
-    fn collect_externs(&mut self) {
+    pub(super) fn collect_externs(&mut self) {
         let mut nodes = BTreeMap::new();
         for &module in &self.active_modules {
             if let Some(m) = self.program.modules.get(module) {
@@ -488,6 +488,34 @@ impl Checker<'_> {
         {
             self.compile_skin_lut(site, skin, parameters, first_binding);
         }
+    }
+
+    pub(super) fn check_generic_declaration(
+        &mut self,
+        module: usize,
+        component: &ast::Component,
+    ) -> Option<u16> {
+        let site = Site {
+            module,
+            owner: 0,
+            scope: Scope::Component,
+            pseudo: false,
+        };
+        let start = component.syntax().range().start;
+        let subst: Substitution = component
+            .type_params()?
+            .names()
+            .map(|parameter| {
+                let name = parameter.text().to_owned();
+                let ty = self
+                    .checked
+                    .types
+                    .schema_parameter(module, start, &name)
+                    .ok()?;
+                Some((name, ty))
+            })
+            .collect::<Option<_>>()?;
+        self.component(site, component, subst, None, NativeInputs::default())
     }
 
     fn component(
@@ -1613,11 +1641,14 @@ impl Checker<'_> {
                 {
                     continue;
                 }
-                if let Some(e) = arg.expression()
-                    && let Some(value) = self.expr(site, &env, e, None)
-                {
-                    let field = u16::try_from(parameters.len()).ok();
-                    parameters.push((label, value.ty));
+                let value = arg
+                    .expression()
+                    .and_then(|e| self.expr(site, &env, e, None));
+                let field = u16::try_from(parameters.len()).ok();
+                // A symbolic declaration may need a concrete type argument to resolve this
+                // expression. Its field still occupies the authored position.
+                parameters.push((label, value.as_ref().map(|value| value.ty)));
+                if let Some(value) = value {
                     self.emit_value(site, arg.syntax(), "slot", value, field);
                 }
             }
@@ -1656,6 +1687,15 @@ impl Checker<'_> {
             for (position, bind) in fill.arguments().filter(|a| !a.is_relay()).enumerate() {
                 let Some((field, ty)) = port_argument(&fields, bind.key(), position) else {
                     self.error(site, bind.syntax(), "E410", "unknown slot payload field");
+                    continue;
+                };
+                let Some(ty) = ty else {
+                    self.error(
+                        site,
+                        bind.syntax(),
+                        "E410",
+                        "unresolved slot payload field type",
+                    );
                     continue;
                 };
                 if let Some(slot) =
@@ -1842,11 +1882,11 @@ fn extrinsic(value: &Expr, parent: Axis) -> Axis {
     }
 }
 
-fn port_argument(
-    fields: &PortArguments,
+fn port_argument<T: Copy>(
+    fields: &[(Option<String>, T)],
     label: Option<ast::SurfaceKey>,
     position: usize,
-) -> Option<(usize, Ty)> {
+) -> Option<(usize, T)> {
     if let Some(label) = label {
         let label = key(&label);
         let (index, (_, ty)) = fields

@@ -56,6 +56,139 @@ fn check_fix_applies_parser_and_property_edits_in_one_run() {
 }
 
 #[test]
+fn check_and_fmt_share_fill_diagnostic_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let declarations = r#"@fret(1)
+component Field() {
+    row {
+        slot
+        slot editor(label: "Field", hint: "Edit")
+    }
+}
+"#;
+    let run = |args: &[&str]| {
+        Command::new(FRET)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for package in [false, true] {
+        if package {
+            std::fs::write(
+                dir.path().join("fret.toml"),
+                "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n",
+            )
+            .unwrap();
+        }
+        for (binder, expected) in [
+            ("editor()", Some(("E410", "omit parentheses"))),
+            ("editor(/* c */)", Some(("E410", "omit parentheses"))),
+            ("editor(label: x, y)", Some(("E101", "cannot mix"))),
+            (
+                "editor(label: x, label: x)",
+                Some(("E410", "duplicate slot payload field")),
+            ),
+            (
+                "editor(label: x, hint: x)",
+                Some(("E207", "duplicate local binder")),
+            ),
+            ("editor", None),
+            ("editor(label: title)", None),
+        ] {
+            let body = if binder == "editor(label: title)" {
+                "text(title)"
+            } else {
+                "text(\"Edit\")"
+            };
+            let source = format!(
+                "{declarations}\nexport component Main() {{ Field() {{ fill {{ frame }}; fill {binder} {{ {body} }} }} }}\n"
+            );
+            std::fs::write(dir.path().join("main.fret"), source).unwrap();
+            let checked = run(&["check", "main.fret", "--format", "json"]);
+            let formatted = run(&["fmt", "main.fret", "--output", "formatted.fret"]);
+            if let Some((code, message)) = expected {
+                assert!(!checked.status.success());
+                let diagnostics: Vec<Value> = serde_json::from_slice(&checked.stdout).unwrap();
+                let [issue] = diagnostics.as_slice() else {
+                    panic!("{binder}: {diagnostics:#?}");
+                };
+                assert_eq!(issue["code"], code, "{binder}: {issue}");
+                assert!(
+                    issue["message"].as_str().unwrap().contains(message),
+                    "{issue}"
+                );
+                assert!(!formatted.status.success());
+                let error = String::from_utf8(formatted.stderr).unwrap();
+                assert!(
+                    error.contains(&format!("[{code}]")) && error.contains(message),
+                    "{error}"
+                );
+            } else {
+                success(&checked);
+                success(&formatted);
+            }
+        }
+    }
+}
+
+#[test]
+fn app_check_reports_fill_syntax_errors_in_unlinked_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("fret.toml"),
+        "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'main.fret'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.fret"),
+        "@fret(1)\nexport component App() { frame }\n",
+    )
+    .unwrap();
+
+    let check = |path| {
+        let output = Command::new(FRET)
+            .current_dir(dir.path())
+            .args(["check", path, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{path}: {output:?}");
+        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+    };
+    let mut expected = Vec::new();
+    for (file, binders, code, message) in [
+        (
+            "named.fret",
+            "label: x, label: y",
+            "E410",
+            "duplicate slot payload field",
+        ),
+        ("positional.fret", "x, x", "E207", "duplicate local binder"),
+    ] {
+        std::fs::write(
+            dir.path().join(file),
+            format!(
+                "@fret(1)\ncomponent Field() {{ row {{ slot editor(label: \"Name\", hint: \"Edit\") }} }}\n\
+                 export component Unlinked() {{ Field() {{ fill editor({binders}) {{ frame }} }} }}\n"
+            ),
+        )
+        .unwrap();
+        let diagnostics = check(file);
+        let [item] = diagnostics.as_slice() else {
+            panic!("{file}: {diagnostics:?}");
+        };
+        assert_eq!(item["code"], code);
+        assert_eq!(item["uri"], file);
+        assert!(
+            item["message"].as_str().unwrap().contains(message),
+            "{item}"
+        );
+        expected.extend(diagnostics);
+    }
+    assert_eq!(check("."), expected);
+}
+
+#[test]
 fn check_fix_uses_the_requested_package_and_its_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -298,6 +431,14 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     assert_eq!(panel["params"][0]["default"]["value"], r#""Open""#);
     assert_eq!(panel["slots"][0], "body");
     assert_eq!(panel["parts"][0], "surface");
+    assert_eq!(
+        panel["slot_signatures"],
+        serde_json::json!([{"name": "body", "fields": []}])
+    );
+    assert_eq!(
+        panel["part_contracts"],
+        serde_json::json!([{"name": "surface", "capability_mask": 2}])
+    );
     assert_eq!(
         named("tokens", "$panel.primary")["themes"],
         serde_json::json!(["brand"])
@@ -572,6 +713,126 @@ fn schema_preserves_skins_in_each_import_namespace() {
         let name = format!("${namespace}::Accents.accent");
         let token = tokens.iter().find(|token| token["name"] == name).unwrap();
         assert_eq!(token["declarations"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn schema_preserves_imported_slot_contracts_in_workspace_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    for (path, source) in [
+        (
+            "fret.toml",
+            "[workspace]\nmembers = ['app']\n[workspace.lints]\nmod_compat = 'allow'\n",
+        ),
+        (
+            "app/fret.toml",
+            "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[lints]\nworkspace = true\n",
+        ),
+        (
+            "app/src/main.fret",
+            "@fret(1)\nimport { Field } from \"./field.fret\"\nexport component App() { Field() }\n",
+        ),
+        (
+            "app/src/field.fret",
+            "@fret(1)\nexport component Field() { row { slot editor(label: \"Edit\") } }\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let output = Command::new(FRET)
+        .current_dir(root)
+        .args(["check", "app", "--schema-json"])
+        .output()
+        .unwrap();
+    let schema: Value = serde_json::from_str(success(&output)).unwrap();
+    let field = schema["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|component| component["name"] == "Field")
+        .expect("imported Field component");
+    assert_eq!(
+        field["slot_signatures"],
+        serde_json::json!([{"name": "editor", "fields": [{"name": "label", "type": "String"}]}])
+    );
+}
+
+#[test]
+fn schema_resolves_dependency_facades_independently_of_cli_root() {
+    for (fixture, name, uri) in [
+        (
+            "preview/app",
+            "Form",
+            "@fret_ui/app/src/components/form.fret",
+        ),
+        (
+            "preview/studio",
+            "StatusBar",
+            "@fret_ui/studio/src/components/status_bar.fret",
+        ),
+        ("bindgen/project", "hud::Hud", "@kit/assets/src/hud.fret"),
+    ] {
+        let default = run(&["check", fixture, "--schema-json"]);
+        let explicit = run(&["check", fixture, "--root", ".", "--schema-json"]);
+        let schema: Value = serde_json::from_str(success(&default)).unwrap();
+        let from_root: Value = serde_json::from_str(success(&explicit)).unwrap();
+        assert_eq!(schema, from_root, "{fixture}");
+
+        let component = schema["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("{fixture}: missing {name}"));
+        assert_eq!(component["source_uri"], uri);
+        let assets = schema["assets"].as_array().unwrap();
+        assert!(assets.iter().any(|asset| asset["uri"] == uri), "{assets:?}");
+        if name == "Form" {
+            assert_eq!(
+                component["slot_signatures"],
+                serde_json::json!([
+                    {"name": "", "fields": []},
+                    {"name": "label", "fields": []},
+                    {"name": "submit", "fields": []}
+                ])
+            );
+            assert!(
+                assets
+                    .iter()
+                    .any(|asset| asset["uri"] == "@fret_ui/app/cues/click.wav"),
+                "{assets:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_for_stories_includes_public_facade_aliases() {
+    let output = Command::new(FRET)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["check", "registries/stories", "--schema-json"])
+        .output()
+        .unwrap();
+    let schema: Value = serde_json::from_str(success(&output)).unwrap();
+    let components = schema["components"].as_array().unwrap();
+    for (alias, uri) in [
+        ("AppCollections", "src/app/collections.fret"),
+        ("AppControls", "src/app/controls.fret"),
+        ("StudioVectorScrub", "src/studio/vector_scrub.fret"),
+    ] {
+        let mut declaration = components
+            .iter()
+            .find(|entry| entry["name"] == "Story" && entry["source_uri"] == uri)
+            .unwrap_or_else(|| panic!("missing Story declaration at {uri}"))
+            .clone();
+        declaration["name"] = alias.into();
+        let forwarded = components
+            .iter()
+            .find(|entry| entry["name"] == alias)
+            .unwrap_or_else(|| panic!("missing facade alias {alias}"));
+        assert_eq!(*forwarded, declaration);
     }
 }
 

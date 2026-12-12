@@ -4,18 +4,17 @@ use std::time::{Duration, Instant};
 
 use fret_base::BaseRuntime;
 use fret_core::input::KeyCode;
-use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
-use fret_core::paint::{
-    PaintCache, PaintOverlay, PaintOverlayContext, extract_draw_list_with_overlay,
-};
+use fret_core::layout::{Length, ViewportMetrics};
+use fret_core::paint::{PaintCache, PaintOverlay, PaintOverlayContext};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache};
 use fret_core::{
-    ActiveInputDevice, InputEvent, InputResponse, NavDirection, NodeId, ThemedBackground, UiAction,
-    UiTree, WakeDemand,
+    ActiveInputDevice, FrameClockSample, InputEvent, InputResponse, NavDirection, NodeId,
+    ThemedBackground, UiAction, UiTree, WakeDemand,
 };
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri};
 use fret_data::atlas::{AtlasPage, AtlasRect, ResourceMap};
 use fret_data::blueprint::SourceSpan;
+use fret_data::frame::{SurfaceFrame, SurfaceFrameInput};
 use fret_data::patch::{MountOptions, MountedBlueprint, ReloadDecision};
 use fret_data::{DataStore, UiValue};
 use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTiming, TimingStage};
@@ -44,6 +43,7 @@ pub(super) const ATLAS: &str = "hud_assets/hud_atlas.json";
 pub(super) const FONT_FILES: [&str; 2] = ["hud_assets/hud.ttf", "hud_assets/hud.otf"];
 const COOLDOWN: Duration = Duration::from_secs(3);
 const COOLDOWN_SAMPLE_INTERVAL: Duration = Duration::from_millis(32);
+const CUE_CAPACITY: usize = 32;
 // Host-projected paint lives above the verified bundle's bounded ROM indices.
 const PANEL_IMAGE: PaintTemplateId = PaintTemplateId(u32::MAX);
 const PANEL_TINT: PaintInkRef = PaintInkRef(0x3fff_ffff);
@@ -78,7 +78,9 @@ pub(super) struct Hud {
     glow: Option<[f32; 3]>,
     fired_at: Option<Instant>,
     clock: Option<SurfaceClock>,
-    last_sample: Option<Instant>,
+    last_frame: Option<Instant>,
+    last_real_motion_ns: u64,
+    sim_caught_up: Duration,
     controls: BaseRuntime,
     tools: DevTools,
     tools_appearance: devtools_skin::Appearance,
@@ -94,6 +96,7 @@ impl Hud {
         sprite: PanelSprite,
     ) -> Result<Self> {
         let mut tree = UiTree::new();
+        tree.set_cue_capacity(CUE_CAPACITY);
         let mut store = DataStore::new();
         set(&mut store, AMBER_THEME, false.into());
         write_sprite(&mut store, sprite);
@@ -122,7 +125,9 @@ impl Hud {
             glow: None,
             fired_at: None,
             clock: None,
-            last_sample: None,
+            last_frame: None,
+            last_real_motion_ns: 0,
+            sim_caught_up: Duration::ZERO,
             controls,
             tools: DevTools::default(),
             tools_appearance: devtools_skin::Appearance::default(),
@@ -137,7 +142,8 @@ impl Hud {
         self.tree.find_by_key(self.mounted.root(), key)
     }
 
-    pub fn patch(&mut self, blueprint: HudBlueprint) -> Result<()> {
+    pub fn patch(&mut self, blueprint: HudBlueprint, now: Instant) -> Result<()> {
+        self.catch_up_motion(now);
         self.controls.reload(
             &mut self.tree,
             &mut self.store,
@@ -272,7 +278,10 @@ impl Hud {
         event: InputEvent,
         now: Instant,
     ) -> Result<(InputResponse, Option<UiAction>)> {
-        self.advance_motion_clock(now);
+        let monotonic_ns = self.sample_motion(now, Duration::ZERO);
+        self.controls.sample_timer_time(&self.tree, monotonic_ns);
+        let _ = self.tree.resolve_keymap_deadlines();
+        let pending = self.drain_actions(now)?;
         let consumed = InputResponse {
             consumed: true,
             ..Default::default()
@@ -286,13 +295,13 @@ impl Hud {
                     if !repeat {
                         self.toggle_inspector()?;
                     }
-                    return Ok((consumed, None));
+                    return Ok((consumed, pending));
                 }
                 KeyCode::Function(2) => {
                     if !repeat {
                         self.toggle_theme()?;
                     }
-                    return Ok((consumed, None));
+                    return Ok((consumed, pending));
                 }
                 _ => {}
             }
@@ -305,7 +314,7 @@ impl Hud {
             root,
             &event,
         )? {
-            return Ok((consumed, None));
+            return Ok((consumed, pending));
         }
         let origin = self.tree.surface_origin(root);
         let response = self.controls.dispatch(
@@ -321,7 +330,7 @@ impl Hud {
         let forwarded = self.drain_actions(now)?;
         self.controls
             .flush(&mut self.tree, &mut self.store, &mut self.mounted)?;
-        Ok((response, forwarded))
+        Ok((response, pending.or(forwarded)))
     }
 
     fn drain_actions(&mut self, now: Instant) -> Result<Option<UiAction>> {
@@ -332,6 +341,23 @@ impl Hud {
                 .publish_frame(&mut self.tree, [&mut self.mounted])?;
             for request in batch.confirmations {
                 self.store.resolve_confirmation(&self.tree, request, false);
+            }
+            let attempts: Vec<_> = self.tree.drain_dismiss_attempts().collect();
+            for attempt in attempts {
+                let current = self.tree.is_current_dismiss_attempt(attempt);
+                if current && self.controls.manages_dismissal(attempt.root) {
+                    self.controls
+                        .dismiss_attempt(&mut self.tree, &mut self.store, attempt);
+                } else {
+                    let _ = self.tree.resolve_dismiss_attempt(attempt, current);
+                }
+            }
+            let origin = self.tree.surface_origin(self.mounted.root());
+            let mut tap = self.tools.event_tap();
+            for cue in self.tree.drain_cues() {
+                if let Some(tap) = tap.as_deref_mut() {
+                    tap.record_cue(origin, &cue);
+                }
             }
             for action in batch.actions.into_iter().map(|item| item.action) {
                 if let Some(tap) = self.tools.event_tap() {
@@ -436,7 +462,7 @@ impl Hud {
             let due = if self.material.0 != 0
                 && self.cooldown.is_some_and(|node| self.tree.is_painted(node))
             {
-                (self.last_sample.unwrap_or(start) + COOLDOWN_SAMPLE_INTERVAL).min(end)
+                (self.last_frame.unwrap_or(start) + COOLDOWN_SAMPLE_INTERVAL).min(end)
             } else {
                 end
             };
@@ -454,24 +480,51 @@ impl Hud {
             .instant_at(Duration::from_nanos(deadline_ns))
     }
 
-    fn advance_motion_clock(&mut self, now: Instant) {
-        let clock = self.clock.get_or_insert_with(|| SurfaceClock::new(now));
-        let sample = clock.frame(
-            sequential_frame_clock(&mut self.last_sample, now),
-            self.controls.frame_counter().saturating_add(1),
-        );
-        self.tree.catch_up_frame_clock(sample);
-        let _ = self
-            .tree
-            .tick_animations_domains_for_frame(sample.frame_epoch, 0.0, 0.0);
-        self.controls
-            .advance_for_frame(&mut self.tree, &mut self.store, sample);
-        let _ = self.tree.resolve_keymap_deadlines();
+    fn time_ns(&mut self, now: Instant) -> u64 {
+        self.clock
+            .get_or_insert_with(|| SurfaceClock::new(now))
+            .nanoseconds(now)
+    }
+
+    fn sample_motion(&mut self, now: Instant, sim_step: Duration) -> u64 {
+        let sample = self.time_ns(now);
+        self.tree.sample_frame_time(sample);
+        let monotonic_ns = self.tree.frame_monotonic_ns();
+        let previous_ns = std::mem::replace(&mut self.last_real_motion_ns, monotonic_ns);
+        let real_delta = Duration::from_nanos(monotonic_ns.saturating_sub(previous_ns));
+        let sim_delta = sim_step.saturating_sub(self.sim_caught_up);
+        self.sim_caught_up += sim_delta;
+        if !real_delta.is_zero() || !sim_delta.is_zero() {
+            let real_dt = real_delta.as_secs_f32();
+            // Input deadlines must see idle time before dispatch. The frame tick deducts
+            // input time already sampled here.
+            self.tree.tick_caret(real_dt);
+            let _ = self
+                .tree
+                .catch_up_animations(real_dt, sim_delta.as_secs_f32());
+        }
+        monotonic_ns
+    }
+
+    fn catch_up_motion(&mut self, now: Instant) -> (u64, Duration) {
+        let mut last_frame = self.last_frame;
+        let sim_step = sequential_frame_clock(&mut last_frame, now).sim_delta;
+        (self.sample_motion(now, sim_step), sim_step)
     }
 
     pub fn extract(&mut self, surface: UiSurface, now: Instant) -> Result<()> {
         self.tree.admit_anim_frame_requests(self.mounted.root());
-        self.advance_motion_clock(now);
+        let (monotonic_ns, sim_step) = self.catch_up_motion(now);
+        self.last_frame = Some(now);
+        self.sim_caught_up = Duration::ZERO;
+        let sample = FrameClockSample {
+            monotonic_ns,
+            dt_seconds: sim_step.as_secs_f32(),
+            frame_epoch: self.controls.frame_counter().saturating_add(1),
+        };
+        self.controls
+            .advance_for_frame(&mut self.tree, &mut self.store, sample);
+        let _ = self.tree.resolve_keymap_deadlines();
         let _ = self.drain_actions(now)?;
         let progress = if let Some(start) = self.fired_at {
             let elapsed = now.saturating_duration_since(start);
@@ -494,11 +547,22 @@ impl Hud {
             progress,
             glow: self.glow,
         };
-        let layout_start = self.tools.is_open().then(Instant::now);
-        self.layout(surface);
         self.batches_changed = false;
         let root = self.mounted.root();
-        if let Some(layout_start) = layout_start {
+        // Deltas were sampled before publication. Finish settles this epoch with zero
+        // additional motion time and advances store choreography before painting.
+        let mut input = SurfaceFrameInput::new(
+            root,
+            ViewportMetrics::new(surface.logical_size().into()),
+            surface.scale_factor(),
+            0.0,
+        )
+        .for_surface(surface)
+        .with_frame_epoch(sample.frame_epoch);
+        input.force_extract = true;
+        let marks = if self.tools.is_open() {
+            let layout_start = Instant::now();
+            input.layout(&mut self.tree, &mut self.text);
             self.tools_appearance.refresh(
                 &mut self.tools,
                 &mut self.tree,
@@ -528,33 +592,26 @@ impl Hud {
             if !self.tools.wants_batch_trace() {
                 self.batches.clear();
             }
-            self.layout(surface);
-            let marks = self.tools.overlay_descriptors(&self.tree, &self.store);
-            extract_draw_list_with_overlay(
-                &self.tree,
-                root,
-                &mut self.text,
-                &mut self.paint_cache,
-                surface.scale_factor(),
-                &mut self.list,
-                &mut devtools_skin::DiagnosticOverlay {
-                    root,
-                    marks: &marks,
-                    app: Some(&mut cooldown),
-                },
-            );
+            self.tools.overlay_descriptors(&self.tree, &self.store)
         } else {
-            extract_draw_list_with_overlay(
-                &self.tree,
-                root,
-                &mut self.text,
-                &mut self.paint_cache,
-                surface.scale_factor(),
-                &mut self.list,
-                &mut cooldown,
-            );
+            Vec::new()
+        };
+        let mut overlay = devtools_skin::DiagnosticOverlay {
+            root,
+            marks: &marks,
+            app: Some(&mut cooldown),
+        };
+        SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            paint_cache: &mut self.paint_cache,
+            draw_list: &mut self.list,
         }
-        self.tree.clear_dirty();
+        .finish(input, |layout, tree, text| {
+            layout.layout(tree, text);
+            Some(&mut overlay)
+        });
         Ok(())
     }
 
@@ -565,16 +622,6 @@ impl Hud {
     pub fn mounted_value(&self, node: NodeId, name: &str) -> Option<&UiValue> {
         self.mounted
             .get_local(&self.store, self.mounted.instance(node)?, name)
-    }
-
-    fn layout(&mut self, surface: UiSurface) {
-        let metrics = ViewportMetrics::new(surface.logical_size().into());
-        let scale = surface.scale_factor();
-        self.tree.layout(
-            LayoutPass::new(metrics)
-                .for_surface(surface)
-                .with_text(&mut self.text, scale),
-        );
     }
 }
 
@@ -670,10 +717,7 @@ fn panel_insets_keep_left_right_top_bottom_order() {
 }
 
 #[cfg(test)]
-#[test]
-fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
-    let blueprint = fret_data::parse_blueprint(
-        r#"
+const APPEAR_HUD: &str = r#"
         @fret(1)
 
         action hud_repair() = "hud.repair"
@@ -702,13 +746,37 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
                 }
             }
         }
-        "#,
-    )?;
-    let mut hud = Hud::new(
-        HudBlueprint {
-            source: blueprint,
-            cooldown_material: None,
-        },
+        "#;
+
+#[cfg(test)]
+const STILL_HUD: &str = r#"@fret(1)
+export component PlayerHud() { frame &panel(key: "panel", w: 80dp, h: 40dp) }
+"#;
+
+#[cfg(test)]
+const TEST_SURFACE: UiSurface = UiSurface::Offscreen {
+    width: 160.0,
+    height: 90.0,
+    scale_factor: 1.0,
+};
+
+#[cfg(test)]
+fn test_blueprint(source: &str) -> Result<HudBlueprint> {
+    Ok(HudBlueprint {
+        source: fret_data::parse_blueprint(source)?,
+        cooldown_material: None,
+    })
+}
+
+#[cfg(test)]
+fn test_hud(source: &str) -> Result<Hud> {
+    test_hud_with_blueprint(test_blueprint(source)?)
+}
+
+#[cfg(test)]
+fn test_hud_with_blueprint(blueprint: HudBlueprint) -> Result<Hud> {
+    Hud::new(
+        blueprint,
         TextLayoutCache::new(),
         MaterialId(1),
         PanelSprite {
@@ -722,13 +790,15 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
             uv: UvRect::FULL,
             nine_slice: None,
         },
-    )?;
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
+    let surface = TEST_SURFACE;
+    let mut hud = test_hud(APPEAR_HUD)?;
     let panel = hud.node("panel").ok_or("missing HUD panel")?;
-    let surface = UiSurface::Offscreen {
-        width: 160.0,
-        height: 90.0,
-        scale_factor: 1.0,
-    };
     let now = Instant::now();
     hud.extract(surface, now)?;
     let status = hud.store.find_path("hud.status").unwrap();
@@ -773,6 +843,378 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
         hud.store.get(status).and_then(UiValue::as_str),
         Some("Ready")
     );
+    assert_eq!(hud.wake_demand(), WakeDemand::Parked);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reload_after_idle_starts_new_motion_at_the_patch_sample() -> Result<()> {
+    let mut hud = test_hud(STILL_HUD)?;
+    let now = Instant::now();
+    hud.extract(TEST_SURFACE, now)?;
+    let panel = hud.node("panel").unwrap();
+    assert_eq!(hud.wake_demand(), WakeDemand::Parked);
+    let patch_time = now + Duration::from_secs(4);
+    hud.patch(test_blueprint(APPEAR_HUD)?, patch_time)?;
+    assert_eq!(hud.node("panel"), Some(panel));
+    assert_eq!(hud.controls.frame_counter(), 1);
+
+    hud.extract(TEST_SURFACE, patch_time)?;
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 0.0);
+    assert!(hud.tree.animation_running(panel));
+    assert_eq!(hud.wake_demand(), WakeDemand::ContinuousFrame);
+    hud.extract(TEST_SURFACE, patch_time + Duration::from_millis(60))?;
+    assert!((hud.tree.style(panel).unwrap().opacity - 0.5).abs() < 1e-6);
+    hud.extract(TEST_SURFACE, patch_time + Duration::from_millis(120))?;
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 1.0);
+    assert_eq!(hud.mounted_value(panel, "finished"), Some(&true.into()));
+    assert!(!hud.tree.animation_running(panel));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn input_sampling_preserves_sim_steps_frame_count_and_marker_delivery() -> Result<()> {
+    use fret_core::{
+        ClockDomain, CueId, CueTrigger, HapticKind, PointerId,
+        behaviors::{Animation, AnimationMarker, MarkerEvent},
+        input::{CueSpec, PointerPhase},
+    };
+    use fret_devtools::{EventFilter, EventTrace};
+
+    fn markers(hud: &mut Hud) -> Vec<EventTrace> {
+        hud.tools
+            .event_tap()
+            .unwrap()
+            .records(EventFilter::Cue)
+            .filter_map(|record| {
+                matches!(
+                    record.trace,
+                    EventTrace::Cue {
+                        trigger: CueTrigger::AnimationMarker,
+                        ..
+                    }
+                )
+                .then_some(record.trace)
+            })
+            .collect()
+    }
+
+    let now = Instant::now();
+    let render = |input_times: &[u64]| -> Result<_> {
+        let mut hud = test_hud(STILL_HUD)?;
+        hud.toggle_inspector()?;
+        hud.extract(TEST_SURFACE, now)?;
+        let panel = hud.node("panel").unwrap();
+        hud.tree.set_motion_clock_domain(panel, ClockDomain::Sim);
+        hud.tree.set_animation(
+            panel,
+            Some(Animation {
+                duration: 0.12,
+                markers: vec![AnimationMarker {
+                    offset: 0.5,
+                    event: MarkerEvent::Cue(CueSpec {
+                        cue: CueId("test/timeline".into()),
+                        haptic: HapticKind::None,
+                        param: None,
+                    }),
+                }],
+                ..Default::default()
+            }),
+        );
+        for &ms in input_times {
+            let event = PointerPhase::Move([1.0, 0.0]).at(PointerId::Mouse, [ms as f32, 20.0]);
+            hud.dispatch(event, now + Duration::from_millis(ms))?;
+            assert_eq!(hud.tree.frame_monotonic_ns(), ms * 1_000_000);
+            assert_eq!(hud.controls.frame_counter(), 1);
+            assert_eq!(hud.tree.motion_time_in(ClockDomain::Sim), Duration::ZERO);
+            assert!(markers(&mut hud).is_empty());
+        }
+        hud.extract(TEST_SURFACE, now + Duration::from_millis(250))?;
+        let sim_time = hud.tree.motion_time_in(ClockDomain::Sim);
+        assert_eq!(sim_time.as_secs_f32(), 0.1);
+        let frame = hud.controls.frame_counter();
+        assert_eq!(frame, 2);
+        let cues = markers(&mut hud);
+        assert!(matches!(cues.as_slice(), [EventTrace::Cue { source, .. }] if *source == panel));
+        hud.extract(TEST_SURFACE, now + Duration::from_millis(300))?;
+        assert_eq!(markers(&mut hud), cues);
+        Ok((sim_time, frame, cues.len()))
+    };
+    assert_eq!(render(&[])?, render(&[30, 100, 190])?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn expired_chord_settles_before_the_next_key_without_advancing_a_frame() -> Result<()> {
+    use fret_core::{ClockDomain, CommandDescriptor, KeyBinding, KeyChord, KeyStroke};
+
+    let mut hud = test_hud(STILL_HUD)?;
+    let root = hud.mounted.root();
+    let fallback = hud.store.action_interner_mut().intern("test.prefix");
+    let complete = hud.store.action_interner_mut().intern("test.chord");
+    for (action, label) in [(fallback, "Prefix"), (complete, "Complete chord")] {
+        hud.tree
+            .commands_mut()
+            .register(CommandDescriptor::new(action, label));
+    }
+    let stroke = |key: &str| KeyStroke::logical(KeyCode::Character(key.into()), Default::default());
+    assert!(hud.tree.install_keymap(
+        root,
+        vec![
+            KeyBinding::new(KeyChord::single(stroke("g")), fallback),
+            KeyBinding::new(
+                KeyChord::new([stroke("g").into(), stroke("h").into()]).unwrap(),
+                complete
+            ),
+        ]
+    ));
+    let key = |key| InputEvent::KeyDown {
+        stroke: stroke(key),
+        repeat: false,
+    };
+    let now = Instant::now();
+    hud.extract(TEST_SURFACE, now)?;
+    let (reply, action) = hud.dispatch(key("g"), now)?;
+    assert!(reply.consumed);
+    assert!(action.is_none());
+    let deadline = hud
+        .tree
+        .key_chord_deadline()
+        .expect("pending two-key chord");
+
+    let (_, action) = hud.dispatch(key("h"), now + deadline + Duration::from_millis(1))?;
+    assert!(matches!(action, Some(UiAction::Trigger { action, .. }) if action == fallback));
+    assert!(hud.tree.pending_key_chord().is_none());
+    assert!(hud.tree.pending_actions().is_empty());
+    assert_eq!(hud.controls.frame_counter(), 1);
+    assert_eq!(hud.tree.motion_time_in(ClockDomain::Sim), Duration::ZERO);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn parked_hud_uses_elapsed_time_for_double_clicks() -> Result<()> {
+    use fret_core::{ClockDomain, PointerButton, PointerId, input::PointerPhase};
+
+    let source = r#"@fret(1)
+export component PlayerHud() {
+    state doubled: Bool = false
+    button &panel(key: "panel", w: 80dp, h: 40dp) {
+        on double_click => set doubled = true
+    }
+}
+"#;
+    for (gap, doubled) in [(250, true), (750, false)] {
+        let mut hud = test_hud(source)?;
+        let now = Instant::now();
+        hud.extract(TEST_SURFACE, now)?;
+        let panel = hud.node("panel").unwrap();
+        let bounds = hud.tree.visual_bounds(panel).unwrap();
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        let click = |hud: &mut Hud, at| -> Result<()> {
+            let button = PointerButton::Primary;
+            for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+                let (reply, _) = hud.dispatch(phase.at(PointerId::Mouse, point), at)?;
+                assert_eq!(reply.target, Some(panel), "{phase:?}: {reply:?}");
+            }
+            Ok(())
+        };
+
+        click(&mut hud, now)?;
+        assert_eq!(hud.mounted_value(panel, "doubled"), Some(&false.into()));
+        hud.extract(TEST_SURFACE, now)?;
+        assert_eq!(hud.wake_demand(), WakeDemand::Parked);
+        let frame = hud.controls.frame_counter();
+
+        let gap = Duration::from_millis(gap);
+        click(&mut hud, now + gap)?;
+        assert_eq!(
+            hud.mounted_value(panel, "doubled"),
+            Some(&doubled.into()),
+            "{gap:?}"
+        );
+        assert_eq!(hud.controls.frame_counter(), frame);
+        assert_eq!(hud.tree.motion_time_in(ClockDomain::Sim), Duration::ZERO);
+        assert_eq!(hud.tree.input_time(), gap.as_secs_f64());
+        hud.extract(TEST_SURFACE, now + gap)?;
+        assert_eq!(hud.tree.input_time(), gap.as_secs_f64());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn parked_hud_expires_ime_enter_handoff_before_dispatch() -> Result<()> {
+    use fret_core::{ClockDomain, KeyStroke};
+
+    let source = r#"@fret(1)
+action submit_text() = "test.submit"
+export component PlayerHud() {
+    text_input &editor(key: "editor", w: 120dp, h: 30dp) {
+        on submit => emit submit_text()
+    }
+}
+"#;
+    for (gap, ime_owned) in [(60, true), (250, false)] {
+        let mut hud = test_hud(source)?;
+        hud.tree.set_reduced_motion(true);
+        let now = Instant::now();
+        hud.extract(TEST_SURFACE, now)?;
+        let editor = hud.node("editor").unwrap();
+        assert!(hud.tree.set_focus_in(hud.mounted.root(), editor));
+        let preedit = |text: &str| InputEvent::ImePreedit {
+            text: text.into(),
+            selection_utf16: None,
+        };
+        assert!(hud.dispatch(preedit("字"), now)?.0.consumed);
+        assert!(hud.dispatch(preedit(""), now)?.0.consumed);
+        assert!(
+            hud.dispatch(InputEvent::TextCommit("字".into()), now)?
+                .0
+                .consumed
+        );
+        hud.extract(TEST_SURFACE, now)?;
+        assert_eq!(hud.wake_demand(), WakeDemand::Parked);
+        let frame = hud.controls.frame_counter();
+
+        let (reply, action) = hud.dispatch(
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                repeat: false,
+            },
+            now + Duration::from_millis(gap),
+        )?;
+        assert!(reply.consumed);
+        assert_eq!(reply.ime_owned, ime_owned, "{gap} ms: {reply:?}");
+        if ime_owned {
+            assert!(action.is_none());
+        } else {
+            assert!(matches!(action, Some(UiAction::Trigger { action, .. })
+                if hud.store.action_interner().resolve(action) == Some("test.submit")));
+        }
+        assert_eq!(hud.controls.frame_counter(), frame);
+        assert_eq!(hud.tree.motion_time_in(ClockDomain::Sim), Duration::ZERO);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn click_after_idle_starts_choreography_at_input_time_and_parks_after_completion() -> Result<()> {
+    use fret_core::{ClockDomain, CueTrigger, PointerButton, PointerId, input::PointerPhase};
+    use fret_devtools::{EventFilter, EventTrace};
+
+    let source = r#"@fret(1)
+keyframes appear { from { opacity: 0 } to { opacity: 1 } }
+export component PlayerHud() {
+    state active: Bool = false
+    choreography flow(active) {
+        from false -> true {
+            &panel { play appear duration: 120ms curve: .linear }
+            cue("test/arrival") at 80ms
+        }
+    }
+    button &panel(key: "panel", w: 80dp, h: 40dp) {
+        on click => set active = true
+    }
+}
+"#;
+    let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let source = fret_data::UiBlueprint::from_package_files(
+        "",
+        [
+            ("fret.toml", b"[package]\nname = 'hud'\nversion = '1.0.0'\nrole = 'app'\nentry = 'hud.fret'\n[assets]\ninclude = ['assets/test/arrival.wav']\n".as_slice()),
+            ("hud.fret", source.as_bytes()),
+            ("assets/test/arrival.wav", wave.as_slice()),
+        ].map(|(name, bytes)| (name.to_owned(), bytes.to_vec())),
+    )?;
+    let mut hud = test_hud_with_blueprint(HudBlueprint {
+        source,
+        cooldown_material: None,
+    })?;
+    let now = Instant::now();
+    let surface = UiSurface::Offscreen {
+        width: 900.0,
+        height: 680.0,
+        scale_factor: 1.0,
+    };
+    hud.extract(surface, now)?;
+    assert_eq!(hud.wake_demand(), WakeDemand::Parked);
+    let panel = hud.node("panel").unwrap();
+    assert_eq!(hud.mounted_value(panel, "active"), Some(&false.into()));
+    let bounds = hud.tree.visual_bounds(panel).unwrap();
+    let point = [
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ];
+    let click = now + Duration::from_secs(4);
+    let button = PointerButton::Primary;
+    for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+        let (reply, _) = hud.dispatch(phase.at(PointerId::Mouse, point), click)?;
+        assert_eq!(reply.target, Some(panel), "{phase:?}: {reply:?}");
+    }
+    assert_eq!(hud.mounted_value(panel, "active"), Some(&true.into()));
+    assert_eq!(hud.controls.frame_counter(), 1);
+    assert_eq!(
+        hud.tree.motion_time_in(ClockDomain::Real),
+        Duration::from_secs(4)
+    );
+    assert_eq!(hud.tree.motion_time_in(ClockDomain::Sim), Duration::ZERO);
+
+    hud.toggle_inspector()?;
+    let markers = |hud: &mut Hud| {
+        hud.tools
+            .event_tap()
+            .unwrap()
+            .records(EventFilter::Cue)
+            .filter(|record| {
+                matches!(
+                    &record.trace,
+                    EventTrace::Cue {
+                        trigger: CueTrigger::AnimationMarker,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    hud.extract(surface, click)?;
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 0.0);
+    assert_eq!(markers(&mut hud), 0);
+    assert_eq!(
+        hud.wake_demand(),
+        WakeDemand::OneShotDeadline {
+            deadline_ns: 4_000_000_000
+        }
+    );
+    hud.extract(surface, click + Duration::from_millis(60))?;
+    assert!((hud.tree.style(panel).unwrap().opacity - 0.5).abs() < 1e-6);
+    assert_eq!(
+        hud.wake_demand(),
+        WakeDemand::OneShotDeadline {
+            deadline_ns: 4_060_000_000
+        }
+    );
+    hud.extract(surface, click + Duration::from_millis(90))?;
+    assert_eq!(hud.wake_demand(), WakeDemand::ContinuousFrame);
+    let finished = click + Duration::from_millis(150);
+    hud.extract(surface, finished)?;
+    assert_eq!(hud.tree.style(panel).unwrap().opacity, 1.0);
+    assert!(!hud.tree.animation_running(panel));
+    assert_eq!(
+        hud.wake_demand(),
+        WakeDemand::OneShotDeadline {
+            deadline_ns: 4_150_000_000
+        }
+    );
+    hud.extract(surface, finished)?;
+    assert_eq!(markers(&mut hud), 1);
     assert_eq!(hud.wake_demand(), WakeDemand::Parked);
     Ok(())
 }

@@ -7,6 +7,7 @@ pub use crate::compiler_diagnostics::{
     check_error,
 };
 
+use fret_compiler::{FillSyntaxError, ModuleSyntaxDiagnostic, module_syntax_diagnostics};
 use fret_data::schema::{DescriptorCatalog, TagDescriptor};
 use fret_syntax::{DiagnosticCode, TextRange};
 
@@ -23,6 +24,7 @@ mod quotes;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceDiagnosticCode {
     Syntax(DiagnosticCode),
+    FillSyntax(FillSyntaxError),
     AmbiguousTag,
     UnknownController,
     UnknownComponent,
@@ -76,6 +78,7 @@ impl SourceDiagnosticCode {
                 DiagnosticCode::InvalidEdit => "syntax.invalid-edit",
                 _ => "syntax.other",
             },
+            Self::FillSyntax(error) => error.code(),
             Self::AmbiguousTag => "descriptor.ambiguous-tag",
             Self::UnknownController => "descriptor.unknown-controller",
             Self::UnknownComponent => "authoring.unknown-component",
@@ -294,12 +297,24 @@ pub fn projection_diagnostics(
 ) -> Vec<SourceDiagnostic> {
     let index = projection.index;
     let mut diagnostics: Vec<_> = crate::lint::filename_warning(index).into_iter().collect();
-    diagnostics.extend(index.parse().diagnostics().iter().filter_map(|syntax| {
-        let primary = index.span(syntax.range)?;
+    let syntax = module_syntax_diagnostics(index.parse());
+    let invalid = !syntax.is_empty();
+    diagnostics.extend(syntax.into_iter().filter_map(|diagnostic| {
+        let syntax = match diagnostic {
+            ModuleSyntaxDiagnostic::Parser(syntax) => syntax,
+            ModuleSyntaxDiagnostic::Fill { error, range } => {
+                return Some(SourceDiagnostic::new(
+                    index,
+                    SourceDiagnosticCode::FillSyntax(error),
+                    index.span(range)?,
+                    error.message().to_owned(),
+                ));
+            }
+        };
         let mut diagnostic = SourceDiagnostic::new(
             index,
             SourceDiagnosticCode::Syntax(syntax.code),
-            primary,
+            index.span(syntax.range)?,
             syntax.message.clone(),
         );
         diagnostic.inferred = syntax.inferred;
@@ -315,7 +330,7 @@ pub fn projection_diagnostics(
         }
         Some(diagnostic)
     }));
-    if !index.parse().is_ok() {
+    if invalid {
         return diagnostics;
     }
     diagnostics.extend(crate::lint::naming_lints(projection, documents));

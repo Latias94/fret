@@ -40,6 +40,22 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
+    pub(crate) fn asset_paths(
+        &self,
+        program: &LinkedProgram,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let mut paths = BTreeMap::<_, BTreeSet<_>>::new();
+        for (package, path, _) in self.asset_ids.keys() {
+            if let Some(package) = program.packages.get(*package) {
+                paths
+                    .entry(package.root.clone())
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
+        paths
+    }
+
     pub(crate) fn font_id(&self, package: usize, family: &str) -> Option<u32> {
         self.font_ids.get(&(package, family.to_owned())).copied()
     }

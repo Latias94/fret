@@ -80,6 +80,49 @@ fn diagnostic_spans_are_versioned_and_slice_the_authored_controller_name() {
 }
 
 #[test]
+fn editor_diagnostics_classify_fill_syntax_at_the_conflicting_token() {
+    let catalog = ProjectCatalog::default();
+    for (fill, expected) in [
+        ("fill editor()", Some(("E410", ")"))),
+        ("fill editor(/* c */)", Some(("E410", ")"))),
+        ("fill editor(label: x, _)", Some(("E101", "_"))),
+        ("fill editor(label: x, label: x)", Some(("E410", "label"))),
+        ("fill editor(label: x, hint: x)", Some(("E207", "x"))),
+        ("fill editor(x, x)", Some(("E207", "x"))),
+        ("fill editor(_, _)", None),
+        ("fill editor(label: title)", None),
+        ("fill", None),
+    ] {
+        let body = if fill == "fill editor(label: title)" {
+            "text(title)"
+        } else {
+            "frame"
+        };
+        let source = format!(
+            "@fret(1)\ncomponent Field() {{ row {{ slot; slot editor(label: \"Edit\", hint: \"Field\") }} }}\nexport component Main() {{ Field() {{ {fill} {{ {body} }} }} }}\n"
+        );
+        let index = DocumentIndex::new("main.fret", &source);
+        let issues = source_diagnostics(&index, catalog.descriptors(), &TagScope::default());
+        if let Some((code, token)) = expected {
+            let [issue] = issues.as_slice() else {
+                panic!("{fill}: {issues:#?}");
+            };
+            assert_eq!(issue.code.as_str(), code, "{issue:?}");
+            let offset = source.rfind(fill).unwrap() + fill.rfind(token).unwrap();
+            assert_eq!(
+                issue.primary.bytes,
+                ByteSpan {
+                    start: offset,
+                    end: offset + token.len()
+                }
+            );
+        } else {
+            assert!(issues.is_empty(), "{fill}: {issues:#?}");
+        }
+    }
+}
+
+#[test]
 fn apply_fixes_skips_edits_that_are_not_machine_applicable() {
     let source = Source::new("skin.fret", "before");
     let mut diagnostic = Diagnostic::unresolved(source.uri(), "replace before");

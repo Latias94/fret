@@ -200,6 +200,11 @@ pub(crate) fn encode(
     } else {
         Vec::new()
     };
+    let host_slots = if role == BundleRole::App {
+        crate::typecheck::structure::host_slot_contracts(program, &checked)
+    } else {
+        BTreeMap::new()
+    };
     let internal_row_entries = if role == BundleRole::App {
         checked.structure.internal_row_entries.into_iter().collect()
     } else {
@@ -210,6 +215,7 @@ pub(crate) fn encode(
         presentation_hash,
         export_parts: checked.structure.export_parts,
         exported_tokens: checked.tokens.exported,
+        host_slots,
     });
     let icon_assets: Vec<_> = checked
         .resources

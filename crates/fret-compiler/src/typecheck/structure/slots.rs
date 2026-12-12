@@ -23,10 +23,10 @@ pub(super) struct Slot {
 pub(super) type Slots = BTreeMap<String, Slot>;
 
 #[derive(Debug)]
-struct Fill {
-    name: String,
-    explicit: Option<ast::FillSlot>,
-    nodes: Vec<SyntaxNode>,
+pub(super) struct Fill {
+    pub(super) name: String,
+    pub(super) explicit: Option<ast::FillSlot>,
+    pub(super) nodes: Vec<SyntaxNode>,
 }
 
 impl Fill {
@@ -37,14 +37,14 @@ impl Fill {
         ))
     }
 
-    fn relay(&self) -> bool {
+    pub(super) fn relay(&self) -> bool {
         self.explicit
             .as_ref()
             .is_some_and(|fill| fill.arguments().any(|arg| arg.is_relay()))
     }
 }
 
-fn fills(node: &ast::Node) -> Vec<Fill> {
+pub(super) fn fills(node: &ast::Node) -> Vec<Fill> {
     let mut fills = Vec::new();
     let Some(body) = node.body() else {
         return fills;
@@ -368,6 +368,10 @@ fn validate_fill_params(
     slot: &Slot,
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) {
+    let has_parens = fill
+        .syntax()
+        .children_with_tokens()
+        .any(|item| item.kind() == K::LParen);
     let mut named = BTreeSet::new();
     let mut count = 0;
     let mut relay = false;
@@ -379,11 +383,13 @@ fn validate_fill_params(
         } else {
             count += 1;
             if let Some(name) = key(arg.key()) {
-                valid &= slot.params.iter().any(|(param, _)| *param == name) && named.insert(name);
+                valid &= slot.params.iter().any(|(param, _)| *param == name);
+                named.insert(name);
             }
         }
     }
-    if !valid || (!named.is_empty() && named.len() != count) || count != slot.params.len() {
+    let exact = relay || (count > 0 && named.is_empty());
+    if !valid || (has_parens && count == 0 && !relay) || (exact && count != slot.params.len()) {
         source.error(
             diagnostics,
             "E410",

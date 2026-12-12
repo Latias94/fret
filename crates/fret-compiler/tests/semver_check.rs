@@ -1,6 +1,6 @@
 mod support;
 
-use fret_compiler::semver_check::{AbiSnapshot, diff_app_abi};
+use fret_compiler::semver_check::{AbiSnapshot, HostSlotPresence, diff_app_abi};
 use fret_compiler::{
     CompilerDiagnostic, MemoryPackageFs, ResolvedLintConfig, Severity, blake3_64, parse_manifest,
 };
@@ -143,6 +143,65 @@ fn presentation_changes_preserve_the_host_schema() {
             diff(&old, &new)
         );
     }
+}
+
+#[test]
+fn removing_or_renaming_a_host_slot_breaks_host_attachments() {
+    let attachment = "host_slot(key: \"sidebar\")";
+    let old = compile_app(&edit("text(caption)", attachment));
+    assert_eq!(
+        old.snapshot.host_slots[&("Dashboard".into(), "sidebar".into())],
+        HostSlotPresence::Unconditional
+    );
+    for replacement in ["text(caption)", "host_slot(key: \"drawer\")"] {
+        let new = compile_app(&edit("text(caption)", replacement));
+        assert_eq!(old.snapshot.host_schema_hash, new.snapshot.host_schema_hash);
+        assert_diagnostic(
+            &old,
+            &new,
+            "app_breaking_host_slot_removed",
+            Severity::Error,
+            "`sidebar`",
+        );
+    }
+}
+
+#[test]
+fn additive_host_slots_and_color_changes_are_compatible() {
+    let old_source = edit("text(caption)", "host_slot(key: \"sidebar\")");
+    let old = compile_app(&old_source);
+    let added = compile_app(&old_source.replace(
+        "host_slot(key: \"sidebar\")",
+        "col { host_slot(key: \"toast\"); host_slot(key: \"sidebar\") }",
+    ));
+    assert!(
+        added
+            .snapshot
+            .host_slots
+            .iter()
+            .map(|((entry, key), &presence)| (entry.as_str(), key.as_str(), presence))
+            .eq([
+                ("Dashboard", "sidebar", HostSlotPresence::Unconditional),
+                ("Dashboard", "toast", HostSlotPresence::Unconditional),
+            ])
+    );
+    assert_eq!(
+        old.snapshot.host_schema_hash,
+        added.snapshot.host_schema_hash
+    );
+    assert!(diff(&old, &added).is_empty());
+
+    let styled = compile_app(&old_source.replace("#e2ecff", "#afbea6"));
+    assert_ne!(
+        old.snapshot.presentation_hash,
+        styled.snapshot.presentation_hash
+    );
+    assert_eq!(old.snapshot.host_slots, styled.snapshot.host_slots);
+    assert_eq!(
+        old.snapshot.host_schema_hash,
+        styled.snapshot.host_schema_hash
+    );
+    assert!(diff(&old, &styled).is_empty());
 }
 
 #[test]

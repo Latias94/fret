@@ -186,7 +186,7 @@ impl Live {
         // Patch validates before touching the tree. Publish prepared resources only after it succeeds.
         let mount_start = Instant::now();
         if let Some(blueprint) = blueprint {
-            self.hud.patch(blueprint)?;
+            self.hud.patch(blueprint, mount_start)?;
             self.sources.commit(&mut self.assets);
         }
         let mount_time = mount_start.elapsed();

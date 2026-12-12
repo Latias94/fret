@@ -197,7 +197,28 @@ fn binary_mount_shares_host_input_publication_inspection_and_wake_scheduling() {
     );
 
     let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([280.0, 120.0]), 1.0, 0.016);
-    let point = [bounds.x + 8.0, bounds.y + 8.0];
+    ui.prepare_input_layout(
+        SurfaceId::ROOT,
+        &InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: [0.0, 0.0],
+            delta: [0.0, 0.0],
+        },
+        input,
+        &mut text,
+        &mut app,
+    )
+    .unwrap();
+    let resized = ui.tree.bounds(trigger).unwrap();
+    assert_eq!(resized.width, 140.0);
+    let old_right = bounds.x + bounds.width;
+    let new_right = resized.x + resized.width;
+    let point = [
+        (old_right + new_right) * 0.5,
+        resized.y + resized.height * 0.5,
+    ];
+    assert!(point[0] > old_right && point[0] < new_right);
+    assert!(resized.contains(point[0], point[1]));
     for event in [
         InputEvent::PointerDown {
             id: PointerId::Mouse,

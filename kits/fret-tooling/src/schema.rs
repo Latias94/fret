@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
+use fret_compiler::{CompileOptions, ComponentContract, ComponentContracts, MemoryPackageFs};
 use fret_data::{
     BlueprintError, UiBlueprint,
-    asset::{AssetUri, Visibility},
+    asset::Visibility,
     blueprint::BlueprintManifest,
     patch::CustomTagSpec,
     schema::{DescriptorCatalog, PropertyDescriptor, TagDescriptor},
@@ -16,9 +20,10 @@ use serde_json::{Value, json};
 
 use crate::{
     catalog,
+    project::ProjectCompilation,
     project_docs::{
-        SourceModules, component_slots, expression_docs, host_name, key_text, name, parse_module,
-        token_fields, visibility,
+        SourceBinding, SourceModules, component_slots, expression_docs, host_name, key_text, name,
+        parse_module, token_fields, visibility,
     },
 };
 
@@ -173,10 +178,88 @@ impl ProjectSchema {
     /// Adds authored contracts visible from the loaded root and host capabilities in the manifest.
     pub fn add(&mut self, blueprint: &UiBlueprint, manifest: &BlueprintManifest) {
         let modules = SourceModules::new(blueprint);
-        let visible: Vec<_> = modules.visible(modules.root()).collect();
+        let paths: BTreeMap<_, _> = modules
+            .files()
+            .map(|file| {
+                let relative = modules.uri(file).map_or("blueprint.fret", |uri| {
+                    uri.scheme_path()
+                        .map(|path| path.split_once('/').map_or(path, |(_, relative)| relative))
+                        .unwrap_or_else(|| uri.rel_path())
+                });
+                (file, format!("src/{}", relative.trim_start_matches('/')))
+            })
+            .collect();
+        let contracts = paths
+            .get(&modules.root())
+            .map_or_else(ComponentContracts::new, |entry| {
+                document_contracts(
+                    entry,
+                    paths.iter().filter_map(|(&file, path)| {
+                        Some((path.as_str(), blueprint.source_snapshot(file)?.bytes()))
+                    }),
+                )
+            });
+        self.add_modules(&modules, manifest, |file, start| {
+            contracts.get(paths.get(&file)?)?.get(&start)
+        });
+    }
+
+    /// Adds compiler-checked package declarations. An App's manifest limits host capabilities
+    /// to those reachable from the requested entries.
+    pub fn add_project(
+        &mut self,
+        project: &ProjectCompilation,
+        manifest: Option<&BlueprintManifest>,
+    ) -> Result<(), BlueprintError> {
+        let modules = SourceModules::for_project(project);
+        let paths: BTreeMap<_, _> = project
+            .checked_sources()
+            .map(|(file, path, _)| (file, path))
+            .collect();
+        let contract = |file, start| {
+            project
+                .component_contracts
+                .get(*paths.get(&file)?)?
+                .get(&start)
+        };
+        if let Some(manifest) = manifest {
+            self.add_modules(&modules, manifest, contract);
+        } else {
+            let facades: BTreeSet<_> = project.facade_paths().collect();
+            for (file, path, source) in project.checked_sources() {
+                let parsed;
+                let module = if let Some(module) = modules.module(file) {
+                    module
+                } else {
+                    parsed = parse_module(source.text())?;
+                    &parsed
+                };
+                self.add_source_module(
+                    &project.schema_source_uri(path, source),
+                    module,
+                    project.component_contracts.get(path),
+                );
+                if facades.contains(Path::new(path)) {
+                    self.add_bindings(&modules, modules.public_exports(file).collect(), contract);
+                }
+            }
+        }
+        for uri in project.schema_asset_uris() {
+            self.asset(&uri);
+        }
+        Ok(())
+    }
+
+    fn add_bindings<'a>(
+        &mut self,
+        modules: &SourceModules,
+        visible: Vec<(&str, &SourceBinding)>,
+        contract: impl Fn(u32, u32) -> Option<&'a ComponentContract>,
+    ) {
         for &(symbol, binding) in &visible {
-            let uri = modules.uri(binding.file).map(AssetUri::as_str);
-            self.add_declaration(uri, symbol, &binding.node, binding.visibility);
+            let uri = modules.source_uri(binding.file);
+            let contract = contract(binding.file, binding.node.range().start);
+            self.add_declaration(uri, symbol, &binding.node, binding.visibility, contract);
         }
         for (theme_name, binding) in &visible {
             let Some(theme) = ast::Theme::cast(binding.node.clone()) else {
@@ -190,12 +273,20 @@ impl ProjectSchema {
             };
             for &(schema_name, spelling) in &visible {
                 if spelling.file == schema.file && spelling.node.range() == schema.node.range() {
-                    let uri = modules.uri(binding.file).map(AssetUri::as_str);
+                    let uri = modules.source_uri(binding.file);
                     self.add_tokens(uri, schema_name, &binding.node, Some(theme_name));
                 }
             }
         }
+    }
 
+    fn add_modules<'a>(
+        &mut self,
+        modules: &SourceModules,
+        manifest: &BlueprintManifest,
+        contract: impl Fn(u32, u32) -> Option<&'a ComponentContract>,
+    ) {
+        self.add_bindings(modules, modules.visible(modules.root()).collect(), contract);
         let paths: BTreeSet<_> = manifest
             .read_paths
             .iter()
@@ -209,7 +300,7 @@ impl ProjectSchema {
             .map(|entry| entry.name.as_str())
             .collect();
         for file in modules.files() {
-            let uri = modules.uri(file).map(AssetUri::as_str);
+            let uri = modules.source_uri(file);
             if let Some(uri) = uri {
                 self.asset(uri);
             }
@@ -236,7 +327,19 @@ impl ProjectSchema {
     /// Adds the declarations authored in one module, including a library with no App bundle.
     /// Imports are not expanded. Call this for each source to include its declarations.
     pub fn add_source(&mut self, uri: &str, source: &str) -> Result<(), BlueprintError> {
-        let module = parse_module(source)?;
+        const ENTRY: &str = "src/module.fret";
+        let contracts = document_contracts(ENTRY, std::iter::once((ENTRY, source.as_bytes())));
+        self.add_source_module(uri, &parse_module(source)?, contracts.get(ENTRY));
+        Ok(())
+    }
+
+    fn add_source_module(
+        &mut self,
+        uri: &str,
+        module: &ast::Module,
+        contracts: Option<&BTreeMap<u32, ComponentContract>>,
+    ) {
+        self.asset(uri);
         let uri = Some(uri);
         let mut schemas = BTreeMap::new();
         let mut themes = Vec::new();
@@ -246,12 +349,18 @@ impl ProjectSchema {
                 continue;
             };
             let access = visibility(node);
-            self.add_declaration(uri, &symbol, node, access);
+            self.add_declaration(
+                uri,
+                &symbol,
+                node,
+                access,
+                contracts.and_then(|contracts| contracts.get(&node.range().start)),
+            );
             self.add_host_declaration(uri, node, |_, _| true);
             if let Some(tokens) = ast::Tokens::cast(node.clone()) {
                 let alias = tokens.alias().map(name);
                 if let Some(alias) = &alias {
-                    self.add_declaration(uri, alias, node, access);
+                    self.add_declaration(uri, alias, node, access, None);
                 }
                 schemas.insert(symbol, alias);
             } else if let Some(theme) = ast::Theme::cast(node.clone()) {
@@ -270,10 +379,6 @@ impl ProjectSchema {
                 }
             }
         }
-        if let Some(uri) = uri {
-            self.asset(uri);
-        }
-        Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -391,13 +496,14 @@ impl ProjectSchema {
         symbol: &str,
         node: &SyntaxNode,
         access: Visibility,
+        contract: Option<&ComponentContract>,
     ) {
         let kind = node.kind();
         if kind == K::Tokens {
             self.add_tokens(uri, symbol, node, None);
         }
         let (group, mut entry) = match kind {
-            K::Component => (&mut self.components, component_entry(node)),
+            K::Component => (&mut self.components, component_entry(node, contract)),
             K::Struct | K::Enum | K::TypeAlias => (&mut self.types, type_entry(node)),
             K::ConstDecl | K::FnDecl | K::ContextDecl => {
                 if access == Visibility::Private {
@@ -534,7 +640,7 @@ fn helper_entry(node: &SyntaxNode) -> Value {
     entry
 }
 
-fn component_entry(node: &SyntaxNode) -> Value {
+fn component_entry(node: &SyntaxNode, contract: Option<&ComponentContract>) -> Value {
     let Some(component) = ast::Component::cast(node.clone()) else {
         return Value::Null;
     };
@@ -578,9 +684,40 @@ fn component_entry(node: &SyntaxNode) -> Value {
             }
         })
         .collect();
-    json!({"params": params, "root_capabilities": root, "slots": component_slots(node), "events": events,
+    let slots = component_slots(node);
+    let slot_signatures: Vec<_> = contract
+        .into_iter()
+        .flat_map(|contract| &contract.slots)
+        .collect();
+    let part_contracts: Vec<_> = contract
+        .into_iter()
+        .flat_map(|contract| &contract.parts)
+        .map(|(name, mask)| json!({"name": name, "capability_mask": mask}))
+        .collect();
+    json!({"params": params, "root_capabilities": root, "slots": slots, "events": events,
         "outputs": outputs, "parts": parts, "type_parameters": type_parameters(node),
+        "slot_signatures": slot_signatures, "part_contracts": part_contracts,
         "wraps": component.wraps().and_then(|wraps| wraps.controller()).map(name)})
+}
+
+fn document_contracts<'a>(
+    entry: &str,
+    files: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> ComponentContracts {
+    // Use the same synthetic App layout as the source-backed loader for loose documents.
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        fret_compiler::MANIFEST_FILENAME,
+        format!(
+            "[package]\nname = 'blueprint'\nversion = '0.0.0'\nrole = 'app'\nentry = {}\n",
+            json!(entry),
+        ),
+    );
+    for (path, bytes) in files {
+        fs.insert_bytes(path, bytes.to_vec());
+    }
+    fret_compiler::compile_package_with_contracts(&fs, "", None, &CompileOptions::default())
+        .component_contracts
 }
 
 fn theme_entry(node: &SyntaxNode) -> Value {

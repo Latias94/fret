@@ -14,6 +14,7 @@ mod l10n;
 mod official_l10n;
 mod patch_mcp;
 mod preview_metrics;
+mod semver_check;
 mod settings_starter;
 mod source_commands;
 mod theme_skin;

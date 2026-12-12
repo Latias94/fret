@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 use fret_data::{
     BlueprintError, SourceSpan, UiBlueprint,
@@ -231,7 +231,9 @@ pub(crate) struct SourceModules {
 
 struct SourceModule {
     uri: Option<AssetUri>,
+    schema_uri: Option<String>,
     syntax: ast::Module,
+    package_root: Option<String>,
 }
 
 #[derive(Clone)]
@@ -268,7 +270,9 @@ impl SourceModules {
                     file,
                     SourceModule {
                         uri: snapshot.uri().cloned(),
+                        schema_uri: None,
                         syntax,
+                        package_root: None,
                     },
                 ))
             })
@@ -283,25 +287,28 @@ impl SourceModules {
     }
 
     pub fn for_project(project: &ProjectCompilation) -> Self {
-        let sources: BTreeMap<_, _> = project.source_file_ids().collect();
-        let by_uri: BTreeMap<_, _> = sources
-            .iter()
-            .map(|(&id, &source)| (source.uri(), id))
-            .collect();
-        let paths: BTreeMap<_, _> = project
-            .sources
-            .iter()
-            .map(|(path, source)| (source.uri(), path))
-            .collect();
+        let mut paths = BTreeMap::new();
+        let mut file_ids = BTreeMap::new();
         let mut modules = Self {
-            files: sources
-                .into_iter()
-                .filter_map(|(id, source)| {
+            files: project
+                .checked_sources()
+                .filter_map(|(id, path, source)| {
+                    let syntax = parse_module(source.text()).ok()?;
+                    let schema_uri = project.schema_source_uri(path, source);
+                    let uri = AssetUri::new(source.uri())
+                        .or_else(|_| AssetUri::new(&schema_uri))
+                        .ok();
+                    paths.insert(id, path);
+                    file_ids.insert(path, id);
                     Some((
                         id,
                         SourceModule {
-                            uri: AssetUri::new(source.uri()).ok(),
-                            syntax: parse_module(source.text()).ok()?,
+                            schema_uri: Some(schema_uri),
+                            uri,
+                            syntax,
+                            package_root: project
+                                .module_link(path)
+                                .map(|module| module.package_root.clone()),
                         },
                     ))
                 })
@@ -309,13 +316,10 @@ impl SourceModules {
             scopes: BTreeMap::new(),
             root: 0,
         };
-        modules.bind_all(|modules, file, node| {
-            let from = modules.uri(file)?.as_str();
-            let target = project.import_target(paths.get(from)?, &import_path(node)?)?;
-            by_uri
-                .get(target.uri())
-                .copied()
-                .filter(|id| modules.files.contains_key(id))
+        modules.bind_all(|_, file, node| {
+            let origin = project.module_link(paths.get(&file)?)?;
+            let target = origin.imports.get(&import_path(node)?)?;
+            file_ids.get(target.as_str()).copied()
         });
         modules
     }
@@ -334,6 +338,14 @@ impl SourceModules {
         self.files.get(&file)?.uri.as_ref()
     }
 
+    pub fn source_uri(&self, file: u32) -> Option<&str> {
+        let module = self.files.get(&file)?;
+        module
+            .schema_uri
+            .as_deref()
+            .or_else(|| module.uri.as_ref().map(AssetUri::as_str))
+    }
+
     pub fn module(&self, file: u32) -> Option<&ast::Module> {
         self.files.get(&file).map(|module| &module.syntax)
     }
@@ -348,6 +360,11 @@ impl SourceModules {
             .into_iter()
             .flatten()
             .map(|(name, symbol)| (name.as_str(), symbol))
+    }
+
+    pub fn public_exports(&self, file: u32) -> impl Iterator<Item = (&str, &SourceBinding)> {
+        self.visible(file)
+            .filter(|(_, binding)| binding.exported == Visibility::Public)
     }
 
     pub fn resolve(&self, file: u32, name: &str) -> Option<&SourceBinding> {
@@ -417,13 +434,13 @@ impl SourceModules {
             let selection = ast::child::<ast::ImportList>(&node);
             let namespace = ast::child::<ast::Name>(&node).map(name);
             for (spelling, binding) in self.visible(target) {
-                if binding.exported < minimum
-                    || binding.visibility == Visibility::Package
-                        && !self.same_package(file, binding.file)
-                {
+                // Visibility belongs to the forwarding module's scope. The original file
+                // identifies the declaration for contracts and source locations.
+                if binding.exported < minimum {
                     continue;
                 }
-                let binding = |mut binding: SourceBinding| {
+                let mut insert = |name| {
+                    let mut binding = binding.clone();
                     if export != Visibility::Private {
                         binding.visibility = binding.visibility.min(export);
                     }
@@ -432,7 +449,20 @@ impl SourceModules {
                     } else {
                         export
                     };
-                    binding
+                    match scope.entry(name) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(binding);
+                        }
+                        Entry::Occupied(mut entry)
+                            if entry.get().file == binding.file
+                                && entry.get().node.range().start == binding.node.range().start
+                                && (entry.get().exported, entry.get().visibility)
+                                    < (binding.exported, binding.visibility) =>
+                        {
+                            entry.insert(binding);
+                        }
+                        Entry::Occupied(_) => {}
+                    }
                 };
                 if let Some(selection) = &selection {
                     for item in selection.items() {
@@ -445,21 +475,15 @@ impl SourceModules {
                         else {
                             continue;
                         };
-                        if export <= self.scopes[&target][spelling].exported {
+                        if export <= binding.exported {
                             let alias = item.alias().map_or(selected, name);
-                            scope
-                                .entry(format!("{alias}{suffix}"))
-                                .or_insert_with(|| binding(self.scopes[&target][spelling].clone()));
+                            insert(format!("{alias}{suffix}"));
                         }
                     }
                 } else if let Some(namespace) = &namespace {
-                    scope
-                        .entry(format!("{namespace}::{spelling}"))
-                        .or_insert_with(|| binding(self.scopes[&target][spelling].clone()));
-                } else if export <= self.scopes[&target][spelling].exported {
-                    scope
-                        .entry(spelling.to_owned())
-                        .or_insert_with(|| binding(self.scopes[&target][spelling].clone()));
+                    insert(format!("{namespace}::{spelling}"));
+                } else if export <= binding.exported {
+                    insert(spelling.to_owned());
                 }
             }
         }
@@ -497,6 +521,16 @@ impl SourceModules {
     }
 
     fn same_package(&self, a: u32, b: u32) -> bool {
+        if let (Some(a), Some(b)) = (
+            self.files
+                .get(&a)
+                .and_then(|file| file.package_root.as_ref()),
+            self.files
+                .get(&b)
+                .and_then(|file| file.package_root.as_ref()),
+        ) {
+            return a == b;
+        }
         fn package(uri: &AssetUri) -> (Option<&str>, Option<&str>) {
             (
                 uri.scheme(),

@@ -2798,7 +2798,6 @@ mod tests {
         mount: &fret_data::patch::MountedBlueprint,
         text: &mut TextLayoutCache,
     ) {
-        use fret_core::layout::DisplayMode;
         use fret_tooling::oracle::{
             LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutSource, OracleVerdict, inspect_layout,
         };
@@ -2819,22 +2818,14 @@ mod tests {
         .issues
         .into_iter()
         .filter(|issue| {
-            if issue.finding.verdict != OracleVerdict::Fail {
-                return false;
-            }
-            match issue.kind {
-                LayoutIssueKind::ZeroWidth | LayoutIssueKind::ZeroHeight => {
-                    // The oracle reads the raw display field. A v1 contents node
-                    // has no box of its own and its children are checked separately.
-                    scene.tree.layout_box_model(issue.node).is_some()
-                        || !scene
-                            .tree
-                            .style(issue.node)
-                            .is_some_and(|style| style.display_mode == DisplayMode::Contents)
-                }
-                LayoutIssueKind::ChildOverflow { .. } | LayoutIssueKind::TextTruncation => true,
-                _ => false,
-            }
+            issue.finding.verdict == OracleVerdict::Fail
+                && matches!(
+                    issue.kind,
+                    LayoutIssueKind::ZeroWidth
+                        | LayoutIssueKind::ZeroHeight
+                        | LayoutIssueKind::ChildOverflow { .. }
+                        | LayoutIssueKind::TextTruncation
+                )
         })
         .collect();
         assert!(

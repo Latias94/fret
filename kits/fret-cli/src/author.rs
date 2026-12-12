@@ -75,7 +75,8 @@ pub(super) fn docs(
     let mut schema = ProjectSchema::with_catalog(tags, catalog);
     if entry.is_some() {
         let uri = files.project_uri(&input)?;
-        let blueprint = if let Some(package) = files.compile_entry(&uri)? {
+        let package = files.compile_entry(&uri)?;
+        let blueprint = if let Some(package) = &package {
             if let Some(issue) = package
                 .diagnostics
                 .iter()
@@ -97,7 +98,13 @@ pub(super) fn docs(
                 Some(name) => compiled.manifest(name)?,
                 None => compiled.manifest_all()?,
             };
-            schema.add(&blueprint, &manifest);
+            if let Some(package) = &package {
+                schema.add_project(package, Some(&manifest))?;
+            } else {
+                schema.add(&blueprint, &manifest);
+            }
+        } else if let Some(package) = &package {
+            schema.add_project(package, None)?;
         }
     } else if template.is_some() {
         return Err("--component requires --entry".into());
@@ -196,6 +203,7 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
                     let code = SourceDiagnosticCode::Syntax(code).as_str();
                     format!("{path}: [{code}] {error}")
                 }
+                FormatError::InvalidFill(fill) => format!("{path}: [{}] {error}", fill.code()),
                 _ => format!("{path}: {error}"),
             }
         })?;

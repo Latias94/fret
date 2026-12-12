@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use fret_core::{
     NodeId, NodeKind, NodeStyle, PointerFilter, UiTree,
-    layout::{Display, Length, Overflow},
+    layout::{Display, DisplayMode, Length, Overflow},
     runtime::AxisSizing,
     semantics::{SemanticsFlags, SemanticsRole},
     text::{TextContent, TextLayoutCache, TextOverflow},
@@ -213,7 +213,12 @@ pub fn inspect_layout_with_file_uris(
         let scroll = tree.scroll_axes(node);
         let intentional = std::array::from_fn(|axis| scroll[axis] || reveals[axis].is_some());
         let mut zero_axes = intentional_zero;
-        if inspect && style.display != Display::Contents {
+        // Contents still participates in traversal. Missing geometry on an ordinary
+        // box remains an InvalidRect finding.
+        let boxless_contents = (style.display == Display::Contents
+            || style.display_mode == DisplayMode::Contents)
+            && tree.layout_box_model(node).is_none();
+        if inspect && !boxless_contents {
             let mut issue = |kind, measurements, overflow_px| {
                 let mut issue = layout_issue(tree, source, node, kind, measurements, file_uris);
                 issue.finding.overflow_px = overflow_px;
