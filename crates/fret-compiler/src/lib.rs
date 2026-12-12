@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 
+pub mod catalog;
 pub mod diagnostics;
 pub mod fmt;
 pub mod manifest;
@@ -167,6 +168,29 @@ pub fn compile_package(
     workspace: Option<&WorkspaceManifest>,
     opts: &CompileOptions,
 ) -> CompileOutput {
+    compile_package_inner(fs, package_root, workspace, opts, None)
+}
+
+/// Compiles a package with a parsed catalog supplied by the host in place of
+/// the root package's `[controls].catalog` file.
+#[must_use]
+pub fn compile_package_with_catalog(
+    fs: &dyn PackageFs,
+    package_root: &str,
+    workspace: Option<&WorkspaceManifest>,
+    opts: &CompileOptions,
+    catalog: &catalog::ControlCatalog,
+) -> CompileOutput {
+    compile_package_inner(fs, package_root, workspace, opts, Some(catalog))
+}
+
+fn compile_package_inner(
+    fs: &dyn PackageFs,
+    package_root: &str,
+    workspace: Option<&WorkspaceManifest>,
+    opts: &CompileOptions,
+    catalog: Option<&catalog::ControlCatalog>,
+) -> CompileOutput {
     let linked = linker::link(fs, package_root, workspace);
     let mut output = CompileOutput {
         diagnostics: linked.diagnostics,
@@ -179,12 +203,15 @@ pub fn compile_package(
         return output;
     };
     output.usage = root.usage.clone();
+    let (catalogs, diagnostics) = catalog::PackageCatalogs::load(fs, &program, catalog);
+    output.diagnostics.extend(diagnostics);
     let checked = typecheck::check(
         fs,
         &program,
         program.emission_modules().to_vec(),
         root.manifest.role,
         &opts.mount_profile,
+        &catalogs,
     );
     output.diagnostics.extend(checked.diagnostics);
     if let Some(usage) = checked.usage.get(program.root) {

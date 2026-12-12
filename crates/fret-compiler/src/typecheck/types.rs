@@ -62,7 +62,7 @@ pub(crate) fn optional(ty: Ty) -> bool {
     ty & NULLABLE_TYPE_BIT != 0
 }
 
-pub(crate) fn nullable(ty: Ty) -> Ty {
+pub(crate) const fn nullable(ty: Ty) -> Ty {
     ty | NULLABLE_TYPE_BIT
 }
 

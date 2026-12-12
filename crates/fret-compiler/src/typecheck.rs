@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod body;
+mod catalog;
 pub(crate) mod expr;
 pub(crate) mod i18n;
 pub(crate) mod nodes;
@@ -27,6 +28,7 @@ use crate::emit::{
 };
 use crate::{
     CompilerDiagnostic, ManifestUsageReport, PackageFs, PackageRole, Severity, blake3_64,
+    catalog::{ControlId, PackageCatalogs},
     linker::LinkedProgram,
 };
 use resources::Resources;
@@ -148,6 +150,7 @@ struct Env {
     node_properties: Option<nodes::NodeProperties>,
     secret_sink_node: Option<&'static str>,
     native_events: nodes::NativeEvents,
+    catalog_control: Option<ControlId>,
     attached_component: Option<(u16, body::Axes)>,
 }
 
@@ -278,6 +281,7 @@ struct Checker<'a> {
     program: &'a LinkedProgram,
     fs: &'a dyn PackageFs,
     profile: &'a MountProfile,
+    catalogs: &'a PackageCatalogs,
     role: PackageRole,
     active_modules: Vec<usize>,
     checked: Checked,
@@ -327,6 +331,7 @@ pub(crate) fn check(
     active_modules: Vec<usize>,
     role: PackageRole,
     profile: &MountProfile,
+    catalogs: &PackageCatalogs,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
     let structure = structure::check_structure(program, &mut diagnostics);
@@ -351,6 +356,7 @@ pub(crate) fn check(
         fs,
         role,
         profile,
+        catalogs,
         active_modules,
         usage,
         diagnostics,

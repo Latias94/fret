@@ -1,20 +1,19 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 use super::{build_standard_catalog, load_descriptor_catalog_json};
+use fret_compiler::PackageFs;
 use fret_data::{
-    ValueKind,
     patch::CustomTagSpec,
-    schema::{
-        ControlPortSpec, DescriptorCatalog, PartPlacement, PartSpec, Placement, PortKind, PropSpec,
-        PropType, TagDescriptor,
-    },
+    schema::{DescriptorCatalog, TagDescriptor},
 };
+
+pub(crate) use fret_compiler::catalog::controller_key;
 
 /// Recommended suffix for catalog files watched by editors.
 pub const CONTROL_CATALOG_SUFFIX: &str = ".fret-controls.json";
@@ -79,17 +78,18 @@ pub fn discover_project_manifest(
     Ok(None)
 }
 
-/// An immutable authoring catalog and corresponding data-only preview registrations.
+/// An immutable authoring catalog and the built-in runtime registrations.
 #[derive(Clone, Debug)]
 pub struct ProjectCatalog {
     controls: Arc<ProjectControls>,
     path: Option<PathBuf>,
+    relative_catalog: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 struct ProjectControls {
     descriptors: DescriptorCatalog,
-    tags: Vec<CustomTagSpec>,
+    source: Option<String>,
     digest: Option<String>,
 }
 
@@ -102,30 +102,14 @@ impl Default for ProjectCatalog {
 impl ProjectCatalog {
     pub(crate) fn standard() -> &'static Self {
         static STANDARD: OnceLock<ProjectCatalog> = OnceLock::new();
-        STANDARD.get_or_init(|| {
-            let tags = fret_base::CONTROL_TAGS
-                .iter()
-                .copied()
-                .chain([
-                    fret_table::DATA_TABLE_TAG,
-                    fret_grid::DATA_GRID_TAG,
-                    fret_inspector::ModelInspectorParts::TAG_SPEC,
-                    fret_inspector::color::ColorPickerParts::STUDIO_TAG,
-                    fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
-                    fret_inspector::asset::ASSET_PICKER_TAG,
-                ])
-                .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
-                .chain(crate::kit_tags::TAGS.iter().copied())
-                .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
-                .collect::<Vec<_>>();
-            Self {
-                controls: Arc::new(ProjectControls {
-                    descriptors: build_standard_catalog(&tags),
-                    tags,
-                    digest: None,
-                }),
-                path: None,
-            }
+        STANDARD.get_or_init(|| Self {
+            controls: Arc::new(ProjectControls {
+                descriptors: build_standard_catalog(standard_tags()),
+                source: None,
+                digest: None,
+            }),
+            path: None,
+            relative_catalog: None,
         })
     }
 
@@ -152,7 +136,6 @@ impl ProjectCatalog {
         };
         let standard = Self::standard();
         let mut descriptors = standard.descriptors().clone();
-        let mut tags = standard.tags().to_vec();
         let mut names: BTreeMap<_, _> = descriptors
             .iter()
             .map(|descriptor| (controller_key(&descriptor.key), identity(descriptor)))
@@ -181,19 +164,22 @@ impl ProjectCatalog {
                 .register(descriptor.clone())
                 .map_err(|error| ProjectCatalogError::new(&path, "E608", error))?;
         }
-        for descriptor in supplied.iter() {
-            tags.push(
-                runtime_tag(descriptor)
-                    .map_err(|error| ProjectCatalogError::new(&path, "E608", error))?,
-            );
-        }
+        let relative_catalog = if override_path.is_none() {
+            manifest
+                .and_then(Path::parent)
+                .and_then(|root| path.strip_prefix(root).ok())
+                .map(Path::to_owned)
+        } else {
+            None
+        };
         Ok(Self {
             controls: Arc::new(ProjectControls {
                 descriptors,
-                tags,
                 digest: Some(crate::sha256(source.as_bytes())),
+                source: Some(source),
             }),
             path: Some(path),
+            relative_catalog,
         })
     }
 
@@ -201,8 +187,32 @@ impl ProjectCatalog {
         &self.controls.descriptors
     }
 
+    /// Runtime behavior registrations compiled into the tooling host. External
+    /// descriptors are retained in `descriptors` and checked by the compiler.
     pub fn tags(&self) -> &[CustomTagSpec] {
-        &self.controls.tags
+        standard_tags()
+    }
+
+    /// Supplies the same catalog snapshot to package compilation and subsequent
+    /// source-backed compilation of the captured inputs.
+    pub fn package_files<'a>(&'a self, fs: &'a impl PackageFs, root: &Path) -> impl PackageFs + 'a {
+        let manifest = root.join(fret_compiler::MANIFEST_FILENAME);
+        let explicit_catalog = self
+            .digest()
+            .filter(|_| self.relative_catalog.is_none())
+            .map(|digest| format!(".fret-{digest}{CONTROL_CATALOG_SUFFIX}"));
+        let catalog = explicit_catalog
+            .as_deref()
+            .map(Path::new)
+            .or(self.relative_catalog.as_deref())
+            .map(|path| root.join(path));
+        CatalogFiles {
+            fs,
+            manifest,
+            catalog,
+            explicit_catalog,
+            source: self.controls.source.as_deref(),
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -236,149 +246,73 @@ fn identity(descriptor: &TagDescriptor) -> String {
     format!("{}::{}", descriptor.package, descriptor.key)
 }
 
-pub(crate) fn controller_key(name: &str) -> String {
-    let name = match name {
-        "base_button" => "button",
-        _ => name,
-    };
-    name.chars()
-        .filter(|character| *character != '_')
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
+fn standard_tags() -> &'static [CustomTagSpec] {
+    static TAGS: OnceLock<Vec<CustomTagSpec>> = OnceLock::new();
+    TAGS.get_or_init(|| {
+        fret_base::CONTROL_TAGS
+            .iter()
+            .copied()
+            .chain([
+                fret_table::DATA_TABLE_TAG,
+                fret_grid::DATA_GRID_TAG,
+                fret_inspector::ModelInspectorParts::TAG_SPEC,
+                fret_inspector::color::ColorPickerParts::STUDIO_TAG,
+                fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+                fret_inspector::asset::ASSET_PICKER_TAG,
+            ])
+            .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
+            .chain(crate::kit_tags::TAGS.iter().copied())
+            .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
+            .collect::<Vec<_>>()
+    })
 }
 
-fn kind(name: &str) -> PropType {
-    let name = name.strip_suffix('?').unwrap_or(name);
-    match name {
-        "Bool" => PropType::Bool,
-        "Int" => PropType::Value(ValueKind::I64),
-        "u64" => PropType::Value(ValueKind::U64),
-        "Number" | "Ratio" | "RatioScale" => PropType::Value(ValueKind::F64),
-        "String" => PropType::Value(ValueKind::Str),
-        "Length" => PropType::Length,
-        "Color" => PropType::Color,
-        list if list.starts_with("List<") => PropType::Value(ValueKind::List),
-        _ => PropType::Any,
+struct CatalogFiles<'a, Fs> {
+    fs: &'a Fs,
+    manifest: PathBuf,
+    catalog: Option<PathBuf>,
+    explicit_catalog: Option<String>,
+    source: Option<&'a str>,
+}
+
+impl<Fs: PackageFs> PackageFs for CatalogFiles<'_, Fs> {
+    fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
+        self.fs.list_dir(dir)
     }
-}
 
-#[derive(Default)]
-struct RuntimeMetadata {
-    names: BTreeSet<&'static str>,
-    properties: Vec<&'static [PropSpec]>,
-    parts: Vec<&'static [PartSpec]>,
-    ports: Vec<&'static [ControlPortSpec]>,
-    routes: Vec<&'static [&'static str]>,
-}
-
-impl RuntimeMetadata {
-    fn name(&mut self, name: &str) -> &'static str {
-        if let Some(&name) = self.names.get(name) {
-            return name;
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let file = Path::new(path);
+        if self.catalog.as_deref() == Some(file) {
+            return Some(self.source?.as_bytes().to_vec());
         }
-        let name = Box::leak(name.to_owned().into_boxed_str());
-        self.names.insert(name);
-        name
+        let bytes = self.fs.read_bytes(path)?;
+        if file != self.manifest || self.explicit_catalog.is_none() {
+            return Some(bytes);
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let Ok(mut manifest) = toml::from_str::<toml::Table>(text) else {
+            // Leave invalid input to the package manifest diagnostics.
+            return Some(bytes);
+        };
+        let controls = manifest
+            .entry("controls".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let Some(controls) = controls.as_table_mut() else {
+            return Some(bytes);
+        };
+        controls.insert(
+            "catalog".into(),
+            toml::Value::String(self.explicit_catalog.clone()?),
+        );
+        Some(toml::to_string(&manifest).ok()?.into_bytes())
     }
 
-    fn routes(&mut self, part: &fret_data::schema::PartDescriptor) -> &'static [&'static str] {
-        let routes = part.routes.iter().map(|route| self.name(route)).collect();
-        intern_slice(&mut self.routes, routes)
+    fn is_symlink_escape(&self, path: &str) -> bool {
+        if self.explicit_catalog.is_some() && self.catalog.as_deref() == Some(Path::new(path)) {
+            return false;
+        }
+        self.fs.is_symlink_escape(path)
     }
-}
-
-fn intern_slice<T: PartialEq>(slices: &mut Vec<&'static [T]>, value: Vec<T>) -> &'static [T] {
-    if value.is_empty() {
-        return &[];
-    }
-    if let Some(&existing) = slices.iter().find(|&&slice| slice == value) {
-        return existing;
-    }
-    let value = Box::leak(value.into_boxed_slice());
-    slices.push(value);
-    value
-}
-
-fn runtime_tag(descriptor: &TagDescriptor) -> Result<CustomTagSpec, &'static str> {
-    // TagSpec copies share static metadata with live mounts. Keep the registrations
-    // in each snapshot and intern only the immutable data required by that ABI.
-    static METADATA: OnceLock<Mutex<RuntimeMetadata>> = OnceLock::new();
-    let mut metadata = METADATA
-        .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|_| "control registration cache is unavailable")?;
-    let properties = descriptor
-        .properties
-        .iter()
-        .map(|property| PropSpec {
-            name: metadata.name(&property.key),
-            kind: kind(&property.kind),
-            required: property.required,
-        })
-        .collect::<Vec<_>>();
-    let parts = descriptor
-        .parts
-        .iter()
-        .filter_map(|part| {
-            let mut parent = || metadata.name(part.parent.as_deref().unwrap_or_default());
-            let placement = match part.placement {
-                Placement::Root => return None,
-                Placement::Descendant => PartPlacement::Descendant,
-                Placement::Child => PartPlacement::DirectChild,
-                Placement::DescendantOf => PartPlacement::DescendantOf(parent()),
-                Placement::ChildOrChildOf => PartPlacement::DirectChildOrChildOf(parent()),
-            };
-            Some(PartSpec {
-                name: metadata.name(&part.id),
-                min_count: part.min as usize,
-                max_count: part.max.map(|maximum| maximum as usize),
-                required_when: part
-                    .required_when
-                    .as_deref()
-                    .map(|name| metadata.name(name)),
-                placement,
-                live_bindings: false,
-                paired_key: part.pair.as_deref().map(|name| metadata.name(name)),
-                role: part.role,
-                routes: metadata.routes(part),
-            })
-        })
-        .collect::<Vec<_>>();
-    let ports = descriptor
-        .ports
-        .iter()
-        .map(|port| ControlPortSpec {
-            phase: port.phase,
-            name: metadata.name(&port.property),
-            default_prop: port.default.as_deref().map(|name| metadata.name(name)),
-            request_action: port.request.as_deref().map(|name| metadata.name(name)),
-            kind: match properties
-                .iter()
-                .find(|property| property.name == port.property)
-                .map(|property| property.kind)
-            {
-                Some(PropType::Bool) => PortKind::Bool,
-                Some(PropType::Value(ValueKind::Str)) => PortKind::String,
-                Some(PropType::Value(ValueKind::I64 | ValueKind::U64 | ValueKind::F64)) => {
-                    PortKind::Number
-                }
-                _ => PortKind::Value,
-            },
-        })
-        .collect::<Vec<_>>();
-    let mut tag = CustomTagSpec::new(metadata.name(&descriptor.key.to_ascii_lowercase()), &[])
-        .with_properties(intern_slice(&mut metadata.properties, properties))
-        .with_parts(intern_slice(&mut metadata.parts, parts))
-        .with_control_metadata(intern_slice(&mut metadata.ports, ports), &[])
-        .with_projected_contract(metadata.name(&descriptor.package), descriptor.contract);
-    if let Some(root) = descriptor
-        .parts
-        .iter()
-        .find(|part| part.placement == Placement::Root)
-    {
-        tag = tag.with_root_part(root.role, metadata.routes(root));
-    }
-    Ok(tag)
 }
 
 #[cfg(test)]

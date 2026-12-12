@@ -13,11 +13,13 @@ editor can both use `check_blueprint` and `check_error` for compiler diagnostics
 `docs::symbol_docs` and `docs::minimal_skin` consume tag descriptors. `ProjectSchema`
 exposes project-wide declarations and manifests.
 
-`project::read_manifest` delegates package validation to `fret-compiler`. Tooling
-uses `toml` to read and remove the authoring-only `[controls]` table before passing
-the manifest to the compiler, whose schema rejects unknown keys. It also uses
-`toml` to rewrite dependency paths and select App entries in the virtual filesystem
-for embedded packages. Both projections preserve the authored manifest on disk.
+`project::read_manifest` delegates package validation to `fret-compiler`.
+`[controls].catalog` names a package-relative descriptor catalog used to check
+custom properties, outputs, events, and control parts. `ProjectCatalog` retains
+the full authoring descriptors for tooling and supplies the selected catalog to
+the compiler through the package input snapshot. An explicit catalog overrides the
+manifest selection in that snapshot. Embedded packages also resolve dependency
+paths and App entries through the virtual filesystem.
 
 Diagnostics can include `related_spans` with `uri`, a byte `span`, and a `message`
 for each supporting location. An edit may include `applicability` with one of

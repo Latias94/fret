@@ -493,16 +493,17 @@ impl Files {
                     })
             },
         );
-        let mut compilation = compile_project(&fs, package, |path| {
-            embedded_uris.borrow().get(path).map_or_else(
-                || {
-                    let physical = resolve_disk(path);
-                    self.project_uri(&physical)
-                        .map_or_else(|_| physical.display().to_string(), |uri| uri.to_string())
-                },
-                ToString::to_string,
-            )
-        })?;
+        let mut compilation =
+            compile_project(&self.catalog.package_files(&fs, package), package, |path| {
+                embedded_uris.borrow().get(path).map_or_else(
+                    || {
+                        let physical = resolve_disk(path);
+                        self.project_uri(&physical)
+                            .map_or_else(|_| physical.display().to_string(), |uri| uri.to_string())
+                    },
+                    ToString::to_string,
+                )
+            })?;
         compilation.set_input_origins(origins.into_inner());
         Some(compilation)
     }

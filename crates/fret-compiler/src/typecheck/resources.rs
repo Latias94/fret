@@ -626,7 +626,7 @@ impl Checker<'_> {
             "text_outline" => field_bound("width", 0.0, 4.0),
             "text_shadow" => {
                 field_bound("blur", 0.0, 4.0)
-                    || ["offset_x", "offset_y"]
+                    || ["x", "y", "offset_x", "offset_y"]
                         .into_iter()
                         .any(|key| field_bound(key, -8.0, 8.0))
             }

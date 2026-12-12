@@ -8,149 +8,14 @@ use super::{
 };
 use crate::Blake3Hasher;
 
-impl Checker<'_> {
-    pub(super) fn check_output_cycles(&mut self) {
-        let mut errors = Vec::new();
-        for (owner, template) in self.checked.owners.iter().enumerate() {
-            let Ok(owner) = u16::try_from(owner) else {
-                break;
-            };
-            let reads = self
-                .checked
-                .output_reads
-                .range((owner, 0)..=(owner, u32::MAX));
-            if reads.clone().next().is_none() {
-                continue;
-            }
-            let bindings = self
-                .checked
-                .bindings
-                .iter()
-                .filter(|binding| binding.owner == owner)
-                .collect::<Vec<_>>();
-            let mut state = BTreeMap::new();
-            let nodes: BTreeMap<_, _> = template
-                .node
-                .descendants()
-                .filter_map(|node| {
-                    if matches!(node.kind(), K::Let | K::State | K::Computed | K::Out) {
-                        for binding in bindings
-                            .iter()
-                            .filter(|binding| binding.span == node.range().start)
-                        {
-                            if let Some(slot) = binding.slot {
-                                state.insert(slot, binding.dag);
-                            }
-                        }
-                    }
-                    (node.kind() == K::Node).then_some((node.range().start, node))
-                })
-                .collect();
-            let slots = reads
-                .clone()
-                .flat_map(|(_, ports)| ports.values().map(|port| port.slot))
-                .collect::<BTreeSet<_>>();
-            let mut dependencies = BTreeMap::new();
-            for (&(_, start), ports) in reads {
-                let Some(node) = nodes.get(&start) else {
-                    continue;
-                };
-                let mut pending = Vec::new();
-                if let Some(actuals) = ast::child::<ast::Actuals>(node) {
-                    let span = actuals.syntax().range();
-                    pending.extend(
-                        bindings
-                            .iter()
-                            .filter(|binding| (span.start..span.end).contains(&binding.span))
-                            .map(|binding| binding.dag),
-                    );
-                }
-                for parent in std::iter::successors(node.parent(), |node| node.parent()) {
-                    let test = match parent.kind() {
-                        K::IfNode => ast::child::<ast::IfCond>(parent)
-                            .map(|cond| cond.syntax().range().start),
-                        K::MatchNode | K::ForSource => Some(parent.range().start),
-                        K::ForNode => ast::child::<ast::ForSource>(parent)
-                            .map(|source| source.syntax().range().start),
-                        _ => None,
-                    };
-                    if let Some(start) = test {
-                        pending.extend(
-                            bindings
-                                .iter()
-                                .filter(|binding| binding.span == start)
-                                .map(|binding| binding.dag),
-                        );
-                    }
-                }
-                let mut seen = BTreeSet::new();
-                let mut inputs = BTreeSet::new();
-                while let Some(id) = pending.pop() {
-                    if !seen.insert(id) {
-                        continue;
-                    }
-                    let Some(dag) = self.checked.dags.get(id as usize) else {
-                        continue;
-                    };
-                    for expr in dag.root.preorder() {
-                        if let ExprKind::Load { opcode, a, .. } = expr.kind {
-                            if opcode == OP_LOAD_PARAM && slots.contains(&a) {
-                                inputs.insert(a);
-                            } else if opcode == OP_LOAD_STATE
-                                && let Some(&next) = state.get(&a)
-                            {
-                                pending.push(next);
-                            }
-                        }
-                    }
-                }
-                for port in ports.values() {
-                    dependencies.insert(port.slot, inputs.clone());
-                }
-            }
-            let mut reverse = BTreeMap::<u16, Vec<u16>>::new();
-            let mut ready = Vec::new();
-            let mut indegree = BTreeMap::new();
-            for (slot, reads) in &dependencies {
-                if reads.is_empty() {
-                    ready.push(*slot);
-                }
-                indegree.insert(*slot, reads.len());
-                for read in reads {
-                    reverse.entry(*read).or_default().push(*slot);
-                }
-            }
-            let mut visited = 0;
-            while let Some(slot) = ready.pop() {
-                visited += 1;
-                for next in reverse.get(&slot).into_iter().flatten() {
-                    if let Some(degree) = indegree.get_mut(next) {
-                        *degree -= 1;
-                        if *degree == 0 {
-                            ready.push(*next);
-                        }
-                    }
-                }
-            }
-            if visited != dependencies.len() {
-                errors.push((template.module, template.node.clone()));
-            }
-        }
-        for (module, node) in errors {
-            self.error(
-                Site {
-                    module,
-                    owner: 0,
-                    scope: Scope::Component,
-                    pseudo: false,
-                },
-                &node,
-                "E216",
-                "cyclic component output dependency",
-            );
-        }
-    }
+mod contexts;
+mod directives;
+mod flow;
+mod handlers;
+mod node;
+mod outputs;
 
+impl Checker<'_> {
     pub(super) fn check_all(&mut self) {
         self.collect_externs();
         let mut deferred = BTreeMap::new();
@@ -417,7 +282,8 @@ impl Checker<'_> {
 
     fn global_value(&mut self, site: Site, node: &SyntaxNode) -> Option<Expr> {
         let env = Env::default();
-        let expected = ast::child::<ast::TypeExpr>(node).and_then(|ast| self.ty(site, &ast, &env));
+        let declared = ast::child::<ast::TypeExpr>(node);
+        let expected = declared.as_ref().and_then(|ast| self.ty(site, ast, &env));
         let is_constant = matches!(node.kind(), K::ConstDecl | K::PureAlias);
         let init_site = site.in_scope(if is_constant || node.kind() == K::ContextDecl {
             Scope::Const
@@ -429,6 +295,8 @@ impl Checker<'_> {
         } else {
             ast::child::<ast::Expr>(node).and_then(|a| self.expr(init_site, &env, a, expected))
         };
+        let init =
+            init.and_then(|value| self.constrain_value(site, node, site.module, declared, value));
         if is_constant {
             if let Some(value) = &init
                 && self.role == PackageRole::Mod
@@ -548,13 +416,16 @@ impl Checker<'_> {
                 }
             }
         }
-        let expected = f.return_type().and_then(|t| self.ty(site, &t, &env));
+        let declared = f.return_type();
+        let expected = declared.as_ref().and_then(|ty| self.ty(site, ty, &env));
         let value = if let Some(block) = f.pure_block() {
             self.pure_block(site, &env, &block, expected)
         } else {
             f.expression()
                 .and_then(|e| self.expr(site, &env, e, expected))
         };
+        let value = value
+            .and_then(|value| self.constrain_value(site, f.syntax(), site.module, declared, value));
         if self.role == PackageRole::Library
             && let Some(value) = value
         {
@@ -743,6 +614,9 @@ impl Checker<'_> {
                 if let Some(default) = p
                     .default_value()
                     .and_then(|value| self.expr(site, &env, value, Some(ty)))
+                    .and_then(|value| {
+                        self.constrain_value(site, p.syntax(), site.module, p.type_expr(), value)
+                    })
                 {
                     self.emit_value(site, p.syntax(), &pname, default, Some(id));
                 }
@@ -771,7 +645,8 @@ impl Checker<'_> {
             .verified_roots
             .get(&declaration)
             .map(|node| node.syntax().range().start);
-        env.wrapped_root = verified_root.zip(RootController::declared(component).or(delegated));
+        env.wrapped_root =
+            verified_root.zip(self.root_controller(site.module, component).or(delegated));
         if let Some(controller) = component
             .wraps()
             .and_then(|w| w.controller())
@@ -802,19 +677,37 @@ impl Checker<'_> {
                 contract.update(&[u8::from(value.writable)]);
             }
             let [a, b, c, d, e, f, g, h, ..] = contract.finalize();
-            self.checked.bus.control_wraps.insert(
-                controller,
-                ControlWrapDesc {
-                    controller_tag_hash: 0,
-                    protocol_hash: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-                    tag_id: 0,
-                    flags: if accepts_secret {
-                        CONTROL_WRAP_FLAG_ACCEPTS_SECRET
-                    } else {
-                        0
-                    },
-                },
+            let protocol_hash = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            let module = &self.program.modules[site.module];
+            let package = &self.program.packages[module.package];
+            let path = module
+                .path
+                .strip_prefix(&package.root)
+                .unwrap_or(&module.path);
+            let identity = format!(
+                "{}/{}::{}",
+                package.manifest.name,
+                path.trim_start_matches('/'),
+                decl_name(component.syntax())
             );
+            self.checked
+                .bus
+                .control_wraps
+                .entry(controller)
+                .or_default()
+                .insert(
+                    (identity, protocol_hash),
+                    ControlWrapDesc {
+                        controller_tag_hash: 0,
+                        protocol_hash,
+                        tag_id: 0,
+                        flags: if accepts_secret {
+                            CONTROL_WRAP_FLAG_ACCEPTS_SECRET
+                        } else {
+                            0
+                        },
+                    },
+                );
         }
         if let Some(body) = component.body() {
             for decl in body.items() {
@@ -909,7 +802,8 @@ impl Checker<'_> {
         decl: &ast::Let,
         retain: bool,
     ) -> Option<()> {
-        let expected = decl.type_expr().and_then(|t| self.ty(site, &t, env));
+        let declared = decl.type_expr();
+        let expected = declared.as_ref().and_then(|ty| self.ty(site, ty, env));
         let expr = decl.expression()?;
         if expected.is_none() && matches!(expr, ast::Expr::Record(_)) {
             self.error(
@@ -920,6 +814,7 @@ impl Checker<'_> {
             );
         }
         let value = self.expr(site, env, expr, expected)?;
+        let value = self.constrain_value(site, decl.syntax(), site.module, declared, value)?;
         if value.ty == TY_NULL_LITERAL && expected.is_none() {
             self.error(
                 site,
@@ -1055,7 +950,17 @@ impl Checker<'_> {
                                         true
                                     }
                                 })
-                        } else if properties.accepts(&n) {
+                        } else if let Some(property) =
+                            properties.catalog_property(self.catalogs, &n)
+                        {
+                            self.catalog_property(
+                                site,
+                                env,
+                                property,
+                                catalog::PropertyInput::Fixed(value),
+                            )
+                            .filter(|value| self.public(site, prop.syntax(), value, &n, true))
+                        } else if properties.accepts(self.catalogs, &n) {
                             if let Some(native) =
                                 native.filter(|p| !matches!(p, NativeProperty::Style))
                             {
@@ -1081,7 +986,12 @@ impl Checker<'_> {
                                 .filter(|value| self.public(site, prop.syntax(), value, &n, true))
                         };
                         if let Some(value) = value {
-                            self.emit_style_value(site, prop.syntax(), &n, value);
+                            let canonical = properties
+                                .catalog_property(self.catalogs, &n)
+                                .map_or(n, |(_, property)| {
+                                    crate::catalog::source_key(&property.key)
+                                });
+                            self.emit_style_value(site, prop.syntax(), &canonical, value);
                         }
                     }
                 }
@@ -1369,13 +1279,15 @@ impl Checker<'_> {
 
     fn local_state(&mut self, site: Site, env: &mut Env, node: &SyntaxNode) {
         let n = decl_name(node);
-        let expected = ast::child::<ast::TypeExpr>(node).and_then(|ty| self.ty(site, &ty, env));
+        let declared = ast::child::<ast::TypeExpr>(node);
+        let expected = declared.as_ref().and_then(|ty| self.ty(site, ty, env));
         let v = if let Some(block) = ast::child::<ast::PureBlock>(node) {
             self.pure_block(site, env, &block, expected)
         } else {
             ast::child::<ast::Expr>(node).and_then(|e| self.expr(site, env, e, expected))
         };
-        if let Some(v) = v
+        if let Some(v) =
+            v.and_then(|value| self.constrain_value(site, node, site.module, declared, value))
             && let Some(id) = self.alloc_slot(site, node, OP_LOAD_STATE)
         {
             let ty = expected.unwrap_or(v.ty);
@@ -1391,829 +1303,6 @@ impl Checker<'_> {
                 self.survivor(site, &n, ty, id);
             }
         }
-    }
-
-    fn if_body(&mut self, site: Site, env: &Env, node: &SyntaxNode) {
-        let Some(cond) = ast::child::<ast::IfCond>(node) else {
-            return;
-        };
-        let (mut yes, mut no) = (env.clone(), env.clone());
-        let value = if let Some(test) = cond.let_condition() {
-            self.if_let(site, &mut yes, &test)
-        } else if let Some(e) = cond.expression() {
-            yes = narrowed(env, &e, true);
-            no = narrowed(env, &e, false);
-            self.condition(site, env, e)
-        } else {
-            None
-        };
-        if let Some(value) = value {
-            self.emit_value(site, cond.syntax(), "if", value, None);
-        }
-        for child in node.children() {
-            match child.kind() {
-                K::Body | K::Handler => self.body(site, &mut yes, &child),
-                K::ElseNode | K::ElseHandler => self.body(site, &mut no, &child),
-                _ => {}
-            }
-        }
-    }
-
-    fn if_let(&mut self, site: Site, env: &mut Env, test: &ast::IfLet) -> Option<Expr> {
-        let scrutinee = self.expr(site, env, test.expression()?, None)?;
-        if !self.public(
-            site,
-            test.syntax(),
-            &scrutinee,
-            "an if let scrutinee",
-            false,
-        ) {
-            return None;
-        }
-        let pat = test.pattern()?;
-        let cases: Vec<_> = pat.cases().collect();
-        if let [case] = cases.as_slice()
-            && let Some(bind) = case.binder()
-        {
-            let n = bind.identifier()?.text().to_owned();
-            if n == "_" || !optional(scrutinee.ty) || scrutinee.ty == TY_NULL_LITERAL {
-                self.error(
-                    site,
-                    test.syntax(),
-                    "E206",
-                    "if let binding requires a nullable value and a named binder",
-                );
-                return None;
-            }
-            env.bind(
-                n,
-                unary(base(scrutinee.ty), OP_UNWRAP_OPT, 0, scrutinee.clone()),
-            );
-            return Some(unary(
-                TY_BOOL_ID,
-                OP_PURE_ARITH,
-                crate::emit::dag::ARITH_NOT,
-                unary(TY_BOOL_ID, OP_IS_NULL, 0, scrutinee),
-            ));
-        }
-        self.pattern(site, env, &pat, &scrutinee)
-            .map(|(test, _)| test)
-    }
-
-    fn match_body(&mut self, site: Site, env: &Env, node: &SyntaxNode) {
-        let Some(e) = ast::child::<ast::Expr>(node) else {
-            return;
-        };
-        let Some(value) = self.expr(site, env, e, None) else {
-            return;
-        };
-        if !self.public(site, node, &value, "a match scrutinee", false) {
-            return;
-        }
-        let arms = node
-            .children()
-            .filter(|n| matches!(n.kind(), K::NodeArm | K::HandlerArm))
-            .collect::<Vec<_>>();
-        let value = if node.kind() == K::MatchHandler {
-            let Some(slot) = self.alloc_slot(site, node, OP_LOAD_STATE) else {
-                return;
-            };
-            let ty = value.ty;
-            self.emit_value(site, node, "match", value, Some(slot));
-            load(ty, OP_LOAD_STATE, slot, 0)
-        } else {
-            self.emit_value(site, node, "match", value.clone(), None);
-            value
-        };
-        let mut patterns = Vec::new();
-        let count = arms.len();
-        for arm in arms {
-            let mut env = env.clone();
-            if let Some(pat) = ast::child::<ast::Pattern>(&arm)
-                && let Some((cond, typed)) = self.pattern(site, &mut env, &pat, &value)
-            {
-                self.emit_value(site, &arm, "arm", cond, None);
-                patterns.push((pat, typed));
-            }
-            self.body(site, &mut env, &arm);
-        }
-        if patterns.len() == count {
-            self.check_match(site, node, value.ty, &patterns);
-        }
-    }
-
-    fn for_node(&mut self, site: Site, env: &Env, for_node: &ast::ForNode) -> Option<()> {
-        let source = for_node.source()?;
-        let virtualization = source.virtualization();
-        let mut bounds = for_node.directives().filter(|directive| {
-            directive.builtin() == Some(fret_syntax::BuiltinDirective::Bounded)
-        });
-        if let Some(bound) = bounds.next() {
-            let limit = bound.payload().and_then(|payload| {
-                let mut arguments = payload.arguments();
-                let arg = arguments.next()?;
-                (arguments.next().is_none() && arg.key().is_some_and(|name| key(&name) == "max"))
-                    .then_some(arg)
-            });
-            let limit = limit.and_then(|arg| {
-                let value = tokens::fold(self.expr(site, env, arg.value()?, Some(TY_INT_ID))?);
-                (value.ty == TY_INT_ID && scalar(&value).is_some_and(|bits| (bits as i64) > 0))
-                    .then_some((arg, value))
-            });
-            if let Some((arg, value)) = limit
-                && bounds.next().is_none()
-                && source.virtualization().is_none()
-            {
-                self.emit_value(site, arg.syntax(), "@bounded:max", value, None);
-            } else {
-                self.error(
-                    site,
-                    bound.syntax(),
-                    "E205",
-                    "@bounded requires one static positive Int maximum on an eager loop",
-                );
-            }
-        }
-        let grid = if let Some(virtualization) = &virtualization {
-            self.virtual_grid(site, for_node, virtualization)?
-        } else {
-            false
-        };
-        let value = if let Some(virtualization) = &virtualization {
-            self.directive(site, env, virtualization);
-            self.expr(
-                site,
-                env,
-                virtualization.payload()?.virtual_adapter()?,
-                None,
-            )?
-        } else {
-            self.expr(site, env, source.iterable()?, None)?
-        };
-        if !self.public(site, source.syntax(), &value, "iteration", false) {
-            return None;
-        }
-        let Some(ty) = self.checked.types.list_elem(value.ty).filter(|_| {
-            !optional(value.ty)
-                && self
-                    .checked
-                    .types
-                    .get(value.ty)
-                    .is_some_and(|nominal| nominal.adapter == virtualization.is_some())
-        }) else {
-            self.error(
-                site,
-                source.syntax(),
-                "E205",
-                "iteration requires a list or a virtual adapter",
-            );
-            return None;
-        };
-        let (ty, index_ty) = if grid {
-            let cell = self.checked.types.virtual_cell(ty);
-            let cell = self.type_result(cell, site, source.syntax())?;
-            let index = self.checked.types.tuple([TY_INT_ID, TY_INT_ID]);
-            (cell, self.type_result(index, site, source.syntax())?)
-        } else {
-            (ty, TY_INT_ID)
-        };
-        self.emit_value(site, source.syntax(), "for", value, None);
-        let mut env = env.clone();
-        let mut slots = [None; 2];
-        for ((slot, ty), pat) in slots
-            .iter_mut()
-            .zip([ty, index_ty])
-            .zip(for_node.patterns())
-        {
-            let id = self.alloc_slot(site, pat.syntax(), OP_LOAD_PARAM)?;
-            self.bind_pattern(site, &mut env, &pat, load(ty, OP_LOAD_PARAM, id, 0));
-            if !pat
-                .binder()
-                .is_some_and(|binder| binder.identifier().is_none())
-            {
-                *slot = Some(id);
-            }
-        }
-        self.checked
-            .loop_slots
-            .insert((site.owner, for_node.syntax().range().start), slots);
-        if let Some(e) = source.key_expression()
-            && let Some(key) = self.expr(site, &env, e, None)
-            && self.public(site, source.syntax(), &key, "a retained list key", true)
-        {
-            let discrete = self.checked.types.get(key.ty).is_some_and(|n| {
-                n.kind == NominalTypeKind::Enum && n.members.len() == n.units.len()
-            });
-            if optional(key.ty)
-                || !discrete && !matches!(key.ty, TY_U64_ID | TY_INT_ID | TY_STRING_ID)
-            {
-                self.error(
-                    site,
-                    source.syntax(),
-                    "E205",
-                    "iteration key must be a non-null discrete key",
-                );
-            }
-            self.emit_value(site, source.syntax(), "key", key, None);
-        }
-        if let Some(body) = for_node.body() {
-            self.body(site, &mut env, body.syntax());
-        }
-        Some(())
-    }
-
-    fn virtual_grid(
-        &mut self,
-        site: Site,
-        for_node: &ast::ForNode,
-        directive: &ast::DirectiveAttachment,
-    ) -> Option<bool> {
-        let options: BTreeSet<_> = directive
-            .payload()?
-            .virtual_options()
-            .filter_map(|option| option.key().map(|name| key(&name)))
-            .collect();
-        let has = |name: &str| options.contains(name);
-        let grid_options = [
-            "row_extent",
-            "col_extent",
-            "cols",
-            "frozen_rows",
-            "frozen_cols",
-        ]
-        .into_iter()
-        .any(has);
-        let viewport = for_node
-            .syntax()
-            .parent()
-            .and_then(SyntaxNode::parent)
-            .and_then(|node| ast::Node::cast(node.clone()));
-        let grid = if let Some(viewport) =
-            viewport.filter(|node| node.name().is_some_and(|tag| name(&tag) == "scroll_view"))
-        {
-            let axis = viewport
-                .actuals()
-                .into_iter()
-                .flat_map(|actuals| actuals.arguments().collect::<Vec<_>>())
-                .find(|arg| arg.key().is_some_and(|name| key(&name) == "axis"));
-            match axis.and_then(|arg| arg.expression().or_else(|| arg.binding()?.expression())) {
-                Some(ast::Expr::DotEnum(axis)) => {
-                    axis.member().is_some_and(|name| name.text() == "both")
-                }
-                None => false,
-                Some(_) => {
-                    self.error(
-                        site,
-                        directive.syntax(),
-                        "E307",
-                        "a virtual scroll viewport requires a static axis",
-                    );
-                    return None;
-                }
-            }
-        } else {
-            grid_options
-        };
-        if (grid && (!has("row_extent") || !has("col_extent") || has("extent")))
-            || (!grid && grid_options)
-        {
-            self.error(
-                site,
-                directive.syntax(),
-                "E307",
-                "virtual extent and frozen bands must match the viewport axes",
-            );
-            return None;
-        }
-        Some(grid)
-    }
-
-    fn node(&mut self, site: Site, env: &Env, node: &ast::Node) {
-        let Some(path) = node.name() else {
-            return;
-        };
-        let n = name(&path);
-        let callee = self.program.resolve(site.module, &n).and_then(|symbol| {
-            ast::Component::cast(symbol.node.clone()).map(|comp| (symbol.module, comp))
-        });
-        let start = node.syntax().range().start;
-        let delegated = env
-            .wrapped_root
-            .filter(|&(root, _)| root == start)
-            .map(|(_, controller)| controller);
-        let node_properties = if let Some((module, callee)) = &callee {
-            self.forwarded_properties(*module, callee, delegated)
-        } else {
-            let host_part = env
-                .wrapped_root
-                .is_some_and(|(_, control)| control == RootController::Host)
-                && node.parts().next().is_some();
-            NodeProperties::for_node(&n, delegated.or(host_part.then_some(RootController::Host)))
-        };
-        let controller = node_properties.controller;
-        let mut generics = if let Some((_, comp)) = &callee {
-            comp.type_params()
-                .map(|p| p.names().map(|t| t.text().to_owned()).collect::<Vec<_>>())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let mut callee_env = Env::default();
-        if callee.is_some() {
-            let Some(subst) = self.explicit_type_arguments(site, env, &path, &generics) else {
-                return;
-            };
-            callee_env.subst = subst;
-        }
-        let params: BTreeMap<_, _> = callee
-            .as_ref()
-            .and_then(|(_, comp)| comp.parameters())
-            .into_iter()
-            .flat_map(|params| {
-                params
-                    .parameters()
-                    .filter(|p| p.mode() != ast::ParamMode::RootProps)
-                    .map(|p| (decl_name(p.syntax()), p))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let has_root = callee
-            .as_ref()
-            .is_some_and(|(_, component)| has_root_props(component));
-        let mut seen: BTreeMap<String, Expr> = BTreeMap::new();
-        if let Some(actuals) = node.actuals() {
-            for actual in actuals.arguments() {
-                let k = actual.key().map(|k| key(&k)).unwrap_or_else(|| {
-                    match n.as_str() {
-                        "text" => "text",
-                        "rich_text" => "rich_text",
-                        "icon" => "icon",
-                        "image" => "src",
-                        "spacer" => "len",
-                        _ => "",
-                    }
-                    .to_owned()
-                });
-                if (callee.is_some() && !has_root && !params.contains_key(&k))
-                    || (n == "button" && (k == "arg" || k.starts_with("on_")))
-                {
-                    self.error(
-                        site,
-                        actual.syntax(),
-                        "E408",
-                        format!("unknown argument `{k}`"),
-                    );
-                    continue;
-                }
-                if seen.contains_key(&k) {
-                    let code = if params.contains_key(&k) {
-                        "E207"
-                    } else {
-                        "E_DUPLICATE_PROP"
-                    };
-                    self.error(
-                        site,
-                        actual.syntax(),
-                        code,
-                        format!("duplicate argument `{k}`"),
-                    );
-                    continue;
-                }
-                if matches!(
-                    n.as_str(),
-                    "row" | "col" | "flow" | "grid" | "stack" | "frame"
-                ) && k == "src"
-                {
-                    self.error(
-                        site,
-                        actual.syntax(),
-                        "E205",
-                        "use `bg_image` to paint an image on a layout container",
-                    );
-                    continue;
-                }
-                let bound_value_port = k == "value" && actual.binding().is_some();
-                if actual.key().is_some()
-                    && !params.contains_key(&k)
-                    && !bound_value_port
-                    && !self.validate_property(site, actual.syntax(), node_properties, &k)
-                {
-                    continue;
-                }
-                let native = controller
-                    .and_then(|control| control.property(&k))
-                    .filter(|_| !params.contains_key(&k));
-                let expected_asset = (k == "icon").then_some(TY_ASSET_ICON_ID);
-                let secret_sink = match (n.as_str(), k.as_str()) {
-                    ("text", "text" | "value" | "content") => Some(TY_STRING_ID),
-                    ("rich_text", "rich_text" | "text" | "value" | "content") => {
-                        Some(TY_RICH_TEXT_ID)
-                    }
-                    ("TextInput" | "text_input" | "TextArea" | "text_area", "value" | "text") => {
-                        Some(TY_STRING_ID)
-                    }
-                    _ => None,
-                };
-                let ast_value = actual
-                    .expression()
-                    .or_else(|| actual.binding().and_then(|b| b.expression()));
-                if n == "render_slot" && k == "id" {
-                    if actual
-                        .binding()
-                        .is_some_and(|binding| binding.mode() != Some(ast::BindingMode::Read))
-                    {
-                        self.error(
-                            site,
-                            actual.syntax(),
-                            "E407",
-                            "render_slot id is a read-only property",
-                        );
-                        continue;
-                    }
-                    if let Some(value) =
-                        ast_value.and_then(|value| self.expr(site, env, value, Some(TY_INT_ID)))
-                    {
-                        if scalar(&value).is_some_and(|bits| u32::try_from(bits as i64).is_err()) {
-                            self.error(
-                                site,
-                                actual.syntax(),
-                                "E205",
-                                "render_slot id must fit in u32",
-                            );
-                        }
-                        self.emit_value(site, actual.syntax(), &k, value.clone(), None);
-                        seen.insert(k, value);
-                    }
-                    continue;
-                }
-                let value = if let Some(param) = params.get(&k)
-                    && let Some(decl_ty) = param.type_expr()
-                    && let Some((module, _)) = &callee
-                {
-                    let inner = Site {
-                        module: *module,
-                        ..site
-                    };
-                    if let Some(pattern) = InferencePattern::new(
-                        self.program,
-                        *module,
-                        &decl_ty,
-                        &generics,
-                        &callee_env.subst,
-                    ) {
-                        self.actual_value(site, env, &actual, ast_value, None)
-                            .and_then(|value| {
-                                pattern.infer(&self.checked.types, value.ty, &mut callee_env.subst);
-                                let expected = self.ty(inner, &decl_ty, &callee_env)?;
-                                self.assign_actual(site, &actual, value, expected)
-                            })
-                    } else {
-                        self.ty(inner, &decl_ty, &callee_env).and_then(|expected| {
-                            self.actual_value(site, env, &actual, ast_value, Some(expected))
-                        })
-                    }
-                } else if actual
-                    .binding()
-                    .and_then(|binding| binding.mode())
-                    .is_some_and(|mode| mode != ast::BindingMode::Read)
-                {
-                    self.actual_value(site, env, &actual, ast_value, None)
-                } else if let Some(e) = ast_value.clone()
-                    && let Some(native) = native.filter(|p| !matches!(p, NativeProperty::Style))
-                    && secret_sink.is_none()
-                {
-                    self.expr(site, env, e, native.hint())
-                } else if let Some(e) = ast_value {
-                    let expected = if (matches!(
-                        n.as_str(),
-                        "grid" | "scroll" | "scroll_view" | "scroll-view"
-                    ) || callee.is_some())
-                        && matches!(k.as_str(), "cols" | "rows")
-                    {
-                        self.track_list_ty(site, actual.syntax())
-                    } else if matches!(&e, ast::Expr::Literal(_)) {
-                        secret_sink.or(expected_asset)
-                    } else {
-                        expected_asset
-                    };
-                    if actual.key().is_none() || bound_value_port || node_properties.accepts(&k) {
-                        self.property(site, env, &k, e, expected, secret_sink.is_none())
-                    } else {
-                        self.expr(site, env, e, None)
-                    }
-                } else {
-                    self.actual_value(site, env, &actual, None, None)
-                };
-                let Some(value) = value else {
-                    continue;
-                };
-                if let Some(native) = native
-                    && secret_sink.is_none()
-                    && !self.validate_native_property(site, actual.syntax(), &k, native, &value)
-                {
-                    continue;
-                }
-                if let Some(ty) = secret_sink {
-                    let inner = self
-                        .checked
-                        .types
-                        .secret_inner(value.ty)
-                        .unwrap_or(value.ty);
-                    if self.is_any_nullable(value.ty)
-                        || inner != ty && !(ty == TY_RICH_TEXT_ID && inner == TY_STRING_ID)
-                    {
-                        self.error(
-                            site,
-                            actual.syntax(),
-                            "E205",
-                            "text content has an incompatible or nullable type",
-                        );
-                    }
-                } else if !params.contains_key(&k) {
-                    self.public(site, actual.syntax(), &value, &k, true);
-                }
-                if params.contains_key(&k) {
-                    self.emit_value(site, actual.syntax(), &k, value.clone(), None);
-                } else {
-                    self.emit_style_value(site, actual.syntax(), &k, value.clone());
-                }
-                seen.insert(k, value);
-            }
-        }
-        if n == "host_slot"
-            && (seen
-                .get("key")
-                .and_then(super::expr::text)
-                .is_none_or(str::is_empty)
-                || seen.contains_key("id"))
-        {
-            self.error(
-                site,
-                node.syntax(),
-                "E205",
-                "host_slot requires a non-empty literal key",
-            );
-        }
-        for (name, param) in &params {
-            if param.mode() == ast::ParamMode::Input
-                && param.default_value().is_none()
-                && !seen.contains_key(name)
-            {
-                self.error(
-                    site,
-                    node.syntax(),
-                    "E408",
-                    format!("missing required parameter `{name}`"),
-                );
-            }
-        }
-        let mut inputs = NativeInputs::default();
-        for item in node.actuals().iter().flat_map(ast::Actuals::items) {
-            match item {
-                ast::PropertyArgument::Spread(_) => inputs.spread(&env.root_native_inputs),
-                ast::PropertyArgument::Argument(actual) => {
-                    if let Some(name) = actual.key().map(|name| key(&name))
-                        && !params.contains_key(&name)
-                        && let Some(value) = seen.get(&name)
-                    {
-                        inputs.apply(self, &name, Some(value));
-                    }
-                }
-            }
-        }
-        let mut attached_component = None;
-        if let Some((module, callee)) = callee {
-            if let Some(body) = node.body() {
-                self.body_native_inputs(&mut inputs, body.syntax(), &[]);
-            }
-            generics.retain(|t| !callee_env.subst.contains_key(t));
-            if generics.is_empty() {
-                if let Some(owner) = self.component(
-                    Site { module, ..site },
-                    &callee,
-                    callee_env.subst,
-                    delegated,
-                    if has_root {
-                        inputs.clone()
-                    } else {
-                        NativeInputs::default()
-                    },
-                ) {
-                    attached_component = Some(owner);
-                    if let Some(&(width, height)) = self.secret_layout_requirements.get(&owner) {
-                        let (parent_w, parent_h) = env.parent_axes;
-                        self.require_secret_axes(
-                            site,
-                            node.syntax(),
-                            (
-                                if width { parent_w } else { Axis::Extrinsic },
-                                if height { parent_h } else { Axis::Extrinsic },
-                            ),
-                        );
-                    }
-                    self.checked
-                        .component_calls
-                        .insert((site.owner, start), owner);
-                }
-            } else {
-                self.error(
-                    site,
-                    node.syntax(),
-                    "E201",
-                    format!(
-                        "cannot infer component type arguments {}",
-                        generics.join(", ")
-                    ),
-                );
-            }
-        }
-        let single_line_input = matches!(n.as_str(), "TextInput" | "text_input");
-        let input = single_line_input || matches!(n.as_str(), "TextArea" | "text_area");
-        let secret_sink_node = match n.as_str() {
-            "text" => Some("text"),
-            "rich_text" => Some("rich_text"),
-            "TextInput" | "text_input" => Some("text_input"),
-            "TextArea" | "text_area" => Some("text_area"),
-            _ => None,
-        };
-        let text_secret = (input || matches!(n.as_str(), "text" | "rich_text"))
-            && seen.iter().any(|(n, v)| {
-                matches!(n.as_str(), "text" | "rich_text" | "value" | "content")
-                    && self.checked.types.taint(v.ty) == Taint::OuterSecret
-            });
-        let (parent_w, parent_h) = env.parent_axes;
-        let axis = |key, parent| {
-            seen.get(key)
-                .or_else(|| seen.get("size"))
-                .map_or(Axis::Intrinsic, |value| extrinsic(value, parent))
-        };
-        let (width, height) = (axis("w", parent_w), axis("h", parent_h));
-        let wrapped = env.secret_host_root.filter(|(root, _)| *root == start);
-        let one_line = match seen.get("max_lines") {
-            Some(max_lines) if max_lines.ty != TY_NULL_LITERAL => scalar(max_lines) == Some(1),
-            _ => {
-                single_line_input
-                    || wrapped.is_some_and(|(_, single_line)| single_line)
-                    || seen.get("truncate").and_then(scalar) == Some(1)
-            }
-        };
-        if text_secret || wrapped.is_some() {
-            let height = if one_line { Axis::Extrinsic } else { height };
-            if self.require_secret_axes(site, node.syntax(), (width, height)) {
-                self.checked.secret_hosts.insert((site.owner, start));
-            }
-        }
-        let directives = super::structure::node_directives(node);
-        if let Some(anchor) = directives
-            .iter()
-            .find(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::AnchorTo))
-            && !directives
-                .iter()
-                .any(|directive| directive.builtin() == Some(fret_syntax::BuiltinDirective::Portal))
-        {
-            self.error(
-                site,
-                anchor.syntax(),
-                "E310",
-                "@anchor_to requires @portal on the same node",
-            );
-        }
-        for directive in node.directives() {
-            self.directive(site, env, &directive);
-        }
-        if let Some(body) = node.body() {
-            let mut events = BTreeSet::new();
-            for handler in body.syntax().children().filter_map(ast::On::cast) {
-                if let Some(event) = handler.event().and_then(|event| event.identifier())
-                    && !events.insert(event.text().to_owned())
-                {
-                    self.error(
-                        site,
-                        handler.syntax(),
-                        "E207",
-                        format!("duplicate event handler `{}`", event.text()),
-                    );
-                }
-            }
-            let mut env = env.clone();
-            env.node_properties = Some(node_properties);
-            env.secret_sink_node = secret_sink_node;
-            env.native_events = NativeEvents::default();
-            env.attached_component = attached_component.map(|owner| (owner, env.parent_axes));
-            env.parent_axes = if let Some((owner, parent)) = env.attached_component {
-                self.slot_parent_axes(owner, String::new(), parent)
-            } else if seen.get("display").and_then(scalar) == Some(blake3_64(b"contents")) {
-                env.parent_axes
-            } else {
-                child_axes(&n, &seen, (width, height))
-            };
-            let native = controller.filter(|_| attached_component.is_none() && !events.is_empty());
-            let mut handlers = Vec::new();
-            let first = self.checked.bindings.len();
-            self.body_with_handlers(site, &mut env, body.syntax(), native.map(|_| &mut handlers));
-            if !text_secret
-                && wrapped.is_none()
-                && secret_sink_node.is_some()
-                && self.checked.bindings[first..].iter().any(|binding| {
-                    binding.owner == site.owner
-                        && matches!(
-                            binding.name.as_str(),
-                            "text" | "rich_text" | "value" | "content"
-                        )
-                        && self
-                            .checked
-                            .dags
-                            .get(binding.dag as usize)
-                            .is_some_and(|dag| {
-                                self.checked.types.taint(dag.root.ty) == Taint::OuterSecret
-                            })
-                })
-            {
-                let height = if one_line { Axis::Extrinsic } else { height };
-                if self.require_secret_axes(site, node.syntax(), (width, height)) {
-                    self.checked.secret_hosts.insert((site.owner, start));
-                }
-            }
-            self.body_native_inputs(&mut inputs, body.syntax(), &self.checked.bindings[first..]);
-            if let Some(controller) = native {
-                let events = self.native_events(site.owner, controller, &inputs, body.syntax());
-                for (handler, mut env) in handlers {
-                    env.native_events = events;
-                    self.on(site, &env, &handler);
-                }
-            }
-        }
-        if !inputs.is_empty() {
-            self.native_node_inputs.insert((site.owner, start), inputs);
-        }
-    }
-
-    fn body_native_inputs(
-        &self,
-        inputs: &mut NativeInputs,
-        body: &SyntaxNode,
-        bindings: &[ValueBinding],
-    ) {
-        for property in body.children().filter_map(ast::Property::cast) {
-            if let Some(name) = property.key() {
-                let start = property.syntax().range().start;
-                let value = bindings
-                    .iter()
-                    .find(|binding| binding.span == start)
-                    .and_then(|binding| self.checked.dags.get(binding.dag as usize))
-                    .map(|dag| &dag.root);
-                inputs.apply(self, &key(&name), value);
-            }
-        }
-        for block in body.children().filter_map(ast::WhenBlock::cast) {
-            self.body_native_inputs(inputs, block.syntax(), &[]);
-        }
-    }
-
-    fn forwarded_properties(
-        &self,
-        mut module: usize,
-        component: &ast::Component,
-        mut controller: Option<RootController>,
-    ) -> NodeProperties {
-        let mut component = component.clone();
-        while let Some(root) = self
-            .checked
-            .structure
-            .verified_roots
-            .get(&(module, component.syntax().range().start))
-        {
-            controller = RootController::declared(&component).or(controller);
-            let Some(tag) = root.name().map(|n| name(&n)) else {
-                break;
-            };
-            let Some((origin, callee)) = self.program.resolve(module, &tag).and_then(|symbol| {
-                Some((symbol.module, ast::Component::cast(symbol.node.clone())?))
-            }) else {
-                return NodeProperties::for_node(&tag, controller);
-            };
-            (module, component) = (origin, callee);
-        }
-        NodeProperties::STYLES
-    }
-
-    fn validate_property(
-        &mut self,
-        site: Site,
-        node: &SyntaxNode,
-        properties: NodeProperties,
-        name: &str,
-    ) -> bool {
-        if properties.closed && !properties.accepts(name) {
-            self.error(
-                site,
-                node,
-                "E205",
-                format!("unknown built-in property `{name}`"),
-            );
-            return false;
-        }
-        true
     }
 
     fn require_secret_axes(
@@ -2237,7 +1326,7 @@ impl Checker<'_> {
         true
     }
 
-    fn actual_value(
+    pub(super) fn actual_value(
         &mut self,
         site: Site,
         env: &Env,
@@ -2508,264 +1597,6 @@ impl Checker<'_> {
         Some(value)
     }
 
-    fn provide(&mut self, site: Site, env: &Env, provide: &ast::Provide) -> Option<()> {
-        let n = provide.context().map(|n| name(&n))?;
-        let (context, ty, ..) = self.context_type(site, &n, provide.syntax())?;
-        let value = match provide.binding_mode() {
-            Some(ast::BindingMode::Forward) => {
-                self.forward(site, env, provide.expression()?, Some(ty))?
-            }
-            Some(ast::BindingMode::Write) => {
-                let place = self.place(site, env, &provide.writable()?)?;
-                if !self.exact_channel_type(site, provide.syntax(), place.ty, ty) {
-                    return None;
-                }
-                place
-            }
-            _ => self.expr(site, env, provide.expression()?, Some(ty))?,
-        };
-        self.checked.context_records.insert(
-            (site.owner, provide.syntax().range().start),
-            (context, None),
-        );
-        self.emit_value(site, provide.syntax(), &n, value, None);
-        Some(())
-    }
-
-    fn context_type(
-        &mut self,
-        site: Site,
-        n: &str,
-        node: &SyntaxNode,
-    ) -> Option<(u16, Ty, Site, ast::ContextDecl)> {
-        let Some((module, decl)) = self
-            .program
-            .resolve(site.module, n)
-            .and_then(|symbol| Some((symbol.module, ast::ContextDecl::cast(symbol.node.clone())?)))
-        else {
-            self.error(site, node, "E202", format!("unknown context `{n}`"));
-            return None;
-        };
-        let origin = (module, decl.syntax().range().start);
-        let declaration = Site { module, ..site };
-        let ty = self.ty(declaration, &decl.type_expr()?, &Env::default())?;
-        let id = match self.contexts.get(&origin) {
-            Some(&id) => id,
-            None => {
-                let id = self.alloc_slot(site, node, OP_LOAD_CONTEXT)?;
-                self.contexts.insert(origin, id);
-                id
-            }
-        };
-        Some((id, ty, declaration, decl))
-    }
-
-    fn consume(&mut self, site: Site, env: &mut Env, consume: &ast::Consume) -> Option<()> {
-        let n = consume.context().map(|n| name(&n))?;
-        let (context, ty, declaration, decl) = self.context_type(site, &n, consume.syntax())?;
-        if let Some(annotation) = consume.type_expr() {
-            let annotated = self.ty(site, &annotation, env)?;
-            if !self.exact_channel_type(site, annotation.syntax(), annotated, ty) {
-                return None;
-            }
-        }
-        let default = if let Some(value) = consume.default_value() {
-            self.expr(site, env, value, Some(ty))
-        } else {
-            decl.default_value().and_then(|value| {
-                self.expr(
-                    declaration.in_scope(Scope::Const),
-                    &Env::default(),
-                    value,
-                    Some(ty),
-                )
-            })
-        };
-        let id = self.alloc_slot(site, consume.syntax(), OP_LOAD_PARAM)?;
-        if let Some(value) = &default {
-            self.emit_value(site, consume.syntax(), &n, value.clone(), Some(id));
-        }
-        let local_name = consume.local_name().map(|n| name(&n))?;
-        self.checked.context_records.insert(
-            (site.owner, consume.syntax().range().start),
-            (context, Some(id)),
-        );
-        env.locals.insert(
-            local_name,
-            Local {
-                value: load(ty, OP_LOAD_CONTEXT, id, 0),
-                channel: Some(id),
-                unbacked: default.is_none(),
-                writable: consume.is_inout(),
-            },
-        );
-        Some(())
-    }
-
-    fn emit_action(&mut self, site: Site, env: &Env, emit: &ast::EmitOp) -> Option<()> {
-        if let Some(target) = emit.channel_target() {
-            let mut places = target.places();
-            let first = places.next()?;
-            let value = self.place(site, env, &first)?;
-            let ty = value.ty;
-            self.emit_value(site, first.syntax(), "place", value, None);
-            for place in places {
-                let actual = self.place(site, env, &place)?;
-                if !self.exact_channel_type(site, place.syntax(), actual.ty, ty) {
-                    return None;
-                }
-                self.emit_value(site, place.syntax(), "place", actual, None);
-            }
-            if let Some(value) = emit
-                .write_value()
-                .and_then(|e| self.expr(site, env, e, Some(ty)))
-            {
-                self.emit_value(site, emit.syntax(), "write_intent", value, None);
-            }
-            return Some(());
-        }
-        let n = emit.action().map(|n| name(&n))?;
-        let action = self
-            .program
-            .resolve(site.module, &n)
-            .and_then(|symbol| ast::Action::cast(symbol.node.clone()).map(|a| (symbol.module, a)));
-        let fields = if let Some((module, decl)) = action {
-            let host = decl
-                .host_name()
-                .and_then(string)
-                .unwrap_or_else(|| decl_name(decl.syntax()));
-            self.checked
-                .emit_targets
-                .insert((site.owner, emit.syntax().range().start), host);
-            self.payload_arguments(Site { module, ..site }, &Env::default(), decl.payload())?
-        } else {
-            let event = n.strip_prefix("self::").unwrap_or(&n);
-            let Some(fields) = self.events.get(&(site.owner, event.to_owned())) else {
-                self.error(
-                    site,
-                    emit.syntax(),
-                    "E202",
-                    format!("unknown action or event `{n}`"),
-                );
-                return None;
-            };
-            fields.clone()
-        };
-        if fields.first().is_some_and(|(name, _)| name.is_some()) {
-            self.checked
-                .named_emits
-                .insert((site.owner, emit.syntax().range().start));
-        }
-        let mut written = BTreeSet::new();
-        for (i, arg) in emit.arguments().enumerate() {
-            let Some((index, ty)) = port_argument(&fields, arg.key(), i) else {
-                self.error(
-                    site,
-                    arg.syntax(),
-                    "E205",
-                    "unknown action or event payload argument",
-                );
-                return None;
-            };
-            if !written.insert(index) {
-                self.error(
-                    site,
-                    arg.syntax(),
-                    "E207",
-                    "duplicate action or event payload argument",
-                );
-                return None;
-            }
-            let value = self.expr(site, env, arg.value()?, Some(ty))?;
-            self.emit_value(site, arg.syntax(), &n, value, u16::try_from(index).ok());
-        }
-        if written.len() != fields.len() {
-            self.error(
-                site,
-                emit.syntax(),
-                "E205",
-                "missing action or event payload argument",
-            );
-        }
-        Some(())
-    }
-
-    fn on(&mut self, site: Site, env: &Env, on: &ast::On) {
-        let Some(event) = on.event().and_then(|event| event.identifier()) else {
-            return;
-        };
-        let native = env.attached_component.is_none();
-        let parameters = if let Some((component, _)) = env.attached_component {
-            let Some(parameters) = self
-                .events
-                .get(&(component, event.text().to_owned()))
-                .cloned()
-            else {
-                self.error(site, on.syntax(), "E408", "unknown component event");
-                return;
-            };
-            Some(parameters)
-        } else {
-            let Ok(parameters) =
-                self.native_event_arguments(site, on, env.native_events, event.text())
-            else {
-                return;
-            };
-            parameters
-        };
-        let mut env = env.clone();
-        let mut seen = BTreeSet::new();
-        for (index, binding) in on
-            .binding_fields()
-            .take_while(|bind| !bind.is_rest())
-            .enumerate()
-        {
-            let (field, ty, native_name) = if let Some(parameters) = &parameters {
-                let Some((field, ty)) = port_argument(parameters, binding.key(), index) else {
-                    self.error(
-                        site,
-                        binding.syntax(),
-                        "E205",
-                        "unknown event payload field",
-                    );
-                    continue;
-                };
-                if !seen.insert(field) {
-                    self.error(
-                        site,
-                        binding.syntax(),
-                        "E207",
-                        "duplicate event payload field",
-                    );
-                    continue;
-                }
-                let native_name = if native {
-                    parameters[field].0.clone()
-                } else {
-                    None
-                };
-                (field, ty, native_name)
-            } else {
-                // Host extensions and low-level input events keep their existing bindings.
-                (index, TY_INT_ID, None)
-            };
-            if let Some(slot) =
-                self.bind_port_argument(site, &mut env, binding.syntax(), binding.binder(), ty)
-                && let Ok(field) = u16::try_from(field)
-            {
-                self.checked.event_bindings.insert(
-                    (site.owner, binding.syntax().range().start),
-                    EventBinding {
-                        field,
-                        slot,
-                        native_name,
-                    },
-                );
-            }
-        }
-        self.body(site, &mut env, on.syntax());
-    }
-
     fn slot_body(&mut self, site: Site, env: &Env, node: &SyntaxNode) {
         let mut env = env.clone();
         if let Some(slot) = ast::Slot::cast(node.clone()) {
@@ -2899,325 +1730,6 @@ impl Checker<'_> {
                 }
             }
         }
-    }
-
-    fn directive(
-        &mut self,
-        site: Site,
-        env: &Env,
-        directive: &ast::DirectiveAttachment,
-    ) -> Option<()> {
-        let payload = directive.payload()?;
-        let d = directive.key().map(|k| key(&k)).unwrap_or_default();
-        if d == "shortcut" {
-            return self.shortcut(site, env, directive, payload.arguments());
-        }
-        let mut layout = Vec::new();
-        for (ordinal, a) in payload.arguments().enumerate() {
-            let k = a.key().map(|k| key(&k)).unwrap_or_default();
-            let ast = a.value()?;
-            let needs_handle = matches!(
-                (d.as_str(), k.as_str()),
-                ("portal", "to") | ("anchor_to" | "attach_to", "target")
-            ) || matches!(d.as_str(), "visual_from" | "anchor_to" | "attach_to")
-                && ordinal == 0;
-            let focus_link = d == "focus" && matches!(k.as_str(), "up" | "down" | "left" | "right");
-            if needs_handle && !matches!(&ast, ast::Expr::Handle(_))
-                || focus_link && !matches!(&ast, ast::Expr::Handle(_) | ast::Expr::DotEnum(_))
-            {
-                self.error(
-                    site,
-                    a.syntax(),
-                    if matches!(d.as_str(), "portal" | "anchor_to") {
-                        "E310"
-                    } else {
-                        "E205"
-                    },
-                    "directive requires a lexical NodeRef",
-                );
-                continue;
-            }
-            let value = match (d.as_str(), k.as_str()) {
-                ("input_seat", "" | "seat") => match ast {
-                    ast::Expr::DotEnum(role) if role.arguments().next().is_none() => {
-                        Some(string_expr(role.member()?.text().to_owned()))
-                    }
-                    _ => {
-                        self.error(
-                            site,
-                            a.syntax(),
-                            "E205",
-                            "input_seat requires a named seat role",
-                        );
-                        None
-                    }
-                },
-                ("focus", "request") => self
-                    .expr(site, env, ast, Some(TY_INT_ID))
-                    .filter(|value| self.public(site, a.syntax(), value, "focus request", false)),
-                ("animation", "restart") => {
-                    let value = self.expr(site, env, ast, None)?;
-                    if !self.public(site, a.syntax(), &value, "animation restart", false) {
-                        return None;
-                    }
-                    let ty = base(value.ty);
-                    let discrete = matches!(ty, TY_BOOL_ID | TY_INT_ID | TY_U64_ID | TY_STRING_ID)
-                        || self
-                            .checked
-                            .types
-                            .get(ty)
-                            .is_some_and(|ty| ty.kind == NominalTypeKind::Enum);
-                    if !discrete {
-                        self.error(
-                            site,
-                            a.syntax(),
-                            "E205",
-                            "animation restart requires a discrete value",
-                        );
-                        None
-                    } else {
-                        Some(value)
-                    }
-                }
-                ("animation" | "transition", "curve")
-                    if matches!(&ast, ast::Expr::DotEnum(curve)
-                        if curve.arguments().next().is_none()
-                            && curve.member().is_some_and(|name| matches!(name.text(), "steps" | "spring" | "cubic_bezier"))) =>
-                {
-                    self.error(
-                        site,
-                        a.syntax(),
-                        "E205",
-                        "this timing curve requires arguments",
-                    );
-                    None
-                }
-                ("container", "axis") => {
-                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
-                        self.validate_native_property(
-                            site,
-                            a.syntax(),
-                            "axis",
-                            NativeProperty::Keyword(&["inline", "block", "both"]),
-                            value,
-                        ) && self.public(site, a.syntax(), value, "container axis", true)
-                    })
-                }
-                ("animation", "direction") => {
-                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
-                        self.validate_native_property(
-                            site,
-                            a.syntax(),
-                            "direction",
-                            NativeProperty::Keyword(&[
-                                "normal",
-                                "reverse",
-                                "alternate",
-                                "alternate_reverse",
-                            ]),
-                            value,
-                        ) && self.public(site, a.syntax(), value, "animation direction", true)
-                    })
-                }
-                ("animation", "fill") => {
-                    self.expr(site, env, ast, Some(TY_U64_ID)).filter(|value| {
-                        self.validate_native_property(
-                            site,
-                            a.syntax(),
-                            "fill",
-                            NativeProperty::Keyword(&["none", "forwards", "backwards", "both"]),
-                            value,
-                        ) && self.public(site, a.syntax(), value, "animation fill", true)
-                    })
-                }
-                _ => self.property(site, env, &k, ast, None, true),
-            };
-            if let Some(v) = value {
-                if d == "material" {
-                    if k == "params" {
-                        layout.push(("params".to_owned(), v.ty));
-                    } else if k.is_empty()
-                        && let Some(name) = super::expr::text(&v)
-                    {
-                        layout.push((name.to_owned(), TY_STRING_ID));
-                    }
-                }
-                self.emit_value(site, a.syntax(), &format!("@{d}:{k}"), v, None);
-            }
-        }
-        if d == "material"
-            && let Some((name, _)) = layout.iter().find(|(n, _)| n != "params")
-        {
-            let params = layout
-                .iter()
-                .find_map(|(n, ty)| (n == "params").then_some(*ty));
-            let size = if let Some(ty) = params {
-                wire_layout(&self.checked.types, ty, 0)
-                    .and_then(|(n, _)| n.checked_next_multiple_of(16))
-                    .unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            if size > MAX_MATERIAL_PARAM_BYTES {
-                self.error(
-                    site,
-                    directive.syntax(),
-                    "E613",
-                    "material reflection exceeds 64 bytes",
-                );
-            } else {
-                self.checked.bus.materials.insert(
-                    name.clone(),
-                    MaterialParamLayout {
-                        material_name_hash: 0,
-                        param_schema_hash: params.map_or(0, |t| self.checked.types.abi_hash(t)),
-                        byte_size: size,
-                        flags: 0,
-                    },
-                );
-            }
-        }
-        for option in payload.virtual_options() {
-            let k = option.key().map(|k| key(&k)).unwrap_or_default();
-            if let Some(e) = option.value() {
-                let v = if k == "when" {
-                    self.condition(site, env, e)
-                } else {
-                    let expected = match k.as_str() {
-                        "rows" | "cols" | "capacity" | "overscan" | "frozen_rows"
-                        | "frozen_cols" => Some(TY_INT_ID),
-                        "extent" | "row_extent" | "col_extent" => Some(TY_LENGTH_ID),
-                        "fill" if d == "animation" => Some(TY_U64_ID),
-                        _ => property_type(&k),
-                    };
-                    self.property(site, env, &k, e, expected, true)
-                };
-                if let Some(v) = v.map(tokens::fold) {
-                    if matches!(
-                        k.as_str(),
-                        "rows" | "cols" | "capacity" | "overscan" | "frozen_rows" | "frozen_cols"
-                    ) && scalar(&v).is_none_or(|bits| {
-                        (bits as i64)
-                            < i64::from(matches!(k.as_str(), "rows" | "cols" | "capacity"))
-                    }) {
-                        self.error(
-                            site,
-                            option.syntax(),
-                            "E205",
-                            "virtual window budgets require a static integer in range",
-                        );
-                        continue;
-                    }
-                    if matches!(k.as_str(), "extent" | "row_extent" | "col_extent")
-                        && (v.ty != TY_LENGTH_ID
-                            || scalar(&v).is_none_or(|bits| {
-                                let (unit, size) = super::expr::length_parts(bits);
-                                let size = f32::from_bits(size);
-                                unit == super::expr::LENGTH_PERCENT
-                                    || !size.is_finite()
-                                    || size <= 0.0
-                            }))
-                    {
-                        self.error(
-                            site,
-                            option.syntax(),
-                            "E205",
-                            "virtual extent requires a static positive non-percent length",
-                        );
-                        continue;
-                    }
-                    self.emit_value(site, option.syntax(), &format!("@{d}:{k}"), v, None);
-                }
-            }
-        }
-        Some(())
-    }
-
-    fn shortcut(
-        &mut self,
-        site: Site,
-        env: &Env,
-        directive: &ast::DirectiveAttachment,
-        mut args: impl Iterator<Item = ast::Arg>,
-    ) -> Option<()> {
-        let chord = args.next()?;
-        let chord = self.expr(site, env, chord.value()?, Some(TY_STRING_ID))?;
-        let target = args.next()?;
-        let expr = target.value()?;
-        let (name, values) = match expr {
-            ast::Expr::Name(path) => (name(&path.name()?), Vec::new()),
-            ast::Expr::Call(call) => (name(&call.name()?), call.arguments().collect::<Vec<_>>()),
-            _ => {
-                self.error(site, target.syntax(), "E205", "shortcut requires an action");
-                return None;
-            }
-        };
-        let Some((module, action)) = self
-            .program
-            .resolve(site.module, &name)
-            .and_then(|symbol| Some((symbol.module, ast::Action::cast(symbol.node.clone())?)))
-        else {
-            self.error(
-                site,
-                target.syntax(),
-                "E202",
-                "shortcut action is undeclared",
-            );
-            return None;
-        };
-        let fields =
-            self.payload_arguments(Site { module, ..site }, &Env::default(), action.payload())?;
-        let host = action
-            .host_name()
-            .and_then(string)
-            .unwrap_or_else(|| decl_name(action.syntax()));
-        let syntax = directive.syntax();
-        self.emit_value(site, syntax, "chord", chord, None);
-        self.emit_value(site, syntax, "action", string_expr(host), None);
-        let mut written = BTreeSet::new();
-        for (ordinal, arg) in values.into_iter().enumerate() {
-            let Some((index, ty)) = port_argument(&fields, arg.key(), ordinal)
-                .filter(|(index, _)| written.insert(*index))
-            else {
-                self.error(
-                    site,
-                    arg.syntax(),
-                    "E205",
-                    "invalid shortcut action argument",
-                );
-                return None;
-            };
-            let name = fields.get(index)?.0.as_deref().map_or_else(
-                || "positional".to_owned(),
-                |name| format!("argument:{name}"),
-            );
-            let value = self.expr(site, env, arg.value()?, Some(ty))?;
-            if self.public(site, arg.syntax(), &value, "shortcut payload", false) {
-                self.emit_value(site, syntax, &name, value, None);
-            }
-        }
-        if written.len() != fields.len() {
-            self.error(
-                site,
-                target.syntax(),
-                "E205",
-                "missing shortcut action arguments",
-            );
-        }
-        for arg in args {
-            let name = key(&arg.key()?);
-            let ty = match name.as_str() {
-                "route" => TY_U64_ID,
-                "allow_in_text_input" => TY_BOOL_ID,
-                _ => {
-                    self.error(site, arg.syntax(), "E205", "unknown shortcut option");
-                    continue;
-                }
-            };
-            let value = self.expr(site, env, arg.value()?, Some(ty))?;
-            self.emit_value(site, syntax, &name, value, None);
-        }
-        Some(())
     }
 }
 

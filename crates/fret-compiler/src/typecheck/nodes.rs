@@ -1,6 +1,9 @@
 //! Authored node properties and payloads from the v1 primitive and controller contracts.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::catalog::{Control, Property};
+use fret_loader::schema::*;
+
 use super::{
     expr,
     structure::{Cardinality, branches},
@@ -11,6 +14,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RootController {
     Native(Controller),
+    Catalog(ControlId),
     Host,
 }
 
@@ -25,22 +29,34 @@ impl RootController {
 pub(super) struct NodeProperties {
     element: &'static [&'static str],
     pub(super) controller: Option<Controller>,
+    pub(super) custom: Option<ControlId>,
     pub(super) closed: bool,
 }
 
 impl NodeProperties {
-    pub(super) fn for_node(tag: &str, wrapped: Option<RootController>) -> Self {
+    pub(super) fn for_node(
+        tag: &str,
+        wrapped: Option<RootController>,
+        custom: Option<ControlId>,
+    ) -> Self {
         let element = element_properties(tag);
+        let custom = match wrapped {
+            Some(RootController::Catalog(control)) => Some(control),
+            Some(_) => None,
+            None => custom,
+        };
         let controller = match wrapped {
             Some(RootController::Native(controller)) => Some(controller),
             Some(RootController::Host) | None => Controller::for_tag(tag),
+            Some(RootController::Catalog(_)) => None,
         };
         Self {
             element: element.unwrap_or_default(),
             controller,
+            custom,
             closed: match wrapped {
                 Some(RootController::Host) => controller.is_some(),
-                _ => element.is_some() || controller.is_some(),
+                _ => element.is_some() || controller.is_some() || custom.is_some(),
             },
         }
     }
@@ -58,10 +74,11 @@ impl NodeProperties {
             "rows",
         ],
         controller: None,
+        custom: None,
         closed: true,
     };
 
-    pub(super) fn accepts(self, name: &str) -> bool {
+    pub(super) fn accepts(self, catalogs: &PackageCatalogs, name: &str) -> bool {
         if let Some(control) = self.controller {
             if control.property(name).is_some() {
                 return true;
@@ -70,7 +87,26 @@ impl NodeProperties {
                 return false;
             }
         }
-        common_property(name) || self.element.contains(&name)
+        common_property(name)
+            || self.element.contains(&name)
+            || self
+                .custom
+                .and_then(|id| catalogs.get(id))
+                .is_some_and(|control| control.property(name).is_some())
+    }
+
+    pub(super) fn catalog_property<'a>(
+        self,
+        catalogs: &'a PackageCatalogs,
+        name: &str,
+    ) -> Option<(&'a Control, &'a Property)> {
+        let control = catalogs.get(self.custom?)?;
+        let property = control.property(name)?;
+        // Shared style fields use the richer built-in type and record rules.
+        if BuiltinProp::from_name(name).is_some_and(|prop| prop.mod_caps() != 0) {
+            return None;
+        }
+        Some((control, property))
     }
 }
 
@@ -164,262 +200,12 @@ fn element_properties(tag: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Closed built-in property set accepted on all native `@fret(1)` nodes.
-pub const COMMON_PROPERTIES: &[&str] = &[
-    // Layout and geometry.
-    "w",
-    "h",
-    "size",
-    "min",
-    "max",
-    "display",
-    "aspect_ratio",
-    "overflow",
-    "overflow_x",
-    "overflow_y",
-    "overscroll",
-    "direction",
-    "wrap",
-    "z_index",
-    "align",
-    "align_x",
-    "align_y",
-    "distribute",
-    "cross_stretch",
-    "self_align",
-    "self_align_x",
-    "self_align_y",
-    "self_cross_align",
-    "anchor",
-    "offset_x",
-    "offset_y",
-    "grid_col",
-    "grid_row",
-    "col_span",
-    "row_span",
-    "split_scope",
-    "pad",
-    "padding",
-    "pad_x",
-    "pad_y",
-    "pad_start",
-    "pad_end",
-    "pad_top",
-    "pad_bottom",
-    "margin",
-    "margin_x",
-    "margin_y",
-    "margin_start",
-    "margin_end",
-    "margin_top",
-    "margin_bottom",
-    "inset",
-    "inset_start",
-    "inset_end",
-    "inset_top",
-    "inset_bottom",
-    "gap",
-    "gap_x",
-    "gap_y",
-    "row_gap",
-    "column_gap",
-    // Paint, compositing and transforms.
-    "skin",
-    "bg",
-    "bg_clip",
-    "bg_image",
-    "outline",
-    "opacity",
-    "pixel_snap",
-    "tint",
-    "visible",
-    "border",
-    "border_start",
-    "border_end",
-    "border_top",
-    "border_bottom",
-    "border_color",
-    "border_style",
-    "border_width",
-    "border_x_width",
-    "border_y_width",
-    "border_start_width",
-    "border_end_width",
-    "border_left_width",
-    "border_right_width",
-    "border_top_width",
-    "border_bottom_width",
-    "border_start_color",
-    "border_end_color",
-    "border_left_color",
-    "border_right_color",
-    "border_top_color",
-    "border_bottom_color",
-    "radius",
-    "radius_top_start",
-    "radius_top_end",
-    "radius_bottom_start",
-    "radius_bottom_end",
-    "backdrop_blur",
-    "backdrop_saturation",
-    "box_shadow",
-    "clip_path",
-    "blend_mode",
-    "isolation",
-    "color_matrix",
-    "filter",
-    "transform",
-    "x",
-    "y",
-    "rotate",
-    "scale",
-    "scale_x",
-    "scale_y",
-    "pivot",
-    "origin_x",
-    "origin_y",
-    "mirror_rtl",
-    // Inherited typography and text leaf styling.
-    "color",
-    "font_family",
-    "font_size",
-    "font_weight",
-    "line_height",
-    "text_align",
-    "font_style",
-    "font_numeric",
-    "letter_spacing",
-    "lang",
-    "overflow_wrap",
-    "text_style",
-    "max_lines",
-    "truncate",
-    "text_outline",
-    "text_shadow",
-    "typography_boundary",
-    "visible_ratio",
-    "visible_chars",
-    "visible_chars_mode",
-    "text_effect",
-    // Accessibility, interaction and controller part metadata.
-    "a11y",
-    "a11y_label",
-    "a11y_role",
-    "a11y_live",
-    "a11y_invalid",
-    "a11y_description",
-    "a11y_keyshortcuts",
-    "role",
-    "tab_index",
-    "labelled_by",
-    "described_by",
-    "description",
-    "aria_label",
-    "aria_labelled_by",
-    "aria_described_by",
-    "aria_labelledby",
-    "aria_describedby",
-    "aria_hidden",
-    "aria_invalid",
-    "aria_busy",
-    "aria_expanded",
-    "aria_required",
-    "aria_errormessage",
-    "aria_keyshortcuts",
-    "aria_valuetext",
-    "aria_valuenow",
-    "aria_valuemin",
-    "aria_valuemax",
-    "aria_live",
-    "aria_orientation",
-    "aria_sort",
-    "aria_current",
-    "aria_roledescription",
-    "hit",
-    "hit_slop",
-    "cursor",
-    "focusable",
-    "focus_mode",
-    "autofocus",
-    "forward_focus",
-    "clear_text",
-    "stop_propagation",
-    "touch_action",
-    "disabled",
-    "read_only",
-    "readonly",
-    "key",
-    "item_key",
-    "test_id",
-    "label",
-    "placeholder",
-    "inspector_row",
-    "open",
-    "selected",
-    "checked",
-    "closable",
-    "dirty",
-    "expanded",
-    "layer",
-    "dismiss_on_escape",
-    "dismiss_on_backdrop",
-    "dismiss_on_blur",
-    "dismiss_on_wheel",
-    "draggable",
-    "drag_kind",
-    "drag_handle",
-    "drag_effect",
-    "drag_preview",
-    "drop_kinds",
-    "drop_zones",
-    "drop_allow_ui_descendant",
-];
+pub const COMMON_PROPERTIES: &[&str] = BuiltinProp::COMMON_NAMES;
 
 pub(crate) fn common_property(name: &str) -> bool {
-    // Keep this a closed list. The host's general schema also contains legacy CSS names.
     COMMON_PROPERTIES.contains(&name)
 }
 
-const ALIGN_ITEMS_CASES: &[&str] = &["start", "end", "center", "stretch", "baseline"];
-const DISTRIBUTE_CASES: &[&str] = &[
-    "start",
-    "end",
-    "center",
-    "space_between",
-    "space_around",
-    "space_evenly",
-];
-const ALIGN_AXIS_CASES: &[&str] = &[
-    "start",
-    "end",
-    "center",
-    "stretch",
-    "baseline",
-    "space_between",
-    "space_around",
-    "space_evenly",
-];
-const SELF_ALIGN_CASES: &[&str] = &["auto", "start", "end", "center", "stretch", "baseline"];
-const OVERFLOW_CASES: &[&str] = &["visible", "clip", "scroll", "auto"];
-const ANCHOR_CASES: &[&str] = &[
-    "top_start",
-    "top",
-    "top_center",
-    "top_end",
-    "start",
-    "center",
-    "end",
-    "bottom_start",
-    "bottom",
-    "bottom_center",
-    "bottom_end",
-    "fill",
-    "top_left",
-    "top_right",
-    "bottom_left",
-    "bottom_right",
-    "left",
-    "right",
-];
 const ROLE_CASES: &[&str] = &[
     "auto",
     "box",
@@ -531,56 +317,45 @@ const CURSOR_CASES: &[&str] = &[
 
 /// Closed dot-enum domains for built-in style, layout, media, and semantics properties.
 pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
-    ("display", &["auto", "none", "contents"]),
-    ("bg_clip", &["border_box", "padding_box"]),
-    ("border_style", &["solid", "dashed"]),
-    ("direction", &["inherit", "ltr", "rtl"]),
-    ("overflow", OVERFLOW_CASES),
-    ("overflow_x", OVERFLOW_CASES),
-    ("overflow_y", OVERFLOW_CASES),
-    ("overscroll", &["contain", "propagate"]),
-    ("dir", &["row", "col", "column", "x", "y"]),
-    ("axis", &["x", "y", "both", "row", "col", "column"]),
-    ("align", ALIGN_ITEMS_CASES),
-    ("align_x", ALIGN_AXIS_CASES),
-    ("align_y", ALIGN_AXIS_CASES),
-    ("distribute", DISTRIBUTE_CASES),
-    ("self_align", SELF_ALIGN_CASES),
-    ("self_align_x", SELF_ALIGN_CASES),
-    ("self_align_y", SELF_ALIGN_CASES),
-    ("self_cross_align", SELF_ALIGN_CASES),
-    ("anchor", ANCHOR_CASES),
-    (
-        "blend_mode",
-        &[
-            "normal", "multiply", "screen", "additive", "darken", "lighten", "subtract", "dst_in",
-        ],
-    ),
-    ("isolation", &["auto", "isolate"]),
-    (
-        "text_align",
-        &["start", "end", "left", "right", "center", "justify"],
-    ),
-    ("font_style", &["normal", "italic"]),
-    ("font_numeric", &["proportional", "tabular"]),
-    ("overflow_wrap", &["normal", "anywhere"]),
-    ("typography_boundary", &["inherit", "reset"]),
-    ("visible_chars_mode", &["after_shaping", "before_shaping"]),
-    ("hit", &["auto", "opaque", "force", "passthrough", "none"]),
-    ("focus_mode", &["none", "click", "all", "accessibility"]),
-    ("focusable", &["none", "click", "all", "accessibility"]),
-    (
-        "fit",
-        &["contain", "cover", "fill", "stretch", "scale_down"],
-    ),
-    ("sampling", &["linear", "nearest"]),
-    ("nine_slice_x", &["stretch", "tile", "tile_fit"]),
-    ("nine_slice_y", &["stretch", "tile", "tile_fit"]),
-    ("a11y", &["decorative", "auto"]),
+    ("display", DisplayKeyword::NAMES),
+    ("bg_clip", BgClipKeyword::NAMES),
+    ("border_style", BorderStyleKeyword::NAMES),
+    ("direction", DirectionKeyword::NAMES),
+    ("overflow", OverflowKeyword::NAMES),
+    ("overflow_x", OverflowKeyword::NAMES),
+    ("overflow_y", OverflowKeyword::NAMES),
+    ("overscroll", OverscrollKeyword::NAMES),
+    ("dir", FlowDirKeyword::NAMES),
+    ("axis", ScrollAxisKeyword::NAMES),
+    ("align", AlignItemsKeyword::NAMES),
+    ("align_x", AlignAxisKeyword::NAMES),
+    ("align_y", AlignAxisKeyword::NAMES),
+    ("distribute", DistributeKeyword::NAMES),
+    ("self_align", SelfAlignKeyword::NAMES),
+    ("self_align_x", SelfAlignKeyword::NAMES),
+    ("self_align_y", SelfAlignKeyword::NAMES),
+    ("self_cross_align", SelfAlignKeyword::NAMES),
+    ("anchor", AnchorKeyword::NAMES),
+    ("blend_mode", BlendModeKeyword::NAMES),
+    ("isolation", IsolationKeyword::NAMES),
+    ("text_align", TextAlignKeyword::NAMES),
+    ("font_style", FontStyleKeyword::NAMES),
+    ("font_numeric", FontNumericKeyword::NAMES),
+    ("overflow_wrap", OverflowWrapKeyword::NAMES),
+    ("typography_boundary", TypographyBoundaryKeyword::NAMES),
+    ("visible_chars_mode", VisibleCharsModeKeyword::NAMES),
+    ("hit", HitKeyword::NAMES),
+    ("focus_mode", FocusModeKeyword::NAMES),
+    ("focusable", FocusModeKeyword::NAMES),
+    ("fit", FitKeyword::NAMES),
+    ("sampling", SamplingKeyword::NAMES),
+    ("nine_slice_x", NineSliceAxisKeyword::NAMES),
+    ("nine_slice_y", NineSliceAxisKeyword::NAMES),
+    ("a11y", A11yModeKeyword::NAMES),
     ("role", ROLE_CASES),
     ("a11y_role", ROLE_CASES),
-    ("a11y_live", &["off", "polite", "assertive"]),
-    ("aria_live", &["off", "polite", "assertive"]),
+    ("a11y_live", LiveRegionKeyword::NAMES),
+    ("aria_live", LiveRegionKeyword::NAMES),
     ("aria_orientation", &["horizontal", "vertical"]),
     ("aria_sort", &["none", "ascending", "descending", "other"]),
     (
@@ -604,37 +379,15 @@ pub const BUILTIN_PROPERTY_KEYWORDS: &[(&str, &[&str])] = &[
         "enter_key_hint",
         &["enter", "done", "go", "next", "search", "send"],
     ),
-    ("drag_effect", &["move", "copy", "link"]),
-    (
-        "drop_zones",
-        &[
-            "inside",
-            "horizontal",
-            "vertical",
-            "vertical_split",
-            "vertical_inset",
-        ],
-    ),
-    (
-        "touch_action",
-        &["auto", "none", "pan_x", "pan_y", "manipulation"],
-    ),
-    (
-        "layer",
-        &[
-            "persistent",
-            "modal",
-            "popover",
-            "tooltip",
-            "hover_card",
-            "menu",
-        ],
-    ),
-    ("safe_area", &["title", "action", "none"]),
-    ("fill_rule", &["evenodd", "nonzero"]),
-    ("stroke_linecap", &["butt", "round", "square"]),
-    ("stroke_linejoin", &["miter", "round", "bevel"]),
-    ("truncate", &["ellipsis"]),
+    ("drag_effect", DragEffectKeyword::NAMES),
+    ("drop_zones", DropZonesKeyword::NAMES),
+    ("touch_action", TouchActionKeyword::NAMES),
+    ("layer", LayerKeyword::NAMES),
+    ("safe_area", SafeAreaKeyword::NAMES),
+    ("fill_rule", FillRuleKeyword::NAMES),
+    ("stroke_linecap", StrokeLineCapKeyword::NAMES),
+    ("stroke_linejoin", StrokeLineJoinKeyword::NAMES),
+    ("truncate", TruncateKeyword::NAMES),
 ];
 
 /// Closed dot-enum domains for built-in headless controller keyword properties.
@@ -752,6 +505,7 @@ impl Controller {
             "PinInput" | "pin_input" => PinInput,
             "Slider" | "slider" => Slider,
             "DragNumber" | "drag_number" => DragNumber,
+            "meter" => Meter,
             "Meter" if explicit => Meter,
             "ScrollBar" | "scroll_bar" => ScrollBar,
             "ScrollArea" | "scroll_area" => ScrollArea,
@@ -811,7 +565,8 @@ impl Controller {
                 "value" | "default_value",
             )
             | (Carousel, "page" | "default_page")
-            | (Menu, "placement_point") => Any,
+            | (Menu, "placement_point")
+            | (Button | HoldButton | Menu | MenuItem, "arg") => Any,
             (
                 RadioGroup | ToggleGroup | Toolbar | Slider | ScrollBar | SplitPane | Collapsible
                 | Accordion | Tabs | Carousel,
@@ -841,13 +596,15 @@ impl Controller {
             (TreeView, "selection_mode") => Keyword(&["single", "multiple"]),
             (DragNumber, "precision")
             | (PinInput, "length")
-            | (TreeView, "row_capacity" | "row_overscan" | "drag_kind") => Exact(TY_INT_ID),
+            | (TreeView, "row_capacity" | "row_overscan" | "drag_kind" | "external_drop_kind") => {
+                Exact(TY_INT_ID)
+            }
             (TextEdit, "value" | "text" | "content" | "default_value")
             | (Field | PinInput | InputCapture | RadialMenu, "value" | "default_value")
             | (HoldButton, "hold_key")
             | (Field, "required_message" | "error" | "error_code")
             | (DragNumber, "scrub_group" | "unit")
-            | (Meter, "invalid_reading" | "value_text")
+            | (Meter, "invalid_reading" | "value_text" | "unit" | "width")
             | (CommandPalette, "query" | "presentation")
             | (Menu, "menu_group")
             | (MenuItemRadio, "group")
@@ -876,7 +633,7 @@ impl Controller {
             | (ToggleGroup, "allow_empty")
             | (Combobox, "local_filter")
             | (
-                Select | Combobox | MenuItem | MenuItemCheckbox | MenuItemRadio,
+                Select | Combobox | Menu | MenuItem | MenuItemCheckbox | MenuItemRadio,
                 "close_on_select",
             )
             | (
@@ -1328,6 +1085,7 @@ impl Checker<'_> {
         let parts = match controller {
             Slider => &["thumb"][..],
             Tabs => &["tab"],
+            Accordion => &["trigger", "content"],
             TreeView | CheckboxGroup | ToggleGroup | RadioGroup | Menu | MenuItem | MenuBar => {
                 &["item"]
             }
@@ -1556,17 +1314,14 @@ impl Checker<'_> {
                     }
                 }
             }
-            (Accordion, "change") => {
-                if let Some(value) = context.value {
-                    &[("value", value)]
-                } else {
-                    match context.multiple {
-                        Some(true) => &[("keys", list(self, row_key)?)],
-                        Some(false) => &[("key", optional_key)],
-                        None => return dynamic(self, "multiple"),
-                    }
-                }
+            (Accordion, "change") if context.multiple.is_none() && context.value.is_some() => {
+                &[("value", value(TY_NULL_LITERAL))]
             }
+            (Accordion, "change") => match context.multiple {
+                Some(true) => &[("keys", list(self, row_key)?)],
+                Some(false) => &[("key", optional_key)],
+                None => return dynamic(self, "multiple"),
+            },
             (CheckboxGroup, "change") => &[("keys", list(self, row_key)?)],
             (Tabs | RadioGroup, "change") => &[("key", selected_key)],
             (Menu | MenuItem | MenuBar | CommandPalette, "select") => &[("key", optional_key)],
@@ -1574,6 +1329,8 @@ impl Checker<'_> {
             (SlotTransfer, "transfer" | "preview") => &[("from", row_key), ("to", row_key)],
             (Overlay | Menu | CommandPalette, "dismiss")
             | (InputCapture, "cancel")
+            | (Button | HoldButton, "press")
+            | (Typewriter, "complete" | "advance")
             | (Form, "submit") => &[],
             (
                 Overlay | Menu | Collapsible | Select | Combobox | Autocomplete | CommandPalette,
